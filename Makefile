@@ -20,13 +20,13 @@ all: obj_dir/failures
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/failures obj_dir/simulate riscv-tests
+tests: obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/failures
 	./obj_dir/simulate
 
 # Options go through SIM_ARGS, since make claims anything starting with a dash
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
-sim: obj_dir/simulate riscv-tests
+sim: obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/simulate $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
 
 obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
@@ -42,6 +42,10 @@ lint:
 .PHONY: riscv-tests
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
+
+.PHONY: riscv-arch-test
+riscv-arch-test:
+	make -k -C riscv-arch-test elfs
 
 RVCC      := riscv64-elf-gcc
 RVOBJCOPY := riscv64-elf-objcopy
