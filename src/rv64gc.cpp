@@ -357,6 +357,7 @@ void Csrs::write(unsigned addr, u64 value) {
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
     regs[addr] = (value & entry.writeMask) | (regs[addr] & ~entry.writeMask);
+    if (addr == MINSTRET) instretWritten = true;
 }
 
 void Csrs::bitset(unsigned addr, u64 mask) {
@@ -365,6 +366,20 @@ void Csrs::bitset(unsigned addr, u64 mask) {
 
 void Csrs::bitclear(unsigned addr, u64 mask) {
     write(addr, read(addr) & ~mask);
+}
+
+void Csrs::tickCounters(bool instructionRetired) {
+    if (!(regs[MCOUNTINHIBIT] & 0x1)) regs[MCYCLE]++;
+    // A direct write to minstret suppresses the automatic increment for the
+    // instruction that wrote it, so the value written -- not written-plus-
+    // one -- is what a subsequent read sees.
+    if (instructionRetired && !instretWritten && !(regs[MCOUNTINHIBIT] & 0x4))
+        regs[MINSTRET]++;
+    instretWritten = false;
+    // time tracks a real-time clock rather than the retired-instruction
+    // counters, so mcountinhibit (which only has CY and IR bits) never
+    // gates it.
+    regs[TIME]++;
 }
 
 Hart::Hart() : pc{0} {}
@@ -1045,6 +1060,7 @@ void Hart::step() {
         trapped = true;
         lastTrap = e;
         trapEntry(e);
+        csrs.tickCounters(false);
         return;
     }
     try {
@@ -1052,10 +1068,12 @@ void Hart::step() {
         regs[0] = 0;
         if (!halted)
             pc = next_pc;
+        csrs.tickCounters(true);
     } catch (const Exception& e) {
         trapped = true;
         lastTrap = e;
         trapEntry(e);
+        csrs.tickCounters(false);
     }
 }
 

@@ -353,6 +353,11 @@ public:
     u64 regs[CSR_REGS];
     u64 privilege = PRIV_M;
 
+    // Set when the instruction just executed wrote minstret directly, so
+    // tickCounters can skip the automatic increment: the write's value, not
+    // write-plus-one, must be what a subsequent read sees.
+    bool instretWritten = false;
+
     Csrs();
 
     void reset();
@@ -361,6 +366,10 @@ public:
     void write(unsigned addr, u64 value);
     void bitset(unsigned addr, u64 mask);
     void bitclear(unsigned addr, u64 mask);
+
+    // Advances mcycle every step and minstret on a retired instruction,
+    // honoring mcountinhibit's CY and IR inhibit bits.
+    void tickCounters(bool instructionRetired);
 };
 
 struct Hart {
