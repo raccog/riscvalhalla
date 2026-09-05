@@ -730,7 +730,7 @@ u64 Hart::execute() {
                 break;
             case MULDIV_REMUW:
                 if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = regs[instr.rs1()];
+                    regs[instr.rd()] = sext<32>(regs[instr.rs1()]);
                     break;
                 }
                 regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()]) % static_cast<u32>(regs[instr.rs2()]));
