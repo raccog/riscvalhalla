@@ -43,9 +43,18 @@ lint:
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
 
+# riscv-arch-test tests are shaped by the DUT config they are generated
+# against: they probe for whatever it claims to implement, and the reference
+# signature they self-check against is compiled in. So they are built from
+# config/riscvalhalla-rv64im, which describes this hart, and only for the two
+# extensions it has.
+ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
+ARCH_TEST_EXTENSIONS := I,M
+
 .PHONY: riscv-arch-test
 riscv-arch-test:
-	make -k -C riscv-arch-test elfs
+	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
+		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
 
 RVCC      := riscv64-elf-gcc
 RVOBJCOPY := riscv64-elf-objcopy

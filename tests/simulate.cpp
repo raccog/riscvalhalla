@@ -1,17 +1,25 @@
-// Testbench: runs the riscv-tests ISA suite against the simulated Hart.
+// Testbench: runs the riscv-tests and riscv-arch-test ISA suites against the
+// simulated Hart.
 //
-// Every riscv-test reports its result through the HTIF "tohost" word, which the
+// Both suites report their result through the HTIF "tohost" word, which the
 // test linker script places at the start of the .tohost section:
 //
 //   tohost == 0              still running
 //   tohost == 1              passed
-//   tohost odd, > 1          failed self-test number (tohost >> 1)
+//   tohost odd, > 1          failed
 //   tohost even, non-zero    HTIF device request (not modelled here)
 //
+// riscv-tests puts the number of the self-test that failed in the upper bits,
+// so a failure comes back as (testnum << 1) | 1. The riscv-arch-test tests are
+// self-checking against a reference signature compiled into the ELF: they halt
+// with a plain 3 and say what went wrong over the UART instead, which the
+// Console below picks up.
+//
 // Usage:
-//   simulate                  run every rv64 test found in riscv-tests/isa
+//   simulate                  run every test found in both suites
 //   simulate <elf>            run a single ELF file and report it in detail
-//   simulate --isa-dir DIR    take the test suite from somewhere else
+//   simulate --isa-dir DIR    take riscv-tests from somewhere else
+//   simulate --arch-dir DIR   take riscv-arch-test from somewhere else
 //   simulate --max-steps N    step budget before a test counts as a timeout
 //   simulate --trace          with an ELF, print every instruction as it runs
 //   simulate -v               print a line for every test, not just failures
@@ -33,8 +41,32 @@
 namespace fs = std::filesystem;
 
 constexpr const char *DEFAULT_ISA_DIR = "riscv-tests/isa";
+constexpr const char *DEFAULT_ARCH_DIR =
+    "riscv-arch-test/work/riscvalhalla-rv64im/elfs/rv64i";
 constexpr u64 DEFAULT_MAX_STEPS = 20000;
+// An arch test walks a long table of operand pairs, so it needs a budget an
+// order of magnitude past what a riscv-test wants.
+constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
 constexpr u64 TOHOST_PASS = 1;
+
+// riscv-arch-test keeps one directory of ELFs per extension. The hart is
+// RV64IM and config/riscvalhalla-rv64im describes it as such, so nothing else
+// should be generated -- but a work tree holds on to whatever earlier configs
+// built, so name the two directories that are wanted rather than taking the
+// lot.
+constexpr const char *ARCH_EXTENSIONS[] = {"I", "M"};
+
+// The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
+// expects a spike-shaped platform beside the RAM the test is linked into: a
+// 16550 UART that the test writes its diagnostics to, and a CLINT holding the
+// timer and software-interrupt registers.
+constexpr u64 UART_BASE = 0x10000000;
+constexpr u64 UART_SIZE = 0x1000;
+constexpr u64 UART_THR = UART_BASE + 0;   // transmit holding register
+constexpr u64 UART_LSR = UART_BASE + 5;   // line status register
+constexpr u8 UART_LSR_THRE = 0x20;        // "transmitter has room for a byte"
+constexpr u64 CLINT_BASE = 0x02000000;
+constexpr u64 CLINT_SIZE = 0x10000;
 
 enum class Status { Pass, Fail, Timeout, Error };
 
@@ -97,9 +129,10 @@ constexpr int DISASM_WIDTH = 34;
 //   step  pc                instr     disassembly                        effect
 //     78  00000000800001b4  00c58733  add     a4,a1,a2                   a4=0x2
 //
-// The disassembly column is lifted from the objdump listing that riscv-tests
-// writes next to every test binary. Without a .dump file beside the ELF the
-// column is dropped and the encoding is all there is to go on.
+// The disassembly column is lifted from the objdump listing that both suites
+// write next to every test binary -- riscv-tests calls it .dump, riscv-arch-test
+// calls it .objdump. Without one beside the ELF the column is dropped and the
+// encoding is all there is to go on.
 struct Tracer {
     std::map<u64, std::string> disasm;
 
@@ -113,6 +146,7 @@ struct Tracer {
 
 void Tracer::load(const fs::path &path) {
     std::ifstream dump(path.string() + ".dump");
+    if (!dump) dump.open(path.string() + ".objdump");
     if (!dump) return;
 
     std::string line;
@@ -206,6 +240,83 @@ void Tracer::line(const Hart &hart, u64 step, u64 pc, u32 raw,
     std::cout << text << "\n";
 }
 
+// The riscv-arch-test model header writes its diagnostics a byte at a time to
+// the UART's transmit register. Memory here is plain storage with no hook to
+// call on a write, so the bytes are picked off the store stream instead: the
+// caller hands over each store as it retires and the text accumulates.
+struct Console {
+    std::string text;
+
+    void store(u64 addr, u64 value) {
+        if (addr == UART_THR) text += static_cast<char>(value & 0xff);
+    }
+
+    // The test opens its report with a summary line and, when it can say more,
+    // follows it with the field that did not match. Either is a better one-line
+    // account of the failure than the halt code.
+    std::string summary() const;
+};
+
+std::string Console::summary() const {
+    constexpr const char *SUMMARY = "RVCP-SUMMARY: ";
+    constexpr const char *INFO = "RVCP: Test Info: ";
+
+    std::string best;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.rfind(INFO, 0) == 0) return line.substr(std::strlen(INFO));
+        if (best.empty() && line.rfind(SUMMARY, 0) == 0) {
+            best = line.substr(std::strlen(SUMMARY));
+        }
+    }
+    return best;
+}
+
+// Puts the rest of the platform an arch test expects around the ELF it was
+// handed. An ELF only carries the parts of RAM that hold something, but the
+// linker script gave the test the whole window: its stack sits in a hole
+// between two PT_LOAD segments, so back every hole with RAM. Then add the two
+// devices the model header goes looking for.
+static void addPlatform(Hart &hart) {
+    std::vector<std::pair<u64, u64>> loaded;
+    for (const auto &[base, region] : hart.memory.regions) {
+        loaded.push_back({region.base, region.size});
+    }
+    for (usize i = 0; i + 1 < loaded.size(); ++i) {
+        const u64 end = loaded[i].first + loaded[i].second;
+        if (loaded[i + 1].first > end) {
+            hart.memory.addRegion(end, loaded[i + 1].first - end);
+        }
+    }
+
+    // Only the two UART registers the model header touches are modelled. The
+    // line status register is wired to "transmitter has room", so the driver's
+    // busy-wait falls straight through, and bytes written to the transmit
+    // register land in memory that nothing reads back.
+    MemRegion uart(UART_BASE, UART_SIZE);
+    uart.data[UART_LSR - UART_BASE] = UART_LSR_THRE;
+    hart.memory.addRegion(uart);
+
+    // The model header parks mtimecmp at -1 during boot. Nothing here drives
+    // the timer, so plain memory is all the CLINT needs to be.
+    hart.memory.addRegion(CLINT_BASE, CLINT_SIZE);
+}
+
+// riscv-arch-test links a model-support section into every test it builds, and
+// riscv-tests has nothing like it. Its presence is what tells the two suites
+// apart: an arch test needs a longer step budget and reports its failures over
+// the UART rather than in the halt code.
+static bool isArchTest(const Elf &elf) {
+    for (const auto &section : elf.sections) {
+        if (section.name == ".text.rvmodel") return true;
+    }
+    return false;
+}
+
 // The tohost word lives at the start of the .tohost section.
 static bool findTohost(const Elf &elf, u64 &addr) {
     for (const auto &section : elf.sections) {
@@ -218,9 +329,12 @@ static bool findTohost(const Elf &elf, u64 &addr) {
 }
 
 // Loads `path` into `hart` and runs it until it reports through tohost, faults,
-// or burns through its step budget. A non-null `tracer` gets a line per step.
+// or burns through its step budget. A `maxSteps` of zero takes the default for
+// whichever suite the ELF turns out to belong to. A non-null `tracer` gets a
+// line per step; a non-null `console` collects the UART traffic of an arch
+// test, and is left alone for a riscv-test, which has none.
 static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
-                     const Tracer *tracer = nullptr) {
+                     Console *console = nullptr, const Tracer *tracer = nullptr) {
     Result result;
 
     Elf elf;
@@ -237,12 +351,23 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         return result;
     }
 
+    const bool arch = isArchTest(elf);
+    if (!arch) {
+        console = nullptr;
+    }
+    if (maxSteps == 0) {
+        maxSteps = arch ? DEFAULT_ARCH_MAX_STEPS : DEFAULT_MAX_STEPS;
+    }
+
     try {
         hart.loadElf(elf);
     } catch (const std::runtime_error &e) {
         result.detail = std::string("could not map ELF: ") + e.what();
         return result;
     }
+    // A riscv-test asks nothing of the platform beyond the memory it is linked
+    // into, so it is left with exactly what its ELF carries.
+    if (arch) addPlatform(hart);
     hart.reset(elf.header.entry);
     result.started = true;
 
@@ -276,7 +401,13 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
                 result.status = Status::Pass;
             } else if (tohost & 1) {
                 result.status = Status::Fail;
-                result.detail = "test " + std::to_string(tohost >> 1) + " failed";
+                // riscv-tests puts the number of the self-test that failed in
+                // the halt code. An arch test always halts with a plain 3 and
+                // has already said what went wrong over the UART.
+                const std::string reported = console ? console->summary() : "";
+                result.detail = reported.empty()
+                        ? "test " + std::to_string(tohost >> 1) + " failed"
+                        : reported;
             } else {
                 result.detail = "unsupported HTIF request (tohost=" + hex(tohost) + ")";
             }
@@ -284,18 +415,29 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         }
 
         // The trace reports what the step changed, so the state it starts
-        // from has to be captured before taking it.
+        // from has to be captured before taking it. The console needs the same
+        // look ahead, since a store's operands are gone once it has retired.
         u64 before[NUM_REGS];
         const u64 tracePc = hart.pc;
         u32 traceRaw = 0;
-        if (tracer) {
-            for (usize i = 0; i < NUM_REGS; ++i) before[i] = hart.regs[i];
+        if (tracer || console) {
             try {
                 traceRaw = hart.memory.fetch(tracePc);
             } catch (const Exception &) {
                 // The step is about to trap on this same fetch, and the trace
                 // line will say so.
             }
+        }
+        if (tracer) {
+            for (usize i = 0; i < NUM_REGS; ++i) before[i] = hart.regs[i];
+        }
+        const Instr instr{traceRaw};
+        const bool store = console && instr.opcode() == OPCODE_STORE;
+        u64 storeAddr = 0;
+        u64 storeValue = 0;
+        if (store) {
+            storeAddr = hart.regs[instr.rs1()] + instr.immS();
+            storeValue = hart.regs[instr.rs2()];
         }
 
         try {
@@ -305,6 +447,9 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
             return result;
         }
 
+        if (store && !hart.trapped) {
+            console->store(storeAddr, storeValue);
+        }
         if (tracer) {
             tracer->line(hart, result.steps, tracePc, traceRaw, before);
         }
@@ -315,11 +460,26 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
     return result;
 }
 
-// Test binaries sit alongside their .dump disassembly in the isa directory.
-// This is an RV64GC hart, so the rv32 suites (wrong ELF class) and the
-// hypervisor suites (they need the H extension) are left out.
-static std::vector<fs::path> discoverTests(const fs::path &dir) {
-    std::vector<fs::path> tests;
+// A test and the suite its tally belongs in.
+struct TestCase {
+    fs::path path;
+    std::string suite;
+};
+
+// "rv64ui-p-add" belongs to the "rv64ui-p" suite.
+static std::string suiteName(const std::string &name) {
+    size_t p = name.find("-p-");
+    size_t v = name.find("-v-");
+    size_t end = std::min(p == std::string::npos ? name.size() : p + 2,
+                          v == std::string::npos ? name.size() : v + 2);
+    return name.substr(0, end);
+}
+
+// riscv-tests binaries sit alongside their .dump disassembly in the isa
+// directory. This is an RV64GC hart, so the rv32 suites (wrong ELF class) and
+// the hypervisor suites (they need the H extension) are left out.
+static std::vector<TestCase> discoverTests(const fs::path &dir) {
+    std::vector<TestCase> tests;
     for (const auto &entry : fs::directory_iterator(dir)) {
         if (!entry.is_regular_file()) continue;
 
@@ -332,19 +492,31 @@ static std::vector<fs::path> discoverTests(const fs::path &dir) {
                 && name.find("-v-") == std::string::npos) {
             continue;
         }
-        tests.push_back(path);
+        tests.push_back({path, suiteName(name)});
     }
-    std::sort(tests.begin(), tests.end());
+    std::sort(tests.begin(), tests.end(),
+              [](const TestCase &a, const TestCase &b) { return a.path < b.path; });
     return tests;
 }
 
-// "rv64ui-p-add" belongs to the "rv64ui-p" suite.
-static std::string suiteName(const std::string &name) {
-    size_t p = name.find("-p-");
-    size_t v = name.find("-v-");
-    size_t end = std::min(p == std::string::npos ? name.size() : p + 2,
-                          v == std::string::npos ? name.size() : v + 2);
-    return name.substr(0, end);
+// riscv-arch-test builds one directory of ELFs per extension under the work
+// tree its config writes to, so "I/I-add-00.elf" is the add test of the I
+// suite. Only the RV64IM extensions are taken.
+static std::vector<TestCase> discoverArchTests(const fs::path &dir) {
+    std::vector<TestCase> tests;
+    for (const char *extension : ARCH_EXTENSIONS) {
+        const fs::path subdir = dir / extension;
+        if (!fs::is_directory(subdir)) continue;
+
+        for (const auto &entry : fs::directory_iterator(subdir)) {
+            if (!entry.is_regular_file()) continue;
+            if (entry.path().extension() != ".elf") continue;
+            tests.push_back({entry.path(), std::string("arch-") + extension});
+        }
+    }
+    std::sort(tests.begin(), tests.end(),
+              [](const TestCase &a, const TestCase &b) { return a.path < b.path; });
+    return tests;
 }
 
 static void dumpRegs(const Hart &hart) {
@@ -368,7 +540,9 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace) {
         tracer.header();
     }
 
-    Result result = runElf(path, maxSteps, hart, trace ? &tracer : nullptr);
+    Console console;
+    Result result = runElf(path, maxSteps, hart, &console,
+                           trace ? &tracer : nullptr);
     if (trace) std::cout << "\n";
 
     std::cout << path.string() << ": " << statusText(result.status);
@@ -383,6 +557,16 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace) {
             dumpRegs(hart);
         }
     }
+    // An arch test writes its own account of the failure, which says a good
+    // deal more than the registers do.
+    if (!console.text.empty() && result.status != Status::Pass) {
+        std::cout << "  console:\n";
+        std::istringstream lines(console.text);
+        std::string line;
+        while (std::getline(lines, line)) {
+            std::cout << "    " << line << "\n";
+        }
+    }
     return result.status == Status::Pass ? 0 : 1;
 }
 
@@ -391,46 +575,57 @@ struct Tally {
     u64 total = 0;
 };
 
-static int runAll(const fs::path &isaDir, u64 maxSteps, bool verbose) {
-    std::vector<fs::path> tests;
+// Collects the tests of one suite, saying so and carrying on if that suite has
+// not been built -- there is no reason a missing arch-test work tree should
+// stop the riscv-tests from running.
+static void collect(std::vector<TestCase> &tests, const fs::path &dir,
+                    std::vector<TestCase> (*discover)(const fs::path &),
+                    const char *buildWith) {
+    std::vector<TestCase> found;
     try {
-        tests = discoverTests(isaDir);
+        found = discover(dir);
     } catch (const fs::filesystem_error &e) {
-        std::cerr << "Could not read " << isaDir << ": " << e.what() << "\n"
-                  << "Build the suite first with: make riscv-tests\n";
-        return 2;
+        std::cerr << "Could not read " << dir << ": " << e.what() << "\n";
     }
-
-    if (tests.empty()) {
-        std::cerr << "No rv64 tests found in " << isaDir << "\n"
-                  << "Build the suite first with: make riscv-tests\n";
-        return 2;
+    if (found.empty()) {
+        std::cerr << "No tests found in " << dir << "\n"
+                  << "Build the suite first with: make " << buildWith << "\n\n";
+        return;
     }
+    std::cout << "Running " << found.size() << " tests from " << dir.string()
+              << "\n";
+    tests.insert(tests.end(), found.begin(), found.end());
+}
 
-    std::cout << "Running " << tests.size() << " tests from " << isaDir.string()
-              << "\n\n";
+static int runAll(const fs::path &isaDir, const fs::path &archDir, u64 maxSteps,
+                  bool verbose) {
+    std::vector<TestCase> tests;
+    collect(tests, isaDir, discoverTests, "riscv-tests");
+    collect(tests, archDir, discoverArchTests, "riscv-arch-test");
+    if (tests.empty()) return 2;
+    std::cout << "\n";
 
     std::map<std::string, Tally> suites;
     u64 counts[4] = {0, 0, 0, 0};
     usize width = 0;
-    for (const auto &path : tests) {
-        width = std::max(width, path.filename().string().size());
+    for (const auto &test : tests) {
+        width = std::max(width, test.path.filename().string().size());
     }
 
-    for (const auto &path : tests) {
+    for (const auto &test : tests) {
         Hart hart;
-        Result result = runElf(path, maxSteps, hart);
+        Console console;
+        Result result = runElf(test.path, maxSteps, hart, &console);
 
-        const std::string name = path.filename().string();
-        Tally &tally = suites[suiteName(name)];
+        Tally &tally = suites[test.suite];
         tally.total += 1;
         if (result.status == Status::Pass) tally.passed += 1;
         counts[static_cast<int>(result.status)] += 1;
 
         if (verbose || result.status != Status::Pass) {
             std::cout << "  " << std::setw(static_cast<int>(width)) << std::left
-                      << name << "  " << std::setw(7) << std::left
-                      << statusText(result.status);
+                      << test.path.filename().string() << "  " << std::setw(7)
+                      << std::left << statusText(result.status);
             if (!result.detail.empty()) {
                 std::cout << "  " << result.detail;
             }
@@ -457,13 +652,17 @@ static int runAll(const fs::path &isaDir, u64 maxSteps, bool verbose) {
 static void usage(const char *program) {
     std::cout
         << "Usage: " << program << " [options] [elf]\n\n"
-        << "Runs the riscv-tests ISA suite on the simulated Hart. With an ELF\n"
-        << "path, runs just that file and reports it in detail.\n\n"
+        << "Runs the riscv-tests and riscv-arch-test ISA suites on the simulated\n"
+        << "Hart. With an ELF path, runs just that file and reports it in detail.\n\n"
         << "Options:\n"
-        << "  --isa-dir DIR    directory holding the tests (default "
+        << "  --isa-dir DIR    directory holding riscv-tests (default "
         << DEFAULT_ISA_DIR << ")\n"
+        << "  --arch-dir DIR   directory holding riscv-arch-test (default\n"
+        << "                   " << DEFAULT_ARCH_DIR << ")\n"
         << "  --max-steps N    steps before a test times out (default "
-        << DEFAULT_MAX_STEPS << ")\n"
+        << DEFAULT_MAX_STEPS << "\n"
+        << "                   for a riscv-test, " << DEFAULT_ARCH_MAX_STEPS
+        << " for an arch test)\n"
         << "  --trace          print every instruction as it runs (needs an ELF)\n"
         << "  -v, --verbose    print a line for every test, not just failures\n"
         << "  -h, --help       show this message\n";
@@ -471,7 +670,10 @@ static void usage(const char *program) {
 
 int main(int argc, char **argv) {
     fs::path isaDir = DEFAULT_ISA_DIR;
-    u64 maxSteps = DEFAULT_MAX_STEPS;
+    fs::path archDir = DEFAULT_ARCH_DIR;
+    // Zero leaves the budget to runElf, which knows which suite the ELF is
+    // from; --max-steps overrides it for every test.
+    u64 maxSteps = 0;
     bool verbose = false;
     bool trace = false;
     fs::path single;
@@ -485,13 +687,16 @@ int main(int argc, char **argv) {
             verbose = true;
         } else if (arg == "--trace") {
             trace = true;
-        } else if (arg == "--isa-dir" || arg == "--max-steps") {
+        } else if (arg == "--isa-dir" || arg == "--arch-dir"
+                || arg == "--max-steps") {
             if (i + 1 >= argc) {
                 std::cerr << arg << " needs an argument\n";
                 return 2;
             }
             if (arg == "--isa-dir") {
                 isaDir = argv[++i];
+            } else if (arg == "--arch-dir") {
+                archDir = argv[++i];
             } else {
                 maxSteps = std::strtoull(argv[++i], nullptr, 0);
             }
@@ -514,5 +719,5 @@ int main(int argc, char **argv) {
         std::cerr << "--trace needs a single ELF file to run\n";
         return 2;
     }
-    return runAll(isaDir, maxSteps, verbose);
+    return runAll(isaDir, archDir, maxSteps, verbose);
 }
