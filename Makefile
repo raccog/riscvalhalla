@@ -46,10 +46,10 @@ riscv-tests:
 # riscv-arch-test tests are shaped by the DUT config they are generated
 # against: they probe for whatever it claims to implement, and the reference
 # signature they self-check against is compiled in. So they are built from
-# config/riscvalhalla-rv64im, which describes this hart, and only for the two
+# config/riscvalhalla-rv64im, which describes this hart, and only for the
 # extensions it has.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M
+ARCH_TEST_EXTENSIONS := I,M,Zicsr
 
 .PHONY: riscv-arch-test
 riscv-arch-test:

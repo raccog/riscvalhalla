@@ -203,7 +203,8 @@ Csrs::Csrs() {
     implement({0, 0xffffffff, 0xffffffff, SCOUNTINHIBIT});
     // Supervisor Trap Handling
     implement({0, ~0ull, ~0ull, SSCRATCH});
-    implement({0, ~0ull, ~0ull, SEPC});
+    // No C extension, so IALIGN=32: sepc[1:0] stays hardwired to 0.
+    implement({0, ~0x3ull, ~0ull, SEPC});
     implement({0, ~0ull, 0x800000000000001f, SCAUSE});
     implement({0, ~0ull, ~0ull, STVAL});
     implement({0, 0x222, 0x222, SIP, MIP});
@@ -259,7 +260,8 @@ Csrs::Csrs() {
     implement({0, 0xffffffff, 0xffffffff, MCOUNTEREN});
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
-    implement({0, ~0ull, ~0ull, MEPC});
+    // No C extension, so IALIGN=32: mepc[1:0] stays hardwired to 0.
+    implement({0, ~0x3ull, ~0ull, MEPC});
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});

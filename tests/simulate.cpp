@@ -50,11 +50,11 @@ constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
 constexpr u64 TOHOST_PASS = 1;
 
 // riscv-arch-test keeps one directory of ELFs per extension. The hart is
-// RV64IM and config/riscvalhalla-rv64im describes it as such, so nothing else
-// should be generated -- but a work tree holds on to whatever earlier configs
-// built, so name the two directories that are wanted rather than taking the
-// lot.
-constexpr const char *ARCH_EXTENSIONS[] = {"I", "M"};
+// RV64IM+Zicsr and config/riscvalhalla-rv64im describes it as such, so
+// nothing else should be generated -- but a work tree holds on to whatever
+// earlier configs built, so name the directories that are wanted rather than
+// taking the lot.
+constexpr const char *ARCH_EXTENSIONS[] = {"I", "M", "Zicsr"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a
