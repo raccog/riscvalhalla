@@ -109,6 +109,12 @@ constexpr u32 FUNCT7_SRAI = 0b0100000;
 constexpr u32 FUNCT6_SRLI = 0b000000;
 constexpr u32 FUNCT6_SRAI = 0b010000;
 
+constexpr u32 AMO_LR = 0b00010;
+constexpr u32 AMO_SC = 0b00011;
+
+constexpr u32 AMO_FUNCT3_32 = 0b010;
+constexpr u32 AMO_FUNCT3_64 = 0b011;
+
 constexpr u32 BRANCH_BEQ = 0b000;
 constexpr u32 BRANCH_BNE = 0b001;
 constexpr u32 BRANCH_BLT = 0b100;
@@ -296,6 +302,7 @@ struct Instr {
     u32 rs2() const;
 
     u32 funct3() const;
+    u32 funct5() const;
     u32 funct7() const;
     u32 func12() const;
 
@@ -378,6 +385,10 @@ struct Hart {
     Registers regs;
     Csrs csrs;
     bool halted = false;
+
+    bool reserveValid = false;
+    u64 reserveAddr = 0;
+    unsigned reserveSize = 0;
 
     // What the last step() did with the instruction it ran: `trapped` is true
     // when the instruction faulted instead of retiring, and `lastTrap` then

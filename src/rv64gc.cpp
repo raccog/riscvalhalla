@@ -131,6 +131,10 @@ u32 Instr::funct3() const {
     return (raw >> 12) & 7;
 }
 
+u32 Instr::funct5() const {
+    return (raw >> 27) & 0x1f;
+}
+
 u32 Instr::funct7() const {
     return (raw >> 25) & 0x7f;
 }
@@ -394,6 +398,10 @@ void Hart::reset(u64 entry) {
     trapped = false;
     regs.clear();
     csrs.reset();
+
+    reserveValid = false;
+    reserveAddr = 0;
+    reserveSize = 0;
 }
 
 Instr Hart::decode() {
@@ -811,6 +819,58 @@ u64 Hart::execute() {
                 }
                 next_pc = pc + instr.immB();
             }
+            break;
+        default:
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+        }
+        break;
+    case OPCODE_AMO:
+        switch (instr.funct5()) {
+        case AMO_LR:
+            if (instr.rs2() != 0) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            switch (instr.funct3()) {
+            case AMO_FUNCT3_32:
+                reserveSize = 4;
+                reserveValid = true;
+                reserveAddr = regs[instr.rs1()];
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], reserveSize));
+                break;
+            case AMO_FUNCT3_64:
+                reserveSize = 8;
+                reserveValid = true;
+                reserveAddr = regs[instr.rs1()];
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], reserveSize);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_SC:
+            switch (instr.funct3()) {
+            case AMO_FUNCT3_32:
+                if (reserveValid && reserveSize == 4 && reserveAddr == regs[instr.rs1()]) {
+                    memory.write(regs[instr.rs1()], 4, regs[instr.rs2()]);
+                    regs[instr.rd()] = 0;
+                } else {
+                    regs[instr.rd()] = 1;
+                }
+                break;
+            case AMO_FUNCT3_64:
+                if (reserveValid && reserveSize == 8 && reserveAddr == regs[instr.rs1()]) {
+                    memory.write(regs[instr.rs1()], 8, regs[instr.rs2()]);
+                    regs[instr.rd()] = 0;
+                } else {
+                    regs[instr.rd()] = 1;
+                }
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            reserveValid = false;
+            reserveAddr = 0;
+            reserveSize = 0;
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
