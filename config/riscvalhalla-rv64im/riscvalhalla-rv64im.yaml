@@ -8,7 +8,9 @@ description: RV64IM, machine mode only - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
+  - { name: A, version: "= 2.1" }
   - { name: Zalrsc, version: "= 1.0.0" }
+  - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
   - { name: Zicntr, version: "= 2.0" }
   - { name: Zicsr, version: "= 2.0" }
@@ -18,6 +20,13 @@ implemented_extensions:
 params:
   # M params
   MUTABLE_MISA_M: false
+  # A params
+  MUTABLE_MISA_A: false
+  LRSC_FAIL_ON_NON_EXACT_LRSC: false
+  LRSC_FAIL_ON_VA_SYNONYM: false
+  LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
+  LRSC_RESERVATION_STRATEGY: reserve naturally-aligned 64-byte region
+  MISALIGNED_AMO: false
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
   # Sm params
@@ -58,10 +67,6 @@ params:
   MTVEC_BASE_ALIGNMENT_DIRECT: 4
   MTVEC_BASE_ALIGNMENT_VECTORED: 4
   MTVEC_ILLEGAL_WRITE_BEHAVIOR: retain
-  LRSC_FAIL_ON_NON_EXACT_LRSC: false
-  LRSC_FAIL_ON_VA_SYNONYM: false
-  LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
-  LRSC_RESERVATION_STRATEGY: reserve naturally-aligned 64-byte region
   MCOUNTINHIBIT_IMPLEMENTED: true
   COUNTINHIBIT_EN:
     [
