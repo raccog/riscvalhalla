@@ -55,7 +55,7 @@ constexpr u64 TOHOST_PASS = 1;
 // earlier configs built, so name the directories that are wanted rather than
 // taking the lot.
 constexpr const char *ARCH_EXTENSIONS[] = {"I", "M", "Zicsr", "Zmmul", "Zicntr",
-    "Zifencei", "Zalrsc"};
+    "Zifencei", "Zalrsc", "Zaamo"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a

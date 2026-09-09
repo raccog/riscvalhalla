@@ -884,6 +884,140 @@ u64 Hart::execute() {
             reserveAddr = 0;
             reserveSize = 0;
             break;
+        case AMO_ADD:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, regs[instr.rd()] + static_cast<u32>(regs[instr.rs2()]));
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] + regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_SWAP:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rs2()]));
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_AND:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, regs[instr.rd()] & static_cast<u32>(regs[instr.rs2()]));
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] & regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_XOR:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, regs[instr.rd()] ^ static_cast<u32>(regs[instr.rs2()]));
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] ^ regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_OR:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, regs[instr.rd()] | static_cast<u32>(regs[instr.rs2()]));
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] | regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_MAX:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, static_cast<i32>(regs[instr.rd()]) > static_cast<i32>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, static_cast<i64>(regs[instr.rd()]) > static_cast<i64>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_MIN:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, static_cast<i32>(regs[instr.rd()]) < static_cast<i32>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, static_cast<i64>(regs[instr.rd()]) < static_cast<i64>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_MAXU:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rd()]) > static_cast<u32>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] > regs[instr.rs2()]
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case AMO_MINU:
+            switch(instr.funct3()) {
+            case AMO_FUNCT3_32:
+                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], 4));
+                memory.write(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rd()]) < static_cast<u32>(regs[instr.rs2()])
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            case AMO_FUNCT3_64:
+                regs[instr.rd()] = memory.read(regs[instr.rs1()], 8);
+                memory.write(regs[instr.rs1()], 8, regs[instr.rd()] < regs[instr.rs2()]
+                    ? regs[instr.rd()] : regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }

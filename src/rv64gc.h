@@ -111,6 +111,15 @@ constexpr u32 FUNCT6_SRAI = 0b010000;
 
 constexpr u32 AMO_LR = 0b00010;
 constexpr u32 AMO_SC = 0b00011;
+constexpr u32 AMO_SWAP = 0b00001;
+constexpr u32 AMO_ADD = 0b00000;
+constexpr u32 AMO_XOR = 0b00100;
+constexpr u32 AMO_AND = 0b01100;
+constexpr u32 AMO_OR = 0b01000;
+constexpr u32 AMO_MIN = 0b10000;
+constexpr u32 AMO_MAX = 0b10100;
+constexpr u32 AMO_MINU = 0b11000;
+constexpr u32 AMO_MAXU = 0b11100;
 
 constexpr u32 AMO_FUNCT3_32 = 0b010;
 constexpr u32 AMO_FUNCT3_64 = 0b011;
