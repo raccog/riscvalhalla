@@ -832,15 +832,21 @@ u64 Hart::execute() {
             }
             switch (instr.funct3()) {
             case AMO_FUNCT3_32:
+                if (regs[instr.rs1()] % 4 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, regs[instr.rs1()]);
+                }
                 reserveSize = 4;
-                reserveValid = true;
                 reserveAddr = regs[instr.rs1()];
+                reserveValid = true;
                 regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], reserveSize));
                 break;
             case AMO_FUNCT3_64:
+                if (regs[instr.rs1()] % 8 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, regs[instr.rs1()]);
+                }
                 reserveSize = 8;
-                reserveValid = true;
                 reserveAddr = regs[instr.rs1()];
+                reserveValid = true;
                 regs[instr.rd()] = memory.read(regs[instr.rs1()], reserveSize);
                 break;
             default:
@@ -851,6 +857,9 @@ u64 Hart::execute() {
             switch (instr.funct3()) {
             case AMO_FUNCT3_32:
                 if (reserveValid && reserveSize == 4 && reserveAddr == regs[instr.rs1()]) {
+                    if (reserveAddr % reserveSize != 0) {
+                        throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+                    }
                     memory.write(regs[instr.rs1()], 4, regs[instr.rs2()]);
                     regs[instr.rd()] = 0;
                 } else {
@@ -859,6 +868,9 @@ u64 Hart::execute() {
                 break;
             case AMO_FUNCT3_64:
                 if (reserveValid && reserveSize == 8 && reserveAddr == regs[instr.rs1()]) {
+                    if (reserveAddr % reserveSize != 0) {
+                        throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+                    }
                     memory.write(regs[instr.rs1()], 8, regs[instr.rs2()]);
                     regs[instr.rd()] = 0;
                 } else {
