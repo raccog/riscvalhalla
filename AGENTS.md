@@ -1,0 +1,93 @@
+# AGENTS.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with
+code in this repository. It is the single source of truth for agent
+instructions; `CLAUDE.md` only points here, so put changes in this file.
+
+## Commands
+
+```
+make tests                 # build everything and run both ISA suites
+make riscv-tests           # build the Berkeley suite only
+make riscv-arch-test       # generate + build the arch-test suite only
+make clean                 # rm -rf obj_dir
+make lint                  # no RTL yet, prints a placeholder
+```
+
+Run one test, or pass options — make claims anything starting with a dash, so
+options go through `SIM_ARGS`:
+
+```
+make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
+./obj_dir/simulate -v                              # a line per test, not just failures
+./obj_dir/simulate --trace <elf>                   # one line per retired instruction
+./obj_dir/simulate --max-steps N <elf>             # widen the timeout budget
+```
+
+`--trace` disassembly comes from the objdump listing the suites leave beside
+each ELF (`.dump` for riscv-tests, `.objdump` for arch-test); without one the
+column is dropped.
+
+Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
+`config/riscvalhalla-rv64im/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
+and `sail_riscv_sim`. Those live in `~/riscv/bin` and
+`~/riscv/sail/sail-riscv-Mac-arm64/bin` and are pinned into `env.PATH` in the
+gitignored `.claude/settings.local.json`; a `compiler_exe executable not found`
+error is a PATH gap, not a missing toolchain.
+
+Submodules must be initialized first: `git submodule update --init --recursive`.
+
+## Architecture
+
+An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
+
+- `src/rv64gc.{h,cpp}` — the whole hart. `Hart::step()` is the single entry
+  point: it takes a pending interrupt if there is one, otherwise calls
+  `execute()` (which decodes and runs one instruction, returning the next PC)
+  inside a try/catch that turns a thrown `Exception` into a trap. Faults are
+  C++ exceptions all the way down — `Memory::read` throws access faults,
+  `Csrs::read/write` throw illegal-instruction on privilege/implemented checks
+  — so an instruction that faults never reaches its writeback.
+- `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
+  Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
+  rather than writing bare bit patterns.
+- `Csrs` is a flat `u64 regs[4096]` plus a table of `CsrEntry` describing each
+  implemented CSR: reset value, write mask, read mask, and an optional `alias`
+  so a shadow CSR (`sstatus`→`mstatus`, `cycle`→`mcycle`) reads and writes the
+  machine register through a narrower mask instead of holding its own copy.
+  Implementing a CSR means adding an `implement({...})` line in `Csrs::Csrs()`.
+- `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
+  be unconditional at the call site.
+- `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
+  segments. Anything outside a mapped region is an access fault.
+- `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
+  segments, sections, and the entry point.
+- `tests/simulate.cpp` — the testbench that runs both suites. It detects an
+  arch test by the `.text.rvmodel` section, and for those adds the platform the
+  generated tests assume (RAM backing the linker-script holes, a stub 16550
+  UART at `0x10000000`, a CLINT at `0x02000000`) and collects the UART bytes
+  off the retiring store stream to recover the test's own failure text. Both
+  suites report through the HTIF `tohost` word.
+
+## Keeping the arch-test config in step
+
+`riscv-arch-test` generates its tests against the DUT description in
+`config/riscvalhalla-rv64im/`, and the tests probe for exactly what that config
+claims. Claiming an extension the hart lacks fails every test in the preamble;
+dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
+an extension, update all three in the same change:
+
+1. `implemented_extensions` (and any relevant `params`) in
+   `config/riscvalhalla-rv64im/riscvalhalla-rv64im.yaml`
+2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
+3. `ARCH_EXTENSIONS` in `tests/simulate.cpp`
+
+Currently implemented: RV64I, M/Zmmul, Zicsr, Zicntr, Zifencei, Zalrsc, Zaamo —
+machine mode only, `misa.C` hardwired off (so IALIGN is 32 and misaligned jump
+targets trap).
+
+## Style
+
+Comments carry the reasoning, not the mechanics: they say which spec rule
+forces a piece of code, or why a case that looks wrong is right. Match that —
+a comment restating what the line does is noise here.
