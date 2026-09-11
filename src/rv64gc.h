@@ -298,6 +298,8 @@ i64 sext(u64 value) {
     return (static_cast<i64>(value) << shift) >> shift;
 }
 
+enum class Access { Fetch, Load, Store };
+
 struct Exception {
     u64 code;
     u64 val;
@@ -316,8 +318,8 @@ struct MemRegion {
     bool contains(u64 addr) const;
     bool contains(u64 addr, u64 len) const;
     u32 fetch(u64 pc) const;
-    u64 read(u64 addr, u64 len) const;
-    void write(u64 addr, u64 len, u64 value);
+    u64 read(u64 addr, u64 len, Access type) const;
+    void write(u64 addr, u64 len, u64 value, Access type);
 };
 
 struct Memory {
@@ -326,8 +328,8 @@ struct Memory {
     Memory();
 
     u32 fetch(u64 pc) const;
-    u64 read(u64 addr, u64 len) const;
-    void write(u64 addr, u64 len, u64 value);
+    u64 read(u64 addr, u64 len, Access type) const;
+    void write(u64 addr, u64 len, u64 value, Access type);
     void addRegion(u64 base, u64 size);
     void addRegion(MemRegion region);
     void loadElf(const Elf &elf);
@@ -395,6 +397,7 @@ struct CsrEntry {
     u64 readMask;
     u16 addr;
     std::optional<u16> alias = std::nullopt;
+    u64 (*legalize)(u64 old, u64 written) = nullptr;
 };
 
 struct Csrs {
@@ -450,6 +453,14 @@ struct Hart {
 
     Instr decode();
     u64 execute();
+
+    u64 translate(u64 vaddr, Access type);
+
+    // The AMOs read through their store's access type: an AMO reports a
+    // store/AMO fault for both halves of its read-modify-write.
+    u64 load(u64 vaddr, u64 len, Access type = Access::Load);
+    void store(u64 vaddr, u64 len, u64 value);
+    u32 fetchInstr(u64 vaddr);
 
     std::optional<u64> pendingInterrupt();
     void trapEntry(const Exception &e);

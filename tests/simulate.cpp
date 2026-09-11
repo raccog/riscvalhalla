@@ -387,7 +387,7 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         }
         u64 tohost = 0;
         try {
-            tohost = hart.memory.read(tohostAddr, 8);
+            tohost = hart.memory.read(tohostAddr, 8, Access::Load);
         } catch (const Exception &) {
             result.detail = "tohost at " + hex(tohostAddr) + " is not mapped";
             return result;

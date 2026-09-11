@@ -34,9 +34,16 @@ u32 MemRegion::fetch(u64 pc) const {
     return instr;
 }
 
-u64 MemRegion::read(u64 addr, u64 len) const {
+u64 MemRegion::read(u64 addr, u64 len, Access type) const {
     if (!contains(addr, len)) {
-        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+        switch (type) {
+        case Access::Load:
+            throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+        case Access::Fetch:
+            throw Exception(EXCEPTION_INSTR_ACCESS, addr);
+        case Access::Store:
+            throw Exception(EXCEPTION_STORE_ACCESS, addr);
+        }
     }
     u64 value = 0;
     for (u64 i = 0; i < len; ++i) {
@@ -45,9 +52,16 @@ u64 MemRegion::read(u64 addr, u64 len) const {
     return value;
 }
 
-void MemRegion::write(u64 addr, u64 len, u64 value) {
+void MemRegion::write(u64 addr, u64 len, u64 value, Access type) {
     if (!contains(addr, len)) {
-        throw Exception(EXCEPTION_STORE_ACCESS, addr);
+        switch (type) {
+        case Access::Load:
+            throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+        case Access::Fetch:
+            throw Exception(EXCEPTION_INSTR_ACCESS, addr);
+        case Access::Store:
+            throw Exception(EXCEPTION_STORE_ACCESS, addr);
+        }
     }
     for (u64 i = 0; i < len; ++i) {
         data[addr - base + i] = static_cast<u8>(value >> (8 * i));
@@ -67,23 +81,37 @@ u32 Memory::fetch(u64 pc) const {
     throw Exception(EXCEPTION_INSTR_ACCESS, pc);
 }
 
-u64 Memory::read(u64 addr, u64 len) const {
+u64 Memory::read(u64 addr, u64 len, Access type) const {
     for (const auto &[regionBase, region] : regions) {
         if (region.contains(addr)) {
-            return region.read(addr, len);
+            return region.read(addr, len, type);
         }
     }
-    throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+    switch (type) {
+    case Access::Load:
+        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+    case Access::Fetch:
+        throw Exception(EXCEPTION_INSTR_ACCESS, addr);
+    case Access::Store:
+        throw Exception(EXCEPTION_STORE_ACCESS, addr);
+    }
 }
 
-void Memory::write(u64 addr, u64 len, u64 value) {
+void Memory::write(u64 addr, u64 len, u64 value, Access type) {
     for (auto &[regionBase, region] : regions) {
         if (region.contains(addr)) {
-            region.write(addr, len, value);
+            region.write(addr, len, value, type);
             return;
         }
     }
-    throw Exception(EXCEPTION_STORE_ACCESS, addr);
+    switch (type) {
+    case Access::Load:
+        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+    case Access::Fetch:
+        throw Exception(EXCEPTION_INSTR_ACCESS, addr);
+    case Access::Store:
+        throw Exception(EXCEPTION_STORE_ACCESS, addr);
+    }
 }
 
 Exception::Exception(u64 _code, u64 _val, bool _interrupt) : code{_code}, val(_val), interrupt{_interrupt} {}
@@ -232,7 +260,7 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, SIREG5});
     implement({0, ~0ull, ~0ull, SIREG6});
     // Supervisor Protection and Translation
-    implement({0, ~0ull, ~0ull, SATP});
+    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP});
     // Supervisor Timer Compare
     implement({0, ~0ull, ~0ull, STIMECMP});
     // Debug/Trace Registers
@@ -415,7 +443,7 @@ void Hart::reset(u64 entry) {
 }
 
 Instr Hart::decode() {
-    u32 raw = memory.fetch(pc);
+    u32 raw = fetchInstr(pc);
     return Instr{raw};
 }
 
@@ -451,25 +479,25 @@ u64 Hart::execute() {
     case OPCODE_LOAD:
         switch (instr.funct3()) {
         case FUNCT3_LB:
-            regs[instr.rd()] = sext<8>(memory.read(regs[instr.rs1()] + instr.immI(), 1));
+            regs[instr.rd()] = sext<8>(load(regs[instr.rs1()] + instr.immI(), 1));
             break;
         case FUNCT3_LH:
-            regs[instr.rd()] = sext<16>(memory.read(regs[instr.rs1()] + instr.immI(), 2));
+            regs[instr.rd()] = sext<16>(load(regs[instr.rs1()] + instr.immI(), 2));
             break;
         case FUNCT3_LW:
-            regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()] + instr.immI(), 4));
+            regs[instr.rd()] = sext<32>(load(regs[instr.rs1()] + instr.immI(), 4));
             break;
         case FUNCT3_LD:
-            regs[instr.rd()] = memory.read(regs[instr.rs1()] + instr.immI(), 8);
+            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 8);
             break;
         case FUNCT3_LBU:
-            regs[instr.rd()] = memory.read(regs[instr.rs1()] + instr.immI(), 1);
+            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 1);
             break;
         case FUNCT3_LHU:
-            regs[instr.rd()] = memory.read(regs[instr.rs1()] + instr.immI(), 2);
+            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 2);
             break;
         case FUNCT3_LWU:
-            regs[instr.rd()] = memory.read(regs[instr.rs1()] + instr.immI(), 4);
+            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 4);
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -478,17 +506,17 @@ u64 Hart::execute() {
     case OPCODE_STORE:
         switch (instr.funct3()) {
         case FUNCT3_SB:
-            memory.write(regs[instr.rs1()] + instr.immS(), 1, regs[instr.rs2()] & 0xff);
+            store(regs[instr.rs1()] + instr.immS(), 1, regs[instr.rs2()] & 0xff);
             break;
         case FUNCT3_SH:
-            memory.write(regs[instr.rs1()] + instr.immS(), 2, regs[instr.rs2()] & 0xffff);
+            store(regs[instr.rs1()] + instr.immS(), 2, regs[instr.rs2()] & 0xffff);
             break;
         case FUNCT3_SW:
-            memory.write(regs[instr.rs1()] + instr.immS(), 4, 
+            store(regs[instr.rs1()] + instr.immS(), 4, 
                     regs[instr.rs2()] & 0xffffffff);
             break;
         case FUNCT3_SD:
-            memory.write(regs[instr.rs1()] + instr.immS(), 8, regs[instr.rs2()]);
+            store(regs[instr.rs1()] + instr.immS(), 8, regs[instr.rs2()]);
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1017,6 +1045,18 @@ u64 Hart::execute() {
         }
         break;
     case OPCODE_AMO:
+        // MISALIGNED_AMO is false, so a read-modify-write AMO traps rather
+        // than splitting the access, and LRSC_MISALIGNED_BEHAVIOR makes SC
+        // trap whether or not its reservation is still live. LR is excluded:
+        // it reports a load-misaligned cause, and it has to reject its
+        // reserved rs2!=0 encoding first, since an illegal instruction
+        // outranks an address-misaligned one.
+        if (instr.funct5() != FUNCT5_LR) {
+            if ((instr.funct3() == FUNCT3_AMO_32 && regs[instr.rs1()] % 4 != 0)
+                    || (instr.funct3() == FUNCT3_AMO_64 && regs[instr.rs1()] % 8 != 0)) {
+                throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+            }
+        }
         switch (instr.funct5()) {
         case FUNCT5_LR:
             if (instr.rs2() != 0) {
@@ -1030,7 +1070,7 @@ u64 Hart::execute() {
                 reserveSize = 4;
                 reserveAddr = regs[instr.rs1()];
                 reserveValid = true;
-                regs[instr.rd()] = sext<32>(memory.read(regs[instr.rs1()], reserveSize));
+                regs[instr.rd()] = sext<32>(load(regs[instr.rs1()], reserveSize));
                 break;
             case FUNCT3_AMO_64:
                 if (regs[instr.rs1()] % 8 != 0) {
@@ -1039,7 +1079,7 @@ u64 Hart::execute() {
                 reserveSize = 8;
                 reserveAddr = regs[instr.rs1()];
                 reserveValid = true;
-                regs[instr.rd()] = memory.read(regs[instr.rs1()], reserveSize);
+                regs[instr.rd()] = load(regs[instr.rs1()], reserveSize);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1052,7 +1092,7 @@ u64 Hart::execute() {
                     if (reserveAddr % reserveSize != 0) {
                         throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
                     }
-                    memory.write(regs[instr.rs1()], 4, regs[instr.rs2()]);
+                    store(regs[instr.rs1()], 4, regs[instr.rs2()]);
                     regs[instr.rd()] = 0;
                 } else {
                     regs[instr.rd()] = 1;
@@ -1063,7 +1103,7 @@ u64 Hart::execute() {
                     if (reserveAddr % reserveSize != 0) {
                         throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
                     }
-                    memory.write(regs[instr.rs1()], 8, regs[instr.rs2()]);
+                    store(regs[instr.rs1()], 8, regs[instr.rs2()]);
                     regs[instr.rd()] = 0;
                 } else {
                     regs[instr.rd()] = 1;
@@ -1079,14 +1119,14 @@ u64 Hart::execute() {
         case FUNCT5_ADD:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, tmp + static_cast<u32>(regs[instr.rs2()]));
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, tmp + static_cast<u32>(regs[instr.rs2()]));
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp + regs[instr.rs2()]);
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp + regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
@@ -1097,14 +1137,14 @@ u64 Hart::execute() {
         case FUNCT5_SWAP:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rs2()]));
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rs2()]));
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, regs[instr.rs2()]);
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
@@ -1115,14 +1155,14 @@ u64 Hart::execute() {
         case FUNCT5_AND:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, tmp & static_cast<u32>(regs[instr.rs2()]));
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, tmp & static_cast<u32>(regs[instr.rs2()]));
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp & regs[instr.rs2()]);
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp & regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
@@ -1133,14 +1173,14 @@ u64 Hart::execute() {
         case FUNCT5_XOR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, tmp ^ static_cast<u32>(regs[instr.rs2()]));
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, tmp ^ static_cast<u32>(regs[instr.rs2()]));
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp ^ regs[instr.rs2()]);
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp ^ regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
@@ -1151,14 +1191,14 @@ u64 Hart::execute() {
         case FUNCT5_OR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, tmp | static_cast<u32>(regs[instr.rs2()]));
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, tmp | static_cast<u32>(regs[instr.rs2()]));
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp | regs[instr.rs2()]);
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp | regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
@@ -1169,15 +1209,15 @@ u64 Hart::execute() {
         case FUNCT5_MAX:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, static_cast<i32>(tmp) > static_cast<i32>(regs[instr.rs2()])
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, static_cast<i32>(tmp) > static_cast<i32>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, static_cast<i64>(tmp) > static_cast<i64>(regs[instr.rs2()])
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, static_cast<i64>(tmp) > static_cast<i64>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
@@ -1189,15 +1229,15 @@ u64 Hart::execute() {
         case FUNCT5_MIN:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, static_cast<i32>(tmp) < static_cast<i32>(regs[instr.rs2()])
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, static_cast<i32>(tmp) < static_cast<i32>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, static_cast<i64>(tmp) < static_cast<i64>(regs[instr.rs2()])
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, static_cast<i64>(tmp) < static_cast<i64>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
@@ -1209,15 +1249,15 @@ u64 Hart::execute() {
         case FUNCT5_MAXU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, static_cast<u32>(tmp) > static_cast<u32>(regs[instr.rs2()])
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, static_cast<u32>(tmp) > static_cast<u32>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp > regs[instr.rs2()]
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp > regs[instr.rs2()]
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
@@ -1229,15 +1269,15 @@ u64 Hart::execute() {
         case FUNCT5_MINU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(memory.read(regs[instr.rs1()], 4));
-                memory.write(regs[instr.rs1()], 4, static_cast<u32>(tmp) < static_cast<u32>(regs[instr.rs2()])
+                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
+                store(regs[instr.rs1()], 4, static_cast<u32>(tmp) < static_cast<u32>(regs[instr.rs2()])
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = memory.read(regs[instr.rs1()], 8);
-                memory.write(regs[instr.rs1()], 8, tmp < regs[instr.rs2()]
+                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
+                store(regs[instr.rs1()], 8, tmp < regs[instr.rs2()]
                     ? tmp : regs[instr.rs2()]);
                 regs[instr.rd()] = tmp;
                 break;
@@ -1375,6 +1415,22 @@ u64 Hart::execute() {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
     }
     return next_pc;
+}
+
+u64 Hart::translate(u64 vaddr, Access type) {
+    return vaddr;
+}
+
+u64 Hart::load(u64 vaddr, u64 len, Access type) {
+    return memory.read(translate(vaddr, type), len, type);
+}
+
+void Hart::store(u64 vaddr, u64 len, u64 value) {
+    memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+}
+
+u32 Hart::fetchInstr(u64 vaddr) {
+    return memory.fetch(translate(vaddr, Access::Fetch));
 }
 
 static u64 trapVector(u64 tvec, u64 code, bool interrupt) {
