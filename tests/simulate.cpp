@@ -51,7 +51,7 @@ constexpr u64 TOHOST_PASS = 1;
 
 // riscv-arch-test keeps one directory of ELFs per extension.
 constexpr const char *ARCH_EXTENSIONS[] = {"I", "M", "Zicsr", "Zmmul", "Zicntr",
-    "Zifencei", "Zalrsc", "Zaamo", "Zba"};
+    "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a
