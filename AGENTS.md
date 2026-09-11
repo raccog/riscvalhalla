@@ -45,21 +45,34 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   point: it takes a pending interrupt if there is one, otherwise calls
   `execute()` (which decodes and runs one instruction, returning the next PC)
   inside a try/catch that turns a thrown `Exception` into a trap. Faults are
-  C++ exceptions all the way down — `Memory::read` throws access faults,
+  C++ exceptions all the way down — a memory access throws an access fault,
   `Csrs::read/write` throw illegal-instruction on privilege/implemented checks
   — so an instruction that faults never reaches its writeback.
+- Every memory access an instruction makes goes through `Hart::load`,
+  `Hart::store` or `Hart::fetchInstr`; nothing in `execute()` touches
+  `memory` directly, which is what leaves a single place for address
+  translation to sit. Each carries an `Access` (Fetch/Load/Store) down to
+  `Memory` so a miss names the right cause, and the AMOs read with
+  `Access::Store`, since an AMO reports a store/AMO fault for both halves of
+  its read-modify-write. `Hart::translate` is the hook and is still the
+  identity: `satp` accepts Sv39, but no page-table walk exists yet.
 - `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
   Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
   rather than writing bare bit patterns.
 - `Csrs` is a flat `u64 regs[4096]` plus a table of `CsrEntry` describing each
-  implemented CSR: reset value, write mask, read mask, and an optional `alias`
+  implemented CSR: reset value, write mask, read mask, an optional `alias`
   so a shadow CSR (`sstatus`→`mstatus`, `cycle`→`mcycle`) reads and writes the
-  machine register through a narrower mask instead of holding its own copy.
+  machine register through a narrower mask instead of holding its own copy,
+  and an optional `legalize` for a WARL field no mask can express. A legalizer
+  sees the raw written value and the register it would replace, so returning
+  that register drops the write whole — which is how `satp` rejects a MODE it
+  does not implement instead of coercing it to one it does.
   Implementing a CSR means adding an `implement({...})` line in `Csrs::Csrs()`.
 - `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
   be unconditional at the call site.
 - `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
-  segments. Anything outside a mapped region is an access fault.
+  segments. Anything outside a mapped region is an access fault, of whichever
+  kind the `Access` it was handed names.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
 - `tests/simulate.cpp` — the testbench that runs both suites. It detects an
@@ -82,9 +95,12 @@ an extension, update all three in the same change:
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ARCH_EXTENSIONS` in `tests/simulate.cpp`
 
-Currently implemented: RV64I, M/Zmmul, Zicsr, Zicntr, Zifencei, Zalrsc, Zaamo —
-machine mode only, `misa.C` hardwired off (so IALIGN is 32 and misaligned jump
-targets trap).
+Currently implemented: RV64I, M/Zmmul, Zicsr, Zicntr, Zifencei, Zalrsc, Zaamo,
+Zba, Zbb — machine mode only, `misa.C` hardwired off (so IALIGN is 32 and
+misaligned jump targets trap). S-mode traps and delegation are wired up and
+`satp` is legal, but the config claims `Sm` only: nothing should claim `Ss`
+until address translation actually works, or every arch test fails its
+preamble.
 
 ## Style
 
