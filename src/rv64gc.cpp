@@ -218,6 +218,18 @@ void Registers::clear() {
     std::fill(std::begin(regs), std::end(regs), 0);
 }
 
+// satp.MODE is WARL, and the spec makes an unsupported mode reject the write
+// whole -- no field of satp changes -- rather than coercing MODE to something
+// legal. Software probes for Sv39 by writing it and reading satp back, so
+// coercing here would tell it translation is on when it is not.
+static u64 legalizeSatp(u64 old, u64 written) {
+    u64 mode = written >> SATP_MODE_SHIFT;
+    if (mode != SATP_MODE_BARE && mode != SATP_MODE_SV39) {
+        return old;
+    }
+    return written;
+}
+
 Csrs::Csrs() {
     // Unprivileged Entropy Source Extension
     // There is no entropy source behind seed, so it reports OPST=DEAD rather
@@ -260,7 +272,9 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, SIREG5});
     implement({0, ~0ull, ~0ull, SIREG6});
     // Supervisor Protection and Translation
-    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP});
+    // ASID is hardwired to 0 (ASIDLEN=0): there is no TLB for an ASID to tag,
+    // so only MODE and PPN are writable.
+    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, legalizeSatp});
     // Supervisor Timer Compare
     implement({0, ~0ull, ~0ull, STIMECMP});
     // Debug/Trace Registers
@@ -398,7 +412,12 @@ void Csrs::write(unsigned addr, u64 value) {
     }
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
-    regs[addr] = (value & entry.writeMask) | (regs[addr] & ~entry.writeMask);
+    u64 old = regs[addr];
+    // A legalizer sees the raw written value and the register it is replacing,
+    // so a WARL field whose illegal values reject the whole write can return
+    // `old` unchanged. The write mask still applies to whatever it returns.
+    if (entry.legalize) value = entry.legalize(old, value);
+    regs[addr] = (value & entry.writeMask) | (old & ~entry.writeMask);
     if (addr == MINSTRET) instretWritten = true;
 }
 

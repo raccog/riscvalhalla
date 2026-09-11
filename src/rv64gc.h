@@ -186,6 +186,12 @@ constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
 constexpr u64 PRIV_M = 0b11;
 
+// satp.MODE. Only Bare and Sv39 are supported; Sv48 and Sv57 are not, and
+// writing either of them leaves satp untouched.
+constexpr u64 SATP_MODE_SHIFT = 60;
+constexpr u64 SATP_MODE_BARE = 0;
+constexpr u64 SATP_MODE_SV39 = 8;
+
 // Unprivileged Entropy Source Extension CSR
 constexpr unsigned SEED = 0x015;
 // Unprivileged Counter/Timers
