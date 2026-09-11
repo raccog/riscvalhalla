@@ -45,17 +45,28 @@ constexpr u32 OPCODE_JALR = 0b1100111;
 constexpr u32 OPCODE_JAL = 0b1101111;
 constexpr u32 OPCODE_SYSTEM = 0b1110011;
 
+constexpr u32 FUNCT12_CLZ = 0x600;
+constexpr u32 FUNCT12_CTZ = 0x601;
+constexpr u32 FUNCT12_CPOP = 0x602;
+constexpr u32 FUNCT12_SEXT_B = 0x604;
+constexpr u32 FUNCT12_SEXT_H = 0x605;
+constexpr u32 FUNCT12_ORC_B = 0x287;
+constexpr u32 FUNCT12_REV8 = 0x6b8;
+
 constexpr u32 FUNCT7_OP = 0b0000000;
 constexpr u32 FUNCT7_MULDIV = 0b0000001;
 constexpr u32 FUNCT7_ADD_UW = 0b0000100;
+constexpr u32 FUNCT7_MIN_MAX = 0b0000101;
 constexpr u32 FUNCT7_SHADD = 0b0010000;
 constexpr u32 FUNCT7_OP_ALT = 0b0100000;
-
 constexpr u32 FUNCT7_SRLI = 0b0000000;
 constexpr u32 FUNCT7_SRAI = 0b0100000;
+constexpr u32 FUNCT7_ROTATE = 0b0110000;
 
+constexpr u32 FUNCT6_SLLI = 0b000000;
 constexpr u32 FUNCT6_SRLI = 0b000000;
 constexpr u32 FUNCT6_SRAI = 0b010000;
+constexpr u32 FUNCT6_RORI = 0b011000;
 constexpr u32 FUNCT6_SLLI_UW = 0b000010;
 constexpr u32 FUNCT6_SLLIW = 0b000000;
 
@@ -95,7 +106,20 @@ constexpr u32 FUNCT3_SRA = 0b101;
 constexpr u32 FUNCT3_OR = 0b110;
 constexpr u32 FUNCT3_AND = 0b111;
 
+constexpr u32 FUNCT3_MIN = 0b100;
+constexpr u32 FUNCT3_MINU = 0b101;
+constexpr u32 FUNCT3_MAX = 0b110;
+constexpr u32 FUNCT3_MAXU = 0b111;
+
+constexpr u32 FUNCT3_ANDN = 0b111;
+constexpr u32 FUNCT3_ORN = 0b110;
+constexpr u32 FUNCT3_XNOR = 0b100;
+
+constexpr u32 FUNCT3_ROL = 0b001;
+constexpr u32 FUNCT3_ROR = 0b101;
+
 constexpr u32 FUNCT3_ADD_UW = 0b000;
+constexpr u32 FUNCT3_ZEXT_H = 0b100;
 constexpr u32 FUNCT3_SH1ADD = 0b010;
 constexpr u32 FUNCT3_SH2ADD = 0b100;
 constexpr u32 FUNCT3_SH3ADD = 0b110;

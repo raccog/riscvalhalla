@@ -1,5 +1,7 @@
 #include "rv64gc.h"
 
+#include <bit>
+
 MemRegion::MemRegion(u64 _base, u64 _size) : base{_base}, size{_size} {
     data.resize(size, 0);
 }
@@ -534,6 +536,15 @@ u64 Hart::execute() {
                 regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) 
                     >> regs[instr.rs2()];
                 break;
+            case FUNCT3_ANDN:
+                regs[instr.rd()] = regs[instr.rs1()] & ~regs[instr.rs2()];
+                break;
+            case FUNCT3_ORN:
+                regs[instr.rd()] = regs[instr.rs1()] | ~regs[instr.rs2()];
+                break;
+            case FUNCT3_XNOR:
+                regs[instr.rd()] = ~(regs[instr.rs1()] ^ regs[instr.rs2()]);
+                break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
@@ -623,6 +634,44 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
             break;
+        case FUNCT7_MIN_MAX:
+            switch (instr.funct3()) {
+            case FUNCT3_MAX:
+                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) > static_cast<i64>(regs[instr.rs2()])
+                    ? regs[instr.rs1()] : regs[instr.rs2()];
+                break;
+            case FUNCT3_MAXU:
+                regs[instr.rd()] = regs[instr.rs1()] > regs[instr.rs2()] ? regs[instr.rs1()] : regs[instr.rs2()];
+                break;
+            case FUNCT3_MIN:
+                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) < static_cast<i64>(regs[instr.rs2()])
+                    ? regs[instr.rs1()] : regs[instr.rs2()];
+                break;
+            case FUNCT3_MINU:
+                regs[instr.rd()] = regs[instr.rs1()] < regs[instr.rs2()] ? regs[instr.rs1()] : regs[instr.rs2()];
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case FUNCT7_ROTATE:
+            switch (instr.funct3()) {
+            case FUNCT3_ROL: {
+                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u64 rs1 = regs[instr.rs1()];
+                regs[instr.rd()] = (rs1 << shamt) | (rs1 >> (64 - shamt));
+                break;
+            }
+            case FUNCT3_ROR: {
+                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u64 rs1 = regs[instr.rs1()];
+                regs[instr.rd()] = (rs1 >> shamt) | (rs1 << (64 - shamt));
+                break;
+            }
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
@@ -650,30 +699,73 @@ u64 Hart::execute() {
                     < static_cast<u64>(instr.immI())) ? 1 : 0;
             break;
         case FUNCT3_SLLI: {
-            u64 shift = instr.immI() & 0x3f;
-            if (shift >= 64) {
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            switch (instr.funct6()) {
+            case FUNCT6_SLLI: {
+                u64 shift = instr.shamt();
+                regs[instr.rd()] = regs[instr.rs1()] << shift;
+                break;
             }
-            regs[instr.rd()] = regs[instr.rs1()] << shift;
+            default:
+                switch (instr.func12()) {
+                case FUNCT12_CLZ:
+                    regs[instr.rd()] = std::countl_zero(regs[instr.rs1()]);
+                    break;
+                case FUNCT12_CTZ:
+                    regs[instr.rd()] = std::countr_zero(regs[instr.rs1()]);
+                    break;
+                case FUNCT12_CPOP:
+                    regs[instr.rd()] = std::popcount(regs[instr.rs1()]);
+                    break;
+                case FUNCT12_SEXT_B:
+                    regs[instr.rd()] = sext<8>(regs[instr.rs1()] & 0xff);
+                    break;
+                case FUNCT12_SEXT_H:
+                    regs[instr.rd()] = sext<16>(regs[instr.rs1()] & 0xffff);
+                    break;
+                default:
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                break;
+            }
             break;
         }
-        case FUNCT3_SRLI_SRAI: {
-            u64 shift = instr.immI() & 0x3f;
-            if (shift >= 64) {
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
-            }
-            switch (instr.immI() >> 6) {
+        case FUNCT3_SRLI_SRAI:
+            switch (instr.funct6()) {
             case FUNCT6_SRLI:
-                regs[instr.rd()] = regs[instr.rs1()] >> shift;
+                regs[instr.rd()] = regs[instr.rs1()] >> instr.shamt();
                 break;
             case FUNCT6_SRAI:
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) >> shift;
+                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) >> instr.shamt();
+                break;
+            case FUNCT6_RORI:
+                regs[instr.rd()] = (regs[instr.rs1()] >> instr.shamt()) | (regs[instr.rs1()] << (64 - instr.shamt()));
                 break;
             default:
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                switch (instr.func12()) {
+                case FUNCT12_ORC_B: {
+                    u64 result = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        if ((regs[instr.rs1()] >> (i * 8)) & 0xff) {
+                            result |= 0xffull << (i * 8);
+                        }
+                    }
+                    regs[instr.rd()] = result;
+                    break;
+                }
+                case FUNCT12_REV8: {
+                    u64 result = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        result |= ((regs[instr.rs1()] >> (i * 8)) & 0xff) << ((7 - i) * 8);
+                    }
+                    regs[instr.rd()] = result;
+                    break;
+                }
+                default:
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                break;
             }
             break;
-        }
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
@@ -686,13 +778,29 @@ u64 Hart::execute() {
         case FUNCT3_SLLI:
             switch (instr.funct6()) {
             case FUNCT6_SLLIW:
+                if (instr.shamt() >= 32) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
                 regs[instr.rd()] = sext<32>(regs[instr.rs1()] << instr.immI());
                 break;
             case FUNCT6_SLLI_UW:
                 regs[instr.rd()] = static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << instr.shamt();
                 break;
             default:
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                switch (instr.func12()) {
+                case FUNCT12_CLZ:
+                    regs[instr.rd()] = std::countl_zero(static_cast<u32>(regs[instr.rs1()]));
+                    break;
+                case FUNCT12_CTZ:
+                    regs[instr.rd()] = std::countr_zero(static_cast<u32>(regs[instr.rs1()]));
+                    break;
+                case FUNCT12_CPOP:
+                    regs[instr.rd()] = std::popcount(static_cast<u32>(regs[instr.rs1()]));
+                    break;
+                default:
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                break;
             }
             break;
         case FUNCT3_SRLIW_SRAIW:
@@ -704,6 +812,13 @@ u64 Hart::execute() {
             case FUNCT7_SRAI:
                 regs[instr.rd()] = sext<32>(static_cast<i32>(regs[instr.rs1()])
                        >> instr.immI());
+                break;
+            case FUNCT7_ROTATE:
+                if (instr.shamt() > 31) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                regs[instr.rd()] = sext<32>((static_cast<u32>(regs[instr.rs1()]) >> instr.shamt())
+                    | (static_cast<u32>(regs[instr.rs1()]) << (32 - instr.shamt())));
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -749,6 +864,12 @@ u64 Hart::execute() {
             switch (instr.funct3()) {
             case FUNCT3_ADD_UW:
                 regs[instr.rd()] = static_cast<u32>(regs[instr.rs1()]) + regs[instr.rs2()];
+                break;
+            case FUNCT3_ZEXT_H:
+                if (instr.rs2() != 0) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                regs[instr.rd()] = static_cast<u16>(regs[instr.rs1()]);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -816,6 +937,24 @@ u64 Hart::execute() {
                 }
                 regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()]) % static_cast<u32>(regs[instr.rs2()]));
                 break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case FUNCT7_ROTATE:
+            switch (instr.funct3()) {
+            case FUNCT3_ROL: {
+                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u32 rs1 = static_cast<u32>(regs[instr.rs1()]);
+                regs[instr.rd()] = sext<32>((rs1 << shamt) | (rs1 >> (32 - shamt)));
+                break;
+            }
+            case FUNCT3_ROR: {
+                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u32 rs1 = static_cast<u32>(regs[instr.rs1()]);
+                regs[instr.rd()] = sext<32>((rs1 >> shamt) | (rs1 << (32 - shamt)));
+                break;
+            }
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
