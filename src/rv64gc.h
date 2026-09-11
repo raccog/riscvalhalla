@@ -45,70 +45,11 @@ constexpr u32 OPCODE_JALR = 0b1100111;
 constexpr u32 OPCODE_JAL = 0b1101111;
 constexpr u32 OPCODE_SYSTEM = 0b1110011;
 
-constexpr u32 LOAD_BYTE = 0b000;
-constexpr u32 LOAD_HALF = 0b001;
-constexpr u32 LOAD_WORD = 0b010;
-constexpr u32 LOAD_DOUBLE = 0b011;
-constexpr u32 LOAD_BYTE_UNSIGNED = 0b100;
-constexpr u32 LOAD_HALF_UNSIGNED = 0b101;
-constexpr u32 LOAD_WORD_UNSIGNED = 0b110;
-
-constexpr u32 STORE_BYTE = 0b000;
-constexpr u32 STORE_HALF = 0b001;
-constexpr u32 STORE_WORD = 0b010;
-constexpr u32 STORE_DOUBLE = 0b011;
-
-constexpr u32 OP_ADD_SUB = 0b000;
-constexpr u32 OP_SLL = 0b001;
-constexpr u32 OP_SLT = 0b010;
-constexpr u32 OP_SLTU = 0b011;
-constexpr u32 OP_XOR = 0b100;
-constexpr u32 OP_SRL_SRA = 0b101;
-constexpr u32 OP_OR = 0b110;
-constexpr u32 OP_AND = 0b111;
-
 constexpr u32 FUNCT7_OP = 0b0000000;
-constexpr u32 FUNCT7_OP_ALT = 0b0100000;
 constexpr u32 FUNCT7_MULDIV = 0b0000001;
 constexpr u32 FUNCT7_ADD_UW = 0b0000100;
 constexpr u32 FUNCT7_SHADD = 0b0010000;
-
-constexpr u32 SHADD_ADD_UW = 0b000;
-constexpr u32 SHADD_SH1ADD = 0b010;
-constexpr u32 SHADD_SH2ADD = 0b100;
-constexpr u32 SHADD_SH3ADD = 0b110;
-
-constexpr u32 MULDIV_MUL = 0b000;
-constexpr u32 MULDIV_MULH = 0b001;
-constexpr u32 MULDIV_MULHU = 0b011;
-constexpr u32 MULDIV_MULHSU = 0b010;
-constexpr u32 MULDIV_DIV = 0b100;
-constexpr u32 MULDIV_DIVU = 0b101;
-constexpr u32 MULDIV_REM = 0b110;
-constexpr u32 MULDIV_REMU = 0b111;
-
-constexpr u32 MULDIV_MULW = 0b000;
-constexpr u32 MULDIV_DIVW = 0b100;
-constexpr u32 MULDIV_DIVUW = 0b101;
-constexpr u32 MULDIV_REMW = 0b110;
-constexpr u32 MULDIV_REMUW = 0b111;
-
-constexpr u32 OP_IMM_ADDI = 0b000;
-constexpr u32 OP_IMM_SLTI = 0b010;
-constexpr u32 OP_IMM_SLTIU = 0b011;
-constexpr u32 OP_IMM_XORI = 0b100;
-constexpr u32 OP_IMM_ORI = 0b110;
-constexpr u32 OP_IMM_ANDI = 0b111;
-constexpr u32 OP_IMM_SLLI = 0b001;
-constexpr u32 OP_IMM_SRLI_SRAI = 0b101;
-
-constexpr u32 OP_IMM_32_ADDIW = 0b000;
-constexpr u32 OP_IMM_32_SLLI = 0b001;
-constexpr u32 OP_IMM_32_SRLIW_SRAIW = 0b101;
-
-constexpr u32 OP_32_ADDW_SUBW = 0b000;
-constexpr u32 OP_32_SLLW = 0b001;
-constexpr u32 OP_32_SRLW_SRAW = 0b101;
+constexpr u32 FUNCT7_OP_ALT = 0b0100000;
 
 constexpr u32 FUNCT7_SRLI = 0b0000000;
 constexpr u32 FUNCT7_SRAI = 0b0100000;
@@ -118,42 +59,104 @@ constexpr u32 FUNCT6_SRAI = 0b010000;
 constexpr u32 FUNCT6_SLLI_UW = 0b000010;
 constexpr u32 FUNCT6_SLLIW = 0b000000;
 
-constexpr u32 AMO_LR = 0b00010;
-constexpr u32 AMO_SC = 0b00011;
-constexpr u32 AMO_SWAP = 0b00001;
-constexpr u32 AMO_ADD = 0b00000;
-constexpr u32 AMO_XOR = 0b00100;
-constexpr u32 AMO_AND = 0b01100;
-constexpr u32 AMO_OR = 0b01000;
-constexpr u32 AMO_MIN = 0b10000;
-constexpr u32 AMO_MAX = 0b10100;
-constexpr u32 AMO_MINU = 0b11000;
-constexpr u32 AMO_MAXU = 0b11100;
+constexpr u32 FUNCT5_LR = 0b00010;
+constexpr u32 FUNCT5_SC = 0b00011;
+constexpr u32 FUNCT5_SWAP = 0b00001;
+constexpr u32 FUNCT5_ADD = 0b00000;
+constexpr u32 FUNCT5_XOR = 0b00100;
+constexpr u32 FUNCT5_AND = 0b01100;
+constexpr u32 FUNCT5_OR = 0b01000;
+constexpr u32 FUNCT5_MIN = 0b10000;
+constexpr u32 FUNCT5_MAX = 0b10100;
+constexpr u32 FUNCT5_MINU = 0b11000;
+constexpr u32 FUNCT5_MAXU = 0b11100;
 
-constexpr u32 AMO_FUNCT3_32 = 0b010;
-constexpr u32 AMO_FUNCT3_64 = 0b011;
+constexpr u32 FUNCT3_LB = 0b000;
+constexpr u32 FUNCT3_LH = 0b001;
+constexpr u32 FUNCT3_LW = 0b010;
+constexpr u32 FUNCT3_LD = 0b011;
+constexpr u32 FUNCT3_LBU = 0b100;
+constexpr u32 FUNCT3_LHU = 0b101;
+constexpr u32 FUNCT3_LWU = 0b110;
 
-constexpr u32 BRANCH_BEQ = 0b000;
-constexpr u32 BRANCH_BNE = 0b001;
-constexpr u32 BRANCH_BLT = 0b100;
-constexpr u32 BRANCH_BGE = 0b101;
-constexpr u32 BRANCH_BLTU = 0b110;
-constexpr u32 BRANCH_BGEU = 0b111;
+constexpr u32 FUNCT3_SB = 0b000;
+constexpr u32 FUNCT3_SH = 0b001;
+constexpr u32 FUNCT3_SW = 0b010;
+constexpr u32 FUNCT3_SD = 0b011;
 
-constexpr u32 SYSTEM_ECALL = 0;
-constexpr u32 SYSTEM_EBREAK = 1;
-constexpr u32 SYSTEM_MRET = 0x302;
-constexpr u32 SYSTEM_SRET = 0x102;
-constexpr u32 SYSTEM_WFI = 0x105;
+constexpr u32 FUNCT3_ADD = 0b000;
+constexpr u32 FUNCT3_SUB = 0b000;
+constexpr u32 FUNCT3_SLL = 0b001;
+constexpr u32 FUNCT3_SLT = 0b010;
+constexpr u32 FUNCT3_SLTU = 0b011;
+constexpr u32 FUNCT3_XOR = 0b100;
+constexpr u32 FUNCT3_SRL = 0b101;
+constexpr u32 FUNCT3_SRA = 0b101;
+constexpr u32 FUNCT3_OR = 0b110;
+constexpr u32 FUNCT3_AND = 0b111;
+
+constexpr u32 FUNCT3_ADD_UW = 0b000;
+constexpr u32 FUNCT3_SH1ADD = 0b010;
+constexpr u32 FUNCT3_SH2ADD = 0b100;
+constexpr u32 FUNCT3_SH3ADD = 0b110;
+
+constexpr u32 FUNCT3_MUL = 0b000;
+constexpr u32 FUNCT3_MULH = 0b001;
+constexpr u32 FUNCT3_MULHU = 0b011;
+constexpr u32 FUNCT3_MULHSU = 0b010;
+constexpr u32 FUNCT3_DIV = 0b100;
+constexpr u32 FUNCT3_DIVU = 0b101;
+constexpr u32 FUNCT3_REM = 0b110;
+constexpr u32 FUNCT3_REMU = 0b111;
+
+constexpr u32 FUNCT3_MULW = 0b000;
+constexpr u32 FUNCT3_DIVW = 0b100;
+constexpr u32 FUNCT3_DIVUW = 0b101;
+constexpr u32 FUNCT3_REMW = 0b110;
+constexpr u32 FUNCT3_REMUW = 0b111;
+
+constexpr u32 FUNCT3_ADDI = 0b000;
+constexpr u32 FUNCT3_SLTI = 0b010;
+constexpr u32 FUNCT3_SLTIU = 0b011;
+constexpr u32 FUNCT3_XORI = 0b100;
+constexpr u32 FUNCT3_ORI = 0b110;
+constexpr u32 FUNCT3_ANDI = 0b111;
+constexpr u32 FUNCT3_SLLI = 0b001;
+constexpr u32 FUNCT3_SRLI_SRAI = 0b101;
+
+constexpr u32 FUNCT3_ADDIW = 0b000;
+constexpr u32 FUNCT3_SRLIW_SRAIW = 0b101;
+
+constexpr u32 FUNCT3_ADDW = 0b000;
+constexpr u32 FUNCT3_SUBW = 0b000;
+constexpr u32 FUNCT3_SLLW = 0b001;
+constexpr u32 FUNCT3_SRLW = 0b101;
+constexpr u32 FUNCT3_SRAW = 0b101;
+
+constexpr u32 FUNCT3_AMO_32 = 0b010;
+constexpr u32 FUNCT3_AMO_64 = 0b011;
+
+constexpr u32 FUNCT3_BEQ = 0b000;
+constexpr u32 FUNCT3_BNE = 0b001;
+constexpr u32 FUNCT3_BLT = 0b100;
+constexpr u32 FUNCT3_BGE = 0b101;
+constexpr u32 FUNCT3_BLTU = 0b110;
+constexpr u32 FUNCT3_BGEU = 0b111;
+
+constexpr u32 FUNCT12_ECALL = 0;
+constexpr u32 FUNCT12_EBREAK = 1;
+constexpr u32 FUNCT12_MRET = 0x302;
+constexpr u32 FUNCT12_SRET = 0x102;
+constexpr u32 FUNCT12_WFI = 0x105;
 
 constexpr unsigned CSR_REGS = 4096;
 
-constexpr u32 SYSTEM_CSRRW = 0b001;
-constexpr u32 SYSTEM_CSRRS = 0b010;
-constexpr u32 SYSTEM_CSRRC = 0b011;
-constexpr u32 SYSTEM_CSRRWI = 0b101;
-constexpr u32 SYSTEM_CSRRSI = 0b110;
-constexpr u32 SYSTEM_CSRRCI = 0b111;
+constexpr u32 FUNCT3_CSRRW = 0b001;
+constexpr u32 FUNCT3_CSRRS = 0b010;
+constexpr u32 FUNCT3_CSRRC = 0b011;
+constexpr u32 FUNCT3_CSRRWI = 0b101;
+constexpr u32 FUNCT3_CSRRSI = 0b110;
+constexpr u32 FUNCT3_CSRRCI = 0b111;
 
 constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
