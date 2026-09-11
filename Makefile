@@ -49,7 +49,7 @@ riscv-tests:
 # config/riscvalhalla-rv64im, which describes this hart, and only for the
 # extensions it has.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,A,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo
+ARCH_TEST_EXTENSIONS := I,M,Zba,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo
 
 .PHONY: riscv-arch-test
 riscv-arch-test:

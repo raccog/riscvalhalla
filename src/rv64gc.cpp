@@ -135,12 +135,20 @@ u32 Instr::funct5() const {
     return (raw >> 27) & 0x1f;
 }
 
+u32 Instr::funct6() const {
+    return (raw >> 26) & 0x3f;
+}
+
 u32 Instr::funct7() const {
     return (raw >> 25) & 0x7f;
 }
 
 u32 Instr::func12() const {
     return (raw >> 20) & 0xfff;
+}
+
+u32 Instr::shamt() const {
+    return (raw >> 20) & 0x3f;
 }
 
 i64 Instr::immI() const {
@@ -530,6 +538,21 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
             break;
+        case FUNCT7_SHADD:
+            switch (instr.funct3()) {
+            case SHADD_SH1ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 1);
+                break;
+            case SHADD_SH2ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 2);
+                break;
+            case SHADD_SH3ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 3);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
         case FUNCT7_MULDIV:
             switch (instr.funct3()) {
             case MULDIV_MUL:
@@ -660,8 +683,17 @@ u64 Hart::execute() {
         case OP_IMM_32_ADDIW:
             regs[instr.rd()] = sext<32>(regs[instr.rs1()] + instr.immI());
             break;
-        case OP_IMM_32_SLLIW:
-            regs[instr.rd()] = sext<32>(regs[instr.rs1()] << instr.immI());
+        case OP_IMM_32_SLLI:
+            switch (instr.funct6()) {
+            case FUNCT6_SLLIW:
+                regs[instr.rd()] = sext<32>(regs[instr.rs1()] << instr.immI());
+                break;
+            case FUNCT6_SLLI_UW:
+                regs[instr.rd()] = static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << instr.shamt();
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
             break;
         case OP_IMM_32_SRLIW_SRAIW:
             switch (instr.funct7()) {
@@ -708,6 +740,30 @@ u64 Hart::execute() {
             case OP_SRL_SRA:
                 regs[instr.rd()] = sext<32>(static_cast<i32>(regs[instr.rs1()])
                        >> regs[instr.rs2()]);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case FUNCT7_ADD_UW:
+            switch (instr.funct3()) {
+            case SHADD_ADD_UW:
+                regs[instr.rd()] = static_cast<u32>(regs[instr.rs1()]) + regs[instr.rs2()];
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case FUNCT7_SHADD:
+            switch (instr.funct3()) {
+            case SHADD_SH1ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 1);
+                break;
+            case SHADD_SH2ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 2);
+                break;
+            case SHADD_SH3ADD:
+                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 3);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);

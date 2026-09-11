@@ -70,6 +70,13 @@ constexpr u32 OP_AND = 0b111;
 constexpr u32 FUNCT7_OP = 0b0000000;
 constexpr u32 FUNCT7_OP_ALT = 0b0100000;
 constexpr u32 FUNCT7_MULDIV = 0b0000001;
+constexpr u32 FUNCT7_ADD_UW = 0b0000100;
+constexpr u32 FUNCT7_SHADD = 0b0010000;
+
+constexpr u32 SHADD_ADD_UW = 0b000;
+constexpr u32 SHADD_SH1ADD = 0b010;
+constexpr u32 SHADD_SH2ADD = 0b100;
+constexpr u32 SHADD_SH3ADD = 0b110;
 
 constexpr u32 MULDIV_MUL = 0b000;
 constexpr u32 MULDIV_MULH = 0b001;
@@ -96,7 +103,7 @@ constexpr u32 OP_IMM_SLLI = 0b001;
 constexpr u32 OP_IMM_SRLI_SRAI = 0b101;
 
 constexpr u32 OP_IMM_32_ADDIW = 0b000;
-constexpr u32 OP_IMM_32_SLLIW = 0b001;
+constexpr u32 OP_IMM_32_SLLI = 0b001;
 constexpr u32 OP_IMM_32_SRLIW_SRAIW = 0b101;
 
 constexpr u32 OP_32_ADDW_SUBW = 0b000;
@@ -108,6 +115,8 @@ constexpr u32 FUNCT7_SRAI = 0b0100000;
 
 constexpr u32 FUNCT6_SRLI = 0b000000;
 constexpr u32 FUNCT6_SRAI = 0b010000;
+constexpr u32 FUNCT6_SLLI_UW = 0b000010;
+constexpr u32 FUNCT6_SLLIW = 0b000000;
 
 constexpr u32 AMO_LR = 0b00010;
 constexpr u32 AMO_SC = 0b00011;
@@ -310,8 +319,11 @@ struct Instr {
     u32 rs1() const;
     u32 rs2() const;
 
+    u32 shamt() const;
+
     u32 funct3() const;
     u32 funct5() const;
+    u32 funct6() const;
     u32 funct7() const;
     u32 func12() const;
 
