@@ -657,13 +657,13 @@ u64 Hart::execute() {
         case FUNCT7_ROTATE:
             switch (instr.funct3()) {
             case FUNCT3_ROL: {
-                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u32 shamt = regs[instr.rs2()] & 0x3f;
                 u64 rs1 = regs[instr.rs1()];
                 regs[instr.rd()] = (rs1 << shamt) | (rs1 >> (64 - shamt));
                 break;
             }
             case FUNCT3_ROR: {
-                u32 shamt = regs[instr.rs2()] & 0x1f;
+                u32 shamt = regs[instr.rs2()] & 0x3f;
                 u64 rs1 = regs[instr.rs1()];
                 regs[instr.rd()] = (rs1 >> shamt) | (rs1 << (64 - shamt));
                 break;
@@ -814,9 +814,6 @@ u64 Hart::execute() {
                        >> instr.immI());
                 break;
             case FUNCT7_ROTATE:
-                if (instr.shamt() > 31) {
-                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
-                }
                 regs[instr.rd()] = sext<32>((static_cast<u32>(regs[instr.rs1()]) >> instr.shamt())
                     | (static_cast<u32>(regs[instr.rs1()]) << (32 - instr.shamt())));
                 break;
