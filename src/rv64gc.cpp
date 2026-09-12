@@ -380,6 +380,17 @@ u64 Csrs::read(unsigned addr) {
     if (privilege < ((addr >> 8) & 0b11)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    // cycle/time/instret/hpmcounters are visible below M only if mcounteren
+    // enables the bit, and below S only if scounteren also enables it.
+    if ((addr & ~0x1fu) == 0xc00) {
+        u64 bit = 1ull << (addr & 0x1f);
+        if (privilege < PRIV_M && !(regs[MCOUNTEREN] & bit)) {
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+        }
+        if (privilege < PRIV_S && !(regs[SCOUNTEREN] & bit)) {
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+        }
+    }
     // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
     if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
