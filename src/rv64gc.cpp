@@ -250,7 +250,8 @@ Csrs::Csrs() {
     implement({0, 0xC0122, 0x3000C0122, SSTATUS, MSTATUS});
     implement({0, 0x222, 0x222, SIE, MIE});
     implement({0, ~0ull, ~0ull, STVEC});
-    implement({0, 0xffffffff, 0xffffffff, SCOUNTEREN});
+    // sail.json's scounteren_writable_bits is 0: hardwired read-only zero.
+    implement({0, 0, 0xffffffff, SCOUNTEREN});
     // Supervisor Configuration
     implement({0, 0xf1, 0xf1, SENVCFG});                    // FIOM, CBIE, CBCFE, CBZE
     // Supervisor Counter Setup
@@ -313,7 +314,8 @@ Csrs::Csrs() {
     // Likewise mie covers both the M and S interrupt-enable bits.
     implement({0, 0xaaa, 0xaaa, MIE});
     implement({0, ~0ull, ~0ull, MTVEC});
-    implement({0, 0xffffffff, 0xffffffff, MCOUNTEREN});
+    // sail.json's mcounteren_writable_bits is 0: hardwired read-only zero.
+    implement({0, 0, 0xffffffff, MCOUNTEREN});
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
     // No C extension, so IALIGN=32: mepc[1:0] stays hardwired to 0.
