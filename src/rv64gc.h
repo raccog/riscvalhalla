@@ -62,6 +62,7 @@ constexpr u32 FUNCT7_OP_ALT = 0b0100000;
 constexpr u32 FUNCT7_SRLI = 0b0000000;
 constexpr u32 FUNCT7_SRAI = 0b0100000;
 constexpr u32 FUNCT7_ROTATE = 0b0110000;
+constexpr u32 FUNCT7_SFENCE_VMA = 0b0001001;
 
 constexpr u32 FUNCT6_SLLI = 0b000000;
 constexpr u32 FUNCT6_SRLI = 0b000000;

@@ -65,10 +65,10 @@
       // (i.e. 4-byte alignment), hence there is no configuration
       // parameter for it.
       "direct": {
-        "supported": false
+        "supported": true
       },
       "vectored": {
-        "supported": false,
+        "supported": true,
         "base_alignment": 2
       }
     },
@@ -515,10 +515,10 @@
       "supported": false
     },
     "S": {
-      "supported": false
+      "supported": true
     },
     "U": {
-      "supported": false
+      "supported": true
     },
     "Zibi": {
       "supported": false
@@ -775,7 +775,7 @@
       "supported": false
     },
     "Svinval": {
-      "supported": false
+      "supported": true
     },
     "Svrsw60t59b": {
       "supported": false

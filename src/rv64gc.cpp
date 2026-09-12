@@ -380,6 +380,10 @@ u64 Csrs::read(unsigned addr) {
     if (privilege < ((addr >> 8) & 0b11)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
+    if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
     // Throw exception for accessing debug registers
     if ((addr & 0xff0) == 0x7b0) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
@@ -400,6 +404,10 @@ void Csrs::write(unsigned addr, u64 value) {
     }
     // Throw exception for writing without appropriate privilege
     if (privilege < ((addr >> 8) & 0b11)) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
+    // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
+    if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // Throw exception for accessing debug registers
@@ -1347,7 +1355,16 @@ u64 Hart::execute() {
             case FUNCT12_WFI:
                 break;
             default:
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                switch (instr.funct7()) {
+                case FUNCT7_SFENCE_VMA:
+                    if (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 20) & 1) == 1) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    }
+                    break;
+                default:
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                break;
             }
             break;
         case FUNCT3_CSRRW: {
@@ -1446,7 +1463,7 @@ u64 Hart::translate(u64 vaddr, Access type) {
     if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
         return vaddr;
 
-    if ((~vaddr & 0xffffff00000000000) != 0) {
+    if ((~vaddr & 0xfffff00000000000) != 0) {
         switch (type) {
         case Access::Load:
             throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
