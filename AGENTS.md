@@ -91,7 +91,7 @@ dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
 an extension, update all three in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
-   `config/riscvalhalla-rv64im/riscvalhalla-rv64im.yaml`
+   `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml`
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ARCH_EXTENSIONS` in `tests/simulate.cpp`
 
