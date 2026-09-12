@@ -15,7 +15,7 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim
+.PHONY: all check tests clean lint sim sail
 all: obj_dir/failures
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
@@ -28,6 +28,26 @@ tests: obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
 sim: obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/simulate $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+
+# Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
+# our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add
+#
+# Arch-test ELFs are self-checking and report failures by busy-waiting on a
+# UART line-status bit our simulator stubs out but sail_riscv_sim does not,
+# which hangs forever on any failing test. So for those, run the .sig.elf
+# built alongside them instead: it just dumps its signature over HTIF, no
+# self-check or UART polling. riscv-tests ELFs have no such variant and run
+# as-is.
+sail_target = $(if $(findstring /elfs/,$(1)),$(subst .elf,.sig.elf,$(subst /elfs/,/build/,$(1))),$(1))
+
+# TRACE=True prints one line per retired instruction, same idea as
+# ./obj_dir/simulate --trace: make sail TRACE=True riscv-tests/isa/rv64ui-p-add
+ifeq ($(TRACE),True)
+SAIL_TRACE_ARGS := --trace-instr
+endif
+
+sail: riscv-tests riscv-arch-test
+	sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json $(SAIL_TRACE_ARGS) $(SAIL_ARGS) $(call sail_target,$(filter-out $@,$(MAKECMDGOALS)))
 
 obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
 	@mkdir -p obj_dir
