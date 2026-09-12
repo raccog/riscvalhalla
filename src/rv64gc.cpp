@@ -247,7 +247,7 @@ Csrs::Csrs() {
     // sstatus is the S-mode view of mstatus (SIE, SPIE, SPP) and sie/sip are
     // the S-mode views of mie/mip (SSI, STI, SEI).
     // UXL is read-only 2 (64-bit U-mode) and is visible through sstatus too.
-    implement({0, 0x122, 0x300000122, SSTATUS, MSTATUS});
+    implement({0, 0xC0122, 0x3000C0122, SSTATUS, MSTATUS});
     implement({0, 0x222, 0x222, SIE, MIE});
     implement({0, ~0ull, ~0ull, STVEC});
     implement({0, 0xffffffff, 0xffffffff, SCOUNTEREN});
@@ -306,7 +306,7 @@ Csrs::Csrs() {
     // there is no MMU to protect and WFI retires immediately.
     // UXL (33:32) and SXL (35:34) are read-only 2: S and U mode are both
     // 64-bit only, so they reset to 2 and are excluded from the write mask.
-    implement({0xa00000000, 0x4019aa, 0xf004019aa, MSTATUS});
+    implement({0xa00000000, 0x7E19AA, 0xF007E19AA, MSTATUS});
     implement({(2ull << 62), 0, ~0ull, MISA});
     implement({0, ~0ull, ~0ull, MEDELEG});
     implement({0, 0x222, ~0ull, MIDELEG});
@@ -1437,6 +1437,26 @@ u64 Hart::execute() {
 }
 
 u64 Hart::translate(u64 vaddr, Access type) {
+    // MPRV redirects load/store (never fetch) through MPP's privilege.
+    u64 priv = csrs.privilege;
+    if (type != Access::Fetch && ((csrs.regs[MSTATUS] >> 17) & 1))
+        priv = (csrs.regs[MSTATUS] >> 11) & 3;
+
+    u64 satp = csrs.regs[SATP];
+    if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
+        return vaddr;
+
+    if ((~vaddr & 0xffffff00000000000) != 0) {
+        switch (type) {
+        case Access::Load:
+            throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
+        case Access::Fetch:
+            throw Exception(EXCEPTION_INSTR_PAGE, vaddr);
+        case Access::Store:
+            throw Exception(EXCEPTION_STORE_PAGE, vaddr);
+        }
+    }
+
     return vaddr;
 }
 
