@@ -3,7 +3,7 @@
 $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
-name: riscvalhalla-rv64im
+name: riscvalhalla-rv64gc
 description: RV64IM, machine mode only - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
