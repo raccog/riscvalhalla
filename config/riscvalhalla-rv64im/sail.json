@@ -512,7 +512,7 @@
       }
     },
     "B": {
-      "supported": false
+      "supported": true
     },
     "S": {
       "supported": true

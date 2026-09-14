@@ -9,6 +9,7 @@ implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
+  - { name: B, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }
   - { name: Zbs, version: "= 1.0.0" }
@@ -36,6 +37,8 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve naturally-aligned 64-byte region
   MISALIGNED_AMO: false
+  # B params
+  MUTABLE_MISA_B: false
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
   # Sm params
