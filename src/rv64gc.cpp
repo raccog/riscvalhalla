@@ -1561,31 +1561,62 @@ u64 Hart::translate(u64 vaddr, Access type) {
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
-        return memory.read(translate(vaddr, type), len, type);
+        // A fault on the translated physical access still names the vaddr
+        // that caused it, same as a fault during the page-table walk itself.
+        try {
+            return memory.read(translate(vaddr, type), len, type);
+        } catch (const Exception &e) {
+            throw Exception(e.code, vaddr);
+        }
     }
 
     // load crosses page boundaries
     u64 lowLen = PGSIZE - offset;
-    u64 low = memory.read(translate(vaddr, type), lowLen, type);
-    u64 high = memory.read(translate(vaddr + lowLen, type), len - lowLen, type);
+    u64 low, high;
+    try {
+        low = memory.read(translate(vaddr, type), lowLen, type);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr);
+    }
+    try {
+        high = memory.read(translate(vaddr + lowLen, type), len - lowLen, type);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr + lowLen);
+    }
     return low | (high << (8 * lowLen));
 }
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
-        memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+        try {
+            memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+        } catch (const Exception &e) {
+            throw Exception(e.code, vaddr);
+        }
         return;
     }
-    
+
     // store crosses page boundaries
     u64 lowLen = PGSIZE - offset;
-    memory.write(translate(vaddr, Access::Store), lowLen, value, Access::Store);
-    memory.write(translate(vaddr + lowLen, Access::Store), len - lowLen, value >> (lowLen * 8), Access::Store);
+    try {
+        memory.write(translate(vaddr, Access::Store), lowLen, value, Access::Store);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr);
+    }
+    try {
+        memory.write(translate(vaddr + lowLen, Access::Store), len - lowLen, value >> (lowLen * 8), Access::Store);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr + lowLen);
+    }
 }
 
 u32 Hart::fetchInstr(u64 vaddr) {
-    return memory.fetch(translate(vaddr, Access::Fetch));
+    try {
+        return memory.fetch(translate(vaddr, Access::Fetch));
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr);
+    }
 }
 
 static u64 trapVector(u64 tvec, u64 code, bool interrupt) {
