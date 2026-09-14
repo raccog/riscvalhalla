@@ -705,12 +705,20 @@ u64 Hart::execute() {
             switch (instr.funct3()) {
             case FUNCT3_ROL: {
                 u32 shamt = rs2 & 0x3f;
-                rd = (rs1 << shamt) | (rs1 >> (64 - shamt));
+                if (shamt == 0) {
+                    rd = rs1;
+                } else {
+                    rd = (rs1 << shamt) | (rs1 >> (64 - shamt));
+                }
                 break;
             }
             case FUNCT3_ROR: {
                 u32 shamt = rs2 & 0x3f;
-                rd = (rs1 >> shamt) | (rs1 << (64 - shamt));
+                if (shamt == 0) {
+                    rd = rs1;
+                } else {
+                    rd = (rs1 >> shamt) | (rs1 << (64 - shamt));
+                }
                 break;
             }
             default:
@@ -718,7 +726,22 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT7_BSET:
-            rd = rs1 | (1 << (rs2 & 63));
+            rd = rs1 | (1ull << (rs2 & 63));
+            break;
+        case FUNCT7_BCLR_BEXT:
+            switch (instr.funct3()) {
+            case FUNCT3_BCLR:
+                rd = rs1 & ~(1ull << (rs2 & 63));
+                break;
+            case FUNCT3_BEXT:
+                rd = (rs1 >> (rs2 & 63)) & 1;
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
+        case FUNCT7_BINV:
+            rd = rs1 ^ (1ull << (rs2 & 63));
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -751,6 +774,15 @@ u64 Hart::execute() {
                 rd = rs1 << shift;
                 break;
             }
+            case FUNCT6_BSETI:
+                rd = rs1 | (1ull << (instr.shamt() & 63));
+                break;
+            case FUNCT6_BCLRI_BEXTI:
+                rd = rs1 & ~(1ull << (instr.shamt() & 63));
+                break;
+            case FUNCT6_BINVI:
+                rd = rs1 ^ (1ull << (instr.shamt() & 63));
+                break;
             default:
                 switch (instr.func12()) {
                 case FUNCT12_CLZ:
@@ -785,6 +817,9 @@ u64 Hart::execute() {
                 break;
             case FUNCT6_RORI:
                 rd = (rs1 >> instr.shamt()) | (rs1 << (64 - instr.shamt()));
+                break;
+            case FUNCT6_BCLRI_BEXTI:
+                rd = (rs1 >> (instr.shamt() & 63)) & 1;
                 break;
             default:
                 switch (instr.func12()) {
