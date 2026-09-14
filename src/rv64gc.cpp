@@ -1353,14 +1353,20 @@ u64 Hart::execute() {
                 break;
             default:
                 // SFENCE.VMA, SINVAL.VMA, SFENCE.W.INVAL and SFENCE.INVAL.IR
-                // are all S-mode-or-higher: illegal in U-mode outright, and
-                // illegal in S-mode when TVM traps supervisor MMU management.
+                // are all S-mode-or-higher: illegal in U-mode outright. TVM
+                // only traps supervisor MMU management proper (SFENCE.VMA
+                // and SINVAL.VMA), not the ordering fences: SFENCE.W.INVAL
+                // and SFENCE.INVAL.IR stay legal in S-mode regardless of TVM.
                 switch (instr.funct7()) {
                 case FUNCT7_SFENCE_VMA:
                 case FUNCT7_SINVAL_VMA:
-                case FUNCT7_SFENCE_W_INVAL_IR:
                     if (csrs.privilege == PRIV_U
                             || (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 20) & 1) == 1)) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    }
+                    break;
+                case FUNCT7_SFENCE_W_INVAL_IR:
+                    if (csrs.privilege == PRIV_U) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
                     break;
