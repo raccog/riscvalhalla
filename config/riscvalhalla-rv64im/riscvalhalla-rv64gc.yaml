@@ -21,6 +21,9 @@ implemented_extensions:
   - { name: Sm, version: "= 1.12.0" }
   - { name: U, version: "= 1.0.0" }
   - { name: Svinval, version: "= 1.0" }
+  - { name: Sv39, version: "= 1.0" }
+  - { name: Svade, version: "= 1.0" }
+  - { name: Svbare, version: "= 1.0" }
 
 params:
   # M params
@@ -46,7 +49,6 @@ params:
   STVEC_BASE_ALIGNMENT_VECTORED: 4
   STVAL_WIDTH: 64
   TRAP_ON_ECALL_FROM_S: true
-  TRAP_ON_SFENCE_VMA_WHEN_SATP_MODE_IS_READ_ONLY: false
   MSTATUS_FS_LEGAL_VALUES: [0]
   MSTATUS_VS_LEGAL_VALUES: [0]
   REPORT_VA_IN_STVAL_ON_BREAKPOINT: true

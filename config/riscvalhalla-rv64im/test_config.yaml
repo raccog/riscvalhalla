@@ -5,11 +5,11 @@
 # HTIF on its own and the simulator needs no golden file at run time. The
 # tests probe for whatever udb_config says the DUT implements, so keep
 # riscvalhalla-rv64gc.yaml in step with what src/rv64gc.cpp actually executes.
-name: riscvalhalla-rv64im
+name: riscvalhalla-rv64gc
 udb_config: riscvalhalla-rv64gc.yaml
 linker_script: link.ld
 dut_include_dir: . # Directory holding this config's rvmodel_macros.h
 compiler_exe: riscv64-unknown-elf-gcc
 objdump_exe: riscv64-unknown-elf-objdump
 ref_model_exe: sail_riscv_sim
-include_priv_tests: False # The hart runs in machine mode only
+include_priv_tests: True

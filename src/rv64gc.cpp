@@ -11,13 +11,13 @@ bool MemRegion::contains(u64 addr) const {
 }
 
 bool MemRegion::contains(u64 addr, u64 len) const {
-    return len != 0 && addr >= base && (addr - base) <= (size - len);
+    return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
 }
 
 Memory::Memory() : regions{} {}
 
 u32 MemRegion::fetch(u64 pc) const {
-    if (!contains(pc)) {
+    if (!contains(pc, 4)) {
         throw Exception(EXCEPTION_INSTR_ACCESS, pc);
     }
     // A full instruction is 32 bits, but a compressed one sitting at the very
@@ -72,7 +72,7 @@ u32 Memory::fetch(u64 pc) const {
         throw Exception(EXCEPTION_INSTR_MISALIGN, pc);
     }
     for (const auto &[addr, region] : regions) {
-        if (region.contains(pc)) {
+        if (region.contains(pc, 4)) {
             return region.fetch(pc);
         }
     }
@@ -81,7 +81,7 @@ u32 Memory::fetch(u64 pc) const {
 
 u64 Memory::read(u64 addr, u64 len, Access type) const {
     for (const auto &[regionBase, region] : regions) {
-        if (region.contains(addr)) {
+        if (region.contains(addr, len)) {
             return region.read(addr, len, type);
         }
     }
@@ -90,7 +90,7 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
 
 void Memory::write(u64 addr, u64 len, u64 value, Access type) {
     for (auto &[regionBase, region] : regions) {
-        if (region.contains(addr)) {
+        if (region.contains(addr, len)) {
             region.write(addr, len, value, type);
             return;
         }
@@ -1559,11 +1559,29 @@ u64 Hart::translate(u64 vaddr, Access type) {
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
-    return memory.read(translate(vaddr, type), len, type);
+    u64 offset = vaddr & (PGSIZE - 1);
+    if (offset + len <= PGSIZE) {
+        return memory.read(translate(vaddr, type), len, type);
+    }
+
+    // load crosses page boundaries
+    u64 lowLen = PGSIZE - offset;
+    u64 low = memory.read(translate(vaddr, type), lowLen, type);
+    u64 high = memory.read(translate(vaddr + lowLen, type), len - lowLen, type);
+    return low | (high << (8 * lowLen));
 }
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
-    memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+    u64 offset = vaddr & (PGSIZE - 1);
+    if (offset + len <= PGSIZE) {
+        memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+        return;
+    }
+    
+    // store crosses page boundaries
+    u64 lowLen = PGSIZE - offset;
+    memory.write(translate(vaddr, Access::Store), lowLen, value, Access::Store);
+    memory.write(translate(vaddr + lowLen, Access::Store), len - lowLen, value >> (lowLen * 8), Access::Store);
 }
 
 u32 Hart::fetchInstr(u64 vaddr) {
@@ -1633,6 +1651,8 @@ void Hart::trapExit(u64 from) {
         csrs.regs[MSTATUS] |= (1ull << 5);
         // Restore privilege
         csrs.privilege = (csrs.regs[MSTATUS] >> 8) & PRIV_S;
+        // Clear MPRV
+        csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
         // Clear SPP
         csrs.regs[MSTATUS] &= ~(PRIV_S << 8);
 
@@ -1647,6 +1667,10 @@ void Hart::trapExit(u64 from) {
     csrs.regs[MSTATUS] |= (1ull << 7);
     // Restore privilege
     csrs.privilege = (csrs.regs[MSTATUS] >> 11) & PRIV_M;
+    if (csrs.privilege != PRIV_M) {
+        // Clear MPRV
+        csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
+    }
     // Clear MPP
     csrs.regs[MSTATUS] &= ~(PRIV_M << 11);
 

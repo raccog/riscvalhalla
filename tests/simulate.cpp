@@ -41,17 +41,25 @@
 namespace fs = std::filesystem;
 
 constexpr const char *DEFAULT_ISA_DIR = "riscv-tests/isa";
+// The root of the work tree's ELFs, holding one directory per suite.
 constexpr const char *DEFAULT_ARCH_DIR =
-    "riscv-arch-test/work/riscvalhalla-rv64im/elfs/rv64i";
+    "riscv-arch-test/work/riscvalhalla-rv64gc/elfs";
 constexpr u64 DEFAULT_MAX_STEPS = 20000;
 // An arch test walks a long table of operand pairs, so it needs a budget an
 // order of magnitude past what a riscv-test wants.
 constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
 constexpr u64 TOHOST_PASS = 1;
 
-// riscv-arch-test keeps one directory of ELFs per extension.
-constexpr const char *ARCH_EXTENSIONS[] = {"I", "M", "Zicsr", "Zmmul", "Zicntr",
-    "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Svinval"};
+// The test groups to run, named by their directory rather than by an extension:
+// riscv-arch-test lays out elfs/<suite>/<group>, where the suite is the tests/
+// subtree the group came from. That is why "Sv" and "ExceptionsSv" appear here
+// beside extension names like "Zba", and why Svinval belongs under priv.
+// Keep both lists in step with ARCH_TEST_EXTENSIONS in the Makefile.
+constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
+    "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb"};
+
+constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
+    "ExceptionsSv"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a
@@ -496,21 +504,31 @@ static std::vector<TestCase> discoverTests(const fs::path &dir) {
     return tests;
 }
 
-// riscv-arch-test builds one directory of ELFs per extension under the work
-// tree its config writes to, so "I/I-add-00.elf" is the add test of the I
-// suite. Only the RV64IM extensions are taken.
-static std::vector<TestCase> discoverArchTests(const fs::path &dir) {
-    std::vector<TestCase> tests;
-    for (const char *extension : ARCH_EXTENSIONS) {
-        const fs::path subdir = dir / extension;
+// Takes the ELFs of one suite directory, one group at a time, so that
+// "rv64i/I/I-add-00.elf" is reported as the add test of the arch-I group. A
+// group that was never built is skipped rather than being an error: which
+// groups exist depends on what the config claims.
+template <usize N>
+static void collectArchGroups(std::vector<TestCase> &tests, const fs::path &dir,
+                              const char *const (&groups)[N]) {
+    for (const char *group : groups) {
+        const fs::path subdir = dir / group;
         if (!fs::is_directory(subdir)) continue;
 
         for (const auto &entry : fs::directory_iterator(subdir)) {
             if (!entry.is_regular_file()) continue;
             if (entry.path().extension() != ".elf") continue;
-            tests.push_back({entry.path(), std::string("arch-") + extension});
+            tests.push_back({entry.path(), std::string("arch-") + group});
         }
     }
+}
+
+// The unprivileged and privileged groups live in sibling suite directories, so
+// both trees are walked from the work tree's elfs root.
+static std::vector<TestCase> discoverArchTests(const fs::path &dir) {
+    std::vector<TestCase> tests;
+    collectArchGroups(tests, dir / "rv64i", ARCH_UNPRIV_GROUPS);
+    collectArchGroups(tests, dir / "priv", ARCH_PRIV_GROUPS);
     std::sort(tests.begin(), tests.end(),
               [](const TestCase &a, const TestCase &b) { return a.path < b.path; });
     return tests;

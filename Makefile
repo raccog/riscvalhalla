@@ -68,8 +68,16 @@ riscv-tests:
 # signature they self-check against is compiled in. So they are built from
 # config/riscvalhalla-rv64im, which describes this hart, and only for the
 # extensions it has.
+#
+# Despite the name, EXTENSIONS selects by DIRECTORY under riscv-arch-test/tests
+# -- the generator globs "*/<name>/*" -- so these are test-group names, which is
+# why Sv and ExceptionsSv sit beside extension names like Zba. A group still has
+# to survive the config's own filter: its tests name the extensions they need,
+# and riscvalhalla-rv64gc.yaml has to claim them. The privileged groups also
+# need include_priv_tests in test_config.yaml, without which they are dropped
+# whole -- which is what made Svinval a no-op here until now.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Svinval
+ARCH_TEST_EXTENSIONS := I,M,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Sv,Svbare,Svade,Svinval,ExceptionsSv
 
 .PHONY: riscv-arch-test
 riscv-arch-test:
