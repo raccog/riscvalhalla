@@ -192,6 +192,9 @@ constexpr u64 PRIV_M = 0b11;
 constexpr u64 SATP_MODE_SHIFT = 60;
 constexpr u64 SATP_MODE_BARE = 0;
 constexpr u64 SATP_MODE_SV39 = 8;
+// satp.PPN is bits 43:0. ASID (59:44) is hardwired to 0, so it never
+// contributes to the root page table's address.
+constexpr u64 SATP_PPN_MASK = 0xfffffffffffull;
 
 // Unprivileged Entropy Source Extension CSR
 constexpr unsigned SEED = 0x015;
@@ -249,6 +252,15 @@ constexpr unsigned MHARTID = 0xf14;
 constexpr unsigned MCONFIGPTR = 0xf15;
 // Machine Trap Setup
 constexpr unsigned MSTATUS = 0x300;
+// The mstatus fields address translation reads. SUM lets S-mode reach a U page
+// for a load or store but never a fetch; MXR makes an execute-only page
+// readable; MPRV runs loads and stores at MPP's privilege rather than the
+// current one.
+constexpr u64 MSTATUS_MPRV = 1ull << 17;
+constexpr u64 MSTATUS_SUM = 1ull << 18;
+constexpr u64 MSTATUS_MXR = 1ull << 19;
+constexpr unsigned MSTATUS_MPP_SHIFT = 11;
+constexpr u64 MSTATUS_MPP_MASK = 0b11;
 constexpr unsigned MISA = 0x301;
 constexpr unsigned MEDELEG = 0x302;
 constexpr unsigned MIDELEG = 0x303;
@@ -297,6 +309,34 @@ constexpr unsigned MINSTRET = 0xb02;
 // Machine Counter Setup
 constexpr unsigned MCOUNTINHIBIT = 0x320;
 
+constexpr unsigned LEVELS = 3;
+constexpr unsigned PTESIZE = 8;
+constexpr unsigned PGSIZE = 4096;
+
+// A PTE's PPN occupies bits 53:10 -- the same 44-bit width as satp.PPN,
+// since both name a 56-bit physical address in 4 KiB units.
+constexpr unsigned PTE_PPN_SHIFT = 10;
+constexpr u64 PTE_PPN_MASK = 0xfffffffffffull;  // 44 bits, post-shift
+
+// A page holds PGSIZE/PTESIZE = 512 entries, so each level indexes 9 bits.
+constexpr unsigned VPN_BITS = 9;
+constexpr unsigned PAGE_SHIFT = 12;
+constexpr u64 VPN_MASK = (1ull << VPN_BITS) - 1;
+
+// Sv39 PTE flags.
+constexpr u64 PTE_V = 1ull << 0;
+constexpr u64 PTE_R = 1ull << 1;
+constexpr u64 PTE_W = 1ull << 2;
+constexpr u64 PTE_X = 1ull << 3;
+constexpr u64 PTE_U = 1ull << 4;
+constexpr u64 PTE_G = 1ull << 5;
+constexpr u64 PTE_A = 1ull << 6;
+constexpr u64 PTE_D = 1ull << 7;
+
+// Bits 60:54 are reserved, bit 63 is Svnapot's N and bits 62:61 are Svpbmt's
+// PBMT. Neither extension is implemented, so a PTE setting any of them faults
+// rather than being a hint this hart may ignore.
+constexpr u64 PTE_RESERVED_MASK = 0xffc0000000000000ull;
 
 template <unsigned bits>
 i64 sext(u64 value) {

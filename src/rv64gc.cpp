@@ -34,16 +34,21 @@ u32 MemRegion::fetch(u64 pc) const {
     return instr;
 }
 
+[[noreturn]]
+static void throwAccessFault(Access type, u64 addr) {
+    switch (type) {
+    case Access::Load:
+        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
+    case Access::Fetch:
+        throw Exception(EXCEPTION_INSTR_ACCESS, addr);
+    case Access::Store:
+        throw Exception(EXCEPTION_STORE_ACCESS, addr);
+    }
+}
+
 u64 MemRegion::read(u64 addr, u64 len, Access type) const {
     if (!contains(addr, len)) {
-        switch (type) {
-        case Access::Load:
-            throw Exception(EXCEPTION_LOAD_ACCESS, addr);
-        case Access::Fetch:
-            throw Exception(EXCEPTION_INSTR_ACCESS, addr);
-        case Access::Store:
-            throw Exception(EXCEPTION_STORE_ACCESS, addr);
-        }
+        throwAccessFault(type, addr);
     }
     u64 value = 0;
     for (u64 i = 0; i < len; ++i) {
@@ -54,14 +59,7 @@ u64 MemRegion::read(u64 addr, u64 len, Access type) const {
 
 void MemRegion::write(u64 addr, u64 len, u64 value, Access type) {
     if (!contains(addr, len)) {
-        switch (type) {
-        case Access::Load:
-            throw Exception(EXCEPTION_LOAD_ACCESS, addr);
-        case Access::Fetch:
-            throw Exception(EXCEPTION_INSTR_ACCESS, addr);
-        case Access::Store:
-            throw Exception(EXCEPTION_STORE_ACCESS, addr);
-        }
+        throwAccessFault(type, addr);
     }
     for (u64 i = 0; i < len; ++i) {
         data[addr - base + i] = static_cast<u8>(value >> (8 * i));
@@ -87,14 +85,7 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
             return region.read(addr, len, type);
         }
     }
-    switch (type) {
-    case Access::Load:
-        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
-    case Access::Fetch:
-        throw Exception(EXCEPTION_INSTR_ACCESS, addr);
-    case Access::Store:
-        throw Exception(EXCEPTION_STORE_ACCESS, addr);
-    }
+    throwAccessFault(type, addr);
 }
 
 void Memory::write(u64 addr, u64 len, u64 value, Access type) {
@@ -104,14 +95,7 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
             return;
         }
     }
-    switch (type) {
-    case Access::Load:
-        throw Exception(EXCEPTION_LOAD_ACCESS, addr);
-    case Access::Fetch:
-        throw Exception(EXCEPTION_INSTR_ACCESS, addr);
-    case Access::Store:
-        throw Exception(EXCEPTION_STORE_ACCESS, addr);
-    }
+    throwAccessFault(type, addr);
 }
 
 Exception::Exception(u64 _code, u64 _val, bool _interrupt) : code{_code}, val(_val), interrupt{_interrupt} {}
@@ -1466,28 +1450,102 @@ u64 Hart::execute() {
     return next_pc;
 }
 
+[[noreturn]]
+static void throwPageFault(Access type, u64 vaddr) {
+    switch (type) {
+    case Access::Load:
+        throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
+    case Access::Fetch:
+        throw Exception(EXCEPTION_INSTR_PAGE, vaddr);
+    case Access::Store:
+        throw Exception(EXCEPTION_STORE_PAGE, vaddr);
+    }
+}
+
 u64 Hart::translate(u64 vaddr, Access type) {
     // MPRV redirects load/store (never fetch) through MPP's privilege.
     u64 priv = csrs.privilege;
-    if (type != Access::Fetch && ((csrs.regs[MSTATUS] >> 17) & 1))
-        priv = (csrs.regs[MSTATUS] >> 11) & 3;
+    u64 mstatus = csrs.regs[MSTATUS];
+    if (type != Access::Fetch && (mstatus & MSTATUS_MPRV))
+        priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
 
     u64 satp = csrs.regs[SATP];
     if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
         return vaddr;
 
-    if ((~vaddr & 0xfffff00000000000) != 0) {
-        switch (type) {
-        case Access::Load:
-            throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
-        case Access::Fetch:
-            throw Exception(EXCEPTION_INSTR_PAGE, vaddr);
-        case Access::Store:
-            throw Exception(EXCEPTION_STORE_PAGE, vaddr);
-        }
+    if (sext<39>(vaddr) != static_cast<i64>(vaddr)) {
+        throwPageFault(type, vaddr);
     }
 
-    return vaddr;
+    u64 root = (satp & SATP_PPN_MASK) << PAGE_SHIFT;
+    for (int i = LEVELS - 1; i >= 0; --i) {
+        u64 vpn = (vaddr >> (VPN_BITS * i + PAGE_SHIFT)) & VPN_MASK;
+        u64 pte;
+        try {
+            pte = memory.read(root + vpn * PTESIZE, PTESIZE, type);
+        } catch (const Exception &e) {
+            // A fault reading a PTE reports the access that started the walk:
+            // the cause it raised stands, the address it named does not.
+            throw Exception(e.code, vaddr);
+        }
+
+        bool readable = pte & PTE_R;
+        bool writable = pte & PTE_W;
+        // Write-without-read is a reserved encoding, so it faults rather than
+        // being taken for a writable page.
+        if (!(pte & PTE_V) || (!readable && writable) || (pte & PTE_RESERVED_MASK)) {
+            throwPageFault(type, vaddr);
+        }
+
+        if (!readable && !(pte & PTE_X)) {
+            // Neither R nor X means this PTE points at the next level down, and
+            // D/A/U are reserved on one that does.
+            if (pte & (PTE_D | PTE_A | PTE_U)) {
+                throwPageFault(type, vaddr);
+            }
+            root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
+            continue;
+        }
+
+        // Fetch page faults
+        if (type == Access::Fetch && ((pte & PTE_X) == 0 || (priv == PRIV_S && ((pte & PTE_U) != 0)))) {
+            throw Exception(EXCEPTION_INSTR_PAGE, vaddr);
+        }
+
+        // Load page faults
+        if (type == Access::Load && !(readable || ((mstatus & MSTATUS_MXR) && (pte & PTE_X)))) {
+            throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
+        }
+
+        // Store page faults
+        if (type == Access::Store && writable == 0) {
+            throw Exception(EXCEPTION_STORE_PAGE, vaddr);
+        }
+
+        // U mode page
+        if (priv == PRIV_U && (pte & PTE_U) == 0) {
+            throwPageFault(type, vaddr);
+        }
+
+        // S mode page
+        if (priv == PRIV_S && ((pte & PTE_U) != 0 && (mstatus & MSTATUS_SUM) == 0)) {
+            throwPageFault(type, vaddr);
+        }
+
+        // A leaf above level 0 is a superpage: the page-number fields below its
+        // level must be zero in the PTE and come from the virtual address
+        // instead. At level 0 `low` is 0, so both steps fall away.
+        u64 ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+        u64 low = (1ull << (VPN_BITS * i)) - 1;
+        if (ppn & low) {
+            throwPageFault(type, vaddr);
+        }
+
+        return (((ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low)) << PAGE_SHIFT)
+            | (vaddr & (PGSIZE - 1));
+    }
+
+    throwPageFault(type, vaddr);
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
