@@ -1541,6 +1541,16 @@ u64 Hart::translate(u64 vaddr, Access type) {
             throwPageFault(type, vaddr);
         }
 
+        // Fault when A=0
+        if ((pte & PTE_A) == 0) {
+            throwPageFault(type, vaddr);
+        }
+
+        // Fault when storing and D=0
+        if (type == Access::Store && (pte & PTE_D) == 0) {
+            throwPageFault(type, vaddr);
+        }
+
         return (((ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low)) << PAGE_SHIFT)
             | (vaddr & (PGSIZE - 1));
     }
