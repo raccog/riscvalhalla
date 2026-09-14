@@ -351,6 +351,15 @@ constexpr u64 PTE_D = 1ull << 7;
 // rather than being a hint this hart may ignore.
 constexpr u64 PTE_RESERVED_MASK = 0xffc0000000000000ull;
 
+// MISA includes 1 at bit 63 and bits set for A, B, I, M, and U
+constexpr u64 MISA_64 = 2ull << 62;
+constexpr u64 MISA_A = 1;
+constexpr u64 MISA_B = 1ull << 1;
+constexpr u64 MISA_I = 1ull << 8;
+constexpr u64 MISA_M = 1ull << 12;
+constexpr u64 MISA_U = 1ull << 20;
+constexpr u64 MISA_VAL = MISA_64 | MISA_A | MISA_B | MISA_I | MISA_M | MISA_U;
+
 template <unsigned bits>
 i64 sext(u64 value) {
     assert(bits < 64);

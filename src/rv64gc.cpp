@@ -292,7 +292,7 @@ Csrs::Csrs() {
     // UXL (33:32) and SXL (35:34) are read-only 2: S and U mode are both
     // 64-bit only, so they reset to 2 and are excluded from the write mask.
     implement({0xa00000000, 0x7E19AA, 0xF007E19AA, MSTATUS});
-    implement({(2ull << 62), 0, ~0ull, MISA});
+    implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, ~0ull, ~0ull, MEDELEG});
     implement({0, 0x222, ~0ull, MIDELEG});
     // Likewise mie covers both the M and S interrupt-enable bits.
