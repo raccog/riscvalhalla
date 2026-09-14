@@ -44,7 +44,13 @@ constexpr const char *DEFAULT_ISA_DIR = "riscv-tests/isa";
 // The root of the work tree's ELFs, holding one directory per suite.
 constexpr const char *DEFAULT_ARCH_DIR =
     "riscv-arch-test/work/riscvalhalla-rv64gc/elfs";
-constexpr u64 DEFAULT_MAX_STEPS = 20000;
+// A -p- riscv-test finishes well inside 20000 steps, but its -v- twin runs the
+// same body under env/v, which faults every page it touches in one at a time
+// and then memcmp/memcpys all 63 of them back out through evict() on the way to
+// its ecall. That costs a little over 21000 steps for the worst of them
+// (rv64ui-v-ma_data), so the budget is the round number above it with room to
+// spare.
+constexpr u64 DEFAULT_MAX_STEPS = 50000;
 // An arch test walks a long table of operand pairs, so it needs a budget an
 // order of magnitude past what a riscv-test wants.
 constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
@@ -72,6 +78,12 @@ constexpr u64 UART_LSR = UART_BASE + 5;   // line status register
 constexpr u8 UART_LSR_THRE = 0x20;        // "transmitter has room for a byte"
 constexpr u64 CLINT_BASE = 0x02000000;
 constexpr u64 CLINT_SIZE = 0x10000;
+
+// Both suites link into RAM at DRAM_BASE. The size is the megapage riscv-tests'
+// virtual-memory environment maps for its kernel, which is the most of it any
+// test reaches.
+constexpr u64 DRAM_BASE = 0x80000000;
+constexpr u64 DRAM_SIZE = 0x200000;
 
 enum class Status { Pass, Fail, Timeout, Error };
 
@@ -281,6 +293,30 @@ std::string Console::summary() const {
     return best;
 }
 
+// Backs the RAM above the ELF's last segment, up to the end of the DRAM window.
+//
+// A riscv-test linked against env/p is self-contained, but env/v boots a kernel
+// that uses memory its ELF never carries: a stack four pages above _end, and
+// the pool of physical pages vm_boot's freelist hands out to back user pages as
+// they fault in, which runs to DRAM_BASE + 2 * MAX_TEST_PAGES * PGSIZE. Both
+// live inside the megapage vm_boot maps for the kernel, so back that whole
+// window.
+//
+// The region starts where the ELF's segments end rather than at DRAM_BASE
+// because Memory::read serves an address from the first region that contains
+// it: one overlapping the ELF would shadow the test's own code and data with
+// zeroes. Memory::addRegion is a std::map insert, so an overlapping region
+// sharing a base would not even be added.
+static void addDram(Hart &hart) {
+    u64 end = DRAM_BASE;
+    for (const auto &[base, region] : hart.memory.regions) {
+        end = std::max(end, region.base + region.size);
+    }
+    if (end < DRAM_BASE + DRAM_SIZE) {
+        hart.memory.addRegion(end, DRAM_BASE + DRAM_SIZE - end);
+    }
+}
+
 // Puts the rest of the platform an arch test expects around the ELF it was
 // handed. An ELF only carries the parts of RAM that hold something, but the
 // linker script gave the test the whole window: its stack sits in a hole
@@ -370,9 +406,10 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         result.detail = std::string("could not map ELF: ") + e.what();
         return result;
     }
-    // A riscv-test asks nothing of the platform beyond the memory it is linked
-    // into, so it is left with exactly what its ELF carries.
+    // An arch test wants a whole platform around it; a riscv-test wants only
+    // the RAM its environment boots on beyond what the ELF carries.
     if (arch) addPlatform(hart);
+    else addDram(hart);
     hart.reset(elf.header.entry);
     result.started = true;
 
