@@ -474,54 +474,63 @@ Instr Hart::decode() {
 u64 Hart::execute() {
     Instr instr = decode();
     u64 next_pc = pc + 4;
+    u64 &rd = regs[instr.rd()];
+    u64 rs1 = regs[instr.rs1()];
+    u64 rs2 = regs[instr.rs2()];
+    i64 rs1_i64 = static_cast<i64>(rs1);
+    i64 rs2_i64 = static_cast<i64>(rs2);
+    u32 rs1_u32 = static_cast<u32>(rs1);
+    u32 rs2_u32 = static_cast<u32>(rs2);
+    i32 rs1_i32 = static_cast<i32>(rs1);
+    i32 rs2_i32 = static_cast<i32>(rs2);
     switch (instr.opcode()) {
     case OPCODE_JAL:
         if (((pc + instr.immJ()) & 3) != 0) {
             throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immJ());
         }
-        regs[instr.rd()] = pc + 4;
+        rd = pc + 4;
         next_pc = pc + instr.immJ();
         break;
     case OPCODE_JALR: {
         // JALR clears bit 0 of the target, but not bit 1: misa.C is hardwired
         // off, so IALIGN is 32 and a target that is 2 mod 4 still traps. The
         // exception is reported on the jalr itself, so rd must stay untouched.
-        u64 target = (regs[instr.rs1()] + instr.immI()) & ~1ull;
+        u64 target = (rs1 + instr.immI()) & ~1ull;
         if ((target & 3) != 0) {
             throw Exception(EXCEPTION_INSTR_MISALIGN, target);
         }
-        regs[instr.rd()] = pc + 4;
+        rd = pc + 4;
         next_pc = target;
         break;
     }
     case OPCODE_LUI:
-        regs[instr.rd()] = instr.immU();
+        rd = instr.immU();
         break;
     case OPCODE_AUIPC:
-        regs[instr.rd()] = pc + instr.immU();
+        rd = pc + instr.immU();
         break;
     case OPCODE_LOAD:
         switch (instr.funct3()) {
         case FUNCT3_LB:
-            regs[instr.rd()] = sext<8>(load(regs[instr.rs1()] + instr.immI(), 1));
+            rd = sext<8>(load(rs1 + instr.immI(), 1));
             break;
         case FUNCT3_LH:
-            regs[instr.rd()] = sext<16>(load(regs[instr.rs1()] + instr.immI(), 2));
+            rd = sext<16>(load(rs1 + instr.immI(), 2));
             break;
         case FUNCT3_LW:
-            regs[instr.rd()] = sext<32>(load(regs[instr.rs1()] + instr.immI(), 4));
+            rd = sext<32>(load(rs1 + instr.immI(), 4));
             break;
         case FUNCT3_LD:
-            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 8);
+            rd = load(rs1 + instr.immI(), 8);
             break;
         case FUNCT3_LBU:
-            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 1);
+            rd = load(rs1 + instr.immI(), 1);
             break;
         case FUNCT3_LHU:
-            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 2);
+            rd = load(rs1 + instr.immI(), 2);
             break;
         case FUNCT3_LWU:
-            regs[instr.rd()] = load(regs[instr.rs1()] + instr.immI(), 4);
+            rd = load(rs1 + instr.immI(), 4);
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -530,17 +539,17 @@ u64 Hart::execute() {
     case OPCODE_STORE:
         switch (instr.funct3()) {
         case FUNCT3_SB:
-            store(regs[instr.rs1()] + instr.immS(), 1, regs[instr.rs2()] & 0xff);
+            store(rs1 + instr.immS(), 1, rs2 & 0xff);
             break;
         case FUNCT3_SH:
-            store(regs[instr.rs1()] + instr.immS(), 2, regs[instr.rs2()] & 0xffff);
+            store(rs1 + instr.immS(), 2, rs2 & 0xffff);
             break;
         case FUNCT3_SW:
-            store(regs[instr.rs1()] + instr.immS(), 4, 
-                    regs[instr.rs2()] & 0xffffffff);
+            store(rs1 + instr.immS(), 4, 
+                    rs2 & 0xffffffff);
             break;
         case FUNCT3_SD:
-            store(regs[instr.rs1()] + instr.immS(), 8, regs[instr.rs2()]);
+            store(rs1 + instr.immS(), 8, rs2);
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -551,29 +560,28 @@ u64 Hart::execute() {
         case FUNCT7_OP:
             switch (instr.funct3()) {
             case FUNCT3_ADD:
-                regs[instr.rd()] = regs[instr.rs1()] + regs[instr.rs2()];
+                rd = rs1 + rs2;
                 break;
             case FUNCT3_SLL:
-                regs[instr.rd()] = regs[instr.rs1()] << regs[instr.rs2()];
+                rd = rs1 << rs2;
                 break;
             case FUNCT3_SLT:
-                regs[instr.rd()] = (static_cast<i64>(regs[instr.rs1()])
-                        < static_cast<i64>(regs[instr.rs2()])) ? 1 : 0;
+                rd = (rs1_i64 < rs2_i64) ? 1 : 0;
                 break;
             case FUNCT3_SLTU:
-                regs[instr.rd()] = (regs[instr.rs1()] < regs[instr.rs2()]) ? 1 : 0;
+                rd = (rs1 < rs2) ? 1 : 0;
                 break;
             case FUNCT3_XOR:
-                regs[instr.rd()] = regs[instr.rs1()] ^ regs[instr.rs2()];
+                rd = rs1 ^ rs2;
                 break;
             case FUNCT3_OR:
-                regs[instr.rd()] = regs[instr.rs1()] | regs[instr.rs2()];
+                rd = rs1 | rs2;
                 break;
             case FUNCT3_AND:
-                regs[instr.rd()] = regs[instr.rs1()] & regs[instr.rs2()];
+                rd = rs1 & rs2;
                 break;
             case FUNCT3_SRL:
-                regs[instr.rd()] = regs[instr.rs1()] >> regs[instr.rs2()];
+                rd = rs1 >> rs2;
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -582,20 +590,19 @@ u64 Hart::execute() {
         case FUNCT7_OP_ALT:
             switch (instr.funct3()) {
             case FUNCT3_SUB:
-                regs[instr.rd()] = regs[instr.rs1()] - regs[instr.rs2()];
+                rd = rs1 - rs2;
                 break;
             case FUNCT3_SRA:
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) 
-                    >> regs[instr.rs2()];
+                rd = rs1_i64 >> rs2;
                 break;
             case FUNCT3_ANDN:
-                regs[instr.rd()] = regs[instr.rs1()] & ~regs[instr.rs2()];
+                rd = rs1 & ~rs2;
                 break;
             case FUNCT3_ORN:
-                regs[instr.rd()] = regs[instr.rs1()] | ~regs[instr.rs2()];
+                rd = rs1 | ~rs2;
                 break;
             case FUNCT3_XNOR:
-                regs[instr.rd()] = ~(regs[instr.rs1()] ^ regs[instr.rs2()]);
+                rd = ~(rs1 ^ rs2);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -604,13 +611,13 @@ u64 Hart::execute() {
         case FUNCT7_SHADD:
             switch (instr.funct3()) {
             case FUNCT3_SH1ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 1);
+                rd = rs2 + (rs1 << 1);
                 break;
             case FUNCT3_SH2ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 2);
+                rd = rs2 + (rs1 << 2);
                 break;
             case FUNCT3_SH3ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (regs[instr.rs1()] << 3);
+                rd = rs2 + (rs1 << 3);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -619,68 +626,58 @@ u64 Hart::execute() {
         case FUNCT7_MULDIV:
             switch (instr.funct3()) {
             case FUNCT3_MUL:
-                regs[instr.rd()] = regs[instr.rs1()] * regs[instr.rs2()];
+                rd = rs1 * rs2;
                 break;
             case FUNCT3_MULH: {
-                __int128 product =
-                    static_cast<__int128>(static_cast<i64>(regs[instr.rs1()]))
-                    * static_cast<__int128>(static_cast<i64>(regs[instr.rs2()]));
-                regs[instr.rd()] = static_cast<u64>(product >> 64);
+                __int128 product = static_cast<__int128>(rs1_i64) * static_cast<__int128>(rs2_i64);
+                rd = static_cast<u64>(product >> 64);
                 break;
             }
             case FUNCT3_MULHSU: {
-                __int128 product =
-                    static_cast<__int128>(static_cast<i64>(regs[instr.rs1()]))
-                    * static_cast<__int128>(regs[instr.rs2()]);
-                regs[instr.rd()] = static_cast<u64>(product >> 64);
+                __int128 product = static_cast<__int128>(rs1_i64) * static_cast<__int128>(rs2);
+                rd = static_cast<u64>(product >> 64);
                 break;
                                 }
             case FUNCT3_MULHU: {
-                __int128 product =
-                    static_cast<__int128>(regs[instr.rs1()])
-                    * static_cast<__int128>(regs[instr.rs2()]);
-                regs[instr.rd()] = static_cast<u64>(product >> 64);
+                __int128 product = static_cast<__int128>(rs1) * static_cast<__int128>(rs2);
+                rd = static_cast<u64>(product >> 64);
                 break;
                                }
             case FUNCT3_DIV:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = static_cast<u64>(-1);
+                if (rs2 == 0) {
+                    rd = static_cast<u64>(-1);
                     break;
                 }
-                if (regs[instr.rs1()] == (1ull << 63) 
-                        && static_cast<i64>(regs[instr.rs2()]) == -1) {
-                    regs[instr.rd()] = regs[instr.rs1()];
+                if (rs1 == (1ull << 63) && rs2_i64 == -1) {
+                    rd = rs1;
                     break;
                 }
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()])
-                    / static_cast<i64>(regs[instr.rs2()]);
+                rd = rs1_i64 / rs2_i64;
                 break;
             case FUNCT3_DIVU:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = ~0ull;
+                if (rs2 == 0) {
+                    rd = ~0ull;
                     break;
                 }
-                regs[instr.rd()] = regs[instr.rs1()] / regs[instr.rs2()];
+                rd = rs1 / rs2;
                 break;
             case FUNCT3_REM:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = regs[instr.rs1()];
+                if (rs2 == 0) {
+                    rd = rs1;
                     break;
                 }
-                if (regs[instr.rs1()] == (1ull << 63) 
-                        && static_cast<i64>(regs[instr.rs2()]) == -1) {
-                    regs[instr.rd()] = 0;
+                if (rs1 == (1ull << 63) && rs2_i64 == -1) {
+                    rd = 0;
                     break;
                 }
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()])
-                    % static_cast<i64>(regs[instr.rs2()]);
+                rd = rs1_i64 % rs2_i64;
                 break;
             case FUNCT3_REMU:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = regs[instr.rs1()];
+                if (rs2 == 0) {
+                    rd = rs1;
                     break;
                 }
-                regs[instr.rd()] = regs[instr.rs1()] % regs[instr.rs2()];
+                rd = rs1 % rs2;
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -689,18 +686,16 @@ u64 Hart::execute() {
         case FUNCT7_MIN_MAX:
             switch (instr.funct3()) {
             case FUNCT3_MAX:
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) > static_cast<i64>(regs[instr.rs2()])
-                    ? regs[instr.rs1()] : regs[instr.rs2()];
+                rd = rs1_i64 > rs2_i64 ? rs1 : rs2;
                 break;
             case FUNCT3_MAXU:
-                regs[instr.rd()] = regs[instr.rs1()] > regs[instr.rs2()] ? regs[instr.rs1()] : regs[instr.rs2()];
+                rd = rs1 > rs2 ? rs1 : rs2;
                 break;
             case FUNCT3_MIN:
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) < static_cast<i64>(regs[instr.rs2()])
-                    ? regs[instr.rs1()] : regs[instr.rs2()];
+                rd = rs1_i64 < rs2_i64 ? rs1 : rs2;
                 break;
             case FUNCT3_MINU:
-                regs[instr.rd()] = regs[instr.rs1()] < regs[instr.rs2()] ? regs[instr.rs1()] : regs[instr.rs2()];
+                rd = rs1 < rs2 ? rs1 : rs2;
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -709,20 +704,21 @@ u64 Hart::execute() {
         case FUNCT7_ROTATE:
             switch (instr.funct3()) {
             case FUNCT3_ROL: {
-                u32 shamt = regs[instr.rs2()] & 0x3f;
-                u64 rs1 = regs[instr.rs1()];
-                regs[instr.rd()] = (rs1 << shamt) | (rs1 >> (64 - shamt));
+                u32 shamt = rs2 & 0x3f;
+                rd = (rs1 << shamt) | (rs1 >> (64 - shamt));
                 break;
             }
             case FUNCT3_ROR: {
-                u32 shamt = regs[instr.rs2()] & 0x3f;
-                u64 rs1 = regs[instr.rs1()];
-                regs[instr.rd()] = (rs1 >> shamt) | (rs1 << (64 - shamt));
+                u32 shamt = rs2 & 0x3f;
+                rd = (rs1 >> shamt) | (rs1 << (64 - shamt));
                 break;
             }
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
+            break;
+        case FUNCT7_BSET:
+            rd = rs1 | (1 << (rs2 & 63));
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -731,48 +727,46 @@ u64 Hart::execute() {
     case OPCODE_OP_IMM:
         switch (instr.funct3()) {
         case FUNCT3_ADDI:
-            regs[instr.rd()] = regs[instr.rs1()] + instr.immI();
+            rd = rs1 + instr.immI();
             break;
         case FUNCT3_ORI:
-            regs[instr.rd()] = regs[instr.rs1()] | instr.immI();
+            rd = rs1 | instr.immI();
             break;
         case FUNCT3_XORI:
-            regs[instr.rd()] = regs[instr.rs1()] ^ instr.immI();
+            rd = rs1 ^ instr.immI();
             break;
         case FUNCT3_ANDI:
-            regs[instr.rd()] = regs[instr.rs1()] & instr.immI();
+            rd = rs1 & instr.immI();
             break;
         case FUNCT3_SLTI:
-            regs[instr.rd()] = (static_cast<i64>(regs[instr.rs1()])
-                    < instr.immI()) ? 1 : 0;
+            rd = (rs1_i64 < instr.immI()) ? 1 : 0;
             break;
         case FUNCT3_SLTIU:
-            regs[instr.rd()] = (regs[instr.rs1()]
-                    < static_cast<u64>(instr.immI())) ? 1 : 0;
+            rd = (rs1 < static_cast<u64>(instr.immI())) ? 1 : 0;
             break;
         case FUNCT3_SLLI: {
             switch (instr.funct6()) {
             case FUNCT6_SLLI: {
                 u64 shift = instr.shamt();
-                regs[instr.rd()] = regs[instr.rs1()] << shift;
+                rd = rs1 << shift;
                 break;
             }
             default:
                 switch (instr.func12()) {
                 case FUNCT12_CLZ:
-                    regs[instr.rd()] = std::countl_zero(regs[instr.rs1()]);
+                    rd = std::countl_zero(rs1);
                     break;
                 case FUNCT12_CTZ:
-                    regs[instr.rd()] = std::countr_zero(regs[instr.rs1()]);
+                    rd = std::countr_zero(rs1);
                     break;
                 case FUNCT12_CPOP:
-                    regs[instr.rd()] = std::popcount(regs[instr.rs1()]);
+                    rd = std::popcount(rs1);
                     break;
                 case FUNCT12_SEXT_B:
-                    regs[instr.rd()] = sext<8>(regs[instr.rs1()] & 0xff);
+                    rd = sext<8>(rs1 & 0xff);
                     break;
                 case FUNCT12_SEXT_H:
-                    regs[instr.rd()] = sext<16>(regs[instr.rs1()] & 0xffff);
+                    rd = sext<16>(rs1 & 0xffff);
                     break;
                 default:
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -784,32 +778,32 @@ u64 Hart::execute() {
         case FUNCT3_SRLI_SRAI:
             switch (instr.funct6()) {
             case FUNCT6_SRLI:
-                regs[instr.rd()] = regs[instr.rs1()] >> instr.shamt();
+                rd = rs1 >> instr.shamt();
                 break;
             case FUNCT6_SRAI:
-                regs[instr.rd()] = static_cast<i64>(regs[instr.rs1()]) >> instr.shamt();
+                rd = rs1_i64 >> instr.shamt();
                 break;
             case FUNCT6_RORI:
-                regs[instr.rd()] = (regs[instr.rs1()] >> instr.shamt()) | (regs[instr.rs1()] << (64 - instr.shamt()));
+                rd = (rs1 >> instr.shamt()) | (rs1 << (64 - instr.shamt()));
                 break;
             default:
                 switch (instr.func12()) {
                 case FUNCT12_ORC_B: {
                     u64 result = 0;
                     for (int i = 0; i < 8; ++i) {
-                        if ((regs[instr.rs1()] >> (i * 8)) & 0xff) {
+                        if ((rs1 >> (i * 8)) & 0xff) {
                             result |= 0xffull << (i * 8);
                         }
                     }
-                    regs[instr.rd()] = result;
+                    rd = result;
                     break;
                 }
                 case FUNCT12_REV8: {
                     u64 result = 0;
                     for (int i = 0; i < 8; ++i) {
-                        result |= ((regs[instr.rs1()] >> (i * 8)) & 0xff) << ((7 - i) * 8);
+                        result |= ((rs1 >> (i * 8)) & 0xff) << ((7 - i) * 8);
                     }
-                    regs[instr.rd()] = result;
+                    rd = result;
                     break;
                 }
                 default:
@@ -825,7 +819,7 @@ u64 Hart::execute() {
     case OPCODE_OP_IMM_32:
         switch (instr.funct3()) {
         case FUNCT3_ADDIW:
-            regs[instr.rd()] = sext<32>(regs[instr.rs1()] + instr.immI());
+            rd = sext<32>(rs1 + instr.immI());
             break;
         case FUNCT3_SLLI:
             switch (instr.funct6()) {
@@ -833,21 +827,21 @@ u64 Hart::execute() {
                 if (instr.shamt() >= 32) {
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                 }
-                regs[instr.rd()] = sext<32>(regs[instr.rs1()] << instr.immI());
+                rd = sext<32>(rs1 << instr.immI());
                 break;
             case FUNCT6_SLLI_UW:
-                regs[instr.rd()] = static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << instr.shamt();
+                rd = static_cast<u64>(rs1_u32) << instr.shamt();
                 break;
             default:
                 switch (instr.func12()) {
                 case FUNCT12_CLZ:
-                    regs[instr.rd()] = std::countl_zero(static_cast<u32>(regs[instr.rs1()]));
+                    rd = std::countl_zero(rs1_u32);
                     break;
                 case FUNCT12_CTZ:
-                    regs[instr.rd()] = std::countr_zero(static_cast<u32>(regs[instr.rs1()]));
+                    rd = std::countr_zero(rs1_u32);
                     break;
                 case FUNCT12_CPOP:
-                    regs[instr.rd()] = std::popcount(static_cast<u32>(regs[instr.rs1()]));
+                    rd = std::popcount(rs1_u32);
                     break;
                 default:
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -858,16 +852,13 @@ u64 Hart::execute() {
         case FUNCT3_SRLIW_SRAIW:
             switch (instr.funct7()) {
             case FUNCT7_SRLI:
-                regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()])
-                   >> instr.immI());
+                rd = sext<32>(rs1_u32 >> instr.immI());
                 break;
             case FUNCT7_SRAI:
-                regs[instr.rd()] = sext<32>(static_cast<i32>(regs[instr.rs1()])
-                       >> instr.immI());
+                rd = sext<32>(rs1_i32 >> instr.immI());
                 break;
             case FUNCT7_ROTATE:
-                regs[instr.rd()] = sext<32>((static_cast<u32>(regs[instr.rs1()]) >> instr.shamt())
-                    | (static_cast<u32>(regs[instr.rs1()]) << (32 - instr.shamt())));
+                rd = sext<32>((rs1_u32 >> instr.shamt()) | (rs1_u32 << (32 - instr.shamt())));
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -882,15 +873,13 @@ u64 Hart::execute() {
         case FUNCT7_OP:
             switch (instr.funct3()) {
             case FUNCT3_ADD:
-                regs[instr.rd()] = sext<32>(regs[instr.rs1()] + regs[instr.rs2()]);
+                rd = sext<32>(rs1 + rs2);
                 break;
             case FUNCT3_SLL:
-                regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()])
-                        << regs[instr.rs2()]);
+                rd = sext<32>(rs1_u32 << rs2);
                 break;
             case FUNCT3_SRL:
-                    regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()])
-                            >> regs[instr.rs2()]);
+                    rd = sext<32>(rs1_u32 >> rs2);
                     break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -899,11 +888,10 @@ u64 Hart::execute() {
         case FUNCT7_OP_ALT:
             switch (instr.funct3()) {
             case FUNCT3_SUB:
-                regs[instr.rd()] = sext<32>(regs[instr.rs1()] - regs[instr.rs2()]);
+                rd = sext<32>(rs1 - rs2);
                 break;
             case FUNCT3_SRA:
-                regs[instr.rd()] = sext<32>(static_cast<i32>(regs[instr.rs1()])
-                       >> regs[instr.rs2()]);
+                rd = sext<32>(rs1_i32 >> rs2);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -912,13 +900,13 @@ u64 Hart::execute() {
         case FUNCT7_ADD_UW:
             switch (instr.funct3()) {
             case FUNCT3_ADD_UW:
-                regs[instr.rd()] = static_cast<u32>(regs[instr.rs1()]) + regs[instr.rs2()];
+                rd = rs1_u32 + rs2;
                 break;
             case FUNCT3_ZEXT_H:
                 if (instr.rs2() != 0) {
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                 }
-                regs[instr.rd()] = static_cast<u16>(regs[instr.rs1()]);
+                rd = static_cast<u16>(rs1);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -927,13 +915,13 @@ u64 Hart::execute() {
         case FUNCT7_SHADD:
             switch (instr.funct3()) {
             case FUNCT3_SH1ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 1);
+                rd = rs2 + (static_cast<u64>(rs1_u32) << 1);
                 break;
             case FUNCT3_SH2ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 2);
+                rd = rs2 + (static_cast<u64>(rs1_u32) << 2);
                 break;
             case FUNCT3_SH3ADD:
-                regs[instr.rd()] = regs[instr.rs2()] + (static_cast<u64>(static_cast<u32>(regs[instr.rs1()])) << 3);
+                rd = rs2 + (static_cast<u64>(rs1_u32) << 3);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -942,49 +930,43 @@ u64 Hart::execute() {
         case FUNCT7_MULDIV:
             switch (instr.funct3()) {
             case FUNCT3_MULW:
-                regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()])
-                        * static_cast<u32>(regs[instr.rs2()]));
+                rd = sext<32>(rs1_u32 * rs2_u32);
                 break;
             case FUNCT3_DIVW:
-                if (static_cast<i32>(regs[instr.rs2()]) == 0) {
-                    regs[instr.rd()] = 0xffffffffffffffff;
+                if (rs2_i32 == 0) {
+                    rd = 0xffffffffffffffff;
                     break;
                 }
-                if (regs[instr.rs1()] == (1ull << 31) 
-                        && static_cast<i32>(regs[instr.rs2()]) == -1) {
-                    regs[instr.rd()] = static_cast<i32>(regs[instr.rs2()]);
+                if (rs1 == (1ull << 31) && rs2_i32 == -1) {
+                    rd = rs2_i32;
                     break;
                 }
-                regs[instr.rd()] = static_cast<i32>(regs[instr.rs1()])
-                    / static_cast<i32>(regs[instr.rs2()]);
+                rd = rs1_i32 / rs2_i32;
                 break;
             case FUNCT3_DIVUW:
-                if (static_cast<u32>(regs[instr.rs2()]) == 0) {
-                    regs[instr.rd()] = ~0ull;
+                if (rs2_u32 == 0) {
+                    rd = ~0ull;
                     break;
                 }
-                regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()])
-                    / static_cast<u32>(regs[instr.rs2()]));
+                rd = sext<32>(rs1_u32 / rs2_u32);
                 break;
             case FUNCT3_REMW:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = sext<32>(regs[instr.rs1()]);
+                if (rs2 == 0) {
+                    rd = sext<32>(rs1);
                     break;
                 }
-                if (regs[instr.rs1()] == (1ull << 63) 
-                        && static_cast<i32>(regs[instr.rs2()]) == -1) {
-                    regs[instr.rd()] = 0;
+                if (rs1 == (1ull << 63) && rs2_i32 == -1) {
+                    rd = 0;
                     break;
                 }
-                regs[instr.rd()] = sext<32>(static_cast<i32>(regs[instr.rs1()])
-                    % static_cast<i32>(regs[instr.rs2()]));
+                rd = sext<32>(rs1_i32 % rs2_i32);
                 break;
             case FUNCT3_REMUW:
-                if (regs[instr.rs2()] == 0) {
-                    regs[instr.rd()] = sext<32>(regs[instr.rs1()]);
+                if (rs2 == 0) {
+                    rd = sext<32>(rs1);
                     break;
                 }
-                regs[instr.rd()] = sext<32>(static_cast<u32>(regs[instr.rs1()]) % static_cast<u32>(regs[instr.rs2()]));
+                rd = sext<32>(rs1_u32 % rs2_u32);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -993,15 +975,13 @@ u64 Hart::execute() {
         case FUNCT7_ROTATE:
             switch (instr.funct3()) {
             case FUNCT3_ROL: {
-                u32 shamt = regs[instr.rs2()] & 0x1f;
-                u32 rs1 = static_cast<u32>(regs[instr.rs1()]);
-                regs[instr.rd()] = sext<32>((rs1 << shamt) | (rs1 >> (32 - shamt)));
+                u32 shamt = rs2 & 0x1f;
+                rd = sext<32>((rs1_u32 << shamt) | (rs1_u32 >> (32 - shamt)));
                 break;
             }
             case FUNCT3_ROR: {
-                u32 shamt = regs[instr.rs2()] & 0x1f;
-                u32 rs1 = static_cast<u32>(regs[instr.rs1()]);
-                regs[instr.rd()] = sext<32>((rs1 >> shamt) | (rs1 << (32 - shamt)));
+                u32 shamt = rs2 & 0x1f;
+                rd = sext<32>((rs1_u32 >> shamt) | (rs1_u32 << (32 - shamt)));
                 break;
             }
             default:
@@ -1015,7 +995,7 @@ u64 Hart::execute() {
     case OPCODE_BRANCH:
         switch (instr.funct3()) {
         case FUNCT3_BNE:
-            if (regs[instr.rs1()] != regs[instr.rs2()]) {
+            if (rs1 != rs2) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1023,7 +1003,7 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_BEQ:
-            if (regs[instr.rs1()] == regs[instr.rs2()]) {
+            if (rs1 == rs2) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1031,8 +1011,7 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_BLT:
-            if (static_cast<i64>(regs[instr.rs1()])
-                    < static_cast<i64>(regs[instr.rs2()])) {
+            if (rs1_i64 < rs2_i64) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1040,8 +1019,7 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_BGE:
-            if (static_cast<i64>(regs[instr.rs1()])
-                    >= static_cast<i64>(regs[instr.rs2()])) {
+            if (rs1_i64 >= rs2_i64) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1049,7 +1027,7 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_BLTU:
-            if (regs[instr.rs1()] < regs[instr.rs2()]) {
+            if (rs1 < rs2) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1057,7 +1035,7 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_BGEU:
-            if (regs[instr.rs1()] >= regs[instr.rs2()]) {
+            if (rs1 >= rs2) {
                 if (((pc + instr.immB()) & 3) != 0) {
                     throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
                 }
@@ -1076,9 +1054,9 @@ u64 Hart::execute() {
         // reserved rs2!=0 encoding first, since an illegal instruction
         // outranks an address-misaligned one.
         if (instr.funct5() != FUNCT5_LR) {
-            if ((instr.funct3() == FUNCT3_AMO_32 && regs[instr.rs1()] % 4 != 0)
-                    || (instr.funct3() == FUNCT3_AMO_64 && regs[instr.rs1()] % 8 != 0)) {
-                throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+            if ((instr.funct3() == FUNCT3_AMO_32 && rs1 % 4 != 0)
+                    || (instr.funct3() == FUNCT3_AMO_64 && rs1 % 8 != 0)) {
+                throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
             }
         }
         switch (instr.funct5()) {
@@ -1088,22 +1066,22 @@ u64 Hart::execute() {
             }
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
-                if (regs[instr.rs1()] % 4 != 0) {
-                    throw Exception(EXCEPTION_LOAD_MISALIGN, regs[instr.rs1()]);
+                if (rs1 % 4 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
                 }
                 reserveSize = 4;
-                reserveAddr = regs[instr.rs1()];
+                reserveAddr = rs1;
                 reserveValid = true;
-                regs[instr.rd()] = sext<32>(load(regs[instr.rs1()], reserveSize));
+                rd = sext<32>(load(rs1, reserveSize));
                 break;
             case FUNCT3_AMO_64:
-                if (regs[instr.rs1()] % 8 != 0) {
-                    throw Exception(EXCEPTION_LOAD_MISALIGN, regs[instr.rs1()]);
+                if (rs1 % 8 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
                 }
                 reserveSize = 8;
-                reserveAddr = regs[instr.rs1()];
+                reserveAddr = rs1;
                 reserveValid = true;
-                regs[instr.rd()] = load(regs[instr.rs1()], reserveSize);
+                rd = load(rs1, reserveSize);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1112,25 +1090,25 @@ u64 Hart::execute() {
         case FUNCT5_SC:
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
-                if (reserveValid && reserveSize == 4 && reserveAddr == regs[instr.rs1()]) {
+                if (reserveValid && reserveSize == 4 && reserveAddr == rs1) {
                     if (reserveAddr % reserveSize != 0) {
-                        throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+                        throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
                     }
-                    store(regs[instr.rs1()], 4, regs[instr.rs2()]);
-                    regs[instr.rd()] = 0;
+                    store(rs1, 4, rs2);
+                    rd = 0;
                 } else {
-                    regs[instr.rd()] = 1;
+                    rd = 1;
                 }
                 break;
             case FUNCT3_AMO_64:
-                if (reserveValid && reserveSize == 8 && reserveAddr == regs[instr.rs1()]) {
+                if (reserveValid && reserveSize == 8 && reserveAddr == rs1) {
                     if (reserveAddr % reserveSize != 0) {
-                        throw Exception(EXCEPTION_STORE_MISALIGN, regs[instr.rs1()]);
+                        throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
                     }
-                    store(regs[instr.rs1()], 8, regs[instr.rs2()]);
-                    regs[instr.rd()] = 0;
+                    store(rs1, 8, rs2);
+                    rd = 0;
                 } else {
-                    regs[instr.rd()] = 1;
+                    rd = 1;
                 }
                 break;
             default:
@@ -1143,15 +1121,15 @@ u64 Hart::execute() {
         case FUNCT5_ADD:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, tmp + static_cast<u32>(regs[instr.rs2()]));
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, tmp + rs2_u32);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp + regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp + rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1161,15 +1139,15 @@ u64 Hart::execute() {
         case FUNCT5_SWAP:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, static_cast<u32>(regs[instr.rs2()]));
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, rs2_u32);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1179,15 +1157,15 @@ u64 Hart::execute() {
         case FUNCT5_AND:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, tmp & static_cast<u32>(regs[instr.rs2()]));
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, tmp & rs2_u32);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp & regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp & rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1197,15 +1175,15 @@ u64 Hart::execute() {
         case FUNCT5_XOR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, tmp ^ static_cast<u32>(regs[instr.rs2()]));
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, tmp ^ rs2_u32);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp ^ regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp ^ rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1215,15 +1193,15 @@ u64 Hart::execute() {
         case FUNCT5_OR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, tmp | static_cast<u32>(regs[instr.rs2()]));
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, tmp | rs2_u32);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp | regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp | rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1233,17 +1211,15 @@ u64 Hart::execute() {
         case FUNCT5_MAX:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, static_cast<i32>(tmp) > static_cast<i32>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, static_cast<i32>(tmp) > rs2_i32 ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, static_cast<i64>(tmp) > static_cast<i64>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, static_cast<i64>(tmp) > rs2_i64 ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1253,17 +1229,16 @@ u64 Hart::execute() {
         case FUNCT5_MIN:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, static_cast<i32>(tmp) < static_cast<i32>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, static_cast<i32>(tmp) < rs2_i32 ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, static_cast<i64>(tmp) < static_cast<i64>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, static_cast<i64>(tmp) < static_cast<i64>(rs2)
+                    ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1273,17 +1248,17 @@ u64 Hart::execute() {
         case FUNCT5_MAXU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, static_cast<u32>(tmp) > static_cast<u32>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, static_cast<u32>(tmp) > static_cast<u32>(rs2)
+                    ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp > regs[instr.rs2()]
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp > rs2
+                    ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1293,17 +1268,17 @@ u64 Hart::execute() {
         case FUNCT5_MINU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(regs[instr.rs1()], 4, Access::Store));
-                store(regs[instr.rs1()], 4, static_cast<u32>(tmp) < static_cast<u32>(regs[instr.rs2()])
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
+                store(rs1, 4, static_cast<u32>(tmp) < static_cast<u32>(rs2)
+                    ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(regs[instr.rs1()], 8, Access::Store);
-                store(regs[instr.rs1()], 8, tmp < regs[instr.rs2()]
-                    ? tmp : regs[instr.rs2()]);
-                regs[instr.rd()] = tmp;
+                u64 tmp = load(rs1, 8, Access::Store);
+                store(rs1, 8, tmp < rs2
+                    ? tmp : rs2);
+                rd = tmp;
                 break;
             }
             default:
@@ -1379,9 +1354,9 @@ u64 Hart::execute() {
         case FUNCT3_CSRRW: {
             try {
                 u64 old = (instr.rd() != 0) ? csrs.read(instr.func12()) : 0;
-                csrs.write(instr.func12(), regs[instr.rs1()]);
+                csrs.write(instr.func12(), rs1);
                 if (instr.rd() != 0)
-                    regs[instr.rd()] = old;
+                    rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;
@@ -1392,8 +1367,8 @@ u64 Hart::execute() {
             try {
                 u64 old = csrs.read(instr.func12());
                 if (instr.rs1() != 0)
-                    csrs.bitset(instr.func12(), regs[instr.rs1()]);
-                regs[instr.rd()] = old;
+                    csrs.bitset(instr.func12(), rs1);
+                rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;
@@ -1404,8 +1379,8 @@ u64 Hart::execute() {
             try {
                 u64 old = csrs.read(instr.func12());
                 if (instr.rs1() != 0)
-                    csrs.bitclear(instr.func12(), regs[instr.rs1()]);
-                regs[instr.rd()] = old;
+                    csrs.bitclear(instr.func12(), rs1);
+                rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;
@@ -1417,7 +1392,7 @@ u64 Hart::execute() {
                 u64 old = (instr.rd() != 0) ? csrs.read(instr.func12()) : 0;
                 csrs.write(instr.func12(), instr.rs1());
                 if (instr.rd() != 0)
-                    regs[instr.rd()] = old;
+                    rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;
@@ -1429,7 +1404,7 @@ u64 Hart::execute() {
                 u64 old = csrs.read(instr.func12());
                 if (instr.rs1() != 0)
                     csrs.bitset(instr.func12(), instr.rs1());
-                regs[instr.rd()] = old;
+                rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;
@@ -1441,7 +1416,7 @@ u64 Hart::execute() {
                 u64 old = csrs.read(instr.func12());
                 if (instr.rs1() != 0)
                     csrs.bitclear(instr.func12(), instr.rs1());
-                regs[instr.rd()] = old;
+                rd = old;
                 break;
             } catch (Exception &e) {
                 e.val = instr.raw;

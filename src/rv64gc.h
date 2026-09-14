@@ -62,6 +62,9 @@ constexpr u32 FUNCT7_OP_ALT = 0b0100000;
 constexpr u32 FUNCT7_SRLI = 0b0000000;
 constexpr u32 FUNCT7_SRAI = 0b0100000;
 constexpr u32 FUNCT7_ROTATE = 0b0110000;
+constexpr u32 FUNCT7_BSET = 0b0010100;
+constexpr u32 FUNCT7_BCLR_BEXT = 0b0100100;
+constexpr u32 FUNCT7_BINV = 0b0110100;
 constexpr u32 FUNCT7_SFENCE_VMA = 0b0001001;
 constexpr u32 FUNCT7_SINVAL_VMA = 0b0001011;
 constexpr u32 FUNCT7_SFENCE_W_INVAL_IR = 0b0001100;
@@ -72,6 +75,9 @@ constexpr u32 FUNCT6_SRAI = 0b010000;
 constexpr u32 FUNCT6_RORI = 0b011000;
 constexpr u32 FUNCT6_SLLI_UW = 0b000010;
 constexpr u32 FUNCT6_SLLIW = 0b000000;
+constexpr u32 FUNCT6_BSETI = 0b001010;
+constexpr u32 FUNCT6_BCLRI_BEXTI = 0b010010;
+constexpr u32 FUNCT6_BINVI = 0b011010;
 
 constexpr u32 FUNCT5_LR = 0b00010;
 constexpr u32 FUNCT5_SC = 0b00011;
@@ -120,6 +126,11 @@ constexpr u32 FUNCT3_XNOR = 0b100;
 
 constexpr u32 FUNCT3_ROL = 0b001;
 constexpr u32 FUNCT3_ROR = 0b101;
+
+constexpr u32 FUNCT3_BSET = 0b001;
+constexpr u32 FUNCT3_BCLR = 0b001;
+constexpr u32 FUNCT3_BINV = 0b001;
+constexpr u32 FUNCT3_BEXT = 0b101;
 
 constexpr u32 FUNCT3_ADD_UW = 0b000;
 constexpr u32 FUNCT3_ZEXT_H = 0b100;
