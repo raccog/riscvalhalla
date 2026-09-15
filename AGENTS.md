@@ -54,8 +54,12 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   translation to sit. Each carries an `Access` (Fetch/Load/Store) down to
   `Memory` so a miss names the right cause, and the AMOs read with
   `Access::Store`, since an AMO reports a store/AMO fault for both halves of
-  its read-modify-write. `Hart::translate` is the hook and is still the
-  identity: `satp` accepts Sv39, but no page-table walk exists yet.
+  its read-modify-write. `Hart::translate` does the Sv39 walk: it is the
+  identity in M-mode and whenever `satp.MODE` is Bare, and otherwise walks
+  three levels, faulting on a reserved PTE rather than treating a Svnapot N
+  or Svpbmt PBMT bit as a hint it may ignore. A fault reading a PTE keeps the
+  cause the walk raised but reports the original virtual address, not the PTE
+  address.
 - `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
   Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
   rather than writing bare bit patterns.
@@ -93,14 +97,27 @@ an extension, update all three in the same change:
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml`
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
-3. `ARCH_EXTENSIONS` in `tests/simulate.cpp`
+3. `ARCH_UNPRIV_GROUPS` / `ARCH_PRIV_GROUPS` in `tests/simulate.cpp` — these
+   name arch-test *directories*, not extensions, which is why `Sv` and
+   `ExceptionsSv` sit beside names like `Zba`
 
-Currently implemented: RV64I, M/Zmmul, Zicsr, Zicntr, Zifencei, Zalrsc, Zaamo,
-Zba, Zbb — machine mode only, `misa.C` hardwired off (so IALIGN is 32 and
-misaligned jump targets trap). S-mode traps and delegation are wired up and
-`satp` is legal, but the config claims `Sm` only: nothing should claim `Ss`
-until address translation actually works, or every arch test fails its
-preamble.
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
+Zbs), Zicsr, Zicntr, Zifencei, and M/S/U mode with Sv39, Svbare, Svade and
+Svinval. `misa` is read-only and reads back `A B I M S U` plus MXL=64;
+`misa.C` is off, so IALIGN is 32 and misaligned jump targets trap.
+
+Two things the CSR file claims that the datapath does not, so do not read them
+as extension support:
+
+- `fflags`/`frm`/`fcsr` and a `FloatRegisters` file exist, and `mstatus.FS` is
+  writable, but no F or D instruction decodes — `OPCODE_LOAD_FP`,
+  `OPCODE_STORE_FP`, `OPCODE_OP_FP`, `OPCODE_MADD` and `OPCODE_MSUB` are
+  declared in `rv64gc.h` and handled nowhere in `execute()`.
+- Many S-mode and M-mode CSRs are implemented as plain storage with wide
+  masks (`stimecmp`, `scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg`
+  windows). Holding the register is not implementing Sstc, Sscofpmf or
+  Ssstateen: the gating bits those need are masked off in `menvcfg` (no STCE,
+  PBMTE or ADUE) and in `mie` (no LCOFI).
 
 ## Style
 
