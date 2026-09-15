@@ -65,7 +65,7 @@ constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
-    "ExceptionsSv"};
+    "ExceptionsSv", "Za64rs"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64im/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a

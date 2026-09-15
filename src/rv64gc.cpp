@@ -1164,7 +1164,7 @@ u64 Hart::execute() {
         case FUNCT5_SC:
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
-                if (reserveValid && reserveSize == 4 && reserveAddr == rs1) {
+                if (reserveValid && reserveSize == 4 && (reserveAddr & ~7ull) == (rs1 & ~7ull)) {
                     if (reserveAddr % reserveSize != 0) {
                         throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
                     }
@@ -1175,7 +1175,7 @@ u64 Hart::execute() {
                 }
                 break;
             case FUNCT3_AMO_64:
-                if (reserveValid && reserveSize == 8 && reserveAddr == rs1) {
+                if (reserveValid && reserveSize == 8 && (reserveAddr & ~7ull) == (rs1 & ~7ull)) {
                     if (reserveAddr % reserveSize != 0) {
                         throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
                     }
