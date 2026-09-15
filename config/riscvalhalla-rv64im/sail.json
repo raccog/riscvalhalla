@@ -578,7 +578,7 @@
       "supported": false
     },
     "Zihpm": {
-      "supported": false
+      "supported": true
     },
     "Zimop": {
       "supported": false
@@ -698,7 +698,7 @@
       "supported": false
     },
     "Zkt": {
-      "supported": false
+      "supported": true
     },
     "Zhinx": {
       "supported": false
@@ -752,21 +752,19 @@
       "supported": false
     },
     "Ssccptr": {
-      "supported": false
+      "supported": true
     },
     "Sscofpmf": {
       "supported": false
     },
     "Sscounterenw": {
-      "supported": false
+      "supported": true
     },
     "Sstc": {
       "supported": false
     },
-    // Enabling Sstvala requires that the exceptions specified in the extension
-    // have their appropriate settings under `base.xtval_nonzero`.
     "Sstvala": {
-      "supported": false
+      "supported": true
     },
     "Svade": {
       "supported": true
