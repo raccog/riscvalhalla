@@ -202,6 +202,10 @@ void Registers::clear() {
     std::fill(std::begin(regs), std::end(regs), 0);
 }
 
+void FloatRegisters::clear() {
+    std::fill(std::begin(regs), std::end(regs), 0);
+}
+
 // satp.MODE is WARL, and the spec makes an unsupported mode reject the write
 // whole -- no field of satp changes -- rather than coercing MODE to something
 // legal. Software probes for Sv39 by writing it and reading satp back, so
@@ -215,6 +219,11 @@ static u64 legalizeSatp(u64 old, u64 written) {
 }
 
 Csrs::Csrs() {
+    // Floating Point CSRs
+    implement({0, 0xf, 0xf, FFLAGS, FCSR});
+    implement({0, 0xf, 0xf, FRM, FCSR, 5});
+    implement({0, ~0ull, ~0ull, FCSR});
+
     // Unprivileged Entropy Source Extension
     // There is no entropy source behind seed, so it reports OPST=DEAD rather
     // than OPST=BIST, which would leave software polling it forever.
@@ -259,7 +268,7 @@ Csrs::Csrs() {
     // Supervisor Protection and Translation
     // ASID is hardwired to 0 (ASIDLEN=0): there is no TLB for an ASID to tag,
     // so only MODE and PPN are writable.
-    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, legalizeSatp});
+    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
     // Supervisor Timer Compare
     implement({0, ~0ull, ~0ull, STIMECMP});
     // Debug/Trace Registers
@@ -391,7 +400,8 @@ u64 Csrs::read(unsigned addr) {
     }
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
-    return regs[addr] & entry.readMask;
+    u64 val = entry.shift ? regs[addr] >> *entry.shift : regs[addr];
+    return val & entry.readMask;
 }
 
 void Csrs::write(unsigned addr, u64 value) {
@@ -422,7 +432,8 @@ void Csrs::write(unsigned addr, u64 value) {
     // so a WARL field whose illegal values reject the whole write can return
     // `old` unchanged. The write mask still applies to whatever it returns.
     if (entry.legalize) value = entry.legalize(old, value);
-    regs[addr] = (value & entry.writeMask) | (old & ~entry.writeMask);
+    u64 val = (value & entry.writeMask) | (old & ~entry.writeMask);
+    regs[addr] = entry.shift ? val << *entry.shift : val;
     if (addr == MINSTRET) instretWritten = true;
 }
 
@@ -459,6 +470,7 @@ void Hart::reset(u64 entry) {
     halted = false;
     trapped = false;
     regs.clear();
+    fregs.clear();
     csrs.reset();
 
     reserveValid = false;

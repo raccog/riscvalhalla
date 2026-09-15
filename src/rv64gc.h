@@ -209,6 +209,10 @@ constexpr u64 SATP_MODE_SV39 = 8;
 // contributes to the root page table's address.
 constexpr u64 SATP_PPN_MASK = 0xfffffffffffull;
 
+// Floating Point CSRs
+constexpr unsigned FFLAGS = 0x001;
+constexpr unsigned FRM = 0x002;
+constexpr unsigned FCSR = 0x003;
 // Unprivileged Entropy Source Extension CSR
 constexpr unsigned SEED = 0x015;
 // Unprivileged Counter/Timers
@@ -460,12 +464,35 @@ public:
     }
 };
 
+struct FloatRegisters {
+private:
+    u64 regs[NUM_REGS];
+
+public:
+    void clear();
+
+    u64& operator[](size_t index) {
+        if (index >= NUM_REGS) {
+            throw std::out_of_range("Register index out of bounds");
+        }
+        return regs[index];
+    }
+
+    const u64& operator[](size_t index) const {
+        if (index >= NUM_REGS) {
+            throw std::out_of_range("Register index out of bounds");
+        }
+        return regs[index];
+    }
+};
+
 struct CsrEntry {
     u64 resetValue;
     u64 writeMask;
     u64 readMask;
     u16 addr;
     std::optional<u16> alias = std::nullopt;
+    std::optional<unsigned> shift = std::nullopt;
     u64 (*legalize)(u64 old, u64 written) = nullptr;
 };
 
@@ -503,6 +530,7 @@ struct Hart {
     Memory memory;
     u64 pc;
     Registers regs;
+    FloatRegisters fregs;
     Csrs csrs;
     bool halted = false;
 
