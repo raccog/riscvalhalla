@@ -17,7 +17,7 @@ bool MemRegion::contains(u64 addr, u64 len) const {
 Memory::Memory() : regions{} {}
 
 u32 MemRegion::fetch(u64 pc) const {
-    if (!contains(pc, 4)) {
+    if (!contains(pc, 2)) {
         throw Exception(EXCEPTION_INSTR_ACCESS, pc);
     }
     // A full instruction is 32 bits, but a compressed one sitting at the very
@@ -72,7 +72,7 @@ u32 Memory::fetch(u64 pc) const {
         throw Exception(EXCEPTION_INSTR_MISALIGN, pc);
     }
     for (const auto &[addr, region] : regions) {
-        if (region.contains(pc, 4)) {
+        if (region.contains(pc, 2)) {
             return region.fetch(pc);
         }
     }
@@ -196,6 +196,26 @@ i64 Instr::immJ() const {
         | ((raw >> 20) & 1) << 11
         | ((raw >> 21) & 0x3ff) << 1;
     return sext<21>(imm);
+}
+
+u16 Instr::quadrant() const {
+    return raw & 0b11;
+}
+
+u16 Instr::funct3C() const {
+    return (raw >> 13) & 0b111;
+}
+
+u16 Instr::rdC() const {
+    return ((raw >> 2) & 0b111) | 0b1000;
+}
+
+u16 Instr::rs1C() const {
+    return ((raw >> 7) & 0b111) | 0b1000;
+}
+
+u64 Instr::nzuimm() const {
+    return ((raw >> 4) & 4) | ((raw >> 2) & 8) | ((raw >> 1) & 0x3c0) | ((raw >> 7) & 0x30);
 }
 
 void Registers::clear() {
@@ -331,8 +351,8 @@ Csrs::Csrs() {
     implement({0, 0, 0xffffffff, MCOUNTEREN});
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
-    // No C extension, so IALIGN=32: mepc[1:0] stays hardwired to 0.
-    implement({0, ~0x3ull, ~0ull, MEPC});
+    // C extension enabled, so IALIGN=16.
+    implement({0, ~0x0ull, ~0ull, MEPC});
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});
@@ -512,7 +532,11 @@ Instr Hart::decode() {
 
 u64 Hart::execute() {
     Instr instr = decode();
-    u64 next_pc = pc + 4;
+
+    u64 next_pc = pc + 2;
+    if (!instr.isCompressed()) {
+        next_pc += 2;
+    }
     u64 &rd = regs[instr.rd()];
     u64 rs1 = regs[instr.rs1()];
     u64 rs2 = regs[instr.rs2()];
@@ -522,24 +546,38 @@ u64 Hart::execute() {
     u32 rs2_u32 = static_cast<u32>(rs2);
     i32 rs1_i32 = static_cast<i32>(rs1);
     i32 rs2_i32 = static_cast<i32>(rs2);
+
+    u64 &rdC = regs[instr.rdC()];
+    u64 rs1C = regs[instr.rs1C()];
+
+    if (instr.isCompressed()) {
+        switch (instr.quadrant()) {
+        case QUADRANT0:
+            switch (instr.funct3C()) {
+            case FUNCT3C_ADDI4SPN:
+                if (instr.nzuimm() == 0) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+                }
+                rdC = regs[2] + instr.nzuimm();
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+            }
+            break;
+        default:
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+        }
+        return next_pc;
+    }
+
     switch (instr.opcode()) {
     case OPCODE_JAL:
-        if (((pc + instr.immJ()) & 3) != 0) {
-            throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immJ());
-        }
         rd = pc + 4;
         next_pc = pc + instr.immJ();
         break;
     case OPCODE_JALR: {
-        // JALR clears bit 0 of the target, but not bit 1: misa.C is hardwired
-        // off, so IALIGN is 32 and a target that is 2 mod 4 still traps. The
-        // exception is reported on the jalr itself, so rd must stay untouched.
-        u64 target = (rs1 + instr.immI()) & ~1ull;
-        if ((target & 3) != 0) {
-            throw Exception(EXCEPTION_INSTR_MISALIGN, target);
-        }
         rd = pc + 4;
-        next_pc = target;
+        next_pc = (rs1 + instr.immI()) & ~1ull;
         break;
     }
     case OPCODE_LUI:

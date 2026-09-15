@@ -200,6 +200,16 @@ constexpr u32 FUNCT3_CSRRWI = 0b101;
 constexpr u32 FUNCT3_CSRRSI = 0b110;
 constexpr u32 FUNCT3_CSRRCI = 0b111;
 
+constexpr u16 QUADRANT0 = 0b00;
+constexpr u16 QUADRANT1 = 0b01;
+constexpr u16 QUADRANT2 = 0b10;
+
+constexpr u16 FUNCT3C_ADDI4SPN = 0b000;
+constexpr u16 FUNCT3C_LW = 0b010;
+constexpr u16 FUNCT3C_LD = 0b011;
+constexpr u16 FUNCT3C_SW = 0b110;
+constexpr u16 FUNCT3C_SD = 0b111;
+
 // Zimop's MOP.R.n and MOP.RR.n share OPCODE_SYSTEM/FUNCT3_MOP with no
 // dedicated funct7 per instruction: n is scattered across funct7 bits 6, 5,
 // 2, 1 (and, for MOP.R, rs2 bits 1:0 too), with funct7 bits 4:3 reserved at
@@ -391,12 +401,13 @@ constexpr u64 PTE_RESERVED_MASK = 0xffc0000000000000ull;
 constexpr u64 MISA_64 = 2ull << 62;
 constexpr u64 MISA_A = 1;
 constexpr u64 MISA_B = 1ull << 1;
+constexpr u64 MISA_C = 1ull << 2;
 constexpr u64 MISA_I = 1ull << 8;
 constexpr u64 MISA_M = 1ull << 12;
 constexpr u64 MISA_S = 1ull << 18;
 constexpr u64 MISA_U = 1ull << 20;
 constexpr u64 MISA_VAL =
-    MISA_64 | MISA_A | MISA_B | MISA_I | MISA_M | MISA_S | MISA_U;
+    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_I | MISA_M | MISA_S | MISA_U;
 
 template <unsigned bits>
 i64 sext(u64 value) {
@@ -455,6 +466,9 @@ struct Instr {
     u32 rs1() const;
     u32 rs2() const;
 
+    u16 rdC() const;
+    u16 rs1C() const;
+
     u32 shamt() const;
 
     u32 funct3() const;
@@ -468,6 +482,11 @@ struct Instr {
     i64 immB() const;
     i64 immU() const;
     i64 immJ() const;
+
+    u64 nzuimm() const;
+
+    u16 quadrant() const;
+    u16 funct3C() const;
 };
 
 struct Registers {
