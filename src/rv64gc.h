@@ -210,6 +210,34 @@ constexpr u16 FUNCT3C_LD = 0b011;
 constexpr u16 FUNCT3C_SW = 0b110;
 constexpr u16 FUNCT3C_SD = 0b111;
 
+constexpr u16 FUNCT3C_ADDI = 0b000;
+constexpr u16 FUNCT3C_ADDIW = 0b001;
+constexpr u16 FUNCT3C_LI = 0b010;
+constexpr u16 FUNCT3C_ADDI16SP = 0b011;
+constexpr u16 FUNCT3C_LUI = 0b011;
+constexpr u16 FUNCT3C_ALU = 0b100;
+constexpr u16 FUNCT3C_J = 0b101;
+constexpr u16 FUNCT3C_BEQZ = 0b110;
+constexpr u16 FUNCT3C_BNEZ = 0b111;
+
+constexpr u16 FUNCT3C_SLLI = 0b000;
+constexpr u16 FUNCT3C_LWSP = 0b010;
+constexpr u16 FUNCT3C_LDSP = 0b011;
+constexpr u16 FUNCT3C_CR = 0b100;
+constexpr u16 FUNCT3C_SWSP = 0b110;
+constexpr u16 FUNCT3C_SDSP = 0b111;
+
+constexpr u16 FUNCT2CB_SRLI = 0b00;
+constexpr u16 FUNCT2CB_SRAI = 0b01;
+constexpr u16 FUNCT2CB_ANDI = 0b10;
+
+constexpr u16 FUNCT2C_SUB = 0b00;
+constexpr u16 FUNCT2C_XOR = 0b01;
+constexpr u16 FUNCT2C_OR = 0b10;
+constexpr u16 FUNCT2C_AND = 0b11;
+constexpr u16 FUNCT2C_SUBW = 0b00;
+constexpr u16 FUNCT2C_ADDW = 0b01;
+
 // Zimop's MOP.R.n and MOP.RR.n share OPCODE_SYSTEM/FUNCT3_MOP with no
 // dedicated funct7 per instruction: n is scattered across funct7 bits 6, 5,
 // 2, 1 (and, for MOP.R, rs2 bits 1:0 too), with funct7 bits 4:3 reserved at
@@ -457,6 +485,8 @@ constexpr usize NUM_REGS = 32;
 
 struct Instr {
     u32 raw;
+
+    u16 rawC() const;
     
     bool isCompressed() const;
 
@@ -466,8 +496,16 @@ struct Instr {
     u32 rs1() const;
     u32 rs2() const;
 
+    // The compressed 3-bit fields name x8-x15 only, so the +8 belongs in the
+    // decode. rs2C reads the same bits as rdC: CIW/CL call bits 4:2 rd', while
+    // CS/CA/Zcb call them rs2', and a store should not have to say rdC to name
+    // the register it reads.
     u16 rdC() const;
     u16 rs1C() const;
+    u16 rs2C() const;
+    // CR and CSS keep a full 5-bit rs2 in bits 6:2, which is what lets
+    // C.MV/C.ADD/C.JR and the SP-relative stores reach every register.
+    u16 rs2CR() const;
 
     u32 shamt() const;
 
@@ -483,10 +521,55 @@ struct Instr {
     i64 immU() const;
     i64 immJ() const;
 
+    // A compressed immediate is scattered across the halfword and already
+    // scaled by the access width, so each decoder belongs to one instruction's
+    // layout and yields a byte offset that needs no further shifting. Several
+    // of these share the CI or CSS shape while numbering their bits
+    // differently, which is why they cannot be folded together.
+
+    // CJ: C.J. CB: C.BEQZ, C.BNEZ.
+    i64 immJC() const;
+    i64 immBC() const;
+
+    // CL/CS: C.LW/C.SW, and C.LD/C.SD (C.FLD/C.FSD share the latter layout).
+    u64 immWC() const;
+    u64 immDC() const;
+    // Zcb's narrower CL/CS accesses. C.LBU/C.SB number the two offset bits
+    // backwards, and a halfword access encodes only offset[1].
+    u64 immByteC() const;
+    u64 immHalfC() const;
+
+    // CI and CSS, stack-pointer relative: C.LWSP, C.LDSP (C.FLDSP), C.SWSP,
+    // C.SDSP (C.FSDSP).
+    u64 immLwspC() const;
+    u64 immLdspC() const;
+    u64 immSwspC() const;
+    u64 immSdspC() const;
+
+    // CIW: C.ADDI4SPN, where a zero immediate is the reserved encoding rather
+    // than an offset of 0.
     u64 nzuimm() const;
+    // CI: C.ADDI and C.ADDIW, where zero makes the instruction a HINT, and
+    // C.LI and C.ANDI, where zero is an ordinary operand.
+    i64 nzimm() const;
+    // CI: C.ADDI16SP and C.LUI, which both reserve a zero immediate. immLuiC
+    // is pre-shifted into bits 17:12 the way LUI's own immediate is.
+    i64 immAddi16spC() const;
+    i64 immLuiC() const;
+    // CI: C.SLLI, C.SRLI, C.SRAI. All six bits are legal shift amounts on
+    // RV64, so nothing here is reserved.
+    u32 shamtC() const;
 
     u16 quadrant() const;
     u16 funct3C() const;
+    // CR (C.MV/C.ADD/C.JR/C.JALR/C.EBREAK) selects on bits 15:12, the CA ops
+    // and Zcb's unary ops on bits 15:10 plus bits 6:5, and the CB-format
+    // C.SRLI/C.SRAI/C.ANDI on bits 11:10 -- whose fourth value, 0b11, is what
+    // hands that funct3 over to the CA ops.
+    u16 funct4C() const;
+    u16 funct6C() const;
+    u16 funct2C() const;
+    u16 funct2CB() const;
 };
 
 struct Registers {

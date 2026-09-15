@@ -121,6 +121,10 @@ void Memory::loadElf(const Elf &elf) {
     }
 }
 
+u16 Instr::rawC() const {
+    return raw & 0xffff;
+}
+
 u32 Instr::opcode() const {
     return raw & 0x7f;
 }
@@ -198,12 +202,77 @@ i64 Instr::immJ() const {
     return sext<21>(imm);
 }
 
+i64 Instr::immJC() const {
+    u32 imm = ((raw << 3) & 0x20) | ((raw >> 2) & 0xe) | ((raw >> 1) & 0xb40) | ((raw << 1) & 0x80)
+        | ((raw << 2) & 0x400) | ((raw >> 7) & 0x10);
+    return sext<12>(imm);
+}
+
+i64 Instr::immBC() const {
+    u32 imm = ((raw >> 4) & 0x100) | ((raw >> 7) & 0x18) | ((raw << 1) & 0xc0)
+        | ((raw >> 2) & 6) | ((raw << 3) & 0x20);
+    return sext<9>(imm);
+}
+
+u64 Instr::immWC() const {
+    return ((raw >> 4) & 4) | ((raw << 1) & 0x40) | ((raw >> 7) & 0x38);
+}
+
+u64 Instr::immDC() const {
+    return ((raw << 1) & 0xc0) | ((raw >> 7) & 0x38);
+}
+
+u64 Instr::immByteC() const {
+    // Bit 6 is offset[0] and bit 5 is offset[1], the reverse of the order the
+    // wider accesses use, because Zcb reuses bit 5 as the halfword accesses'
+    // only offset bit.
+    return ((raw >> 6) & 1) | ((raw >> 4) & 2);
+}
+
+u64 Instr::immHalfC() const {
+    // Only offset[1] is encoded -- bit 6 belongs to the opcode, where it picks
+    // C.LH over C.LHU -- so these accesses are always halfword aligned.
+    return (raw >> 4) & 2;
+}
+
+u64 Instr::immLwspC() const {
+    return ((raw >> 7) & 0x20) | ((raw >> 2) & 0x1c) | ((raw << 4) & 0xc0);
+}
+
+u64 Instr::immLdspC() const {
+    return ((raw >> 7) & 0x20) | ((raw >> 2) & 0x18) | ((raw << 4) & 0x1c0);
+}
+
+u64 Instr::immSwspC() const {
+    return ((raw >> 7) & 0x3c) | ((raw >> 1) & 0xc0);
+}
+
+u64 Instr::immSdspC() const {
+    return ((raw >> 7) & 0x38) | ((raw >> 1) & 0x1c0);
+}
+
 u16 Instr::quadrant() const {
     return raw & 0b11;
 }
 
 u16 Instr::funct3C() const {
     return (raw >> 13) & 0b111;
+}
+
+u16 Instr::funct4C() const {
+    return (raw >> 12) & 0b1111;
+}
+
+u16 Instr::funct6C() const {
+    return (raw >> 10) & 0b111111;
+}
+
+u16 Instr::funct2C() const {
+    return (raw >> 5) & 0b11;
+}
+
+u16 Instr::funct2CB() const {
+    return (raw >> 10) & 0b11;
 }
 
 u16 Instr::rdC() const {
@@ -214,8 +283,37 @@ u16 Instr::rs1C() const {
     return ((raw >> 7) & 0b111) | 0b1000;
 }
 
+u16 Instr::rs2C() const {
+    return ((raw >> 2) & 0b111) | 0b1000;
+}
+
+u16 Instr::rs2CR() const {
+    return (raw >> 2) & 0b11111;
+}
+
 u64 Instr::nzuimm() const {
     return ((raw >> 4) & 4) | ((raw >> 2) & 8) | ((raw >> 1) & 0x3c0) | ((raw >> 7) & 0x30);
+}
+
+i64 Instr::nzimm() const {
+    return sext<6>(((raw >> 2) & 0x1f) | ((raw >> 7) & 0x20));
+}
+
+i64 Instr::immAddi16spC() const {
+    u32 imm = ((raw >> 3) & 0x200) | ((raw >> 2) & 0x10) | ((raw << 1) & 0x40)
+        | ((raw << 4) & 0x180) | ((raw << 3) & 0x20);
+    return sext<10>(imm);
+}
+
+i64 Instr::immLuiC() const {
+    // Landed in bits 17:12 the way LUI's own immediate is, so the caller adds
+    // nothing: C.LUI writes this value, it does not shift it again.
+    u32 imm = ((raw << 5) & 0x20000) | ((raw << 10) & 0x1f000);
+    return sext<18>(imm);
+}
+
+u32 Instr::shamtC() const {
+    return ((raw >> 7) & 0x20) | ((raw >> 2) & 0x1f);
 }
 
 void Registers::clear() {
@@ -287,8 +385,8 @@ Csrs::Csrs() {
     implement({0, 0xffffffff, 0xffffffff, SCOUNTINHIBIT});
     // Supervisor Trap Handling
     implement({0, ~0ull, ~0ull, SSCRATCH});
-    // No C extension, so IALIGN=32: sepc[1:0] stays hardwired to 0.
-    implement({0, ~0x3ull, ~0ull, SEPC});
+    // C extension enabled, so IALIGN=16.
+    implement({0, ~1ull, ~0ull, SEPC});
     implement({0, ~0ull, 0x800000000000001f, SCAUSE});
     implement({0, ~0ull, ~0ull, STVAL});
     implement({0, 0x222, 0x222, SIP, MIP});
@@ -352,7 +450,7 @@ Csrs::Csrs() {
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
     // C extension enabled, so IALIGN=16.
-    implement({0, ~0x0ull, ~0ull, MEPC});
+    implement({0, ~1ull, ~0ull, MEPC});
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});
@@ -549,6 +647,7 @@ u64 Hart::execute() {
 
     u64 &rdC = regs[instr.rdC()];
     u64 rs1C = regs[instr.rs1C()];
+    u64 rs2C = regs[instr.rs2C()];
 
     if (instr.isCompressed()) {
         switch (instr.quadrant()) {
@@ -556,16 +655,152 @@ u64 Hart::execute() {
             switch (instr.funct3C()) {
             case FUNCT3C_ADDI4SPN:
                 if (instr.nzuimm() == 0) {
-                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                 }
                 rdC = regs[2] + instr.nzuimm();
                 break;
+            case FUNCT3C_LW:
+                rdC = load(rs1C + instr.immWC(), 4);
+                break;
+            case FUNCT3C_SW:
+                store(rs1C + instr.immWC(), 4, rdC);
+                break;
+            case FUNCT3C_LD:
+                rdC = load(rs1C + instr.immDC(), 8);
+                break;
+            case FUNCT3C_SD:
+                store(rs1C + instr.immDC(), 8, rdC);
+                break;
             default:
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+            }
+            break;
+        case QUADRANT1:
+            switch (instr.funct3C()) {
+            case FUNCT3C_ADDI:
+                rd = rd + instr.nzimm();
+                break;
+            case FUNCT3C_ADDIW:
+                rd = static_cast<u32>(rd) + instr.nzimm();
+                break;
+            case FUNCT3C_LI:
+                rd = instr.nzimm();
+                break;
+            case FUNCT3C_LUI:
+                if (instr.rd() == 2) {
+                    regs[2] += instr.nzimm();
+                } else {
+                    rd = instr.immLuiC();
+                }
+                break;
+            case FUNCT3C_ALU:
+                switch (instr.funct2CB()) {
+                case FUNCT2CB_SRLI:
+                    rdC = rdC >> instr.shamtC();
+                    break;
+                case FUNCT2CB_SRAI:
+                    rdC = static_cast<i64>(rdC) >> instr.shamtC();
+                    break;
+                case FUNCT2CB_ANDI:
+                    rdC += instr.nzimm();
+                    break;
+                default: {
+                    switch ((instr.rawC() >> 12) & 1) {
+                    case 0:
+                        switch (instr.funct2C()) {
+                        case FUNCT2C_SUB:
+                            rdC -= rs2C;
+                            break;
+                        case FUNCT2C_XOR:
+                            rdC ^= rs2C;
+                            break;
+                        case FUNCT2C_OR:
+                            rdC |= rs2C;
+                            break;
+                        case FUNCT2C_AND:
+                            rdC &= rs2C;
+                            break;
+                        default:
+                            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                        }
+                    case 1:
+                        switch (instr.funct2C()) {
+                        case FUNCT2C_SUBW:
+                            rdC -= static_cast<u32>(rs2C);
+                            break;
+                        case FUNCT2C_ADDW:
+                            rdC += static_cast<u32>(rs2C);
+                            break;
+                        default:
+                            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC()); 
+                        }
+                    default:
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                    }
+                }
+                }
+                
+                break;
+            case FUNCT3C_J:
+                next_pc = pc + instr.immJC();
+                break;
+            case FUNCT3C_BEQZ:
+                if (rs1C == 0) {
+                    next_pc = pc + instr.immBC();
+                }
+                break;
+            case FUNCT3C_BNEZ:
+                if (rs1C != 0) {
+                    next_pc = pc + instr.immBC();
+                }
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+            }
+            break;
+        case QUADRANT2:
+            switch (instr.funct3C()) {
+            case FUNCT3C_SLLI:
+                rd = rd << instr.shamtC();
+                break;
+            case FUNCT3C_LWSP:
+                rd = load(regs[2] + instr.immLwspC(), 4);
+                break;
+            case FUNCT3C_SWSP:
+                store(regs[2] + instr.immLwspC(), 4, rs2);
+                break;
+            case FUNCT3C_LDSP:
+                rd = load(regs[2] + instr.immLwspC(), 8);
+                break;
+            case FUNCT3C_SDSP:
+                store(regs[2] + instr.immLwspC(), 8, rs2);
+                break;
+            case FUNCT3C_CR:
+                if (((instr.rawC() >> 12) & 1) == 0) {
+                    if (rs1 != 0 && rs2 == 0) {
+                        next_pc = rs1;
+                    } else {
+                        rd = rs2;
+                    }
+                } else {
+                    if (rs1 == 0 && rs2 == 0) {
+                        // TODO: C.EBREAK
+                        break;
+                    } else if (rs1 != 0 && rs2 == 0) {
+                        u64 tmp = rs1;
+                        regs[1] = pc + 2;
+                        next_pc = tmp;
+                    } else {
+                        rd += rs2;
+                    }
+                }
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
             }
             break;
         default:
-            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw & 0xffff);
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
         }
         return next_pc;
     }
@@ -1120,49 +1355,31 @@ u64 Hart::execute() {
         switch (instr.funct3()) {
         case FUNCT3_BNE:
             if (rs1 != rs2) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
         case FUNCT3_BEQ:
             if (rs1 == rs2) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
         case FUNCT3_BLT:
             if (rs1_i64 < rs2_i64) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
         case FUNCT3_BGE:
             if (rs1_i64 >= rs2_i64) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
         case FUNCT3_BLTU:
             if (rs1 < rs2) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
         case FUNCT3_BGEU:
             if (rs1 >= rs2) {
-                if (((pc + instr.immB()) & 3) != 0) {
-                    throw Exception(EXCEPTION_INSTR_MISALIGN, pc + instr.immB());
-                }
                 next_pc = pc + instr.immB();
             }
             break;
