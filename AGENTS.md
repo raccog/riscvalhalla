@@ -28,6 +28,21 @@ make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
 each ELF (`.dump` for riscv-tests, `.objdump` for arch-test); without one the
 column is dropped.
 
+When a failing test does not say enough to localize itself, diff our PC stream
+against sail's on the same ELF:
+
+```
+make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/Zca/Zca-c.andi-00.elf
+```
+
+It prints the first place the two part company and the surrounding lines of our
+own trace, and leaves both traces in `obj_dir/saildiff`. Two caveats: it
+compares PCs only, because `--trace` prints the whole fetched word for a 16-bit
+instruction where sail prints the halfword; and a divergence is not by itself a
+bug, since sail runs from `sail.json`, a separate description of the hart that
+can legitimately disagree with the DUT yaml (it sets `pmp.count` to 0, so the
+riscv-tests reset vector diverges there on tests that pass).
+
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
 `config/riscvalhalla-rv64im/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
 and `sail_riscv_sim`. Those live in `~/riscv/bin` and

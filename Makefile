@@ -15,7 +15,7 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim sail
+.PHONY: all check tests clean lint sim sail saildiff
 all: obj_dir/failures
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
@@ -48,6 +48,42 @@ endif
 
 sail: riscv-tests riscv-arch-test
 	sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json $(SAIL_TRACE_ARGS) $(SAIL_ARGS) $(call sail_target,$(filter-out $@,$(MAKECMDGOALS)))
+
+# Diffs our PC stream against sail's on the same ELF and names the step where
+# they part company, for a failure whose own diagnostics do not localize it:
+#
+#   make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/Zca/Zca-c.andi-00.elf
+#
+# Only the PCs are compared. Our --trace prints the whole fetched word for a
+# 16-bit instruction where sail prints just the halfword, so diffing the
+# encoding column would report every compressed instruction as a difference.
+# Both traces and the diff are left in obj_dir/saildiff for a closer look.
+# The trace window is cut from ours.trace, one line further down than the
+# line the diff names, since that file carries a header row and ours.pc does
+# not -- so the divergence lands third of the five lines printed.
+#
+# Both simulators are expected to exit non-zero here -- a test worth diffing is
+# a test that fails -- so neither status gates the diff.
+saildiff: obj_dir/simulate riscv-tests riscv-arch-test
+	@mkdir -p obj_dir/saildiff
+	@elf=$(call sail_target,$(filter-out $@,$(MAKECMDGOALS))); out=obj_dir/saildiff; \
+	  ./obj_dir/simulate --trace $(SIM_ARGS) $$elf > $$out/ours.trace 2>&1 || true; \
+	  awk 'NR > 1 && length($$2) == 16 && $$2 ~ /^[0-9a-f]+$$/ { print $$2 }' \
+	      $$out/ours.trace > $$out/ours.pc; \
+	  sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json \
+	      --trace-instr $$elf > $$out/sail.trace 2>&1 || true; \
+	  sed -n 's/^\[[0-9]*\] \[[^]]*\]: 0x\([0-9A-F]*\) .*/\1/p' $$out/sail.trace \
+	      | tr 'A-F' 'a-f' > $$out/sail.pc; \
+	  echo "$$elf"; \
+	  echo "ours: $$(wc -l < $$out/ours.pc | tr -d ' ') steps,"\
+	       "sail: $$(wc -l < $$out/sail.pc | tr -d ' ') steps"; \
+	  diff $$out/ours.pc $$out/sail.pc > $$out/pc.diff || true; \
+	  if [ ! -s $$out/pc.diff ]; then echo "PC streams identical."; else \
+	    head -20 $$out/pc.diff; \
+	    echo; echo "our trace across the first difference:"; \
+	    n=$$(awk -F'[,acd]' '/^[0-9]/ { print $$1; exit }' $$out/pc.diff); \
+	    sed -n "$$((n - 2)),$$((n + 2))p" $$out/ours.trace; \
+	  fi
 
 obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
 	@mkdir -p obj_dir
