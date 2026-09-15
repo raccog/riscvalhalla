@@ -1981,11 +1981,35 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
 }
 
 u32 Hart::fetchInstr(u64 vaddr) {
-    try {
-        return memory.fetch(translate(vaddr, Access::Fetch));
-    } catch (const Exception &e) {
-        throw Exception(e.code, vaddr);
+    // Memory::fetch rejected an odd PC on its own; the halfword reads below
+    // would not notice, so IALIGN is enforced here instead.
+    if (vaddr & 1) {
+        throw Exception(EXCEPTION_INSTR_MISALIGN, vaddr);
     }
+
+    // The two halves of a 32-bit instruction are translated separately, because
+    // one that straddles a page boundary has its halves in different pages and
+    // the second can be unmapped while the first is not. Reading the low half
+    // first is what decides the width, so a compressed instruction in a page's
+    // last halfword never touches the page after it -- fetching all 32 bits up
+    // front would fault on a page the instruction does not occupy.
+    const auto half = [&](u64 addr) -> u32 {
+        try {
+            return static_cast<u32>(
+                memory.read(translate(addr, Access::Fetch), 2, Access::Fetch));
+        } catch (const Exception &e) {
+            // translate reports the PTE it stumbled on and Memory the physical
+            // address, but a fetch fault names the virtual address of the half
+            // that faulted -- which is the second one for a straddling fetch.
+            throw Exception(e.code, addr);
+        }
+    };
+
+    const u32 low = half(vaddr);
+    if ((low & 3) != 3) {
+        return low;
+    }
+    return low | (half(vaddr + 2) << 16);
 }
 
 static u64 trapVector(u64 tvec, u64 code, bool interrupt) {
