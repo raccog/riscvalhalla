@@ -560,7 +560,7 @@
       "supported": false
     },
     "Zicond": {
-      "supported": false
+      "supported": true
     },
     "Zicntr": {
       "supported": true

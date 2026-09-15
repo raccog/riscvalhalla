@@ -68,6 +68,7 @@ constexpr u32 FUNCT7_BINV = 0b0110100;
 constexpr u32 FUNCT7_SFENCE_VMA = 0b0001001;
 constexpr u32 FUNCT7_SINVAL_VMA = 0b0001011;
 constexpr u32 FUNCT7_SFENCE_W_INVAL_IR = 0b0001100;
+constexpr u32 FUNCT7_ZICOND = 0b0000111;
 
 constexpr u32 FUNCT6_SLLI = 0b000000;
 constexpr u32 FUNCT6_SRLI = 0b000000;
@@ -180,6 +181,9 @@ constexpr u32 FUNCT3_BLT = 0b100;
 constexpr u32 FUNCT3_BGE = 0b101;
 constexpr u32 FUNCT3_BLTU = 0b110;
 constexpr u32 FUNCT3_BGEU = 0b111;
+
+constexpr u32 FUNCT3_CZERO_EQZ = 0b101;
+constexpr u32 FUNCT3_CZERO_NEZ = 0b111;
 
 constexpr u32 FUNCT12_ECALL = 0;
 constexpr u32 FUNCT12_EBREAK = 1;

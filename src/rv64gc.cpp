@@ -782,6 +782,18 @@ u64 Hart::execute() {
         case FUNCT7_BINV:
             rd = rs1 ^ (1ull << (rs2 & 63));
             break;
+        case FUNCT7_ZICOND:
+            switch (instr.funct3()) {
+            case FUNCT3_CZERO_EQZ:
+                rd = (rs2 == 0) ? 0 : rs1;
+                break;
+            case FUNCT3_CZERO_NEZ:
+                rd = (rs2 != 0) ? 0 : rs1;
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
