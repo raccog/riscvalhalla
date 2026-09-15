@@ -395,6 +395,14 @@ constexpr unsigned MCYCLE = 0xb00;
 constexpr unsigned MINSTRET = 0xb02;
 // Machine Counter Setup
 constexpr unsigned MCOUNTINHIBIT = 0x320;
+// mhpmevent3..31 are contiguous from 0x323. No hardware performance monitor is
+// implemented, so the spec's leave-them-zero option applies -- but zero has to
+// come from a register that exists, not from an unimplemented address. The
+// privileged spec makes all 29 mandatory whether or not anything counts, and
+// the arch-test boot code writes every one of them, so leaving them out put 29
+// illegal-instruction traps into the startup of every arch test.
+constexpr unsigned MHPMEVENT3 = 0x323;
+constexpr unsigned MHPMEVENT31 = 0x33f;
 
 constexpr unsigned LEVELS = 3;
 constexpr unsigned PTESIZE = 8;

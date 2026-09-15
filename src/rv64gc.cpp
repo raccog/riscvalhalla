@@ -491,6 +491,11 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MINSTRET});
     // Machine Counter Setup
     implement({0, ~0ull, ~0ull, MCOUNTINHIBIT});
+    // A write mask of zero is what makes these read-only zero without trapping:
+    // mhpmevent is a read/write address, so a csrw to one is legal and simply
+    // has nothing to land on.
+    for (unsigned addr = MHPMEVENT3; addr <= MHPMEVENT31; ++addr)
+        implement({0, 0, ~0ull, static_cast<u16>(addr)});
 
     reset();
 }
