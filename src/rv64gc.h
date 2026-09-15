@@ -278,6 +278,22 @@ constexpr u64 MSTATUS_SUM = 1ull << 18;
 constexpr u64 MSTATUS_MXR = 1ull << 19;
 constexpr unsigned MSTATUS_MPP_SHIFT = 11;
 constexpr u64 MSTATUS_MPP_MASK = 0b11;
+// mstatus.FS is the floating-point unit's state: Off, Initial, Clean or Dirty.
+// Off is what a hart without an FPU reports permanently, and it makes every FP
+// instruction and every fflags/frm/fcsr access trap; any other value enables
+// them. The rest of the encoding only matters to software deciding whether the
+// register file is worth saving, so nothing here distinguishes Initial from
+// Clean -- an FP write goes straight to Dirty either way.
+constexpr unsigned MSTATUS_FS_SHIFT = 13;
+constexpr u64 MSTATUS_FS_MASK = 0b11;
+constexpr u64 MSTATUS_FS_OFF = 0;
+constexpr u64 MSTATUS_FS_INITIAL = 1;
+constexpr u64 MSTATUS_FS_CLEAN = 2;
+constexpr u64 MSTATUS_FS_DIRTY = 3;
+// SD summarizes the extension state fields: read-only 1 while any of them is
+// Dirty. FS is the only one this hart has -- there is no vector unit, and XS
+// is read-only zero -- so SD is exactly FS == Dirty.
+constexpr u64 MSTATUS_SD = 1ull << 63;
 constexpr unsigned MISA = 0x301;
 constexpr unsigned MEDELEG = 0x302;
 constexpr unsigned MIDELEG = 0x303;

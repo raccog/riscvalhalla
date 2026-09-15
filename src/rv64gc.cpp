@@ -218,11 +218,23 @@ static u64 legalizeSatp(u64 old, u64 written) {
     return written;
 }
 
+// SD is read-only and derived: it reads as 1 exactly while an extension state
+// field is Dirty, and FS is the only such field on this hart. Deriving it on
+// write rather than at read time keeps the stored mstatus self-consistent, so
+// the paths that reach regs[MSTATUS] directly -- trapEntry and trapExit --
+// do not each have to maintain it. Both mstatus and sstatus write FS, so both
+// carry SD in their write masks and run this; whatever software puts in SD
+// itself is dropped here, which is what makes it read-only through either view.
+static u64 legalizeStatus(u64, u64 written) {
+    u64 fs = (written >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
+    return (written & ~MSTATUS_SD) | (fs == MSTATUS_FS_DIRTY ? MSTATUS_SD : 0);
+}
+
 Csrs::Csrs() {
     // Floating Point CSRs
-    implement({0, 0xf, 0xf, FFLAGS, FCSR});
-    implement({0, 0xf, 0xf, FRM, FCSR, 5});
-    implement({0, ~0ull, ~0ull, FCSR});
+    implement({0, 0x1f, 0x1f, FFLAGS, FCSR});
+    implement({0, 0x7, 0x7, FRM, FCSR, 5});
+    implement({0, 0xff, 0xff, FCSR});
 
     // Unprivileged Entropy Source Extension
     // There is no entropy source behind seed, so it reports OPST=DEAD rather
@@ -240,7 +252,11 @@ Csrs::Csrs() {
     // sstatus is the S-mode view of mstatus (SIE, SPIE, SPP) and sie/sip are
     // the S-mode views of mie/mip (SSI, STI, SEI).
     // UXL is read-only 2 (64-bit U-mode) and is visible through sstatus too.
-    implement({0, 0xC0122, 0x3000C0122, SSTATUS, MSTATUS});
+    // FS and SD are in the S view as well: a context switch is S-mode's job,
+    // and it has to reach them to decide whether the FP register file needs
+    // saving, without holding mstatus.
+    implement({0, 0x80000000000C6122, 0x80000003000C6122, SSTATUS, MSTATUS,
+               std::nullopt, legalizeStatus});
     implement({0, 0x222, 0x222, SIE, MIE});
     implement({0, ~0ull, ~0ull, STVEC});
     // sail.json's scounteren_writable_bits is 0: hardwired read-only zero.
@@ -300,7 +316,11 @@ Csrs::Csrs() {
     // there is no MMU to protect and WFI retires immediately.
     // UXL (33:32) and SXL (35:34) are read-only 2: S and U mode are both
     // 64-bit only, so they reset to 2 and are excluded from the write mask.
-    implement({0xa00000000, 0x7E19AA, 0xF007E19AA, MSTATUS});
+    // FS is writable now that there is an FP register file behind it, and it
+    // resets to Off so that an FP instruction traps until software turns the
+    // unit on. SD sits in the write mask only so legalizeStatus can place it.
+    implement({0xa00000000, 0x80000000007E79AA, 0x8000000F007E79AA, MSTATUS,
+               std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, ~0ull, ~0ull, MEDELEG});
     implement({0, 0x222, ~0ull, MIDELEG});
@@ -432,8 +452,15 @@ void Csrs::write(unsigned addr, u64 value) {
     // so a WARL field whose illegal values reject the whole write can return
     // `old` unchanged. The write mask still applies to whatever it returns.
     if (entry.legalize) value = entry.legalize(old, value);
-    u64 val = (value & entry.writeMask) | (old & ~entry.writeMask);
-    regs[addr] = entry.shift ? val << *entry.shift : val;
+    // A shifted entry names a field sitting inside the register it aliases, so
+    // the value and the mask both move into place before the merge and the
+    // bits on either side of the field keep what the register already held.
+    // Shifting the merged result instead would splice `old`'s low bits in
+    // beside the field and carry the whole register upward: writing frm that
+    // way lands fcsr's fflags in bits 9:5 and leaves fflags itself zero.
+    unsigned shift = entry.shift.value_or(0);
+    u64 mask = entry.writeMask << shift;
+    regs[addr] = ((value << shift) & mask) | (old & ~mask);
     if (addr == MINSTRET) instretWritten = true;
 }
 
