@@ -650,13 +650,16 @@ u64 Hart::execute() {
     i32 rs1_i32 = static_cast<i32>(rs1);
     i32 rs2_i32 = static_cast<i32>(rs2);
 
-    u64 &rdC = regs[instr.rdC()];
-    u64 rs1C = regs[instr.rs1C()];
-    u64 rs2C = regs[instr.rs2C()];
-
+    // The compressed formats put their register fields in four different
+    // places, and an instruction reads only the ones its own format defines,
+    // so each quadrant names its own rather than binding all of them up front.
     if (instr.isCompressed()) {
         switch (instr.quadrant()) {
-        case QUADRANT0:
+        case QUADRANT0: {
+            // CIW, CL and CS: rs1' at bits 9:7, rd'/rs2' at bits 4:2.
+            u64 &rdC = regs[instr.rdC()];
+            const u64 rs1C = regs[instr.rs1C()];
+            const u64 rs2C = regs[instr.rs2C()];
             switch (instr.funct3C()) {
             case FUNCT3C_ADDI4SPN:
                 if (instr.nzuimm() == 0) {
@@ -665,35 +668,45 @@ u64 Hart::execute() {
                 rdC = regs[2] + instr.nzuimm();
                 break;
             case FUNCT3C_LW:
-                rdC = load(rs1C + instr.immWC(), 4);
+                rdC = sext<32>(load(rs1C + instr.immWC(), 4));
                 break;
             case FUNCT3C_SW:
-                store(rs1C + instr.immWC(), 4, rdC);
+                store(rs1C + instr.immWC(), 4, rs2C);
                 break;
             case FUNCT3C_LD:
                 rdC = load(rs1C + instr.immDC(), 8);
                 break;
             case FUNCT3C_SD:
-                store(rs1C + instr.immDC(), 8, rdC);
+                store(rs1C + instr.immDC(), 8, rs2C);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
             }
             break;
-        case QUADRANT1:
+        }
+        case QUADRANT1: {
+            // CB and CA name one 3-bit register at bits 9:7 that they both read
+            // and write, so rs1C is the destination too; CA's second operand is
+            // the 3-bit field at bits 4:2. The CI forms in this quadrant use the
+            // full 5-bit field at 11:7 instead, which `rd` already names.
+            u64 &rs1C = regs[instr.rs1C()];
+            const u64 rs2C = regs[instr.rs2C()];
             switch (instr.funct3C()) {
             case FUNCT3C_ADDI:
                 rd = rd + instr.nzimm();
                 break;
             case FUNCT3C_ADDIW:
-                rd = static_cast<u32>(rd) + instr.nzimm();
+                rd = sext<32>(rd + instr.nzimm());
                 break;
             case FUNCT3C_LI:
                 rd = instr.nzimm();
                 break;
             case FUNCT3C_LUI:
+                // One funct3 covers both, and naming sp is what picks
+                // C.ADDI16SP -- which spells its immediate differently, so the
+                // two cannot share an accessor.
                 if (instr.rd() == 2) {
-                    regs[2] += instr.nzimm();
+                    regs[2] += instr.immAddi16spC();
                 } else {
                     rd = instr.immLuiC();
                 }
@@ -701,50 +714,49 @@ u64 Hart::execute() {
             case FUNCT3C_ALU:
                 switch (instr.funct2CB()) {
                 case FUNCT2CB_SRLI:
-                    rdC = rdC >> instr.shamtC();
+                    rs1C = rs1C >> instr.shamtC();
                     break;
                 case FUNCT2CB_SRAI:
-                    rdC = static_cast<i64>(rdC) >> instr.shamtC();
+                    rs1C = static_cast<i64>(rs1C) >> instr.shamtC();
                     break;
                 case FUNCT2CB_ANDI:
-                    rdC += instr.nzimm();
+                    rs1C &= instr.nzimm();
                     break;
-                default: {
+                default:
+                    // The remaining funct2 is the register-register group, and
+                    // bit 12 picks the word-wide ops out of the full-width ones.
                     switch ((instr.rawC() >> 12) & 1) {
                     case 0:
                         switch (instr.funct2C()) {
                         case FUNCT2C_SUB:
-                            rdC -= rs2C;
+                            rs1C -= rs2C;
                             break;
                         case FUNCT2C_XOR:
-                            rdC ^= rs2C;
+                            rs1C ^= rs2C;
                             break;
                         case FUNCT2C_OR:
-                            rdC |= rs2C;
+                            rs1C |= rs2C;
                             break;
                         case FUNCT2C_AND:
-                            rdC &= rs2C;
+                            rs1C &= rs2C;
+                            break;
+                        }
+                        break;
+                    default:
+                        switch (instr.funct2C()) {
+                        case FUNCT2C_SUBW:
+                            rs1C = sext<32>(rs1C - rs2C);
+                            break;
+                        case FUNCT2C_ADDW:
+                            rs1C = sext<32>(rs1C + rs2C);
                             break;
                         default:
                             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                         }
-                    case 1:
-                        switch (instr.funct2C()) {
-                        case FUNCT2C_SUBW:
-                            rdC -= static_cast<u32>(rs2C);
-                            break;
-                        case FUNCT2C_ADDW:
-                            rdC += static_cast<u32>(rs2C);
-                            break;
-                        default:
-                            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC()); 
-                        }
-                    default:
-                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                        break;
                     }
+                    break;
                 }
-                }
-                
                 break;
             case FUNCT3C_J:
                 next_pc = pc + instr.immJC();
@@ -763,40 +775,50 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
             }
             break;
-        case QUADRANT2:
+        }
+        case QUADRANT2: {
+            // CR and CSS keep a full 5-bit rs2 at bits 6:2, which is what lets
+            // C.MV/C.ADD and the SP-relative stores reach every register.
+            const u64 rs2CR = regs[instr.rs2CR()];
             switch (instr.funct3C()) {
             case FUNCT3C_SLLI:
                 rd = rd << instr.shamtC();
                 break;
             case FUNCT3C_LWSP:
-                rd = load(regs[2] + instr.immLwspC(), 4);
+                rd = sext<32>(load(regs[2] + instr.immLwspC(), 4));
                 break;
             case FUNCT3C_SWSP:
-                store(regs[2] + instr.immLwspC(), 4, rs2);
+                store(regs[2] + instr.immSwspC(), 4, rs2CR);
                 break;
             case FUNCT3C_LDSP:
-                rd = load(regs[2] + instr.immLwspC(), 8);
+                rd = load(regs[2] + instr.immLdspC(), 8);
                 break;
             case FUNCT3C_SDSP:
-                store(regs[2] + instr.immLwspC(), 8, rs2);
+                store(regs[2] + instr.immSdspC(), 8, rs2CR);
                 break;
             case FUNCT3C_CR:
+                // Which instruction this is turns on whether the register
+                // fields are zero, so the tests read the fields themselves --
+                // a register that merely holds zero decodes like any other.
                 if (((instr.rawC() >> 12) & 1) == 0) {
-                    if (rs1 != 0 && rs2 == 0) {
-                        next_pc = rs1;
+                    if (instr.rs2CR() != 0) {
+                        rd = rs2CR;                     // C.MV
+                    } else if (instr.rd() != 0) {
+                        next_pc = rd & ~1ull;           // C.JR
                     } else {
-                        rd = rs2;
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                     }
                 } else {
-                    if (rs1 == 0 && rs2 == 0) {
-                        // TODO: C.EBREAK
-                        break;
-                    } else if (rs1 != 0 && rs2 == 0) {
-                        u64 tmp = rs1;
+                    if (instr.rs2CR() != 0) {
+                        rd += rs2CR;                    // C.ADD
+                    } else if (instr.rd() != 0) {
+                        // C.JALR reads its target before writing the link,
+                        // since rd may be the register holding it.
+                        const u64 target = rd & ~1ull;
                         regs[1] = pc + 2;
-                        next_pc = tmp;
+                        next_pc = target;
                     } else {
-                        rd += rs2;
+                        // TODO: C.EBREAK
                     }
                 }
                 break;
@@ -804,6 +826,7 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
             }
             break;
+        }
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
         }
