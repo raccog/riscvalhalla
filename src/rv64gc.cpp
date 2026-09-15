@@ -1509,6 +1509,19 @@ u64 Hart::execute() {
                 throw e;
             }
         }
+        case FUNCT3_MOP:
+            if ((instr.funct7() & FUNCT7_MOP_FIXED_MASK) != FUNCT7_MOP_FIXED_BITS) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            // MOP.R.n also uses rs2 to hold part of n, so it fixes rs2's top
+            // bits to keep that field from reading as a real register operand.
+            if (!(instr.funct7() & FUNCT7_MOP_RR_BIT)
+                    && (instr.rs2() & RS2_MOP_R_FIXED_MASK) != RS2_MOP_R_FIXED_BITS) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            // The spec leaves the result unspecified; this always writes 0.
+            rd = 0;
+            break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }

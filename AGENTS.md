@@ -102,9 +102,10 @@ an extension, update all three in the same change:
    `ExceptionsSv` sit beside names like `Zba`
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
-Zbs), Zicsr, Zicntr, Zifencei, and M/S/U mode with Sv39, Svbare, Svade and
-Svinval. `misa` is read-only and reads back `A B I M S U` plus MXL=64;
-`misa.C` is off, so IALIGN is 32 and misaligned jump targets trap.
+Zbs), Zicsr, Zicntr, Zifencei, Zicond, Zimop, and M/S/U mode with Sv39,
+Svbare, Svade and Svinval. `misa` is read-only and reads back `A B I M S U`
+plus MXL=64; `misa.C` is off, so IALIGN is 32 and misaligned jump targets
+trap.
 
 Two things the CSR file claims that the datapath does not, so do not read them
 as extension support:

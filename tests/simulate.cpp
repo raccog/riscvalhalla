@@ -62,7 +62,7 @@ constexpr u64 TOHOST_PASS = 1;
 // beside extension names like "Zba", and why Svinval belongs under priv.
 // Keep both lists in step with ARCH_TEST_EXTENSIONS in the Makefile.
 constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
-    "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond"};
+    "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond", "Zimop"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw"};

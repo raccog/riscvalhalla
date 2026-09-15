@@ -200,6 +200,18 @@ constexpr u32 FUNCT3_CSRRWI = 0b101;
 constexpr u32 FUNCT3_CSRRSI = 0b110;
 constexpr u32 FUNCT3_CSRRCI = 0b111;
 
+// Zimop's MOP.R.n and MOP.RR.n share OPCODE_SYSTEM/FUNCT3_MOP with no
+// dedicated funct7 per instruction: n is scattered across funct7 bits 6, 5,
+// 2, 1 (and, for MOP.R, rs2 bits 1:0 too), with funct7 bits 4:3 reserved at
+// 0 and bit 0 selecting MOP.R (0) vs MOP.RR (1). MOP.R further requires rs2
+// bits 4:2 fixed at 0b111 so the field can't be mistaken for a real operand.
+constexpr u32 FUNCT3_MOP = 0b100;
+constexpr u32 FUNCT7_MOP_FIXED_MASK = 0b1011000;
+constexpr u32 FUNCT7_MOP_FIXED_BITS = 0b1000000;
+constexpr u32 FUNCT7_MOP_RR_BIT = 0b0000001;
+constexpr u32 RS2_MOP_R_FIXED_MASK = 0b11100;
+constexpr u32 RS2_MOP_R_FIXED_BITS = 0b11100;
+
 constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
 constexpr u64 PRIV_M = 0b11;
