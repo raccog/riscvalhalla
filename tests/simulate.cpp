@@ -212,10 +212,23 @@ void Tracer::header() const {
 
 void Tracer::line(const Hart &hart, u64 step, u64 pc, u32 raw,
                   const u64 *before) const {
+    // `raw` is the whole word the fetch returned, so for a 16-bit instruction
+    // its upper half belongs to whatever follows. Printing that half would
+    // invent a 32-bit encoding that is not there, and would leave the column
+    // impossible to line up against another simulator's trace.
+    const Instr instr{raw};
+    std::ostringstream enc;
+    enc << std::hex << std::setfill('0');
+    if (instr.isCompressed()) {
+        enc << std::setw(4) << (raw & 0xffff);
+    } else {
+        enc << std::setw(8) << raw;
+    }
+
     std::ostringstream os;
     os << std::dec << std::setw(6) << std::right << step << "  " << std::hex
-       << std::setfill('0') << std::setw(16) << pc << "  " << std::setw(8) << raw
-       << std::setfill(' ') << "  ";
+       << std::setfill('0') << std::setw(16) << pc << "  " << std::setfill(' ')
+       << std::setw(8) << std::right << enc.str() << "  ";
 
     if (!disasm.empty()) {
         // The trailing space keeps a disassembly wider than its column from
@@ -236,7 +249,6 @@ void Tracer::line(const Hart &hart, u64 step, u64 pc, u32 raw,
 
     // Stores leave no trace in the register file, so decode the address and
     // the value out of the instruction that just ran.
-    const Instr instr{raw};
     if (!hart.trapped && instr.opcode() == OPCODE_STORE) {
         const u64 addr = before[instr.rs1()] + instr.immS();
         const u32 width = instr.funct3() & 3;
