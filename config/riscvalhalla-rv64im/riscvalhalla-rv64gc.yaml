@@ -30,6 +30,7 @@ implemented_extensions:
   - { name: Zicond, version: "= 1.0.0" }
   - { name: Zimop, version: "= 1.0.0" }
   - { name: Zihintntl, version: "= 1.0.0" }
+  - { name: Zihintpause, version: "= 2.0.0" }
   - { name: S, version: "= 1.13" }
   - { name: Sm, version: "= 1.13.0" }
   - { name: U, version: "= 1.0.0" }
