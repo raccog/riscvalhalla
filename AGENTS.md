@@ -44,7 +44,7 @@ can legitimately disagree with the DUT yaml (it sets `pmp.count` to 0, so the
 riscv-tests reset vector diverges there on tests that pass).
 
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
-`config/riscvalhalla-rv64im/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
+`config/riscvalhalla-rv64gc/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
 and `sail_riscv_sim`. Those live in `~/riscv/bin` and
 `~/riscv/sail/sail-riscv-Mac-arm64/bin` and are pinned into `env.PATH` in the
 gitignored `.claude/settings.local.json`; a `compiler_exe executable not found`
@@ -104,13 +104,13 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
 ## Keeping the arch-test config in step
 
 `riscv-arch-test` generates its tests against the DUT description in
-`config/riscvalhalla-rv64im/`, and the tests probe for exactly what that config
+`config/riscvalhalla-rv64gc/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
 dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
 an extension, update all three in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
-   `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml`
+   `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ARCH_UNPRIV_GROUPS` / `ARCH_PRIV_GROUPS` in `tests/simulate.cpp` — these
    name arch-test *directories*, not extensions, which is why `Sv` and

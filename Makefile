@@ -47,7 +47,7 @@ SAIL_TRACE_ARGS := --trace-instr
 endif
 
 sail: riscv-tests riscv-arch-test
-	sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json $(SAIL_TRACE_ARGS) $(SAIL_ARGS) $(call sail_target,$(filter-out $@,$(MAKECMDGOALS)))
+	sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64gc/sail.json $(SAIL_TRACE_ARGS) $(SAIL_ARGS) $(call sail_target,$(filter-out $@,$(MAKECMDGOALS)))
 
 # Diffs our PC stream against sail's on the same ELF and names the step where
 # they part company, for a failure whose own diagnostics do not localize it:
@@ -70,7 +70,7 @@ saildiff: obj_dir/simulate riscv-tests riscv-arch-test
 	  ./obj_dir/simulate --trace $(SIM_ARGS) $$elf > $$out/ours.trace 2>&1 || true; \
 	  awk 'NR > 1 && length($$2) == 16 && $$2 ~ /^[0-9a-f]+$$/ { print $$2 }' \
 	      $$out/ours.trace > $$out/ours.pc; \
-	  sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json \
+	  sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64gc/sail.json \
 	      --trace-instr $$elf > $$out/sail.trace 2>&1 || true; \
 	  sed -n 's/^\[[0-9]*\] \[[^]]*\]: 0x\([0-9A-F]*\) .*/\1/p' $$out/sail.trace \
 	      | tr 'A-F' 'a-f' > $$out/sail.pc; \
@@ -102,7 +102,7 @@ riscv-tests:
 # riscv-arch-test tests are shaped by the DUT config they are generated
 # against: they probe for whatever it claims to implement, and the reference
 # signature they self-check against is compiled in. So they are built from
-# config/riscvalhalla-rv64im, which describes this hart, and only for the
+# config/riscvalhalla-rv64gc, which describes this hart, and only for the
 # extensions it has.
 #
 # Despite the name, EXTENSIONS selects by DIRECTORY under riscv-arch-test/tests
@@ -112,7 +112,7 @@ riscv-tests:
 # and riscvalhalla-rv64gc.yaml has to claim them. The privileged groups also
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole -- which is what made Svinval a no-op here until now.
-ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
+ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
 ARCH_TEST_EXTENSIONS := I,M,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zimop,Zihintntl,Zihintpause,Zca
 
 .PHONY: riscv-arch-test

@@ -28,7 +28,7 @@ Initialize riscv-tests and riscv-arch-test.
 
   - **riscv-tests** — the Berkeley suite, taken as it comes.
   - **riscv-arch-test** — RV64I and M only, generated against
-    `config/riscvalhalla-rv64im`, which describes the hart to the generator.
+    `config/riscvalhalla-rv64gc`, which describes the hart to the generator.
     The tests probe for exactly what that config claims, so keep it in step
     with what `src/rv64gc.cpp` really executes: claiming an extension the hart
     does not have fails every test in the preamble, and dropping one that it
