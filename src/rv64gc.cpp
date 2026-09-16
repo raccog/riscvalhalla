@@ -705,7 +705,11 @@ u64 Hart::execute() {
                 if (instr.rd() == 2) {
                     regs[2] += instr.immAddi16spC();
                 } else if (instr.immLuiC() == 0) {
-                    if (instr.rd() % 2 == 0) {
+                    // rd=x0 stays the pre-Zcmop HINT; Zcmop only defines the
+                    // eight C.MOP.n encodings with odd rd below 16 (n = rd).
+                    // Everything else with a zero immediate is still reserved.
+                    if (instr.rd() != 0
+                            && (instr.rd() % 2 == 0 || instr.rd() >= 16)) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                     }
                 } else {

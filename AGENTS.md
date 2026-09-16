@@ -107,7 +107,7 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
 `config/riscvalhalla-rv64gc/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
 dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
-an extension, update all three in the same change:
+an extension, update all four in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
@@ -115,6 +115,11 @@ an extension, update all three in the same change:
 3. `ARCH_UNPRIV_GROUPS` / `ARCH_PRIV_GROUPS` in `tests/simulate.cpp` — these
    name arch-test *directories*, not extensions, which is why `Sv` and
    `ExceptionsSv` sit beside names like `Zba`
+4. The extension's `"supported"` flag in `config/riscvalhalla-rv64gc/sail.json`
+   -- this is what sail is told when it generates the golden signatures, so
+   leaving it `false` makes sail treat the extension's encodings as reserved
+   and trap on them, which shows up as a "Trap count mismatch" (missing
+   traps) against a DUT that correctly does *not* trap
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
 Zbs), Zca, Zicsr, Zicntr, Zifencei, Zicond, Zimop, Zihintntl, Zihintpause, and
