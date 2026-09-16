@@ -702,11 +702,12 @@ u64 Hart::execute() {
                 rd = instr.nzimm();
                 break;
             case FUNCT3C_LUI:
-                // One funct3 covers both, and naming sp is what picks
-                // C.ADDI16SP -- which spells its immediate differently, so the
-                // two cannot share an accessor.
                 if (instr.rd() == 2) {
                     regs[2] += instr.immAddi16spC();
+                } else if (instr.immLuiC() == 0) {
+                    if (instr.rd() % 2 == 0) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                    }
                 } else {
                     rd = instr.immLuiC();
                 }
