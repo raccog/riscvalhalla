@@ -4,15 +4,18 @@
 // Both suites report their result through the HTIF "tohost" word, which the
 // test linker script places at the start of the .tohost section:
 //
-//   tohost == 0              still running
-//   tohost == 1              passed
-//   tohost odd, > 1          failed
-//   tohost even, non-zero    HTIF device request (not modelled here)
+//   tohost == 0                    still running
+//   tohost == 1                    passed
+//   tohost odd, > 1                failed
+//   tohost's top 16 bits 0x0101    HTIF console write (see HTIF_CONSOLE_TAG)
+//   tohost even, non-zero, other   unsupported HTIF request
 //
 // riscv-tests puts the number of the self-test that failed in the upper bits,
 // so a failure comes back as (testnum << 1) | 1. The riscv-arch-test tests are
 // self-checking against a reference signature compiled into the ELF: they halt
-// with a plain 3 and say what went wrong over the UART instead, which the
+// with a plain 3 and say what went wrong over the UART (self-check builds) or
+// over this HTIF console write (.sig.elf builds, which route it through tohost
+// instead -- see riscv-arch-test/tests/env/sail_macros.h), either of which the
 // Console below picks up.
 //
 // Usage:
@@ -55,6 +58,14 @@ constexpr u64 DEFAULT_MAX_STEPS = 50000;
 // order of magnitude past what a riscv-test wants.
 constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
 constexpr u64 TOHOST_PASS = 1;
+
+// The .sig.elf build (riscv-arch-test/tests/env/sail_macros.h, which overrides
+// the DUT's UART-based RVMODEL_IO_WRITE_STR for signature-only builds) prints
+// its diagnostics over HTIF instead: each character is a device=1 (terminal),
+// cmd=1 (output) request, packed into tohost's top 16 bits with the character
+// in its low byte.
+constexpr u64 HTIF_CONSOLE_TAG = 0x0101000000000000ull;
+constexpr u64 HTIF_TAG_MASK = 0xffff000000000000ull;
 
 // The test groups to run, named by their directory rather than by an extension:
 // riscv-arch-test lays out elfs/<suite>/<group>, where the suite is the tests/
@@ -426,6 +437,14 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
     hart.reset(elf.header.entry);
     result.started = true;
 
+    // Both the pass/fail halt and the HTIF console write land tohost in two
+    // 32-bit stores (the low word, then a high word that says what the low
+    // word means). Seen between those two stores, tohost holds only the low
+    // half -- indistinguishable from a genuine one-word result -- so once the
+    // low half lands, judgment waits for the high half rather than risk
+    // reading a character mid-write as a verdict.
+    bool tohostPending = false;
+
     for (result.steps = 0; result.steps < maxSteps; ++result.steps) {
         if (hart.halted) {
             // No CSRs or traps yet, so an ecall never reaches the test's
@@ -443,30 +462,37 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
             }
             return result;
         }
-        u64 tohost = 0;
-        try {
-            tohost = hart.memory.read(tohostAddr, 8, Access::Load);
-        } catch (const Exception &) {
-            result.detail = "tohost at " + hex(tohostAddr) + " is not mapped";
-            return result;
-        }
-
-        if (tohost != 0) {
-            if (tohost == TOHOST_PASS) {
-                result.status = Status::Pass;
-            } else if (tohost & 1) {
-                result.status = Status::Fail;
-                // riscv-tests puts the number of the self-test that failed in
-                // the halt code. An arch test always halts with a plain 3 and
-                // has already said what went wrong over the UART.
-                const std::string reported = console ? console->summary() : "";
-                result.detail = reported.empty()
-                        ? "test " + std::to_string(tohost >> 1) + " failed"
-                        : reported;
-            } else {
-                result.detail = "unsupported HTIF request (tohost=" + hex(tohost) + ")";
+        if (!tohostPending) {
+            u64 tohost = 0;
+            try {
+                tohost = hart.memory.read(tohostAddr, 8, Access::Load);
+            } catch (const Exception &) {
+                result.detail = "tohost at " + hex(tohostAddr) + " is not mapped";
+                return result;
             }
-            return result;
+
+            if (tohost != 0) {
+                if (tohost == TOHOST_PASS) {
+                    result.status = Status::Pass;
+                    return result;
+                } else if ((tohost & HTIF_TAG_MASK) == HTIF_CONSOLE_TAG) {
+                    if (console) console->text += static_cast<char>(tohost & 0xff);
+                    hart.memory.write(tohostAddr, 8, 0, Access::Store);
+                } else if (tohost & 1) {
+                    result.status = Status::Fail;
+                    // riscv-tests puts the number of the self-test that failed in
+                    // the halt code. An arch test always halts with a plain 3 and
+                    // has already said what went wrong over the UART.
+                    const std::string reported = console ? console->summary() : "";
+                    result.detail = reported.empty()
+                            ? "test " + std::to_string(tohost >> 1) + " failed"
+                            : reported;
+                    return result;
+                } else {
+                    result.detail = "unsupported HTIF request (tohost=" + hex(tohost) + ")";
+                    return result;
+                }
+            }
         }
 
         // The trace reports what the step changed, so the state it starts
@@ -504,6 +530,11 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
 
         if (store && !hart.trapped) {
             console->store(storeAddr, storeValue);
+            if (storeAddr == tohostAddr) {
+                tohostPending = true;
+            } else if (storeAddr == tohostAddr + 4) {
+                tohostPending = false;
+            }
         }
         if (tracer) {
             tracer->line(hart, result.steps, tracePc, traceRaw, before);
