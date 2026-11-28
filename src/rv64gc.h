@@ -52,6 +52,8 @@ constexpr u32 FUNCT12_SEXT_B = 0x604;
 constexpr u32 FUNCT12_SEXT_H = 0x605;
 constexpr u32 FUNCT12_ORC_B = 0x287;
 constexpr u32 FUNCT12_REV8 = 0x6b8;
+constexpr u32 FUNCT12_WRS_NTO = 0x0d;
+constexpr u32 FUNCT12_WRS_STO = 0x1d;
 
 constexpr u32 FUNCT7_OP = 0b0000000;
 constexpr u32 FUNCT7_MULDIV = 0b0000001;
@@ -299,8 +301,6 @@ constexpr unsigned SIREG5 = 0x155;
 constexpr unsigned SIREG6 = 0x156;
 // Supervisor Protection and Translation
 constexpr unsigned SATP = 0x180;
-// Supervisor Timer Compare
-constexpr unsigned STIMECMP = 0x14d;
 // Debug/Trace Registers
 constexpr unsigned SCONTEXT = 0x5a8;
 // Supervisor Resource Management Configuration

@@ -403,8 +403,6 @@ Csrs::Csrs() {
     // ASID is hardwired to 0 (ASIDLEN=0): there is no TLB for an ASID to tag,
     // so only MODE and PPN are writable.
     implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
-    // Supervisor Timer Compare
-    implement({0, ~0ull, ~0ull, STIMECMP});
     // Debug/Trace Registers
     implement({0, ~0ull, ~0ull, SCONTEXT});
     // Supervisor Resource Management Configuration
@@ -1698,6 +1696,13 @@ u64 Hart::execute() {
                 trapExit(PRIV_S);
                 next_pc = pc;
                 break;
+            case FUNCT12_WRS_NTO:
+            case FUNCT12_WRS_STO:
+                // Zawrs lets both stalls end at any time, and here they end at
+                // once (ZAWRS_NTO_IS_NOP in the DUT yaml, is_nop in sail.json).
+                // mstatus.TW only traps a WRS.NTO that fails to complete within
+                // a bounded time, so one that completes immediately never
+                // reaches that trap -- in any mode, whatever TW holds.
             case FUNCT12_WFI:
                 break;
             default:

@@ -99,7 +99,10 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   generated tests assume (RAM backing the linker-script holes, a stub 16550
   UART at `0x10000000`, a CLINT at `0x02000000`) and collects the UART bytes
   off the retiring store stream to recover the test's own failure text. Both
-  suites report through the HTIF `tohost` word.
+  suites report through the HTIF `tohost` word. The CLINT is plain memory that
+  `tickClint` advances before every step: `mtime` counts steps, the `time` CSR
+  is overwritten to match it, and `mip.MTIP` is driven from
+  `mtime >= mtimecmp`. Nothing models `msip` yet.
 
 ## Keeping the arch-test config in step
 
@@ -121,9 +124,14 @@ an extension, update all four in the same change:
    and trap on them, which shows up as a "Trap count mismatch" (missing
    traps) against a DUT that correctly does *not* trap
 
+Zawrs is the NOP flavor (`ZAWRS_NTO_IS_NOP`, sail's `is_nop`): both WRS
+instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,
+which only fires on a stall that outlasts its time limit. Making them stall
+means flipping both config flags and adding that trap back.
+
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
-Zbs), Zca, Zicsr, Zicntr, Zifencei, Zicond, Zimop, Zihintntl, Zihintpause, and
-M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
+Zbs), Zca, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zimop, Zihintntl,
+Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
 back `A B C I M S U` plus MXL=64. `misa.C` is set on the strength of Zca alone,
 which is the whole of C here: C also implies Zcf and Zcd, but only where F and D
 are implemented, and neither is. So IALIGN is 16 -- a jump target with bit 1 set
@@ -137,10 +145,12 @@ as extension support:
   `OPCODE_STORE_FP`, `OPCODE_OP_FP`, `OPCODE_MADD` and `OPCODE_MSUB` are
   declared in `rv64gc.h` and handled nowhere in `execute()`.
 - Many S-mode and M-mode CSRs are implemented as plain storage with wide
-  masks (`stimecmp`, `scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg`
-  windows). Holding the register is not implementing Sstc, Sscofpmf or
-  Ssstateen: the gating bits those need are masked off in `menvcfg` (no STCE,
-  PBMTE or ADUE) and in `mie` (no LCOFI).
+  masks (`scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg` windows).
+  Holding the register is not implementing Sscofpmf or Ssstateen: the gating
+  bits those need are masked off in `menvcfg` (no PBMTE or ADUE) and in `mie`
+  (no LCOFI). `stimecmp` used to be held this way too, until the ZawrsS tests
+  caught it: with Sstc unimplemented the CSR must not exist at all, and
+  holding it swallowed an illegal-instruction trap sail took.
 
 ## Style
 

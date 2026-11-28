@@ -32,6 +32,7 @@ implemented_extensions:
   - { name: Zihintntl, version: "= 1.0.0" }
   - { name: Zihintpause, version: "= 2.0.0" }
   - { name: Zcmop, version: "= 1.0.0" }
+  - { name: Zawrs, version: "= 1.0.0" }
   - { name: Zca, version: "= 1.0.0" }
   - { name: S, version: "= 1.13" }
   - { name: Sm, version: "= 1.13.0" }
@@ -60,6 +61,8 @@ params:
   MUTABLE_MISA_B: false
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
+  # Zawrs params
+  ZAWRS_NTO_IS_NOP: true
   # Sm params
   MXLEN: 64
   # S params
