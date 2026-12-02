@@ -12,3 +12,5 @@ clockInfo.txt
 __pycache__/
 venv/
 .claude/settings.local.json
+# Downloaded firmware and kernels to boot on the platform (make boot).
+boot/

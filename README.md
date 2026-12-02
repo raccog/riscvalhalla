@@ -28,9 +28,15 @@ Initialize riscv-tests and riscv-arch-test.
 platform laid out like QEMU's virt board, with the UART on your terminal:
 
     make clean && make CXXFLAGS=-O2 obj_dir/machine
-    ./obj_dir/machine --dtb virt.dtb --kernel Image fw_jump.bin
+    make boot KERNEL=path/to/Image
 
-Ctrl-A x quits. `./obj_dir/machine --help` lists the options.
+`make boot` compiles `dts/riscvalhalla.dts` and boots `boot/fw_jump.bin`,
+OpenSBI's generic firmware (gitignored; unpack a release from
+github.com/riscv-software-src/opensbi there). Leave out `KERNEL` to stop at
+OpenSBI's banner. Ctrl-A x quits. `./obj_dir/machine --help` lists the
+options; pass them through `MACHINE_ARGS`.
+
+Building the device tree needs `dtc` (`brew install dtc`).
 
 ## Testing
 

@@ -1,0 +1,133 @@
+// The device tree of the platform tools/machine.cpp boots (src/platform.h),
+// laid out like QEMU's virt board. It describes what the hart and platform
+// actually implement and nothing more: firmware and kernels act on what is
+// claimed here, and a claim the hardware cannot back fails far from its
+// cause. Keep it in step with src/platform.h and with the extension list in
+// AGENTS.md ("Keeping the arch-test config in step").
+//
+//   make dtb                      # obj_dir/riscvalhalla.dtb
+//   ./obj_dir/machine --dtb obj_dir/riscvalhalla.dtb --kernel Image fw_jump.bin
+
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "riscvalhalla,rv64gc";
+    model = "riscvalhalla";
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    chosen {
+        // earlycon=sbi prints through the SBI console from the kernel's first
+        // instructions, before any driver probes: the first thing to look at
+        // when a boot goes quiet. console=ttyS0 is the 8250 driver on uart0.
+        bootargs = "earlycon=sbi console=ttyS0";
+        stdout-path = "serial0";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        // The rate mtime counts at. The CLINT ticks once every
+        // --steps-per-tick steps (default 1), so guest time runs at
+        // (steps per second / steps-per-tick) / 10 MHz of real time: at
+        // 50 MIPS, --steps-per-tick 5 keeps guest and wall clock together.
+        // Nothing breaks when they disagree; timeouts and uptime just scale.
+        timebase-frequency = <10000000>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            reg = <0>;
+            status = "okay";
+            compatible = "riscv";
+            mmu-type = "riscv,sv39";
+
+            // Both forms, as QEMU does: older kernels and OpenSBI read the
+            // string, newer kernels prefer the list. The string orders
+            // multi-letter extensions as the ISA spec requires -- by the
+            // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
+            // Zb), then alphabetically, then the S extensions. B is spelled
+            // out as Zba/Zbb/Zbs, which every parser knows. F and D are
+            // absent: their CSRs exist but no instruction decodes.
+            riscv,isa = "rv64imac_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zca_zcmop_zba_zbb_zbs_zkt_svade_svinval";
+            riscv,isa-base = "rv64i";
+            riscv,isa-extensions = "i", "m", "a", "c",
+                "zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
+                "zihintpause", "zihpm", "zimop", "zmmul",
+                "zaamo", "zalrsc", "zawrs",
+                "zca", "zcmop", "zba", "zbb", "zbs", "zkt",
+                "svade", "svinval";
+
+            cpu0_intc: interrupt-controller {
+                #address-cells = <0>;
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+
+    // These sit at the root, not on the bus: they have no address of their
+    // own, only a register in the test finisher's syscon.
+    poweroff {
+        compatible = "syscon-poweroff";
+        regmap = <&test>;
+        offset = <0x0>;
+        value = <0x5555>;
+    };
+
+    reboot {
+        compatible = "syscon-reboot";
+        regmap = <&test>;
+        offset = <0x0>;
+        value = <0x7777>;
+    };
+
+    // Must not claim more than ./obj_dir/machine --ram gives (default 128 MiB):
+    // a kernel trusts this and will touch the top of it. OpenSBI carves its
+    // own region out of the start with a reserved-memory node of its own.
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x8000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        // A 32-bit write of 0x5555 powers off, 0x7777 resets, and 0x3333
+        // with a code in the upper half fails. OpenSBI's generic platform
+        // finds it through the poweroff and reboot nodes at the root and
+        // uses it for SBI system reset, which is where Linux's poweroff and reboot end up.
+        test: test@100000 {
+            compatible = "sifive,test1", "sifive,test0", "syscon";
+            reg = <0x0 0x100000 0x0 0x1000>;
+        };
+
+        // Machine software (msip, interrupt 3) and timer (mtimecmp, 7)
+        // interrupts for hart 0. OpenSBI owns it and blocks S-mode from the
+        // region; Linux reaches the timer and IPIs through SBI instead.
+        clint@2000000 {
+            compatible = "sifive,clint0", "riscv,clint0";
+            reg = <0x0 0x2000000 0x0 0x10000>;
+            interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+        };
+
+        // No interrupts property until there is a PLIC (0x0c000000 in this
+        // layout) to route the UART's line through: an interrupt parent that
+        // does not exist would fault the driver that probes it. Without one
+        // Linux's 8250 driver polls the UART from a timer, which is slower to
+        // echo but works.
+        uart0: serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+            clock-frequency = <3686400>;
+        };
+    };
+};

@@ -13,6 +13,8 @@ make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
 make lint                  # no RTL yet, prints a placeholder
 make obj_dir/machine       # the bootable platform's front end
+make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
+make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) with that tree
 ```
 
 Flags given on the command line add to the Makefile's own rather than
@@ -31,8 +33,7 @@ The terminal is in raw mode while it runs, so Ctrl-C goes to the guest;
 Ctrl-A x quits. It exits 0 when the guest powers off through the test
 finisher, with the guest's code when it reports failure, 124 at
 `--max-steps` and 130 on Ctrl-A x. OpenSBI's generic `fw_jump` boots to its
-banner and serves SBI calls given a device tree that describes the CLINT,
-the UART and the finisher (behind `syscon-poweroff`/`syscon-reboot` nodes).
+banner and serves SBI calls with `dts/riscvalhalla.dts`.
 
 Run one test, or pass options — make claims anything starting with a dash, so
 options go through `SIM_ARGS`:
@@ -150,6 +151,15 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   finisher write, a step limit, or a `poll` callback returning false; `poll`
   runs every 64K steps, for host work such as reading the keyboard.
   `tests/platform.cpp` boots hand-encoded programs, so it needs no toolchain.
+- `dts/riscvalhalla.dts` — the platform's device tree: the hart (Sv39, the
+  ISA as both a `riscv,isa` string and a `riscv,isa-extensions` list), 128 MiB
+  of RAM to match `--ram`'s default, the CLINT, the UART and the finisher with
+  the `syscon-poweroff`/`syscon-reboot` nodes OpenSBI resets through. The UART
+  has no `interrupts` property until there is a PLIC, so Linux polls it.
+  `timebase-frequency` is 10 MHz; `--steps-per-tick` decides how that maps to
+  wall-clock time. OpenSBI copies the tree to `0x82200000` for the kernel,
+  adding `reserved-memory` for its own region, so a kernel Image (with any
+  built-in initramfs) must end below that.
 - `tools/machine.cpp` — the command-line front end over `Platform`. It reads
   the keyboard itself, at each poll, and feeds the UART from a queue, so
   Ctrl-A x works even when the guest has stopped reading. Output is buffered
@@ -171,7 +181,7 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
 `config/riscvalhalla-rv64gc/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
 dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
-an extension, update all four in the same change:
+an extension, update all five in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
@@ -184,6 +194,10 @@ an extension, update all four in the same change:
    leaving it `false` makes sail treat the extension's encodings as reserved
    and trap on them, which shows up as a "Trap count mismatch" (missing
    traps) against a DUT that correctly does *not* trap
+5. Both ISA descriptions in `dts/riscvalhalla.dts`: the `riscv,isa` string
+   (in canonical order: Zi, Zm, Za, Zc, Zb, Zk, then S) and the
+   `riscv,isa-extensions` list. These are what OpenSBI and Linux go by, so an
+   extension missing there goes unused and one claimed wrongly gets used
 
 Zawrs is the NOP flavor (`ZAWRS_NTO_IS_NOP`, sail's `is_nop`): both WRS
 instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,

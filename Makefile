@@ -19,8 +19,8 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim sail saildiff
-all: obj_dir/failures obj_dir/machine
+.PHONY: all check tests clean lint sim sail saildiff dtb boot
+all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
@@ -103,6 +103,28 @@ obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
 obj_dir/machine: $(LIB_OBJS) obj_dir/tools/machine.o
 	@mkdir -p obj_dir
 	clang++ $(CXXFLAGS) $^ -o $@
+
+# The platform's device tree (dts/riscvalhalla.dts).
+obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
+	@mkdir -p obj_dir
+	dtc -I dts -O dtb -o $@ $<
+
+dtb: obj_dir/riscvalhalla.dtb
+
+# Boots FW (and KERNEL, if given) on the platform with the device tree:
+#
+#   make boot                                  # OpenSBI alone, to its banner
+#   make boot KERNEL=path/to/Image
+#   make boot MACHINE_ARGS="-v --steps-per-tick 5"
+#
+# FW defaults to OpenSBI's generic fw_jump.bin unpacked into boot/, which is
+# gitignored. Build the machine with -O2 first (see obj_dir/machine above);
+# this target only builds it if it is missing.
+FW ?= boot/fw_jump.bin
+KERNEL ?=
+MACHINE_ARGS ?=
+boot: obj_dir/machine obj_dir/riscvalhalla.dtb
+	./obj_dir/machine --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
 
 clean:
 	rm -rf obj_dir
