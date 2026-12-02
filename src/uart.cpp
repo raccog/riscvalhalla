@@ -10,9 +10,18 @@ usize Uart16550::rxCapacity() const {
 void Uart16550::receive(u8 byte) {
     if (rx.size() >= rxCapacity()) {
         overrun = true;
-        return;
+    } else {
+        rx.push_back(byte);
     }
-    rx.push_back(byte);
+    updateInterrupt();
+}
+
+void Uart16550::updateInterrupt() {
+    const bool line = interruptPending();
+    if (line != interruptLine) {
+        interruptLine = line;
+        if (onInterruptChange) onInterruptChange(line);
+    }
 }
 
 // Sources in the 16550's fixed priority order. A real part only reports
@@ -156,6 +165,7 @@ bool Uart16550::read(u64 offset, u64 len, u64 &value) {
     }
     if (len != 1) return false;
     value = readRegister(offset);
+    updateInterrupt();  // reading RBR, IIR or LSR can each lower the line
     return true;
 }
 
@@ -163,6 +173,7 @@ bool Uart16550::write(u64 offset, u64 len, u64 value) {
     if (offset >= UART_REGS) return true;
     if (len != 1) return false;
     writeRegister(offset, static_cast<u8>(value));
+    updateInterrupt();
     return true;
 }
 

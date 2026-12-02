@@ -65,11 +65,13 @@ constexpr usize UART_FIFO_DEPTH = 16;
 // empty and software never waits on LSR. Receiving is the host's side: bytes
 // arrive through receive(), or through `rxSource`, which tick() polls.
 //
-// interruptPending() is the device's IRQ line. Nothing is wired to it yet --
-// it reaches the hart through a PLIC, as an external interrupt, not by
-// driving mip directly the way the CLINT does.
+// interruptPending() is the device's IRQ line, and `onInterruptChange` hears
+// every edge of it: wire that to a PLIC source. The line only moves when the
+// UART is accessed or receives a byte, so announcing edges spares the PLIC
+// from asking on every step.
 struct Uart16550 : Device {
     std::function<void(u8)> onTransmit;
+    std::function<void(bool)> onInterruptChange;
 
     // Asked for one byte of input whenever the receiver has room, once every
     // `rxPollSteps` steps. Polling only while there is room means a burst of
@@ -104,6 +106,11 @@ private:
     // is still empty. Here THR empties the moment it is written.
     bool thrEmptyEvent = false;
     u64 stepsSincePoll = 0;
+    bool interruptLine = false;
+
+    // Recomputes the IRQ line after anything that could move it, and reports
+    // an edge to onInterruptChange.
+    void updateInterrupt();
 
     usize rxCapacity() const;
     u8 identify() const;

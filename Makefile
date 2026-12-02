@@ -1,5 +1,5 @@
-LIB_SRC  := src/clint.cpp src/elf.cpp src/platform.cpp src/rv64gc.cpp src/uart.cpp
-TEST_SRC := tests/clint.cpp tests/failures.cpp tests/platform.cpp tests/simulate.cpp tests/uart.cpp
+LIB_SRC  := src/clint.cpp src/elf.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/uart.cpp
+TEST_SRC := tests/clint.cpp tests/failures.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/uart.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
 TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
@@ -24,9 +24,10 @@ all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/uart obj_dir/platform obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
+tests: obj_dir/clint obj_dir/uart obj_dir/plic obj_dir/platform obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/clint
 	./obj_dir/uart
+	./obj_dir/plic
 	./obj_dir/platform
 	./obj_dir/failures
 	./obj_dir/simulate

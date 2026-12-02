@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clint.h"
+#include "plic.h"
 #include "rv64gc.h"
 #include "uart.h"
 
@@ -10,13 +11,15 @@
 
 // The memory map follows QEMU's virt board, so that a device tree written for
 // it and OpenSBI's "generic" build -- which finds every device through the
-// device tree -- need nothing changed to run here. The PLIC goes at
-// 0x0c000000 when there is one.
+// device tree -- need nothing changed to run here.
 constexpr u64 PLATFORM_TEST_BASE = 0x00100000;
 constexpr u64 PLATFORM_TEST_SIZE = 0x1000;
 constexpr u64 PLATFORM_CLINT_BASE = 0x02000000;
+constexpr u64 PLATFORM_PLIC_BASE = 0x0c000000;
 constexpr u64 PLATFORM_UART_BASE = 0x10000000;
 constexpr u64 PLATFORM_UART_SIZE = 0x100;
+// The UART's PLIC source, as on QEMU's virt board.
+constexpr u32 PLATFORM_UART_IRQ = 10;
 constexpr u64 PLATFORM_RAM_BASE = 0x80000000;
 constexpr u64 PLATFORM_DEFAULT_RAM_SIZE = 128ull << 20;
 
@@ -43,12 +46,13 @@ struct TestFinisher : Device {
 };
 
 // A single-hart machine to boot firmware and a kernel on: RAM, a CLINT, a
-// 16550 UART and a test finisher, with images loaded into RAM the way QEMU's
+// PLIC, a 16550 UART on PLIC source 10 and a test finisher, with images loaded into RAM the way QEMU's
 // -bios/-kernel/-dtb would place them.
 struct Platform {
     Hart hart;
     u64 ramSize;
     std::shared_ptr<Clint> clint;
+    std::shared_ptr<Plic> plic;
     std::shared_ptr<Uart16550> uart;
     std::shared_ptr<TestFinisher> finisher;
 

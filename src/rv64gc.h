@@ -366,6 +366,11 @@ constexpr unsigned MIP = 0x344;
 // msip register and clears MTIP by moving mtimecmp, never through the CSR.
 constexpr u64 MIP_MSIP = 1ull << 3;
 constexpr u64 MIP_MTIP = 1ull << 7;
+// The external interrupt bits a PLIC drives. MEIP is read-only, like the two
+// above. SEIP is not: see Csrs::seipLine.
+constexpr u64 MIP_SSIP = 1ull << 1;
+constexpr u64 MIP_SEIP = 1ull << 9;
+constexpr u64 MIP_MEIP = 1ull << 11;
 constexpr unsigned MTINST = 0x34a;
 constexpr unsigned MTVAL2 = 0x34b;
 // Machine Indirect
@@ -684,6 +689,7 @@ private:
     std::map<u16, CsrEntry> table;
 
     void implement(const CsrEntry &entry);
+    u64 readImpl(unsigned addr, bool withSeipLine);
 
 public:
     u64 regs[CSR_REGS];
@@ -697,6 +703,17 @@ public:
     Csrs();
 
     void reset();
+
+    // mip.SEIP has two sources. M-mode software can write it, and that bit
+    // lives in regs[MIP]; an interrupt controller drives it too, through this
+    // line. A read sees their OR and so does interrupt selection (mip()), but
+    // the line never feeds what is written back: a CSRRS or CSRRC computes
+    // its new value from the software bit alone, so clearing SEIP while the
+    // controller holds it high clears what software set and nothing more.
+    bool seipLine = false;
+
+    // mip as interrupt selection sees it.
+    u64 mip() const { return regs[MIP] | (seipLine ? MIP_SEIP : 0); }
 
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);

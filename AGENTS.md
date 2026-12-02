@@ -108,6 +108,13 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   that register drops the write whole — which is how `satp` rejects a MODE it
   does not implement instead of coercing it to one it does.
   Implementing a CSR means adding an `implement({...})` line in `Csrs::Csrs()`.
+  `mip.SEIP` is the one bit with two sources: the software-writable bit in
+  `regs[MIP]` and the interrupt controller's `seipLine`. `read()` and
+  `Csrs::mip()` (what `pendingInterrupt` uses) see their OR, but
+  `bitset`/`bitclear` — CSRRS/CSRRC — compute what they write from the
+  software bit alone, as the privileged spec requires. Read `mip` through
+  `mip()`, not `regs[MIP]`, wherever the line should count. Through `sip`
+  only SSIP is writable.
 - `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
   be unconditional at the call site.
 - `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
@@ -134,13 +141,26 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   mode is the caller's job). It models the 16-byte FIFO, LSR.DR/OE, the
   divisor latch, loopback, and IIR's priority order, with the THRE interrupt
   as an event that reading IIR acknowledges. A wider-than-byte access to a
-  register is an access fault. `interruptPending()` is its IRQ line, which
-  nothing consumes until there is a PLIC. `tests/uart.cpp` covers it.
+  register is an access fault. `interruptPending()` is its IRQ line, and
+  `onInterruptChange` hears each edge of it, recomputed after every access
+  and every received byte. `tests/uart.cpp` covers it.
+- `src/plic.{h,cpp}` — the SiFive-layout PLIC (`riscv,plic0`) as a `Device`:
+  31 sources, 3-bit priorities, and two contexts, 0 for M-mode driving
+  `mip.MEIP` and 1 for S-mode driving `Csrs::seipLine`. Devices drive their
+  source with `setLevel` on each edge rather than being polled, and the
+  context outputs are re-evaluated only by the events that can change them,
+  so `tick` only copies them into the hart. Sources are level-triggered and
+  pending follows the line (as in QEMU), except that a claimed source pends
+  nothing until it is completed; a completion for a source the context does
+  not enable is ignored. Registers are aligned 32-bit words, anything else
+  faults. `tests/plic.cpp` covers it, the SEIP rules, and an S-mode external
+  interrupt.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
 - `src/platform.{h,cpp}` — `Platform`, a bootable machine: RAM at
   `0x80000000`, the test finisher (`sifive,test0`) at `0x100000`, the CLINT
-  at `0x2000000` and the UART at `0x10000000`, matching QEMU's virt board so
+  at `0x2000000`, the PLIC at `0xc000000` and the UART at `0x10000000` on
+  PLIC source 10, matching QEMU's virt board so
   its device trees and OpenSBI's generic build work unchanged. Its loaders
   copy images into the one RAM region (not through `Memory::loadElf`, whose
   per-segment regions would be dropped for sharing RAM's base) and refuse
@@ -150,12 +170,13 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   2 MiB. `boot` enters M-mode with a0 = hart ID, a1 = DTB. `run` stops on a
   finisher write, a step limit, or a `poll` callback returning false; `poll`
   runs every 64K steps, for host work such as reading the keyboard.
-  `tests/platform.cpp` boots hand-encoded programs, so it needs no toolchain.
+  `tests/platform.cpp` boots hand-encoded programs, so it needs no toolchain,
+  among them an interrupt-driven UART echo through the PLIC.
 - `dts/riscvalhalla.dts` — the platform's device tree: the hart (Sv39, the
   ISA as both a `riscv,isa` string and a `riscv,isa-extensions` list), 128 MiB
-  of RAM to match `--ram`'s default, the CLINT, the UART and the finisher with
-  the `syscon-poweroff`/`syscon-reboot` nodes OpenSBI resets through. The UART
-  has no `interrupts` property until there is a PLIC, so Linux polls it.
+  of RAM to match `--ram`'s default, the CLINT, the PLIC, the UART (source 10)
+  and the finisher with the `syscon-poweroff`/`syscon-reboot` nodes OpenSBI
+  resets through.
   `timebase-frequency` is 10 MHz; `--steps-per-tick` decides how that maps to
   wall-clock time. OpenSBI copies the tree to `0x82200000` for the kernel,
   adding `reserved-memory` for its own region, so a kernel Image (with any

@@ -24,7 +24,7 @@ static int failures = 0;
         }                                                                    \
     } while (0)
 
-constexpr u32 T0 = 5, T1 = 6;
+constexpr u32 T0 = 5, T1 = 6, T2 = 7, T3 = 28, T4 = 29, T5 = 30;
 
 static u32 lui(u32 rd, u32 imm20) { return (imm20 << 12) | (rd << 7) | 0x37; }
 static u32 addi(u32 rd, u32 rs1, u32 imm) {
@@ -34,9 +34,22 @@ static u32 store(u32 funct3, u32 rs2, u32 rs1, u32 imm) {
     return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
            ((imm & 0x1f) << 7) | 0x23;
 }
-static u32 sb(u32 rs2, u32 rs1) { return store(0, rs2, rs1, 0); }
-static u32 sw(u32 rs2, u32 rs1) { return store(2, rs2, rs1, 0); }
+static u32 sb(u32 rs2, u32 rs1, u32 imm = 0) { return store(0, rs2, rs1, imm); }
+static u32 sw(u32 rs2, u32 rs1, u32 imm = 0) { return store(2, rs2, rs1, imm); }
+static u32 load(u32 funct3, u32 rd, u32 rs1, u32 imm) {
+    return ((imm & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x03;
+}
+static u32 lw(u32 rd, u32 rs1, u32 imm = 0) { return load(2, rd, rs1, imm); }
+static u32 lbu(u32 rd, u32 rs1, u32 imm = 0) { return load(4, rd, rs1, imm); }
+static u32 auipc(u32 rd, u32 imm20) { return (imm20 << 12) | (rd << 7) | 0x17; }
+static u32 csr(u32 funct3, u32 rd, u32 csrAddr, u32 rs1) {
+    return (csrAddr << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x73;
+}
+static u32 csrw(u32 csrAddr, u32 rs1) { return csr(1, 0, csrAddr, rs1); }
+static u32 csrs(u32 csrAddr, u32 rs1) { return csr(2, 0, csrAddr, rs1); }
+static u32 csrsi(u32 csrAddr, u32 uimm) { return csr(6, 0, csrAddr, uimm); }
 constexpr u32 SPIN = 0x0000006f;  // jal x0, 0
+constexpr u32 MRET = 0x30200073;
 
 static std::vector<u8> program(std::initializer_list<u32> words) {
     std::vector<u8> bytes;
@@ -120,6 +133,49 @@ static void stoppingWithoutTheGuest() {
     CHECK(result.steps == 30);
 }
 
+// The whole external-interrupt path in M-mode: a byte arriving at the UART
+// raises its line, the PLIC pends source 10 and raises MEIP, and the trap
+// handler claims it, echoes the byte and completes it. Once the byte is read
+// the UART's line falls, so the completion does not re-trigger.
+static void interruptDrivenEcho() {
+    constexpr u64 HANDLER = 0x100;
+    const auto plic = [](u64 offset) { return static_cast<u32>((PLATFORM_PLIC_BASE + offset) >> 12); };
+    const std::vector<u8> main = program({
+        auipc(T0, 0), addi(T0, T0, HANDLER), csrw(MTVEC, T0),
+        lui(T1, plic(PLIC_PRIORITY)), addi(T2, 0, 1), sw(T2, T1, 4 * PLATFORM_UART_IRQ),
+        lui(T1, plic(PLIC_ENABLE)), addi(T2, 0, 1 << PLATFORM_UART_IRQ), sw(T2, T1),
+        lui(T1, plic(PLIC_CONTEXT)), sw(0, T1, PLIC_THRESHOLD),
+        lui(T1, PLATFORM_UART_BASE >> 12), addi(T2, 0, UART_IER_ERBFI), sb(T2, T1, UART_IER),
+        lui(T2, 1), addi(T2, T2, -0x800), csrs(MIE, T2),  // MEIE, bit 11
+        csrsi(MSTATUS, 8),                                // MIE
+        SPIN,
+    });
+    const std::vector<u8> handler = program({
+        lui(T1, plic(PLIC_CONTEXT)), lw(T3, T1, PLIC_CLAIM),
+        lui(T4, PLATFORM_UART_BASE >> 12), lbu(T5, T4, UART_RBR), sb(T5, T4, UART_THR),
+        sw(T3, T1, PLIC_CLAIM),
+        MRET,
+    });
+
+    Platform platform;
+    std::string out;
+    platform.uart->onTransmit = [&](u8 byte) { out += static_cast<char>(byte); };
+    platform.loadBytes(PLATFORM_RAM_BASE, main);
+    platform.loadBytes(PLATFORM_RAM_BASE + HANDLER, handler);
+    platform.boot(PLATFORM_RAM_BASE, 0);
+
+    platform.run(100);
+    CHECK(out.empty());
+    platform.uart->receive('x');
+    platform.run(100);
+    CHECK(out == "x");
+    CHECK(platform.hart.csrs.regs[MCAUSE] == ((1ull << 63) | 11));
+    platform.uart->receive('y');
+    platform.run(100);
+    CHECK(out == "xy");
+    CHECK(!(platform.hart.csrs.regs[MIP] & MIP_MEIP));
+}
+
 static void placement() {
     Platform platform;
     const std::vector<u8> image = {1, 2, 3, 4, 5};
@@ -179,6 +235,7 @@ int main() {
     bootAndPowerOff();
     failCode();
     stoppingWithoutTheGuest();
+    interruptDrivenEcho();
     placement();
     refusals();
     for (const auto &entry : fs::directory_iterator(fs::temp_directory_path())) {

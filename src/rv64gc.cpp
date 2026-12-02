@@ -427,7 +427,10 @@ Csrs::Csrs() {
     implement({0, ~1ull, ~0ull, SEPC});
     implement({0, ~0ull, 0x800000000000001f, SCAUSE});
     implement({0, ~0ull, ~0ull, STVAL});
-    implement({0, 0x222, 0x222, SIP, MIP});
+    // Of sip, only SSIP is writable. STIP and SEIP are set by the timer and
+    // the interrupt controller (and by M-mode through mip); a write through
+    // sip must not reach them.
+    implement({0, 0x2, 0x222, SIP, MIP});
     implement({0, 0, ~0ull, SCOUNTOVF});
     // Supervisor Indirect
     implement({0, ~0ull, ~0ull, SISELECT});
@@ -550,6 +553,10 @@ void Csrs::reset() {
 }
 
 u64 Csrs::read(unsigned addr) {
+    return readImpl(addr, true);
+}
+
+u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     // Throw exception for reading without appropriate privilege
     if (privilege < ((addr >> 8) & 0b11)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
@@ -579,7 +586,8 @@ u64 Csrs::read(unsigned addr) {
     }
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
-    u64 val = entry.shift ? regs[addr] >> *entry.shift : regs[addr];
+    u64 reg = (addr == MIP && withSeipLine) ? mip() : regs[addr];
+    u64 val = entry.shift ? reg >> *entry.shift : reg;
     return val & entry.readMask;
 }
 
@@ -623,12 +631,14 @@ void Csrs::write(unsigned addr, u64 value) {
     if (addr == MINSTRET) instretWritten = true;
 }
 
+// The read half of a CSRRS/CSRRC leaves out the SEIP line (see seipLine);
+// the instruction still returns the full read() in rd.
 void Csrs::bitset(unsigned addr, u64 mask) {
-    write(addr, read(addr) | mask);
+    write(addr, readImpl(addr, false) | mask);
 }
 
 void Csrs::bitclear(unsigned addr, u64 mask) {
-    write(addr, read(addr) & ~mask);
+    write(addr, readImpl(addr, false) & ~mask);
 }
 
 void Csrs::tickCounters(bool instructionRetired) {
@@ -2163,7 +2173,7 @@ void Hart::trapExit(u64 from) {
 }
 
 std::optional<u64> Hart::pendingInterrupt() {
-    u64 pending = csrs.regs[MIP] & csrs.regs[MIE];
+    u64 pending = csrs.mip() & csrs.regs[MIE];
     if (!pending) return std::nullopt;
 
     // Priority: MEI, MSI, MTI, SEI, SSI, STI

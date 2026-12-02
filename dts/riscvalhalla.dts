@@ -119,15 +119,26 @@
             interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
         };
 
-        // No interrupts property until there is a PLIC (0x0c000000 in this
-        // layout) to route the UART's line through: an interrupt parent that
-        // does not exist would fault the driver that probes it. Without one
-        // Linux's 8250 driver polls the UART from a timer, which is slower to
-        // echo but works.
+        // Contexts in interrupts-extended order: 0 is hart 0's M-mode
+        // (machine external interrupt, 11), 1 its S-mode (supervisor
+        // external interrupt, 9). OpenSBI leaves the M context alone and
+        // Linux takes the S one. 31 sources, priorities 0-7.
+        plic: interrupt-controller@c000000 {
+            compatible = "sifive,plic-1.0.0", "riscv,plic0";
+            reg = <0x0 0xc000000 0x0 0x4000000>;
+            #address-cells = <0>;
+            #interrupt-cells = <1>;
+            interrupt-controller;
+            interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+            riscv,ndev = <31>;
+        };
+
         uart0: serial@10000000 {
             compatible = "ns16550a";
             reg = <0x0 0x10000000 0x0 0x100>;
             clock-frequency = <3686400>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
         };
     };
 };

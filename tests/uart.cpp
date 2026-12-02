@@ -134,6 +134,31 @@ static void interrupts() {
     CHECK(rd(uart, UART_IIR) == (UART_IIR_FIFOS | UART_IIR_NONE));
 }
 
+// Every edge of the IRQ line is reported, once, as it happens.
+static void interruptEdges() {
+    Uart16550 uart;
+    std::string edges;
+    uart.onInterruptChange = [&](bool high) { edges += high ? '+' : '-'; };
+
+    uart.receive('a');                 // not enabled yet: no edge
+    wr(uart, UART_IER, UART_IER_ERBFI);
+    CHECK(edges == "+");
+    uart.receive('b');                 // still high: no edge
+    rd(uart, UART_LSR);
+    CHECK(edges == "+");
+    rd(uart, UART_RBR);                // the receiver holds one byte with FIFOs off
+    CHECK(edges == "+-");
+
+    wr(uart, UART_IER, UART_IER_ETBEI);
+    CHECK(edges == "+-+");
+    rd(uart, UART_IIR);                // acknowledges THRE
+    CHECK(edges == "+-+-");
+    wr(uart, UART_THR, '!');
+    CHECK(edges == "+-+-+");
+    wr(uart, UART_IER, 0);
+    CHECK(edges == "+-+-+-");
+}
+
 static void registers() {
     Uart16550 uart;
     int sent = 0;
@@ -204,6 +229,7 @@ int main() {
     throughMemory();
     receiving();
     interrupts();
+    interruptEdges();
     registers();
     polledInput();
     if (failures) {
