@@ -1,0 +1,232 @@
+// Boots firmware, and optionally a kernel, on the simulated platform with the
+// UART wired to this terminal:
+//
+//   machine --dtb virt.dtb --kernel Image fw_jump.bin
+//
+// The terminal goes into raw mode while the machine runs, so every key --
+// Ctrl-C included -- goes to the guest. Ctrl-A x quits, as in QEMU; Ctrl-A
+// Ctrl-A sends a literal Ctrl-A.
+
+#include "platform.h"
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <string>
+#include <termios.h>
+#include <unistd.h>
+
+static void usage(const char *argv0) {
+    std::cerr
+        << "usage: " << argv0 << " [options] <firmware>\n"
+        << "\n"
+        << "  <firmware>            ELF (loaded by physical address) or raw binary\n"
+        << "                        (loaded at 0x80000000), entered in M-mode\n"
+        << "  --kernel FILE         raw kernel Image, loaded at 0x80200000\n"
+        << "  --dtb FILE            device tree blob, loaded at the top of RAM;\n"
+        << "                        its address is passed in a1\n"
+        << "  --ram MIB             RAM size in MiB (default 128)\n"
+        << "  --steps-per-tick N    hart steps per mtime tick (default 1); the\n"
+        << "                        device tree's timebase-frequency should be\n"
+        << "                        the simulator's steps per second over N\n"
+        << "  --max-steps N         stop after N steps\n"
+        << "  -v                    print how the run ended and how fast it went\n"
+        << "\n"
+        << "Ctrl-A x quits. Exit status: 0 when the guest powers off, the guest's\n"
+        << "code when it reports failure, 124 at --max-steps, 130 on Ctrl-A x.\n";
+}
+
+// Raw mode for the life of the run, restored however the process ends: on
+// return, on exit(), and on the signals that would otherwise leave the user's
+// shell with echo off.
+static termios savedTermios;
+static bool termiosSaved = false;
+
+static void restoreTerminal() {
+    if (termiosSaved) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &savedTermios);
+        termiosSaved = false;
+    }
+}
+
+static void onFatalSignal(int sig) {
+    restoreTerminal();
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+static void enterRawMode() {
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &savedTermios) != 0) return;
+    termiosSaved = true;
+    std::atexit(restoreTerminal);
+    for (int sig : {SIGTERM, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV}) {
+        std::signal(sig, onFatalSignal);
+    }
+    termios raw = savedTermios;
+    // ISIG off is what sends Ctrl-C to the guest instead of killing us. OPOST
+    // stays on so the host terminal keeps its own output processing; the
+    // guest sends \r\n itself either way.
+    raw.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cflag |= CS8;
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+}
+
+static bool parseNumber(const char *text, u64 &value) {
+    char *end = nullptr;
+    value = std::strtoull(text, &end, 0);
+    return end != text && *end == '\0';
+}
+
+int main(int argc, char **argv) {
+    std::string firmware, kernel, dtb;
+    u64 ramMiB = PLATFORM_DEFAULT_RAM_SIZE >> 20;
+    u64 stepsPerTick = 1;
+    u64 maxSteps = 0;
+    bool verbose = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto value = [&]() -> const char * {
+            if (i + 1 >= argc) {
+                std::cerr << arg << " needs a value\n";
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        const auto number = [&]() {
+            const char *text = value();
+            u64 n = 0;
+            if (!parseNumber(text, n)) {
+                std::cerr << arg << ": not a number: " << text << "\n";
+                std::exit(2);
+            }
+            return n;
+        };
+        if (arg == "--kernel") kernel = value();
+        else if (arg == "--dtb") dtb = value();
+        else if (arg == "--ram") ramMiB = number();
+        else if (arg == "--steps-per-tick") stepsPerTick = number();
+        else if (arg == "--max-steps") maxSteps = number();
+        else if (arg == "-v") verbose = true;
+        else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
+        else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "unknown option " << arg << "\n";
+            usage(argv[0]);
+            return 2;
+        } else if (firmware.empty()) firmware = arg;
+        else { usage(argv[0]); return 2; }
+    }
+    if (firmware.empty() || ramMiB == 0 || stepsPerTick == 0) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    Platform platform(ramMiB << 20);
+    platform.clint->stepsPerTick = stepsPerTick;
+    u64 entry = 0, dtbAddr = 0;
+    try {
+        entry = platform.loadFirmware(firmware);
+        if (!kernel.empty()) platform.loadKernel(kernel);
+        if (!dtb.empty()) dtbAddr = platform.loadDtb(dtb);
+    } catch (const std::exception &e) {
+        std::cerr << "machine: " << e.what() << "\n";
+        return 2;
+    }
+    if (dtb.empty()) {
+        std::cerr << "machine: warning: no --dtb; firmware gets a1 = 0\n";
+    }
+    platform.boot(entry, dtbAddr);
+
+    // Output is buffered and flushed at each poll, a few times a millisecond
+    // at typical speeds, rather than a write() per byte.
+    static char outBuf[1 << 16];
+    std::setvbuf(stdout, outBuf, _IOFBF, sizeof outBuf);
+    platform.uart->onTransmit = [](u8 byte) { std::fputc(byte, stdout); };
+
+    // Keyboard input is read here, at each poll, rather than by the UART
+    // itself: Ctrl-A x has to work even when the guest has stopped reading
+    // and the UART's receiver is full.
+    std::deque<u8> input;
+    bool escape = false;
+    bool quit = false;
+    platform.uart->rxSource = [&]() -> std::optional<u8> {
+        if (input.empty()) return std::nullopt;
+        const u8 byte = input.front();
+        input.pop_front();
+        return byte;
+    };
+    const auto poll = [&]() {
+        std::fflush(stdout);
+        while (auto byte = readStdinByte()) {
+            if (escape) {
+                escape = false;
+                if (*byte == 'x' || *byte == 'X') quit = true;
+                else if (*byte == 0x01) input.push_back(0x01);
+            } else if (*byte == 0x01) {
+                escape = true;
+            } else {
+                input.push_back(*byte);
+            }
+        }
+        return !quit;
+    };
+
+    enterRawMode();
+    const auto start = std::chrono::steady_clock::now();
+    Platform::RunResult result;
+    try {
+        result = platform.run(maxSteps, poll);
+    } catch (const std::exception &e) {
+        std::fflush(stdout);
+        restoreTerminal();
+        std::cerr << "\nmachine: " << e.what() << " at pc=0x" << std::hex
+                  << platform.hart.pc << "\n";
+        return 2;
+    }
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::fflush(stdout);
+    restoreTerminal();
+
+    int status = 0;
+    const char *how = "";
+    switch (result.stop) {
+    case Platform::Stop::Pass:
+        how = "guest powered off";
+        break;
+    case Platform::Stop::Fail:
+        how = "guest reported failure";
+        status = result.failCode ? result.failCode : 1;
+        break;
+    case Platform::Stop::Reset:
+        // Rebooting would mean reloading every image; stopping is the honest
+        // answer until something needs it.
+        how = "guest asked for a reset, which is not supported; stopping";
+        break;
+    case Platform::Stop::StepLimit:
+        how = "reached --max-steps";
+        status = 124;
+        break;
+    case Platform::Stop::Requested:
+        how = "quit with Ctrl-A x";
+        status = 130;
+        break;
+    }
+    if (verbose || result.stop == Platform::Stop::Reset) {
+        std::cerr << "\nmachine: " << how;
+        if (result.stop == Platform::Stop::Fail) std::cerr << " (code " << result.failCode << ")";
+        std::cerr << "\n";
+    }
+    if (verbose) {
+        std::cerr << "machine: " << result.steps << " steps in " << seconds << " s ("
+                  << (seconds > 0 ? result.steps / seconds / 1e6 : 0) << " MIPS), pc=0x"
+                  << std::hex << platform.hart.pc << std::dec << "\n";
+    }
+    return status;
+}

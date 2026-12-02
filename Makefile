@@ -1,11 +1,15 @@
-LIB_SRC  := src/clint.cpp src/elf.cpp src/rv64gc.cpp src/uart.cpp
-TEST_SRC := tests/clint.cpp tests/failures.cpp tests/simulate.cpp tests/uart.cpp
+LIB_SRC  := src/clint.cpp src/elf.cpp src/platform.cpp src/rv64gc.cpp src/uart.cpp
+TEST_SRC := tests/clint.cpp tests/failures.cpp tests/platform.cpp tests/simulate.cpp tests/uart.cpp
+TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
 TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
+TOOL_OBJS := $(TOOL_SRC:%.cpp=obj_dir/%.o)
 
 RISCV_PREFIX ?= riscv64-elf-
 
-CXXFLAGS += -MMD -MP -Wall -Wextra -std=c++20 -Isrc -g
+# override, so flags given on the command line (CXXFLAGS=-O2) are added to
+# these rather than replacing them.
+override CXXFLAGS += -MMD -MP -Wall -Wextra -std=c++20 -Isrc -g
 
 obj_dir/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -16,13 +20,14 @@ obj_dir/tests/%.o: tests/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 .PHONY: all check tests clean lint sim sail saildiff
-all: obj_dir/failures
--include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+all: obj_dir/failures obj_dir/machine
+-include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/uart obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
+tests: obj_dir/clint obj_dir/uart obj_dir/platform obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/clint
 	./obj_dir/uart
+	./obj_dir/platform
 	./obj_dir/failures
 	./obj_dir/simulate
 
@@ -88,6 +93,14 @@ saildiff: obj_dir/simulate riscv-tests riscv-arch-test
 	  fi
 
 obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
+	@mkdir -p obj_dir
+	clang++ $(CXXFLAGS) $^ -o $@
+
+# The runner is not a test, so it gets its own rule; an explicit rule wins
+# over the pattern above. Booting a kernel is hundreds of millions of steps,
+# so build it optimized: make CXXFLAGS=-O2 obj_dir/machine (after make clean,
+# so the library objects are rebuilt with the same flags).
+obj_dir/machine: $(LIB_OBJS) obj_dir/tools/machine.o
 	@mkdir -p obj_dir
 	clang++ $(CXXFLAGS) $^ -o $@
 

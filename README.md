@@ -22,6 +22,16 @@ Initialize riscv-tests and riscv-arch-test.
 
     make tests     # build and run the ELF loader test
 
+## Booting firmware
+
+`obj_dir/machine` runs firmware, and optionally a kernel, on a single-hart
+platform laid out like QEMU's virt board, with the UART on your terminal:
+
+    make clean && make CXXFLAGS=-O2 obj_dir/machine
+    ./obj_dir/machine --dtb virt.dtb --kernel Image fw_jump.bin
+
+Ctrl-A x quits. `./obj_dir/machine --help` lists the options.
+
 ## Testing
 
 `make tests` runs both ISA suites through the simulator:

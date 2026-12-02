@@ -1,0 +1,196 @@
+// Tests for the bootable platform: where images land, what is refused, the
+// boot registers, and each way a run can end. The guest programs are a few
+// hand-encoded instructions, so the test needs no RISC-V toolchain.
+
+#include "platform.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <string>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__,      \
+                         __LINE__, #cond);                                   \
+            ++failures;                                                      \
+        }                                                                    \
+    } while (0)
+
+constexpr u32 T0 = 5, T1 = 6;
+
+static u32 lui(u32 rd, u32 imm20) { return (imm20 << 12) | (rd << 7) | 0x37; }
+static u32 addi(u32 rd, u32 rs1, u32 imm) {
+    return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
+}
+static u32 store(u32 funct3, u32 rs2, u32 rs1, u32 imm) {
+    return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
+           ((imm & 0x1f) << 7) | 0x23;
+}
+static u32 sb(u32 rs2, u32 rs1) { return store(0, rs2, rs1, 0); }
+static u32 sw(u32 rs2, u32 rs1) { return store(2, rs2, rs1, 0); }
+constexpr u32 SPIN = 0x0000006f;  // jal x0, 0
+
+static std::vector<u8> program(std::initializer_list<u32> words) {
+    std::vector<u8> bytes;
+    for (u32 w : words) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<u8>(w >> (8 * i)));
+    }
+    return bytes;
+}
+
+static std::string writeTemp(const std::string &name, const std::vector<u8> &bytes) {
+    const fs::path path =
+        fs::temp_directory_path() / ("riscvalhalla-" + std::to_string(getpid()) + "-" + name);
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    return path.string();
+}
+
+template <typename F>
+static bool throws(F f) {
+    try {
+        f();
+    } catch (const std::runtime_error &) {
+        return true;
+    }
+    return false;
+}
+
+// Prints "OK" on the UART, then writes `finisherWord` to the test finisher.
+static std::vector<u8> helloThenFinish(u32 finisherWord) {
+    const u32 hi = (finisherWord + 0x800) >> 12;  // lui/addi split, rounding for
+    const u32 lo = finisherWord & 0xfff;          // addi's sign extension
+    return program({
+        lui(T0, PLATFORM_UART_BASE >> 12),
+        addi(T1, 0, 'O'), sb(T1, T0),
+        addi(T1, 0, 'K'), sb(T1, T0),
+        lui(T0, PLATFORM_TEST_BASE >> 12),
+        lui(T1, hi), addi(T1, T1, lo), sw(T1, T0),
+        SPIN,
+    });
+}
+
+static void bootAndPowerOff() {
+    Platform platform;
+    std::string out;
+    platform.uart->onTransmit = [&](u8 byte) { out += static_cast<char>(byte); };
+
+    const u64 entry = platform.loadFirmware(writeTemp("fw.bin", helloThenFinish(FINISHER_PASS)));
+    CHECK(entry == PLATFORM_RAM_BASE);
+    platform.boot(entry, 0x87e00000);
+    CHECK(platform.hart.pc == PLATFORM_RAM_BASE);
+    CHECK(platform.hart.csrs.privilege == PRIV_M);
+    CHECK(platform.hart.regs[10] == 0);
+    CHECK(platform.hart.regs[11] == 0x87e00000);
+
+    const auto result = platform.run(1000);
+    CHECK(out == "OK");
+    CHECK(result.stop == Platform::Stop::Pass);
+    CHECK(result.steps == 9);
+}
+
+static void failCode() {
+    Platform platform;
+    platform.boot(platform.loadFirmware(writeTemp("fail.bin",
+                      helloThenFinish(FINISHER_FAIL | (7u << 16)))), 0);
+    const auto result = platform.run(1000);
+    CHECK(result.stop == Platform::Stop::Fail);
+    CHECK(result.failCode == 7);
+}
+
+static void stoppingWithoutTheGuest() {
+    Platform platform;
+    platform.boot(platform.loadFirmware(writeTemp("spin.bin", program({SPIN}))), 0);
+    auto result = platform.run(100);
+    CHECK(result.stop == Platform::Stop::StepLimit);
+    CHECK(result.steps == 100);
+
+    int polls = 0;
+    result = platform.run(0, [&] { return ++polls < 3; }, 10);
+    CHECK(result.stop == Platform::Stop::Requested);
+    CHECK(polls == 3);
+    CHECK(result.steps == 30);
+}
+
+static void placement() {
+    Platform platform;
+    const std::vector<u8> image = {1, 2, 3, 4, 5};
+    const u64 kernel = platform.loadKernel(writeTemp("Image", image));
+    CHECK(kernel == PLATFORM_RAM_BASE + PLATFORM_KERNEL_OFFSET);
+    CHECK(platform.hart.memory.read(kernel + 4, 1, Access::Load) == 5);
+
+    std::vector<u8> dtb(100, 0);
+    dtb[0] = 0xd0; dtb[1] = 0x0d; dtb[2] = 0xfe; dtb[3] = 0xed;
+    const u64 dtbAddr = platform.loadDtb(writeTemp("ok.dtb", dtb));
+    CHECK(dtbAddr == platform.ramEnd() - PLATFORM_DTB_ALIGN);
+    CHECK(platform.hart.memory.read(dtbAddr, 4, Access::Load) == 0xedfe0dd0);
+
+    // An ELF firmware lands by physical address and is entered at its entry
+    // point. riscv-tests ELFs are linked at the start of RAM.
+    Platform elfPlatform;
+    const Elf elf = loadElf("riscv-tests/isa/rv64ui-p-add");
+    CHECK(elfPlatform.loadFirmware("riscv-tests/isa/rv64ui-p-add") == elf.header.entry);
+    const Segment *loadable = nullptr;
+    for (const auto &segment : elf.segments) {
+        if (segment.header.type == PT_LOAD && segment.header.filesz >= 4) {
+            loadable = &segment;
+            break;
+        }
+    }
+    CHECK(loadable != nullptr);
+    if (!loadable) return;
+    const Segment &first = *loadable;
+    CHECK(elfPlatform.hart.memory.read(first.header.paddr, 4, Access::Load) ==
+          (static_cast<u64>(first.data[0]) | (static_cast<u64>(first.data[1]) << 8) |
+           (static_cast<u64>(first.data[2]) << 16) | (static_cast<u64>(first.data[3]) << 24)));
+}
+
+static void refusals() {
+    // A raw firmware running past 2 MiB collides with the kernel.
+    {
+        Platform platform;
+        platform.loadFirmware(writeTemp("big.bin", std::vector<u8>(PLATFORM_KERNEL_OFFSET + 16)));
+        CHECK(throws([&] { platform.loadKernel(writeTemp("Image", {1, 2, 3})); }));
+    }
+    // An image larger than RAM, and a vmlinux in place of an Image.
+    {
+        Platform platform(4ull << 20);
+        CHECK(throws([&] { platform.loadKernel(writeTemp("huge", std::vector<u8>(3ull << 20))); }));
+        CHECK(throws([&] { platform.loadKernel(writeTemp("vmlinux", {0x7f, 'E', 'L', 'F', 2})); }));
+    }
+    // A device tree source, or anything else without the FDT magic.
+    {
+        Platform platform;
+        const std::string dts = "/dts-v1/;";
+        CHECK(throws([&] { platform.loadDtb(writeTemp("src.dts", {dts.begin(), dts.end()})); }));
+    }
+    CHECK(throws([] { Platform().loadFirmware("/nonexistent/fw.bin"); }));
+}
+
+int main() {
+    bootAndPowerOff();
+    failCode();
+    stoppingWithoutTheGuest();
+    placement();
+    refusals();
+    for (const auto &entry : fs::directory_iterator(fs::temp_directory_path())) {
+        if (entry.path().filename().string().rfind(
+                "riscvalhalla-" + std::to_string(getpid()) + "-", 0) == 0) {
+            fs::remove(entry.path());
+        }
+    }
+    if (failures) {
+        std::fprintf(stderr, "platform: %d check(s) failed\n", failures);
+        return 1;
+    }
+    std::puts("platform: all checks passed");
+    return 0;
+}

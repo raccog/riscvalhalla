@@ -12,7 +12,27 @@ make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
 make lint                  # no RTL yet, prints a placeholder
+make obj_dir/machine       # the bootable platform's front end
 ```
+
+Flags given on the command line add to the Makefile's own rather than
+replacing them (its `CXXFLAGS` line is `override`), so `make clean && make
+CXXFLAGS=-O2 obj_dir/machine` or `CXXFLAGS="-fsanitize=address,undefined"`
+work as expected. Clean first: objects built with other flags are not rebuilt.
+
+Boot firmware, and optionally a kernel, on the platform (QEMU virt layout):
+
+```
+./obj_dir/machine --dtb virt.dtb --kernel Image fw_jump.bin
+./obj_dir/machine -v --max-steps N ...              # how it ended, steps, MIPS
+```
+
+The terminal is in raw mode while it runs, so Ctrl-C goes to the guest;
+Ctrl-A x quits. It exits 0 when the guest powers off through the test
+finisher, with the guest's code when it reports failure, 124 at
+`--max-steps` and 130 on Ctrl-A x. OpenSBI's generic `fw_jump` boots to its
+banner and serves SBI calls given a device tree that describes the CLINT,
+the UART and the finisher (behind `syscon-poweroff`/`syscon-reboot` nodes).
 
 Run one test, or pass options — make claims anything starting with a dash, so
 options go through `SIM_ARGS`:
@@ -117,6 +137,23 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   nothing consumes until there is a PLIC. `tests/uart.cpp` covers it.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
+- `src/platform.{h,cpp}` — `Platform`, a bootable machine: RAM at
+  `0x80000000`, the test finisher (`sifive,test0`) at `0x100000`, the CLINT
+  at `0x2000000` and the UART at `0x10000000`, matching QEMU's virt board so
+  its device trees and OpenSBI's generic build work unchanged. Its loaders
+  copy images into the one RAM region (not through `Memory::loadElf`, whose
+  per-segment regions would be dropped for sharing RAM's base) and refuse
+  anything that falls outside RAM or overlaps an earlier image: firmware as
+  an ELF by physical address or raw at the start of RAM, a raw kernel `Image`
+  2 MiB in (a vmlinux is refused), a DTB at the top of RAM rounded down to
+  2 MiB. `boot` enters M-mode with a0 = hart ID, a1 = DTB. `run` stops on a
+  finisher write, a step limit, or a `poll` callback returning false; `poll`
+  runs every 64K steps, for host work such as reading the keyboard.
+  `tests/platform.cpp` boots hand-encoded programs, so it needs no toolchain.
+- `tools/machine.cpp` — the command-line front end over `Platform`. It reads
+  the keyboard itself, at each poll, and feeds the UART from a queue, so
+  Ctrl-A x works even when the guest has stopped reading. Output is buffered
+  and flushed at each poll.
 - `tests/simulate.cpp` — the testbench that runs both suites. It detects an
   arch test by the `.text.rvmodel` section, and for those adds the platform the
   generated tests assume (RAM backing the linker-script holes, a `Uart16550`
