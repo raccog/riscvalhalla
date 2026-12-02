@@ -17,6 +17,7 @@
 #include <iostream>
 #include <string>
 #include <termios.h>
+#include <thread>
 #include <unistd.h>
 
 static void usage(const char *argv0) {
@@ -32,6 +33,10 @@ static void usage(const char *argv0) {
         << "  --steps-per-tick N    hart steps per mtime tick (default 1); the\n"
         << "                        device tree's timebase-frequency should be\n"
         << "                        the simulator's steps per second over N\n"
+        << "  --timebase HZ         the device tree's timebase-frequency (default\n"
+        << "                        10000000), used to pace idle time\n"
+        << "  --no-idle-sleep       skip idle time as fast as possible instead of\n"
+        << "                        letting it pass at wall-clock speed\n"
         << "  --max-steps N         stop after N steps\n"
         << "  -v                    print how the run ended and how fast it went\n"
         << "\n"
@@ -88,6 +93,8 @@ int main(int argc, char **argv) {
     u64 ramMiB = PLATFORM_DEFAULT_RAM_SIZE >> 20;
     u64 stepsPerTick = 1;
     u64 maxSteps = 0;
+    u64 timebaseHz = 10000000;
+    bool idleSleep = true;
     bool verbose = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -113,6 +120,8 @@ int main(int argc, char **argv) {
         else if (arg == "--ram") ramMiB = number();
         else if (arg == "--steps-per-tick") stepsPerTick = number();
         else if (arg == "--max-steps") maxSteps = number();
+        else if (arg == "--timebase") timebaseHz = number();
+        else if (arg == "--no-idle-sleep") idleSleep = false;
         else if (arg == "-v") verbose = true;
         else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
         else if (!arg.empty() && arg[0] == '-') {
@@ -122,7 +131,7 @@ int main(int argc, char **argv) {
         } else if (firmware.empty()) firmware = arg;
         else { usage(argv[0]); return 2; }
     }
-    if (firmware.empty() || ramMiB == 0 || stepsPerTick == 0) {
+    if (firmware.empty() || ramMiB == 0 || stepsPerTick == 0 || timebaseHz == 0) {
         usage(argv[0]);
         return 2;
     }
@@ -177,6 +186,27 @@ int main(int argc, char **argv) {
         return !quit;
     };
 
+    // While the guest waits in WFI, Platform::run skips the wait instead of
+    // stepping through it, and tells us how many steps it skipped. Sleeping
+    // that long in guest time -- steps / stepsPerTick ticks of the timebase --
+    // lets an idle guest's clock keep pace with the wall clock, and leaves the
+    // host idle too. Sleeps under a millisecond are saved up rather than
+    // taken one by one.
+    u64 idleSteps = 0;
+    double idleOwed = 0, idleSlept = 0;
+    platform.onIdle = [&](u64 steps) {
+        idleSteps += steps;
+        if (!idleSleep) return;
+        idleOwed += static_cast<double>(steps) /
+                    (static_cast<double>(stepsPerTick) * static_cast<double>(timebaseHz));
+        if (idleOwed >= 1e-3) {
+            const auto before = std::chrono::steady_clock::now();
+            std::this_thread::sleep_for(std::chrono::duration<double>(idleOwed));
+            idleSlept += std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
+            idleOwed = 0;
+        }
+    };
+
     enterRawMode();
     const auto start = std::chrono::steady_clock::now();
     Platform::RunResult result;
@@ -224,9 +254,14 @@ int main(int argc, char **argv) {
         std::cerr << "\n";
     }
     if (verbose) {
-        std::cerr << "machine: " << result.steps << " steps in " << seconds << " s ("
-                  << (seconds > 0 ? result.steps / seconds / 1e6 : 0) << " MIPS), pc=0x"
-                  << std::hex << platform.hart.pc << std::dec << "\n";
+        // MIPS counts the steps that ran, over the time they ran in: skipped
+        // idle steps and the sleeps that paced them would only dilute it.
+        const u64 ran = result.steps - idleSteps;
+        const double busy = seconds - idleSlept;
+        std::cerr << "machine: " << result.steps << " steps (" << idleSteps
+                  << " skipped idle) in " << seconds << " s, " << idleSlept
+                  << " s of it asleep; " << (busy > 0 ? ran / busy / 1e6 : 0)
+                  << " MIPS, pc=0x" << std::hex << platform.hart.pc << std::dec << "\n";
     }
     return status;
 }

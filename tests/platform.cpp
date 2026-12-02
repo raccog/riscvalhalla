@@ -50,6 +50,7 @@ static u32 csrs(u32 csrAddr, u32 rs1) { return csr(2, 0, csrAddr, rs1); }
 static u32 csrsi(u32 csrAddr, u32 uimm) { return csr(6, 0, csrAddr, uimm); }
 constexpr u32 SPIN = 0x0000006f;  // jal x0, 0
 constexpr u32 MRET = 0x30200073;
+constexpr u32 WFI = 0x10500073;
 
 static std::vector<u8> program(std::initializer_list<u32> words) {
     std::vector<u8> bytes;
@@ -176,6 +177,48 @@ static void interruptDrivenEcho() {
     CHECK(!(platform.hart.csrs.regs[MIP] & MIP_MEIP));
 }
 
+// A WFI wait is skipped in bulk, not stepped through, and wakes on the very
+// step the timer fires: the program arms mtimecmp = 1000, waits with the
+// timer enabled but interrupts globally off, and then powers off.
+static void idleSkipsToTheTimer() {
+    const auto hi = [](u64 addr) { return static_cast<u32>(addr >> 12); };
+    const std::vector<u8> fw = program({
+        lui(T0, hi(PLATFORM_CLINT_BASE + CLINT_MTIMECMP)),
+        addi(T1, 0, 1000), sw(T1, T0, 0), sw(0, T0, 4),
+        addi(T1, 0, 0x80), csrs(MIE, T1),  // MTIE
+        WFI,
+        lui(T0, PLATFORM_TEST_BASE >> 12),
+        lui(T1, 5), addi(T1, T1, 0x555), sw(T1, T0),
+        SPIN,
+    });
+    Platform platform;
+    u64 skipped = 0;
+    platform.onIdle = [&](u64 steps) { skipped += steps; };
+    platform.loadBytes(PLATFORM_RAM_BASE, fw);
+    platform.boot(PLATFORM_RAM_BASE, 0);
+    const auto result = platform.run(100000);
+    CHECK(result.stop == Platform::Stop::Pass);
+    // mtime reaches 1000 at the top of step 1000, which wakes the hart; the
+    // four instructions after the WFI retire on steps 1000-1003.
+    CHECK(result.steps == 1003);
+    CHECK(platform.clint->mtime == 1003);
+    CHECK(skipped > 900);
+
+    // With nothing enabled to wake it, a wait runs to the step limit, and
+    // is skipped up to each poll rather than stepped through.
+    Platform stuck;
+    int polls = 0;
+    stuck.loadBytes(PLATFORM_RAM_BASE, program({WFI, SPIN}));
+    stuck.boot(PLATFORM_RAM_BASE, 0);
+    u64 stuckSkipped = 0;
+    stuck.onIdle = [&](u64 steps) { stuckSkipped += steps; };
+    const auto limit = stuck.run(1000000, [&] { ++polls; return true; }, 1000);
+    CHECK(limit.stop == Platform::Stop::StepLimit);
+    CHECK(limit.steps == 1000000);
+    CHECK(polls == 1000);
+    CHECK(stuckSkipped > 990000);
+}
+
 static void placement() {
     Platform platform;
     const std::vector<u8> image = {1, 2, 3, 4, 5};
@@ -236,6 +279,7 @@ int main() {
     failCode();
     stoppingWithoutTheGuest();
     interruptDrivenEcho();
+    idleSkipsToTheTimer();
     placement();
     refusals();
     for (const auto &entry : fs::directory_iterator(fs::temp_directory_path())) {

@@ -329,6 +329,8 @@ constexpr unsigned MSTATUS = 0x300;
 // readable; MPRV runs loads and stores at MPP's privilege rather than the
 // current one.
 constexpr u64 MSTATUS_MPRV = 1ull << 17;
+// Timeout Wait: WFI from S-mode traps rather than waiting.
+constexpr u64 MSTATUS_TW = 1ull << 21;
 constexpr u64 MSTATUS_SUM = 1ull << 18;
 constexpr u64 MSTATUS_MXR = 1ull << 19;
 constexpr unsigned MSTATUS_MPP_SHIFT = 11;
@@ -504,6 +506,11 @@ struct Device {
     // Runs at the top of every Hart::step, before the hart samples mip, so an
     // interrupt level a device drives is current when it is looked at.
     virtual void tick(Hart &) {}
+
+    // Accounts for `steps` steps that passed without a tick, while the hart
+    // was waiting in WFI: a device whose tick keeps time catches up here, as
+    // if it had been ticked that many times with nothing else happening.
+    virtual void skip(u64) {}
 };
 
 struct DeviceMapping {
@@ -529,6 +536,7 @@ struct Memory {
     void addRegion(MemRegion region);
     void addDevice(u64 base, u64 size, std::shared_ptr<Device> device);
     void tickDevices(Hart &hart);
+    void skipDevices(u64 steps);
     void loadElf(const Elf &elf);
 };
 
@@ -743,6 +751,11 @@ struct Hart {
     bool trapped = false;
     Exception lastTrap{0, 0};
 
+    // Set by a WFI that found no locally enabled interrupt pending: until one
+    // is (mip & mie, whatever the global enables), step() ticks the devices
+    // and executes nothing.
+    bool waiting = false;
+
     Hart();
 
     void loadElf(const Elf &elf);
@@ -767,5 +780,10 @@ struct Hart {
 
     // Executes a single instruction, throwing an Exception on a fault.
     void step();
+
+    // Lets `steps` steps pass while waiting, without running them one at a
+    // time: the devices catch up through Device::skip, and the counters as
+    // they would have. Only meaningful while `waiting`.
+    void idle(u64 steps);
 };
 

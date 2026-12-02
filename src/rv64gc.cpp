@@ -134,6 +134,12 @@ void Memory::tickDevices(Hart &hart) {
     }
 }
 
+void Memory::skipDevices(u64 steps) {
+    for (const auto &mapping : devices) {
+        mapping.device->skip(steps);
+    }
+}
+
 Exception::Exception(u64 _code, u64 _val, bool _interrupt) : code{_code}, val(_val), interrupt{_interrupt} {}
 
 void Memory::addRegion(u64 base, u64 size) {
@@ -469,8 +475,8 @@ Csrs::Csrs() {
     // Machine Trap Setup
     // mstatus is a superset of sstatus: MIE/MPIE/MPP plus the SIE/SPIE/SPP
     // bits that the sstatus alias writes into the same storage.
-    // TSR (22) traps SRET in S-mode. TVM (20) and TW (21) stay read-only zero:
-    // there is no MMU to protect and WFI retires immediately.
+    // TVM (20) traps S-mode satp access and SFENCE.VMA, TW (21) traps an
+    // S-mode WFI that would have to wait, and TSR (22) traps SRET in S-mode.
     // UXL (33:32) and SXL (35:34) are read-only 2: S and U mode are both
     // 64-bit only, so they reset to 2 and are excluded from the write mask.
     // FS is writable now that there is an FP register file behind it, and it
@@ -657,6 +663,14 @@ void Csrs::tickCounters(bool instructionRetired) {
 
 Hart::Hart() : pc{0} {}
 
+void Hart::idle(u64 steps) {
+    memory.skipDevices(steps);
+    // What `steps` calls to tickCounters(false) would have done: cycles pass
+    // (unless inhibited), nothing retires, and time moves on.
+    if (!(csrs.regs[MCOUNTINHIBIT] & 0x1)) csrs.regs[MCYCLE] += steps;
+    csrs.regs[TIME] += steps;
+}
+
 void Hart::loadElf(const Elf &elf) {
     memory.loadElf(elf);
 }
@@ -665,6 +679,7 @@ void Hart::reset(u64 entry) {
     pc = entry;
     halted = false;
     trapped = false;
+    waiting = false;
     regs.clear();
     fregs.clear();
     csrs.reset();
@@ -1763,8 +1778,27 @@ u64 Hart::execute() {
                 // mstatus.TW only traps a WRS.NTO that fails to complete within
                 // a bounded time, so one that completes immediately never
                 // reaches that trap -- in any mode, whatever TW holds.
-            case FUNCT12_WFI:
                 break;
+            case FUNCT12_WFI: {
+                // WFI completes at once if an interrupt is already pending and
+                // locally enabled -- the global enables do not matter -- and
+                // otherwise waits for one (see Hart::step). Below M-mode the
+                // spec lets a wait trap once it outlasts a bounded time; the
+                // bound here is zero. U-mode WFI always traps, as sail.json's
+                // wfi_available_to_user_mode = false has it, and S-mode WFI
+                // traps under mstatus.TW when it would have to wait.
+                if (csrs.privilege == PRIV_U) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                const bool wake = csrs.mip() & csrs.regs[MIE];
+                if (!wake && csrs.privilege == PRIV_S && (csrs.regs[MSTATUS] & MSTATUS_TW)) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                }
+                // The WFI itself retires either way, so a wake-up interrupt
+                // is taken with the PC already past it, as the spec requires.
+                waiting = !wake;
+                break;
+            }
             default:
                 // SFENCE.VMA, SINVAL.VMA, SFENCE.W.INVAL and SFENCE.INVAL.IR
                 // are all S-mode-or-higher: illegal in U-mode outright. TVM
@@ -2201,6 +2235,13 @@ std::optional<u64> Hart::pendingInterrupt() {
 void Hart::step() {
     trapped = false;
     memory.tickDevices(*this);
+    if (waiting) {
+        if (!(csrs.mip() & csrs.regs[MIE])) {
+            csrs.tickCounters(false);
+            return;
+        }
+        waiting = false;
+    }
     if (auto cause = pendingInterrupt()) {
         Exception e{*cause, 0, true};
         trapped = true;

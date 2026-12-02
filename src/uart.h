@@ -90,6 +90,9 @@ struct Uart16550 : Device {
     bool read(u64 offset, u64 len, u64 &value) override;
     bool write(u64 offset, u64 len, u64 value) override;
     void tick(Hart &hart) override;
+    // Skipped steps count toward the next poll, so input reaches a waiting
+    // hart as soon as the hart's next real step.
+    void skip(u64 steps) override;
 
 private:
     std::deque<u8> rx;

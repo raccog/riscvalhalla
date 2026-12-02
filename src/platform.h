@@ -86,10 +86,21 @@ struct Platform {
         u16 failCode;
     };
 
+    // Called with the number of steps run() is about to skip while the hart
+    // waits in WFI, before it skips them -- for a front end that wants to
+    // pace idle time against the wall clock.
+    std::function<void(u64)> onIdle;
+
     // Runs until the finisher is written, `maxSteps` steps have run (zero
     // means no limit), or `poll` returns false. `poll` is called every
     // `pollSteps` steps, for host-side work such as reading the keyboard
     // and flushing output that has no business on the per-step path.
+    //
+    // While the hart waits in WFI, run() does not step through the wait one
+    // step at a time: it skips straight to the step before the CLINT's next
+    // timer interrupt, if the hart has that interrupt enabled, but never
+    // past the next poll or `maxSteps`. Skipped steps count as steps, so an
+    // idle guest's clock still moves at one tick per stepsPerTick steps.
     RunResult run(u64 maxSteps = 0, const std::function<bool()> &poll = nullptr,
                   u64 pollSteps = 1 << 16);
 

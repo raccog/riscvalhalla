@@ -177,6 +177,10 @@ bool Uart16550::write(u64 offset, u64 len, u64 value) {
     return true;
 }
 
+void Uart16550::skip(u64 steps) {
+    stepsSincePoll = std::min(stepsSincePoll + steps, rxPollSteps);
+}
+
 void Uart16550::tick(Hart &) {
     if (!rxSource || ++stepsSincePoll < rxPollSteps) return;
     stepsSincePoll = 0;

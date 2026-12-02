@@ -32,6 +32,12 @@ struct Clint : Device {
     bool read(u64 offset, u64 len, u64 &value) override;
     bool write(u64 offset, u64 len, u64 value) override;
     void tick(Hart &hart) override;
+    void skip(u64 steps) override;
+
+    // How many steps from now the step falls whose tick brings mtime up to
+    // mtimecmp and raises MTIP: 1 means the next one. Zero when MTIP is
+    // already due, and UINT64_MAX when mtimecmp is out of reach.
+    u64 stepsUntilTimer() const;
 
 private:
     u64 stepsSinceTick = 0;

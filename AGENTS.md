@@ -98,6 +98,14 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   or Svpbmt PBMT bit as a hint it may ignore. A fault reading a PTE keeps the
   cause the walk raised but reports the original virtual address, not the PTE
   address.
+- `WFI` really waits. With a locally enabled interrupt pending (`mip & mie`,
+  whatever the global enables) it completes at once; otherwise it retires and
+  sets `Hart::waiting`, and `step()` then ticks the devices and runs nothing
+  until one is pending. Below M-mode it traps the way sail is configured to:
+  always in U-mode (`wfi_available_to_user_mode` is false) and, under
+  `mstatus.TW`, in S-mode whenever it would have to wait -- a time limit of
+  zero. `Hart::idle(n)` lets n waiting steps pass at once: devices catch up
+  through `Device::skip`, and `mcycle` and `time` as though ticked.
 - `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
   Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
   rather than writing bare bit patterns.
@@ -171,7 +179,11 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   2 MiB in (a vmlinux is refused), a DTB at the top of RAM rounded down to
   2 MiB. `boot` enters M-mode with a0 = hart ID, a1 = DTB. `run` stops on a
   finisher write, a step limit, or a `poll` callback returning false; `poll`
-  runs every 64K steps, for host work such as reading the keyboard.
+  runs every 64K steps, for host work such as reading the keyboard. While the
+  hart waits in WFI, `run` skips to the step before the CLINT's next timer
+  interrupt (`Clint::stepsUntilTimer`), if that interrupt is enabled, but
+  never past the next poll or the step limit, and reports each skip to
+  `onIdle`. Skipped steps are steps: the guest's clock keeps counting.
   `tests/platform.cpp` boots hand-encoded programs, so it needs no toolchain,
   among them an interrupt-driven UART echo through the PLIC.
 - `dts/riscvalhalla.dts` — the platform's device tree: the hart (Sv39, the
@@ -184,7 +196,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   adding `reserved-memory` for its own region, so a kernel Image (with any
   built-in initramfs) must end below that.
 - `linux/` — what boots Linux. `riscvalhalla.config` is applied on top of
-  `allnoconfig`: RV64IMAC, Sv39, `CONFIG_FPU=n`, no SMP, the PLIC, the 8250
+  `allnoconfig`: RV64IMAC, Sv39, `CONFIG_FPU=n`, no SMP, tickless idle
+  (`CONFIG_NO_HZ_IDLE`, so an idle kernel sits in one long WFI instead of
+  waking 250 times a second), the PLIC, the 8250
   console with an SBI earlycon, and a built-in uncompressed initramfs, which
   keeps the Image near 3 MB (it must end below `0x82200000`). `init.c` is
   that initramfs's `/init`: a small shell built against the kernel's own
@@ -198,7 +212,12 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   20-40M steps, and `poweroff` ends the run with status 0. A full userland
   (BusyBox) needs a soft-float lp64 libc -- Buildroot builds one with
   `BR2_RISCV_ISA_RVD` off -- or an F/D implementation.
-- `tools/machine.cpp` — the command-line front end over `Platform`. It reads
+- `tools/machine.cpp` — the command-line front end over `Platform`. Its
+  `onIdle` sleeps for each skip's length in guest time (steps /
+  `--steps-per-tick` at `--timebase`, 10 MHz by default), so an idle guest's
+  clock keeps wall-clock pace and the host sits idle too; `--no-idle-sleep`
+  skips idle time as fast as it can, and the guest's clock races ahead. `-v`
+  reports skipped steps and time asleep, and MIPS over the steps that ran. It reads
   the keyboard itself, at each poll, and feeds the UART from a queue, so
   Ctrl-A x works even when the guest has stopped reading. Output is buffered
   and flushed at each poll.

@@ -72,3 +72,19 @@ void Clint::tick(Hart &hart) {
     mip = (mtime >= mtimecmp) ? (mip | MIP_MTIP) : (mip & ~MIP_MTIP);
     mip = (msip & 1) ? (mip | MIP_MSIP) : (mip & ~MIP_MSIP);
 }
+
+void Clint::skip(u64 steps) {
+    const u64 total = stepsSinceTick + steps;
+    mtime += total / stepsPerTick;
+    stepsSinceTick = total % stepsPerTick;
+}
+
+u64 Clint::stepsUntilTimer() const {
+    if (mtime >= mtimecmp) return 0;
+    // The next tick lands after stepsPerTick - stepsSinceTick steps, and each
+    // after it stepsPerTick later; MTIP rises on the (mtimecmp - mtime)th.
+    const u64 ticks = mtimecmp - mtime;
+    const u64 first = stepsPerTick - stepsSinceTick;
+    if (ticks - 1 > (UINT64_MAX - first) / stepsPerTick) return UINT64_MAX;
+    return first + (ticks - 1) * stepsPerTick;
+}
