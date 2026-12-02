@@ -1,10 +1,8 @@
 // /init for booting Linux on riscvalhalla: a tiny shell, built against the
 // kernel's own header-only libc (tools/include/nolibc) so that it needs no C
-// library at all. The hart has no F or D, and every RISC-V Linux libc a
-// distribution ships is built for the hard-float lp64d ABI, so anything
-// linked against one would die of SIGILL on its first FP register save. This
-// is compiled for rv64imac/lp64 with -nostdlib: what it runs is exactly what
-// the hart implements.
+// library at all. It is compiled for rv64imafdc with -nostdlib; its fpu
+// command checks that the kernel gives user space a working FPU and keeps
+// each process's FP state its own.
 //
 // It mounts the pseudo-filesystems, prints the kernel banner, and reads
 // commands from the console. The kernel's tty layer does the echo and line
@@ -71,6 +69,69 @@ static void halt(int cmd) {
     printf("reboot(%d) failed: error %d\n", cmd, errno);
 }
 
+// One process's half of the fpu check: puts a value in an f register and a
+// rounding mode in frm, yields, and checks both are still there, many times
+// over. Run in two processes at once with different values and modes, a
+// kernel that failed to save and restore FP state on a context switch would
+// hand one of them the other's. The yield is in the same asm block so that
+// nothing compiled in between can touch ft0.
+static int fpuHold(unsigned long pattern, unsigned long frm) {
+    for (unsigned long i = 0; i < 200; ++i) {
+        unsigned long out, frmOut;
+        register long a7 __asm__("a7") = __NR_sched_yield;
+        register long a0 __asm__("a0");
+        __asm__ volatile("fmv.d.x ft0, %[in]\n\t"
+                         "fsrm %[rm]\n\t"
+                         "ecall\n\t"
+                         "fmv.x.d %[out], ft0\n\t"
+                         "frrm %[rmOut]"
+                         : [out] "=r"(out), [rmOut] "=r"(frmOut), "=r"(a0)
+                         : [in] "r"(pattern + i), [rm] "r"(frm), "r"(a7)
+                         : "ft0", "memory");
+        if (out != pattern + i || frmOut != frm) return 1;
+    }
+    return 0;
+}
+
+static unsigned long doubleBits(double d) {
+    unsigned long u;
+    memcpy(&u, &d, sizeof u);
+    return u;
+}
+
+static unsigned int floatBits(float f) {
+    unsigned int u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+static void fpu(void) {
+    // Arithmetic first: sqrt(2) as a double, and 1/3 as a single, which
+    // rounds differently toward zero (frm = RTZ) than to nearest.
+    volatile double two = 2.0;
+    volatile float one = 1.0f, three = 3.0f;
+    const unsigned long root = doubleBits(__builtin_sqrt(two));
+    __asm__ volatile("fsrm %0" : : "r"(1ul));
+    const unsigned int third = floatBits(one / three);
+    __asm__ volatile("fsrm %0" : : "r"(0ul));
+    printf("fpu: sqrt(2.0) = %lx (%s), 1.0f/3.0f toward zero = %x (%s)\n",
+           root, root == 0x3ff6a09e667f3bcdul ? "ok" : "WRONG",
+           third, third == 0x3eaaaaaau ? "ok" : "WRONG");
+
+    pid_t child = fork();
+    if (child < 0) {
+        printf("fpu: fork failed: error %d\n", errno);
+        return;
+    }
+    if (child == 0) exit(fpuHold(0x4000000000000000ul, 1));  // RTZ
+    const int mine = fpuHold(0xc000000000000000ul, 4);       // RMM
+    int status = 0;
+    waitpid(child, &status, 0);
+    const int theirs = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    printf("fpu: f registers and frm across context switches: %s\n",
+           mine || theirs ? "CORRUPTED" : "ok");
+}
+
 static void help(void) {
     put("commands:\n"
         "  echo ARGS...   print the arguments\n"
@@ -82,6 +143,7 @@ static void help(void) {
         "  uptime         seconds since boot (guest time)\n"
         "  free           the top of /proc/meminfo\n"
         "  interrupts     /proc/interrupts: timer, UART, IPIs\n"
+        "  fpu            check user-space FP and its context switching\n"
         "  poweroff       power off through SBI and the test finisher\n"
         "  reboot         ask for a reset (the simulator stops)\n");
 }
@@ -124,6 +186,8 @@ static void run(int argc, char **argv) {
         head("/proc/meminfo", 3);
     } else if (!strcmp(cmd, "interrupts")) {
         cat("/proc/interrupts");
+    } else if (!strcmp(cmd, "fpu")) {
+        fpu();
     } else if (!strcmp(cmd, "poweroff") || !strcmp(cmd, "exit")) {
         halt(LINUX_REBOOT_CMD_POWER_OFF);
     } else if (!strcmp(cmd, "reboot")) {

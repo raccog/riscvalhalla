@@ -14,10 +14,10 @@
 #               libelf-dev cpio xz-utils curl
 #
 # Any riscv64 GCC works for both the kernel and /init: the kernel picks its
-# own -march, and /init is built -nostdlib for rv64imac/lp64, so the
-# toolchain's hard-float libraries are never linked.
+# own -march, and /init is built -nostdlib, so no toolchain library is linked.
 #
-# Tested with Ubuntu's linux-source-6.8.0 (6.8.0-151).
+# Tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu 24.04's
+# riscv64-linux-gnu-gcc 13.3.
 
 set -euo pipefail
 
@@ -65,7 +65,7 @@ kmake -s KCONFIG_ALLCONFIG="$here/riscvalhalla.config" allnoconfig
 "$src/scripts/config" --file "$work/build/.config" \
     --set-str INITRAMFS_SOURCE "$work/initramfs.list"
 kmake -s olddefconfig
-for option in "# CONFIG_FPU is not set" "CONFIG_SIFIVE_PLIC=y" \
+for option in "CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" \
               "CONFIG_SERIAL_8250_CONSOLE=y" "CONFIG_BLK_DEV_INITRD=y"; do
     grep -qx "$option" "$work/build/.config" || {
         echo "build.sh: $option did not survive configuration" >&2
@@ -74,6 +74,9 @@ for option in "# CONFIG_FPU is not set" "CONFIG_SIFIVE_PLIC=y" \
 done
 
 # /init, against the kernel's header-only libc, used straight from the source
+# tree. It is built with F and D, for its fpu command, but for the lp64 ABI:
+# nolibc's startup and syscalls pass nothing in f registers, so the ABI's
+# choice of argument registers never comes up.
 # tree, and the riscv UAPI headers it includes, installed from the build
 # directory. (nolibc's own headers_standalone target would run "make
 # headers" inside the source tree, which an O= build then refuses.)
@@ -81,7 +84,7 @@ echo ">> building /init"
 kmake -s headers_install INSTALL_HDR_PATH="$work/uapi"
 "${cross}gcc" -Os -static -nostdlib -ffreestanding -fno-builtin \
     -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -march=rv64imac_zicsr_zifencei -mabi=lp64 \
+    -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -fno-math-errno \
     -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
     -o "$work/init" "$here/init.c"
 

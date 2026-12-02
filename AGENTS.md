@@ -250,24 +250,26 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   adding `reserved-memory` for its own region, so a kernel Image (with any
   built-in initramfs) must end below that.
 - `linux/` — what boots Linux. `riscvalhalla.config` is applied on top of
-  `allnoconfig`: RV64IMAC, Sv39, `CONFIG_FPU=n`, no SMP, tickless idle
+  `allnoconfig`: RV64IMAFDC, Sv39, `CONFIG_FPU=y`, no SMP, tickless idle
   (`CONFIG_NO_HZ_IDLE`, so an idle kernel sits in one long WFI instead of
   waking 250 times a second), the PLIC, the 8250
   console with an SBI earlycon, and a built-in uncompressed initramfs, which
   keeps the Image near 3 MB (it must end below `0x82200000`). `init.c` is
   that initramfs's `/init`: a small shell built against the kernel's own
-  header-only libc (`tools/include/nolibc`) for rv64imac/lp64 with
-  `-nostdlib`. That dates from before the hart had F and D, when an lp64d
-  libc (every one a distribution ships for riscv64) could not run on it. `build.sh` does all of it
+  header-only libc (`tools/include/nolibc`) with `-nostdlib`, for
+  rv64imafdc but the lp64 ABI, which nolibc never notices since nothing it
+  passes is floating point. Its `fpu` command checks user-space FP: sqrt and
+  a directed rounding, then two processes holding different f-register
+  values and frm modes across a couple of hundred `sched_yield`s each, which
+  fails if the kernel does not keep FP state per process. `build.sh` does all of it
   out of tree (`O=`), from a kernel tree you give it (`KERNEL_SRC`) or one it
   fetches from kernel.org, and copies the Image to `boot/Image`. It needs a
   Linux host with a riscv64 cross compiler (an OrbStack container on macOS);
-  it was tested with Ubuntu's linux-source-6.8.0. Linux reaches the shell in
-  20-40M steps, and `poweroff` ends the run with status 0. The hart now
-  has F and D, so a full lp64d userland (BusyBox on a distribution libc)
-  needs only `CONFIG_FPU=y` in the kernel config, so that the kernel saves
-  and restores FP state across context switches; with `CONFIG_FPU=n` it
-  leaves FS Off and FP code in user space traps.
+  it was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
+  24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
+  20-40M steps, and `poweroff` ends the run with status 0. With F, D and
+  `CONFIG_FPU`, a full lp64d userland (BusyBox on a distribution libc) can
+  run; what is missing is only a way to get one into the initramfs.
 - `tools/machine.cpp` — the command-line front end over `Platform`. Its
   `onIdle` sleeps for each skip's length in guest time (steps /
   `--steps-per-tick` at `--timebase`, 10 MHz by default), so an idle guest's
