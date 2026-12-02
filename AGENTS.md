@@ -7,7 +7,7 @@ instructions; `CLAUDE.md` only points here, so put changes in this file.
 ## Commands
 
 ```
-make tests                 # build everything, run the CLINT unit test and both ISA suites
+make tests                 # build everything, run the device unit tests and both ISA suites
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
@@ -104,18 +104,29 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   drives `mip.MTIP` from `mtime >= mtimecmp` and `mip.MSIP` from `msip`.
   `tests/clint.cpp` pins down its behavior, including the parts no enabled
   suite reaches.
+- `src/uart.{h,cpp}` — a 16550A (`ns16550a`, reg-shift 0, byte registers) as
+  a `Device`. It transmits instantly, so THR and the transmitter always read
+  empty and each byte goes straight to `onTransmit`. Input arrives through
+  `receive()` or an `rxSource` that `tick` polls every `rxPollSteps` steps,
+  and only while the receiver has room, so host input queues rather than
+  overrunning; `readStdinByte()` is a non-blocking stdin source (raw terminal
+  mode is the caller's job). It models the 16-byte FIFO, LSR.DR/OE, the
+  divisor latch, loopback, and IIR's priority order, with the THRE interrupt
+  as an event that reading IIR acknowledges. A wider-than-byte access to a
+  register is an access fault. `interruptPending()` is its IRQ line, which
+  nothing consumes until there is a PLIC. `tests/uart.cpp` covers it.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
 - `tests/simulate.cpp` — the testbench that runs both suites. It detects an
   arch test by the `.text.rvmodel` section, and for those adds the platform the
-  generated tests assume (RAM backing the linker-script holes, a stub 16550
-  UART at `0x10000000`, a CLINT at `0x02000000`) and collects the UART bytes
-  off the retiring store stream to recover the test's own failure text. Both
-  suites report through the HTIF `tohost` word. The CLINT is a `Clint` device
-  ticking once per step; the UART is still plain memory with LSR wired to
-  "transmitter empty". Spike's SSIP register at CLINT+0xC000, which the model
-  header's `RVMODEL_SET_SSW_INT` writes, is not modelled: it falls in the
-  CLINT's reserved space.
+  generated tests assume (RAM backing the linker-script holes, a `Uart16550`
+  at `0x10000000`, a `Clint` at `0x02000000`) and collects what the UART
+  transmits to recover the test's own failure text. Both suites report
+  through the HTIF `tohost` word. The retiring store stream is still
+  snooped, but only to follow the two halves of a `tohost` write. Spike's
+  SSIP register at CLINT+0xC000, which the model header's
+  `RVMODEL_SET_SSW_INT` writes, is not modelled: it falls in the CLINT's
+  reserved space.
 
 ## Keeping the arch-test config in step
 

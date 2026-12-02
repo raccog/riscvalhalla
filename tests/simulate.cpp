@@ -30,6 +30,7 @@
 #include "clint.h"
 #include "elf.h"
 #include "rv64gc.h"
+#include "uart.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -87,9 +88,6 @@ constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
 // timer and software-interrupt registers.
 constexpr u64 UART_BASE = 0x10000000;
 constexpr u64 UART_SIZE = 0x1000;
-constexpr u64 UART_THR = UART_BASE + 0;   // transmit holding register
-constexpr u64 UART_LSR = UART_BASE + 5;   // line status register
-constexpr u8 UART_LSR_THRE = 0x20;        // "transmitter has room for a byte"
 constexpr u64 CLINT_BASE = 0x02000000;
 
 // Both suites link into RAM at DRAM_BASE. The size is the megapage riscv-tests'
@@ -289,10 +287,6 @@ void Tracer::line(const Hart &hart, u64 step, u64 pc, u32 raw,
 struct Console {
     std::string text;
 
-    void store(u64 addr, u64 value) {
-        if (addr == UART_THR) text += static_cast<char>(value & 0xff);
-    }
-
     // The test opens its report with a summary line and, when it can say more,
     // follows it with the field that did not match. Either is a better one-line
     // account of the failure than the halt code.
@@ -346,8 +340,9 @@ static void addDram(Hart &hart) {
 // handed. An ELF only carries the parts of RAM that hold something, but the
 // linker script gave the test the whole window: its stack sits in a hole
 // between two PT_LOAD segments, so back every hole with RAM. Then add the two
-// devices the model header goes looking for.
-static void addPlatform(Hart &hart) {
+// devices the model header goes looking for, with the UART's output going to
+// `console` when there is one.
+static void addPlatform(Hart &hart, Console *console) {
     std::vector<std::pair<u64, u64>> loaded;
     for (const auto &[base, region] : hart.memory.regions) {
         loaded.push_back({region.base, region.size});
@@ -359,13 +354,13 @@ static void addPlatform(Hart &hart) {
         }
     }
 
-    // Only the two UART registers the model header touches are modelled. The
-    // line status register is wired to "transmitter has room", so the driver's
-    // busy-wait falls straight through, and bytes written to the transmit
-    // register land in memory that nothing reads back.
-    MemRegion uart(UART_BASE, UART_SIZE);
-    uart.data[UART_LSR - UART_BASE] = UART_LSR_THRE;
-    hart.memory.addRegion(uart);
+    // The model header waits on LSR.THRE, which the device always reports,
+    // and writes THR a byte at a time.
+    auto uart = std::make_shared<Uart16550>();
+    if (console) {
+        uart->onTransmit = [console](u8 byte) { console->text += static_cast<char>(byte); };
+    }
+    hart.memory.addDevice(UART_BASE, UART_SIZE, uart);
 
     // mtime has to move for a test that arms mtimecmp and then waits on MTIP
     // (the Zawrs resume tests spin on WRS.NTO until it fires). The hart ticks
@@ -434,7 +429,7 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
     }
     // An arch test wants a whole platform around it; a riscv-test wants only
     // the RAM its environment boots on beyond what the ELF carries.
-    if (arch) addPlatform(hart);
+    if (arch) addPlatform(hart, console);
     else addDram(hart);
     hart.reset(elf.header.entry);
     result.started = true;
@@ -498,8 +493,9 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         }
 
         // The trace reports what the step changed, so the state it starts
-        // from has to be captured before taking it. The console needs the same
-        // look ahead, since a store's operands are gone once it has retired.
+        // from has to be captured before taking it. Following the two halves
+        // of a tohost write needs the same look ahead, since a store's
+        // operands are gone once it has retired.
         u64 before[NUM_REGS];
         const u64 tracePc = hart.pc;
         u32 traceRaw = 0;
@@ -517,10 +513,8 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         const Instr instr{traceRaw};
         const bool store = console && instr.opcode() == OPCODE_STORE;
         u64 storeAddr = 0;
-        u64 storeValue = 0;
         if (store) {
             storeAddr = hart.regs[instr.rs1()] + instr.immS();
-            storeValue = hart.regs[instr.rs2()];
         }
 
         try {
@@ -531,7 +525,6 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
         }
 
         if (store && !hart.trapped) {
-            console->store(storeAddr, storeValue);
             if (storeAddr == tohostAddr) {
                 tohostPending = true;
             } else if (storeAddr == tohostAddr + 4) {
