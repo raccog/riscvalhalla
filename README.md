@@ -27,8 +27,12 @@ Initialize riscv-tests and riscv-arch-test.
 `obj_dir/machine` runs firmware, and optionally a kernel, on a single-hart
 platform laid out like QEMU's virt board, with the UART on your terminal:
 
-    make clean && make CXXFLAGS=-O2 obj_dir/machine
     make boot KERNEL=path/to/Image
+
+`make boot` builds and runs `obj_dir/release/machine` (`-O3 -flto`). For
+another fifth or so of speed, `make pgo` builds `obj_dir/pgo/machine` with
+profile-guided optimization trained on a Linux boot (it needs `boot/Image`
+and `boot/fw_jump.bin`); run it with `make boot MACHINE=obj_dir/pgo/machine`.
 
 `make boot` compiles `dts/riscvalhalla.dts` and boots `boot/fw_jump.bin`,
 OpenSBI's generic firmware (gitignored; unpack a release from

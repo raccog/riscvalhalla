@@ -19,9 +19,9 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim sail saildiff dtb boot
+.PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
--include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
+-include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d) $(RELEASE_OBJS:.o=.d)
 
 # going to add RTL testbenches here
 tests: obj_dir/clint obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
@@ -99,12 +99,36 @@ obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
 	clang++ $(CXXFLAGS) $^ -o $@
 
 # The runner is not a test, so it gets its own rule; an explicit rule wins
-# over the pattern above. Booting a kernel is hundreds of millions of steps,
-# so build it optimized: make CXXFLAGS=-O2 obj_dir/machine (after make clean,
-# so the library objects are rebuilt with the same flags).
+# over the pattern above. This is the debug build, for gdb and sanitizers;
+# to boot things, use the release or PGO build below.
 obj_dir/machine: $(LIB_OBJS) obj_dir/tools/machine.o
 	@mkdir -p obj_dir
 	clang++ $(CXXFLAGS) $^ -o $@
+
+# The optimized runner, built in its own object directory so its flags never
+# mix with the debug objects. -O3 and link-time optimization together make it
+# about 1.5x the speed of -O2 on a Linux boot: LTO lets Hart::step inline
+# through the devices and Memory, which live in other files. -march=native
+# measured no faster, and would tie the binary to this machine.
+RELEASE_FLAGS ?= -O3 -flto
+RELEASE_OBJS := $(LIB_SRC:%.cpp=obj_dir/release/%.o) obj_dir/release/tools/machine.o
+
+obj_dir/release/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(RELEASE_FLAGS) -c -o $@ $<
+
+obj_dir/release/machine: $(RELEASE_OBJS)
+	$(CXX) $(CXXFLAGS) $(RELEASE_FLAGS) $^ -o $@
+
+release: obj_dir/release/machine
+
+# The release build plus profile-guided optimization, trained on a Linux
+# boot -- another 1.2x or so, since the profile tells the compiler which of
+# execute()'s many paths are hot. Needs boot/Image and boot/fw_jump.bin; see
+# tools/pgo.sh. Always rebuilt: the profile is only as current as the run.
+pgo: obj_dir/riscvalhalla.dtb
+	CXX="$(CXX)" CXXFLAGS_BASE="-std=c++20 -Isrc" RELEASE_FLAGS="$(RELEASE_FLAGS)" \
+		tools/pgo.sh $(LIB_SRC) $(TOOL_SRC)
 
 # The platform's device tree (dts/riscvalhalla.dts).
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
@@ -120,13 +144,14 @@ dtb: obj_dir/riscvalhalla.dtb
 #   make boot MACHINE_ARGS="-v --steps-per-tick 5"
 #
 # FW defaults to OpenSBI's generic fw_jump.bin unpacked into boot/, which is
-# gitignored. Build the machine with -O2 first (see obj_dir/machine above);
-# this target only builds it if it is missing.
+# gitignored. It runs the release build; MACHINE=obj_dir/pgo/machine runs
+# the PGO build (after make pgo) and MACHINE=obj_dir/machine the debug one.
 FW ?= boot/fw_jump.bin
 KERNEL ?=
 MACHINE_ARGS ?=
-boot: obj_dir/machine obj_dir/riscvalhalla.dtb
-	./obj_dir/machine --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
+MACHINE ?= obj_dir/release/machine
+boot: $(MACHINE) obj_dir/riscvalhalla.dtb
+	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
 
 clean:
 	rm -rf obj_dir

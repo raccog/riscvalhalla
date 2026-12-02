@@ -12,17 +12,25 @@ make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
 make lint                  # no RTL yet, prints a placeholder
-make obj_dir/machine       # the bootable platform's front end
+make obj_dir/machine       # the bootable platform's front end, debug build
+make release               # obj_dir/release/machine: -O3 -flto, own objects
+make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
-make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) with that tree
+make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image: Linux + linux/init.c (Linux host only)
 make boot KERNEL=boot/Image
 ```
 
 Flags given on the command line add to the Makefile's own rather than
-replacing them (its `CXXFLAGS` line is `override`), so `make clean && make
-CXXFLAGS=-O2 obj_dir/machine` or `CXXFLAGS="-fsanitize=address,undefined"`
-work as expected. Clean first: objects built with other flags are not rebuilt.
+replacing them (its `CXXFLAGS` line is `override`), so
+`CXXFLAGS="-fsanitize=address,undefined"` works as expected. Clean first:
+objects built with other flags are not rebuilt. For speed, use `make release`
+or `make pgo` instead of flags: they build in their own object directories.
+On a 40M-step Linux boot (GCC 11), the debug build's -O2 equivalent runs
+about 59 MIPS, release about 90 and PGO about 117. `tools/pgo.sh` handles
+GCC and Clang (Apple's included; Clang needs `llvm-profdata`, which `xcrun`
+finds on macOS) and needs `boot/Image` and `boot/fw_jump.bin` to train on.
+`make boot` runs the release build; `MACHINE=obj_dir/pgo/machine` picks PGO.
 
 Boot firmware, and optionally a kernel, on the platform (QEMU virt layout):
 
