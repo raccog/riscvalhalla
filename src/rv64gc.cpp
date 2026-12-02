@@ -723,6 +723,9 @@ void Hart::reset(u64 entry) {
     reserveValid = false;
     reserveAddr = 0;
     reserveSize = 0;
+
+    flushTlb();
+    tlbSatp = 0;
 }
 
 Instr Hart::decode() {
@@ -1848,6 +1851,9 @@ u64 Hart::execute() {
                             || (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 20) & 1) == 1)) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
+                    // Whatever address and ASID it names, flushing everything
+                    // is always a correct (if blunt) way to honor it.
+                    flushTlb();
                     break;
                 case FUNCT7_SFENCE_W_INVAL_IR:
                     if (csrs.privilege == PRIV_U) {
@@ -1971,6 +1977,30 @@ static void throwPageFault(Access type, u64 vaddr) {
     }
 }
 
+void Hart::flushTlb() {
+    for (auto &entry : itlb) entry.vpn = ~0ull;
+    for (auto &entry : dtlb) entry.vpn = ~0ull;
+}
+
+// Whether a leaf PTE allows the access: every check walk() makes once it has
+// found a leaf, short of the ones a cached entry has already passed (its PPN
+// is aligned and A is set, or it would not have been filled).
+static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
+    const bool user = pte & PTE_U;
+    if (priv == PRIV_U && !user) return false;
+    switch (type) {
+    case Access::Fetch:
+        return (pte & PTE_X) && !(priv == PRIV_S && user);
+    case Access::Load:
+        if (priv == PRIV_S && user && !(mstatus & MSTATUS_SUM)) return false;
+        return (pte & PTE_R) || ((mstatus & MSTATUS_MXR) && (pte & PTE_X));
+    case Access::Store:
+        if (priv == PRIV_S && user && !(mstatus & MSTATUS_SUM)) return false;
+        return (pte & PTE_W) && (pte & PTE_D);
+    }
+    return false;
+}
+
 u64 Hart::translate(u64 vaddr, Access type) {
     // MPRV redirects load/store (never fetch) through MPP's privilege.
     u64 priv = csrs.privilege;
@@ -1981,6 +2011,18 @@ u64 Hart::translate(u64 vaddr, Access type) {
     u64 satp = csrs.regs[SATP];
     if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
         return vaddr;
+
+    if (satp != tlbSatp) {
+        flushTlb();
+        tlbSatp = satp;
+    }
+    // A non-canonical vaddr never matches: entries are only filled from
+    // canonical ones, and the tag keeps every upper bit.
+    TlbEntry &entry = (type == Access::Fetch ? itlb : dtlb)
+        [(vaddr >> PAGE_SHIFT) & (TLB_ENTRIES - 1)];
+    if (entry.vpn == (vaddr >> PAGE_SHIFT) && tlbPermits(entry.pte, type, priv, mstatus)) {
+        return (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+    }
 
     if (sext<39>(vaddr) != static_cast<i64>(vaddr)) {
         throwPageFault(type, vaddr);
@@ -2060,8 +2102,9 @@ u64 Hart::translate(u64 vaddr, Access type) {
             throwPageFault(type, vaddr);
         }
 
-        return (((ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low)) << PAGE_SHIFT)
-            | (vaddr & (PGSIZE - 1));
+        const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
+        entry = {vaddr >> PAGE_SHIFT, page, pte};
+        return (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
     }
 
     throwPageFault(type, vaddr);
@@ -2133,6 +2176,21 @@ u32 Hart::fetchInstr(u64 vaddr) {
     // first is what decides the width, so a compressed instruction in a page's
     // last halfword never touches the page after it -- fetching all 32 bits up
     // front would fault on a page the instruction does not occupy.
+    // Most instructions sit wholly inside one page, and then one translation
+    // and one read cover both halves. A compressed instruction gets only its
+    // own 16 bits back, as the halfword path below would give it: the bits
+    // after it belong to the next instruction, and must not reach decode or
+    // mtval.
+    if ((vaddr & (PGSIZE - 1)) <= PGSIZE - 4) {
+        const u64 phys = translate(vaddr, Access::Fetch);
+        if (const MemRegion *region = memory.findRegion(phys, 4)) {
+            const u32 raw = static_cast<u32>(region->read(phys, 4, Access::Fetch));
+            return (raw & 3) == 3 ? raw : (raw & 0xffff);
+        }
+        // Not 4 bytes of RAM behind it (a region ending mid-page, or no RAM
+        // at all): the halfword path decides what that means.
+    }
+
     const auto half = [&](u64 addr) -> u32 {
         try {
             return static_cast<u32>(

@@ -3,6 +3,7 @@
 #include "common.h"
 #include "elf.h"
 
+#include <array>
 #include <bitset>
 #include <cassert>
 #include <map>
@@ -777,7 +778,30 @@ struct Hart {
     Instr decode();
     u64 execute();
 
+    // Virtual to physical for one access, through the TLB below when it can
+    // and the Sv39 walk when it cannot.
     u64 translate(u64 vaddr, Access type);
+
+    // A direct-mapped software TLB per access kind, so code and data pages
+    // do not evict each other. An entry caches a leaf's translation (at 4 KiB
+    // granularity, superpages included) and the PTE's permission bits, and a
+    // hit re-checks those bits against the access every time -- privilege,
+    // SUM, MXR and MPRV are read live, so changing them needs no flush. Only
+    // a walk that succeeded fills an entry, so A is always set; a hit whose
+    // check fails goes back to the walk, which raises the fault (or finds the
+    // PTE changed in memory and refills). The spec lets translations go stale
+    // until SFENCE.VMA, which flushes everything, as does any change of satp
+    // -- there is no ASID to tag entries with.
+    struct TlbEntry {
+        u64 vpn = ~0ull;  // vaddr >> 12, or ~0 when empty (no vaddr shifts to it)
+        u64 ppn = 0;      // physical address >> 12
+        u64 pte = 0;      // the leaf PTE, for its permission bits
+    };
+    static constexpr usize TLB_ENTRIES = 256;
+    std::array<TlbEntry, TLB_ENTRIES> itlb{};
+    std::array<TlbEntry, TLB_ENTRIES> dtlb{};
+    u64 tlbSatp = 0;  // the satp the entries were filled under
+    void flushTlb();
 
     // The AMOs read through their store's access type: an AMO reports a
     // store/AMO fault for both halves of its read-modify-write.

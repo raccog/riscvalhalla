@@ -97,7 +97,21 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   three levels, faulting on a reserved PTE rather than treating a Svnapot N
   or Svpbmt PBMT bit as a hint it may ignore. A fault reading a PTE keeps the
   cause the walk raised but reports the original virtual address, not the PTE
-  address.
+  address. In front of the walk sits a software TLB: direct-mapped, 256
+  entries each for fetches and data, caching a leaf's 4 KiB translation and
+  its PTE bits. A hit re-checks those bits against the access every time
+  (`tlbPermits`), so privilege, SUM, MXR and MPRV are read live; a failed
+  check falls back to the walk, which raises the fault, so fault logic lives
+  in one place. Only a successful walk fills, so cached entries have A set
+  and a store to a clean page still faults. Any change of `satp` and every
+  SFENCE.VMA/SINVAL.VMA flush it all (ASIDLEN is 0). `fetchInstr` translates
+  once and reads 4 bytes when the instruction cannot straddle a page, handing
+  a compressed instruction back as its 16 bits; otherwise it takes the
+  halfword path. `tests/tlb.cpp` checks what must and must not need a fence.
+- `Memory::findRegion` checks the last region hit before searching, and
+  `MemRegion` copies guest values with fixed-size `memcpy`s (a
+  variable-length one is a library call); both assume a little-endian host,
+  which a `static_assert` enforces.
 - `WFI` really waits. With a locally enabled interrupt pending (`mip & mie`,
   whatever the global enables) it completes at once; otherwise it retires and
   sets `Hart::waiting`, and `step()` then ticks the devices and runs nothing
