@@ -165,6 +165,10 @@ as extension support:
   caught it: with Sstc unimplemented the CSR must not exist at all, and
   holding it swallowed an illegal-instruction trap sail took.
 
+## Git
+
+Commit straight to `main`; do not create a branch first.
+
 ## Style
 
 Comments carry the reasoning, not the mechanics: they say which spec rule
