@@ -944,7 +944,10 @@ u64 Hart::execute() {
                 rd = rs1 + rs2;
                 break;
             case FUNCT3_SLL:
-                rd = rs1 << rs2;
+                // Only rs2's low six bits name the shift (five in the W
+                // forms). Shifting a C++ integer by its width or more is
+                // undefined, not the wrap RISC-V asks for.
+                rd = rs1 << (rs2 & 0x3f);
                 break;
             case FUNCT3_SLT:
                 rd = (rs1_i64 < rs2_i64) ? 1 : 0;
@@ -962,7 +965,7 @@ u64 Hart::execute() {
                 rd = rs1 & rs2;
                 break;
             case FUNCT3_SRL:
-                rd = rs1 >> rs2;
+                rd = rs1 >> (rs2 & 0x3f);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -974,7 +977,7 @@ u64 Hart::execute() {
                 rd = rs1 - rs2;
                 break;
             case FUNCT3_SRA:
-                rd = rs1_i64 >> rs2;
+                rd = rs1_i64 >> (rs2 & 0x3f);
                 break;
             case FUNCT3_ANDN:
                 rd = rs1 & ~rs2;
@@ -1020,7 +1023,9 @@ u64 Hart::execute() {
                 break;
                                 }
             case FUNCT3_MULHU: {
-                __int128 product = static_cast<__int128>(rs1) * static_cast<__int128>(rs2);
+                // Both operands reach 2^64, so their product needs the
+                // unsigned type: as signed __int128 it can overflow.
+                unsigned __int128 product = static_cast<unsigned __int128>(rs1) * rs2;
                 rd = static_cast<u64>(product >> 64);
                 break;
                                }
@@ -1209,7 +1214,7 @@ u64 Hart::execute() {
                 rd = rs1_i64 >> instr.shamt();
                 break;
             case FUNCT6_RORI:
-                rd = (rs1 >> instr.shamt()) | (rs1 << (64 - instr.shamt()));
+                rd = std::rotr(rs1, static_cast<int>(instr.shamt()));
                 break;
             case FUNCT6_BCLRI_BEXTI:
                 rd = (rs1 >> (instr.shamt() & 63)) & 1;
@@ -1278,15 +1283,22 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT3_SRLIW_SRAIW:
+            // funct7 has already chosen the operation, so the shift is shamt
+            // alone: immI would still carry SRAIW's funct7 bit and shift by
+            // 1024 more. The W forms only have five shamt bits, and the sixth
+            // is reserved -- RORIW's included -- the same as SLLIW above.
+            if (instr.shamt() >= 32) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
             switch (instr.funct7()) {
             case FUNCT7_SRLI:
-                rd = sext<32>(rs1_u32 >> instr.immI());
+                rd = sext<32>(rs1_u32 >> instr.shamt());
                 break;
             case FUNCT7_SRAI:
-                rd = sext<32>(rs1_i32 >> instr.immI());
+                rd = sext<32>(rs1_i32 >> instr.shamt());
                 break;
             case FUNCT7_ROTATE:
-                rd = sext<32>((rs1_u32 >> instr.shamt()) | (rs1_u32 << (32 - instr.shamt())));
+                rd = sext<32>(std::rotr(rs1_u32, static_cast<int>(instr.shamt())));
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1304,10 +1316,10 @@ u64 Hart::execute() {
                 rd = sext<32>(rs1 + rs2);
                 break;
             case FUNCT3_SLL:
-                rd = sext<32>(rs1_u32 << rs2);
+                rd = sext<32>(rs1_u32 << (rs2 & 0x1f));
                 break;
             case FUNCT3_SRL:
-                    rd = sext<32>(rs1_u32 >> rs2);
+                    rd = sext<32>(rs1_u32 >> (rs2 & 0x1f));
                     break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1319,7 +1331,7 @@ u64 Hart::execute() {
                 rd = sext<32>(rs1 - rs2);
                 break;
             case FUNCT3_SRA:
-                rd = sext<32>(rs1_i32 >> rs2);
+                rd = sext<32>(rs1_i32 >> (rs2 & 0x1f));
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1365,8 +1377,10 @@ u64 Hart::execute() {
                     rd = 0xffffffffffffffff;
                     break;
                 }
-                if (rs1 == (1ull << 31) && rs2_i32 == -1) {
-                    rd = rs2_i32;
+                // Overflow is judged on the low words alone -- rs1's upper
+                // half is whatever it is -- and yields the dividend, -2^31.
+                if (rs1_i32 == INT32_MIN && rs2_i32 == -1) {
+                    rd = sext<32>(rs1);
                     break;
                 }
                 rd = rs1_i32 / rs2_i32;
@@ -1379,18 +1393,18 @@ u64 Hart::execute() {
                 rd = sext<32>(rs1_u32 / rs2_u32);
                 break;
             case FUNCT3_REMW:
-                if (rs2 == 0) {
+                if (rs2_i32 == 0) {
                     rd = sext<32>(rs1);
                     break;
                 }
-                if (rs1 == (1ull << 63) && rs2_i32 == -1) {
+                if (rs1_i32 == INT32_MIN && rs2_i32 == -1) {
                     rd = 0;
                     break;
                 }
                 rd = sext<32>(rs1_i32 % rs2_i32);
                 break;
             case FUNCT3_REMUW:
-                if (rs2 == 0) {
+                if (rs2_u32 == 0) {
                     rd = sext<32>(rs1);
                     break;
                 }
@@ -1403,13 +1417,11 @@ u64 Hart::execute() {
         case FUNCT7_ROTATE:
             switch (instr.funct3()) {
             case FUNCT3_ROL: {
-                u32 shamt = rs2 & 0x1f;
-                rd = sext<32>((rs1_u32 << shamt) | (rs1_u32 >> (32 - shamt)));
+                rd = sext<32>(std::rotl(rs1_u32, static_cast<int>(rs2 & 0x1f)));
                 break;
             }
             case FUNCT3_ROR: {
-                u32 shamt = rs2 & 0x1f;
-                rd = sext<32>((rs1_u32 >> shamt) | (rs1_u32 << (32 - shamt)));
+                rd = sext<32>(std::rotr(rs1_u32, static_cast<int>(rs2 & 0x1f)));
                 break;
             }
             default:
