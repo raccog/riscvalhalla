@@ -6,6 +6,7 @@
 #include <bitset>
 #include <cassert>
 #include <map>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -360,6 +361,11 @@ constexpr unsigned MEPC = 0x341;
 constexpr unsigned MCAUSE = 0x342;
 constexpr unsigned MTVAL = 0x343;
 constexpr unsigned MIP = 0x344;
+// The mip bits a CLINT drives. Both are read-only to a CSR write (they are
+// outside MIP's write mask): software raises MSIP by storing to the CLINT's
+// msip register and clears MTIP by moving mtimecmp, never through the CSR.
+constexpr u64 MIP_MSIP = 1ull << 3;
+constexpr u64 MIP_MTIP = 1ull << 7;
 constexpr unsigned MTINST = 0x34a;
 constexpr unsigned MTVAL2 = 0x34b;
 // Machine Indirect
@@ -476,8 +482,38 @@ struct MemRegion {
     void write(u64 addr, u64 len, u64 value, Access type);
 };
 
+struct Hart;
+
+// A memory-mapped device. Unlike a MemRegion, which is plain storage, a device
+// sees each access as it happens, which is what lets a read have side effects
+// or a write raise an interrupt. Accesses arrive as offsets from wherever the
+// device was mapped, so one device type can sit at any base a platform picks.
+struct Device {
+    virtual ~Device() = default;
+
+    // Returning false refuses the access, and Memory raises the access fault
+    // the Access names -- the device need not know which kind that is.
+    virtual bool read(u64 offset, u64 len, u64 &value) = 0;
+    virtual bool write(u64 offset, u64 len, u64 value) = 0;
+
+    // Runs at the top of every Hart::step, before the hart samples mip, so an
+    // interrupt level a device drives is current when it is looked at.
+    virtual void tick(Hart &) {}
+};
+
+struct DeviceMapping {
+    u64 base;
+    u64 size;
+    // Shared so a Memory stays copyable, and so a platform can keep its own
+    // handle on a device it wants to poke from outside the hart.
+    std::shared_ptr<Device> device;
+
+    bool contains(u64 addr, u64 len) const;
+};
+
 struct Memory {
     std::map<u64, MemRegion> regions;
+    std::vector<DeviceMapping> devices;
 
     Memory();
 
@@ -486,6 +522,8 @@ struct Memory {
     void write(u64 addr, u64 len, u64 value, Access type);
     void addRegion(u64 base, u64 size);
     void addRegion(MemRegion region);
+    void addDevice(u64 base, u64 size, std::shared_ptr<Device> device);
+    void tickDevices(Hart &hart);
     void loadElf(const Elf &elf);
 };
 

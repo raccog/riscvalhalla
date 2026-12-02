@@ -79,10 +79,28 @@ u32 Memory::fetch(u64 pc) const {
     throw Exception(EXCEPTION_INSTR_ACCESS, pc);
 }
 
+bool DeviceMapping::contains(u64 addr, u64 len) const {
+    return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
+}
+
 u64 Memory::read(u64 addr, u64 len, Access type) const {
     for (const auto &[regionBase, region] : regions) {
         if (region.contains(addr, len)) {
             return region.read(addr, len, type);
+        }
+    }
+    // Device windows are I/O regions, which the PMAs make non-executable, so
+    // a fetch from one is an access fault rather than a read with side
+    // effects. Hart::fetchInstr reads through here, not through fetch().
+    if (type != Access::Fetch) {
+        for (const auto &mapping : devices) {
+            if (mapping.contains(addr, len)) {
+                u64 value = 0;
+                if (mapping.device->read(addr - mapping.base, len, value)) {
+                    return value;
+                }
+                break;
+            }
         }
     }
     throwAccessFault(type, addr);
@@ -95,7 +113,25 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
             return;
         }
     }
+    for (const auto &mapping : devices) {
+        if (mapping.contains(addr, len)) {
+            if (mapping.device->write(addr - mapping.base, len, value)) {
+                return;
+            }
+            break;
+        }
+    }
     throwAccessFault(type, addr);
+}
+
+void Memory::addDevice(u64 base, u64 size, std::shared_ptr<Device> device) {
+    devices.push_back({base, size, std::move(device)});
+}
+
+void Memory::tickDevices(Hart &hart) {
+    for (const auto &mapping : devices) {
+        mapping.device->tick(hart);
+    }
 }
 
 Exception::Exception(u64 _code, u64 _val, bool _interrupt) : code{_code}, val(_val), interrupt{_interrupt} {}
@@ -360,8 +396,10 @@ Csrs::Csrs() {
     implement({(3ull << 30), 0, 0xffffffff, SEED});
 
     // Unprivileged Counter/Timers
-    // cycle and instret are read-only views of the machine counters. time has
-    // no CSR behind it - mtime is a memory-mapped device - so it reads as zero.
+    // cycle and instret are read-only views of the machine counters. time
+    // shadows mtime, which lives in a memory-mapped CLINT rather than a CSR:
+    // tickCounters advances it on its own, and a platform with a CLINT
+    // overwrites it with mtime on every tick.
     implement({0, 0, ~0ull, CYCLE, MCYCLE});
     implement({0, 0, ~0ull, TIME});
     implement({0, 0, ~0ull, INSTRET, MINSTRET});
@@ -2140,6 +2178,7 @@ std::optional<u64> Hart::pendingInterrupt() {
 
 void Hart::step() {
     trapped = false;
+    memory.tickDevices(*this);
     if (auto cause = pendingInterrupt()) {
         Exception e{*cause, 0, true};
         trapped = true;

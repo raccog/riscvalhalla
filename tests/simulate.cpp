@@ -27,6 +27,7 @@
 //   simulate --trace          with an ELF, print every instruction as it runs
 //   simulate -v               print a line for every test, not just failures
 
+#include "clint.h"
 #include "elf.h"
 #include "rv64gc.h"
 
@@ -90,10 +91,6 @@ constexpr u64 UART_THR = UART_BASE + 0;   // transmit holding register
 constexpr u64 UART_LSR = UART_BASE + 5;   // line status register
 constexpr u8 UART_LSR_THRE = 0x20;        // "transmitter has room for a byte"
 constexpr u64 CLINT_BASE = 0x02000000;
-constexpr u64 CLINT_SIZE = 0x10000;
-constexpr u64 CLINT_MTIMECMP = CLINT_BASE + 0x4000;
-constexpr u64 CLINT_MTIME = CLINT_BASE + 0xbff8;
-constexpr u64 MIP_MTIP = 1ull << 7;
 
 // Both suites link into RAM at DRAM_BASE. The size is the megapage riscv-tests'
 // virtual-memory environment maps for its kernel, which is the most of it any
@@ -370,26 +367,10 @@ static void addPlatform(Hart &hart) {
     uart.data[UART_LSR - UART_BASE] = UART_LSR_THRE;
     hart.memory.addRegion(uart);
 
-    // The CLINT is plain memory that tickClint advances between steps.
-    hart.memory.addRegion(CLINT_BASE, CLINT_SIZE);
-}
-
-// mtime has to move for a test that arms mtimecmp and then waits on MTIP (the
-// Zawrs resume tests spin on WRS.NTO until it fires), so it ticks once a step.
-// It is read back from memory rather than kept here so a store to mtime sticks.
-// The time CSR is a shadow of mtime, and mip.MTIP is a level the CLINT drives,
-// not a bit software can write, so both are set from it directly. The model
-// header parks mtimecmp at -1 during boot, which keeps MTIP low until a test
-// arms it.
-static void tickClint(Hart &hart) {
-    const u64 mtime = hart.memory.read(CLINT_MTIME, 8, Access::Load) + 1;
-    hart.memory.write(CLINT_MTIME, 8, mtime, Access::Store);
-    hart.csrs.regs[TIME] = mtime;
-    if (mtime >= hart.memory.read(CLINT_MTIMECMP, 8, Access::Load)) {
-        hart.csrs.regs[MIP] |= MIP_MTIP;
-    } else {
-        hart.csrs.regs[MIP] &= ~MIP_MTIP;
-    }
+    // mtime has to move for a test that arms mtimecmp and then waits on MTIP
+    // (the Zawrs resume tests spin on WRS.NTO until it fires). The hart ticks
+    // the CLINT itself at the top of every step, so nothing here drives it.
+    hart.memory.addDevice(CLINT_BASE, CLINT_SIZE, std::make_shared<Clint>());
 }
 
 // riscv-arch-test links a model-support section into every test it builds, and
@@ -542,7 +523,6 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
             storeValue = hart.regs[instr.rs2()];
         }
 
-        if (arch) tickClint(hart);
         try {
             hart.step();
         } catch (const Exception &e) {

@@ -7,7 +7,7 @@ instructions; `CLAUDE.md` only points here, so put changes in this file.
 ## Commands
 
 ```
-make tests                 # build everything and run both ISA suites
+make tests                 # build everything, run the CLINT unit test and both ISA suites
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
@@ -90,8 +90,20 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
 - `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
   be unconditional at the call site.
 - `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
-  segments. Anything outside a mapped region is an access fault, of whichever
-  kind the `Access` it was handed names.
+  segments, plus a list of `Device`s mapped with `addDevice`. RAM is searched
+  first; an access that misses it goes to the device whose window holds it, at
+  an offset from that window's base. A device can refuse an access by
+  returning false, and a fetch never reaches a device at all, since I/O
+  regions are not executable. Anything outside every region and window is an
+  access fault, of whichever kind the `Access` it was handed names.
+  `Hart::step` calls each device's `tick` before it samples `mip`, which is
+  where a device drives an interrupt level or advances its own clock.
+- `src/clint.{h,cpp}` — the SiFive-layout CLINT (`msip` at 0x0, `mtimecmp` at
+  0x4000, `mtime` at 0xbff8, one hart) as a `Device`. Its tick advances
+  `mtime` once every `stepsPerTick` steps, copies it into the `time` CSR, and
+  drives `mip.MTIP` from `mtime >= mtimecmp` and `mip.MSIP` from `msip`.
+  `tests/clint.cpp` pins down its behavior, including the parts no enabled
+  suite reaches.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
 - `tests/simulate.cpp` — the testbench that runs both suites. It detects an
@@ -99,10 +111,11 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   generated tests assume (RAM backing the linker-script holes, a stub 16550
   UART at `0x10000000`, a CLINT at `0x02000000`) and collects the UART bytes
   off the retiring store stream to recover the test's own failure text. Both
-  suites report through the HTIF `tohost` word. The CLINT is plain memory that
-  `tickClint` advances before every step: `mtime` counts steps, the `time` CSR
-  is overwritten to match it, and `mip.MTIP` is driven from
-  `mtime >= mtimecmp`. Nothing models `msip` yet.
+  suites report through the HTIF `tohost` word. The CLINT is a `Clint` device
+  ticking once per step; the UART is still plain memory with LSR wired to
+  "transmitter empty". Spike's SSIP register at CLINT+0xC000, which the model
+  header's `RVMODEL_SET_SSW_INT` writes, is not modelled: it falls in the
+  CLINT's reserved space.
 
 ## Keeping the arch-test config in step
 
