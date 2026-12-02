@@ -2,6 +2,36 @@
 
 #include <bit>
 
+// Memory moves guest values in and out of RAM with memcpy, which is only the
+// guest's (little-endian) byte order on a little-endian host.
+static_assert(std::endian::native == std::endian::little,
+              "riscvalhalla assumes a little-endian host");
+
+// Guest values are 1, 2, 4 or 8 bytes. A memcpy of a constant size compiles
+// to a single load or store; one of a variable size is a library call, which
+// costs more than the copy itself.
+static u64 loadLE(const u8 *p, u64 len) {
+    switch (len) {
+    case 1: return *p;
+    case 2: { u16 v; std::memcpy(&v, p, 2); return v; }
+    case 4: { u32 v; std::memcpy(&v, p, 4); return v; }
+    case 8: { u64 v; std::memcpy(&v, p, 8); return v; }
+    }
+    u64 v = 0;
+    std::memcpy(&v, p, len);
+    return v;
+}
+
+static void storeLE(u8 *p, u64 len, u64 value) {
+    switch (len) {
+    case 1: *p = static_cast<u8>(value); return;
+    case 2: { u16 v = static_cast<u16>(value); std::memcpy(p, &v, 2); return; }
+    case 4: { u32 v = static_cast<u32>(value); std::memcpy(p, &v, 4); return; }
+    case 8: std::memcpy(p, &value, 8); return;
+    }
+    std::memcpy(p, &value, len);
+}
+
 MemRegion::MemRegion(u64 _base, u64 _size) : base{_base}, size{_size} {
     data.resize(size, 0);
 }
@@ -16,6 +46,26 @@ bool MemRegion::contains(u64 addr, u64 len) const {
 
 Memory::Memory() : regions{} {}
 
+Memory::Memory(const Memory &other) : regions{other.regions}, devices{other.devices} {}
+
+Memory &Memory::operator=(const Memory &other) {
+    regions = other.regions;
+    devices = other.devices;
+    lastRegion = nullptr;
+    return *this;
+}
+
+const MemRegion *Memory::findRegion(u64 addr, u64 len) const {
+    if (lastRegion && lastRegion->contains(addr, len)) return lastRegion;
+    for (const auto &[base, region] : regions) {
+        if (region.contains(addr, len)) {
+            lastRegion = &region;
+            return lastRegion;
+        }
+    }
+    return nullptr;
+}
+
 u32 MemRegion::fetch(u64 pc) const {
     if (!contains(pc, 2)) {
         throw Exception(EXCEPTION_INSTR_ACCESS, pc);
@@ -27,11 +77,7 @@ u32 MemRegion::fetch(u64 pc) const {
     if (width < 2) {
         throw Exception(EXCEPTION_INSTR_ACCESS, pc);
     }
-    u32 instr = 0;
-    for (u64 i = 0; i < width; ++i) {
-        instr |= static_cast<u32>(data[pc - base + i]) << (8 * i);
-    }
-    return instr;
+    return static_cast<u32>(loadLE(&data[pc - base], width));
 }
 
 [[noreturn]]
@@ -47,23 +93,17 @@ static void throwAccessFault(Access type, u64 addr) {
 }
 
 u64 MemRegion::read(u64 addr, u64 len, Access type) const {
-    if (!contains(addr, len)) {
+    if (!contains(addr, len) || len > 8) {
         throwAccessFault(type, addr);
     }
-    u64 value = 0;
-    for (u64 i = 0; i < len; ++i) {
-        value |= static_cast<u64>(data[addr - base + i]) << (8 * i);
-    }
-    return value;
+    return loadLE(&data[addr - base], len);
 }
 
 void MemRegion::write(u64 addr, u64 len, u64 value, Access type) {
-    if (!contains(addr, len)) {
+    if (!contains(addr, len) || len > 8) {
         throwAccessFault(type, addr);
     }
-    for (u64 i = 0; i < len; ++i) {
-        data[addr - base + i] = static_cast<u8>(value >> (8 * i));
-    }
+    storeLE(&data[addr - base], len, value);
 }
 
 u32 Memory::fetch(u64 pc) const {
@@ -71,10 +111,8 @@ u32 Memory::fetch(u64 pc) const {
     if (pc & 1) {
         throw Exception(EXCEPTION_INSTR_MISALIGN, pc);
     }
-    for (const auto &[addr, region] : regions) {
-        if (region.contains(pc, 2)) {
-            return region.fetch(pc);
-        }
+    if (const MemRegion *region = findRegion(pc, 2)) {
+        return region->fetch(pc);
     }
     throw Exception(EXCEPTION_INSTR_ACCESS, pc);
 }
@@ -84,10 +122,8 @@ bool DeviceMapping::contains(u64 addr, u64 len) const {
 }
 
 u64 Memory::read(u64 addr, u64 len, Access type) const {
-    for (const auto &[regionBase, region] : regions) {
-        if (region.contains(addr, len)) {
-            return region.read(addr, len, type);
-        }
+    if (const MemRegion *region = findRegion(addr, len)) {
+        return region->read(addr, len, type);
     }
     // Device windows are I/O regions, which the PMAs make non-executable, so
     // a fetch from one is an access fault rather than a read with side
@@ -107,11 +143,11 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
 }
 
 void Memory::write(u64 addr, u64 len, u64 value, Access type) {
-    for (auto &[regionBase, region] : regions) {
-        if (region.contains(addr, len)) {
-            region.write(addr, len, value, type);
-            return;
-        }
+    // findRegion hands back a pointer to const for the read path's sake; the
+    // region itself belongs to this (non-const) Memory.
+    if (const MemRegion *region = findRegion(addr, len)) {
+        const_cast<MemRegion *>(region)->write(addr, len, value, type);
+        return;
     }
     for (const auto &mapping : devices) {
         if (mapping.contains(addr, len)) {

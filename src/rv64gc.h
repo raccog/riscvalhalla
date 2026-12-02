@@ -524,10 +524,21 @@ struct DeviceMapping {
 };
 
 struct Memory {
+    // Regions are added, never removed: the access cache below points into
+    // this map, whose nodes stay put as others are inserted.
     std::map<u64, MemRegion> regions;
     std::vector<DeviceMapping> devices;
 
     Memory();
+    // A copy gets its own map, so it must not inherit a cache pointing into
+    // the original's.
+    Memory(const Memory &other);
+    Memory &operator=(const Memory &other);
+
+    // The region holding [addr, addr + len), or null. Nearly every access
+    // lands in the region the previous one did -- a platform's RAM is one
+    // region -- so that one is checked first.
+    const MemRegion *findRegion(u64 addr, u64 len) const;
 
     u32 fetch(u64 pc) const;
     u64 read(u64 addr, u64 len, Access type) const;
@@ -538,6 +549,9 @@ struct Memory {
     void tickDevices(Hart &hart);
     void skipDevices(u64 steps);
     void loadElf(const Elf &elf);
+
+private:
+    mutable const MemRegion *lastRegion = nullptr;
 };
 
 constexpr usize NUM_REGS = 32;
