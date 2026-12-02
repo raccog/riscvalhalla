@@ -1,5 +1,4 @@
 #include "rv64gc.h"
-#include "softfp.h"
 
 #include <bit>
 
@@ -827,6 +826,16 @@ u64 Hart::execute() {
             case FUNCT3C_LD:
                 rdC = load(rs1C + instr.immDC(), 8);
                 break;
+            // Zcd, which C implies now that D is here. On RV64 these slots
+            // belong to it alone: Zcf's C.FLW/C.FSW exist only on RV32.
+            case FUNCT3C_FLD:
+                requireFpu(instr);
+                writeFp(softfp::Fmt::D, instr.rdC(), load(rs1C + instr.immDC(), 8));
+                break;
+            case FUNCT3C_FSD:
+                requireFpu(instr);
+                store(rs1C + instr.immDC(), 8, fregs[instr.rs2C()]);
+                break;
             case FUNCT3C_SD:
                 store(rs1C + instr.immDC(), 8, rs2C);
                 break;
@@ -948,6 +957,14 @@ u64 Hart::execute() {
                 break;
             case FUNCT3C_LDSP:
                 rd = load(regs[2] + instr.immLdspC(), 8);
+                break;
+            case FUNCT3C_FLDSP:
+                requireFpu(instr);
+                writeFp(softfp::Fmt::D, instr.rd(), load(regs[2] + instr.immLdspC(), 8));
+                break;
+            case FUNCT3C_FSDSP:
+                requireFpu(instr);
+                store(regs[2] + instr.immSdspC(), 8, fregs[instr.rs2CR()]);
                 break;
             case FUNCT3C_SDSP:
                 store(regs[2] + instr.immSdspC(), 8, rs2CR);
@@ -2027,7 +2044,9 @@ u64 Hart::execute() {
 
 void Hart::requireFpu(const Instr &instr) const {
     if (((csrs.regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+        // The Zcd forms land here too, and a compressed instruction reports
+        // its own 16 bits, not whatever follows it.
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.isCompressed() ? instr.rawC() : instr.raw);
     }
 }
 
@@ -2058,18 +2077,41 @@ void Hart::accrueFflags(unsigned flags) {
     }
 }
 
-u32 Hart::readF32(unsigned reg) const {
+u64 Hart::readFp(softfp::Fmt fmt, unsigned reg) const {
     const u64 value = fregs[reg];
+    if (fmt == softfp::Fmt::D) return value;
     return (value >> 32) == 0xffffffff ? static_cast<u32>(value)
                                        : softfp::F32_CANONICAL_NAN;
 }
 
-void Hart::writeF32(unsigned reg, u32 value) {
-    fregs[reg] = 0xffffffff00000000ull | value;
+void Hart::writeFp(softfp::Fmt fmt, unsigned reg, u64 value) {
+    fregs[reg] = fmt == softfp::Fmt::D ? value : 0xffffffff00000000ull | static_cast<u32>(value);
     markFpDirty();
 }
 
+// The format an fmt (or FCVT's source rs2) field names. H and Q are not
+// implemented, so their encodings are illegal.
+static softfp::Fmt fpFormat(u32 field, const Instr &instr) {
+    switch (field) {
+    case FMT_S: return softfp::Fmt::S;
+    case FMT_D: return softfp::Fmt::D;
+    default: throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    }
+}
+
+// The integer side of an FCVT, from rs2.
+static void fcvtInteger(const Instr &instr, unsigned &width, bool &isSigned) {
+    switch (instr.rs2()) {
+    case RS2_FCVT_W: width = 32; isSigned = true; return;
+    case RS2_FCVT_WU: width = 32; isSigned = false; return;
+    case RS2_FCVT_L: width = 64; isSigned = true; return;
+    case RS2_FCVT_LU: width = 64; isSigned = false; return;
+    default: throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    }
+}
+
 void Hart::executeFp(const Instr &instr) {
+    using softfp::Fmt;
     // FS Off makes the whole extension illegal, ahead of any other check --
     // a reserved encoding and a faulting address included.
     requireFpu(instr);
@@ -2079,147 +2121,165 @@ void Hart::executeFp(const Instr &instr) {
 
     switch (instr.opcode()) {
     case OPCODE_LOAD_FP:
-        if (instr.funct3() != FUNCT3_FLW) throw illegal();
-        writeF32(instr.rd(), static_cast<u32>(load(rs1 + instr.immI(), 4)));
-        return;
+        switch (instr.funct3()) {
+        case FUNCT3_FLW:
+            writeFp(Fmt::S, instr.rd(), load(rs1 + instr.immI(), 4));
+            return;
+        case FUNCT3_FLD:
+            writeFp(Fmt::D, instr.rd(), load(rs1 + instr.immI(), 8));
+            return;
+        default:
+            throw illegal();
+        }
     case OPCODE_STORE_FP:
-        // FSW stores the register's low 32 bits as they are, boxed or not.
-        if (instr.funct3() != FUNCT3_FSW) throw illegal();
-        store(rs1 + instr.immS(), 4, fregs[instr.rs2()] & 0xffffffff);
-        return;
+        // A store writes the register's bits as they are: FSW the low half,
+        // boxed or not.
+        switch (instr.funct3()) {
+        case FUNCT3_FSW:
+            store(rs1 + instr.immS(), 4, fregs[instr.rs2()] & 0xffffffff);
+            return;
+        case FUNCT3_FSD:
+            store(rs1 + instr.immS(), 8, fregs[instr.rs2()]);
+            return;
+        default:
+            throw illegal();
+        }
     case OPCODE_MADD:
     case OPCODE_MSUB:
     case OPCODE_NMSUB:
     case OPCODE_NMADD: {
-        if (instr.fmt() != FMT_S) throw illegal();
+        const Fmt fmt = fpFormat(instr.fmt(), instr);
         const unsigned rm = roundingMode(instr);
         const bool negProduct = instr.opcode() == OPCODE_NMSUB || instr.opcode() == OPCODE_NMADD;
         const bool negAddend = instr.opcode() == OPCODE_MSUB || instr.opcode() == OPCODE_NMADD;
-        const u32 result = softfp::f32MulAdd(readF32(instr.rs1()), readF32(instr.rs2()),
-                                             readF32(instr.rs3()), negProduct, negAddend,
-                                             rm, flags);
+        const u64 result = softfp::mulAdd(fmt, readFp(fmt, instr.rs1()), readFp(fmt, instr.rs2()),
+                                          readFp(fmt, instr.rs3()), negProduct, negAddend,
+                                          rm, flags);
         accrueFflags(flags);
-        writeF32(instr.rd(), result);
+        writeFp(fmt, instr.rd(), result);
         return;
     }
     default:
         break;
     }
 
-    // OP-FP.
-    const u32 a = readF32(instr.rs1());
-    const u32 b = readF32(instr.rs2());
-    switch (instr.funct7()) {
-    case FUNCT7_FADD_S:
-    case FUNCT7_FSUB_S:
-    case FUNCT7_FMUL_S:
-    case FUNCT7_FDIV_S: {
+    // OP-FP. fmt names the operands' format, except for the conversions out
+    // of an integer (and FMV into an f register), where it names the result's.
+    const Fmt fmt = fpFormat(instr.fmt(), instr);
+    const u64 a = readFp(fmt, instr.rs1());
+    const u64 b = readFp(fmt, instr.rs2());
+    const u64 signBit = fmt == Fmt::S ? 1ull << 31 : 1ull << 63;
+    switch (instr.funct5()) {
+    case FUNCT5_FADD:
+    case FUNCT5_FSUB:
+    case FUNCT5_FMUL:
+    case FUNCT5_FDIV: {
         const unsigned rm = roundingMode(instr);
-        u32 result;
-        switch (instr.funct7()) {
-        case FUNCT7_FADD_S: result = softfp::f32Add(a, b, rm, flags); break;
-        case FUNCT7_FSUB_S: result = softfp::f32Sub(a, b, rm, flags); break;
-        case FUNCT7_FMUL_S: result = softfp::f32Mul(a, b, rm, flags); break;
-        default: result = softfp::f32Div(a, b, rm, flags); break;
+        u64 result;
+        switch (instr.funct5()) {
+        case FUNCT5_FADD: result = softfp::add(fmt, a, b, rm, flags); break;
+        case FUNCT5_FSUB: result = softfp::sub(fmt, a, b, rm, flags); break;
+        case FUNCT5_FMUL: result = softfp::mul(fmt, a, b, rm, flags); break;
+        default: result = softfp::div(fmt, a, b, rm, flags); break;
         }
         accrueFflags(flags);
-        writeF32(instr.rd(), result);
+        writeFp(fmt, instr.rd(), result);
         return;
     }
-    case FUNCT7_FSQRT_S: {
+    case FUNCT5_FSQRT: {
         if (instr.rs2() != 0) throw illegal();
         const unsigned rm = roundingMode(instr);
-        const u32 result = softfp::f32Sqrt(a, rm, flags);
+        const u64 result = softfp::sqrt(fmt, a, rm, flags);
         accrueFflags(flags);
-        writeF32(instr.rd(), result);
+        writeFp(fmt, instr.rd(), result);
         return;
     }
-    case FUNCT7_FSGNJ_S: {
+    case FUNCT5_FSGNJ: {
         // Sign injection is not arithmetic: it never raises a flag and passes
-        // a NaN through with its payload, though an improperly boxed operand
+        // a NaN through with its payload, though an improperly boxed single
         // still reads as the canonical NaN.
-        u32 sign;
+        u64 sign;
         switch (instr.funct3()) {
         case FUNCT3_FSGNJ: sign = b; break;
         case FUNCT3_FSGNJN: sign = ~b; break;
         case FUNCT3_FSGNJX: sign = a ^ b; break;
         default: throw illegal();
         }
-        writeF32(instr.rd(), (a & 0x7fffffff) | (sign & 0x80000000));
+        writeFp(fmt, instr.rd(), (a & ~signBit) | (sign & signBit));
         return;
     }
-    case FUNCT7_FMINMAX_S: {
-        u32 result;
+    case FUNCT5_FMINMAX: {
+        u64 result;
         switch (instr.funct3()) {
-        case FUNCT3_FMIN: result = softfp::f32Min(a, b, flags); break;
-        case FUNCT3_FMAX: result = softfp::f32Max(a, b, flags); break;
+        case FUNCT3_FMIN: result = softfp::min(fmt, a, b, flags); break;
+        case FUNCT3_FMAX: result = softfp::max(fmt, a, b, flags); break;
         default: throw illegal();
         }
         accrueFflags(flags);
-        writeF32(instr.rd(), result);
+        writeFp(fmt, instr.rd(), result);
         return;
     }
-    case FUNCT7_FCMP_S: {
+    case FUNCT5_FCVT_FP: {
+        // FCVT.S.D and FCVT.D.S: rs2 holds the source format, which has to be
+        // the other one -- converting a format to itself is not an instruction.
+        const Fmt from = fpFormat(instr.rs2(), instr);
+        if (from == fmt) throw illegal();
+        const unsigned rm = roundingMode(instr);
+        const u64 result = softfp::convert(fmt, from, readFp(from, instr.rs1()), rm, flags);
+        accrueFflags(flags);
+        writeFp(fmt, instr.rd(), result);
+        return;
+    }
+    case FUNCT5_FCMP: {
         bool result;
         switch (instr.funct3()) {
-        case FUNCT3_FEQ: result = softfp::f32Eq(a, b, flags); break;
-        case FUNCT3_FLT: result = softfp::f32Lt(a, b, flags); break;
-        case FUNCT3_FLE: result = softfp::f32Le(a, b, flags); break;
+        case FUNCT3_FEQ: result = softfp::eq(fmt, a, b, flags); break;
+        case FUNCT3_FLT: result = softfp::lt(fmt, a, b, flags); break;
+        case FUNCT3_FLE: result = softfp::le(fmt, a, b, flags); break;
         default: throw illegal();
         }
         accrueFflags(flags);
         regs[instr.rd()] = result;
         return;
     }
-    case FUNCT7_FCVT_INT_S: {
+    case FUNCT5_FCVT_INT_FP: {
         unsigned width;
         bool isSigned;
-        switch (instr.rs2()) {
-        case RS2_FCVT_W: width = 32; isSigned = true; break;
-        case RS2_FCVT_WU: width = 32; isSigned = false; break;
-        case RS2_FCVT_L: width = 64; isSigned = true; break;
-        case RS2_FCVT_LU: width = 64; isSigned = false; break;
-        default: throw illegal();
-        }
+        fcvtInteger(instr, width, isSigned);
         const unsigned rm = roundingMode(instr);
-        const u64 result = softfp::f32ToInt(a, width, isSigned, rm, flags);
+        const u64 result = softfp::toInt(fmt, a, width, isSigned, rm, flags);
         accrueFflags(flags);
         regs[instr.rd()] = result;
         return;
     }
-    case FUNCT7_FCVT_S_INT: {
+    case FUNCT5_FCVT_FP_INT: {
         unsigned width;
         bool isSigned;
-        switch (instr.rs2()) {
-        case RS2_FCVT_W: width = 32; isSigned = true; break;
-        case RS2_FCVT_WU: width = 32; isSigned = false; break;
-        case RS2_FCVT_L: width = 64; isSigned = true; break;
-        case RS2_FCVT_LU: width = 64; isSigned = false; break;
-        default: throw illegal();
-        }
+        fcvtInteger(instr, width, isSigned);
         const unsigned rm = roundingMode(instr);
-        const u32 result = softfp::f32FromInt(rs1, width, isSigned, rm, flags);
+        const u64 result = softfp::fromInt(fmt, rs1, width, isSigned, rm, flags);
         accrueFflags(flags);
-        writeF32(instr.rd(), result);
+        writeFp(fmt, instr.rd(), result);
         return;
     }
-    case FUNCT7_FMV_X_W_FCLASS:
+    case FUNCT5_FMV_X_FCLASS:
         if (instr.rs2() != 0) throw illegal();
         switch (instr.funct3()) {
-        case FUNCT3_FMV_X_W:
-            // A bit-for-bit move of the low half, sign-extended, with no
-            // unboxing: FMV.X.W is how software reads a register's raw bits.
-            regs[instr.rd()] = sext<32>(fregs[instr.rs1()] & 0xffffffff);
+        case FUNCT3_FMV_X:
+            // A bit-for-bit move with no unboxing: FMV.X.W is how software
+            // reads a register's raw low half, sign-extended.
+            regs[instr.rd()] = fmt == Fmt::S ? sext<32>(fregs[instr.rs1()] & 0xffffffff)
+                                             : fregs[instr.rs1()];
             return;
         case FUNCT3_FCLASS:
-            regs[instr.rd()] = softfp::f32Classify(a);
+            regs[instr.rd()] = softfp::classify(fmt, a);
             return;
         default:
             throw illegal();
         }
-    case FUNCT7_FMV_W_X:
-        if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_W_X) throw illegal();
-        writeF32(instr.rd(), static_cast<u32>(rs1));
+    case FUNCT5_FMV_FP_X:
+        if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_FP_X) throw illegal();
+        writeFp(fmt, instr.rd(), rs1);
         return;
     default:
         throw illegal();

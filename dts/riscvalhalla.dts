@@ -51,15 +51,14 @@
             // multi-letter extensions as the ISA spec requires -- by the
             // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
             // Zb), then alphabetically, then the S extensions. B is spelled
-            // out as Zba/Zbb/Zbs, which every parser knows. F is here and D
-            // is not; Linux's FPU support wants both, so it leaves F unused.
-            riscv,isa = "rv64imafc_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zca_zcmop_zba_zbb_zbs_zkt_svade_svinval";
+            // out as Zba/Zbb/Zbs, which every parser knows.
+            riscv,isa = "rv64imafdc_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zca_zcd_zcmop_zba_zbb_zbs_zkt_svade_svinval";
             riscv,isa-base = "rv64i";
-            riscv,isa-extensions = "i", "m", "a", "f", "c",
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
                 "zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
                 "zihintpause", "zihpm", "zimop", "zmmul",
                 "zaamo", "zalrsc", "zawrs",
-                "zca", "zcmop", "zba", "zbb", "zbs", "zkt",
+                "zca", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
                 "svade", "svinval";
 
             cpu0_intc: interrupt-controller {

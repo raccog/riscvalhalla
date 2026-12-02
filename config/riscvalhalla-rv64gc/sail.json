@@ -456,7 +456,7 @@
       "fflags_dirty_policy": "Fflags_Dirty_Precise"
     },
     "D": {
-      "supported": false
+      "supported": true
     },
     "V": {
       // `support_level` must be one of the below strings:
@@ -640,7 +640,7 @@
       "supported": false
     },
     "Zcd": {
-      "supported": false
+      "supported": true
     },
     "Zcb": {
       "supported": false

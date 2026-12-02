@@ -10,6 +10,7 @@ implemented_extensions:
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
   - { name: F, version: "= 2.2.0" }
+  - { name: D, version: "= 2.2.0" }
   - { name: B, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }
@@ -35,6 +36,7 @@ implemented_extensions:
   - { name: Zcmop, version: "= 1.0.0" }
   - { name: Zawrs, version: "= 1.0.0" }
   - { name: Zca, version: "= 1.0.0" }
+  - { name: Zcd, version: "= 1.0.0" }
   - { name: S, version: "= 1.13" }
   - { name: Sm, version: "= 1.13.0" }
   - { name: U, version: "= 1.0.0" }
@@ -61,6 +63,8 @@ params:
   # F params
   MUTABLE_MISA_F: false
   HW_MSTATUS_FS_DIRTY_UPDATE: precise
+  # D params
+  MUTABLE_MISA_D: false
   # B params
   MUTABLE_MISA_B: false
   # Zicntr params

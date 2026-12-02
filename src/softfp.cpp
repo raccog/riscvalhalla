@@ -25,7 +25,9 @@ struct Format {
 };
 
 using F32 = Format<u32, 8, 23>;
+using F64 = Format<u64, 11, 52>;
 static_assert(F32::canonicalNaN == F32_CANONICAL_NAN);
+static_assert(F64::canonicalNaN == F64_CANONICAL_NAN);
 
 enum class Kind { Zero, Finite, Inf, QNaN, SNaN };
 
@@ -493,63 +495,117 @@ typename F::Bits fromInt(u64 x, unsigned width, bool isSigned, unsigned rm, unsi
     return roundPack<F>(sign, magnitude, 0, rm, flags);
 }
 
+// Between formats the value is carried over exactly and rounded once into the
+// destination, which for a widening conversion never loses anything. A NaN
+// comes out canonical, NV if it was signaling, like any other operation.
+template <typename To, typename From>
+typename To::Bits convert(typename From::Bits a, unsigned rm, unsigned &flags) {
+    const Unpacked u = unpack<From>(a);
+    if (u.isNaN()) return nanResult<To>(false, flags, {u});
+    if (u.kind == Kind::Inf) return infinity<To>(u.sign);
+    if (u.kind == Kind::Zero) return zero<To>(u.sign);
+    return roundPack<To>(u.sign, u.sig, u.exp, rm, flags);
+}
+
 }  // namespace
 
-u32 f32Add(u32 a, u32 b, unsigned rm, unsigned &flags) {
-    return add<F32>(a, b, false, rm, flags);
+// Each entry point picks the format's instantiation. A single arrives in the
+// low half of its u64 and leaves zero-extended.
+#define SOFTFP_DISPATCH(fmt, call)                                         \
+    ((fmt) == Fmt::S ? static_cast<u64>(call(F32, u32)) : static_cast<u64>(call(F64, u64)))
+
+u64 add(Fmt fmt, u64 a, u64 b, unsigned rm, unsigned &flags) {
+#define CALL(F, T) add<F>(static_cast<T>(a), static_cast<T>(b), false, rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Sub(u32 a, u32 b, unsigned rm, unsigned &flags) {
-    return add<F32>(a, b, true, rm, flags);
+u64 sub(Fmt fmt, u64 a, u64 b, unsigned rm, unsigned &flags) {
+#define CALL(F, T) add<F>(static_cast<T>(a), static_cast<T>(b), true, rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Mul(u32 a, u32 b, unsigned rm, unsigned &flags) {
-    return mul<F32>(a, b, rm, flags);
+u64 mul(Fmt fmt, u64 a, u64 b, unsigned rm, unsigned &flags) {
+#define CALL(F, T) mul<F>(static_cast<T>(a), static_cast<T>(b), rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Div(u32 a, u32 b, unsigned rm, unsigned &flags) {
-    return div<F32>(a, b, rm, flags);
+u64 div(Fmt fmt, u64 a, u64 b, unsigned rm, unsigned &flags) {
+#define CALL(F, T) div<F>(static_cast<T>(a), static_cast<T>(b), rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Sqrt(u32 a, unsigned rm, unsigned &flags) {
-    return sqrt<F32>(a, rm, flags);
+u64 sqrt(Fmt fmt, u64 a, unsigned rm, unsigned &flags) {
+#define CALL(F, T) sqrt<F>(static_cast<T>(a), rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32MulAdd(u32 a, u32 b, u32 c, bool negProduct, bool negAddend,
-              unsigned rm, unsigned &flags) {
-    return mulAdd<F32>(a, b, c, negProduct, negAddend, rm, flags);
+u64 mulAdd(Fmt fmt, u64 a, u64 b, u64 c, bool negProduct, bool negAddend,
+           unsigned rm, unsigned &flags) {
+#define CALL(F, T) mulAdd<F>(static_cast<T>(a), static_cast<T>(b), static_cast<T>(c), \
+                             negProduct, negAddend, rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Min(u32 a, u32 b, unsigned &flags) {
-    return minMax<F32>(a, b, false, flags);
+u64 min(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), false, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Max(u32 a, u32 b, unsigned &flags) {
-    return minMax<F32>(a, b, true, flags);
+u64 max(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), true, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-bool f32Eq(u32 a, u32 b, unsigned &flags) {
-    return compare<F32>(a, b, Compare::Eq, flags);
+bool eq(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Eq, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-bool f32Lt(u32 a, u32 b, unsigned &flags) {
-    return compare<F32>(a, b, Compare::Lt, flags);
+bool lt(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Lt, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-bool f32Le(u32 a, u32 b, unsigned &flags) {
-    return compare<F32>(a, b, Compare::Le, flags);
+bool le(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Le, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32Classify(u32 a) {
-    return classify<F32>(a);
+u32 classify(Fmt fmt, u64 a) {
+#define CALL(F, T) classify<F>(static_cast<T>(a))
+    return static_cast<u32>(SOFTFP_DISPATCH(fmt, CALL));
+#undef CALL
 }
 
-u64 f32ToInt(u32 a, unsigned width, bool isSigned, unsigned rm, unsigned &flags) {
-    return toInt<F32>(a, width, isSigned, rm, flags);
+u64 toInt(Fmt fmt, u64 a, unsigned width, bool isSigned, unsigned rm, unsigned &flags) {
+#define CALL(F, T) toInt<F>(static_cast<T>(a), width, isSigned, rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
 
-u32 f32FromInt(u64 x, unsigned width, bool isSigned, unsigned rm, unsigned &flags) {
-    return fromInt<F32>(x, width, isSigned, rm, flags);
+u64 fromInt(Fmt fmt, u64 x, unsigned width, bool isSigned, unsigned rm, unsigned &flags) {
+#define CALL(F, T) fromInt<F>(x, width, isSigned, rm, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
 }
+
+u64 convert(Fmt to, Fmt from, u64 a, unsigned rm, unsigned &flags) {
+    if (to == from) return from == Fmt::S ? static_cast<u32>(a) : a;
+    if (to == Fmt::S) return convert<F32, F64>(a, rm, flags);
+    return convert<F64, F32>(static_cast<u32>(a), rm, flags);
+}
+
+#undef SOFTFP_DISPATCH
 
 }  // namespace softfp
