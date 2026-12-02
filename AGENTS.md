@@ -15,6 +15,8 @@ make lint                  # no RTL yet, prints a placeholder
 make obj_dir/machine       # the bootable platform's front end
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
 make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) with that tree
+linux/build.sh             # build boot/Image: Linux + linux/init.c (Linux host only)
+make boot KERNEL=boot/Image
 ```
 
 Flags given on the command line add to the Makefile's own rather than
@@ -181,6 +183,21 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   wall-clock time. OpenSBI copies the tree to `0x82200000` for the kernel,
   adding `reserved-memory` for its own region, so a kernel Image (with any
   built-in initramfs) must end below that.
+- `linux/` — what boots Linux. `riscvalhalla.config` is applied on top of
+  `allnoconfig`: RV64IMAC, Sv39, `CONFIG_FPU=n`, no SMP, the PLIC, the 8250
+  console with an SBI earlycon, and a built-in uncompressed initramfs, which
+  keeps the Image near 3 MB (it must end below `0x82200000`). `init.c` is
+  that initramfs's `/init`: a small shell built against the kernel's own
+  header-only libc (`tools/include/nolibc`) for rv64imac/lp64 with
+  `-nostdlib`, because every libc a distribution ships for riscv64 is lp64d
+  and saves FP registers the hart does not have. `build.sh` does all of it
+  out of tree (`O=`), from a kernel tree you give it (`KERNEL_SRC`) or one it
+  fetches from kernel.org, and copies the Image to `boot/Image`. It needs a
+  Linux host with a riscv64 cross compiler (an OrbStack container on macOS);
+  it was tested with Ubuntu's linux-source-6.8.0. Linux reaches the shell in
+  20-40M steps, and `poweroff` ends the run with status 0. A full userland
+  (BusyBox) needs a soft-float lp64 libc -- Buildroot builds one with
+  `BR2_RISCV_ISA_RVD` off -- or an F/D implementation.
 - `tools/machine.cpp` — the command-line front end over `Platform`. It reads
   the keyboard itself, at each poll, and feeds the UART from a queue, so
   Ctrl-A x works even when the guest has stopped reading. Output is buffered

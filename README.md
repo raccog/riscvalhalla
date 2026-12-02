@@ -38,6 +38,20 @@ options; pass them through `MACHINE_ARGS`.
 
 Building the device tree needs `dtc` (`brew install dtc`).
 
+## Booting Linux
+
+`linux/build.sh` builds a kernel with a tiny shell as `/init` and copies it
+to `boot/Image`:
+
+    linux/build.sh
+    make boot KERNEL=boot/Image
+
+It needs a Linux host with a riscv64 cross compiler (on macOS, an OrbStack
+or Docker container with this repository mounted); the script's header
+lists the packages. The hart has no FPU, so the kernel is built with
+`CONFIG_FPU=n` and `/init` with no C library. Type `help` at the prompt,
+and `poweroff` to stop the machine.
+
 ## Testing
 
 `make tests` runs both ISA suites through the simulator:
