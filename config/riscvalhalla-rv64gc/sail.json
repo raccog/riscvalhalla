@@ -443,7 +443,7 @@
       "supported": false
     },
     "F": {
-      "supported": false,
+      "supported": true,
       // When to set mstatus[FS] and mstatus[SD] to 1, as a result of fflags
       // being set. There are three options:
       //

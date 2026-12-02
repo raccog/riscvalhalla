@@ -9,6 +9,7 @@ implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
+  - { name: F, version: "= 2.2.0" }
   - { name: B, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }
@@ -57,6 +58,9 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
   MISALIGNED_AMO: false
+  # F params
+  MUTABLE_MISA_F: false
+  HW_MSTATUS_FS_DIRTY_UPDATE: precise
   # B params
   MUTABLE_MISA_B: false
   # Zicntr params
@@ -75,7 +79,7 @@ params:
   STVEC_BASE_ALIGNMENT_VECTORED: 4
   STVAL_WIDTH: 64
   TRAP_ON_ECALL_FROM_S: true
-  MSTATUS_FS_LEGAL_VALUES: [0]
+  MSTATUS_FS_LEGAL_VALUES: [0, 1, 2, 3]
   MSTATUS_VS_LEGAL_VALUES: [0]
   REPORT_VA_IN_STVAL_ON_BREAKPOINT: true
   REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED: true

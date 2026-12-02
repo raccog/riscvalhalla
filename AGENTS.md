@@ -148,6 +148,18 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   software bit alone, as the privileged spec requires. Read `mip` through
   `mip()`, not `regs[MIP]`, wherever the line should count. Through `sip`
   only SSIP is writable.
+- `src/softfp.{h,cpp}` — IEEE 754 arithmetic in integers for the F
+  extension, with no host FPU and no library: the host's own float cannot
+  match RISC-V on tininess (detected after rounding here, where AArch64
+  detects it before), canonical NaNs, or the fixed results of an invalid
+  float-to-integer conversion. Every operation computes an exact (or
+  sticky-jammed) significand in 128 bits and rounds it once in `roundPack`;
+  the arithmetic is templated on the format so D can reuse it. `Hart::executeFp`
+  holds the F decoding: the mstatus.FS gate (also applied to fflags/frm/fcsr
+  accesses in `Csrs`), rounding-mode resolution, NaN-boxing, and FS going
+  Dirty on an f-register write or a change to fflags (sail's
+  `Fflags_Dirty_Precise`). `tests/fpu.cpp` covers what rv64uf does not:
+  RMM, tininess, invalid conversions, FS and boxing.
 - `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
   be unconditional at the call site.
 - `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
@@ -249,7 +261,8 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   it was tested with Ubuntu's linux-source-6.8.0. Linux reaches the shell in
   20-40M steps, and `poweroff` ends the run with status 0. A full userland
   (BusyBox) needs a soft-float lp64 libc -- Buildroot builds one with
-  `BR2_RISCV_ISA_RVD` off -- or an F/D implementation.
+  `BR2_RISCV_ISA_RVD` off -- or D on top of F, since Linux's FPU support
+  and every lp64d libc need D.
 - `tools/machine.cpp` — the command-line front end over `Platform`. Its
   `onIdle` sleeps for each skip's length in guest time (steps /
   `--steps-per-tick` at `--timebase`, 10 MHz by default), so an idle guest's
@@ -299,21 +312,20 @@ instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,
 which only fires on a stall that outlasts its time limit. Making them stall
 means flipping both config flags and adding that trap back.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, B (Zba + Zbb +
 Zbs), Zca, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zimop, Zihintntl,
 Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
-back `A B C I M S U` plus MXL=64. `misa.C` is set on the strength of Zca alone,
-which is the whole of C here: C also implies Zcf and Zcd, but only where F and D
-are implemented, and neither is. So IALIGN is 16 -- a jump target with bit 1 set
+back `A B C F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca alone,
+which is the whole of C here: C also implies Zcf and Zcd, but Zcf exists only on
+RV32 and Zcd needs D, which is not implemented. So IALIGN is 16 -- a jump target with bit 1 set
 is legal, and only an odd one traps.
 
 Two things the CSR file claims that the datapath does not, so do not read them
 as extension support:
 
-- `fflags`/`frm`/`fcsr` and a `FloatRegisters` file exist, and `mstatus.FS` is
-  writable, but no F or D instruction decodes — `OPCODE_LOAD_FP`,
-  `OPCODE_STORE_FP`, `OPCODE_OP_FP`, `OPCODE_MADD` and `OPCODE_MSUB` are
-  declared in `rv64gc.h` and handled nowhere in `execute()`.
+- The `FloatRegisters` file is 64 bits wide, but only F decodes. Single
+  values sit NaN-boxed in it, and `Hart::executeFp` takes every FP opcode
+  with `fmt` S only: FLD, FSD and every `.D` encoding are illegal.
 - Many S-mode and M-mode CSRs are implemented as plain storage with wide
   masks (`scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg` windows).
   Holding the register is not implementing Sscofpmf or Ssstateen: the gating

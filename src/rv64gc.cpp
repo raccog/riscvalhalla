@@ -1,4 +1,5 @@
 #include "rv64gc.h"
+#include "softfp.h"
 
 #include <bit>
 
@@ -247,6 +248,14 @@ u32 Instr::rs2() const {
 
 u32 Instr::funct3() const {
     return (raw >> 12) & 7;
+}
+
+u32 Instr::rs3() const {
+    return (raw >> 27) & 0x1f;
+}
+
+u32 Instr::fmt() const {
+    return (raw >> 25) & 0b11;
 }
 
 u32 Instr::funct5() const {
@@ -644,6 +653,12 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     if ((addr & 0xff0) == 0x7b0) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
+    // access to them traps, exactly as an FP instruction would.
+    if (addr >= FFLAGS && addr <= FCSR
+            && ((regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
     // Throw exception if not implemented
     if (!implemented.test(addr)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
@@ -674,6 +689,12 @@ void Csrs::write(unsigned addr, u64 value) {
     if ((addr & 0xff0) == 0x7b0) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
+    // access to them traps, exactly as an FP instruction would.
+    if (addr >= FFLAGS && addr <= FCSR
+            && ((regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
     // Throw exception if not implemented
     if (!implemented.test(addr)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
@@ -695,6 +716,9 @@ void Csrs::write(unsigned addr, u64 value) {
     u64 mask = entry.writeMask << shift;
     regs[addr] = ((value << shift) & mask) | (old & ~mask);
     if (addr == MINSTRET) instretWritten = true;
+    // A write to any view of fcsr modifies FP state, which makes it Dirty
+    // whether or not the value changed.
+    if (addr == FCSR) regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;
 }
 
 // The read half of a CSRRS/CSRRC leaves out the SEIP line (see seipLine);
@@ -1982,6 +2006,15 @@ u64 Hart::execute() {
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
         break;
+    case OPCODE_LOAD_FP:
+    case OPCODE_STORE_FP:
+    case OPCODE_MADD:
+    case OPCODE_MSUB:
+    case OPCODE_NMSUB:
+    case OPCODE_NMADD:
+    case OPCODE_OP_FP:
+        executeFp(instr);
+        break;
     case OPCODE_MISC_MEM:
         // Fence instructions do nothing yet.
         // But they do not throw illegal instruction exceptions
@@ -1990,6 +2023,207 @@ u64 Hart::execute() {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
     }
     return next_pc;
+}
+
+void Hart::requireFpu(const Instr &instr) const {
+    if (((csrs.regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    }
+}
+
+// A reserved rm is an illegal instruction, and so is a dynamic one while frm
+// holds a reserved mode: the check happens when an instruction uses frm, not
+// when frm is written, since frm is WARL with every value storable.
+unsigned Hart::roundingMode(const Instr &instr) const {
+    unsigned rm = instr.funct3();
+    if (rm == softfp::RM_DYN) rm = (csrs.regs[FCSR] >> FCSR_FRM_SHIFT) & 0b111;
+    if (rm > softfp::RM_RMM) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    }
+    return rm;
+}
+
+void Hart::markFpDirty() {
+    csrs.regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;
+}
+
+// The flags accrue. FS goes Dirty only when fflags actually changes, which is
+// sail's Fflags_Dirty_Precise: an instruction raising a flag already set has
+// modified nothing.
+void Hart::accrueFflags(unsigned flags) {
+    u64 &fcsr = csrs.regs[FCSR];
+    if (flags & ~fcsr & FCSR_FFLAGS_MASK) {
+        fcsr |= flags;
+        markFpDirty();
+    }
+}
+
+u32 Hart::readF32(unsigned reg) const {
+    const u64 value = fregs[reg];
+    return (value >> 32) == 0xffffffff ? static_cast<u32>(value)
+                                       : softfp::F32_CANONICAL_NAN;
+}
+
+void Hart::writeF32(unsigned reg, u32 value) {
+    fregs[reg] = 0xffffffff00000000ull | value;
+    markFpDirty();
+}
+
+void Hart::executeFp(const Instr &instr) {
+    // FS Off makes the whole extension illegal, ahead of any other check --
+    // a reserved encoding and a faulting address included.
+    requireFpu(instr);
+    const auto illegal = [&] { return Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw); };
+    const u64 rs1 = regs[instr.rs1()];
+    unsigned flags = 0;
+
+    switch (instr.opcode()) {
+    case OPCODE_LOAD_FP:
+        if (instr.funct3() != FUNCT3_FLW) throw illegal();
+        writeF32(instr.rd(), static_cast<u32>(load(rs1 + instr.immI(), 4)));
+        return;
+    case OPCODE_STORE_FP:
+        // FSW stores the register's low 32 bits as they are, boxed or not.
+        if (instr.funct3() != FUNCT3_FSW) throw illegal();
+        store(rs1 + instr.immS(), 4, fregs[instr.rs2()] & 0xffffffff);
+        return;
+    case OPCODE_MADD:
+    case OPCODE_MSUB:
+    case OPCODE_NMSUB:
+    case OPCODE_NMADD: {
+        if (instr.fmt() != FMT_S) throw illegal();
+        const unsigned rm = roundingMode(instr);
+        const bool negProduct = instr.opcode() == OPCODE_NMSUB || instr.opcode() == OPCODE_NMADD;
+        const bool negAddend = instr.opcode() == OPCODE_MSUB || instr.opcode() == OPCODE_NMADD;
+        const u32 result = softfp::f32MulAdd(readF32(instr.rs1()), readF32(instr.rs2()),
+                                             readF32(instr.rs3()), negProduct, negAddend,
+                                             rm, flags);
+        accrueFflags(flags);
+        writeF32(instr.rd(), result);
+        return;
+    }
+    default:
+        break;
+    }
+
+    // OP-FP.
+    const u32 a = readF32(instr.rs1());
+    const u32 b = readF32(instr.rs2());
+    switch (instr.funct7()) {
+    case FUNCT7_FADD_S:
+    case FUNCT7_FSUB_S:
+    case FUNCT7_FMUL_S:
+    case FUNCT7_FDIV_S: {
+        const unsigned rm = roundingMode(instr);
+        u32 result;
+        switch (instr.funct7()) {
+        case FUNCT7_FADD_S: result = softfp::f32Add(a, b, rm, flags); break;
+        case FUNCT7_FSUB_S: result = softfp::f32Sub(a, b, rm, flags); break;
+        case FUNCT7_FMUL_S: result = softfp::f32Mul(a, b, rm, flags); break;
+        default: result = softfp::f32Div(a, b, rm, flags); break;
+        }
+        accrueFflags(flags);
+        writeF32(instr.rd(), result);
+        return;
+    }
+    case FUNCT7_FSQRT_S: {
+        if (instr.rs2() != 0) throw illegal();
+        const unsigned rm = roundingMode(instr);
+        const u32 result = softfp::f32Sqrt(a, rm, flags);
+        accrueFflags(flags);
+        writeF32(instr.rd(), result);
+        return;
+    }
+    case FUNCT7_FSGNJ_S: {
+        // Sign injection is not arithmetic: it never raises a flag and passes
+        // a NaN through with its payload, though an improperly boxed operand
+        // still reads as the canonical NaN.
+        u32 sign;
+        switch (instr.funct3()) {
+        case FUNCT3_FSGNJ: sign = b; break;
+        case FUNCT3_FSGNJN: sign = ~b; break;
+        case FUNCT3_FSGNJX: sign = a ^ b; break;
+        default: throw illegal();
+        }
+        writeF32(instr.rd(), (a & 0x7fffffff) | (sign & 0x80000000));
+        return;
+    }
+    case FUNCT7_FMINMAX_S: {
+        u32 result;
+        switch (instr.funct3()) {
+        case FUNCT3_FMIN: result = softfp::f32Min(a, b, flags); break;
+        case FUNCT3_FMAX: result = softfp::f32Max(a, b, flags); break;
+        default: throw illegal();
+        }
+        accrueFflags(flags);
+        writeF32(instr.rd(), result);
+        return;
+    }
+    case FUNCT7_FCMP_S: {
+        bool result;
+        switch (instr.funct3()) {
+        case FUNCT3_FEQ: result = softfp::f32Eq(a, b, flags); break;
+        case FUNCT3_FLT: result = softfp::f32Lt(a, b, flags); break;
+        case FUNCT3_FLE: result = softfp::f32Le(a, b, flags); break;
+        default: throw illegal();
+        }
+        accrueFflags(flags);
+        regs[instr.rd()] = result;
+        return;
+    }
+    case FUNCT7_FCVT_INT_S: {
+        unsigned width;
+        bool isSigned;
+        switch (instr.rs2()) {
+        case RS2_FCVT_W: width = 32; isSigned = true; break;
+        case RS2_FCVT_WU: width = 32; isSigned = false; break;
+        case RS2_FCVT_L: width = 64; isSigned = true; break;
+        case RS2_FCVT_LU: width = 64; isSigned = false; break;
+        default: throw illegal();
+        }
+        const unsigned rm = roundingMode(instr);
+        const u64 result = softfp::f32ToInt(a, width, isSigned, rm, flags);
+        accrueFflags(flags);
+        regs[instr.rd()] = result;
+        return;
+    }
+    case FUNCT7_FCVT_S_INT: {
+        unsigned width;
+        bool isSigned;
+        switch (instr.rs2()) {
+        case RS2_FCVT_W: width = 32; isSigned = true; break;
+        case RS2_FCVT_WU: width = 32; isSigned = false; break;
+        case RS2_FCVT_L: width = 64; isSigned = true; break;
+        case RS2_FCVT_LU: width = 64; isSigned = false; break;
+        default: throw illegal();
+        }
+        const unsigned rm = roundingMode(instr);
+        const u32 result = softfp::f32FromInt(rs1, width, isSigned, rm, flags);
+        accrueFflags(flags);
+        writeF32(instr.rd(), result);
+        return;
+    }
+    case FUNCT7_FMV_X_W_FCLASS:
+        if (instr.rs2() != 0) throw illegal();
+        switch (instr.funct3()) {
+        case FUNCT3_FMV_X_W:
+            // A bit-for-bit move of the low half, sign-extended, with no
+            // unboxing: FMV.X.W is how software reads a register's raw bits.
+            regs[instr.rd()] = sext<32>(fregs[instr.rs1()] & 0xffffffff);
+            return;
+        case FUNCT3_FCLASS:
+            regs[instr.rd()] = softfp::f32Classify(a);
+            return;
+        default:
+            throw illegal();
+        }
+    case FUNCT7_FMV_W_X:
+        if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_W_X) throw illegal();
+        writeF32(instr.rd(), static_cast<u32>(rs1));
+        return;
+    default:
+        throw illegal();
+    }
 }
 
 [[noreturn]]

@@ -76,11 +76,11 @@ constexpr u64 HTIF_TAG_MASK = 0xffff000000000000ull;
 // Keep both lists in step with ARCH_TEST_EXTENSIONS in the Makefile.
 constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond",
-    "Zimop", "Zihintntl", "Zihintpause", "Zca", "Zcmop"};
+    "Zimop", "Zihintntl", "Zihintpause", "Zca", "Zcmop", "F"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
-    "ZawrsS", "ZawrsSm", "ZawrsU"};
+    "ZawrsS", "ZawrsSm", "ZawrsU", "ExceptionsF", "SmF", "UF"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64gc/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a

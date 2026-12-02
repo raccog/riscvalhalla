@@ -42,6 +42,8 @@ constexpr u32 OPCODE_LUI = 0b0110111;
 constexpr u32 OPCODE_OP_32 = 0b0111011;
 constexpr u32 OPCODE_MADD = 0b1000011;
 constexpr u32 OPCODE_MSUB = 0b1000111;
+constexpr u32 OPCODE_NMSUB = 0b1001011;
+constexpr u32 OPCODE_NMADD = 0b1001111;
 constexpr u32 OPCODE_OP_FP = 0b1010011;
 constexpr u32 OPCODE_BRANCH = 0b1100011;
 constexpr u32 OPCODE_JALR = 0b1100111;
@@ -189,6 +191,51 @@ constexpr u32 FUNCT3_BGEU = 0b111;
 
 constexpr u32 FUNCT3_CZERO_EQZ = 0b101;
 constexpr u32 FUNCT3_CZERO_NEZ = 0b111;
+
+// F extension. LOAD-FP/STORE-FP pick the width with funct3, which is all F
+// needs from them; the R4-type fused ops and OP-FP pick the format with the
+// two bits at 26:25 (funct7's low bits), where S is 00.
+constexpr u32 FUNCT3_FLW = 0b010;
+constexpr u32 FUNCT3_FSW = 0b010;
+constexpr u32 FMT_S = 0b00;
+
+// OP-FP's funct7 for single precision. Those that round take their rounding
+// mode from funct3; the rest use funct3 to choose among themselves.
+constexpr u32 FUNCT7_FADD_S = 0b0000000;
+constexpr u32 FUNCT7_FSUB_S = 0b0000100;
+constexpr u32 FUNCT7_FMUL_S = 0b0001000;
+constexpr u32 FUNCT7_FDIV_S = 0b0001100;
+constexpr u32 FUNCT7_FSQRT_S = 0b0101100;
+constexpr u32 FUNCT7_FSGNJ_S = 0b0010000;
+constexpr u32 FUNCT7_FMINMAX_S = 0b0010100;
+constexpr u32 FUNCT7_FCVT_INT_S = 0b1100000;
+constexpr u32 FUNCT7_FCVT_S_INT = 0b1101000;
+constexpr u32 FUNCT7_FCMP_S = 0b1010000;
+constexpr u32 FUNCT7_FMV_X_W_FCLASS = 0b1110000;
+constexpr u32 FUNCT7_FMV_W_X = 0b1111000;
+
+constexpr u32 FUNCT3_FSGNJ = 0b000;
+constexpr u32 FUNCT3_FSGNJN = 0b001;
+constexpr u32 FUNCT3_FSGNJX = 0b010;
+constexpr u32 FUNCT3_FMIN = 0b000;
+constexpr u32 FUNCT3_FMAX = 0b001;
+constexpr u32 FUNCT3_FLE = 0b000;
+constexpr u32 FUNCT3_FLT = 0b001;
+constexpr u32 FUNCT3_FEQ = 0b010;
+constexpr u32 FUNCT3_FMV_X_W = 0b000;
+constexpr u32 FUNCT3_FCLASS = 0b001;
+constexpr u32 FUNCT3_FMV_W_X = 0b000;
+
+// The FCVT integer side, in rs2.
+constexpr u32 RS2_FCVT_W = 0b00000;
+constexpr u32 RS2_FCVT_WU = 0b00001;
+constexpr u32 RS2_FCVT_L = 0b00010;
+constexpr u32 RS2_FCVT_LU = 0b00011;
+
+// frm sits above fflags in fcsr. The rounding modes themselves are numbered
+// in softfp.h.
+constexpr unsigned FCSR_FRM_SHIFT = 5;
+constexpr u64 FCSR_FFLAGS_MASK = 0x1f;
 
 constexpr u32 FUNCT12_ECALL = 0;
 constexpr u32 FUNCT12_EBREAK = 1;
@@ -448,17 +495,18 @@ constexpr u64 PTE_D = 1ull << 7;
 // rather than being a hint this hart may ignore.
 constexpr u64 PTE_RESERVED_MASK = 0xffc0000000000000ull;
 
-// MISA includes 1 at bit 63 and bits set for A, B, I, M, S, and U
+// MISA includes 1 at bit 63 and bits set for A, B, C, F, I, M, S, and U
 constexpr u64 MISA_64 = 2ull << 62;
 constexpr u64 MISA_A = 1;
 constexpr u64 MISA_B = 1ull << 1;
 constexpr u64 MISA_C = 1ull << 2;
+constexpr u64 MISA_F = 1ull << 5;
 constexpr u64 MISA_I = 1ull << 8;
 constexpr u64 MISA_M = 1ull << 12;
 constexpr u64 MISA_S = 1ull << 18;
 constexpr u64 MISA_U = 1ull << 20;
 constexpr u64 MISA_VAL =
-    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_I | MISA_M | MISA_S | MISA_U;
+    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
 
 template <unsigned bits>
 i64 sext(u64 value) {
@@ -588,6 +636,10 @@ struct Instr {
     u32 rd() const;
     u32 rs1() const;
     u32 rs2() const;
+    // R4-type (the fused multiply-adds): a third source at bits 31:27, and
+    // the format at 26:25.
+    u32 rs3() const;
+    u32 fmt() const;
 
     // The compressed 3-bit fields name x8-x15 only, so the +8 belongs in the
     // decode. rs2C reads the same bits as rdC: CIW/CL call bits 4:2 rd', while
@@ -693,6 +745,11 @@ public:
     }
 };
 
+// Each register is 64 bits wide, so that D can share it. F keeps a single in
+// the low half with the upper half all ones -- NaN-boxed -- and an F
+// instruction reads anything that is not properly boxed as the canonical NaN.
+// While F is the only extension writing here every value is boxed, so this
+// behaves exactly as FLEN=32 would.
 struct FloatRegisters {
 private:
     u64 regs[NUM_REGS];
@@ -843,6 +900,19 @@ struct Hart {
     u64 load(u64 vaddr, u64 len, Access type = Access::Load);
     void store(u64 vaddr, u64 len, u64 value);
     u32 fetchInstr(u64 vaddr);
+
+    // The F extension's view of its state. Every F instruction first checks
+    // mstatus.FS, then resolves its rounding mode; one that writes an f
+    // register or raises a new fflags bit marks the state Dirty.
+    void requireFpu(const Instr &instr) const;
+    unsigned roundingMode(const Instr &instr) const;
+    void markFpDirty();
+    void accrueFflags(unsigned flags);
+    u32 readF32(unsigned reg) const;
+    void writeF32(unsigned reg, u32 value);
+    // OP-FP, LOAD-FP, STORE-FP and the four fused ops, out of execute()'s
+    // switch since they share all of the above.
+    void executeFp(const Instr &instr);
 
     std::optional<u64> pendingInterrupt();
     void trapEntry(const Exception &e);
