@@ -7,6 +7,7 @@
 #include "rv64gc.h"
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -197,9 +198,13 @@ static void registers() {
     CHECK(rd(uart, UART_LSR) == (UART_LSR_THRE | UART_LSR_TEMT));
 }
 
+// Each tick polls the source while the receiver has room, and asks for the
+// next one rxPollSteps later; without a source it asks for none.
 static void polledInput() {
     Hart hart;
     Uart16550 uart;
+    CHECK(uart.tick(hart) == Device::NEVER);
+
     const std::string input = "ok";
     usize next = 0;
     int polls = 0;
@@ -209,20 +214,44 @@ static void polledInput() {
         return std::nullopt;
     };
     uart.rxPollSteps = 10;
-
-    for (int i = 0; i < 9; ++i) uart.tick(hart);
-    CHECK(polls == 0);
-    uart.tick(hart);
+    CHECK(uart.tick(hart) == 10);
     CHECK(polls == 1);
     CHECK(rd(uart, UART_LSR) & UART_LSR_DR);
 
     // A full receiver is not polled, so nothing is lost to overrun.
-    for (int i = 0; i < 50; ++i) uart.tick(hart);
+    CHECK(uart.tick(hart) == 10);
     CHECK(polls == 1);
     CHECK(!(rd(uart, UART_LSR) & UART_LSR_OE));
     CHECK(rd(uart, UART_RBR) == 'o');
-    for (int i = 0; i < 10; ++i) uart.tick(hart);
+    uart.tick(hart);
     CHECK(rd(uart, UART_RBR) == 'k');
+}
+
+// Memory ticks the UART when it asked to be, and after a register access.
+static void pollSchedule() {
+    Hart hart;
+    MemRegion ram(0x80000000, 0x1000);
+    for (u64 i = 0; i < ram.size; i += 4) {
+        const u32 nop = 0x00000013;
+        std::memcpy(&ram.data[i], &nop, 4);
+    }
+    hart.memory.addRegion(ram);
+    auto uart = std::make_shared<Uart16550>();
+    int polls = 0;
+    uart->rxSource = [&]() -> std::optional<u8> {
+        ++polls;
+        return std::nullopt;
+    };
+    uart->rxPollSteps = 10;
+    hart.memory.addDevice(UART_BASE, UART_SIZE, uart);
+    hart.reset(0x80000000);
+
+    for (int i = 0; i < 35; ++i) hart.step();
+    CHECK(polls == 4);  // steps 1, 11, 21, 31
+
+    hart.load(UART_BASE + UART_LSR, 1);
+    hart.step();
+    CHECK(polls == 5);
 }
 
 int main() {
@@ -232,6 +261,7 @@ int main() {
     interruptEdges();
     registers();
     polledInput();
+    pollSchedule();
     if (failures) {
         std::fprintf(stderr, "uart: %d check(s) failed\n", failures);
         return 1;

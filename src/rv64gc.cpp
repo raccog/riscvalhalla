@@ -131,6 +131,9 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
     if (type != Access::Fetch) {
         for (const auto &mapping : devices) {
             if (mapping.contains(addr, len)) {
+                // Any access can change what a device drives; tick it next.
+                mapping.due = 0;
+                nextDue = 0;
                 u64 value = 0;
                 if (mapping.device->read(addr - mapping.base, len, value)) {
                     return value;
@@ -151,6 +154,8 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
     }
     for (const auto &mapping : devices) {
         if (mapping.contains(addr, len)) {
+            mapping.due = 0;
+            nextDue = 0;
             if (mapping.device->write(addr - mapping.base, len, value)) {
                 return;
             }
@@ -160,20 +165,37 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
     throwAccessFault(type, addr);
 }
 
+// A device is shared with any copy of this Memory, but requestTick() keeps
+// scheduling it here, in the Memory that added it.
 void Memory::addDevice(u64 base, u64 size, std::shared_ptr<Device> device) {
+    const usize index = devices.size();
+    device->scheduleTick = [this, index] {
+        devices[index].due = 0;
+        nextDue = 0;
+    };
     devices.push_back({base, size, std::move(device)});
+    nextDue = 0;
 }
 
-void Memory::tickDevices(Hart &hart) {
+void Memory::tickDevices(Hart &hart, u64 now) {
+    if (now < nextDue) return;
+    // A device ticked here can make another due -- the UART's line moving
+    // makes the PLIC request a tick -- so nextDue is recomputed afterwards
+    // from every device, not just the ones ticked.
     for (const auto &mapping : devices) {
-        mapping.device->tick(hart);
+        if (mapping.due <= now) {
+            const u64 delay = mapping.device->tick(hart);
+            mapping.due = (delay == Device::NEVER || delay > Device::NEVER - now)
+                ? Device::NEVER : now + std::max<u64>(delay, 1);
+        }
     }
+    nextDue = Device::NEVER;
+    for (const auto &mapping : devices) nextDue = std::min(nextDue, mapping.due);
 }
 
-void Memory::skipDevices(u64 steps) {
-    for (const auto &mapping : devices) {
-        mapping.device->skip(steps);
-    }
+void Memory::scheduleAllDevices() {
+    for (const auto &mapping : devices) mapping.due = 0;
+    nextDue = 0;
 }
 
 Exception::Exception(u64 _code, u64 _val, bool _interrupt) : code{_code}, val(_val), interrupt{_interrupt} {}
@@ -628,7 +650,9 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     }
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
-    u64 reg = (addr == MIP && withSeipLine) ? mip() : regs[addr];
+    u64 reg = (addr == MIP && withSeipLine) ? mip()
+            : (addr == TIME && timeSource) ? timeSource->time()
+            : regs[addr];
     u64 val = entry.shift ? reg >> *entry.shift : reg;
     return val & entry.readMask;
 }
@@ -700,7 +724,7 @@ void Csrs::tickCounters(bool instructionRetired) {
 Hart::Hart() : pc{0} {}
 
 void Hart::idle(u64 steps) {
-    memory.skipDevices(steps);
+    stepCount += steps;
     // What `steps` calls to tickCounters(false) would have done: cycles pass
     // (unless inhibited), nothing retires, and time moves on.
     if (!(csrs.regs[MCOUNTINHIBIT] & 0x1)) csrs.regs[MCYCLE] += steps;
@@ -726,6 +750,9 @@ void Hart::reset(u64 entry) {
 
     flushTlb();
     tlbSatp = 0;
+
+    // The reset cleared the mip bits devices drive; let them drive them again.
+    memory.scheduleAllDevices();
 }
 
 Instr Hart::decode() {
@@ -2328,15 +2355,17 @@ std::optional<u64> Hart::pendingInterrupt() {
 
 void Hart::step() {
     trapped = false;
-    memory.tickDevices(*this);
+    memory.tickDevices(*this, ++stepCount);
+    // Almost always zero, which spares the priority walk below.
+    const bool interruptible = csrs.mip() & csrs.regs[MIE];
     if (waiting) {
-        if (!(csrs.mip() & csrs.regs[MIE])) {
+        if (!interruptible) {
             csrs.tickCounters(false);
             return;
         }
         waiting = false;
     }
-    if (auto cause = pendingInterrupt()) {
+    if (std::optional<u64> cause; interruptible && (cause = pendingInterrupt())) {
         Exception e{*cause, 0, true};
         trapped = true;
         lastTrap = e;

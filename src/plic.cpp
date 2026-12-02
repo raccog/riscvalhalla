@@ -20,6 +20,9 @@ void Plic::update() {
     for (u32 ctx = 0; ctx < PLIC_CONTEXTS; ++ctx) {
         output[ctx] = interruptPending(ctx);
     }
+    // A line driven by another device changes things without touching our
+    // registers, so Memory would not otherwise know to tick us.
+    requestTick();
 }
 
 bool Plic::interruptPending(u32 ctx) const {
@@ -106,8 +109,9 @@ bool Plic::write(u64 offset, u64 len, u64 value) {
     return true;
 }
 
-void Plic::tick(Hart &hart) {
+u64 Plic::tick(Hart &hart) {
     u64 &mip = hart.csrs.regs[MIP];
     mip = output[PLIC_CONTEXT_M] ? (mip | MIP_MEIP) : (mip & ~MIP_MEIP);
     hart.csrs.seipLine = output[PLIC_CONTEXT_S];
+    return NEVER;
 }

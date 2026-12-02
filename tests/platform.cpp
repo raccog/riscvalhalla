@@ -201,7 +201,7 @@ static void idleSkipsToTheTimer() {
     // mtime reaches 1000 at the top of step 1000, which wakes the hart; the
     // four instructions after the WFI retire on steps 1000-1003.
     CHECK(result.steps == 1003);
-    CHECK(platform.clint->mtime == 1003);
+    CHECK(platform.clint->mtime() == 1003);
     CHECK(skipped > 900);
 
     // With nothing enabled to wake it, a wait runs to the step limit, and

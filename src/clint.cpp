@@ -1,5 +1,42 @@
 #include "clint.h"
 
+u64 Clint::mtime() const {
+    return base + (now() - baseStep + phase) / rate;
+}
+
+// Folds the time that has passed into the base, so the base, the rate or
+// mtime itself can change without moving what has already elapsed.
+void Clint::rebase() {
+    const u64 elapsed = now() - baseStep + phase;
+    base += elapsed / rate;
+    phase = elapsed % rate;
+    baseStep = now();
+}
+
+void Clint::setMtime(u64 value) {
+    rebase();
+    base = value;
+    requestTick();
+}
+
+void Clint::setStepsPerTick(u64 steps) {
+    rebase();
+    rate = steps ? steps : 1;
+    phase %= rate;
+    requestTick();
+}
+
+u64 Clint::stepsUntilTimer() const {
+    const u64 current = mtime();
+    if (current >= mtimecmp) return 0;
+    // The next tick lands after rate - (steps counted toward it) steps, and
+    // each after it `rate` later; MTIP rises on the (mtimecmp - mtime)th.
+    const u64 ticks = mtimecmp - current;
+    const u64 first = rate - (now() - baseStep + phase) % rate;
+    if (ticks - 1 > (UINT64_MAX - first) / rate) return UINT64_MAX;
+    return first + (ticks - 1) * rate;
+}
+
 // Registers are served a byte at a time, which lets any access width through:
 // RV64 firmware writes mtimecmp in one sd, while RV32-style code (and the
 // arch-test macros) splits it into two sw, and both have to land.
@@ -15,7 +52,7 @@ u8 Clint::readByte(u64 offset) const {
         return static_cast<u8>(mtimecmp >> (8 * (offset - CLINT_MTIMECMP)));
     }
     if (within(offset, CLINT_MTIME, 8)) {
-        return static_cast<u8>(mtime >> (8 * (offset - CLINT_MTIME)));
+        return static_cast<u8>(mtime() >> (8 * (offset - CLINT_MTIME)));
     }
     // The rest of the window is reserved: it reads as zero and ignores
     // writes, as SiFive's CLINT does, rather than faulting. That includes
@@ -35,7 +72,9 @@ void Clint::writeByte(u64 offset, u8 byte) {
     } else if (within(offset, CLINT_MTIMECMP, 8)) {
         merge(mtimecmp, 8 * (offset - CLINT_MTIMECMP), byte);
     } else if (within(offset, CLINT_MTIME, 8)) {
-        merge(mtime, 8 * (offset - CLINT_MTIME), byte);
+        u64 value = mtime();
+        merge(value, 8 * (offset - CLINT_MTIME), byte);
+        setMtime(value);
     }
 }
 
@@ -54,37 +93,23 @@ bool Clint::write(u64 offset, u64 len, u64 value) {
     return true;
 }
 
-// mtime advances before the step it is ticked for, so the instruction that
-// step runs reads the new value, and the interrupt levels are refreshed from
-// it before Hart::step samples them. A store to mtimecmp or msip therefore
-// shows in mip from the following step on, the same one-step latency a store
-// to the old plain-memory CLINT had.
-void Clint::tick(Hart &hart) {
-    if (++stepsSinceTick >= stepsPerTick) {
-        stepsSinceTick = 0;
-        ++mtime;
+// The levels follow mtime, mtimecmp and msip, so this only has to run when
+// one of those may have changed it: after a register access (Memory makes
+// the device due), and on the step mtime reaches mtimecmp, which is the next
+// tick it asks for. The time CSR reads mtime through the TimeSource, so it is
+// exact on every step without a tick.
+u64 Clint::tick(Hart &hart) {
+    // The first tick runs at the top of the first step since the CLINT was
+    // added, and mtime moves at the top of a step, so that step counts.
+    if (!clock) {
+        clock = &hart.stepCount;
+        baseStep = hart.stepCount ? hart.stepCount - 1 : 0;
     }
-    // time is a read-only shadow of mtime. Csrs::tickCounters advances it too,
-    // for a platform with no CLINT; overwriting it here keeps it exact.
-    hart.csrs.regs[TIME] = mtime;
+    hart.csrs.timeSource = this;
 
     u64 &mip = hart.csrs.regs[MIP];
-    mip = (mtime >= mtimecmp) ? (mip | MIP_MTIP) : (mip & ~MIP_MTIP);
+    const bool timer = mtime() >= mtimecmp;
+    mip = timer ? (mip | MIP_MTIP) : (mip & ~MIP_MTIP);
     mip = (msip & 1) ? (mip | MIP_MSIP) : (mip & ~MIP_MSIP);
-}
-
-void Clint::skip(u64 steps) {
-    const u64 total = stepsSinceTick + steps;
-    mtime += total / stepsPerTick;
-    stepsSinceTick = total % stepsPerTick;
-}
-
-u64 Clint::stepsUntilTimer() const {
-    if (mtime >= mtimecmp) return 0;
-    // The next tick lands after stepsPerTick - stepsSinceTick steps, and each
-    // after it stepsPerTick later; MTIP rises on the (mtimecmp - mtime)th.
-    const u64 ticks = mtimecmp - mtime;
-    const u64 first = stepsPerTick - stepsSinceTick;
-    if (ticks - 1 > (UINT64_MAX - first) / stepsPerTick) return UINT64_MAX;
-    return first + (ticks - 1) * stepsPerTick;
+    return timer ? NEVER : stepsUntilTimer();
 }

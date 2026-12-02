@@ -118,8 +118,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   until one is pending. Below M-mode it traps the way sail is configured to:
   always in U-mode (`wfi_available_to_user_mode` is false) and, under
   `mstatus.TW`, in S-mode whenever it would have to wait -- a time limit of
-  zero. `Hart::idle(n)` lets n waiting steps pass at once: devices catch up
-  through `Device::skip`, and `mcycle` and `time` as though ticked.
+  zero. `Hart::idle(n)` lets n waiting steps pass at once: `stepCount`,
+  `mcycle` and `time` move on as though stepped, and devices that keep time
+  read it off `stepCount`.
 - `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
   Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
   rather than writing bare bit patterns.
@@ -148,18 +149,33 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   returning false, and a fetch never reaches a device at all, since I/O
   regions are not executable. Anything outside every region and window is an
   access fault, of whichever kind the `Access` it was handed names.
-  `Hart::step` calls each device's `tick` before it samples `mip`, which is
-  where a device drives an interrupt level or advances its own clock.
+  Devices are ticked on a schedule, not every step. `Hart::stepCount` counts
+  steps begun (idle ones included, never reset); `tick` drives the device's
+  mip bits and returns how many steps until it next needs a tick, or
+  `Device::NEVER`. `Memory::tickDevices` runs at the top of `Hart::step`,
+  before `mip` is sampled, and ticks only the devices that are due -- on the
+  step they asked for, after any access to their registers (`Memory` marks
+  them due), and after `requestTick()`, which a device calls when something
+  other than its registers changes it (the PLIC, when a line moves). On a
+  step with nothing due it is one comparison. Hart reset makes them all due,
+  since it clears the mip bits they drive. A device that keeps time computes
+  it from `stepCount` rather than counting ticks.
 - `src/clint.{h,cpp}` — the SiFive-layout CLINT (`msip` at 0x0, `mtimecmp` at
-  0x4000, `mtime` at 0xbff8, one hart) as a `Device`. Its tick advances
-  `mtime` once every `stepsPerTick` steps, copies it into the `time` CSR, and
-  drives `mip.MTIP` from `mtime >= mtimecmp` and `mip.MSIP` from `msip`.
+  0x4000, `mtime` at 0xbff8, one hart) as a `Device`. `mtime()` is computed
+  from the hart's `stepCount`, one tick every `stepsPerTick()` steps,
+  advancing at the top of a step; `setMtime` and `setStepsPerTick` rebase so
+  elapsed time stays put. Its tick drives `mip.MTIP` from `mtime >= mtimecmp`
+  and `mip.MSIP` from `msip`, then asks for its next tick on the step MTIP
+  will rise (`stepsUntilTimer`), so it is ticked only then and after register
+  accesses. It is also the `Csrs::timeSource` the `time` CSR reads, so `time`
+  is exact on every step without a tick. Write `mtimecmp` through the
+  registers, or call `requestTick()` after setting it directly.
   `tests/clint.cpp` pins down its behavior, including the parts no enabled
   suite reaches.
 - `src/uart.{h,cpp}` — a 16550A (`ns16550a`, reg-shift 0, byte registers) as
   a `Device`. It transmits instantly, so THR and the transmitter always read
   empty and each byte goes straight to `onTransmit`. Input arrives through
-  `receive()` or an `rxSource` that `tick` polls every `rxPollSteps` steps,
+  `receive()` or an `rxSource` that each tick polls, every `rxPollSteps` steps,
   and only while the receiver has room, so host input queues rather than
   overrunning; `readStdinByte()` is a non-blocking stdin source (raw terminal
   mode is the caller's job). It models the 16-byte FIFO, LSR.DR/OE, the
@@ -173,7 +189,7 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   `mip.MEIP` and 1 for S-mode driving `Csrs::seipLine`. Devices drive their
   source with `setLevel` on each edge rather than being polled, and the
   context outputs are re-evaluated only by the events that can change them,
-  so `tick` only copies them into the hart. Sources are level-triggered and
+  each of which requests a tick to copy them into the hart. Sources are level-triggered and
   pending follows the line (as in QEMU), except that a claimed source pends
   nothing until it is completed; a completion for a source the context does
   not enable is ignored. Registers are aligned 32-bit words, anything else

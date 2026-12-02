@@ -177,16 +177,14 @@ bool Uart16550::write(u64 offset, u64 len, u64 value) {
     return true;
 }
 
-void Uart16550::skip(u64 steps) {
-    stepsSincePoll = std::min(stepsSincePoll + steps, rxPollSteps);
-}
-
-void Uart16550::tick(Hart &) {
-    if (!rxSource || ++stepsSincePoll < rxPollSteps) return;
-    stepsSincePoll = 0;
+// Nothing here needs a tick but polling for input: the IRQ line is reported
+// as it moves, from receive() and the register accesses.
+u64 Uart16550::tick(Hart &) {
+    if (!rxSource) return NEVER;
     if (rx.size() < rxCapacity()) {
         if (auto byte = rxSource()) receive(*byte);
     }
+    return rxPollSteps;
 }
 
 std::optional<u8> readStdinByte() {

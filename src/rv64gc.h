@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bitset>
+#include <functional>
 #include <cassert>
 #include <map>
 #include <memory>
@@ -504,14 +505,23 @@ struct Device {
     virtual bool read(u64 offset, u64 len, u64 &value) = 0;
     virtual bool write(u64 offset, u64 len, u64 value) = 0;
 
-    // Runs at the top of every Hart::step, before the hart samples mip, so an
-    // interrupt level a device drives is current when it is looked at.
-    virtual void tick(Hart &) {}
+    // Brings the device's outputs up to date -- the interrupt levels it
+    // drives in mip -- and returns how many steps from now it next needs to
+    // be ticked: 1 for the next step, NEVER for not until something changes.
+    // Ticks run at the top of Hart::step, before the hart samples mip, but
+    // only when due: on the step a device asked for, after any access to its
+    // registers, and when it calls requestTick(). A device that keeps time
+    // works it out from the hart's step counter rather than counting ticks.
+    static constexpr u64 NEVER = UINT64_MAX;
+    virtual u64 tick(Hart &) { return NEVER; }
 
-    // Accounts for `steps` steps that passed without a tick, while the hart
-    // was waiting in WFI: a device whose tick keeps time catches up here, as
-    // if it had been ticked that many times with nothing else happening.
-    virtual void skip(u64) {}
+    // For a device whose state changes other than through its registers (an
+    // interrupt line driven by another device): asks for a tick on the next
+    // step. Memory wires it up when the device is added.
+    void requestTick() {
+        if (scheduleTick) scheduleTick();
+    }
+    std::function<void()> scheduleTick;
 };
 
 struct DeviceMapping {
@@ -520,6 +530,9 @@ struct DeviceMapping {
     // Shared so a Memory stays copyable, and so a platform can keep its own
     // handle on a device it wants to poke from outside the hart.
     std::shared_ptr<Device> device;
+    // The step count at which this device is next ticked. Mutable because a
+    // read through a const Memory still makes the device due.
+    mutable u64 due = 0;
 
     bool contains(u64 addr, u64 len) const;
 };
@@ -547,12 +560,18 @@ struct Memory {
     void addRegion(u64 base, u64 size);
     void addRegion(MemRegion region);
     void addDevice(u64 base, u64 size, std::shared_ptr<Device> device);
-    void tickDevices(Hart &hart);
-    void skipDevices(u64 steps);
+    // Ticks the devices that are due at step `now`. Nearly every step none
+    // is, and this is a single comparison.
+    void tickDevices(Hart &hart, u64 now);
+    // Makes every device due on the next step, as after a reset that cleared
+    // the mip bits they drive.
+    void scheduleAllDevices();
     void loadElf(const Elf &elf);
 
 private:
     mutable const MemRegion *lastRegion = nullptr;
+    // The earliest `due` of any device.
+    mutable u64 nextDue = 0;
 };
 
 constexpr usize NUM_REGS = 32;
@@ -706,6 +725,13 @@ struct CsrEntry {
     u64 (*legalize)(u64 old, u64 written) = nullptr;
 };
 
+// Where the time CSR reads from when something keeps time on the hart's
+// behalf: a CLINT, whose mtime time shadows.
+struct TimeSource {
+    virtual ~TimeSource() = default;
+    virtual u64 time() const = 0;
+};
+
 struct Csrs {
 private:
     std::bitset<CSR_REGS> implemented;
@@ -734,6 +760,11 @@ public:
     // its new value from the software bit alone, so clearing SEIP while the
     // controller holds it high clears what software set and nothing more.
     bool seipLine = false;
+
+    // Set by a device that keeps mtime (the CLINT, at its first tick): time
+    // then reads mtime through it. Without one, time counts steps on its own
+    // in tickCounters.
+    const TimeSource *timeSource = nullptr;
 
     // mip as interrupt selection sees it.
     u64 mip() const { return regs[MIP] | (seipLine ? MIP_SEIP : 0); }
@@ -765,6 +796,10 @@ struct Hart {
     // describes the fault that was taken.
     bool trapped = false;
     Exception lastTrap{0, 0};
+
+    // Steps begun since the hart was made, idle steps included: the clock
+    // devices schedule their ticks against and keep time by. Never reset.
+    u64 stepCount = 0;
 
     // Set by a WFI that found no locally enabled interrupt pending: until one
     // is (mip & mie, whatever the global enables), step() ticks the devices
@@ -820,8 +855,9 @@ struct Hart {
     void step();
 
     // Lets `steps` steps pass while waiting, without running them one at a
-    // time: the devices catch up through Device::skip, and the counters as
-    // they would have. Only meaningful while `waiting`.
+    // time: the step counter and the cycle counters move on as they would
+    // have, and devices that keep time see it pass through stepCount. Only
+    // meaningful while `waiting`.
     void idle(u64 steps);
 };
 

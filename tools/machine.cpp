@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
     }
 
     Platform platform(ramMiB << 20);
-    platform.clint->stepsPerTick = stepsPerTick;
+    platform.clint->setStepsPerTick(stepsPerTick);
     u64 entry = 0, dtbAddr = 0;
     try {
         entry = platform.loadFirmware(firmware);

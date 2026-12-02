@@ -73,11 +73,11 @@ struct Uart16550 : Device {
     std::function<void(u8)> onTransmit;
     std::function<void(bool)> onInterruptChange;
 
-    // Asked for one byte of input whenever the receiver has room, once every
-    // `rxPollSteps` steps. Polling only while there is room means a burst of
-    // host input (a paste) waits in the host's buffer instead of overrunning
-    // the FIFO; spacing the polls keeps a syscall-backed source off the
-    // per-step path.
+    // Asked for one byte of input whenever the receiver has room, at each
+    // tick, which comes every `rxPollSteps` steps (and after any register
+    // access). Polling only while there is room means a burst of host input
+    // (a paste) waits in the host's buffer instead of overrunning the FIFO;
+    // spacing the polls keeps a syscall-backed source off the per-step path.
     std::function<std::optional<u8>()> rxSource;
     u64 rxPollSteps = 1024;
 
@@ -89,10 +89,7 @@ struct Uart16550 : Device {
 
     bool read(u64 offset, u64 len, u64 &value) override;
     bool write(u64 offset, u64 len, u64 value) override;
-    void tick(Hart &hart) override;
-    // Skipped steps count toward the next poll, so input reaches a waiting
-    // hart as soon as the hart's next real step.
-    void skip(u64 steps) override;
+    u64 tick(Hart &hart) override;
 
 private:
     std::deque<u8> rx;
@@ -108,7 +105,6 @@ private:
     // reading IIR while it is the reported source clears it, even though THR
     // is still empty. Here THR empties the moment it is written.
     bool thrEmptyEvent = false;
-    u64 stepsSincePoll = 0;
     bool interruptLine = false;
 
     // Recomputes the IRQ line after anything that could move it, and reports

@@ -86,7 +86,7 @@ static void timerInterrupt() {
         ++step;
         hart.step();
         if (hart.trapped) break;
-        CHECK(hart.csrs.regs[TIME] == clint->mtime + 1);  // tickCounters ran after
+        CHECK(hart.csrs.read(TIME) == clint->mtime());  // time reads mtime
     }
     CHECK(step == 10);
     CHECK(hart.trapped && hart.lastTrap.interrupt && hart.lastTrap.code == 7);
@@ -101,10 +101,10 @@ static void timerInterrupt() {
 static void registers() {
     Hart hart;
     auto clint = makeHart(hart, 0);
-    clint->stepsPerTick = 100;
+    clint->setStepsPerTick(100);
 
     for (int i = 0; i < 250; ++i) hart.step();
-    CHECK(clint->mtime == 2);
+    CHECK(clint->mtime() == 2);
 
     // A store to mtime sticks and counting carries on from it.
     hart.store(CLINT_BASE + CLINT_MTIME, 8, 0x123456789);
@@ -139,28 +139,40 @@ static void registers() {
 static void skipAhead() {
     Hart hart;
     auto clint = makeHart(hart, 0);
-    clint->stepsPerTick = 3;
-    clint->mtimecmp = 10;
+    clint->setStepsPerTick(3);
+    hart.store(CLINT_BASE + CLINT_MTIMECMP, 8, 10);
 
     // From the reset state the first tick is 3 steps away, then every 3.
     CHECK(clint->stepsUntilTimer() == 30);
     hart.step();
     CHECK(clint->stepsUntilTimer() == 29);
-    clint->skip(28);
-    CHECK(clint->mtime == 9);
+    // Idle steps are steps: mtime keeps counting through them, and nothing
+    // ticks the CLINT until the step it asked for.
+    hart.idle(28);
+    CHECK(clint->mtime() == 9);
+    CHECK(hart.csrs.read(TIME) == 9);
     CHECK(clint->stepsUntilTimer() == 1);
     CHECK(!(hart.csrs.regs[MIP] & MIP_MTIP));
     hart.step();
-    CHECK(clint->mtime == 10);
+    CHECK(clint->mtime() == 10);
     CHECK(hart.csrs.regs[MIP] & MIP_MTIP);
     CHECK(clint->stepsUntilTimer() == 0);
 
-    // A mtimecmp out of reach saturates rather than wrapping.
+    // Changing the rate keeps mtime where it is.
+    clint->setStepsPerTick(1);
+    CHECK(clint->mtime() == 10);
+    hart.step();
+    CHECK(clint->mtime() == 11);
+
+    // The farthest mtimecmp is still exactly reachable at one step a tick
+    // (2^64 - 1 - 11 ticks away from mtime = 11), but at five steps a tick
+    // the count saturates rather than wrapping.
     clint->mtimecmp = ~0ull;
+    CHECK(clint->stepsUntilTimer() == UINT64_MAX - 11);
+    clint->setMtime(0);
     CHECK(clint->stepsUntilTimer() == UINT64_MAX);
-    clint->stepsPerTick = 1;
-    clint->mtime = 0;
-    CHECK(clint->stepsUntilTimer() == ~0ull);
+    clint->setStepsPerTick(5);
+    CHECK(clint->stepsUntilTimer() == UINT64_MAX);
 }
 
 constexpr u32 WFI = 0x10500073;

@@ -40,7 +40,7 @@ struct Plic : Device {
 
     bool read(u64 offset, u64 len, u64 &value) override;
     bool write(u64 offset, u64 len, u64 value) override;
-    void tick(Hart &hart) override;
+    u64 tick(Hart &hart) override;
 
     // Whether context `ctx` has an interrupt to take: a pending, enabled
     // source whose priority is above the context's threshold.
@@ -57,7 +57,7 @@ private:
     std::array<u32, PLIC_CONTEXTS> enable{};
     std::array<u32, PLIC_CONTEXTS> threshold{};
     // What each context's output last evaluated to. Only the events that can
-    // change it re-evaluate it, so a tick -- every step -- only copies it out.
+    // change it re-evaluate it, and each asks for a tick to copy it out.
     std::array<bool, PLIC_CONTEXTS> output{};
 
     void update();
