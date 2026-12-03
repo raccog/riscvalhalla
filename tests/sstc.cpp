@@ -72,9 +72,9 @@ static void access() {
     CHECK(!writeTraps(csrs, STIMECMP));
     CHECK(csrs.read(STIMECMP) == 0);
 
-    // mcounteren.TM is the one writable bit; CY and IR stay zero.
+    // CY, TM and IR are writable; the hpm bits, with no counters, are not.
     csrs.write(MCOUNTEREN, ~0ull);
-    CHECK(csrs.read(MCOUNTEREN) == MCOUNTEREN_TM);
+    CHECK(csrs.read(MCOUNTEREN) == COUNTEREN_IMPLEMENTED);
     csrs.write(MENVCFG, ~0ull);
     CHECK(csrs.read(MENVCFG) & MENVCFG_STCE);
 
@@ -110,7 +110,9 @@ static void stipFollowsTheComparison() {
     CHECK(csrs.read(MIP) & MIP_STIP);
     csrs.write(MIP, 0);
 
-    // With it set, STIP is time >= stimecmp, through mip and sip alike.
+    // With it set, STIP is time >= stimecmp, through mip and sip alike
+    // (sip once the timer is delegated, as it is under an SBI).
+    csrs.write(MIDELEG, MIP_STIP);
     csrs.write(MENVCFG, MENVCFG_STCE);
     CHECK(csrs.read(MIP) & MIP_STIP);
     CHECK(csrs.read(SIP) & MIP_STIP);

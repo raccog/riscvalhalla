@@ -200,6 +200,9 @@ static void contextOutputs() {
 static void seipReadWrite() {
     Csrs csrs;
     csrs.reset();
+    // sip shows only delegated interrupts; hand S-mode all three, as OpenSBI
+    // does.
+    csrs.write(MIDELEG, MIP_SSIP | MIP_STIP | MIP_SEIP);
 
     // Software's bit alone.
     csrs.write(MIP, MIP_SEIP);

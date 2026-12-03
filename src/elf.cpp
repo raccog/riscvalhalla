@@ -71,7 +71,10 @@ Elf loadElf(const char *path) {
     elf.header = header;
 
     if (header.phoff >= HEADER_SIZE) {
-        if ((buf.size() - header.phoff) / header.phentsize < header.phnum) {
+        // Each entry is read 56 bytes deep, and the table must start inside
+        // the file before its length can be checked against what remains.
+        if (header.phoff > buf.size() || header.phentsize < 56
+                || (buf.size() - header.phoff) / header.phentsize < header.phnum) {
             throw std::runtime_error("ELF file has invalid segment count");
         }
         for (int i = 0; i < header.phnum; ++i) {
@@ -88,14 +91,20 @@ Elf loadElf(const char *path) {
             Segment segment;
             segment.header = header;
             segment.data = std::vector<uint8_t>((header.memsz > header.filesz) ? header.memsz : header.filesz);
-            if (buf.size() - header.offset >= header.filesz)
+            // Checked as offset <= size first, so the subtraction cannot wrap.
+            if (header.filesz > 0) {
+                if (header.offset > buf.size() || buf.size() - header.offset < header.filesz) {
+                    throw std::runtime_error("ELF segment extends past the end of the file");
+                }
                 std::copy(buf.begin() + header.offset, buf.begin() + header.offset + header.filesz, segment.data.begin());
+            }
             elf.segments.push_back(segment);
         }
     }
 
     if (header.shoff >= HEADER_SIZE) {
-        if ((buf.size() - header.shoff) / header.shentsize < header.shnum) {
+        if (header.shoff > buf.size() || header.shentsize < 64
+                || (buf.size() - header.shoff) / header.shentsize < header.shnum) {
             throw std::runtime_error("ELF file has invalid section count");
         }
         for (int i = 0; i < header.shnum; ++i) {
@@ -114,7 +123,9 @@ Elf loadElf(const char *path) {
             Section section;
             section.header = header;
             section.data = std::vector<uint8_t>(header.size);
-            if (buf.size() - header.offset >= header.size)
+            // A section whose bytes are not in the file (SHT_NOBITS: .bss)
+            // stays zero-filled.
+            if (header.offset <= buf.size() && buf.size() - header.offset >= header.size)
                 std::copy(buf.begin() + header.offset, buf.begin() + header.offset + header.size, section.data.begin());
             elf.sections.push_back(section);
             if (header.type == SHT_STRTAB) {

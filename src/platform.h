@@ -57,6 +57,10 @@ struct Platform {
     std::shared_ptr<TestFinisher> finisher;
 
     explicit Platform(u64 ramSize = PLATFORM_DEFAULT_RAM_SIZE);
+    // The devices hold pointers into the hart (see Hart), so neither copies
+    // nor moves.
+    Platform(const Platform &) = delete;
+    Platform &operator=(const Platform &) = delete;
 
     u64 ramEnd() const { return PLATFORM_RAM_BASE + ramSize; }
 

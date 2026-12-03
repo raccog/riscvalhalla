@@ -225,7 +225,26 @@ static void prefetchesNeverFault() {
     }
 }
 
+// A store straddling into an unmapped page faults on the second page and
+// names it, and leaves the first page untouched: both are translated before
+// either is written.
+static void splitStoreIsAllOrNothing() {
+    Hart hart;
+    setUp(hart);
+    pteAt(hart, L0, VDATA, leaf(DATA, PTE_R | PTE_W | PTE_U | PTE_D));
+    hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
+    poke(hart, DATA + 0xff8, 0x1111'2222'3333'4444ull);
+    try {
+        hart.store(VNONE - 4, 8, ~0ull);
+        CHECK(false);
+    } catch (const Exception &e) {
+        CHECK(e.code == EXCEPTION_STORE_PAGE && e.val == VNONE);
+    }
+    CHECK(hart.memory.read(DATA + 0xff8, 8, Access::Load) == 0x1111'2222'3333'4444ull);
+}
+
 int main() {
+    splitStoreIsAllOrNothing();
     permissionsAreLive();
     flushes();
     fetchFastPath();

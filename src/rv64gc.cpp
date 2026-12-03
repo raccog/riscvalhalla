@@ -46,15 +46,6 @@ bool MemRegion::contains(u64 addr, u64 len) const {
 
 Memory::Memory() : regions{} {}
 
-Memory::Memory(const Memory &other) : regions{other.regions}, devices{other.devices} {}
-
-Memory &Memory::operator=(const Memory &other) {
-    regions = other.regions;
-    devices = other.devices;
-    lastRegion = nullptr;
-    return *this;
-}
-
 const MemRegion *Memory::findRegion(u64 addr, u64 len) const {
     if (lastRegion && lastRegion->contains(addr, len)) return lastRegion;
     for (const auto &[base, region] : regions) {
@@ -165,8 +156,6 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
     throwAccessFault(type, addr);
 }
 
-// A device is shared with any copy of this Memory, but requestTick() keeps
-// scheduling it here, in the Memory that added it.
 void Memory::addDevice(u64 base, u64 size, std::shared_ptr<Device> device) {
     const usize index = devices.size();
     device->scheduleTick = [this, index] {
@@ -216,6 +205,11 @@ void Memory::loadElf(const Elf &elf) {
         if (segment.header.type == PT_LOAD) {
             MemRegion region = MemRegion(segment.header.paddr, segment.header.memsz);
             region.data = segment.data;
+            // map::insert would quietly keep the first of two segments at
+            // one address and drop the second's contents.
+            if (regions.count(region.base)) {
+                throw std::runtime_error("ELF has two loadable segments at one address");
+            }
             addRegion(region);
         }
     }
@@ -451,9 +445,23 @@ static u64 legalizeSatp(u64 old, u64 written) {
 // do not each have to maintain it. Both mstatus and sstatus write FS, so both
 // carry SD in their write masks and run this; whatever software puts in SD
 // itself is dropped here, which is what makes it read-only through either view.
-static u64 legalizeStatus(u64, u64 written) {
+//
+// MPP is WARL over the modes that exist, and 0b10 (H) is not one of them: an
+// mret into it would leave the hart in a privilege no comparison understands.
+// Writing it keeps the MPP already there, as sail does.
+static u64 legalizeStatus(u64 old, u64 written) {
+    if (((written >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK) == 2) {
+        written = (written & ~(MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT)) | (old & (MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT));
+    }
     u64 fs = (written >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
     return (written & ~MSTATUS_SD) | (fs == MSTATUS_FS_DIRTY ? MSTATUS_SD : 0);
+}
+
+// xtvec.MODE is WARL over Direct and Vectored. A reserved mode keeps the old
+// one (sail's Xtvec_Ignore) while the base still takes the write; treating it
+// as Direct would make a probe for it read back a mode the hart lacks.
+static u64 legalizeTvec(u64 old, u64 written) {
+    return (written & 3) >= 2 ? (written & ~3ull) | (old & 3) : written;
 }
 
 Csrs::Csrs() {
@@ -462,10 +470,11 @@ Csrs::Csrs() {
     implement({0, 0x7, 0x7, FRM, FCSR, 5});
     implement({0, 0xff, 0xff, FCSR});
 
-    // Unprivileged Entropy Source Extension
-    // There is no entropy source behind seed, so it reports OPST=DEAD rather
-    // than OPST=BIST, which would leave software polling it forever.
-    implement({(3ull << 30), 0, 0xffffffff, SEED});
+    // A CSR exists here only if the extension it belongs to is claimed and
+    // implemented. Holding one as plain storage for an absent extension
+    // (Smstateen, Sscsrind, Smrnmi, PMP, seed and others once were) swallows
+    // the illegal-instruction trap that software -- OpenSBI among it --
+    // probes for, and lets it program state that does nothing.
 
     // Unprivileged Counter/Timers
     // cycle and instret are read-only views of the machine counters. time
@@ -485,14 +494,17 @@ Csrs::Csrs() {
     // saving, without holding mstatus.
     implement({0, 0x80000000000C6122, 0x80000003000C6122, SSTATUS, MSTATUS,
                std::nullopt, legalizeStatus});
+    // Through sie and sip, a bit is visible only while mideleg hands its
+    // interrupt to S-mode; Csrs::read and write narrow these masks by it.
     implement({0, 0x222, 0x222, SIE, MIE});
-    implement({0, ~0ull, ~0ull, STVEC});
-    // sail.json's scounteren_writable_bits is 0: hardwired read-only zero.
-    implement({0, 0, 0xffffffff, SCOUNTEREN});
+    implement({0, ~0ull, ~0ull, STVEC, std::nullopt, std::nullopt, legalizeTvec});
+    // CY, TM and IR are writable (sail.json's scounteren_writable_bits 0x7,
+    // and Sscounterenw requires it): Linux sets them so that user space reads
+    // the clock directly -- the vDSO's clock_gettime is an rdtime in U-mode,
+    // which with these stuck at zero dies of SIGILL in every libc program.
+    implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, SCOUNTEREN});
     // Supervisor Configuration
-    implement({0, 0xf1, 0xf1, SENVCFG});                    // FIOM, CBIE, CBCFE, CBZE
-    // Supervisor Counter Setup
-    implement({0, 0xffffffff, 0xffffffff, SCOUNTINHIBIT});
+    implement({0, ENVCFG_FIOM, ENVCFG_FIOM, SENVCFG});
     // Supervisor Trap Handling
     implement({0, ~0ull, ~0ull, SSCRATCH});
     // C extension enabled, so IALIGN=16.
@@ -506,32 +518,10 @@ Csrs::Csrs() {
     // Sstc. stimecmp has no architectural reset value; all ones keeps STIP
     // low until software arms it, whenever STCE is turned on.
     implement({~0ull, ~0ull, ~0ull, STIMECMP});
-    implement({0, 0, ~0ull, SCOUNTOVF});
-    // Supervisor Indirect
-    implement({0, ~0ull, ~0ull, SISELECT});
-    implement({0, ~0ull, ~0ull, SIREG});
-    implement({0, ~0ull, ~0ull, SIREG2});
-    implement({0, ~0ull, ~0ull, SIREG3});
-    implement({0, ~0ull, ~0ull, SIREG4});
-    implement({0, ~0ull, ~0ull, SIREG5});
-    implement({0, ~0ull, ~0ull, SIREG6});
     // Supervisor Protection and Translation
     // ASID is hardwired to 0 (ASIDLEN=0): there is no TLB for an ASID to tag,
     // so only MODE and PPN are writable.
     implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
-    // Debug/Trace Registers
-    implement({0, ~0ull, ~0ull, SCONTEXT});
-    // Supervisor Resource Management Configuration
-    implement({0, 0x0fff0fff, 0x0fff0fff, SRMCFG});          // RCID, MCID
-    // Supervisor State Enable Registers
-    implement({0, ~0ull, ~0ull, SSTATEEN0});
-    implement({0, ~0ull, ~0ull, SSTATEEN1});
-    implement({0, ~0ull, ~0ull, SSTATEEN2});
-    implement({0, ~0ull, ~0ull, SSTATEEN3});
-    // Supervisor Control Transfer Records Configuration
-    implement({0, ~0ull, ~0ull, SCTRCTL});
-    implement({0, ~0ull, ~0ull, SCTRSTATUS});
-    implement({0, ~0ull, ~0ull, SCTRDEPTH});
 
     // Machine Information Registers
     // Nothing here has an ID to report, and there is no configuration
@@ -554,16 +544,16 @@ Csrs::Csrs() {
     implement({0xa00000000, 0x80000000007E79AA, 0x8000000F007E79AA, MSTATUS,
                std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
-    implement({0, ~0ull, ~0ull, MEDELEG});
+    implement({0, MEDELEG_DELEGATABLE, ~0ull, MEDELEG});
     implement({0, 0x222, ~0ull, MIDELEG});
     // Likewise mie covers both the M and S interrupt-enable bits.
     implement({0, 0xaaa, 0xaaa, MIE});
-    implement({0, ~0ull, ~0ull, MTVEC});
-    // Only TM is writable (sail.json's mcounteren_writable_bits is 0x2): Sstc
-    // makes it the gate on S-mode's stimecmp, and an SBI that finds it
-    // writable lets S-mode read time directly instead of trapping to have
-    // rdtime emulated. CY and IR stay read-only zero.
-    implement({0, MCOUNTEREN_TM, 0xffffffff, MCOUNTEREN});
+    implement({0, ~0ull, ~0ull, MTVEC, std::nullopt, std::nullopt, legalizeTvec});
+    // CY, TM and IR are writable (sail.json's mcounteren_writable_bits 0x7).
+    // Sstc makes TM the gate on S-mode's stimecmp, and an SBI that finds the
+    // bits writable lets S-mode read the counters directly instead of
+    // trapping to have every rdtime and rdcycle emulated.
+    implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, MCOUNTEREN});
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
     // C extension enabled, so IALIGN=16.
@@ -571,34 +561,10 @@ Csrs::Csrs() {
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});
-    implement({0, ~0ull, ~0ull, MTINST});
-    implement({0, ~0ull, ~0ull, MTVAL2});
-    // Machine Indirect
-    implement({0, ~0ull, ~0ull, MISELECT});
-    implement({0, ~0ull, ~0ull, MIREG});
-    implement({0, ~0ull, ~0ull, MIREG2});
-    implement({0, ~0ull, ~0ull, MIREG3});
-    implement({0, ~0ull, ~0ull, MIREG4});
-    implement({0, ~0ull, ~0ull, MIREG5});
-    implement({0, ~0ull, ~0ull, MIREG6});
     // Machine Configuration
-    implement({0, MENVCFG_STCE | 0xf1, MENVCFG_STCE | 0xf1, MENVCFG}); // STCE, FIOM, CBIE, CBCFE, CBZE
-    implement({0, 0x707, 0x707, MSECCFG});                  // MML, MMWP, RLB, USEED, SSEED, MLPE
-    // Machine Memory Protection
-    // One PMP entry is configured, so only the low byte of pmpcfg0 is live;
-    // bits 6:5 of it are reserved, and pmpaddr0 holds address bits 55:2.
-    implement({0, 0x9f, 0x9f, PMPCFG0});
-    implement({0, 0x003fffffffffffff, 0x003fffffffffffff, PMPADDR0});
-    // Machine State Enable Registers
-    implement({0, ~0ull, ~0ull, MSTATEEN0});
-    implement({0, ~0ull, ~0ull, MSTATEEN1});
-    implement({0, ~0ull, ~0ull, MSTATEEN2});
-    implement({0, ~0ull, ~0ull, MSTATEEN3});
-    // Machine Non-Maskable Interrupt Handling
-    implement({0, ~0ull, ~0ull, MNSCRATCH});
-    implement({0, ~0ull, ~0ull, MNEPC});
-    implement({0, ~0ull, 0x800000000000001f, MNCAUSE});
-    implement({0, 0x1888, 0x1888, MNSTATUS});               // NMIE, MNPV, MNPP
+    implement({0, MENVCFG_STCE | ENVCFG_FIOM, MENVCFG_STCE | ENVCFG_FIOM, MENVCFG});
+    // No PMP entries (sail.json's pmp.count is 0), so no pmpcfg or pmpaddr:
+    // the spec lets a hart with none leave them all unimplemented.
     // Debug/Trace Registers
     implement({0, 0, ~0ull, TSELECT});
     implement({0, 0, ~0ull, TDATA1});
@@ -607,11 +573,18 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MCYCLE});
     implement({0, ~0ull, ~0ull, MINSTRET});
     // Machine Counter Setup
-    implement({0, ~0ull, ~0ull, MCOUNTINHIBIT});
+    implement({0, COUNTINHIBIT_IMPLEMENTED, 0xffffffff, MCOUNTINHIBIT});
     // A write mask of zero is what makes these read-only zero without trapping:
     // mhpmevent is a read/write address, so a csrw to one is legal and simply
     // has nothing to land on.
     for (unsigned addr = MHPMEVENT3; addr <= MHPMEVENT31; ++addr)
+        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+    // Zihpm's counters, read-only zero the same way. Below M the counter-
+    // enable check in read() traps hpmcounterN, since mcounteren holds none
+    // of their bits.
+    for (unsigned addr = MHPMCOUNTER3; addr <= MHPMCOUNTER31; ++addr)
+        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+    for (unsigned addr = HPMCOUNTER3; addr <= HPMCOUNTER31; ++addr)
         implement({0, 0, ~0ull, static_cast<u16>(addr)});
 
     reset();
@@ -675,12 +648,20 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     const CsrEntry &entry = table[addr];
+    const u64 readMask = entry.readMask & sViewMask(addr);
     addr = entry.alias ? *entry.alias : addr;
     u64 reg = (addr == MIP && withSeipLine) ? mip()
             : addr == TIME ? time()
             : regs[addr];
     u64 val = entry.shift ? reg >> *entry.shift : reg;
-    return val & entry.readMask;
+    return val & readMask;
+}
+
+// sie and sip show S-mode only the interrupts mideleg gives it: an
+// undelegated bit reads zero and ignores writes there, whatever mie and mip
+// hold.
+u64 Csrs::sViewMask(unsigned addr) const {
+    return (addr == SIE || addr == SIP) ? regs[MIDELEG] : ~0ull;
 }
 
 void Csrs::write(unsigned addr, u64 value) {
@@ -717,6 +698,7 @@ void Csrs::write(unsigned addr, u64 value) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     const CsrEntry &entry = table[addr];
+    const u64 writeMask = entry.writeMask & sViewMask(addr);
     addr = entry.alias ? *entry.alias : addr;
     u64 old = regs[addr];
     // Clearing STCE hands STIP back to software, holding the value Sstc last
@@ -735,7 +717,7 @@ void Csrs::write(unsigned addr, u64 value) {
     // beside the field and carry the whole register upward: writing frm that
     // way lands fcsr's fflags in bits 9:5 and leaves fflags itself zero.
     unsigned shift = entry.shift.value_or(0);
-    u64 mask = entry.writeMask << shift;
+    u64 mask = writeMask << shift;
     regs[addr] = ((value << shift) & mask) | (old & ~mask);
     if (addr == MINSTRET) instretWritten = true;
     if (stipLatch && !(regs[MENVCFG] & MENVCFG_STCE)) {
@@ -911,6 +893,11 @@ u64 Hart::execute() {
                 rd = rd + instr.nzimm();
                 break;
             case FUNCT3C_ADDIW:
+                // Unlike C.ADDI, whose rd = x0 is a HINT, C.ADDIW's is
+                // reserved.
+                if (instr.rd() == 0) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                }
                 rd = sext<32>(rd + instr.nzimm());
                 break;
             case FUNCT3C_LI:
@@ -918,6 +905,9 @@ u64 Hart::execute() {
                 break;
             case FUNCT3C_LUI:
                 if (instr.rd() == 2) {
+                    if (instr.immAddi16spC() == 0) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                    }
                     regs[2] += instr.immAddi16spC();
                 } else if (instr.immLuiC() == 0) {
                     // rd=x0 stays the pre-Zcmop HINT; Zcmop only defines the
@@ -1034,13 +1024,20 @@ u64 Hart::execute() {
             case FUNCT3C_SLLI:
                 rd = rd << instr.shamtC();
                 break;
+            // A load into x0 is reserved in both SP-relative forms.
             case FUNCT3C_LWSP:
+                if (instr.rd() == 0) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                }
                 rd = sext<32>(load(regs[2] + instr.immLwspC(), 4));
                 break;
             case FUNCT3C_SWSP:
                 store(regs[2] + instr.immSwspC(), 4, rs2CR);
                 break;
             case FUNCT3C_LDSP:
+                if (instr.rd() == 0) {
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                }
                 rd = load(regs[2] + instr.immLdspC(), 8);
                 break;
             case FUNCT3C_FLDSP:
@@ -1329,6 +1326,9 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT7_BSET:
+            if (instr.funct3() != FUNCT3_BSET) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
             rd = rs1 | (1ull << (rs2 & 63));
             break;
         case FUNCT7_BCLR_BEXT:
@@ -1344,6 +1344,9 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT7_BINV:
+            if (instr.funct3() != FUNCT3_BINV) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
             rd = rs1 ^ (1ull << (rs2 & 63));
             break;
         case FUNCT7_ZICOND:
@@ -1714,19 +1717,21 @@ u64 Hart::execute() {
                 if (rs1 % 4 != 0) {
                     throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
                 }
+                // The reservation is taken only once the load has succeeded:
+                // an LR that faults must not let a later SC pair with it.
+                rd = sext<32>(load(rs1, 4));
                 reserveSize = 4;
                 reserveAddr = rs1;
                 reserveValid = true;
-                rd = sext<32>(load(rs1, reserveSize));
                 break;
             case FUNCT3_AMO_64:
                 if (rs1 % 8 != 0) {
                     throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
                 }
+                rd = load(rs1, 8);
                 reserveSize = 8;
                 reserveAddr = rs1;
                 reserveValid = true;
-                rd = load(rs1, reserveSize);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -1937,7 +1942,15 @@ u64 Hart::execute() {
     case OPCODE_SYSTEM:
         switch (instr.funct3()) {
         case 0b000:
-            switch (instr.func12()) {
+            // Every instruction here has rd = 0, and all but the SFENCE/SINVAL
+            // family rs1 = 0 too; any other value is a reserved encoding,
+            // which traps (as sail has it) rather than running as its
+            // neighbor. A nonzero rs1 sends the decode to the funct7 cases
+            // below, where only that family is accepted.
+            if (instr.rd() != 0) {
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
+            switch (instr.rs1() == 0 ? instr.func12() : ~0u) {
             case FUNCT12_ECALL: {
                 if (csrs.privilege == PRIV_M) {
                     throw Exception(EXCEPTION_M_ECALL, 0);
@@ -2015,6 +2028,11 @@ u64 Hart::execute() {
                     flushTlb();
                     break;
                 case FUNCT7_SFENCE_W_INVAL_IR:
+                    // rs2 picks SFENCE.W.INVAL (0) or SFENCE.INVAL.IR (1);
+                    // neither takes an operand.
+                    if (instr.rs2() > 1 || instr.rs1() != 0) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    }
                     if (csrs.privilege == PRIV_U) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
@@ -2124,8 +2142,20 @@ u64 Hart::execute() {
         executeFp(instr);
         break;
     case OPCODE_MISC_MEM:
-        // Fence instructions do nothing yet.
-        // But they do not throw illegal instruction exceptions
+        // One hart, no caches and no write buffer: memory is always ordered
+        // and instruction fetch always sees the latest store, so FENCE (with
+        // its PAUSE and NTL hints) and FENCE.I have nothing to do. Their
+        // unused fields are left for future finer-grained fences, which the
+        // spec has base implementations ignore. Everything else here --
+        // Zicbom's and Zicboz's CBO.* among it -- is absent, and traps:
+        // a CBO.ZERO that ran as a NOP would leave memory unzeroed.
+        switch (instr.funct3()) {
+        case FUNCT3_FENCE:
+        case FUNCT3_FENCE_I:
+            break;
+        default:
+            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+        }
         break;
     default:
         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -2649,15 +2679,28 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
         return;
     }
 
-    // store crosses page boundaries
+    // The store crosses a page boundary. Both pages are translated before
+    // either is written, so a page fault on the second leaves no half-store
+    // behind in the first.
     u64 lowLen = PGSIZE - offset;
+    u64 lowPhys, highPhys;
     try {
-        memory.write(translate(vaddr, Access::Store), lowLen, value, Access::Store);
+        lowPhys = translate(vaddr, Access::Store);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr);
     }
     try {
-        memory.write(translate(vaddr + lowLen, Access::Store), len - lowLen, value >> (lowLen * 8), Access::Store);
+        highPhys = translate(vaddr + lowLen, Access::Store);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr + lowLen);
+    }
+    try {
+        memory.write(lowPhys, lowLen, value, Access::Store);
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr);
+    }
+    try {
+        memory.write(highPhys, len - lowLen, value >> (lowLen * 8), Access::Store);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr + lowLen);
     }

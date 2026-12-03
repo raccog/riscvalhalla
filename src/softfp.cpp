@@ -1,5 +1,7 @@
 #include "softfp.h"
 
+#include <stdexcept>
+
 namespace softfp {
 namespace {
 
@@ -586,9 +588,16 @@ typename To::Bits convert(typename From::Bits a, unsigned rm, unsigned &flags) {
 }  // namespace
 
 // Each entry point picks the format's instantiation. A single arrives in the
-// low half of its u64 and leaves zero-extended.
+// low half of its u64 and leaves zero-extended. Only convert() knows H (see
+// Fmt::H); anything else handed it is a decoder bug, and computing it as a
+// double would hide that until Zfh made it a wrong answer.
+[[noreturn]] static void unsupportedFormat() {
+    throw std::logic_error("softfp: half precision reached an S/D-only operation");
+}
 #define SOFTFP_DISPATCH(fmt, call)                                         \
-    ((fmt) == Fmt::S ? static_cast<u64>(call(F32, u32)) : static_cast<u64>(call(F64, u64)))
+    ((fmt) == Fmt::S ? static_cast<u64>(call(F32, u32))                    \
+     : (fmt) == Fmt::D ? static_cast<u64>(call(F64, u64))                  \
+     : (unsupportedFormat(), u64{0}))
 
 u64 add(Fmt fmt, u64 a, u64 b, unsigned rm, unsigned &flags) {
 #define CALL(F, T) add<F>(static_cast<T>(a), static_cast<T>(b), false, rm, flags)

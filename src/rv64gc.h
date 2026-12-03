@@ -263,6 +263,10 @@ constexpr u32 FUNCT3_FCVTMOD_RM = 0b001;
 constexpr unsigned FCSR_FRM_SHIFT = 5;
 constexpr u64 FCSR_FFLAGS_MASK = 0x1f;
 
+// MISC-MEM
+constexpr u32 FUNCT3_FENCE = 0b000;
+constexpr u32 FUNCT3_FENCE_I = 0b001;
+
 constexpr u32 FUNCT12_ECALL = 0;
 constexpr u32 FUNCT12_EBREAK = 1;
 constexpr u32 FUNCT12_MRET = 0x302;
@@ -369,8 +373,6 @@ constexpr u64 SATP_PPN_MASK = 0xfffffffffffull;
 constexpr unsigned FFLAGS = 0x001;
 constexpr unsigned FRM = 0x002;
 constexpr unsigned FCSR = 0x003;
-// Unprivileged Entropy Source Extension CSR
-constexpr unsigned SEED = 0x015;
 // Unprivileged Counter/Timers
 constexpr unsigned CYCLE = 0xc00;
 constexpr unsigned TIME = 0xc01;
@@ -382,8 +384,6 @@ constexpr unsigned STVEC = 0x105;
 constexpr unsigned SCOUNTEREN = 0x106;
 // Supervisor Configuration
 constexpr unsigned SENVCFG = 0x10a;
-// Supervisor Counter Setup
-constexpr unsigned SCOUNTINHIBIT = 0x120;
 // Supervisor Trap Handling
 constexpr unsigned SSCRATCH = 0x140;
 constexpr unsigned SEPC = 0x141;
@@ -392,30 +392,8 @@ constexpr unsigned STVAL = 0x143;
 constexpr unsigned SIP = 0x144;
 // Supervisor Timer Compare (Sstc)
 constexpr unsigned STIMECMP = 0x14d;
-constexpr unsigned SCOUNTOVF = 0xda0;
-// Supervisor Indirect
-constexpr unsigned SISELECT = 0x150;
-constexpr unsigned SIREG = 0x151;
-constexpr unsigned SIREG2 = 0x152;
-constexpr unsigned SIREG3 = 0x153;
-constexpr unsigned SIREG4 = 0x154;
-constexpr unsigned SIREG5 = 0x155;
-constexpr unsigned SIREG6 = 0x156;
 // Supervisor Protection and Translation
 constexpr unsigned SATP = 0x180;
-// Debug/Trace Registers
-constexpr unsigned SCONTEXT = 0x5a8;
-// Supervisor Resource Management Configuration
-constexpr unsigned SRMCFG = 0x181;
-// Supervisor State Enable Registers
-constexpr unsigned SSTATEEN0 = 0x10c;
-constexpr unsigned SSTATEEN1 = 0x10d;
-constexpr unsigned SSTATEEN2 = 0x10e;
-constexpr unsigned SSTATEEN3 = 0x10f;
-// Supervisor Control Transfer Records Configuration
-constexpr unsigned SCTRCTL = 0x14e;
-constexpr unsigned SCTRSTATUS = 0x14f;
-constexpr unsigned SCTRDEPTH = 0x15f;
 
 // Machine Information Registers
 constexpr unsigned MVENDORID = 0xf11;
@@ -481,34 +459,13 @@ constexpr u64 MIP_SSIP = 1ull << 1;
 constexpr u64 MIP_STIP = 1ull << 5;
 constexpr u64 MIP_SEIP = 1ull << 9;
 constexpr u64 MIP_MEIP = 1ull << 11;
-constexpr unsigned MTINST = 0x34a;
-constexpr unsigned MTVAL2 = 0x34b;
-// Machine Indirect
-constexpr unsigned MISELECT = 0x350;
-constexpr unsigned MIREG = 0x351;
-constexpr unsigned MIREG2 = 0x352;
-constexpr unsigned MIREG3 = 0x353;
-constexpr unsigned MIREG4 = 0x354;
-constexpr unsigned MIREG5 = 0x355;
-constexpr unsigned MIREG6 = 0x356;
 // Machine Configuration
 constexpr unsigned MENVCFG = 0x30a;
 // STimecmp Enable: lets S-mode reach stimecmp and makes it drive mip.STIP.
 constexpr u64 MENVCFG_STCE = 1ull << 63;
-constexpr unsigned MSECCFG = 0x747;
-// Machine Memory Protection
-constexpr unsigned PMPCFG0 = 0x3a0;
-constexpr unsigned PMPADDR0 = 0x3b0;
-// Machine State Enable Registers
-constexpr unsigned MSTATEEN0 = 0x30c;
-constexpr unsigned MSTATEEN1 = 0x30d;
-constexpr unsigned MSTATEEN2 = 0x30e;
-constexpr unsigned MSTATEEN3 = 0x30f;
-// Machine Non-Maskable Interrupt Handling
-constexpr unsigned MNSCRATCH = 0x740;
-constexpr unsigned MNEPC = 0x741;
-constexpr unsigned MNCAUSE = 0x742;
-constexpr unsigned MNSTATUS = 0x744;
+// Cache-block enables for Zicbom (CBIE, CBCFE) and Zicboz (CBZE), in both
+// menvcfg and senvcfg. Neither extension is here, so they are read-only zero.
+constexpr u64 ENVCFG_FIOM = 1ull << 0;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -526,6 +483,20 @@ constexpr unsigned MCOUNTINHIBIT = 0x320;
 // illegal-instruction traps into the startup of every arch test.
 constexpr unsigned MHPMEVENT3 = 0x323;
 constexpr unsigned MHPMEVENT31 = 0x33f;
+// Zihpm's counters, which must exist alongside the events even when nothing
+// counts: read-only zero, as the events are.
+constexpr unsigned MHPMCOUNTER3 = 0xb03;
+constexpr unsigned MHPMCOUNTER31 = 0xb1f;
+constexpr unsigned HPMCOUNTER3 = 0xc03;
+constexpr unsigned HPMCOUNTER31 = 0xc1f;
+// The counters this hart has: CY, TM and IR. They are the only writable bits
+// of mcounteren and scounteren, and CY and IR the only ones of mcountinhibit
+// (time is not a counter the hart can stop).
+constexpr u64 COUNTEREN_IMPLEMENTED = 0x7;
+constexpr u64 COUNTINHIBIT_IMPLEMENTED = 0x5;
+// Exceptions M-mode may hand to S-mode, as sail.json's medeleg
+// delegatable_bits has them: not ECALL from M (11), nor reserved causes.
+constexpr u64 MEDELEG_DELEGATABLE = 0xcb3ff;
 
 constexpr unsigned LEVELS = 3;
 constexpr unsigned PTESIZE = 8;
@@ -637,8 +608,8 @@ struct Device {
 struct DeviceMapping {
     u64 base;
     u64 size;
-    // Shared so a Memory stays copyable, and so a platform can keep its own
-    // handle on a device it wants to poke from outside the hart.
+    // Shared so a platform can keep its own handle on a device it wants to
+    // poke from outside the hart.
     std::shared_ptr<Device> device;
     // The step count at which this device is next ticked. Mutable because a
     // read through a const Memory still makes the device due.
@@ -654,10 +625,12 @@ struct Memory {
     std::vector<DeviceMapping> devices;
 
     Memory();
-    // A copy gets its own map, so it must not inherit a cache pointing into
-    // the original's.
-    Memory(const Memory &other);
-    Memory &operator=(const Memory &other);
+    // Not copyable or movable: each device's scheduleTick captures the
+    // Memory that added it, and lastRegion points into this map, so a copy
+    // would leave its devices ticking the original -- a use-after-free once
+    // that is gone.
+    Memory(const Memory &) = delete;
+    Memory &operator=(const Memory &) = delete;
 
     // The region holding [addr, addr + len), or null. Nearly every access
     // lands in the region the previous one did -- a platform's RAM is one
@@ -857,6 +830,7 @@ private:
 
     void implement(const CsrEntry &entry);
     u64 readImpl(unsigned addr, bool withSeipLine);
+    u64 sViewMask(unsigned addr) const;
 
 public:
     u64 regs[CSR_REGS];
@@ -940,6 +914,10 @@ struct Hart {
     bool waiting = false;
 
     Hart();
+    // Pinned in place: its Memory cannot move (see there), and a CLINT holds
+    // &stepCount and is the csrs.timeSource.
+    Hart(const Hart &) = delete;
+    Hart &operator=(const Hart &) = delete;
 
     void loadElf(const Elf &elf);
 

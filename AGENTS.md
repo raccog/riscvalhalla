@@ -71,8 +71,7 @@ own trace, and leaves both traces in `obj_dir/saildiff`. Two caveats: it
 compares PCs only, because `--trace` prints the whole fetched word for a 16-bit
 instruction where sail prints the halfword; and a divergence is not by itself a
 bug, since sail runs from `sail.json`, a separate description of the hart that
-can legitimately disagree with the DUT yaml (it sets `pmp.count` to 0, so the
-riscv-tests reset vector diverges there on tests that pass).
+can legitimately disagree with the DUT yaml.
 
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
 `config/riscvalhalla-rv64gc/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
@@ -135,9 +134,11 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   `mip` cannot move it; with STCE clear, STIP is the M-writable bit it always
   was (an SBI forwarding its timer). Clearing STCE latches the last
   comparison into the stored bit, as sail's per-tick update leaves it. Below
-  M, `stimecmp` needs both `mcounteren.TM` and STCE, which is why TM is now
-  the one writable `mcounteren` bit (`mcounteren_writable_bits` 0x2 in
-  `sail.json`); CY and IR stay read-only zero. `Platform::run`'s idle skip
+  M, `stimecmp` needs both `mcounteren.TM` and STCE. CY, TM and IR are
+  writable in both `mcounteren` and `scounteren` (`*counteren_writable_bits`
+  0x7 in `sail.json`; Sscounterenw requires it): Linux's vDSO reads the
+  clock with a U-mode `rdtime`, which with `scounteren.TM` stuck at zero is
+  SIGILL in every libc program. `Platform::run`'s idle skip
   stops at stimecmp too (`Clint::stepsUntil`). There is no H, so no
   `vstimecmp` and no `henvcfg`. With `sstc` in the device tree, OpenSBI sets
   STCE and TM and Linux programs `stimecmp` itself; the boot runs as fast as
@@ -163,7 +164,26 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   `bitset`/`bitclear` — CSRRS/CSRRC — compute what they write from the
   software bit alone, as the privileged spec requires. Read `mip` through
   `mip()`, not `regs[MIP]`, wherever the line should count. Through `sip`
-  only SSIP is writable.
+  only SSIP is writable, and `sie`/`sip` show only the bits `mideleg`
+  delegates (`Csrs::sViewMask`): an undelegated one reads zero and ignores
+  writes there. Other WARL fields with a legalizer: `mstatus.MPP` keeps its
+  old value when 0b10 is written, and `xtvec.MODE` keeps its old mode for
+  2 and 3 (sail's `Xtvec_Ignore`). `tests/legality.cpp` covers these, the
+  CSRs that must not exist, and the reserved encodings below.
+- `Memory`, `Hart` and `Platform` are neither copyable nor movable: each
+  device's `scheduleTick` captures the `Memory` that added it, and the CLINT
+  holds `&hart.stepCount` and is `csrs.timeSource`, so a copy would leave its
+  devices ticking the original.
+- Reserved encodings trap rather than running as a neighbor: SYSTEM's
+  funct3=000 group checks rd and rs1 (and SFENCE.W.INVAL/SFENCE.INVAL.IR
+  rs2), BSET/BINV check funct3 (Zbkx's XPERM4/8 share BSET's funct7), and
+  C.LWSP/C.LDSP with rd = x0, C.ADDIW with rd = x0 and C.ADDI16SP with a
+  zero immediate are illegal. MISC-MEM decodes FENCE (with PAUSE and the
+  NTL hints) and FENCE.I as no-ops -- one hart, no caches -- and traps on
+  every other funct3, Zicbom's and Zicboz's CBO.* among them; the CB*
+  enables in `menvcfg`/`senvcfg` are read-only zero to match. `Hart::store`
+  translates both pages of a page-crossing store before writing either, and
+  LR takes its reservation only once the load has succeeded.
 - `src/softfp.{h,cpp}` — IEEE 754 arithmetic in integers for F and D,
   with no host FPU and no library: the host's own float cannot match
   RISC-V on tininess (detected after rounding here, where AArch64 detects
@@ -379,22 +399,30 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
-Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade, Svinval and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
 is legal, and only an odd one traps.
 
-Something the CSR file claims that the datapath does not, so do not read it
-as extension support:
+A CSR exists only if its extension is claimed and implemented: one held as
+plain storage for an absent extension swallows the illegal-instruction trap
+sail takes and software probes for (OpenSBI decides what a hart has partly by
+which CSRs trap). `stimecmp` before Sstc, and the `*stateen`, `*iselect`/
+`*ireg`, Smrnmi, `seed`, `mseccfg`, `scountovf`, `srmcfg`, Ssctr, `mtinst`/
+`mtval2` and PMP CSRs were all once held that way, and are gone. The
+deliberate exceptions:
 
-- Many S-mode and M-mode CSRs are implemented as plain storage with wide
-  masks (`scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg` windows).
-  Holding the register is not implementing Sscofpmf or Ssstateen: the gating
-  bits those need are masked off in `menvcfg` (no PBMTE or ADUE) and in `mie`
-  (no LCOFI). `stimecmp` was once held this way too, before Sstc, until the
-  ZawrsS tests caught it: a CSR for an absent extension must not exist at
-  all, and holding it swallowed an illegal-instruction trap sail took.
+- Zihpm's `mhpmevent3-31`, `mhpmcounter3-31` and `hpmcounter3-31` exist and
+  read zero: the extension requires them, counting or not, and the arch-test
+  boot code writes every `mhpmevent`. Below M, `hpmcounterN` traps, since
+  `mcounteren` has no writable bit for it.
+- `tselect`, `tdata1` and `tdata2` exist (Sdtrig is not claimed):
+  riscv-tests' `rv64mi-p-breakpoint` reads `tselect` and fails if it traps.
+  `tdata1` reads zero (no trigger), so OpenSBI lists `sdtrig` in its banner
+  but finds no triggers to offer.
+- No PMP entries (`pmp.count` 0 in `sail.json`), so `rv64mi-p-pmpaddr`,
+  which assumes PMP, is a known failure alongside the `satp.ASID` one.
 
 ## Git
 
