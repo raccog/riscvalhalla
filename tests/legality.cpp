@@ -162,7 +162,7 @@ static void maskedFields() {
     csrs.reset();
     // No Zicbom or Zicboz: the CBO enables are read-only zero.
     csrs.write(MENVCFG, ~0ull);
-    CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | ENVCFG_FIOM));
+    CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM));
     csrs.write(SENVCFG, ~0ull);
     CHECK(csrs.read(SENVCFG) == ENVCFG_FIOM);
     // Neither ECALL from M nor a reserved cause can be delegated.

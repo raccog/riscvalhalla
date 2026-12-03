@@ -463,6 +463,9 @@ constexpr u64 MIP_MEIP = 1ull << 11;
 constexpr unsigned MENVCFG = 0x30a;
 // STimecmp Enable: lets S-mode reach stimecmp and makes it drive mip.STIP.
 constexpr u64 MENVCFG_STCE = 1ull << 63;
+// Svpbmt's enable. While it is clear, a leaf PTE's PBMT field is reserved and
+// faults like the bits around it; there is no H, so no henvcfg.PBMTE.
+constexpr u64 MENVCFG_PBMTE = 1ull << 62;
 // Cache-block enables for Zicbom (CBIE, CBCFE) and Zicboz (CBZE), in both
 // menvcfg and senvcfg. Neither extension is here, so they are read-only zero.
 constexpr u64 ENVCFG_FIOM = 1ull << 0;
@@ -522,10 +525,18 @@ constexpr u64 PTE_G = 1ull << 5;
 constexpr u64 PTE_A = 1ull << 6;
 constexpr u64 PTE_D = 1ull << 7;
 
-// Bits 60:54 are reserved, bit 63 is Svnapot's N and bits 62:61 are Svpbmt's
-// PBMT. Neither extension is implemented, so a PTE setting any of them faults
-// rather than being a hint this hart may ignore.
-constexpr u64 PTE_RESERVED_MASK = 0xffc0000000000000ull;
+// Bits 60:54 are reserved and bit 63 is Svnapot's N. Svnapot is not
+// implemented, so a PTE setting any of them faults rather than being a hint
+// this hart may ignore.
+constexpr u64 PTE_RESERVED_MASK = 0x9fc0000000000000ull;
+// Svpbmt's page-based memory type, bits 62:61: PMA (0), NC (1) or IO (2), with
+// 3 reserved. It is reserved outright on a non-leaf PTE and on any PTE while
+// menvcfg.PBMTE is clear. With one hart and no caches, NC and IO behave just
+// as PMA does -- the spec lets a hart without those attributes do that, since
+// their only promise is ordering and non-caching this hart already gives.
+constexpr unsigned PTE_PBMT_SHIFT = 61;
+constexpr u64 PTE_PBMT_MASK = 3ull << PTE_PBMT_SHIFT;
+constexpr u64 PTE_PBMT_RESERVED = 3ull << PTE_PBMT_SHIFT;
 
 // MISA includes 1 at bit 63 and bits set for A, B, C, D, F, I, M, S, and U
 constexpr u64 MISA_64 = 2ull << 62;

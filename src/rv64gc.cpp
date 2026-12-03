@@ -562,7 +562,8 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});
     // Machine Configuration
-    implement({0, MENVCFG_STCE | ENVCFG_FIOM, MENVCFG_STCE | ENVCFG_FIOM, MENVCFG});
+    implement({0, MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM,
+            MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM, MENVCFG});
     // No PMP entries (sail.json's pmp.count is 0), so no pmpcfg or pmpaddr:
     // the spec lets a hart with none leave them all unimplemented.
     // Debug/Trace Registers
@@ -2550,7 +2551,12 @@ u64 Hart::translate(u64 vaddr, Access type) {
     // canonical ones, and the tag keeps every upper bit.
     TlbEntry &entry = (type == Access::Fetch ? itlb : dtlb)
         [(vaddr >> PAGE_SHIFT) & (TLB_ENTRIES - 1)];
-    if (entry.vpn == (vaddr >> PAGE_SHIFT) && tlbPermits(entry.pte, type, priv, mstatus)) {
+    // menvcfg.PBMTE is read live too: clearing it makes a cached NC or IO
+    // leaf reserved again at once, fence or not, as in sail, which caches
+    // nothing.
+    const bool pbmte = csrs.regs[MENVCFG] & MENVCFG_PBMTE;
+    if (entry.vpn == (vaddr >> PAGE_SHIFT) && tlbPermits(entry.pte, type, priv, mstatus)
+            && (pbmte || !(entry.pte & PTE_PBMT_MASK))) {
         return (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
     }
 
@@ -2580,12 +2586,19 @@ u64 Hart::translate(u64 vaddr, Access type) {
 
         if (!readable && !(pte & PTE_X)) {
             // Neither R nor X means this PTE points at the next level down, and
-            // D/A/U are reserved on one that does.
-            if (pte & (PTE_D | PTE_A | PTE_U)) {
+            // D/A/U are reserved on one that does, and so is PBMT (Svpbmt
+            // leaves it for future use there, PBMTE or not).
+            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK)) {
                 throwPageFault(type, vaddr);
             }
             root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
             continue;
+        }
+
+        // A leaf's PBMT is reserved without PBMTE, and 3 is reserved with it.
+        const u64 pbmt = pte & PTE_PBMT_MASK;
+        if (pbmt && (!pbmte || pbmt == PTE_PBMT_RESERVED)) {
+            throwPageFault(type, vaddr);
         }
 
         // Fetch page faults

@@ -102,7 +102,10 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   its read-modify-write. `Hart::translate` does the Sv39 walk: it is the
   identity in M-mode and whenever `satp.MODE` is Bare, and otherwise walks
   three levels, faulting on a reserved PTE rather than treating a Svnapot N
-  or Svpbmt PBMT bit as a hint it may ignore. A fault reading a PTE keeps the
+  bit as a hint it may ignore. Svpbmt's PBMT (bits 62:61) is reserved on a
+  non-leaf PTE, on a leaf while `menvcfg.PBMTE` is clear, and as the value 3;
+  NC and IO otherwise translate exactly as PMA, since one hart with no caches
+  already gives what they promise. A fault reading a PTE keeps the
   cause the walk raised but reports the original virtual address, not the PTE
   address. In front of the walk sits a software TLB: direct-mapped, 256
   entries each for fetches and data, caching a leaf's 4 KiB translation and
@@ -110,7 +113,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   (`tlbPermits`), so privilege, SUM, MXR and MPRV are read live; a failed
   check falls back to the walk, which raises the fault, so fault logic lives
   in one place. Only a successful walk fills, so cached entries have A set
-  and a store to a clean page still faults. Any change of `satp` and every
+  and a store to a clean page still faults. A hit on an NC or IO entry also
+  re-reads `menvcfg.PBMTE`, so clearing it needs no fence
+  (`tests/svpbmt.cpp`). Any change of `satp` and every
   SFENCE.VMA/SINVAL.VMA flush it all (ASIDLEN is 0). `fetchInstr` translates
   once and reads 4 bytes when the instruction cannot straddle a page, handing
   a compressed instruction back as its 16 bits; otherwise it takes the
@@ -399,7 +404,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
-Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set

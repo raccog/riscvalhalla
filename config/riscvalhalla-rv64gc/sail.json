@@ -830,7 +830,7 @@
       "mcid_length": 12
     },
     "Svpbmt": {
-      "supported": false
+      "supported": true
     },
     "Svvptc": {
       "supported": false

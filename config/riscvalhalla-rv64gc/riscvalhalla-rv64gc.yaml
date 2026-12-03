@@ -47,6 +47,7 @@ implemented_extensions:
   - { name: Svinval, version: "= 1.0" }
   - { name: Sv39, version: "= 1.0" }
   - { name: Svade, version: "= 1.0" }
+  - { name: Svpbmt, version: "= 1.0.0" }
   - { name: Svbare, version: "= 1.0" }
   - { name: Ssccptr, version: "= 1.0" }
   - { name: Sstvala, version: "= 1.0" }
