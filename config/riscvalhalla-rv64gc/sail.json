@@ -527,7 +527,7 @@
     // If you enable this you also need to ensure `platform.cache_block_size_exp`
     // is 6, otherwise you will get a config validation error.
     "Zic64b": {
-      "supported": false
+      "supported": true
     },
     "Zicbom": {
       "supported": true

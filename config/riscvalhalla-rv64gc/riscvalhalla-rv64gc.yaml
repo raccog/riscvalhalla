@@ -23,6 +23,7 @@ implemented_extensions:
   - { name: Zicntr, version: "= 2.0" }
   - { name: Zicsr, version: "= 2.0" }
   - { name: Zifencei, version: "= 2.0.0" }
+  - { name: Zic64b, version: "= 1.0.0" }
   - { name: Zicbom, version: "= 1.0.0" }
   - { name: Zicbop, version: "= 1.0.0" }
   - { name: Zicboz, version: "= 1.0.0" }
@@ -76,8 +77,8 @@ params:
   MUTABLE_MISA_D: false
   # B params
   MUTABLE_MISA_B: false
-  # Zicbom/Zicbop/Zicboz params: the block a CBO names. Nothing is cached, so it
-  # only has to agree with CACHE_BLOCK_SIZE in rv64gc.h, sail.json's
+  # Zicbom/Zicbop/Zicboz params: the block a CBO names, 64 bytes as Zic64b
+  # requires. Nothing is cached, so it only has to agree with CACHE_BLOCK_SIZE in rv64gc.h, sail.json's
   # cache_block_size_exp and the device tree's riscv,cbo*-block-size.
   CACHE_BLOCK_SIZE: 64
   # CBO.INVAL invalidates wherever CBIE allows it, as sail does; with no

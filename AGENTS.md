@@ -395,6 +395,13 @@ device is never written. Faults name rs1. riscv-tests'
 exactly the block changes, that a fault changes nothing, and the page and
 PMA checks.
 
+Zic64b asserts that the block all three name is 64 bytes, naturally
+aligned. The hart has one block size, `CACHE_BLOCK_SIZE` in `rv64gc.h`, so
+what can go wrong is the places outside the code disagreeing with it:
+`tests/zic64b.cpp` reads the DUT yaml, `sail.json` and the device tree and
+fails if any of them says otherwise, besides checking every offset into a
+block. Its arch group is `Zic64bZicboz`.
+
 Zicbop needs no decoding of its own: its prefetches are ORIs to x0, which
 already do nothing, and the spec forbids a prefetch from faulting, so it
 must never be routed through `load`/`translate`. `tests/tlb.cpp` checks that
@@ -436,7 +443,7 @@ Full Zfh is absent, so riscv-tests' rv64uzfh fails except `ldst` and
 reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
-Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbom, Zicbop, Zicboz, Zimop,
+Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
