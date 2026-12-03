@@ -272,6 +272,7 @@ constexpr u32 FUNCT3_CBO = 0b010;
 constexpr u32 FUNCT12_CBO_INVAL = 0b000;
 constexpr u32 FUNCT12_CBO_CLEAN = 0b001;
 constexpr u32 FUNCT12_CBO_FLUSH = 0b010;
+constexpr u32 FUNCT12_CBO_ZERO = 0b100;
 // Zic64b: the block every CBO.* names is the 64 bytes around rs1. Stated
 // again as CACHE_BLOCK_SIZE in the DUT yaml, cache_block_size_exp in
 // sail.json and the riscv,cbo*-block-size properties in the device tree.
@@ -481,15 +482,15 @@ constexpr u64 ENVCFG_FIOM = 1ull << 0;
 // the mode that owns the register. Zicbom's CBIE says what CBO.INVAL does:
 // trap (0b00), flush (0b01) or invalidate (0b11); 0b10 is reserved and is
 // written as 0b00, as sail's xenvcfg_cbie ClearPermissions setting does.
-// CBCFE enables CBO.CLEAN and CBO.FLUSH.
+// CBCFE enables CBO.CLEAN and CBO.FLUSH, and Zicboz's CBZE CBO.ZERO.
 constexpr unsigned ENVCFG_CBIE_SHIFT = 4;
 constexpr u64 ENVCFG_CBIE_MASK = 3ull << ENVCFG_CBIE_SHIFT;
 constexpr u64 ENVCFG_CBIE_ILLEGAL = 0b00;
 constexpr u64 ENVCFG_CBIE_RESERVED = 0b10;
 constexpr u64 ENVCFG_CBCFE = 1ull << 6;
-// Zicboz is not here, so CBZE is read-only zero.
 constexpr u64 ENVCFG_CBZE = 1ull << 7;
-constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE;
+constexpr u64 ENVCFG_SENVCFG_WRITABLE =
+    ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_SENVCFG_WRITABLE;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
@@ -677,7 +678,10 @@ struct Memory {
     // lands in the region the previous one did -- a platform's RAM is one
     // region -- so that one is checked first.
     const MemRegion *findRegion(u64 addr, u64 len) const;
-    // Whether [addr, addr + len) lies inside one RAM region or one device
+    // Whether every byte of [addr, addr + len) is RAM, though perhaps spread
+    // over regions that abut: an ELF's segments and the RAM around them.
+    bool inRam(u64 addr, u64 len) const;
+    // Whether [addr, addr + len) is all RAM or lies inside one device
     // window: the PMA check a cache-block operation makes without touching
     // what is there.
     bool mapped(u64 addr, u64 len) const;
@@ -1003,6 +1007,8 @@ struct Hart {
     // nothing else, since there is no cache to act on.
     void cacheBlockManage(u64 vaddr);
     bool cboEnabled(u64 field) const;
+    // Zicboz's CBO.ZERO: a store of zeros to the whole block at rs1.
+    void cacheBlockZero(u64 vaddr);
     u32 fetchInstr(u64 vaddr);
 
     // The F extension's view of its state. Every F instruction first checks

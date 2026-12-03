@@ -190,8 +190,7 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   zero immediate are illegal. MISC-MEM decodes FENCE (with PAUSE and the
   NTL hints) and FENCE.I as no-ops -- one hart, no caches -- and the CBO.*
   at funct3 010 (rd must be x0), and traps on every other funct3 and on
-  CBO immediates it does not implement; Zicboz's CBZE in
-  `menvcfg`/`senvcfg` is read-only zero to match. `Hart::store`
+  the reserved CBO immediates. `Hart::store`
   translates both pages of a page-crossing store before writing either, and
   LR takes its reservation only once the load has succeeded.
 - `src/softfp.{h,cpp}` — IEEE 754 arithmetic in integers for F and D,
@@ -377,13 +376,24 @@ here, only 0b00 matters. `Hart::cacheBlockManage` then checks the 64-byte
 block around rs1 the way sail does: translated with the load check (W
 implies R in Sv39, so "a load or a store could go there" is a load's
 check, MXR included; A must be set, D is never read), then the whole block
-must be in one RAM region or device window (`Memory::mapped`, which does
+must be RAM or inside one device window (`Memory::mapped`, which does
 not touch the device). Every fault becomes the store-flavored cause and
 names rs1, not the block's base. The arch groups are `Zicbom`, the three
 `ExceptionsZicbo*` and `SvZicbo` (sv39 tests only apply); the DUT yaml
 also needs `FORCE_UPGRADE_CBO_INVAL_TO_FLUSH`, false to match sail.
 `tests/zicbom.cpp` covers the gates, MPRV, the page and PMA checks, and
 fault reporting.
+
+Zicboz's CBO.ZERO is gated the same way by CBZE and is a store of 64 zero
+bytes to the block around rs1 (`Hart::cacheBlockZero`): one translation
+with the store check (W and D needed, faults already a store's), then the
+block must be RAM (`Memory::inRam`, which lets it span abutting regions,
+as a test's ELF segments and the RAM around them do). `sail.json` gives
+only main memory `supports_cbo_zero`, so a device window is a store access fault and the
+device is never written. Faults name rs1. riscv-tests'
+`rv64mzicbo-p-zero` runs it too. `tests/zicboz.cpp` covers the gate, that
+exactly the block changes, that a fault changes nothing, and the page and
+PMA checks.
 
 Zicbop needs no decoding of its own: its prefetches are ORIs to x0, which
 already do nothing, and the spec forbids a prefetch from faulting, so it
@@ -426,7 +436,7 @@ Full Zfh is absent, so riscv-tests' rv64uzfh fails except `ldst` and
 reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
-Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbom, Zicbop, Zimop,
+Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,

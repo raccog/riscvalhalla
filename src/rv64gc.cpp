@@ -108,8 +108,19 @@ u32 Memory::fetch(u64 pc) const {
     throw Exception(EXCEPTION_INSTR_ACCESS, pc);
 }
 
+bool Memory::inRam(u64 addr, u64 len) const {
+    while (len) {
+        const MemRegion *region = findRegion(addr, 1);
+        if (!region) return false;
+        const u64 span = std::min(len, region->base + region->size - addr);
+        addr += span;
+        len -= span;
+    }
+    return true;
+}
+
 bool Memory::mapped(u64 addr, u64 len) const {
-    if (findRegion(addr, len)) return true;
+    if (inRam(addr, len)) return true;
     for (const auto &mapping : devices) {
         if (mapping.contains(addr, len)) return true;
     }
@@ -2164,9 +2175,7 @@ u64 Hart::execute() {
         // and instruction fetch always sees the latest store, so FENCE (with
         // its PAUSE and NTL hints) and FENCE.I have nothing to do. Their
         // unused fields are left for future finer-grained fences, which the
-        // spec has base implementations ignore. Everything else here traps,
-        // Zicboz's CBO.ZERO among it: one that ran as a NOP would leave
-        // memory unzeroed.
+        // spec has base implementations ignore. Everything else here traps.
         switch (instr.funct3()) {
         case FUNCT3_FENCE:
         case FUNCT3_FENCE_I:
@@ -2184,6 +2193,10 @@ u64 Hart::execute() {
                 // without a cache are the same nothing; 0b00 alone matters.
                 if (!cboEnabled(ENVCFG_CBIE_MASK)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                 cacheBlockManage(rs1);
+                break;
+            case FUNCT12_CBO_ZERO:
+                if (!cboEnabled(ENVCFG_CBZE)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                cacheBlockZero(rs1);
                 break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -2779,8 +2792,8 @@ void Hart::cacheBlockManage(u64 vaddr) {
     // A block may be cleaned, flushed or invalidated wherever a load or a
     // store may go. In Sv39 W implies R, so that is the load check (MXR
     // included); A must be set, D is never looked at, and the whole block
-    // must be in one region. Every fault is reported as a store's, at rs1
-    // rather than the block's base, as sail does.
+    // must be RAM or in one device window. Every fault is reported as a
+    // store's, at rs1 rather than the block's base, as sail does.
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
     try {
         if (!memory.mapped(translate(block, Access::Load), CACHE_BLOCK_SIZE))
@@ -2790,6 +2803,31 @@ void Hart::cacheBlockManage(u64 vaddr) {
         if (code == EXCEPTION_LOAD_PAGE) code = EXCEPTION_STORE_PAGE;
         if (code == EXCEPTION_LOAD_ACCESS) code = EXCEPTION_STORE_ACCESS;
         throw Exception(code, vaddr);
+    }
+}
+
+void Hart::cacheBlockZero(u64 vaddr) {
+    // One translation covers the block, which cannot cross a page: it is a
+    // store's, so W and D are needed and faults are a store's already. Only
+    // main memory supports CBO.ZERO (sail.json's supports_cbo_zero), so a
+    // device window is an access fault, not 64 bytes of writes with side
+    // effects. Faults name rs1, as in sail.
+    const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
+    try {
+        const u64 phys = translate(block, Access::Store);
+        if (!memory.inRam(phys, CACHE_BLOCK_SIZE))
+            throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
+        // A doubleword can straddle two abutting regions, which takes it a
+        // byte at a time.
+        for (u64 at = phys; at < phys + CACHE_BLOCK_SIZE; at += 8) {
+            if (memory.findRegion(at, 8)) {
+                memory.write(at, 8, 0, Access::Store);
+            } else {
+                for (u64 i = 0; i < 8; ++i) memory.write(at + i, 1, 0, Access::Store);
+            }
+        }
+    } catch (const Exception &e) {
+        throw Exception(e.code, vaddr);
     }
 }
 
