@@ -26,12 +26,13 @@ void Clint::setStepsPerTick(u64 steps) {
     requestTick();
 }
 
-u64 Clint::stepsUntilTimer() const {
+u64 Clint::stepsUntil(u64 target) const {
     const u64 current = mtime();
-    if (current >= mtimecmp) return 0;
+    if (current >= target) return 0;
     // The next tick lands after rate - (steps counted toward it) steps, and
-    // each after it `rate` later; MTIP rises on the (mtimecmp - mtime)th.
-    const u64 ticks = mtimecmp - current;
+    // each after it `rate` later; mtime reaches target on the
+    // (target - mtime)th.
+    const u64 ticks = target - current;
     const u64 first = rate - (now() - baseStep + phase) % rate;
     if (ticks - 1 > (UINT64_MAX - first) / rate) return UINT64_MAX;
     return first + (ticks - 1) * rate;

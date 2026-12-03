@@ -390,6 +390,8 @@ constexpr unsigned SEPC = 0x141;
 constexpr unsigned SCAUSE = 0x142;
 constexpr unsigned STVAL = 0x143;
 constexpr unsigned SIP = 0x144;
+// Supervisor Timer Compare (Sstc)
+constexpr unsigned STIMECMP = 0x14d;
 constexpr unsigned SCOUNTOVF = 0xda0;
 // Supervisor Indirect
 constexpr unsigned SISELECT = 0x150;
@@ -456,6 +458,8 @@ constexpr unsigned MIDELEG = 0x303;
 constexpr unsigned MIE = 0x304;
 constexpr unsigned MTVEC = 0x305;
 constexpr unsigned MCOUNTEREN = 0x306;
+// mcounteren.TM gates the time CSR below M and, with Sstc, stimecmp in S-mode.
+constexpr u64 MCOUNTEREN_TM = 1ull << 1;
 // Machine Trap Handling
 constexpr unsigned MSCRATCH = 0x340;
 constexpr unsigned MEPC = 0x341;
@@ -470,6 +474,11 @@ constexpr u64 MIP_MTIP = 1ull << 7;
 // The external interrupt bits a PLIC drives. MEIP is read-only, like the two
 // above. SEIP is not: see Csrs::seipLine.
 constexpr u64 MIP_SSIP = 1ull << 1;
+// STIP has two lives. With menvcfg.STCE clear it is a plain bit M-mode
+// software writes (how an SBI forwards its own timer to S-mode); with STCE
+// set it is Sstc's comparison time >= stimecmp, and writes cannot reach it.
+// See Csrs::mip.
+constexpr u64 MIP_STIP = 1ull << 5;
 constexpr u64 MIP_SEIP = 1ull << 9;
 constexpr u64 MIP_MEIP = 1ull << 11;
 constexpr unsigned MTINST = 0x34a;
@@ -484,6 +493,8 @@ constexpr unsigned MIREG5 = 0x355;
 constexpr unsigned MIREG6 = 0x356;
 // Machine Configuration
 constexpr unsigned MENVCFG = 0x30a;
+// STimecmp Enable: lets S-mode reach stimecmp and makes it drive mip.STIP.
+constexpr u64 MENVCFG_STCE = 1ull << 63;
 constexpr unsigned MSECCFG = 0x747;
 // Machine Memory Protection
 constexpr unsigned PMPCFG0 = 0x3a0;
@@ -873,8 +884,23 @@ public:
     // in tickCounters.
     const TimeSource *timeSource = nullptr;
 
-    // mip as interrupt selection sees it.
-    u64 mip() const { return regs[MIP] | (seipLine ? MIP_SEIP : 0); }
+    // The time CSR's value: the time source's when there is one, otherwise
+    // the count tickCounters keeps.
+    u64 time() const { return timeSource ? timeSource->time() : regs[TIME]; }
+
+    // mip as interrupt selection sees it. While menvcfg.STCE is set, STIP is
+    // Sstc's comparison, worked out live rather than stored: time moves on
+    // every step without anyone telling the CSR file, and the spec only asks
+    // that a change reach STIP eventually, which live is the strongest form
+    // of. The stored bit is left alone meanwhile; see write() for what it
+    // becomes when STCE clears.
+    u64 mip() const {
+        u64 value = regs[MIP] | (seipLine ? MIP_SEIP : 0);
+        if (regs[MENVCFG] & MENVCFG_STCE) {
+            value = (value & ~MIP_STIP) | (time() >= regs[STIMECMP] ? MIP_STIP : 0);
+        }
+        return value;
+    }
 
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);

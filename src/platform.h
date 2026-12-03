@@ -98,7 +98,8 @@ struct Platform {
     //
     // While the hart waits in WFI, run() does not step through the wait one
     // step at a time: it skips straight to the step before the CLINT's next
-    // timer interrupt, if the hart has that interrupt enabled, but never
+    // timer interrupt (or Sstc's, once time reaches stimecmp), if the hart
+    // has that interrupt enabled, but never
     // past the next poll or `maxSteps`. Skipped steps count as steps, so an
     // idle guest's clock still moves at one tick per stepsPerTick steps.
     RunResult run(u64 maxSteps = 0, const std::function<bool()> &poll = nullptr,

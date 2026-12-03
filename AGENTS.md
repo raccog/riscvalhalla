@@ -129,6 +129,22 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   zero. `Hart::idle(n)` lets n waiting steps pass at once: `stepCount`,
   `mcycle` and `time` move on as though stepped, and devices that keep time
   read it off `stepCount`.
+- Sstc: `stimecmp` is a plain CSR, and nothing ticks it. While
+  `menvcfg.STCE` is set, `Csrs::mip()` works STIP out live as
+  `time() >= stimecmp` (unsigned), ignoring the stored bit, so writes through
+  `mip` cannot move it; with STCE clear, STIP is the M-writable bit it always
+  was (an SBI forwarding its timer). Clearing STCE latches the last
+  comparison into the stored bit, as sail's per-tick update leaves it. Below
+  M, `stimecmp` needs both `mcounteren.TM` and STCE, which is why TM is now
+  the one writable `mcounteren` bit (`mcounteren_writable_bits` 0x2 in
+  `sail.json`); CY and IR stay read-only zero. `Platform::run`'s idle skip
+  stops at stimecmp too (`Clint::stepsUntil`). There is no H, so no
+  `vstimecmp` and no `henvcfg`. With `sstc` in the device tree, OpenSBI sets
+  STCE and TM and Linux programs `stimecmp` itself; the boot runs as fast as
+  before. `InterruptsSstc` spends about 660K steps in countdowns that wait
+  for timers that rightly never fire, which is what set the arch-test step
+  budget. `tests/sstc.cpp` covers the access rules, the STCE hand-over and
+  the no-CLINT time source.
 - `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
   Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
   rather than writing bare bit patterns.
@@ -363,7 +379,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
-Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
+Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade, Svinval and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
@@ -376,9 +392,9 @@ as extension support:
   masks (`scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg` windows).
   Holding the register is not implementing Sscofpmf or Ssstateen: the gating
   bits those need are masked off in `menvcfg` (no PBMTE or ADUE) and in `mie`
-  (no LCOFI). `stimecmp` used to be held this way too, until the ZawrsS tests
-  caught it: with Sstc unimplemented the CSR must not exist at all, and
-  holding it swallowed an illegal-instruction trap sail took.
+  (no LCOFI). `stimecmp` was once held this way too, before Sstc, until the
+  ZawrsS tests caught it: a CSR for an absent extension must not exist at
+  all, and holding it swallowed an illegal-instruction trap sail took.
 
 ## Git
 

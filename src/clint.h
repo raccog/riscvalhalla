@@ -41,7 +41,9 @@ struct Clint : Device, TimeSource {
     // How many steps from now the step falls whose tick brings mtime up to
     // mtimecmp and raises MTIP: 1 means the next one. Zero when MTIP is
     // already due, and UINT64_MAX when mtimecmp is out of reach.
-    u64 stepsUntilTimer() const;
+    u64 stepsUntilTimer() const { return stepsUntil(mtimecmp); }
+    // The same for any compare value, such as Sstc's stimecmp.
+    u64 stepsUntil(u64 target) const;
 
     bool read(u64 offset, u64 len, u64 &value) override;
     bool write(u64 offset, u64 len, u64 value) override;

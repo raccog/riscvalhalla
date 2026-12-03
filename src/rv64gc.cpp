@@ -503,6 +503,9 @@ Csrs::Csrs() {
     // the interrupt controller (and by M-mode through mip); a write through
     // sip must not reach them.
     implement({0, 0x2, 0x222, SIP, MIP});
+    // Sstc. stimecmp has no architectural reset value; all ones keeps STIP
+    // low until software arms it, whenever STCE is turned on.
+    implement({~0ull, ~0ull, ~0ull, STIMECMP});
     implement({0, 0, ~0ull, SCOUNTOVF});
     // Supervisor Indirect
     implement({0, ~0ull, ~0ull, SISELECT});
@@ -556,8 +559,11 @@ Csrs::Csrs() {
     // Likewise mie covers both the M and S interrupt-enable bits.
     implement({0, 0xaaa, 0xaaa, MIE});
     implement({0, ~0ull, ~0ull, MTVEC});
-    // sail.json's mcounteren_writable_bits is 0: hardwired read-only zero.
-    implement({0, 0, 0xffffffff, MCOUNTEREN});
+    // Only TM is writable (sail.json's mcounteren_writable_bits is 0x2): Sstc
+    // makes it the gate on S-mode's stimecmp, and an SBI that finds it
+    // writable lets S-mode read time directly instead of trapping to have
+    // rdtime emulated. CY and IR stay read-only zero.
+    implement({0, MCOUNTEREN_TM, 0xffffffff, MCOUNTEREN});
     // Machine Trap Handling
     implement({0, ~0ull, ~0ull, MSCRATCH});
     // C extension enabled, so IALIGN=16.
@@ -576,7 +582,7 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MIREG5});
     implement({0, ~0ull, ~0ull, MIREG6});
     // Machine Configuration
-    implement({0, 0xf1, 0xf1, MENVCFG});                    // FIOM, CBIE, CBCFE, CBZE
+    implement({0, MENVCFG_STCE | 0xf1, MENVCFG_STCE | 0xf1, MENVCFG}); // STCE, FIOM, CBIE, CBCFE, CBZE
     implement({0, 0x707, 0x707, MSECCFG});                  // MML, MMWP, RLB, USEED, SSEED, MLPE
     // Machine Memory Protection
     // One PMP entry is configured, so only the low byte of pmpcfg0 is live;
@@ -648,6 +654,12 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    // Below M, stimecmp needs both mcounteren.TM and menvcfg.STCE. Without
+    // H there is no virtual-instruction case, so either missing is illegal.
+    if (addr == STIMECMP && privilege < PRIV_M
+            && (!(regs[MCOUNTEREN] & MCOUNTEREN_TM) || !(regs[MENVCFG] & MENVCFG_STCE))) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
     // Throw exception for accessing debug registers
     if ((addr & 0xff0) == 0x7b0) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
@@ -665,7 +677,7 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
     u64 reg = (addr == MIP && withSeipLine) ? mip()
-            : (addr == TIME && timeSource) ? timeSource->time()
+            : addr == TIME ? time()
             : regs[addr];
     u64 val = entry.shift ? reg >> *entry.shift : reg;
     return val & entry.readMask;
@@ -682,6 +694,12 @@ void Csrs::write(unsigned addr, u64 value) {
     }
     // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
     if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
+    // Below M, stimecmp needs both mcounteren.TM and menvcfg.STCE. Without
+    // H there is no virtual-instruction case, so either missing is illegal.
+    if (addr == STIMECMP && privilege < PRIV_M
+            && (!(regs[MCOUNTEREN] & MCOUNTEREN_TM) || !(regs[MENVCFG] & MENVCFG_STCE))) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // Throw exception for accessing debug registers
@@ -701,6 +719,11 @@ void Csrs::write(unsigned addr, u64 value) {
     const CsrEntry &entry = table[addr];
     addr = entry.alias ? *entry.alias : addr;
     u64 old = regs[addr];
+    // Clearing STCE hands STIP back to software, holding the value Sstc last
+    // gave it (as sail's per-tick update leaves it). Software that wants it
+    // low clears it through mip, as the arch tests' cleanup does.
+    const bool stipLatch = addr == MENVCFG && (old & MENVCFG_STCE);
+    const bool stipNow = stipLatch && (mip() & MIP_STIP);
     // A legalizer sees the raw written value and the register it is replacing,
     // so a WARL field whose illegal values reject the whole write can return
     // `old` unchanged. The write mask still applies to whatever it returns.
@@ -715,6 +738,9 @@ void Csrs::write(unsigned addr, u64 value) {
     u64 mask = entry.writeMask << shift;
     regs[addr] = ((value << shift) & mask) | (old & ~mask);
     if (addr == MINSTRET) instretWritten = true;
+    if (stipLatch && !(regs[MENVCFG] & MENVCFG_STCE)) {
+        regs[MIP] = (regs[MIP] & ~MIP_STIP) | (stipNow ? MIP_STIP : 0);
+    }
     // A write to any view of fcsr modifies FP state, which makes it Dirty
     // whether or not the value changed.
     if (addr == FCSR) regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;

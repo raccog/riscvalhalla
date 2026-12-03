@@ -219,6 +219,26 @@ static void idleSkipsToTheTimer() {
     CHECK(stuckSkipped > 990000);
 }
 
+// The same skip honors Sstc: with only STIE enabled and STCE set, the wait
+// ends on the step time reaches stimecmp, not at the next poll.
+static void idleSkipsToStimecmp() {
+    const std::vector<u8> fw = program({
+        WFI,
+        lui(T0, PLATFORM_TEST_BASE >> 12),
+        lui(T1, 5), addi(T1, T1, 0x555), sw(T1, T0),
+        SPIN,
+    });
+    Platform platform;
+    platform.loadBytes(PLATFORM_RAM_BASE, fw);
+    platform.boot(PLATFORM_RAM_BASE, 0);
+    platform.hart.csrs.regs[MENVCFG] = MENVCFG_STCE;
+    platform.hart.csrs.regs[STIMECMP] = 1000;
+    platform.hart.csrs.regs[MIE] = MIP_STIP;
+    const auto result = platform.run(1000000, [] { return true; }, 1 << 20);
+    CHECK(result.stop == Platform::Stop::Pass);
+    CHECK(result.steps == 1003);
+}
+
 static void placement() {
     Platform platform;
     const std::vector<u8> image = {1, 2, 3, 4, 5};
@@ -280,6 +300,7 @@ int main() {
     stoppingWithoutTheGuest();
     interruptDrivenEcho();
     idleSkipsToTheTimer();
+    idleSkipsToStimecmp();
     placement();
     refusals();
     for (const auto &entry : fs::directory_iterator(fs::temp_directory_path())) {

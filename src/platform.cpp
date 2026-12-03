@@ -144,12 +144,17 @@ Platform::RunResult Platform::run(u64 maxSteps, const std::function<bool()> &pol
     u64 untilPoll = pollSteps;
     while (maxSteps == 0 || result.steps < maxSteps) {
         if (hart.waiting) {
-            // Skip to the step before the one that raises MTIP, so that step
-            // runs for real and wakes the hart. A disabled timer cannot wake
-            // it, so then only the next poll -- the next chance for input --
-            // or the step limit bounds the skip. One real step always
-            // follows, which is where any other wake-up gets noticed.
-            u64 skip = (hart.csrs.regs[MIE] & MIP_MTIP) ? clint->stepsUntilTimer() : UINT64_MAX;
+            // Skip to the step before the one that raises MTIP (or STIP),
+            // so that step runs for real and wakes the hart. A disabled
+            // timer cannot wake it, so then only the next poll -- the next
+            // chance for input -- or the step limit bounds the skip. One
+            // real step always follows, which is where any other wake-up
+            // gets noticed.
+            const Csrs &csrs = hart.csrs;
+            u64 skip = (csrs.regs[MIE] & MIP_MTIP) ? clint->stepsUntilTimer() : UINT64_MAX;
+            // Sstc's timer wakes it too, once time reaches stimecmp.
+            if ((csrs.regs[MIE] & MIP_STIP) && (csrs.regs[MENVCFG] & MENVCFG_STCE))
+                skip = std::min(skip, clint->stepsUntil(csrs.regs[STIMECMP]));
             skip = skip ? skip - 1 : 0;
             skip = std::min(skip, untilPoll - 1);
             if (maxSteps) skip = std::min(skip, maxSteps - result.steps - 1);

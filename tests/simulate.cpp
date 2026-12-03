@@ -57,8 +57,12 @@ constexpr const char *DEFAULT_ARCH_DIR =
 // spare.
 constexpr u64 DEFAULT_MAX_STEPS = 50000;
 // An arch test walks a long table of operand pairs, so it needs a budget an
-// order of magnitude past what a riscv-test wants.
-constexpr u64 DEFAULT_ARCH_MAX_STEPS = 200000;
+// order of magnitude past what a riscv-test wants -- and the interrupt tests
+// need far more. InterruptsSstc waits out RVTEST_IDLE_FOR_TIMER_INTERRUPT's
+// 10000-iteration countdown (RVMODEL_TIMER_INT_SOON_DELAY ticks at
+// RVMODEL_MAX_CYCLES_PER_TIMER_TICK steps each) in every case where the timer
+// rightly never fires, about 660000 steps in all.
+constexpr u64 DEFAULT_ARCH_MAX_STEPS = 2000000;
 constexpr u64 TOHOST_PASS = 1;
 
 // The .sig.elf build (riscv-arch-test/tests/env/sail_macros.h, which overrides
@@ -81,7 +85,8 @@ constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
-    "ZawrsS", "ZawrsSm", "ZawrsU", "ExceptionsF", "SmF", "UF", "ZicsrF", "ExceptionsZc"};
+    "ZawrsS", "ZawrsSm", "ZawrsU", "ExceptionsF", "SmF", "UF", "ZicsrF", "ExceptionsZc",
+    "InterruptsSstc"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64gc/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a
