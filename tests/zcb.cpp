@@ -1,7 +1,9 @@
 // Directed tests for Zcb, covering what its arch tests do not: the reserved
 // encodings beside it, the sign/zero split that bit 6 makes between C.LH and
 // C.LHU, the reversed offset bits of C.LBU/C.SB, and the 16-bit tval a
-// faulting Zcb instruction reports.
+// faulting Zcb instruction reports. C.EBREAK is checked here too: it is Zca's,
+// but it is the one compressed trap that reports a pc rather than the
+// instruction, and nothing else here sets up a bare hart to step.
 
 #include "rv64gc.h"
 
@@ -186,12 +188,24 @@ static void faults() {
                                | (cr(8) << 2) | QUADRANT1), 8, 0xf0) == 0xf0);
 }
 
+static void breakpoint() {
+    // C.EBREAK traps exactly as EBREAK does, tval and epc both naming the
+    // 16-bit instruction's own pc.
+    Hart hart;
+    setUp(hart, 0x9002);
+    hart.step();
+    CHECK(hart.trapped && hart.lastTrap.code == EXCEPTION_BREAKPOINT
+          && hart.lastTrap.val == RAM_BASE && hart.csrs.regs[MEPC] == RAM_BASE
+          && hart.pc == TRAP_VECTOR);
+}
+
 int main() {
     unaries();
     mul();
     loads();
     stores();
     faults();
+    breakpoint();
     if (failures) {
         std::fprintf(stderr, "zcb: %d check(s) failed\n", failures);
         return 1;

@@ -303,7 +303,11 @@ an extension, update all five in the same change:
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ARCH_UNPRIV_GROUPS` / `ARCH_PRIV_GROUPS` in `tests/simulate.cpp` — these
    name arch-test *directories*, not extensions, which is why `Sv` and
-   `ExceptionsSv` sit beside names like `Zba`
+   `ExceptionsSv` sit beside names like `Zba`. An extension's `Exceptions*`
+   tests (`ExceptionsZc` for Zca, `ExceptionsF`, `ExceptionsSv`) only run if
+   their name is in both this list and `ARCH_TEST_EXTENSIONS`; claiming the
+   extension alone leaves its traps untested, which is how C.EBREAK went
+   unimplemented
 4. The extension's `"supported"` flag in `config/riscvalhalla-rv64gc/sail.json`
    -- this is what sail is told when it generates the golden signatures, so
    leaving it `false` makes sail treat the extension's encodings as reserved

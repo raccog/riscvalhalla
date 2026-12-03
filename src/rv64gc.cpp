@@ -1050,7 +1050,7 @@ u64 Hart::execute() {
                         regs[1] = pc + 2;
                         next_pc = target;
                     } else {
-                        // TODO: C.EBREAK
+                        throw Exception(EXCEPTION_BREAKPOINT, pc);  // C.EBREAK
                     }
                 }
                 break;
