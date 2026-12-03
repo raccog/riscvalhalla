@@ -13,9 +13,12 @@
 // Operands and results travel as raw encodings in a u64: a single in the low
 // 32 bits (any upper bits are ignored on the way in, and zero on the way out),
 // a double in all 64. NaN-boxing is the register file's business, not this.
+//
+// H (binary16) is here for Zfhmin, which has no half-precision arithmetic:
+// only `convert` accepts it, and every other entry point takes S or D alone.
 namespace softfp {
 
-enum class Fmt { S, D };
+enum class Fmt { S, D, H };
 
 // Numbered as frm and an instruction's rm field number them. 5 and 6 are
 // reserved, and DYN means "use frm"; resolving either is the caller's job.
@@ -34,6 +37,7 @@ constexpr unsigned FLAG_DZ = 1 << 3;
 constexpr unsigned FLAG_NV = 1 << 4;
 
 // The one NaN any arithmetic F or D instruction produces in each format.
+constexpr u16 F16_CANONICAL_NAN = 0x7e00;
 constexpr u32 F32_CANONICAL_NAN = 0x7fc00000;
 constexpr u64 F64_CANONICAL_NAN = 0x7ff8000000000000ull;
 
@@ -75,7 +79,8 @@ u64 roundToIntegral(Fmt fmt, u64 a, unsigned rm, bool inexact, unsigned &flags);
 u64 toInt32Modular(u64 a, unsigned &flags);
 // Zfa's FLI: entry `index` (0-31) of the constant table, in fmt.
 u64 fliConstant(Fmt fmt, unsigned index);
-// Between formats: FCVT.S.D rounds, FCVT.D.S is exact.
+// Between formats: a narrowing conversion (FCVT.S.D, FCVT.H.S, FCVT.H.D)
+// rounds once, straight from the source, and a widening one is exact.
 u64 convert(Fmt to, Fmt from, u64 a, unsigned rm, unsigned &flags);
 
 }  // namespace softfp

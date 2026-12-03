@@ -2142,24 +2142,40 @@ void Hart::accrueFflags(unsigned flags) {
     }
 }
 
+// A value narrower than the register is NaN-boxed: every bit above it must be
+// one, and a register that is not a valid box reads as the canonical NaN.
 u64 Hart::readFp(softfp::Fmt fmt, unsigned reg) const {
     const u64 value = fregs[reg];
-    if (fmt == softfp::Fmt::D) return value;
-    return (value >> 32) == 0xffffffff ? static_cast<u32>(value)
-                                       : softfp::F32_CANONICAL_NAN;
+    switch (fmt) {
+    case softfp::Fmt::D:
+        return value;
+    case softfp::Fmt::S:
+        return (value >> 32) == 0xffffffff ? static_cast<u32>(value)
+                                           : softfp::F32_CANONICAL_NAN;
+    case softfp::Fmt::H:
+        return (value >> 16) == 0xffffffffffffull ? static_cast<u16>(value)
+                                                  : softfp::F16_CANONICAL_NAN;
+    }
+    return value;
 }
 
 void Hart::writeFp(softfp::Fmt fmt, unsigned reg, u64 value) {
-    fregs[reg] = fmt == softfp::Fmt::D ? value : 0xffffffff00000000ull | static_cast<u32>(value);
+    switch (fmt) {
+    case softfp::Fmt::D: fregs[reg] = value; break;
+    case softfp::Fmt::S: fregs[reg] = 0xffffffff00000000ull | static_cast<u32>(value); break;
+    case softfp::Fmt::H: fregs[reg] = 0xffffffffffff0000ull | static_cast<u16>(value); break;
+    }
     markFpDirty();
 }
 
-// The format an fmt (or FCVT's source rs2) field names. H and Q are not
-// implemented, so their encodings are illegal.
+// The format an fmt (or FCVT's source rs2) field names. Q is not implemented,
+// so its encoding is illegal; H is Zfhmin's, and the decoder narrows it to the
+// few instructions Zfhmin has.
 static softfp::Fmt fpFormat(u32 field, const Instr &instr) {
     switch (field) {
     case FMT_S: return softfp::Fmt::S;
     case FMT_D: return softfp::Fmt::D;
+    case FMT_H: return softfp::Fmt::H;
     default: throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
     }
 }
@@ -2187,6 +2203,9 @@ void Hart::executeFp(const Instr &instr) {
     switch (instr.opcode()) {
     case OPCODE_LOAD_FP:
         switch (instr.funct3()) {
+        case FUNCT3_FLH:
+            writeFp(Fmt::H, instr.rd(), load(rs1 + instr.immI(), 2));
+            return;
         case FUNCT3_FLW:
             writeFp(Fmt::S, instr.rd(), load(rs1 + instr.immI(), 4));
             return;
@@ -2197,9 +2216,12 @@ void Hart::executeFp(const Instr &instr) {
             throw illegal();
         }
     case OPCODE_STORE_FP:
-        // A store writes the register's bits as they are: FSW the low half,
-        // boxed or not.
+        // A store writes the register's bits as they are: FSW the low half
+        // and FSH the low quarter, boxed or not.
         switch (instr.funct3()) {
+        case FUNCT3_FSH:
+            store(rs1 + instr.immS(), 2, fregs[instr.rs2()] & 0xffff);
+            return;
         case FUNCT3_FSW:
             store(rs1 + instr.immS(), 4, fregs[instr.rs2()] & 0xffffffff);
             return;
@@ -2214,6 +2236,7 @@ void Hart::executeFp(const Instr &instr) {
     case OPCODE_NMSUB:
     case OPCODE_NMADD: {
         const Fmt fmt = fpFormat(instr.fmt(), instr);
+        if (fmt == Fmt::H) throw illegal();  // Zfh's, not Zfhmin's
         const unsigned rm = roundingMode(instr);
         const bool negProduct = instr.opcode() == OPCODE_NMSUB || instr.opcode() == OPCODE_NMADD;
         const bool negAddend = instr.opcode() == OPCODE_MSUB || instr.opcode() == OPCODE_NMADD;
@@ -2231,6 +2254,10 @@ void Hart::executeFp(const Instr &instr) {
     // OP-FP. fmt names the operands' format, except for the conversions out
     // of an integer (and FMV into an f register), where it names the result's.
     const Fmt fmt = fpFormat(instr.fmt(), instr);
+    if (fmt == Fmt::H) {
+        executeZfhmin(instr);
+        return;
+    }
     const u64 a = readFp(fmt, instr.rs1());
     const u64 b = readFp(fmt, instr.rs2());
     const u64 signBit = fmt == Fmt::S ? 1ull << 31 : 1ull << 63;
@@ -2295,8 +2322,9 @@ void Hart::executeFp(const Instr &instr) {
             writeFp(fmt, instr.rd(), result);
             return;
         }
-        // FCVT.S.D and FCVT.D.S: rs2 holds the source format, which has to be
-        // the other one -- converting a format to itself is not an instruction.
+        // FCVT.S.D, FCVT.D.S, FCVT.S.H and FCVT.D.H: rs2 holds the source
+        // format, which has to be another one -- converting a format to itself
+        // is not an instruction. Widening is exact, but rm must still be legal.
         const Fmt from = fpFormat(instr.rs2(), instr);
         if (from == fmt) throw illegal();
         const unsigned rm = roundingMode(instr);
@@ -2370,6 +2398,41 @@ void Hart::executeFp(const Instr &instr) {
         }
         if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_FP_X) throw illegal();
         writeFp(fmt, instr.rd(), rs1);
+        return;
+    default:
+        throw illegal();
+    }
+}
+
+// OP-FP with fmt = H. Zfhmin is only the moves and the conversions to and
+// from S and D; everything else with fmt = H belongs to Zfh, which is absent.
+// That includes Zfa's half-precision forms: FLI.H needs Zfh or Zvfh, and
+// FMINM/FMAXM/FROUND/FROUNDNX/FLEQ/FLTQ.H need Zfh, so with Zfhmin alone they
+// stay illegal.
+void Hart::executeZfhmin(const Instr &instr) {
+    using softfp::Fmt;
+    const auto illegal = [&] { return Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw); };
+    switch (instr.funct5()) {
+    case FUNCT5_FCVT_FP: {
+        // FCVT.H.S and FCVT.H.D, which round once from the source.
+        if (instr.rs2() != FMT_S && instr.rs2() != FMT_D) throw illegal();
+        const Fmt from = instr.rs2() == FMT_S ? Fmt::S : Fmt::D;
+        const unsigned rm = roundingMode(instr);
+        unsigned flags = 0;
+        const u64 result = softfp::convert(Fmt::H, from, readFp(from, instr.rs1()), rm, flags);
+        accrueFflags(flags);
+        writeFp(Fmt::H, instr.rd(), result);
+        return;
+    }
+    case FUNCT5_FMV_X_FCLASS:
+        // FMV.X.H, like FMV.X.W, moves the raw bits with no unboxing. FCLASS.H
+        // is Zfh's.
+        if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_X) throw illegal();
+        regs[instr.rd()] = sext<16>(fregs[instr.rs1()] & 0xffff);
+        return;
+    case FUNCT5_FMV_FP_X:
+        if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_FP_X) throw illegal();
+        writeFp(Fmt::H, instr.rd(), regs[instr.rs1()]);
         return;
     default:
         throw illegal();

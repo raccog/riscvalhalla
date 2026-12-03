@@ -193,16 +193,19 @@ constexpr u32 FUNCT3_BGEU = 0b111;
 constexpr u32 FUNCT3_CZERO_EQZ = 0b101;
 constexpr u32 FUNCT3_CZERO_NEZ = 0b111;
 
-// F and D. LOAD-FP/STORE-FP pick the width with funct3; the R4-type fused ops
-// and OP-FP pick the format with the two bits at 26:25 (funct7's low bits),
-// leaving the operation in funct5. H and Q are not implemented, so only S
-// and D decode.
+// F, D and Zfhmin. LOAD-FP/STORE-FP pick the width with funct3; the R4-type
+// fused ops and OP-FP pick the format with the two bits at 26:25 (funct7's
+// low bits), leaving the operation in funct5. S and D decode everywhere; H
+// only for Zfhmin's loads, stores, moves and conversions; Q not at all.
+constexpr u32 FUNCT3_FLH = 0b001;
 constexpr u32 FUNCT3_FLW = 0b010;
 constexpr u32 FUNCT3_FLD = 0b011;
+constexpr u32 FUNCT3_FSH = 0b001;
 constexpr u32 FUNCT3_FSW = 0b010;
 constexpr u32 FUNCT3_FSD = 0b011;
 constexpr u32 FMT_S = 0b00;
 constexpr u32 FMT_D = 0b01;
+constexpr u32 FMT_H = 0b10;
 
 // OP-FP's funct5. Those that round take their rounding mode from funct3; the
 // rest use funct3 to choose among themselves. FCVT_FP converts between
@@ -955,13 +958,15 @@ struct Hart {
     unsigned roundingMode(const Instr &instr) const;
     void markFpDirty();
     void accrueFflags(unsigned flags);
-    // An f register as an operand of the given format: unboxed for S. A
-    // write boxes an S result and marks the state Dirty.
+    // An f register as an operand of the given format: unboxed for S and H.
+    // A write boxes an S or H result and marks the state Dirty.
     u64 readFp(softfp::Fmt fmt, unsigned reg) const;
     void writeFp(softfp::Fmt fmt, unsigned reg, u64 value);
     // OP-FP, LOAD-FP, STORE-FP and the four fused ops, out of execute()'s
     // switch since they share all of the above.
     void executeFp(const Instr &instr);
+    // OP-FP with fmt = H: the part of it Zfhmin has.
+    void executeZfhmin(const Instr &instr);
 
     std::optional<u64> pendingInterrupt();
     void trapEntry(const Exception &e);

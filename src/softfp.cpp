@@ -24,8 +24,10 @@ struct Format {
     static constexpr T canonicalNaN = inf | (T(1) << (FRAC_BITS - 1));
 };
 
+using F16 = Format<u16, 5, 10>;
 using F32 = Format<u32, 8, 23>;
 using F64 = Format<u64, 11, 52>;
+static_assert(F16::canonicalNaN == F16_CANONICAL_NAN);
 static_assert(F32::canonicalNaN == F32_CANONICAL_NAN);
 static_assert(F64::canonicalNaN == F64_CANONICAL_NAN);
 
@@ -716,10 +718,23 @@ u64 fliConstant(Fmt fmt, unsigned index) {
     return convert<F64, F32>(single, RM_RNE, none);
 }
 
+template <typename To>
+static u64 convertTo(Fmt from, u64 a, unsigned rm, unsigned &flags) {
+    switch (from) {
+    case Fmt::H: return convert<To, F16>(static_cast<u16>(a), rm, flags);
+    case Fmt::S: return convert<To, F32>(static_cast<u32>(a), rm, flags);
+    case Fmt::D: return convert<To, F64>(a, rm, flags);
+    }
+    return 0;
+}
+
 u64 convert(Fmt to, Fmt from, u64 a, unsigned rm, unsigned &flags) {
-    if (to == from) return from == Fmt::S ? static_cast<u32>(a) : a;
-    if (to == Fmt::S) return convert<F32, F64>(a, rm, flags);
-    return convert<F64, F32>(static_cast<u32>(a), rm, flags);
+    switch (to) {
+    case Fmt::H: return convertTo<F16>(from, a, rm, flags);
+    case Fmt::S: return convertTo<F32>(from, a, rm, flags);
+    case Fmt::D: return convertTo<F64>(from, a, rm, flags);
+    }
+    return 0;
 }
 
 #undef SOFTFP_DISPATCH

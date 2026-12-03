@@ -164,6 +164,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   write or a change to fflags (sail's `Fflags_Dirty_Precise`).
   `tests/fpu.cpp` covers what rv64uf and rv64ud do not: RMM, tininess in
   both formats, invalid conversions, S<->D conversion, FS, boxing and Zcd.
+  `Fmt::H` (binary16) exists for Zfhmin and only `convert` takes it; the
+  other entry points' dispatch knows S and D alone, so passing H to them
+  is a bug, not a feature waiting to be decoded.
 - `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
   be unconditional at the call site.
 - `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
@@ -346,7 +349,19 @@ under each mstatus.FS state once Zfa is claimed. FCVTMOD.W.D's rm field is
 part of its encoding (RTZ only), so DYN there is illegal rather than
 resolved. `tests/zfa.cpp` covers the FLI table and each instruction's flags.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, B (Zba + Zbb +
+Zfhmin is the half-precision moves, FLH/FSH and the conversions to and from S
+and D, nothing else: `executeZfhmin` takes OP-FP with fmt = H and throws on
+every other funct5, and the fused ops reject fmt = H. A half is NaN-boxed in
+48 ones, and one that is not reads as 0x7e00. FCVT.H.D rounds once, straight
+from the double -- going through a single would double-round. The Zfa .H
+forms stay illegal: FLI.H needs Zfh or Zvfh and the rest need Zfh. Its arch
+tests are `Zfhmin` and `ZfhminD`; it has no `Exceptions*` group of its own,
+but `ExceptionsF` and `ZicsrF` add half-precision cases once it is claimed.
+Full Zfh is absent, so riscv-tests' rv64uzfh fails except `ldst` and
+`recoding`. `tests/zfhmin.cpp` covers rounding, tininess, boxing and the
+reserved .H encodings.
+
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
 Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
