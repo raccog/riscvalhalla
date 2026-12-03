@@ -1283,6 +1283,12 @@ u64 Hart::execute() {
             rd = rs1 + instr.immI();
             break;
         case FUNCT3_ORI:
+            // With rd = x0 this is also Zicbop's PREFETCH.I/R/W (rs2 field 0,
+            // 1 and 3). They are hints with no architectural effect, and the
+            // spec forbids them from raising any exception -- no page, access
+            // or misaligned fault on the address they name -- so translating
+            // or touching that address here would be wrong, not just slow.
+            // The ORI's own write to x0 is already all a prefetch may do.
             rd = rs1 | instr.immI();
             break;
         case FUNCT3_XORI:

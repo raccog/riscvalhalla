@@ -76,7 +76,7 @@ constexpr u64 HTIF_TAG_MASK = 0xffff000000000000ull;
 // Keep both lists in step with ARCH_TEST_EXTENSIONS in the Makefile.
 constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond",
-    "Zimop", "Zihintntl", "Zihintpause", "Zca", "Zcmop", "F", "D", "Zcd"};
+    "Zicbop", "Zimop", "Zihintntl", "Zihintpause", "Zca", "Zcmop", "F", "D", "Zcd"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",

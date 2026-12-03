@@ -194,10 +194,42 @@ static void fetchFastPath() {
     }
 }
 
+// Zicbop prefetches are ORIs to x0, and must never fault, whatever their
+// address: unmapped, a U page S-mode may not touch, or not even canonical. A
+// prefetch must not fill the TLB either, or a later access could skip a walk
+// it needs: the unmapped page must still fault when it is actually loaded.
+static void prefetchesNeverFault() {
+    constexpr u32 OP_IMM = 0x13;
+    constexpr u32 FUNCT3_ORI_BITS = 0b110 << 12;
+    constexpr u32 A0 = 10;
+    constexpr u32 PREFETCH_I = 0, PREFETCH_R = 1, PREFETCH_W = 3;
+    const u64 targets[] = {VNONE, VDATA, 0x0000800000000000ull, VNONE + 0x7e0};
+    for (u32 kind : {PREFETCH_I, PREFETCH_R, PREFETCH_W}) {
+        for (u64 target : targets) {
+            Hart hart;
+            setUp(hart);
+            hart.csrs.regs[STVEC] = VCODE + 0x800;
+            // offset -32 (imm[11:5] = 0x7f) exercises the sign-extended
+            // offset bits a prefetch carries in place of imm[11:5].
+            const u32 prefetch = (0x7fu << 25) | (kind << 20) | (A0 << 15) |
+                                 FUNCT3_ORI_BITS | OP_IMM;
+            hart.memory.write(CODE, 4, prefetch, Access::Store);
+            hart.regs[A0] = target + 32;
+            hart.pc = VCODE;
+            hart.step();
+            CHECK(!hart.trapped && hart.pc == VCODE + 4);
+            CHECK(hart.regs[A0] == target + 32);
+            if ((target & ~0xfffull) == VNONE)
+                CHECK(fault([&] { hart.load(target, 8); }) == EXCEPTION_LOAD_PAGE);
+        }
+    }
+}
+
 int main() {
     permissionsAreLive();
     flushes();
     fetchFastPath();
+    prefetchesNeverFault();
     if (failures) {
         std::fprintf(stderr, "tlb: %d check(s) failed\n", failures);
         return 1;

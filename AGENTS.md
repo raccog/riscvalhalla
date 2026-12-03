@@ -314,14 +314,22 @@ an extension, update all five in the same change:
    `riscv,isa-extensions` list. These are what OpenSBI and Linux go by, so an
    extension missing there goes unused and one claimed wrongly gets used
 
+Zicbop needs no decoding of its own: its prefetches are ORIs to x0, which
+already do nothing, and the spec forbids a prefetch from faulting, so it
+must never be routed through `load`/`translate`. `tests/tlb.cpp` checks that
+for unmapped, forbidden and non-canonical addresses. The 64-byte block size
+it implies is stated in three places that must agree: `CACHE_BLOCK_SIZE` in
+the DUT yaml, `cache_block_size_exp` in `sail.json`, and
+`riscv,cbop-block-size` in the device tree.
+
 Zawrs is the NOP flavor (`ZAWRS_NTO_IS_NOP`, sail's `is_nop`): both WRS
 instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,
 which only fires on a stall that outlasts its time limit. Making them stall
 means flipping both config flags and adding that trap back.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, B (Zba + Zbb +
-Zbs), Zca, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zimop, Zihintntl,
-Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
+Zbs), Zca, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
+Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
