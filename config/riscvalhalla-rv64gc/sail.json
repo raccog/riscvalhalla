@@ -775,7 +775,7 @@
       "supported": false
     },
     "Svnapot": {
-      "supported": false
+      "supported": true
     },
     "Ssnpm": {
       "supported": false,

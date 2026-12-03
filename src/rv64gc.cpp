@@ -2586,9 +2586,9 @@ u64 Hart::translate(u64 vaddr, Access type) {
 
         if (!readable && !(pte & PTE_X)) {
             // Neither R nor X means this PTE points at the next level down, and
-            // D/A/U are reserved on one that does, and so is PBMT (Svpbmt
-            // leaves it for future use there, PBMTE or not).
-            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK)) {
+            // D/A/U are reserved on one that does, and so are PBMT (Svpbmt
+            // leaves it for future use there, PBMTE or not) and Svnapot's N.
+            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) {
                 throwPageFault(type, vaddr);
             }
             root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
@@ -2643,6 +2643,17 @@ u64 Hart::translate(u64 vaddr, Access type) {
         // Fault when storing and D=0
         if (type == Access::Store && (pte & PTE_D) == 0) {
             throwPageFault(type, vaddr);
+        }
+
+        // Svnapot: a NAPOT leaf exists only at level 0 and only in the 64 KiB
+        // size, whose PPN[3:0] is replaced by VPN[3:0]. Filling the TLB with
+        // that 4 KiB translation is enough: each of the 16 pages refills from
+        // its own walk, and SFENCE.VMA flushes them all alike.
+        if (pte & PTE_N) {
+            if (i != 0 || (ppn & PTE_NAPOT_PPN_MASK) != PTE_NAPOT_64K) {
+                throwPageFault(type, vaddr);
+            }
+            low = PTE_NAPOT_PPN_MASK;
         }
 
         const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);

@@ -84,7 +84,7 @@ constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "ZcbZba", "ZcbZbb", "Zcmop", "F", "D", "Zcd", "ZfaF", "ZfaD", "Zfhmin", "ZfhminD"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
-    "Svpbmt", "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
+    "Svpbmt", "Svnapot", "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
     "ZawrsS", "ZawrsSm", "ZawrsU", "ExceptionsF", "SmF", "UF", "ZicsrF", "ExceptionsZc",
     "InterruptsSstc"};
 
@@ -96,11 +96,12 @@ constexpr u64 UART_BASE = 0x10000000;
 constexpr u64 UART_SIZE = 0x1000;
 constexpr u64 CLINT_BASE = 0x02000000;
 
-// Both suites link into RAM at DRAM_BASE. The size is the megapage riscv-tests'
-// virtual-memory environment maps for its kernel, which is the most of it any
-// test reaches.
+// Both suites link into RAM at DRAM_BASE. Most riscv-tests stay inside the
+// megapage their virtual-memory environment maps for its kernel, but
+// rv64ssvnapot-p-napot puts its data on a 1 MiB boundary past a 1 MiB page
+// table, at 2 MiB, and touches pages up to 64 KiB beyond that. 4 MiB covers it.
 constexpr u64 DRAM_BASE = 0x80000000;
-constexpr u64 DRAM_SIZE = 0x200000;
+constexpr u64 DRAM_SIZE = 0x400000;
 
 enum class Status { Pass, Fail, Timeout, Error };
 

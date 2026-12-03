@@ -525,10 +525,18 @@ constexpr u64 PTE_G = 1ull << 5;
 constexpr u64 PTE_A = 1ull << 6;
 constexpr u64 PTE_D = 1ull << 7;
 
-// Bits 60:54 are reserved and bit 63 is Svnapot's N. Svnapot is not
-// implemented, so a PTE setting any of them faults rather than being a hint
-// this hart may ignore.
-constexpr u64 PTE_RESERVED_MASK = 0x9fc0000000000000ull;
+// Bits 60:54 are reserved for future standard use, so a PTE setting any of
+// them faults.
+constexpr u64 PTE_RESERVED_MASK = 0x1fc0000000000000ull;
+// Svnapot's N, bit 63: the leaf is one of 16 contiguous 4 KiB PTEs mapping a
+// naturally aligned 64 KiB range, and PPN[3:0] holds the size encoding (0b1000
+// for 64 KiB, the only one defined) in place of the address bits, which come
+// from the virtual address instead. N is reserved on a non-leaf PTE and on a
+// leaf above level 0, and every other PPN[3:0] encoding is reserved; each
+// faults rather than being a hint this hart may ignore.
+constexpr u64 PTE_N = 1ull << 63;
+constexpr u64 PTE_NAPOT_PPN_MASK = 0xf;   // the PPN bits that hold the size
+constexpr u64 PTE_NAPOT_64K = 0x8;        // ...and their value for 64 KiB
 // Svpbmt's page-based memory type, bits 62:61: PMA (0), NC (1) or IO (2), with
 // 3 reserved. It is reserved outright on a non-leaf PTE and on any PTE while
 // menvcfg.PBMTE is clear. With one hart and no caches, NC and IO behave just

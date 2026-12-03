@@ -101,11 +101,15 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   `Access::Store`, since an AMO reports a store/AMO fault for both halves of
   its read-modify-write. `Hart::translate` does the Sv39 walk: it is the
   identity in M-mode and whenever `satp.MODE` is Bare, and otherwise walks
-  three levels, faulting on a reserved PTE rather than treating a Svnapot N
-  bit as a hint it may ignore. Svpbmt's PBMT (bits 62:61) is reserved on a
-  non-leaf PTE, on a leaf while `menvcfg.PBMTE` is clear, and as the value 3;
-  NC and IO otherwise translate exactly as PMA, since one hart with no caches
-  already gives what they promise. A fault reading a PTE keeps the
+  three levels, faulting on a reserved PTE. Svnapot's N (bit 63) is reserved
+  on a non-leaf PTE and on a leaf above level 0; on a level-0 leaf, PPN[3:0]
+  must be 0b1000 (64 KiB, every other value is reserved) and is replaced by
+  VPN[3:0]. The TLB caches that as the 4 KiB translation of the page walked,
+  so each of the 16 pages fills its own entry (`tests/svnapot.cpp`). Svpbmt's
+  PBMT (bits 62:61) is reserved on a non-leaf PTE, on a leaf while
+  `menvcfg.PBMTE` is clear, and as the value 3; NC and IO otherwise
+  translate exactly as PMA, since one hart with no caches already gives
+  what they promise. A fault reading a PTE keeps the
   cause the walk raised but reports the original virtual address, not the PTE
   address. In front of the walk sits a software TLB: direct-mapped, 256
   entries each for fetches and data, caching a leaf's 4 KiB translation and
