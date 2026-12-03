@@ -45,6 +45,7 @@
             status = "okay";
             compatible = "riscv";
             mmu-type = "riscv,sv39";
+            riscv,cbom-block-size = <64>;
             riscv,cbop-block-size = <64>;
 
             // Both forms, as QEMU does: older kernels and OpenSBI read the
@@ -53,11 +54,11 @@
             // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
             // Zb), then alphabetically, then the S extensions. B is spelled
             // out as Zba/Zbb/Zbs, which every parser knows.
-            riscv,isa = "rv64imafdc_zicbop_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sstc_svade_svinval_svnapot_svpbmt";
+            riscv,isa = "rv64imafdc_zicbom_zicbop_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sstc_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
-                "zicbop", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
-                "zihintpause", "zihpm", "zimop", "zmmul",
+                "zicbom", "zicbop", "zicntr", "zicond", "zicsr", "zifencei",
+                "zihintntl", "zihintpause", "zihpm", "zimop", "zmmul",
                 "zaamo", "zalrsc", "zawrs", "zfa", "zfhmin",
                 "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
                 "sstc", "svade", "svinval", "svnapot", "svpbmt";

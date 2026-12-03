@@ -23,6 +23,7 @@ implemented_extensions:
   - { name: Zicntr, version: "= 2.0" }
   - { name: Zicsr, version: "= 2.0" }
   - { name: Zifencei, version: "= 2.0.0" }
+  - { name: Zicbom, version: "= 1.0.0" }
   - { name: Zicbop, version: "= 1.0.0" }
   - { name: Ziccif, version: "= 1.0.0" }
   - { name: Ziccamoa, version: "= 1.0.0" }
@@ -74,10 +75,13 @@ params:
   MUTABLE_MISA_D: false
   # B params
   MUTABLE_MISA_B: false
-  # Zicbop params: the block size prefetches are architecturally about.
-  # Nothing is cached, so it only has to agree with sail.json's
-  # cache_block_size_exp and the device tree's riscv,cbop-block-size.
+  # Zicbom/Zicbop params: the block a CBO names. Nothing is cached, so it
+  # only has to agree with CACHE_BLOCK_SIZE in rv64gc.h, sail.json's
+  # cache_block_size_exp and the device tree's riscv,cbo*-block-size.
   CACHE_BLOCK_SIZE: 64
+  # CBO.INVAL invalidates wherever CBIE allows it, as sail does; with no
+  # cache, flushing instead would be the same nothing.
+  FORCE_UPGRADE_CBO_INVAL_TO_FLUSH: false
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
   # Zawrs params

@@ -188,9 +188,10 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   rs2), BSET/BINV check funct3 (Zbkx's XPERM4/8 share BSET's funct7), and
   C.LWSP/C.LDSP with rd = x0, C.ADDIW with rd = x0 and C.ADDI16SP with a
   zero immediate are illegal. MISC-MEM decodes FENCE (with PAUSE and the
-  NTL hints) and FENCE.I as no-ops -- one hart, no caches -- and traps on
-  every other funct3, Zicbom's and Zicboz's CBO.* among them; the CB*
-  enables in `menvcfg`/`senvcfg` are read-only zero to match. `Hart::store`
+  NTL hints) and FENCE.I as no-ops -- one hart, no caches -- and the CBO.*
+  at funct3 010 (rd must be x0), and traps on every other funct3 and on
+  CBO immediates it does not implement; Zicboz's CBZE in
+  `menvcfg`/`senvcfg` is read-only zero to match. `Hart::store`
   translates both pages of a page-crossing store before writing either, and
   LR takes its reservation only once the load has succeeded.
 - `src/softfp.{h,cpp}` — IEEE 754 arithmetic in integers for F and D,
@@ -366,13 +367,31 @@ an extension, update all five in the same change:
    `riscv,isa-extensions` list. These are what OpenSBI and Linux go by, so an
    extension missing there goes unused and one claimed wrongly gets used
 
+Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL change nothing, there being
+no cache, but they still gate and fault as the spec says. Below M they
+need `menvcfg`'s enable (CBCFE, or CBIE not 0b00), and in U-mode
+`senvcfg`'s too; the real privilege decides, not MPRV's (`Hart::cboEnabled`).
+CBIE's reserved 0b10 is written as 0b00 (sail's `xenvcfg_cbie`
+ClearPermissions), and since flush and invalidate are the same nothing
+here, only 0b00 matters. `Hart::cacheBlockManage` then checks the 64-byte
+block around rs1 the way sail does: translated with the load check (W
+implies R in Sv39, so "a load or a store could go there" is a load's
+check, MXR included; A must be set, D is never read), then the whole block
+must be in one RAM region or device window (`Memory::mapped`, which does
+not touch the device). Every fault becomes the store-flavored cause and
+names rs1, not the block's base. The arch groups are `Zicbom`, the three
+`ExceptionsZicbo*` and `SvZicbo` (sv39 tests only apply); the DUT yaml
+also needs `FORCE_UPGRADE_CBO_INVAL_TO_FLUSH`, false to match sail.
+`tests/zicbom.cpp` covers the gates, MPRV, the page and PMA checks, and
+fault reporting.
+
 Zicbop needs no decoding of its own: its prefetches are ORIs to x0, which
 already do nothing, and the spec forbids a prefetch from faulting, so it
 must never be routed through `load`/`translate`. `tests/tlb.cpp` checks that
 for unmapped, forbidden and non-canonical addresses. The 64-byte block size
-it implies is stated in three places that must agree: `CACHE_BLOCK_SIZE` in
-the DUT yaml, `cache_block_size_exp` in `sail.json`, and
-`riscv,cbop-block-size` in the device tree.
+it implies is stated in four places that must agree: `CACHE_BLOCK_SIZE` in
+`rv64gc.h` and in the DUT yaml, `cache_block_size_exp` in `sail.json`, and
+the `riscv,cbo*-block-size` properties in the device tree.
 
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
@@ -407,7 +426,7 @@ Full Zfh is absent, so riscv-tests' rv64uzfh fails except `ldst` and
 reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
-Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
+Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbom, Zicbop, Zimop,
 Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,

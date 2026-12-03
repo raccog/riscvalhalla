@@ -266,6 +266,16 @@ constexpr u64 FCSR_FFLAGS_MASK = 0x1f;
 // MISC-MEM
 constexpr u32 FUNCT3_FENCE = 0b000;
 constexpr u32 FUNCT3_FENCE_I = 0b001;
+// The CBO.* instructions: funct3 010 with rd = x0, the operation in the
+// immediate and the address in rs1 with no offset.
+constexpr u32 FUNCT3_CBO = 0b010;
+constexpr u32 FUNCT12_CBO_INVAL = 0b000;
+constexpr u32 FUNCT12_CBO_CLEAN = 0b001;
+constexpr u32 FUNCT12_CBO_FLUSH = 0b010;
+// Zic64b: the block every CBO.* names is the 64 bytes around rs1. Stated
+// again as CACHE_BLOCK_SIZE in the DUT yaml, cache_block_size_exp in
+// sail.json and the riscv,cbo*-block-size properties in the device tree.
+constexpr u64 CACHE_BLOCK_SIZE = 64;
 
 constexpr u32 FUNCT12_ECALL = 0;
 constexpr u32 FUNCT12_EBREAK = 1;
@@ -466,9 +476,21 @@ constexpr u64 MENVCFG_STCE = 1ull << 63;
 // Svpbmt's enable. While it is clear, a leaf PTE's PBMT field is reserved and
 // faults like the bits around it; there is no H, so no henvcfg.PBMTE.
 constexpr u64 MENVCFG_PBMTE = 1ull << 62;
-// Cache-block enables for Zicbom (CBIE, CBCFE) and Zicboz (CBZE), in both
-// menvcfg and senvcfg. Neither extension is here, so they are read-only zero.
 constexpr u64 ENVCFG_FIOM = 1ull << 0;
+// Cache-block enables, in both menvcfg and senvcfg, gating each CBO.* below
+// the mode that owns the register. Zicbom's CBIE says what CBO.INVAL does:
+// trap (0b00), flush (0b01) or invalidate (0b11); 0b10 is reserved and is
+// written as 0b00, as sail's xenvcfg_cbie ClearPermissions setting does.
+// CBCFE enables CBO.CLEAN and CBO.FLUSH.
+constexpr unsigned ENVCFG_CBIE_SHIFT = 4;
+constexpr u64 ENVCFG_CBIE_MASK = 3ull << ENVCFG_CBIE_SHIFT;
+constexpr u64 ENVCFG_CBIE_ILLEGAL = 0b00;
+constexpr u64 ENVCFG_CBIE_RESERVED = 0b10;
+constexpr u64 ENVCFG_CBCFE = 1ull << 6;
+// Zicboz is not here, so CBZE is read-only zero.
+constexpr u64 ENVCFG_CBZE = 1ull << 7;
+constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE;
+constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_SENVCFG_WRITABLE;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -655,6 +677,10 @@ struct Memory {
     // lands in the region the previous one did -- a platform's RAM is one
     // region -- so that one is checked first.
     const MemRegion *findRegion(u64 addr, u64 len) const;
+    // Whether [addr, addr + len) lies inside one RAM region or one device
+    // window: the PMA check a cache-block operation makes without touching
+    // what is there.
+    bool mapped(u64 addr, u64 len) const;
 
     u32 fetch(u64 pc) const;
     u64 read(u64 addr, u64 len, Access type) const;
@@ -972,6 +998,11 @@ struct Hart {
     // store/AMO fault for both halves of its read-modify-write.
     u64 load(u64 vaddr, u64 len, Access type = Access::Load);
     void store(u64 vaddr, u64 len, u64 value);
+    // Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL, once the envcfg gates
+    // have let them through: the checks a block at rs1 must pass, and
+    // nothing else, since there is no cache to act on.
+    void cacheBlockManage(u64 vaddr);
+    bool cboEnabled(u64 field) const;
     u32 fetchInstr(u64 vaddr);
 
     // The F extension's view of its state. Every F instruction first checks

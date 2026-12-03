@@ -108,6 +108,14 @@ u32 Memory::fetch(u64 pc) const {
     throw Exception(EXCEPTION_INSTR_ACCESS, pc);
 }
 
+bool Memory::mapped(u64 addr, u64 len) const {
+    if (findRegion(addr, len)) return true;
+    for (const auto &mapping : devices) {
+        if (mapping.contains(addr, len)) return true;
+    }
+    return false;
+}
+
 bool DeviceMapping::contains(u64 addr, u64 len) const {
     return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
 }
@@ -464,6 +472,14 @@ static u64 legalizeTvec(u64 old, u64 written) {
     return (written & 3) >= 2 ? (written & ~3ull) | (old & 3) : written;
 }
 
+// CBIE's reserved 0b10 becomes 0b00 (sail's Xenvcfg_ClearPermissions), the
+// one choice that cannot hand a lower mode an operation nobody enabled.
+static u64 legalizeEnvcfg(u64, u64 written) {
+    if (((written & ENVCFG_CBIE_MASK) >> ENVCFG_CBIE_SHIFT) == ENVCFG_CBIE_RESERVED)
+        written &= ~ENVCFG_CBIE_MASK;
+    return written;
+}
+
 Csrs::Csrs() {
     // Floating Point CSRs
     implement({0, 0x1f, 0x1f, FFLAGS, FCSR});
@@ -504,7 +520,8 @@ Csrs::Csrs() {
     // which with these stuck at zero dies of SIGILL in every libc program.
     implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, SCOUNTEREN});
     // Supervisor Configuration
-    implement({0, ENVCFG_FIOM, ENVCFG_FIOM, SENVCFG});
+    implement({0, ENVCFG_SENVCFG_WRITABLE, ENVCFG_SENVCFG_WRITABLE, SENVCFG,
+               std::nullopt, std::nullopt, legalizeEnvcfg});
     // Supervisor Trap Handling
     implement({0, ~0ull, ~0ull, SSCRATCH});
     // C extension enabled, so IALIGN=16.
@@ -562,8 +579,8 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MTVAL});
     implement({0, 0x222, 0xaaa, MIP});
     // Machine Configuration
-    implement({0, MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM,
-            MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM, MENVCFG});
+    implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
+               std::nullopt, std::nullopt, legalizeEnvcfg});
     // No PMP entries (sail.json's pmp.count is 0), so no pmpcfg or pmpaddr:
     // the spec lets a hart with none leave them all unimplemented.
     // Debug/Trace Registers
@@ -2147,12 +2164,30 @@ u64 Hart::execute() {
         // and instruction fetch always sees the latest store, so FENCE (with
         // its PAUSE and NTL hints) and FENCE.I have nothing to do. Their
         // unused fields are left for future finer-grained fences, which the
-        // spec has base implementations ignore. Everything else here --
-        // Zicbom's and Zicboz's CBO.* among it -- is absent, and traps:
-        // a CBO.ZERO that ran as a NOP would leave memory unzeroed.
+        // spec has base implementations ignore. Everything else here traps,
+        // Zicboz's CBO.ZERO among it: one that ran as a NOP would leave
+        // memory unzeroed.
         switch (instr.funct3()) {
         case FUNCT3_FENCE:
         case FUNCT3_FENCE_I:
+            break;
+        case FUNCT3_CBO:
+            if (instr.rd() != 0) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            switch (instr.func12()) {
+            case FUNCT12_CBO_CLEAN:
+            case FUNCT12_CBO_FLUSH:
+                if (!cboEnabled(ENVCFG_CBCFE)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                cacheBlockManage(rs1);
+                break;
+            case FUNCT12_CBO_INVAL:
+                // CBIE only chooses between flushing and invalidating, which
+                // without a cache are the same nothing; 0b00 alone matters.
+                if (!cboEnabled(ENVCFG_CBIE_MASK)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                cacheBlockManage(rs1);
+                break;
+            default:
+                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+            }
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -2727,6 +2762,34 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
         memory.write(highPhys, len - lowLen, value >> (lowLen * 8), Access::Store);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr + lowLen);
+    }
+}
+
+// A CBO.* runs in M-mode always, in S-mode when menvcfg enables it and in
+// U-mode when senvcfg does too. The real privilege counts, not MPRV's: the
+// gate is on executing the instruction, not on the access it makes. `field`
+// is a one-bit enable, or CBIE, which any value but 0b00 opens.
+bool Hart::cboEnabled(u64 field) const {
+    if (csrs.privilege == PRIV_M) return true;
+    if (!(csrs.regs[MENVCFG] & field)) return false;
+    return csrs.privilege == PRIV_S || (csrs.regs[SENVCFG] & field);
+}
+
+void Hart::cacheBlockManage(u64 vaddr) {
+    // A block may be cleaned, flushed or invalidated wherever a load or a
+    // store may go. In Sv39 W implies R, so that is the load check (MXR
+    // included); A must be set, D is never looked at, and the whole block
+    // must be in one region. Every fault is reported as a store's, at rs1
+    // rather than the block's base, as sail does.
+    const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
+    try {
+        if (!memory.mapped(translate(block, Access::Load), CACHE_BLOCK_SIZE))
+            throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
+    } catch (const Exception &e) {
+        u64 code = e.code;
+        if (code == EXCEPTION_LOAD_PAGE) code = EXCEPTION_STORE_PAGE;
+        if (code == EXCEPTION_LOAD_ACCESS) code = EXCEPTION_STORE_ACCESS;
+        throw Exception(code, vaddr);
     }
 }
 

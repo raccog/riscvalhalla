@@ -160,11 +160,17 @@ static void absentExtensionsHaveNoCsrs() {
 static void maskedFields() {
     Csrs csrs;
     csrs.reset();
-    // No Zicbom or Zicboz: the CBO enables are read-only zero.
+    // No Zicboz: CBZE is read-only zero.
     csrs.write(MENVCFG, ~0ull);
-    CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM));
+    CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM
+                                 | ENVCFG_CBIE_MASK | ENVCFG_CBCFE));
     csrs.write(SENVCFG, ~0ull);
-    CHECK(csrs.read(SENVCFG) == ENVCFG_FIOM);
+    CHECK(csrs.read(SENVCFG) == (ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE));
+    // CBIE's reserved 0b10 is written as 0b00, whatever was there before.
+    for (unsigned addr : {MENVCFG, SENVCFG}) {
+        csrs.write(addr, 0b10ull << ENVCFG_CBIE_SHIFT);
+        CHECK((csrs.read(addr) & ENVCFG_CBIE_MASK) == 0);
+    }
     // Neither ECALL from M nor a reserved cause can be delegated.
     csrs.write(MEDELEG, ~0ull);
     CHECK(csrs.read(MEDELEG) == MEDELEG_DELEGATABLE);
@@ -201,7 +207,11 @@ static void miscMem() {
     CHECK(retires(0x0100000f));                    // pause
     CHECK(retires(0x0000100f));                    // fence.i
     CHECK(illegal(iType(4, 1, 0b010, 0, OPCODE_MISC_MEM)));  // cbo.zero (x1)
-    CHECK(illegal(iType(0, 1, 0b010, 0, OPCODE_MISC_MEM)));  // cbo.inval (x1)
+    // The CBO.* need rd = x0, and immediates past CBO.FLUSH are reserved.
+    for (u32 cbo : {0u, 1u, 2u})
+        CHECK(illegal(iType(cbo, 1, 0b010, 1, OPCODE_MISC_MEM)));
+    for (u32 cbo : {3u, 5u, 8u, 0x800u})
+        CHECK(illegal(iType(cbo, 1, 0b010, 0, OPCODE_MISC_MEM)));
     for (u32 funct3 = 0b011; funct3 <= 0b111; ++funct3)
         CHECK(illegal(iType(0, 0, funct3, 0, OPCODE_MISC_MEM)));
 }
