@@ -52,6 +52,13 @@ u64 max(Fmt fmt, u64 a, u64 b, unsigned &flags);
 bool eq(Fmt fmt, u64 a, u64 b, unsigned &flags);
 bool lt(Fmt fmt, u64 a, u64 b, unsigned &flags);
 bool le(Fmt fmt, u64 a, u64 b, unsigned &flags);
+// Zfa's FMINM/FMAXM (IEEE 754-2019's minimum/maximum): like min/max, but a
+// NaN operand of either kind makes the result the canonical NaN.
+u64 minimum(Fmt fmt, u64 a, u64 b, unsigned &flags);
+u64 maximum(Fmt fmt, u64 a, u64 b, unsigned &flags);
+// Zfa's FLTQ/FLEQ: lt and le made quiet, raising NV only for a signaling NaN.
+bool ltQuiet(Fmt fmt, u64 a, u64 b, unsigned &flags);
+bool leQuiet(Fmt fmt, u64 a, u64 b, unsigned &flags);
 // FCLASS's one-hot mask.
 u32 classify(Fmt fmt, u64 a);
 
@@ -60,6 +67,14 @@ u32 classify(Fmt fmt, u64 a);
 u64 toInt(Fmt fmt, u64 a, unsigned width, bool isSigned, unsigned rm, unsigned &flags);
 // From the low `width` bits of x, read as signed or unsigned.
 u64 fromInt(Fmt fmt, u64 x, unsigned width, bool isSigned, unsigned rm, unsigned &flags);
+// Zfa's FROUND (inexact false) and FROUNDNX (inexact true): a to the integral
+// value rm picks, in its own format. Only FROUNDNX raises NX.
+u64 roundToIntegral(Fmt fmt, u64 a, unsigned rm, bool inexact, unsigned &flags);
+// Zfa's FCVTMOD.W.D: the double truncated toward zero, modulo 2^32, as rd
+// receives it (sign-extended).
+u64 toInt32Modular(u64 a, unsigned &flags);
+// Zfa's FLI: entry `index` (0-31) of the constant table, in fmt.
+u64 fliConstant(Fmt fmt, unsigned index);
 // Between formats: FCVT.S.D rounds, FCVT.D.S is exact.
 u64 convert(Fmt to, Fmt from, u64 a, unsigned rm, unsigned &flags);
 

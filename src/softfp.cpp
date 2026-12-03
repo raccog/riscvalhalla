@@ -382,12 +382,15 @@ typename F::Bits orderKey(typename F::Bits x) {
 // minimumNumber/maximumNumber): a NaN operand yields the other operand,
 // two NaNs the canonical NaN, and -0 orders below +0. Only a signaling NaN
 // raises NV.
+// Zfa's FMINM/FMAXM (minimum/maximum) differ only in letting any NaN win.
 template <typename F>
-typename F::Bits minMax(typename F::Bits a, typename F::Bits b, bool max, unsigned &flags) {
+typename F::Bits minMax(typename F::Bits a, typename F::Bits b, bool max, bool nanWins,
+                        unsigned &flags) {
     const Unpacked ua = unpack<F>(a);
     const Unpacked ub = unpack<F>(b);
     if (ua.kind == Kind::SNaN || ub.kind == Kind::SNaN) flags |= FLAG_NV;
     if (ua.isNaN() && ub.isNaN()) return F::canonicalNaN;
+    if (nanWins && (ua.isNaN() || ub.isNaN())) return F::canonicalNaN;
     if (ua.isNaN()) return b;
     if (ub.isNaN()) return a;
     const bool aLess = orderKey<F>(a) < orderKey<F>(b);
@@ -395,15 +398,16 @@ typename F::Bits minMax(typename F::Bits a, typename F::Bits b, bool max, unsign
 }
 
 // FEQ is a quiet comparison, raising NV only for a signaling NaN; FLT and FLE
-// are signaling ones, raising it for any NaN. A NaN compares false either way.
+// are signaling ones, raising it for any NaN, and Zfa's FLTQ and FLEQ are
+// their quiet twins. A NaN compares false either way.
 enum class Compare { Eq, Lt, Le };
 
 template <typename F>
-bool compare(typename F::Bits a, typename F::Bits b, Compare op, unsigned &flags) {
+bool compare(typename F::Bits a, typename F::Bits b, Compare op, bool quiet, unsigned &flags) {
     const Unpacked ua = unpack<F>(a);
     const Unpacked ub = unpack<F>(b);
     if (ua.isNaN() || ub.isNaN()) {
-        if (op != Compare::Eq || ua.kind == Kind::SNaN || ub.kind == Kind::SNaN)
+        if (!quiet || ua.kind == Kind::SNaN || ub.kind == Kind::SNaN)
             flags |= FLAG_NV;
         return false;
     }
@@ -495,6 +499,76 @@ typename F::Bits fromInt(u64 x, unsigned width, bool isSigned, unsigned rm, unsi
     return roundPack<F>(sign, magnitude, 0, rm, flags);
 }
 
+// FROUND/FROUNDNX. A NaN comes out canonical, NV if signaling; zeros,
+// infinities and anything already integral (every value at or above
+// 2^fracBits) pass through unchanged. A fraction that rounds to nothing keeps
+// its sign, so -0.25 rounds to -0.
+template <typename F>
+typename F::Bits roundToIntegral(typename F::Bits a, unsigned rm, bool inexact, unsigned &flags) {
+    const Unpacked u = unpack<F>(a);
+    if (u.isNaN()) return nanResult<F>(false, flags, {u});
+    if (u.kind != Kind::Finite || u.exp >= 0) return a;
+    Split s = split(u.sig, -u.exp);
+    if (inexact && (s.half || s.sticky)) flags |= FLAG_NX;
+    if (roundsUp(u.sign, s, rm)) s.kept++;
+    if (s.kept == 0) return zero<F>(u.sign);
+    // An integer below 2^(fracBits+1) is exact in the format, so this packs
+    // without rounding and raises nothing.
+    unsigned none = 0;
+    return roundPack<F>(u.sign, s.kept, 0, rm, none);
+}
+
+// FCVTMOD.W.D gives the low 32 bits of the truncated value, where FCVT.W.D
+// saturates, but raises the flags FCVT.W.D would with RTZ: NV for a NaN, an
+// infinity or a value outside int32 (and then not NX), NX for a dropped
+// fraction otherwise. A NaN or infinity has no integer part and yields 0.
+u64 int32Modular(u64 a, unsigned &flags) {
+    const Unpacked u = unpack<F64>(a);
+    if (u.isNaN() || u.kind == Kind::Inf) {
+        flags |= FLAG_NV;
+        return 0;
+    }
+    if (u.kind == Kind::Zero) return 0;
+
+    u32 low;
+    bool fraction = false;
+    if (u.exp >= 32) {
+        low = 0;
+    } else if (u.exp >= 0) {
+        low = static_cast<u32>(u.sig << u.exp);
+    } else {
+        const Split s = split(u.sig, -u.exp);
+        low = static_cast<u32>(s.kept);
+        fraction = s.half || s.sticky;
+    }
+    // |truncated| >= 2^31 is out of range, but for -2^31 itself.
+    const int intBits = bitLength(u.sig) - 1 + u.exp;
+    const bool inRange = intBits < 31 || (intBits == 31 && u.sign && low == 0x80000000u);
+    if (!inRange) flags |= FLAG_NV;
+    else if (fraction) flags |= FLAG_NX;
+    if (u.sign) low = 0 - low;
+    return static_cast<u64>(static_cast<i64>(static_cast<i32>(low)));
+}
+
+// The FLI table, as singles. Entry 1 is the format's smallest normal, which
+// is the one value that does not carry over from single to double.
+constexpr u32 FLI_SINGLE[32] = {
+    0xbf800000,  // -1.0
+    0x00800000,  // minimum positive normal
+    0x37800000, 0x38000000,  // 2^-16, 2^-15
+    0x3b800000, 0x3c000000,  // 2^-8, 2^-7
+    0x3d800000, 0x3e000000,  // 0.0625, 0.125
+    0x3e800000, 0x3ea00000, 0x3ec00000, 0x3ee00000,  // 0.25, 0.3125, 0.375, 0.4375
+    0x3f000000, 0x3f200000, 0x3f400000, 0x3f600000,  // 0.5, 0.625, 0.75, 0.875
+    0x3f800000, 0x3fa00000, 0x3fc00000, 0x3fe00000,  // 1.0, 1.25, 1.5, 1.75
+    0x40000000, 0x40200000, 0x40400000,  // 2.0, 2.5, 3.0
+    0x40800000, 0x41000000, 0x41800000,  // 4, 8, 16
+    0x43000000, 0x43800000,  // 128, 256
+    0x47000000, 0x47800000,  // 2^15, 2^16
+    0x7f800000,  // +inf
+    0x7fc00000,  // canonical NaN
+};
+
 // Between formats the value is carried over exactly and rounded once into the
 // destination, which for a widening conversion never loses anything. A NaN
 // comes out canonical, NV if it was signaling, like any other operation.
@@ -553,31 +627,55 @@ u64 mulAdd(Fmt fmt, u64 a, u64 b, u64 c, bool negProduct, bool negAddend,
 }
 
 u64 min(Fmt fmt, u64 a, u64 b, unsigned &flags) {
-#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), false, flags)
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), false, false, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
+}
+
+u64 minimum(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), false, true, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
+}
+
+u64 maximum(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), true, true, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
 }
 
 u64 max(Fmt fmt, u64 a, u64 b, unsigned &flags) {
-#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), true, flags)
+#define CALL(F, T) minMax<F>(static_cast<T>(a), static_cast<T>(b), true, false, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
 }
 
 bool eq(Fmt fmt, u64 a, u64 b, unsigned &flags) {
-#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Eq, flags)
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Eq, true, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
 }
 
 bool lt(Fmt fmt, u64 a, u64 b, unsigned &flags) {
-#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Lt, flags)
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Lt, false, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
 }
 
 bool le(Fmt fmt, u64 a, u64 b, unsigned &flags) {
-#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Le, flags)
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Le, false, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
+}
+
+bool ltQuiet(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Lt, true, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
+}
+
+bool leQuiet(Fmt fmt, u64 a, u64 b, unsigned &flags) {
+#define CALL(F, T) compare<F>(static_cast<T>(a), static_cast<T>(b), Compare::Le, true, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
 }
@@ -598,6 +696,24 @@ u64 fromInt(Fmt fmt, u64 x, unsigned width, bool isSigned, unsigned rm, unsigned
 #define CALL(F, T) fromInt<F>(x, width, isSigned, rm, flags)
     return SOFTFP_DISPATCH(fmt, CALL);
 #undef CALL
+}
+
+u64 roundToIntegral(Fmt fmt, u64 a, unsigned rm, bool inexact, unsigned &flags) {
+#define CALL(F, T) roundToIntegral<F>(static_cast<T>(a), rm, inexact, flags)
+    return SOFTFP_DISPATCH(fmt, CALL);
+#undef CALL
+}
+
+u64 toInt32Modular(u64 a, unsigned &flags) {
+    return int32Modular(a, flags);
+}
+
+u64 fliConstant(Fmt fmt, unsigned index) {
+    const u32 single = FLI_SINGLE[index & 31];
+    if (fmt == Fmt::S) return single;
+    if (index == 1) return 0x0010000000000000ull;
+    unsigned none = 0;
+    return convert<F64, F32>(single, RM_RNE, none);
 }
 
 u64 convert(Fmt to, Fmt from, u64 a, unsigned rm, unsigned &flags) {

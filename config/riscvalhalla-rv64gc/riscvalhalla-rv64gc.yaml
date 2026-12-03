@@ -11,6 +11,7 @@ implemented_extensions:
   - { name: A, version: "= 2.1" }
   - { name: F, version: "= 2.2.0" }
   - { name: D, version: "= 2.2.0" }
+  - { name: Zfa, version: "= 1.0.0" }
   - { name: B, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }

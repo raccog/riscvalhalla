@@ -77,7 +77,7 @@ constexpr u64 HTIF_TAG_MASK = 0xffff000000000000ull;
 constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond",
     "Zicbop", "Zimop", "Zihintntl", "Zihintpause", "Zca", "Zcb", "ZcbM",
-    "ZcbZba", "ZcbZbb", "Zcmop", "F", "D", "Zcd"};
+    "ZcbZba", "ZcbZbb", "Zcmop", "F", "D", "Zcd", "ZfaF", "ZfaD"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",

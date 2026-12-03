@@ -239,6 +239,22 @@ constexpr u32 RS2_FCVT_WU = 0b00001;
 constexpr u32 RS2_FCVT_L = 0b00010;
 constexpr u32 RS2_FCVT_LU = 0b00011;
 
+// Zfa, which fits into OP-FP's existing groups: FMINM/FMAXM and FLTQ/FLEQ
+// take funct3 values FMINMAX and FCMP left free, FROUND/FROUNDNX and
+// FCVTMOD.W.D take rs2 values the conversions left free (FCVTMOD's rm must
+// be RTZ), and FLI is FMV.W.X/FMV.D.X with rs2 = 1 and rs1 indexing the
+// constant table. FMVH.X.D and FMVP.D.X exist only on RV32.
+constexpr u32 FUNCT3_FMINM = 0b010;
+constexpr u32 FUNCT3_FMAXM = 0b011;
+constexpr u32 FUNCT3_FLEQ = 0b100;
+constexpr u32 FUNCT3_FLTQ = 0b101;
+constexpr u32 RS2_FROUND = 0b00100;
+constexpr u32 RS2_FROUNDNX = 0b00101;
+constexpr u32 RS2_FCVTMOD_W = 0b01000;
+constexpr u32 RS2_FLI = 0b00001;
+constexpr u32 FUNCT3_FLI = 0b000;
+constexpr u32 FUNCT3_FCVTMOD_RM = 0b001;
+
 // frm sits above fflags in fcsr. The rounding modes themselves are numbered
 // in softfp.h.
 constexpr unsigned FCSR_FRM_SHIFT = 5;

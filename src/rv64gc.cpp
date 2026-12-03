@@ -2278,6 +2278,8 @@ void Hart::executeFp(const Instr &instr) {
         switch (instr.funct3()) {
         case FUNCT3_FMIN: result = softfp::min(fmt, a, b, flags); break;
         case FUNCT3_FMAX: result = softfp::max(fmt, a, b, flags); break;
+        case FUNCT3_FMINM: result = softfp::minimum(fmt, a, b, flags); break;
+        case FUNCT3_FMAXM: result = softfp::maximum(fmt, a, b, flags); break;
         default: throw illegal();
         }
         accrueFflags(flags);
@@ -2285,6 +2287,14 @@ void Hart::executeFp(const Instr &instr) {
         return;
     }
     case FUNCT5_FCVT_FP: {
+        if (instr.rs2() == RS2_FROUND || instr.rs2() == RS2_FROUNDNX) {
+            const unsigned rm = roundingMode(instr);
+            const u64 result = softfp::roundToIntegral(fmt, a, rm,
+                                                       instr.rs2() == RS2_FROUNDNX, flags);
+            accrueFflags(flags);
+            writeFp(fmt, instr.rd(), result);
+            return;
+        }
         // FCVT.S.D and FCVT.D.S: rs2 holds the source format, which has to be
         // the other one -- converting a format to itself is not an instruction.
         const Fmt from = fpFormat(instr.rs2(), instr);
@@ -2301,6 +2311,8 @@ void Hart::executeFp(const Instr &instr) {
         case FUNCT3_FEQ: result = softfp::eq(fmt, a, b, flags); break;
         case FUNCT3_FLT: result = softfp::lt(fmt, a, b, flags); break;
         case FUNCT3_FLE: result = softfp::le(fmt, a, b, flags); break;
+        case FUNCT3_FLTQ: result = softfp::ltQuiet(fmt, a, b, flags); break;
+        case FUNCT3_FLEQ: result = softfp::leQuiet(fmt, a, b, flags); break;
         default: throw illegal();
         }
         accrueFflags(flags);
@@ -2308,6 +2320,15 @@ void Hart::executeFp(const Instr &instr) {
         return;
     }
     case FUNCT5_FCVT_INT_FP: {
+        if (instr.rs2() == RS2_FCVTMOD_W) {
+            // Only the D form exists, and only with rm fixed at RTZ: the other
+            // rm values, DYN included, are reserved rather than resolved.
+            if (fmt != Fmt::D || instr.funct3() != FUNCT3_FCVTMOD_RM) throw illegal();
+            const u64 result = softfp::toInt32Modular(a, flags);
+            accrueFflags(flags);
+            regs[instr.rd()] = result;
+            return;
+        }
         unsigned width;
         bool isSigned;
         fcvtInteger(instr, width, isSigned);
@@ -2343,6 +2364,10 @@ void Hart::executeFp(const Instr &instr) {
             throw illegal();
         }
     case FUNCT5_FMV_FP_X:
+        if (instr.rs2() == RS2_FLI && instr.funct3() == FUNCT3_FLI) {
+            writeFp(fmt, instr.rd(), softfp::fliConstant(fmt, instr.rs1()));
+            return;
+        }
         if (instr.rs2() != 0 || instr.funct3() != FUNCT3_FMV_FP_X) throw illegal();
         writeFp(fmt, instr.rd(), rs1);
         return;

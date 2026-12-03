@@ -338,7 +338,15 @@ instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,
 which only fires on a stall that outlasts its time limit. Making them stall
 means flipping both config flags and adding that trap back.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, B (Zba + Zbb +
+Zfa is implemented for S and D only: Zfh is absent, so its .H forms stay
+illegal, and FMVH.X.D and FMVP.D.X exist only on RV32. Its arch tests come in
+two groups, `ZfaF` and `ZfaD` (the latter has .S tests too, run with D
+present); it has no `Exceptions*` group of its own, but `SmF` probes FLI
+under each mstatus.FS state once Zfa is claimed. FCVTMOD.W.D's rm field is
+part of its encoding (RTZ only), so DYN there is illegal rather than
+resolved. `tests/zfa.cpp` covers the FLI table and each instruction's flags.
+
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
 Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
