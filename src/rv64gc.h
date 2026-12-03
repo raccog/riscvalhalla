@@ -301,6 +301,26 @@ constexpr u16 FUNCT2C_AND = 0b11;
 constexpr u16 FUNCT2C_SUBW = 0b00;
 constexpr u16 FUNCT2C_ADDW = 0b01;
 
+// Zcb. Its quadrant-0 loads and stores share funct3 0b100 and are told apart
+// by bits 15:10, after which bit 6 splits C.LH from C.LHU and is reserved in
+// C.SH (each halfword access encodes only offset[1]).
+constexpr u16 FUNCT3C_ZCB = 0b100;
+constexpr u16 FUNCT6C_LBU = 0b100000;
+constexpr u16 FUNCT6C_LH = 0b100001;
+constexpr u16 FUNCT6C_SB = 0b100010;
+constexpr u16 FUNCT6C_SH = 0b100011;
+// Its quadrant-1 ops fill the rest of the word-wide CA group beside
+// C.SUBW/C.ADDW: funct2 0b10 is C.MUL, and 0b11 is the unary ops, which pick
+// their operation with the rs2' field (bits 4:2) since they have no rs2.
+constexpr u16 FUNCT2C_MUL = 0b10;
+constexpr u16 FUNCT2C_UNARY = 0b11;
+constexpr u16 UNARYC_ZEXT_B = 0b000;
+constexpr u16 UNARYC_SEXT_B = 0b001;
+constexpr u16 UNARYC_ZEXT_H = 0b010;
+constexpr u16 UNARYC_SEXT_H = 0b011;
+constexpr u16 UNARYC_ZEXT_W = 0b100;
+constexpr u16 UNARYC_NOT = 0b101;
+
 // Zimop's MOP.R.n and MOP.RR.n share OPCODE_SYSTEM/FUNCT3_MOP with no
 // dedicated funct7 per instruction: n is scattered across funct7 bits 6, 5,
 // 2, 1 (and, for MOP.R, rs2 bits 1:0 too), with funct7 bits 4:3 reserved at

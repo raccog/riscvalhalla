@@ -53,13 +53,13 @@
             // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
             // Zb), then alphabetically, then the S extensions. B is spelled
             // out as Zba/Zbb/Zbs, which every parser knows.
-            riscv,isa = "rv64imafdc_zicbop_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zca_zcd_zcmop_zba_zbb_zbs_zkt_svade_svinval";
+            riscv,isa = "rv64imafdc_zicbop_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_svade_svinval";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
                 "zicbop", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
                 "zihintpause", "zihpm", "zimop", "zmmul",
                 "zaamo", "zalrsc", "zawrs",
-                "zca", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
+                "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
                 "svade", "svinval";
 
             cpu0_intc: interrupt-controller {

@@ -839,6 +839,35 @@ u64 Hart::execute() {
             case FUNCT3C_SD:
                 store(rs1C + instr.immDC(), 8, rs2C);
                 break;
+            case FUNCT3C_ZCB:
+                // Zcb's byte and halfword accesses, which are LBU/LHU/LH/SB/SH
+                // with a 2-bit offset and so fault exactly as those do.
+                switch (instr.funct6C()) {
+                case FUNCT6C_LBU:
+                    rdC = load(rs1C + instr.immByteC(), 1);
+                    break;
+                case FUNCT6C_LH:
+                    if ((instr.rawC() >> 6) & 1) {
+                        rdC = sext<16>(load(rs1C + instr.immHalfC(), 2));
+                    } else {
+                        rdC = load(rs1C + instr.immHalfC(), 2);
+                    }
+                    break;
+                case FUNCT6C_SB:
+                    store(rs1C + instr.immByteC(), 1, rs2C);
+                    break;
+                case FUNCT6C_SH:
+                    // Bit 6 set would be a sign-extending store, which is not
+                    // a thing: the encoding is reserved.
+                    if ((instr.rawC() >> 6) & 1) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                    }
+                    store(rs1C + instr.immHalfC(), 2, rs2C);
+                    break;
+                default:
+                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                }
+                break;
             default:
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
             }
@@ -915,8 +944,38 @@ u64 Hart::execute() {
                         case FUNCT2C_ADDW:
                             rs1C = sext<32>(rs1C + rs2C);
                             break;
-                        default:
-                            throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                        // Zcb. C.MUL is MUL, so it needs M or Zmmul, and the
+                        // unary ops borrow from Zbb (sext.b/h, zext.h) and Zba
+                        // (zext.w is add.uw with rs2 = x0); all three are
+                        // here, so none of these needs a gate of its own.
+                        case FUNCT2C_MUL:
+                            rs1C *= rs2C;
+                            break;
+                        case FUNCT2C_UNARY:
+                            switch ((instr.rawC() >> 2) & 0b111) {
+                            case UNARYC_ZEXT_B:
+                                rs1C = static_cast<u8>(rs1C);
+                                break;
+                            case UNARYC_SEXT_B:
+                                rs1C = sext<8>(rs1C);
+                                break;
+                            case UNARYC_ZEXT_H:
+                                rs1C = static_cast<u16>(rs1C);
+                                break;
+                            case UNARYC_SEXT_H:
+                                rs1C = sext<16>(rs1C);
+                                break;
+                            case UNARYC_ZEXT_W:
+                                rs1C = static_cast<u32>(rs1C);
+                                break;
+                            case UNARYC_NOT:
+                                rs1C = ~rs1C;
+                                break;
+                            default:
+                                // 0b110 and 0b111 are reserved.
+                                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
+                            }
+                            break;
                         }
                         break;
                     }

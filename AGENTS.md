@@ -322,13 +322,20 @@ it implies is stated in three places that must agree: `CACHE_BLOCK_SIZE` in
 the DUT yaml, `cache_block_size_exp` in `sail.json`, and
 `riscv,cbop-block-size` in the device tree.
 
+Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
+C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
+its arch tests come in four groups (`Zcb`, `ZcbM`, `ZcbZba`, `ZcbZbb`). All
+three are implemented, so the compressed decoder gates none of them; dropping
+one would mean adding that gate. `tests/zcb.cpp` covers the reserved
+encodings beside Zcb's and the offset-bit order of C.LBU/C.SB.
+
 Zawrs is the NOP flavor (`ZAWRS_NTO_IS_NOP`, sail's `is_nop`): both WRS
 instructions retire at once, so `WRS.NTO` never reaches the `mstatus.TW` trap,
 which only fires on a stall that outlasts its time limit. Making them stall
 means flipping both config flags and adding that trap back.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, B (Zba + Zbb +
-Zbs), Zca, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
+Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zicbop, Zimop,
 Zihintntl, Zihintpause, and M/S/U mode with Sv39, Svbare, Svade and Svinval. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
