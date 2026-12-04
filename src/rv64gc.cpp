@@ -3164,9 +3164,9 @@ static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
 u64 Hart::maskAddress(u64 vaddr) const {
     // The common case pays one test: every PMM field is clear unless
     // software has asked for masking somewhere.
-    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG]) & ENVCFG_PMM_MASK)
-            && !(csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK))
-        return vaddr;
+    static_assert(HSTATUS_HUPMM_SHIFT - ENVCFG_PMM_SHIFT == 16);
+    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK))
+        [[likely]] return vaddr;
     // The privilege (and V) the access is made at counts, as for its
     // translation: MPRV's, or a hypervisor load or store's. senvcfg.PMM
     // governs U and VU, henvcfg.PMM VS, and hstatus.HUPMM a hypervisor load
@@ -3445,7 +3445,7 @@ u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64
 // entries and HS's never match each other's lookups. An entry keeps the
 // VS-stage leaf, with the G-stage leaf's flags and PBMT in its PPN field
 // (TLB_GSTAGE_SHIFT), so that a hit rechecks both stages' permissions live.
-u64 Hart::translateGuest(u64 vaddr, Access type, u64 len, u64 priv) {
+[[gnu::noinline]] u64 Hart::translateGuest(u64 vaddr, Access type, u64 len, u64 priv) {
     if (csrs.pmpChanged) [[unlikely]] {
         flushTlb();
         csrs.pmpChanged = false;

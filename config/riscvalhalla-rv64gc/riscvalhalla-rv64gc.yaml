@@ -58,6 +58,14 @@ implemented_extensions:
   - { name: Zvl64b, version: "= 1.0.0" }
   - { name: Zvl128b, version: "= 1.0.0" }
   - { name: S, version: "= 1.13" }
+  - { name: H, version: "= 1.0.0" }
+  - { name: Sha, version: "= 1.0.0" }
+  - { name: Shcounterenw, version: "= 1.0.0" }
+  - { name: Shgatpa, version: "= 1.0.0" }
+  - { name: Shtvala, version: "= 1.0.0" }
+  - { name: Shvsatpa, version: "= 1.0.0" }
+  - { name: Shvstvala, version: "= 1.0.0" }
+  - { name: Shvstvecd, version: "= 1.0.0" }
   - { name: Sm, version: "= 1.13.0" }
   - { name: Smstateen, version: "= 1.0.0" }
   - { name: U, version: "= 1.0.0" }
@@ -116,14 +124,78 @@ params:
   VECTOR_LS_SEG_PARTIAL_ACCESS: false
   LEGAL_VSTART: "1_stride"
   VECTOR_LS_WHOLEREG_MISALIGNED_LEGAL: true
-  # There is no H, so no vsstatus.
-  VSSTATUS_VS_EXISTS: false
+  # H's vsstatus has VS.
+  VSSTATUS_VS_EXISTS: true
   VECTOR_FF_NO_EXCEPTION_TRIM: false
   VFREDUSUM_NAN: "no_change"
   VFREDUSUM_NODE_ROUNDING_BEHAVIOR: "SEW_precision"
   VFREDUSUM_INACTIVE_NODE_ELEMENT_BEHAVIOR: "additive_identity"
   VFREDUSUM_FINAL_NODE_ELEMENT_BEHAVIOR: "additive_identity"
   IMPRECISE_VECTOR_TRAP_SETTABLE: false
+  # H params: Spike's choices, which the hart follows (sail has no H).
+  # Guest-page faults write the guest physical address >> 2 to htval/mtval2,
+  # a VS-stage table read's included; htinst/mtinst is zero but for a
+  # G-stage fault on a VS-stage table read, which writes the pseudo-
+  # instruction 0x3000 (no UDB parameter covers that one). A vsatp write
+  # with a reserved MODE keeps the old MODE and takes the rest (WARL), as
+  # Spike does. GEILEN is 0 -- hgeie, hgeip and VGEIN are read-only zero --
+  # but UDB's NUM_EXTERNAL_GUEST_INTERRUPTS has a minimum of 1, so it says 1.
+  MUTABLE_MISA_H: false
+  VSXLEN: [64]
+  VUXLEN: [64]
+  VMID_WIDTH: 14
+  VS_MODE_ENDIANNESS: little
+  VU_MODE_ENDIANNESS: little
+  GSTAGE_MODE_BARE: true
+  VSSTAGE_MODE_BARE: true
+  VSTVEC_MODES: [0, 1]
+  HSTATEEN_ENVCFG_TYPE: rw
+  IGNORE_INVALID_VSATP_MODE_WRITES_WHEN_V_EQ_ZERO: false
+  NUM_EXTERNAL_GUEST_INTERRUPTS: 1
+  REPORT_ENCODING_IN_VSTVAL_ON_ILLEGAL_INSTRUCTION: true
+  REPORT_ENCODING_IN_VSTVAL_ON_VIRTUAL_INSTRUCTION: true
+  REPORT_GPA_IN_HTVAL_ON_GUEST_PAGE_FAULT: true
+  REPORT_GPA_IN_TVAL_ON_INSTRUCTION_GUEST_PAGE_FAULT: true
+  REPORT_GPA_IN_TVAL_ON_INTERMEDIATE_GUEST_PAGE_FAULT: true
+  REPORT_GPA_IN_TVAL_ON_LOAD_GUEST_PAGE_FAULT: true
+  REPORT_GPA_IN_TVAL_ON_STORE_AMO_GUEST_PAGE_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_BREAKPOINT: true
+  REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_ACCESS_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_MISALIGNED: true
+  REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_PAGE_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_LOAD_ACCESS_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_LOAD_MISALIGNED: true
+  REPORT_VA_IN_VSTVAL_ON_LOAD_PAGE_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_STORE_AMO_ACCESS_FAULT: true
+  REPORT_VA_IN_VSTVAL_ON_STORE_AMO_MISALIGNED: true
+  REPORT_VA_IN_VSTVAL_ON_STORE_AMO_PAGE_FAULT: true
+  SV39_VSMODE_TRANSLATION: true
+  SV39X4_TRANSLATION: true
+  SV48_VSMODE_TRANSLATION: false
+  SV48X4_TRANSLATION: false
+  SV57_VSMODE_TRANSLATION: false
+  SV57X4_TRANSLATION: false
+  TINST_VALUE_ON_BREAKPOINT: "always zero"
+  TINST_VALUE_ON_FINAL_INSTRUCTION_GUEST_PAGE_FAULT: "always zero"
+  TINST_VALUE_ON_FINAL_LOAD_GUEST_PAGE_FAULT: "always zero"
+  TINST_VALUE_ON_FINAL_STORE_AMO_GUEST_PAGE_FAULT: "always zero"
+  TINST_VALUE_ON_INSTRUCTION_ADDRESS_MISALIGNED: "always zero"
+  TINST_VALUE_ON_LOAD_ACCESS_FAULT: "always zero"
+  TINST_VALUE_ON_LOAD_ADDRESS_MISALIGNED: "always zero"
+  TINST_VALUE_ON_LOAD_PAGE_FAULT: "always zero"
+  TINST_VALUE_ON_MCALL: "always zero"
+  TINST_VALUE_ON_SCALL: "always zero"
+  TINST_VALUE_ON_STORE_AMO_ACCESS_FAULT: "always zero"
+  TINST_VALUE_ON_STORE_AMO_ADDRESS_MISALIGNED: "always zero"
+  TINST_VALUE_ON_STORE_AMO_PAGE_FAULT: "always zero"
+  TINST_VALUE_ON_UCALL: "always zero"
+  TINST_VALUE_ON_VIRTUAL_INSTRUCTION: "always zero"
+  TINST_VALUE_ON_VSCALL: "always zero"
+  TRAP_ON_ECALL_FROM_VS: true
+  HCOUNTENABLE_EN: [true, true, true, true, true, true, true, true,
+                    true, true, true, true, true, true, true, true,
+                    true, true, true, true, true, true, true, true,
+                    true, true, true, true, true, true, true, true]
   # Zicbom/Zicbop/Zicboz params: the block a CBO names, 64 bytes as Zic64b
   # requires. Nothing is cached, so it only has to agree with CACHE_BLOCK_SIZE in rv64gc.h, sail.json's
   # cache_block_size_exp and the device tree's riscv,cbo*-block-size.
