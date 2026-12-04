@@ -39,6 +39,10 @@ constexpr u64 EXCEPTION_INSTR_GUEST_PAGE = 20;
 constexpr u64 EXCEPTION_LOAD_GUEST_PAGE = 21;
 constexpr u64 EXCEPTION_VIRTUAL_INSTR = 22;
 constexpr u64 EXCEPTION_STORE_GUEST_PAGE = 23;
+// The software-check exception (Zicfiss/Zicfilp's cause), which Zimt raises
+// for a tag mismatch with tval SWCHECK_TAG_MISMATCH.
+constexpr u64 EXCEPTION_SOFTWARE_CHECK = 18;
+constexpr u64 SWCHECK_TAG_MISMATCH = 4;
 
 constexpr u32 OPCODE_LOAD = 0b0000011;
 constexpr u32 OPCODE_LOAD_FP = 0b0000111;
@@ -394,6 +398,10 @@ constexpr u32 FUNCT7_MOP_FIXED_BITS = 0b1000000;
 constexpr u32 FUNCT7_MOP_RR_BIT = 0b0000001;
 constexpr u32 RS2_MOP_R_FIXED_MASK = 0b11100;
 constexpr u32 RS2_MOP_R_FIXED_BITS = 0b11100;
+// Zimt's instructions, in MOP.RR.0 (settag) and MOP.RR.1 (gentag, addtag,
+// checktag), with rs2's top bit 0 and its low four bits an immediate.
+constexpr u32 FUNCT7_MOP_RR0 = 0b1000001;
+constexpr u32 FUNCT7_MOP_RR1 = 0b1000011;
 
 constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
@@ -691,6 +699,14 @@ constexpr u64 ENVCFG_PMM_MASK = 3ull << ENVCFG_PMM_SHIFT;
 constexpr u64 ENVCFG_PMM_RESERVED = 0b01;
 constexpr u64 ENVCFG_PMM_PMLEN7 = 0b10;
 constexpr u64 ENVCFG_PMM_PMLEN16 = 0b11;
+// Zimt (the RISC-V memory-tagging draft, optional: Hart::enableZimt).
+// MT_MODE (bits 35:34) enables tagging for the next mode down: 0b10 with
+// 4-bit tags; 0b11 (7-bit tags) is not implemented and 0b01 is reserved,
+// so a write of either keeps the old field. Only senvcfg's is implemented
+// (U-mode), and only while pointer masking is on (senvcfg.PMM).
+constexpr unsigned ENVCFG_MT_SHIFT = 34;
+constexpr u64 ENVCFG_MT_MASK = 3ull << ENVCFG_MT_SHIFT;
+constexpr u64 ENVCFG_MT_TAG4 = 0b10;
 constexpr u64 ENVCFG_CBO_WRITABLE =
     ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK;
@@ -711,6 +727,16 @@ constexpr unsigned MSTATEEN3 = 0x30f;
 constexpr u64 STATEEN_SE = 1ull << 63;
 constexpr u64 MSTATEEN0_ENVCFG = 1ull << 62;
 constexpr u64 MSTATEEN0_WRITABLE = STATEEN_SE | MSTATEEN0_ENVCFG;
+// mstateen0.C, the custom-state gate. The draft leaves its own MT bit
+// unplaced and its CSRs unnumbered, so Zimt's CSRs take custom S-mode
+// addresses and this gate, writable only with Zimt enabled.
+constexpr u64 STATEEN0_C = 1ull << 0;
+// Zimt's and Svatag's U-mode CSRs: svittu, the base of U-mode's virtually
+// indexed tag table (4 KiB aligned), and the gentag exclusion mask, of
+// which only bits 15:0 exist with 4-bit tags (the high half is zero).
+constexpr unsigned SVITTU = 0x5c0;
+constexpr unsigned SENVMTAGEXCLUDE0 = 0x5c1;
+constexpr unsigned SENVMTAGEXCLUDE1 = 0x5c2;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -806,6 +832,11 @@ constexpr u64 PTE_RESERVED_MASK = 0x1fc0000000000000ull;
 // leaf above level 0, and every other PPN[3:0] encoding is reserved; each
 // faults rather than being a hint this hart may ignore.
 constexpr u64 PTE_N = 1ull << 63;
+// Zimt's MTAG: a leaf with it (and not X) is a tagged-data page, one with it
+// and X a tag-check-exempt code page. The draft leaves the bit unplaced; it
+// is RSW's bit 9 here, which every other implementation (Spike, sail)
+// ignores rather than faulting on, and which matters only with Zimt on.
+constexpr u64 PTE_MTAG = 1ull << 9;
 constexpr u64 PTE_NAPOT_PPN_MASK = 0xf;   // the PPN bits that hold the size
 constexpr u64 PTE_NAPOT_64K = 0x8;        // ...and their value for 64 KiB
 // Svpbmt's page-based memory type, bits 62:61: PMA (0), NC (1) or IO (2), with
@@ -1293,6 +1324,10 @@ public:
     // gives nullopt or false.
     std::optional<u64> debugRead(unsigned addr);
     bool debugWrite(unsigned addr, u64 value);
+    // Zimt and Svatag: senvcfg.MT_MODE, mstateen0.C and the U-mode CSRs
+    // (svittu, senvmtagexclude0/1). Off by default, since the arch tests
+    // check senvcfg's and mstateen0's writable bits against sail.
+    void enableZimt();
     void bitset(unsigned addr, u64 mask);
     void bitclear(unsigned addr, u64 mask);
     // Marks the FP (MSTATUS_FS_SHIFT) or vector (MSTATUS_VS_SHIFT) state
@@ -1482,6 +1517,34 @@ struct Hart {
     // it themselves; it is idempotent, so an address masked early (the AMOs',
     // for their reservation and misaligned tval) can be passed on as it is.
     u64 maskAddress(u64 vaddr) const;
+    // maskAddress, plus Zimt's tag check of the access [vaddr, vaddr + len)
+    // when tagging is on for it. Both hide behind maskAddress's one test.
+    u64 checkAddress(u64 vaddr, u64 len, Access type);
+    u64 checkAddressSlow(u64 vaddr, u64 len, Access type);
+    bool pmmActive() const;
+    u64 loadChecked(u64 vaddr, u64 len, Access type);
+    void storeChecked(u64 vaddr, u64 len, u64 value);
+    u64 maskAmoAddress(u64 vaddr);
+    u64 maskCboZeroAddress(u64 vaddr);
+    // Whether Zimt is on for an explicit access at the effective privilege
+    // (MPRV's included): U-mode, not a guest, senvcfg.MT_MODE set and
+    // pointer masking applied (so MXR, which turns masking off, turns
+    // tagging off too). `current` asks about the mode the hart is in
+    // instead, as the tag instructions do.
+    bool tagging(bool current) const;
+    // Zimt's instructions (MOP.RR.0/1 when enabled). Returns rd's value.
+    u64 executeZimt(const Instr &instr, u64 rs1);
+    // Svatag's table: the address of the byte holding the tag of the chunk
+    // at `vaddr`, and loading or storing that tag. A fault on the table is
+    // a load's (store's for settag) naming the tag's address.
+    u64 tagAddress(u64 vaddr) const;
+    u8 loadTag(u64 vaddr);
+    void storeTag(u64 vaddr, u8 tag);
+    // Svatag's protection of the table: an access overlapping it faults.
+    void checkTagTableOverlap(u64 vaddr, u64 len, Access type) const;
+    // The checks themselves, chunk by chunk over [vaddr, vaddr + len) for
+    // the pointer tag `tag`: a mismatch is a software-check exception.
+    void compareTags(u64 vaddr, u64 len, u64 tag);
 
     // The AMOs read through their store's access type: an AMO reports a
     // store/AMO fault for both halves of its read-modify-write.
@@ -1581,5 +1644,28 @@ struct Hart {
     // have, and devices that keep time see it pass through stepCount. Only
     // meaningful while `waiting`.
     void idle(u64 steps);
+
+    // Zimt, the draft memory-tagging extension (and Svatag's tag table for
+    // U-mode), off unless enableZimt is called before the hart runs. Off,
+    // its MOPs are plain Zimop and nothing else changes.
+    bool zimt = false;
+    void enableZimt() {
+        zimt = true;
+        csrs.enableZimt();
+    }
+    // gentag's pseudorandom source: xorshift64, seeded the same every run
+    // so that runs repeat.
+    u64 tagSeed = 0x9e3779b97f4a7c15ull;
+    // What tagging cost, for a benchmark to report: accesses checked, the
+    // tag-table bytes read and written, and the checks that failed.
+    struct TagStats {
+        u64 checkedAccesses = 0, tagLoads = 0, tagStores = 0, mismatches = 0;
+    } tagStats;
+    // An AMO masks its address up front (maskAmoAddress), so its tag check,
+    // made at its first access, takes the tag from amoPointer, and its
+    // second access is not checked again. Good for the step it was set in.
+    u64 amoPointer = 0;
+    u64 amoStep = ~0ull;
+    bool amoTagDone = false;
 };
 

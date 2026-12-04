@@ -44,6 +44,8 @@ static void usage(const char *argv0) {
         << "                        10000000), used to pace idle time\n"
         << "  --no-idle-sleep       skip idle time as fast as possible instead of\n"
         << "                        letting it pass at wall-clock speed\n"
+        << "  --zimt                implement Zimt, the draft memory-tagging\n"
+        << "                        extension (U-mode, Svatag's tag table)\n"
         << "  --max-steps N         stop after N steps (counted once no debugger\n"
         << "                        is attached)\n"
         << "  --gdb PORT            wait, stopped at the entry point, for gdb to\n"
@@ -115,6 +117,7 @@ int main(int argc, char **argv) {
     u64 timebaseHz = 10000000;
     bool idleSleep = true;
     bool verbose = false;
+    bool zimt = false;
     long gdbPort = -1;
     std::string commitLogPath;
     bool cosimOn = false;
@@ -159,6 +162,7 @@ int main(int argc, char **argv) {
         else if (arg == "--cosim-log") cosimLog = value();
 #endif
         else if (arg == "--no-idle-sleep") idleSleep = false;
+        else if (arg == "--zimt") zimt = true;
         else if (arg == "-v") verbose = true;
         else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
         else if (!arg.empty() && arg[0] == '-') {
@@ -187,6 +191,7 @@ int main(int argc, char **argv) {
     if (dtb.empty()) {
         std::cerr << "machine: warning: no --dtb; firmware gets a1 = 0\n";
     }
+    if (zimt) platform.hart.enableZimt();
     platform.boot(entry, dtbAddr);
 
     // A commit record per step, for a log or for the lockstep check. The

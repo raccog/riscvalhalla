@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -389,6 +390,62 @@ std::string GdbStub::insertPoint(const std::string &args, bool insert) {
     return "OK";
 }
 
+// Zimt's tags, which no gdb packet carries for RISC-V (gdb's memory-tag
+// packets are AArch64's alone), so a monitor command shows them:
+//
+//   monitor tags ADDR [LEN]   the 4-bit tag of each 16-byte chunk of
+//                             [ADDR, ADDR + LEN) (LEN 256 by default), read
+//                             from svittu's table through the current
+//                             mode's translation; ADDR's own tag bits
+//                             (63:57, PMLEN 7's) are ignored
+//   monitor zimt              whether Zimt is on, its CSRs, and its counts
+std::string GdbStub::monitor(const std::string &command) {
+    Hart &hart = platform.hart;
+    std::istringstream in(command);
+    std::string word;
+    in >> word;
+    std::ostringstream out;
+    if (word == "zimt") {
+        if (!hart.zimt) return "Zimt is not implemented (run with --zimt)\n";
+        const u64 senvcfg = hart.csrs.regs[SENVCFG];
+        const u64 mt = (senvcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT;
+        const u64 pmm = (senvcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+        const bool on = mt == ENVCFG_MT_TAG4 && (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16);
+        out << "senvcfg.MT_MODE " << mt << ", senvcfg.PMM " << pmm << ": U-mode tagging "
+            << (on ? "on" : "off") << "\n" << std::hex << "svittu 0x" << hart.csrs.regs[SVITTU]
+            << ", senvmtagexclude0 0x" << hart.csrs.regs[SENVMTAGEXCLUDE0] << std::dec << "\n"
+            << hart.tagStats.checkedAccesses << " checked accesses, " << hart.tagStats.tagLoads
+            << " tag loads, " << hart.tagStats.tagStores << " tag stores, "
+            << hart.tagStats.mismatches << " mismatches\n";
+        return out.str();
+    }
+    if (word == "tags") {
+        if (!hart.zimt) return "Zimt is not implemented (run with --zimt)\n";
+        u64 addr = 0, len = 256;
+        std::string a, l;
+        in >> a >> l;
+        try {
+            addr = std::stoull(a, nullptr, 0);
+            if (!l.empty()) len = std::stoull(l, nullptr, 0);
+        } catch (const std::exception &) {
+            return "usage: monitor tags ADDR [LEN]\n";
+        }
+        addr &= (1ull << 57) - 1;
+        len = std::min<u64>(len, 4096);
+        out << std::hex;
+        for (u64 chunk = addr & ~15ull; chunk < addr + len; chunk += 16) {
+            u8 byte;
+            out << "0x" << chunk << ": ";
+            if (hart.debugRead(hart.tagAddress(chunk), &byte, 1))
+                out << ((chunk >> 4) & 1 ? byte >> 4 : byte & 15) << "\n";
+            else
+                out << "(tag table unreadable at 0x" << hart.tagAddress(chunk) << ")\n";
+        }
+        return out.str();
+    }
+    return "monitor commands: tags ADDR [LEN], zimt\n";
+}
+
 std::string GdbStub::features(const std::string &annex, u64 offset, u64 length) {
     if (annex != "target.xml") return "E00";
     const std::string xml = targetXml();
@@ -654,6 +711,17 @@ std::string GdbStub::handle(const std::string &packet, bool &resumeOut, bool &st
         if (packet == "qfThreadInfo") return "m1";
         if (packet == "qsThreadInfo") return "l";
         if (packet == "qSymbol::") return "OK";
+        if (packet.rfind("qRcmd,", 0) == 0) {
+            std::string command;
+            for (size_t i = 6; i + 1 < packet.size(); i += 2) {
+                const int hi = hexDigit(packet[i]), lo = hexDigit(packet[i + 1]);
+                if (hi < 0 || lo < 0) return "E00";
+                command += static_cast<char>(hi * 16 + lo);
+            }
+            std::string out;
+            for (const char c : monitor(command)) out += hexByte(static_cast<u8>(c));
+            return out.empty() ? "OK" : out;
+        }
         return "";
     case 'Q':
         if (packet == "QStartNoAckMode") {

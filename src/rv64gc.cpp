@@ -501,7 +501,19 @@ static u64 legalizeEnvcfg(u64 old, u64 written) {
         written &= ~ENVCFG_CBIE_MASK;
     if (((written & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT) == ENVCFG_PMM_RESERVED)
         written = (written & ~ENVCFG_PMM_MASK) | (old & ENVCFG_PMM_MASK);
+    // Zimt's MT_MODE (writable only when enabled): 4-bit tags or off; the
+    // reserved 0b01 and the 7-bit 0b11 keep the field, so software probing
+    // for 7-bit tags reads back that there are none.
+    const u64 mt = (written & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT;
+    if (mt != 0 && mt != ENVCFG_MT_TAG4)
+        written = (written & ~ENVCFG_MT_MASK) | (old & ENVCFG_MT_MASK);
     return written;
+}
+
+// The gentag exclusion mask must leave some tag to generate: a write
+// excluding all sixteen keeps the old mask.
+static u64 legalizeTagExclude(u64 old, u64 written) {
+    return (written & 0xffff) == 0xffff ? old : written;
 }
 
 // hgatp.MODE is WARL over Bare and Sv39x4. Another mode keeps the old one
@@ -760,6 +772,17 @@ std::vector<u16> Csrs::storedCsrs() const {
     return out;
 }
 
+void Csrs::enableZimt() {
+    table[SENVCFG].writeMask |= ENVCFG_MT_MASK;
+    table[SENVCFG].readMask |= ENVCFG_MT_MASK;
+    table[MSTATEEN0].writeMask |= STATEEN0_C;
+    implement({0, ~0xfffull, ~0ull, SVITTU});
+    implement({0, 0xffff, ~0ull, SENVMTAGEXCLUDE0, std::nullopt, std::nullopt,
+               legalizeTagExclude});
+    implement({0, 0, ~0ull, SENVMTAGEXCLUDE1});
+    reset();
+}
+
 void Csrs::implement(const CsrEntry &entry) {
     implemented.set(entry.addr);
     table[entry.addr] = entry;
@@ -862,6 +885,14 @@ unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v) const {
         break;
     case HENVCFG:
         if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_ENVCFG)) illegalCsr();
+        break;
+    case SVITTU:
+    case SENVMTAGEXCLUDE0:
+    case SENVMTAGEXCLUDE1:
+        // Zimt's CSRs, behind mstateen0.C. A guest has no Zimt (henvcfg
+        // has no MT_MODE), so they are HS-mode's alone.
+        if (priv < PRIV_M && !(stateen(0) & STATEEN0_C)) illegalCsr();
+        if (v) virtualCsr();
         break;
     default:
         if (addr >= SSTATEEN0 && addr <= SSTATEEN3) {
@@ -1271,6 +1302,30 @@ void Hart::reset(u64 entry) {
 Instr Hart::decode() {
     u32 raw = fetchInstr(pc);
     return Instr{raw};
+}
+
+// Pointer masking and Zimt's tag check share maskAddress's one test: Zimt
+// is on only where masking is, and every PMM field is clear unless software
+// asked for masking somewhere.
+[[gnu::always_inline]] inline bool Hart::pmmActive() const {
+    return (csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK;
+}
+
+[[gnu::always_inline]] inline u64 Hart::checkAddress(u64 vaddr, u64 len, Access type) {
+    if (!pmmActive()) [[likely]] return vaddr;
+    return checkAddressSlow(vaddr, len, type);
+}
+
+// The AMOs mask their address up front; with Zimt, the tag it carried is
+// kept for the check their first access makes (checkAddressSlow).
+[[gnu::always_inline]] inline u64 Hart::maskAmoAddress(u64 vaddr) {
+    if (!pmmActive()) [[likely]] return vaddr;
+    if (zimt) {
+        amoPointer = vaddr;
+        amoStep = stepCount;
+        amoTagDone = false;
+    }
+    return maskAddress(vaddr);
 }
 
 u64 Hart::execute() {
@@ -2179,7 +2234,9 @@ u64 Hart::execute() {
     case OPCODE_AMO:
         // Masked up front, so the reservation, SC's match against it and a
         // misaligned trap's tval all see the address actually accessed.
-        rs1 = maskAddress(rs1);
+        // Zimt checks the pointer's tag at the AMO's first access (after
+        // the misaligned and illegal checks below), and only there.
+        rs1 = maskAmoAddress(rs1);
         // MISALIGNED_AMO is false, so a read-modify-write AMO traps rather
         // than splitting the access, and LRSC_MISALIGNED_BEHAVIOR makes SC
         // trap whether or not its reservation is still live. LR is excluded:
@@ -2661,7 +2718,8 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
             // The spec leaves the result unspecified; this always writes 0.
-            rd = 0;
+            // Zimt's four live among them (executeZimt sorts them out).
+            rd = zimt ? executeZimt(instr, rs1) : 0;
             break;
         default:
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
@@ -3526,12 +3584,20 @@ u64 Hart::guestTag(u64 vsatp, u64 hgatp) {
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
     if (COMMIT_RECORDING && memLog) [[unlikely]] {
-        const u64 masked = maskAddress(vaddr);
+        const u64 masked = checkAddress(vaddr, len, type);
         const u64 value = loadMasked(masked, len, type);
         memLog->push_back({masked, len, value, false});
         return value;
     }
-    return loadMasked(maskAddress(vaddr), len, type);
+    // Masking (and Zimt) take a path of their own, which leaves the common
+    // one as it was without them: no call that could change the hart's
+    // state joins it.
+    if (pmmActive()) [[unlikely]] return loadChecked(vaddr, len, type);
+    return loadMasked(vaddr, len, type);
+}
+
+[[gnu::noinline]] u64 Hart::loadChecked(u64 vaddr, u64 len, Access type) {
+    return loadMasked(checkAddressSlow(vaddr, len, type), len, type);
 }
 
 [[gnu::always_inline]] inline u64 Hart::loadMasked(u64 vaddr, u64 len, Access type) {
@@ -3567,13 +3633,18 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 }
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
-    vaddr = maskAddress(vaddr);
     if (COMMIT_RECORDING && memLog) [[unlikely]] {
+        vaddr = checkAddress(vaddr, len, Access::Store);
         storeMasked(vaddr, len, value);
         memLog->push_back({vaddr, len, len < 8 ? value & ((1ull << (8 * len)) - 1) : value, true});
         return;
     }
+    if (pmmActive()) [[unlikely]] return storeChecked(vaddr, len, value);
     storeMasked(vaddr, len, value);
+}
+
+[[gnu::noinline]] void Hart::storeChecked(u64 vaddr, u64 len, u64 value) {
+    storeMasked(checkAddressSlow(vaddr, len, Access::Store), len, value);
 }
 
 [[gnu::always_inline]] inline void Hart::storeMasked(u64 vaddr, u64 len, u64 value) {
@@ -3681,8 +3752,15 @@ void Hart::cacheBlockManage(u64 vaddr) {
     }
 }
 
+// CBO.ZERO's address masked, its whole block tag-checked as a store.
+u64 Hart::maskCboZeroAddress(u64 vaddr) {
+    if (zimt) [[unlikely]] checkAddress(vaddr & ~(CACHE_BLOCK_SIZE - 1), CACHE_BLOCK_SIZE, Access::Store);
+    return maskAddress(vaddr);
+}
+
 void Hart::cacheBlockZero(u64 vaddr) {
-    vaddr = maskAddress(vaddr);
+    // Zimt checks every chunk of the block, as a store.
+    vaddr = maskCboZeroAddress(vaddr);
     // One translation covers the block, which cannot cross a page: it is a
     // store's, so W and D are needed and faults are a store's already. Only
     // main memory supports CBO.ZERO (sail.json's supports_cbo_zero), so a

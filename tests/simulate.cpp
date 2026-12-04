@@ -536,6 +536,8 @@ struct Checks {
     std::string cosimIsa;
     std::string cosimLog;
     bool verbose = false;
+    // Zimt (the draft memory-tagging extension), off unless --zimt.
+    bool zimt = false;
 };
 
 static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
@@ -575,6 +577,7 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
     // the RAM its environment boots on beyond what the ELF carries.
     if (arch) addPlatform(hart, console);
     else addDram(hart);
+    if (checks.zimt) hart.enableZimt();
     hart.reset(elf.header.entry);
     result.started = true;
 
@@ -844,6 +847,11 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace, const Check
     if (result.started) {
         std::cout << "  steps: " << std::dec << result.steps << "\n";
         std::cout << "  pc:    " << hex(hart.pc) << "\n";
+        if (hart.zimt) {
+            std::cout << "  zimt:  " << hart.tagStats.checkedAccesses << " checked accesses, "
+                      << hart.tagStats.tagLoads << " tag loads, " << hart.tagStats.tagStores
+                      << " tag stores, " << hart.tagStats.mismatches << " mismatches\n";
+        }
         if (!result.report.empty()) std::cout << result.report;
         if (result.status != Status::Pass) {
             dumpRegs(hart);
@@ -968,6 +976,7 @@ static void usage(const char *program) {
         << "  --cosim-isa ISA  Spike's ISA string (default: the hart's)\n"
         << "  --cosim-log F    Spike's own commit log (needs an ELF)\n"
 #endif
+        << "  --zimt           implement Zimt, the draft memory-tagging extension\n"
         << "  -v, --verbose    print a line for every test, not just failures\n"
         << "  -h, --help       show this message\n";
 }
@@ -993,6 +1002,8 @@ int main(int argc, char **argv) {
             verbose = true;
         } else if (arg == "--trace") {
             trace = true;
+        } else if (arg == "--zimt") {
+            checks.zimt = true;
 #ifdef RVH_COSIM
         } else if (arg == "--cosim") {
             checks.cosim = true;

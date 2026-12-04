@@ -167,7 +167,8 @@ struct Session {
     std::thread server;
     Client gdb{};
 
-    Session() {
+    explicit Session(bool zimt = false) {
+        if (zimt) platform.hart.enableZimt();
         loadProgram(platform);
         CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
         // A stub that stops answering fails the test rather than hanging it.
@@ -423,6 +424,43 @@ static void translatedMemory() {
     CHECK(s.outcome.end == GdbStub::End::Disconnected);
 }
 
+static std::string monitor(Client &gdb, const std::string &command) {
+    std::string packet = "qRcmd,";
+    for (const char c : command) {
+        char hex[3];
+        std::snprintf(hex, sizeof hex, "%02x", static_cast<unsigned char>(c));
+        packet += hex;
+    }
+    const std::string reply = gdb.ask(packet);
+    std::string text;
+    for (size_t i = 0; i + 1 < reply.size(); i += 2)
+        text += static_cast<char>(std::stoi(reply.substr(i, 2), nullptr, 16));
+    return text;
+}
+
+// Zimt's tags through `monitor`: the table read where svittu says, two
+// tags a byte, the pointer's own tag bits ignored.
+static void zimtMonitor() {
+    {
+        Session s;
+        CHECK(monitor(s.gdb, "zimt").find("not implemented") != std::string::npos);
+        s.finish(true);
+    }
+    Session s(true);
+    Client &gdb = s.gdb;
+    const u64 svittu = BASE + 0x80000 - (BASE >> 5);   // 4 KiB aligned
+    const u64 table = svittu + (DATA >> 5);
+    CHECK_EQ(setReg(gdb, GdbStub::REG_CSR0 + SVITTU, svittu), std::string("OK"));
+    CHECK_EQ(gdb.ask("M" + hexNum(table) + ",1:a5"), std::string("OK"));
+    const std::string tags = monitor(gdb, "tags 0x" + hexNum(DATA | (7ull << 60)) + " 48");
+    CHECK(tags.find(hexNum(DATA) + ": 5\n") != std::string::npos);
+    CHECK(tags.find(hexNum(DATA + 16) + ": a\n") != std::string::npos);
+    CHECK(tags.find(hexNum(DATA + 32) + ": 0\n") != std::string::npos);
+    CHECK(monitor(gdb, "zimt").find("U-mode tagging off") != std::string::npos);
+    CHECK(monitor(gdb, "frobnicate").find("monitor commands") != std::string::npos);
+    s.finish(true);
+}
+
 static void noAckMode() {
     Session s;
     Client &gdb = s.gdb;
@@ -456,6 +494,7 @@ int main() {
         breakpointsAndWatchpoints();
         breakpointAfterWfi();
         translatedMemory();
+        zimtMonitor();
         noAckMode();
         badChecksumIsRefused();
     } catch (const std::exception &e) {

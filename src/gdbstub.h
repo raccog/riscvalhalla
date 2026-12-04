@@ -85,6 +85,9 @@ private:
     std::string readMemory(u64 addr, u64 len);
     std::string insertPoint(const std::string &args, bool insert);
     std::string features(const std::string &annex, u64 offset, u64 length);
+    // gdb's `monitor` commands (qRcmd), whose text output comes back
+    // whole: `monitor tags ADDR [LEN]` and `monitor zimt` (see there).
+    std::string monitor(const std::string &command);
 
     // Runs the guest until it stops, and the stop reply that says why.
     std::string resume(bool step, const std::function<bool()> &hostPoll, bool &finished,

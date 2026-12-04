@@ -50,6 +50,7 @@ bool isIdentity(unsigned addr) {
 //   entry the hart holds with none of R, W and X and Spike without R or W.
 // - mhpmevent's selector: the hart holds 32 bits of it (bits 31:0), as sail
 //   does; Spike holds bits 55:0.
+// - senvcfg.MT_MODE (Zimt, with --zimt): Spike has no Zimt, so holds zero.
 struct KnownWarl {
     unsigned addr;
     u64 bits;
@@ -60,6 +61,7 @@ constexpr KnownWarl KNOWN_WARL[] = {
     {MSTATEEN0 + 2, 1ull << 63},
     {MSTATEEN0 + 3, 1ull << 63},
     {SSTATEEN0, 1},
+    {SENVCFG, ENVCFG_MT_MASK},
     {MEDELEG, (1ull << 18) | 1},
     {MTVEC, 1},
     {STVEC, 1},
@@ -137,8 +139,28 @@ bool writesMcountinhibit(const Commit &c) {
     return !c.trap && c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
         && (c.insn >> 20) == MCOUNTINHIBIT;
 }
+// And Zimt (the draft memory-tagging extension, --zimt), which Spike lacks:
+// its four MOPs, which Spike runs as MOPs that write rd = 0; a tag-check
+// fault, where Spike makes the access (and any store it did is undone from
+// the hart's memory); and a CSR instruction naming one of Zimt's CSRs,
+// which Spike does not have. settag's tag stores are copied over too.
+bool isZimtMop(const Commit &c) {
+    const u32 f7 = c.insn >> 25;
+    return c.insnLen == 4 && (c.insn & 0x7f) == OPCODE_SYSTEM && ((c.insn >> 12) & 7) == FUNCT3_MOP
+        && (f7 == FUNCT7_MOP_RR0 || f7 == FUNCT7_MOP_RR1) && !((c.insn >> 24) & 1);
+}
+bool isTagFault(const Commit &c) {
+    return c.trap && !c.interrupt && c.cause == EXCEPTION_SOFTWARE_CHECK
+        && c.tval == SWCHECK_TAG_MISMATCH;
+}
+bool isZimtCsr(unsigned a) { return a == SVITTU || a == SENVMTAGEXCLUDE0 || a == SENVMTAGEXCLUDE1; }
+bool namesZimtCsr(const Commit &c) {
+    return c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
+        && isZimtCsr(c.insn >> 20);
+}
 bool resyncable(const Commit &c) {
-    if (isMisalignedAtomic(c) || writesMcountinhibit(c)) return true;
+    if (isMisalignedAtomic(c) || writesMcountinhibit(c) || isTagFault(c)) return true;
+    if (isZimtMop(c) || namesZimtCsr(c)) return true;
     return !c.trap && c.insnLen == 4
         && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c)
             || writesMisa(c));
@@ -375,7 +397,7 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         for (const CsrWrite &w : c.csrWrites) csrs.insert(w.addr);
         for (const auto &[a, v] : ref.csrWrites()) csrs.insert(a);
         for (unsigned a : csrs) {
-            if (isCounter(a) || isIdentity(a)) continue;
+            if (isCounter(a) || isIdentity(a) || isZimtCsr(a)) continue;
             const auto d = dut.csr(a);
             const auto r = ref.csr(a);
             if (!d && !r) continue;
@@ -387,7 +409,18 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         std::vector<std::tuple<u64, u64, unsigned>> stores;
         for (const MemAccess &a : c.mem)
             if (a.store) stores.push_back({a.vaddr, a.data, static_cast<unsigned>(a.len)});
-        const auto refStores = ref.stores();
+        auto refStores = ref.stores();
+        // Under Ssnpm the hart records a store's masked address, Spike the
+        // address as given: a U-mode store compares the bits PMLEN keeps.
+        if (const auto senvcfg = dut.csr(SENVCFG); senvcfg && c.priv == PRIV_U && !c.virt) {
+            const u64 pmm = (*senvcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+            if (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16) {
+                const u64 keep = (1ull << (pmm == ENVCFG_PMM_PMLEN7 ? 57 : 48)) - 1;
+                for (usize i = 0; i < std::min(stores.size(), refStores.size()); ++i)
+                    if (((std::get<0>(stores[i]) ^ std::get<0>(refStores[i])) & keep) == 0)
+                        std::get<0>(refStores[i]) = std::get<0>(stores[i]);
+            }
+        }
         for (usize i = 0; i < std::max(stores.size(), refStores.size()); ++i) {
             const auto say = [&](const std::tuple<u64, u64, unsigned> &s) {
                 return std::to_string(std::get<2>(s)) + " bytes " + hex(std::get<1>(s)) + " at "
@@ -419,14 +452,30 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         align(MISA);
         for (unsigned a : KEY_CSRS)
             if (a != MIP) align(a);
-        if (isSc(c)) {
+        if (isZimtMop(c) && (c.insn >> 25) == FUNCT7_MOP_RR0 && ((c.insn >> 7) & 31) == 0) {
+            // settag: the table bytes it may have written, as the hart has
+            // them. rs1 is unchanged; its address bits are below PMLEN 7's.
+            const u64 rs1 = dut.x((c.insn >> 15) & 31) & ((1ull << 57) - 1) & ~15ull;
+            const u64 chunks = ((c.insn >> 20) & 15) + 1;
+            if (const auto svittu = dut.csr(SVITTU)) {
+                for (u64 at = *svittu + (rs1 >> 5); at <= *svittu + ((rs1 + 16 * (chunks - 1)) >> 5); ++at) {
+                    u8 byte;
+                    u64 paddr = 0;
+                    if (dut.readMemory(at, &byte, 1, paddr)) ref.writeMemory(paddr, &byte, 1);
+                }
+            }
+        }
+        if (isSc(c) || isTagFault(c)) {
             std::vector<std::pair<u64, u64>> written;   // vaddr, len: either side's
             for (const auto &[vaddr, data, len] : ref.stores()) written.push_back({vaddr, len});
             for (const MemAccess &a : c.mem) if (a.store) written.push_back({a.vaddr, a.len});
             for (const auto &[vaddr, len] : written) {
                 u8 bytes[8];
                 u64 paddr = 0;
-                if (len <= 8 && dut.readMemory(vaddr, bytes, len, paddr))
+                // A tag fault's pointer is a U-mode one, tagged: its
+                // address is the bits below PMLEN 7's.
+                const u64 at = isTagFault(c) ? vaddr & ((1ull << 57) - 1) : vaddr;
+                if (len <= 8 && dut.readMemory(at, bytes, len, paddr))
                     ref.writeMemory(paddr, bytes, len);
             }
         }

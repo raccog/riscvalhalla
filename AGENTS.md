@@ -23,6 +23,9 @@ make boot KERNEL=boot/Image
 make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
 make cosim-tests           # the same, less the unit tests, every step checked against Spike
 make hyp-tests             # riscv-hyp-tests alone (cosim-hyp-tests: against Spike)
+make zimt-tests            # Zimt (memory tagging): unit tests and the bare-metal test
+make zimt-bench            # the tagging allocator's benchmark, with and without --zimt
+make cosim-zimt-tests      # both bare-metal Zimt programs against Spike
 ```
 
 Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
@@ -685,6 +688,82 @@ and both stay unsupported in `sail.json`. riscv-arch-test has no
 pointer-masking tests (the S group's CSR walk only checks PMM never reads
 0b01); `tests/ssnpm.cpp` covers it. Linux 6.8 predates its use
 (`PR_SET_TAGGED_ADDR_CTRL` arrived in 6.13), so the boot never sets PMM.
+
+Zimt, memory tagging, is optional (`--zimt` on `simulate` and `machine`,
+`Hart::enableZimt` before the hart runs) and off by default: it follows
+the RISC-V memory-tagging task group's draft (riscv/riscv-memory-tagging,
+read on 2026-12-04), which nothing ratified yet, and off, the arch tests
+see senvcfg and mstateen0 exactly as sail does. It is claimed nowhere (not
+the device tree, `sail.json`, the DUT yaml or `COSIM_DEFAULT_ISA`). What is
+implemented is the draft's U-mode: Zimt with Svatag's tag table, 4-bit tags,
+precise faults only (the draft dropped async). Ryan chose all four of those.
+
+- `senvcfg.MT_MODE` (bits 35:34): 0b10 turns tagging on for U-mode, 0b11
+  (7-bit tags) and the reserved 0b01 keep the field. Tagging also needs
+  pointer masking on (`senvcfg.PMM`), and is off wherever masking is
+  (MXR, S, M, a guest, HLV/HSV); MPRV with MPP=U is checked (the draft's
+  `mstatus.MTAG_I` opt-out is not implemented). menvcfg/mseccfg/henvcfg's
+  MT_MODE, `hstatus.VUMT_MODE` and Smvatag are not implemented.
+- A pointer's tag is bits 63:60. Each 16-byte chunk has a 4-bit tag in
+  U-mode's virtually indexed tag table, two to a byte (the even chunk in
+  the low nibble), at `svittu + (va >> 5)`, read through U-mode's own
+  translation: a fault there is a load page or access fault naming the
+  tag's address (settag's is a store's).
+- The draft leaves CSR numbers and the stateen bit open, so `svittu` (0x5c0,
+  4 KiB aligned), `senvmtagexclude0` (0x5c1, bits 15:0, a write excluding
+  all 16 keeps the old mask) and `senvmtagexclude1` (0x5c2, zero) are
+  custom S-mode CSRs behind `mstateen0.C`, which is writable only with
+  Zimt. It also leaves MTAG's PTE bit open: it is RSW bit 9 (`PTE_MTAG`),
+  which sail and Spike ignore, so a tagged page is no reserved-bit fault
+  anywhere.
+- Checked: U-mode's loads, stores, AMOs (once, at the first access, with
+  the tag rs1 carried: `maskAmoAddress` keeps it) and CBO.ZERO (all four
+  chunks), vector elements one by one, each chunk an access touches.
+  Under Sv39 only a tagged-data page (MTAG, not X) is checked, over both
+  pages if an access straddles onto one; under Bare everything is. Never
+  checked: an access based on sp (rs1 = x2, or C.*SP), or one made by code
+  on a tag-check-exempt page (MTAG and X). A mismatch is a software-check
+  exception (cause 18) with tval 4. Before any of that, an access
+  overlapping the table is an access fault: under Sv39 the table spans
+  the tags of [0, 2^38) (8 GiB from svittu), under Bare the tags of RAM,
+  lowest byte to highest (the draft leaves Bare to the implementation).
+- The instructions are Zimop's MOP.RR.0/1 with rs2's top bit clear and
+  its low four bits an immediate: `settag rs1, #n` (MOP.RR.0, rd = 0) tags
+  chunks 0..n; on MOP.RR.1, rd = 0 is `checktag rs1, #n` (always checks,
+  whatever the pages say), rs1 = 0 and imm = 0 is `gentag rd` (a tag the
+  exclusion mask allows, from a fixed-seed xorshift so runs repeat), and
+  imm != 0 is `addtag rd, rs1, #imm`. With tagging off (Zimt present) they
+  are MOPs, but addtag copies rs1; without Zimt every one writes 0.
+  `executeZimt` sorts them out; `src/zimt.cpp` holds all of it.
+- Cost: nothing is added to the common load/store path. `load` and
+  `store` branch on the same PMM test as before (`pmmActive`) to
+  `loadChecked`/`storeChecked`, so nothing that can change the hart joins
+  the fast path. zimt.cpp must not call the interpreter's hot helpers that
+  LTO inlines because they have one caller: calling `fetchInstr` from
+  `checkAddressSlow` cost the PGO build 10% (115 to 103 MIPS), which is
+  why it reads the instruction with `debugRead`. Measured on the 40M-step
+  Linux boot (2026-12-04): release 64-65 MIPS before and after (within
+  1%), PGO 115-116 both.
+- `tests/zimt.cpp` covers the CSRs, the instructions on, off and absent,
+  what is and is not checked, and the table's faults. `tests/zimt/` is a
+  bare-metal runtime (M-mode turns tagging on with satp Bare, puts the
+  table at the top of RAM, runs main in U-mode and counts and skips tag
+  faults), a tagging allocator (`tagalloc.c`: a fresh nonzero tag per
+  block, tag 0 for headers and freed memory, checktag on free), a directed
+  test (`zimt_test.c`) and a benchmark (`zimt_bench.c`), all run with
+  `--zimt --ram 8`. simulate's report adds a `zimt:` line of
+  `Hart::tagStats` (checked accesses, tag loads and stores, mismatches).
+- Cosim: Spike has no Zimt, so `resyncable()` takes the four MOPs, a
+  tag-check fault (whose access Spike makes; a store it made is undone
+  from the hart's memory), and CSR instructions naming Zimt's CSRs; a
+  settag's table bytes are copied into Spike. `tolerated()` lets
+  senvcfg.MT_MODE differ. Under Ssnpm the hart logs a store's masked
+  address and Spike the address as given, so U-mode stores compare only
+  the bits PMLEN keeps.
+- GDB: no RISC-V gdb speaks memory tags (the packets are AArch64's), so
+  `monitor tags ADDR [LEN]` prints each chunk's tag (through the current
+  mode's translation, ADDR's tag bits ignored) and `monitor zimt` the
+  state and counts (`tests/gdbstub.cpp`).
 
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why

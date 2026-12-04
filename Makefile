@@ -1,5 +1,5 @@
-LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp
-TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp tests/hypervisor.cpp
+LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp src/zimt.cpp
+TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/zimt.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp tests/hypervisor.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
 TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
@@ -7,6 +7,8 @@ TOOL_OBJS := $(TOOL_SRC:%.cpp=obj_dir/%.o)
 
 RISCV_PREFIX ?= riscv64-elf-
 H_TESTS := obj_dir/h/hypervisor.elf
+ZIMT_TESTS := obj_dir/zimt-elf/zimt_test.elf
+ZIMT_SIM_ARGS := --zimt --ram 8 --max-steps 2000000000
 
 # riscv-hyp-tests (github.com/josecm/riscv-hyp-tests), cloned beside Spike.
 # It wants newlib's headers, which the Homebrew toolchain lacks, and nothing
@@ -36,7 +38,7 @@ all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/zimt obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/plic
@@ -48,6 +50,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/sscofpmf
 	./obj_dir/stateen
 	./obj_dir/ssnpm
+	./obj_dir/zimt
 	./obj_dir/svpbmt
 	./obj_dir/svnapot
 	./obj_dir/zicbom
@@ -61,6 +64,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/hypervisor
 	./obj_dir/gdbstub
 	for t in $(H_TESTS); do ./obj_dir/simulate $$t || exit 1; done
+	for t in $(ZIMT_TESTS); do ./obj_dir/simulate $(ZIMT_SIM_ARGS) $$t || exit 1; done
 	$(if $(HYP_HAVE),$(MAKE) hyp-tests)
 	# Last: it exits non-zero over the 40 known failures (see AGENTS.md).
 	./obj_dir/simulate
@@ -194,8 +198,9 @@ obj_dir/cosim/machine: $(COSIM_OBJS) obj_dir/cosim/tools/machine.o
 cosim: obj_dir/cosim/simulate obj_dir/cosim/machine
 
 # Both ISA suites with every step checked against Spike.
-cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
+cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS)
 	for t in $(H_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
+	for t in $(ZIMT_TESTS); do ./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) $$t || exit 1; done
 	$(if $(HYP_HAVE),$(MAKE) cosim-hyp-tests)
 	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 
@@ -295,3 +300,22 @@ riscv-arch-test:
 RVCC      := riscv64-elf-gcc
 RVOBJCOPY := riscv64-elf-objcopy
 RVFLAGS   := -march=rv64gc -mabi=lp64d
+
+# Bare-metal Zimt programs (tests/zimt): a directed test and a benchmark of
+# its tagging allocator, run in U-mode with M-mode's runtime around them.
+ZIMT_CFLAGS = -march=rv64gc -mabi=lp64 -mcmodel=medany -O2 -ffreestanding -fno-builtin \
+	-nostdlib -nostartfiles -static -Wl,--no-warn-rwx-segments -T tests/zimt/link.ld
+ZIMT_RT = tests/zimt/crt.S tests/zimt/rt.c tests/zimt/tagalloc.c
+obj_dir/zimt-elf/%.elf: tests/zimt/%.c $(ZIMT_RT) tests/zimt/rt.h tests/zimt/tagalloc.h tests/zimt/link.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(ZIMT_CFLAGS) -o $@ $(ZIMT_RT) $< -lgcc
+zimt-tests: obj_dir/zimt obj_dir/simulate obj_dir/zimt-elf/zimt_test.elf
+	./obj_dir/zimt
+	./obj_dir/simulate $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_test.elf
+zimt-bench: obj_dir/simulate obj_dir/zimt-elf/zimt_bench.elf
+	time ./obj_dir/simulate --ram 8 --max-steps 2000000000 obj_dir/zimt-elf/zimt_bench.elf
+	time ./obj_dir/simulate $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_bench.elf
+cosim-zimt-tests: obj_dir/cosim/simulate obj_dir/zimt-elf/zimt_test.elf obj_dir/zimt-elf/zimt_bench.elf
+	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_test.elf
+	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_bench.elf
+.PHONY: zimt-tests zimt-bench cosim-zimt-tests
