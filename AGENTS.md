@@ -7,7 +7,7 @@ instructions; `CLAUDE.md` only points here, so put changes in this file.
 ## Commands
 
 ```
-make tests                 # build everything, run the device unit tests and both ISA suites
+make tests                 # build everything, run the unit tests, both ISA suites and tests/h
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
@@ -20,7 +20,7 @@ make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release b
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
 make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
-make cosim-tests           # both ISA suites with every step checked against Spike
+make cosim-tests           # both ISA suites and tests/h with every step checked against Spike
 ```
 
 Flags given on the command line add to the Makefile's own rather than
@@ -195,8 +195,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   0x7 in `sail.json`; Sscounterenw requires it): Linux's vDSO reads the
   clock with a U-mode `rdtime`, which with `scounteren.TM` stuck at zero is
   SIGILL in every libc program. `Platform::run`'s idle skip
-  stops at stimecmp too (`Clint::stepsUntil`). There is no H, so no
-  `vstimecmp` and no `henvcfg`. With `sstc` in the device tree, OpenSBI sets
+  stops at stimecmp too (`Clint::stepsUntil`). H adds `vstimecmp`, which
+  raises VSTIP (against time plus `htimedelta`) only while `henvcfg.STCE`
+  is set, and that bit is writable only while `menvcfg.STCE` is. With `sstc` in the device tree, OpenSBI sets
   STCE and TM and Linux programs `stimecmp` itself; the boot runs as fast as
   before. `InterruptsSstc` spends about 660K steps in countdowns that wait
   for timers that rightly never fire, which is what set the arch-test step
@@ -221,8 +222,8 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   software bit alone, as the privileged spec requires. Read `mip` through
   `mip()`, not `regs[MIP]`, wherever the line should count. Through `sip`
   only SSIP is writable, and `sie`/`sip` show only the bits `mideleg`
-  delegates (`Csrs::sViewMask`): an undelegated one reads zero and ignores
-  writes there. Other WARL fields with a legalizer: `mstatus.MPP` keeps its
+  delegates (`Csrs::readImpl`/`write` mask them by `mideleg`): an
+  undelegated one reads zero and ignores writes there. Other WARL fields with a legalizer: `mstatus.MPP` keeps its
   old value when 0b10 is written, and `xtvec.MODE` keeps its old mode for
   2 and 3 (sail's `Xtvec_Ignore`). `tests/legality.cpp` covers these, the
   CSRs that must not exist, and the reserved encodings below.
@@ -449,7 +450,7 @@ Before each step Spike gets the commit's `irq` bits (backdoor into mip;
 Spike keeps software SEIP in mvip and ORs them, as the hart does) and its
 time (`time->sync`, which also works out Sstc's STIP). Spike's commit log
 (to /dev/null unless `--cosim-log`) is how it reports what a step wrote.
-After the step: pc, privilege, every x, f and v register, `KEY_CSRS` plus any
+After the step: pc, privilege and H's V bit, every x, f and v register, `KEY_CSRS` plus any
 CSR either side wrote, and the stores in order. Counters (mcycle and the
 hpm counters; Spike never sees idle steps and counts no events) are not
 compared, and a CSR read of one, or of mvendorid/marchid/mimpid, copies the
@@ -498,7 +499,12 @@ code, each with its reason, rather than stopping:
 - Spike's vl and vtype take no CSR write, so `start` and a resync set them
   through its `set_vl`, as a vsetvl would (`SpikeRef::setVlVtype`).
 - Spike is given Sv39 only (`set_max_vaddr_bits(39)`) with its 16 ASID
-  bits, and 16 PMP regions at 4-byte granularity, matching the hart. Spike
+  bits and (`IMPL_MMU_VMID`) the hart's 14 VMID bits, and 16 PMP regions at
+  4-byte granularity, matching the hart.
+- CSRs are read and written on both sides as M-mode sees them: in V = 1
+  Spike's `sstatus` and the rest reach `vsstatus` and the other VS
+  stand-ins, so `SpikeRef` clears V around each access (`MView`), as the
+  hart's `debugRead`/`debugWrite` do. Spike
   resets PMP entry 0 to grant everything, which the hart does not; `start`
   hands Spike the hart's (cleared) values.
 
@@ -513,7 +519,10 @@ with no divergence. With V: all 2948 tests (the 1922 vector ones
 included), and a boot to the shell, with no divergence, and again with
 Zvbb/Zvkb (3045 tests) and Zvfhmin (3047); Spike checks a few overlaps sail does
 not and the reverse (a mask destination over a source, v0 as a masked
-source), but no test reaches them.
+source), but no test reaches them. With H: all 3047, and `tests/h`'s
+directed guest program (595 steps in VS and VU), with no divergence --
+neither suite ever sets V, so that program is what checks a guest. A
+boot to the shell (45M steps) has no divergence either.
 
 When a mismatch report names a CSR or instruction that is a deliberate
 choice (sail's), add it to `tolerated()` or `resyncable()` with the reason;
@@ -552,7 +561,9 @@ an extension, update all six in the same change:
 Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL change nothing, there being
 no cache, but they still gate and fault as the spec says. Below M they
 need `menvcfg`'s enable (CBCFE, or CBIE not 0b00), and in U-mode
-`senvcfg`'s too; the real privilege decides, not MPRV's (`Hart::cboEnabled`).
+`senvcfg`'s too, and in VS/VU `henvcfg`'s (and in VU `senvcfg`'s), which
+withheld there is a virtual instruction; the real privilege decides, not
+MPRV's (`Hart::requireCbo`).
 CBIE's reserved 0b10 is written as 0b00 (sail's `xenvcfg_cbie`
 ClearPermissions), and since flush and invalidate are the same nothing
 here, only 0b00 matters. `Hart::cacheBlockManage` then checks the 64-byte
@@ -601,8 +612,8 @@ any other value in its 32-bit selector, counting nothing, as sail does. Sail
 counts no event at all, so the arch tests (`Zihpm`, `Sscounterenw`) only
 reach counters left at event 0, where the two agree. Every bit of
 `mcounteren`, `scounteren` and `mcountinhibit` (but TM's) is writable.
-Sscofpmf adds OF and MINH/SINH/UINH to the event (VSINH/VUINH are zero
-without H), `scountovf` (the OF bits, masked by `mcounteren` below M), and
+Sscofpmf adds OF and MINH/SINH/UINH to the event (and H VSINH/VUINH,
+which `Csrs::inhibitBit` reads from the step's `Csrs::mode()`), `scountovf` (the OF bits, masked by `mcounteren` below M), and
 LCOFI, interrupt 13: writable in `mip` and, once delegated, `sip`, and
 below STI in priority. A wrap sets OF and raises LCOFIP only if OF was
 clear. The xINH bits filter on the mode the step ran in, so an ECALL from U
@@ -622,12 +633,14 @@ custom state, read-only zero as `sail.json`'s `C_readonly_zero` says.
 `sstateen0` therefore holds nothing either, which leaves SE1-3 nothing to
 enable: `mstateen1-3` are read-only zero, as sail's legalizers make them,
 so `sstateen1-3` trap below M whatever M-mode writes. Below M,
-`Csrs::stateenAllows` refuses `sstateenN` without mstateenN.SE and
+`Csrs::checkGates` refuses `sstateenN` without mstateenN.SE and
 `senvcfg` without mstateen0.ENVCFG; both reset clear, so S-mode reaches
 `senvcfg` only once M opts in (OpenSBI does, finding `mstateen0` by
 probing it, and lists `smstateen` in its banner). The gate is on the CSR
-alone: the CBO checks still read `senvcfg`'s bits. No H, so no `hstateen`
-and no virtual-instruction case. The DUT yaml needs
+alone: the CBO checks still read `senvcfg`'s bits. H's `hstateen0-3` hold
+what `mstateen0-3` allow (SE0 and ENVCFG in 0); `henvcfg` needs
+mstateen0.ENVCFG, and from a guest `sstateenN` and `senvcfg` also need
+hstateen's bit, whose absence there is a virtual instruction. The DUT yaml needs
 `MSTATEEN_ENVCFG_TYPE: rw`. `tests/stateen.cpp` covers the masks and gates.
 
 Ssnpm (and with it Supm, which on a hart with S asks for nothing more):
@@ -731,6 +744,73 @@ same goes for the `Zvfhmin` group (`--extensions Zvfhmin`), whose two tests
 were backed by 100 randomized half-precision conversion programs that
 matched Spike under cosim.
 
+H, the hypervisor extension, follows Spike (sail 0.13.1 has none).
+`Csrs::virt` is the V bit beside the nominal `privilege`: S with V is
+VS-mode, U with V is VU-mode, and `Csrs::mode()` puts the two together
+for the counters. CSR access is `Csrs::checkAccess`: a CSR whose privilege
+the mode lacks is illegal, except that from VS/VU one HS-mode could reach
+(after HS's own gates, `checkGates`) is a virtual instruction; then the
+per-CSR gates, made as a guest (hcounteren, hstateen, vsstatus.FS/VS,
+henvcfg.STCE, VTVM for `satp`); then, in V, the supervisor CSRs are
+redirected to their VS stand-ins (`Csrs::virtualAlias`). `vsip`/`vsie`
+are the VS bits of `mip`/`mie` shifted down one and masked by `hideleg`;
+`hvip.VSSIP` is `mip.VSSIP`, and `mip` reads with `hvip` ORed in.
+`mideleg` holds the VS and SGEI bits read-only one; `hideleg` takes the VS
+bits only and `hedeleg` what Spike allows (not the ECALLs from HS/VS/M or
+H's own causes). GEILEN is 0: `hgeie`, `hgeip` and VGEIN read zero.
+
+`Hart::trapEntry` routes a trap from VS/VU to VS when `medeleg & hedeleg`
+(or `hideleg`, for an interrupt) has it -- VS's interrupts arrive one
+below their H number, as SSI/STI/SEI -- else to HS by `medeleg`/`mideleg`,
+else to M. HS learns SPV, SPVP (only from a guest) and GVA, M learns MPV
+and GVA; `htval`/`htinst` and `mtval2`/`mtinst` take the exception's
+`tval2`/`tinst` (zero but for a guest-page fault). GVA says the tval is a
+guest virtual address: a guest's fetch fault or EBREAK, or a fault on a
+guest data access (`Hart::dataAccessVirt`: V, MPRV with MPV, or a
+hypervisor load/store). SRET in V returns by `vsstatus`/`vsepc` (VTSR
+makes it virtual); from HS it returns to `hstatus.SPV`'s V; MRET to MPV's.
+`pendingInterrupt` takes M-level, then HS-level (which a guest cannot
+mask), then VS-level ones (only in V, under `vsstatus.SIE`), each in the
+order MEI MSI MTI SEI SSI STI SGEI VSEI VSSI VSTI LCOFI. WFI in VU (TW
+clear) and in VS under VTW when it would wait, SFENCE.VMA in VU or under
+VTVM, and the HFENCEs, HINVALs and HLV/HSV anywhere in V are virtual
+instructions.
+
+A guest's address (`Hart::translate` hands V = 1 accesses to
+`translateGuest`) goes through `vsatp`'s Sv39 VS-stage and `hgatp`'s
+Sv39x4 G-stage (`Hart::gstage`): each VS-stage PTE read is G-translated as
+an implicit load, and a G-stage fault there writes `htinst` 0x3000; the
+G-stage leaf must be a user page with A (and for a store D) set, guest
+physical addresses past 41 bits fault, and SUM comes from `vsstatus`, MXR
+from either status (the G-stage only `mstatus`'s). Guest-page faults are
+codes 20, 21 and 23, with the guest physical address >> 2 as tval2. Guest
+TLB entries are tagged with `GUEST_TAG` and an index into a small table of
+(vsatp, hgatp) pairs instead of satp, never carry G, and keep the G-stage
+leaf's flags and PBMT in the cached PTE's PPN bits (`TLB_GSTAGE_SHIFT`),
+so a hit rechecks both stages live; HS's SFENCE.VMA leaves them alone, and
+a guest's SFENCE.VMA and the HFENCEs drop them all. HLV/HLVX/HSV
+(`Hart::hypervisorAccess`, at funct3 100 beside the MOPs) set
+`forcedVirt`, so the access is a guest's at `hstatus.SPVP`; HLVX reads
+with X in place of R, PMP's too, and never uses the TLB. Pointer masking
+follows `henvcfg.PMM` in VS, `senvcfg.PMM` in VU and `hstatus.HUPMM` for
+a hypervisor access from U. A fault re-raised at another address keeps
+tval2/tinst (`Exception::at`).
+
+`tests/hypervisor.cpp` covers CSR access and aliasing, trap routing and
+what it records, the returns, guest instructions, counters, the three
+interrupt levels, both translation stages, guest TLB tagging and fences,
+pointer masking and the hypervisor loads and stores. `tests/h/` holds
+bare-metal programs (assembled by the Makefile into `obj_dir/h/`, built
+like a riscv-test with `riscv-tests/env/p/link.ld`) that `make tests` runs
+on the hart and `make cosim-tests` against Spike; `hypervisor.S` runs a
+guest through all of the above. riscv-arch-test has no H tests, so the DUT
+yaml claims H and the Sha set (with H's params; UDB will not take GEILEN
+0, so it says 1) and nothing else changes there. Spike, not sail, is the
+reference for H's choices: `tinst` is zero but for that implicit read, a
+`vsatp` write with a reserved MODE keeps the old MODE (by `satp` from VS
+the whole write is dropped), and an invalid `hgatp` MODE keeps the old
+MODE too. Release MIPS on the Linux boot went from about 66 to about 64.
+
 Zkt and Zvkt are claims, not instructions: each promises that a listed set
 of instructions (scalar ones for Zkt; vector ones, Zvbb/Zvkb's among
 them, in the vector crypto spec's Zvkt list) takes time independent of
@@ -743,8 +823,10 @@ RTL, where a multiplier or divider with an early out would break them.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V, Zvbb (so Zvkb), Zvfhmin, Zvkt, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
-back `A B C D F I M S U V` plus MXL=64. `misa.C` is set on the strength of Zca
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc, and H with the
+rest of Sha (Shcounterenw, Shgatpa, Shtvala, Shvsatpa, Shvstvala,
+Shvstvecd). `misa` is read-only and reads back `A B C D F H I M S U V`
+plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
 is legal, and only an odd one traps.
@@ -754,7 +836,7 @@ plain storage for an absent extension swallows the illegal-instruction trap
 sail takes and software probes for (OpenSBI decides what a hart has partly by
 which CSRs trap). `stimecmp` before Sstc, the `*stateen` before Smstateen, and the `*iselect`/
 `*ireg`, Smrnmi, `seed`, `mseccfg`, `srmcfg`, Ssctr, `mtinst`/
-`mtval2` and (before PMP was enforced) the PMP CSRs were all once held that
+`mtval2` (before H) and (before PMP was enforced) the PMP CSRs were all once held that
 way, and are gone. The deliberate exception:
 
 - `tselect`, `tdata1` and `tdata2` exist (Sdtrig is not claimed):
