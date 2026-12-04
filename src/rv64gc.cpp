@@ -2528,7 +2528,12 @@ u64 Hart::execute() {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
                     // rs1 = x0 means every address and rs2 = x0 every
-                    // ASID; ASID bits above ASIDLEN are ignored.
+                    // ASID; ASID bits above ASIDLEN are ignored. A guest's
+                    // fences every guest entry, which is more than enough.
+                    if (csrs.virt) {
+                        fenceGuestTlb();
+                        break;
+                    }
                     fenceTlb(instr.rs1() ? std::optional<u64>(regs[instr.rs1()]) : std::nullopt,
                              instr.rs2() ? std::optional<u64>(regs[instr.rs2()] & SATP_ASID_MASK)
                                          : std::nullopt);
@@ -3082,7 +3087,8 @@ void Hart::fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid) {
         return;
     }
     const auto fence = [&](TlbEntry &entry) {
-        if (entry.vpn == ~0ull) return;
+        // A guest's entries are not HS-mode's to fence.
+        if (entry.vpn == ~0ull || (entry.satp & GUEST_TAG) == GUEST_TAG) return;
         if (asid && ((entry.pte & PTE_G)
                      || ((entry.satp >> SATP_ASID_SHIFT) & SATP_ASID_MASK) != *asid))
             return;
@@ -3097,7 +3103,13 @@ void Hart::fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid) {
     for (auto &entry : dtlb) fence(entry);
 }
 
-void Hart::fenceGuestTlb() { flushTlb(); }
+void Hart::fenceGuestTlb() {
+    for (auto *tlb : {&itlb, &dtlb})
+        for (auto &entry : *tlb)
+            if ((entry.satp & GUEST_TAG) == GUEST_TAG) entry.vpn = ~0ull;
+    guestContextCount = 0;
+    lastGuestVsatp = lastGuestHgatp = ~0ull;
+}
 
 static u8 pmpNeed(Access type) {
     // An AMO reads through its store's type, and needs W for it, which
@@ -3144,32 +3156,65 @@ static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
 }
 
 u64 Hart::maskAddress(u64 vaddr) const {
-    // The common case pays one test: PMM is clear unless U has asked for it.
-    const u64 pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
-    if (!pmm) return vaddr;
-    // senvcfg.PMM governs U alone, and under MPRV the privilege the access
-    // is made at counts, as for its translation. MXR turns masking off for
-    // every access (sail's is_pmm_applicable): software reading code as data
-    // with it set means the address as written.
+    // The common case pays one test: every PMM field is clear unless
+    // software has asked for masking somewhere.
+    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG]) & ENVCFG_PMM_MASK)
+            && !(csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK))
+        return vaddr;
+    // The privilege (and V) the access is made at counts, as for its
+    // translation: MPRV's, or a hypervisor load or store's. senvcfg.PMM
+    // governs U and VU, henvcfg.PMM VS, and hstatus.HUPMM a hypervisor load
+    // or store made from U-mode; HS has none (no Smnpm). MXR, in mstatus or
+    // for a guest in vsstatus, turns masking off for every access (sail's
+    // is_pmm_applicable): software reading code as data with it set means
+    // the address as written. So does an HLVX's.
     const u64 mstatus = csrs.regs[MSTATUS];
     u64 priv = csrs.privilege;
-    if (mstatus & MSTATUS_MPRV) priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
-    if (priv != PRIV_U || (mstatus & MSTATUS_MXR)) return vaddr;
+    bool virt = csrs.virt;
+    if (forcedVirt) {
+        virt = true;
+        priv = (csrs.regs[HSTATUS] & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+    } else if (mstatus & MSTATUS_MPRV) {
+        priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+        virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
+    }
+    if (priv == PRIV_M || hlvx) return vaddr;
+    if ((mstatus | (virt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR) return vaddr;
+    u64 pmm;
+    if (priv == PRIV_S)
+        pmm = virt ? (csrs.regs[HENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT : 0;
+    else if (forcedVirt && csrs.privilege == PRIV_U)
+        pmm = (csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT;
+    else
+        pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    if (pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16) return vaddr;
     // The low XLEN-PMLEN bits survive. A virtual address is sign-extended
     // from the top of them, so it is canonical whenever the bits Sv39 reads
-    // are; a physical one (satp Bare) is zero-extended.
+    // are; a physical one (satp, or for a guest vsatp, Bare) is
+    // zero-extended.
     const unsigned keep = 64 - (pmm == ENVCFG_PMM_PMLEN7 ? 7 : 16);
-    if ((csrs.regs[SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
+    if ((csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
         return static_cast<u64>(static_cast<i64>(vaddr << (64 - keep)) >> (64 - keep));
     return vaddr & ((1ull << keep) - 1);
 }
 
 u64 Hart::translate(u64 vaddr, Access type, u64 len) {
-    // MPRV redirects load/store (never fetch) through MPP's privilege.
+    // MPRV redirects load/store (never fetch) through MPP's privilege, and
+    // with MPV through a guest's translation; a hypervisor load or store
+    // goes through a guest's at hstatus.SPVP's privilege.
     u64 priv = csrs.privilege;
     u64 mstatus = csrs.regs[MSTATUS];
-    if (type != Access::Fetch && (mstatus & MSTATUS_MPRV))
-        priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+    bool virt = csrs.virt;
+    if (type != Access::Fetch) {
+        if (forcedVirt) [[unlikely]] {
+            virt = true;
+            priv = (csrs.regs[HSTATUS] & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+        } else if (mstatus & MSTATUS_MPRV) {
+            priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+            virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
+        }
+    }
+    if (virt) [[unlikely]] return translateGuest(vaddr, type, len, priv);
 
     const u64 satp = csrs.regs[SATP];
     if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39) {
@@ -3202,6 +3247,27 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
         return phys;
     }
 
+    u64 leaf;
+    unsigned level;
+    const u64 page = walkSv39(vaddr, type, priv, mstatus, pbmte, satp, false, leaf, level);
+    const u8 perms = csrs.pmpPagePerms(page << PAGE_SHIFT);
+    entry = {vaddr >> PAGE_SHIFT, page,
+             leaf | (static_cast<u64>(perms) << TLB_PMP_SHIFT)
+                 | (static_cast<u64>(level) << TLB_LEVEL_SHIFT),
+             satp};
+    const u64 phys = (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+    if (!(perms & pmpNeed(type))) pmpCheck(phys, vaddr, len, type, priv);
+    return phys;
+}
+
+// The Sv39 walk, for satp's translation (guest false) or vsatp's (guest
+// true), where each PTE's address is a guest physical one that the G-stage
+// translates as an implicit load. `status` supplies SUM and MXR, and `pbmte`
+// whether a leaf may have a PBMT. Returns the page the leaf maps `vaddr`'s
+// 4 KiB page to (a guest physical one for a guest), with the leaf in `leaf`
+// (G set if any PTE on the walk had it) and its level in `level`.
+u64 Hart::walkSv39(u64 vaddr, Access type, u64 priv, u64 status, bool pbmte, u64 satp, bool guest,
+                   u64 &leaf, unsigned &level) {
     if (sext<39>(vaddr) != static_cast<i64>(vaddr)) {
         throwPageFault(type, vaddr);
     }
@@ -3211,7 +3277,11 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
     u64 global = 0;
     for (int i = LEVELS - 1; i >= 0; --i) {
         u64 vpn = (vaddr >> (VPN_BITS * i + PAGE_SHIFT)) & VPN_MASK;
-        const u64 pteAddr = root + vpn * PTESIZE;
+        u64 pteAddr = root + vpn * PTESIZE;
+        if (guest) {
+            u64 gflags;
+            pteAddr = gstage(pteAddr, Access::Load, type, vaddr, true, gflags);
+        }
         // PMP checks the walk's reads as S-mode loads, whoever made the
         // access, and a refusal is the access's own access fault.
         if (!csrs.pmpGrants(pteAddr, PTESIZE, PMP_R, PRIV_S)) throwAccessFault(type, vaddr);
@@ -3250,28 +3320,10 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
             throwPageFault(type, vaddr);
         }
 
-        // Fetch page faults
-        if (type == Access::Fetch && ((pte & PTE_X) == 0 || (priv == PRIV_S && ((pte & PTE_U) != 0)))) {
-            throw Exception(EXCEPTION_INSTR_PAGE, vaddr);
-        }
-
-        // Load page faults
-        if (type == Access::Load && !(readable || ((mstatus & MSTATUS_MXR) && (pte & PTE_X)))) {
-            throw Exception(EXCEPTION_LOAD_PAGE, vaddr);
-        }
-
-        // Store page faults
-        if (type == Access::Store && writable == 0) {
-            throw Exception(EXCEPTION_STORE_PAGE, vaddr);
-        }
-
-        // U mode page
-        if (priv == PRIV_U && (pte & PTE_U) == 0) {
-            throwPageFault(type, vaddr);
-        }
-
-        // S mode page
-        if (priv == PRIV_S && ((pte & PTE_U) != 0 && (mstatus & MSTATUS_SUM) == 0)) {
+        // The leaf's permissions, against the access and the privilege. An
+        // HLVX reads with X in place of R.
+        const u64 perm = hlvx && type == Access::Load ? (pte & ~PTE_R) | ((pte & PTE_X) >> 2) : pte;
+        if (!tlbPermits(perm, type, priv, status)) {
             throwPageFault(type, vaddr);
         }
 
@@ -3289,11 +3341,6 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
             throwPageFault(type, vaddr);
         }
 
-        // Fault when storing and D=0
-        if (type == Access::Store && (pte & PTE_D) == 0) {
-            throwPageFault(type, vaddr);
-        }
-
         // Svnapot: a NAPOT leaf exists only at level 0 and only in the 64 KiB
         // size, whose PPN[3:0] is replaced by VPN[3:0]. Filling the TLB with
         // that 4 KiB translation is enough: each of the 16 pages refills from
@@ -3305,18 +3352,170 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
             low = PTE_NAPOT_PPN_MASK;
         }
 
-        const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
-        const u8 perms = csrs.pmpPagePerms(page << PAGE_SHIFT);
-        entry = {vaddr >> PAGE_SHIFT, page,
-                 pte | global | (static_cast<u64>(perms) << TLB_PMP_SHIFT)
-                     | (static_cast<u64>(i) << TLB_LEVEL_SHIFT),
-                 satp};
-        const u64 phys = (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
-        if (!(perms & pmpNeed(type))) pmpCheck(phys, vaddr, len, type, priv);
-        return phys;
+        leaf = pte | global;
+        level = static_cast<unsigned>(i);
+        return (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
     }
 
     throwPageFault(type, vaddr);
+}
+
+// What a G-stage leaf allows: `check` is the access's own type, or Load for
+// a VS-stage PTE read (implicit, for which mstatus.MXR does not count). The
+// U bit was required to fill a cached one.
+static bool gstagePermits(u64 gpte, Access check, bool hlvx, bool mxr) {
+    if (!(gpte & PTE_U)) return false;
+    if (check == Access::Fetch || hlvx) return gpte & PTE_X;
+    if (check == Access::Load) return (gpte & PTE_R) || (mxr && (gpte & PTE_X));
+    return (gpte & PTE_R) && (gpte & PTE_W) && (gpte & PTE_D);
+}
+
+[[noreturn]]
+static void throwGuestPageFault(Access type, u64 gva, u64 gpa, bool implicit) {
+    Exception e(type == Access::Fetch ? EXCEPTION_INSTR_GUEST_PAGE
+                : type == Access::Load ? EXCEPTION_LOAD_GUEST_PAGE
+                : EXCEPTION_STORE_GUEST_PAGE,
+                gva);
+    e.tval2 = gpa >> 2;
+    e.tinst = implicit ? TINST_VS_PT_READ : 0;
+    throw e;
+}
+
+// The G-stage (Sv39x4) translation of guest physical address `gpa`, for an
+// access checked as `check` and faulting as `trap`, made at guest virtual
+// address `gva`; `implicit` for a VS-stage PTE read. The leaf's flags and
+// PBMT go to `gflags` (a G-stage leaf in TLB form, see translateGuest).
+u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64 &gflags) {
+    const u64 hgatp = csrs.regs[HGATP];
+    if ((hgatp >> SATP_MODE_SHIFT) != HGATP_MODE_SV39X4) {
+        gflags = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+        return gpa;
+    }
+    if (gpa >> GPA_BITS) throwGuestPageFault(trap, gva, gpa, implicit);
+    const bool pbmte = csrs.regs[MENVCFG] & MENVCFG_PBMTE;
+    const bool mxr = !implicit && (csrs.regs[MSTATUS] & MSTATUS_MXR);
+    u64 root = (hgatp & HGATP_PPN_MASK) << PAGE_SHIFT;
+    for (int i = LEVELS - 1; i >= 0; --i) {
+        // The root table is four times the size, indexed by two more bits.
+        const unsigned bits = i == LEVELS - 1 ? VPN_BITS + 2 : VPN_BITS;
+        const u64 idx = (gpa >> (VPN_BITS * i + PAGE_SHIFT)) & ((1ull << bits) - 1);
+        const u64 pteAddr = root + idx * PTESIZE;
+        if (!csrs.pmpGrants(pteAddr, PTESIZE, PMP_R, PRIV_S)) throwAccessFault(trap, gva);
+        u64 pte;
+        try {
+            pte = memory.read(pteAddr, PTESIZE, trap);
+        } catch (const Exception &e) {
+            throw Exception(e.code, gva);
+        }
+        const u64 pbmt = pte & PTE_PBMT_MASK;
+        if ((pte & PTE_RESERVED_MASK) || (pbmt && !pbmte) || pbmt == PTE_PBMT_RESERVED) break;
+        if ((pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V) {
+            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) break;
+            root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
+            continue;
+        }
+        if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W))) break;
+        const u64 ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+        u64 low = (1ull << (VPN_BITS * i)) - 1;
+        if ((pte & PTE_N) && (i != 0 || (ppn & PTE_NAPOT_PPN_MASK) != PTE_NAPOT_64K)) break;
+        // There is no hardware A/D update: A, and D for a store, must be set.
+        if (!gstagePermits(pte | (check == Access::Store ? 0 : PTE_D), check,
+                           hlvx && !implicit, mxr))
+            break;
+        if (ppn & low) break;
+        if (!(pte & PTE_A)) break;
+        if (pte & PTE_N) low = PTE_NAPOT_PPN_MASK;
+        gflags = (pte & 0xff) | (pbmt >> (PTE_PBMT_SHIFT - 8));
+        const u64 page = (ppn & ~low) | ((gpa >> PAGE_SHIFT) & low);
+        return (page << PAGE_SHIFT) | (gpa & (PGSIZE - 1));
+    }
+    throwGuestPageFault(trap, gva, gpa, implicit);
+}
+
+// A guest's translation: vsatp's VS-stage and hgatp's G-stage. Its TLB
+// entries are tagged with a guest context in place of satp (GUEST_TAG and
+// an index into guestContexts, the (vsatp, hgatp) pairs seen since the last
+// flush), which no satp can equal, and never have G set, so a guest's
+// entries and HS's never match each other's lookups. An entry keeps the
+// VS-stage leaf, with the G-stage leaf's flags and PBMT in its PPN field
+// (TLB_GSTAGE_SHIFT), so that a hit rechecks both stages' permissions live.
+u64 Hart::translateGuest(u64 vaddr, Access type, u64 len, u64 priv) {
+    if (csrs.pmpChanged) [[unlikely]] {
+        flushTlb();
+        csrs.pmpChanged = false;
+    }
+    const u64 vsatp = csrs.regs[VSATP];
+    const bool vsBare = (vsatp >> SATP_MODE_SHIFT) != SATP_MODE_SV39;
+    const u64 tag = guestTag(vsBare ? 0 : vsatp, csrs.regs[HGATP]);
+    const u64 mstatus = csrs.regs[MSTATUS];
+    const u64 vsstatus = csrs.regs[VSSTATUS];
+    // The VS-stage sees vsstatus.SUM, and MXR from either status.
+    const u64 status = (vsstatus & MSTATUS_SUM) | ((vsstatus | mstatus) & MSTATUS_MXR);
+    const bool vsPbmte = csrs.regs[HENVCFG] & MENVCFG_PBMTE;
+    const bool gPbmte = csrs.regs[MENVCFG] & MENVCFG_PBMTE;
+
+    TlbEntry &entry = (type == Access::Fetch ? itlb : dtlb)
+        [(vaddr >> PAGE_SHIFT) & (TLB_ENTRIES - 1)];
+    // HLVX always walks: its check (X for R) is not the one a hit makes.
+    if (!hlvx && entry.vpn == (vaddr >> PAGE_SHIFT) && entry.satp == tag) {
+        const u64 gpte = (entry.pte >> TLB_GSTAGE_SHIFT) & 0x3ff;
+        const bool vsOk = vsBare || (tlbPermits(entry.pte, type, priv, status)
+                                     && (vsPbmte || !(entry.pte & PTE_PBMT_MASK)));
+        if (vsOk && gstagePermits(gpte, type, false, mstatus & MSTATUS_MXR)
+                && (gPbmte || !(gpte >> 8))) {
+            const u64 phys = (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+            if (!(entry.pte & (static_cast<u64>(pmpNeed(type)) << TLB_PMP_SHIFT))) [[unlikely]]
+                pmpCheck(phys, vaddr, len, type, priv);
+            return phys;
+        }
+    }
+
+    u64 leaf = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+    unsigned level = 0;
+    u64 gpa = vaddr;
+    if (!vsBare) {
+        gpa = (walkSv39(vaddr, type, priv, status, vsPbmte, vsatp, true, leaf, level) << PAGE_SHIFT)
+            | (vaddr & (PGSIZE - 1));
+    }
+    u64 gflags;
+    const u64 phys = gstage(gpa, type, type, vaddr, false, gflags);
+    const u8 perms = csrs.pmpPagePerms(phys & ~(PGSIZE - 1));
+    entry = {vaddr >> PAGE_SHIFT, phys >> PAGE_SHIFT,
+             (leaf & ~(PTE_G | (0x3ffull << TLB_GSTAGE_SHIFT)))
+                 | (gflags << TLB_GSTAGE_SHIFT)
+                 | (static_cast<u64>(perms) << TLB_PMP_SHIFT)
+                 | (static_cast<u64>(level) << TLB_LEVEL_SHIFT),
+             tag};
+    // An HLVX needs X from PMP too, besides R.
+    const u8 need = hlvx ? PMP_R | PMP_X : pmpNeed(type);
+    if ((perms & need) != need) {
+        if (hlvx && !csrs.pmpGrants(phys, len, PMP_X, priv)) throwAccessFault(type, vaddr);
+        pmpCheck(phys, vaddr, len, type, priv);
+    }
+    return phys;
+}
+
+// The tag of the guest context for VS-stage root `vsatp` (0 when Bare) and
+// G-stage root `hgatp`, adding it if new; when the table is full, every
+// guest entry goes and the table starts again.
+u64 Hart::guestTag(u64 vsatp, u64 hgatp) {
+    if (vsatp == lastGuestVsatp && hgatp == lastGuestHgatp) [[likely]] return lastGuestTag;
+    unsigned i = 0;
+    while (i < guestContextCount
+           && (guestContexts[i].vsatp != vsatp || guestContexts[i].hgatp != hgatp))
+        ++i;
+    if (i == guestContextCount) {
+        if (guestContextCount == guestContexts.size()) {
+            fenceGuestTlb();
+            i = 0;
+        }
+        guestContexts[i] = {vsatp, hgatp};
+        guestContextCount = i + 1;
+    }
+    lastGuestVsatp = vsatp;
+    lastGuestHgatp = hgatp;
+    lastGuestTag = GUEST_TAG | i;
+    return lastGuestTag;
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
@@ -3431,10 +3630,12 @@ void Hart::cacheBlockManage(u64 vaddr) {
         if (!memory.mapped(translate(block, Access::Load, CACHE_BLOCK_SIZE), CACHE_BLOCK_SIZE))
             throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
     } catch (const Exception &e) {
-        u64 code = e.code;
-        if (code == EXCEPTION_LOAD_PAGE) code = EXCEPTION_STORE_PAGE;
-        if (code == EXCEPTION_LOAD_ACCESS) code = EXCEPTION_STORE_ACCESS;
-        throw Exception(code, vaddr);
+        // A guest-page fault keeps its htval and htinst.
+        Exception f = e.at(vaddr);
+        if (f.code == EXCEPTION_LOAD_PAGE) f.code = EXCEPTION_STORE_PAGE;
+        if (f.code == EXCEPTION_LOAD_ACCESS) f.code = EXCEPTION_STORE_ACCESS;
+        if (f.code == EXCEPTION_LOAD_GUEST_PAGE) f.code = EXCEPTION_STORE_GUEST_PAGE;
+        throw f;
     }
 }
 
@@ -3461,7 +3662,7 @@ void Hart::cacheBlockZero(u64 vaddr) {
             }
         }
     } catch (const Exception &e) {
-        throw Exception(e.code, vaddr);
+        throw e.at(vaddr);
     }
 }
 
@@ -3476,18 +3677,19 @@ void Hart::checkWatch(u64 vaddr, u64 len, bool write) const {
     }
 }
 
-std::optional<u64> Hart::debugTranslate(u64 vaddr) const {
-    const u64 satp = csrs.regs[SATP];
-    if (csrs.privilege == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
-        return vaddr;
-    if (sext<39>(vaddr) != static_cast<i64>(vaddr)) return std::nullopt;
-    u64 root = (satp & SATP_PPN_MASK) << PAGE_SHIFT;
+// One Sv39 (or, with `gstage`, Sv39x4) walk without checks, from `root`;
+// each table's address goes through `pteAt` first. Only RAM is read.
+template <typename F>
+static std::optional<u64> debugWalk(const Memory &memory, u64 root, u64 addr, bool gstage,
+                                    F pteAt) {
     for (int i = LEVELS - 1; i >= 0; --i) {
-        const u64 vpn = (vaddr >> (VPN_BITS * i + PAGE_SHIFT)) & VPN_MASK;
-        const u64 at = root + vpn * PTESIZE;
-        const MemRegion *region = memory.findRegion(at, PTESIZE);
+        const unsigned bits = gstage && i == LEVELS - 1 ? VPN_BITS + 2 : VPN_BITS;
+        const u64 vpn = (addr >> (VPN_BITS * i + PAGE_SHIFT)) & ((1ull << bits) - 1);
+        const std::optional<u64> at = pteAt(root + vpn * PTESIZE);
+        if (!at) return std::nullopt;
+        const MemRegion *region = memory.findRegion(*at, PTESIZE);
         if (!region) return std::nullopt;
-        const u64 pte = region->read(at, PTESIZE, Access::Load);
+        const u64 pte = region->read(*at, PTESIZE, Access::Load);
         if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W))) return std::nullopt;
         const u64 ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
         if (!(pte & (PTE_R | PTE_X))) {
@@ -3498,10 +3700,28 @@ std::optional<u64> Hart::debugTranslate(u64 vaddr) const {
         // so does a 64 KiB NAPOT page its low four.
         u64 low = (1ull << (VPN_BITS * i)) - 1;
         if (i == 0 && (pte & PTE_N)) low = PTE_NAPOT_PPN_MASK;
-        const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
-        return (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+        const u64 page = (ppn & ~low) | ((addr >> PAGE_SHIFT) & low);
+        return (page << PAGE_SHIFT) | (addr & (PGSIZE - 1));
     }
     return std::nullopt;
+}
+
+std::optional<u64> Hart::debugTranslate(u64 vaddr) const {
+    if (csrs.privilege == PRIV_M) return vaddr;
+    const bool virt = csrs.virt;
+    // A guest's guest physical addresses, PTEs' included, go through hgatp.
+    const auto gpa = [&](u64 addr) -> std::optional<u64> {
+        const u64 hgatp = csrs.regs[HGATP];
+        if (!virt || (hgatp >> SATP_MODE_SHIFT) != HGATP_MODE_SV39X4) return addr;
+        if (addr >> GPA_BITS) return std::nullopt;
+        return debugWalk(memory, (hgatp & HGATP_PPN_MASK) << PAGE_SHIFT, addr, true,
+                         [](u64 a) { return std::optional<u64>(a); });
+    };
+    const u64 satp = csrs.regs[virt ? VSATP : SATP];
+    if ((satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39) return gpa(vaddr);
+    if (sext<39>(vaddr) != static_cast<i64>(vaddr)) return std::nullopt;
+    const auto page = debugWalk(memory, (satp & SATP_PPN_MASK) << PAGE_SHIFT, vaddr, false, gpa);
+    return page ? gpa(*page) : std::nullopt;
 }
 
 bool Hart::debugRead(u64 vaddr, u8 *out, u64 len) const {
@@ -3575,7 +3795,8 @@ halves:
             // translate reports the PTE it stumbled on and Memory the physical
             // address, but a fetch fault names the virtual address of the half
             // that faulted -- which is the second one for a straddling fetch.
-            throw Exception(e.code, addr);
+            // A guest-page fault keeps its htval.
+            throw e.at(addr);
         }
     };
 
@@ -3780,7 +4001,7 @@ std::optional<u64> Hart::pendingInterrupt() {
 
 void Hart::step() {
     trapped = false;
-    forcedVirt = false;
+    forcedVirt = hlvx = false;
     // The mode the step runs in, as the counters' inhibit bits see it.
     const u64 priv = csrs.mode();
     memory.tickDevices(*this, ++stepCount);

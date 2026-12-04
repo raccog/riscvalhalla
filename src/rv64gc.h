@@ -1381,6 +1381,8 @@ struct Hart {
     // Set for the length of a hypervisor load or store (HLV, HLVX, HSV): its
     // access is a guest's, at hstatus.SPVP's privilege.
     bool forcedVirt = false;
+    // And for an HLVX, whose read needs execute permission in place of read.
+    bool hlvx = false;
     bool dataAccessVirt() const;
 
     // Steps begun since the hart was made, idle steps included: the clock
@@ -1441,9 +1443,26 @@ struct Hart {
     // set if any PTE on the walk had it.
     static constexpr unsigned TLB_PMP_SHIFT = 54;
     static constexpr unsigned TLB_LEVEL_SHIFT = 57;
+    // A guest's entry (see translateGuest) keeps the G-stage leaf's low
+    // eight bits and PBMT (as bits 9:8) in the VS-stage leaf's PPN field.
+    static constexpr unsigned TLB_GSTAGE_SHIFT = 10;
     static constexpr usize TLB_ENTRIES = 256;
     std::array<TlbEntry, TLB_ENTRIES> itlb{};
     std::array<TlbEntry, TLB_ENTRIES> dtlb{};
+    // A guest entry's satp field: GUEST_TAG (a MODE no satp holds) and its
+    // context's index in guestContexts.
+    static constexpr u64 GUEST_TAG = 0xfull << SATP_MODE_SHIFT;
+    struct GuestContext {
+        u64 vsatp, hgatp;
+    };
+    std::array<GuestContext, 16> guestContexts{};
+    unsigned guestContextCount = 0;
+    u64 lastGuestVsatp = ~0ull, lastGuestHgatp = ~0ull, lastGuestTag = 0;
+    u64 guestTag(u64 vsatp, u64 hgatp);
+    u64 translateGuest(u64 vaddr, Access type, u64 len, u64 priv);
+    u64 walkSv39(u64 vaddr, Access type, u64 priv, u64 status, bool pbmte, u64 satp, bool guest,
+                 u64 &leaf, unsigned &level);
+    u64 gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64 &gflags);
     void flushTlb();
     // SFENCE.VMA (and SINVAL.VMA): the entries for one virtual address, or
     // all of them, and for one ASID, or all. Naming an ASID spares global

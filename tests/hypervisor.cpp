@@ -49,7 +49,7 @@ enum Mode { M, HS, U, VS, VU };
 struct Rig {
     Hart hart;
     Rig() {
-        hart.memory.addRegion(RAM, 0x10000);
+        hart.memory.addRegion(RAM, 0x20000);
         hart.reset(RAM);
         openPmp(hart);
         hart.csrs.regs[MTVEC] = MTVEC_AT;
@@ -119,6 +119,7 @@ static void csrAccess() {
         CHECK(r.run(VS, csrw(SATP)) == RETIRED);
         CHECK(r.hart.csrs.regs[VSATP] == r.hart.regs[A1]);
         CHECK(r.hart.csrs.regs[SATP] == 0);
+        r.hart.csrs.regs[VSATP] = 0;    // or the next fetch translates
         r.hart.csrs.regs[HSTATUS] |= HSTATUS_VTVM;
         CHECK(r.run(VS, csrr(SATP)) == VIRTUAL);
     }
@@ -391,6 +392,202 @@ static void interrupts() {
     }
 }
 
+
+// Two-stage translation. The G-stage maps guest physical gigapage 0 onto
+// RAM (gpa = spa - RAM) and leaves the rest unmapped; the VS-stage, when
+// on, maps VA_PAGE to GPA_DATA through tables at guest physical 0x1000,
+// 0x2000 and 0x3000.
+constexpr u64 G_ROOT = RAM + 0x10000;       // 16 KiB, 16 KiB aligned
+constexpr u64 GPA_DATA = 0x5000;
+constexpr u64 VA_PAGE = 0x40000000;
+constexpr u64 GLEAF = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+constexpr u32 LD = 0x0005b503;              // ld a0, 0(a1)
+constexpr u32 SD = 0x00c5b023;              // sd a2, 0(a1)
+
+static void poke(Hart &hart, u64 addr, u64 value) { hart.memory.write(addr, 8, value, Access::Store); }
+static u64 peek(Hart &hart, u64 addr) { return hart.memory.read(addr, 8, Access::Load); }
+static u64 pte(u64 phys, u64 flags) { return ((phys >> 12) << 10) | flags; }
+
+struct GuestRig : Rig {
+    GuestRig(bool vsStage) {
+        poke(hart, G_ROOT, pte(RAM, GLEAF));
+        hart.csrs.regs[HGATP] = (HGATP_MODE_SV39X4 << SATP_MODE_SHIFT) | (1ull << HGATP_VMID_SHIFT)
+                              | (G_ROOT >> 12);
+        if (vsStage) {
+            poke(hart, RAM + 0x1000 + 8 * 1, pte(0x2000, PTE_V));
+            poke(hart, RAM + 0x2000, pte(0x3000, PTE_V));
+            poke(hart, RAM + 0x3000, pte(GPA_DATA, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D));
+            // And the code page, so a fetch at 0 still works.
+            poke(hart, RAM + 0x1000, pte(0x4000, PTE_V));
+            poke(hart, RAM + 0x4000, pte(0x6000, PTE_V));
+            poke(hart, RAM + 0x6000, pte(0, PTE_V | PTE_X | PTE_A));
+            hart.csrs.regs[VSATP] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | 0x1;
+        }
+        poke(hart, RAM + GPA_DATA, 0x1122334455667788ull);
+    }
+    // Runs `insn` at guest virtual (and with vsatp Bare guest physical) 0.
+    u64 runGuest(Mode m, u32 insn, u64 a1) {
+        hart.memory.write(RAM, 4, insn, Access::Store);
+        hart.regs[A1] = a1;
+        hart.pc = 0;
+        hart.waiting = false;
+        enter(m);
+        hart.step();
+        return hart.trapped ? hart.lastTrap.code : RETIRED;
+    }
+};
+
+static void gstage() {
+    {
+        GuestRig r(false);
+        CHECK(r.runGuest(VS, LD, GPA_DATA) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+        CHECK(r.hart.pc == 4);
+        // Unmapped guest physical memory: a guest-page fault, with the
+        // address halves split between stval and htval.
+        r.hart.csrs.regs[MEDELEG] = 1ull << EXCEPTION_LOAD_GUEST_PAGE;
+        CHECK(r.runGuest(VS, LD, 0x40000008) == EXCEPTION_LOAD_GUEST_PAGE);
+        CHECK(r.mode() == HS);
+        CHECK(r.hart.csrs.regs[STVAL] == 0x40000008);
+        CHECK(r.hart.csrs.regs[HTVAL] == 0x40000008 >> 2);
+        CHECK(r.hart.csrs.regs[HTINST] == 0);
+        CHECK(r.hart.csrs.regs[HSTATUS] & HSTATUS_GVA);
+        // Past the 41 bits Sv39x4 translates.
+        CHECK(r.runGuest(VS, LD, 1ull << 41) == EXCEPTION_LOAD_GUEST_PAGE);
+        // A store, and a fetch.
+        CHECK(r.runGuest(VU, SD, 0x40000000) == EXCEPTION_STORE_GUEST_PAGE);
+        CHECK(r.hart.csrs.regs[MCAUSE] == EXCEPTION_STORE_GUEST_PAGE);
+        CHECK(r.hart.csrs.regs[MTVAL2] == 0x40000000 >> 2);
+        CHECK(r.hart.csrs.regs[MSTATUS] & MSTATUS_GVA);
+        r.hart.pc = 0x40000000;
+        r.enter(VS);
+        r.hart.step();
+        CHECK(r.hart.lastTrap.code == EXCEPTION_INSTR_GUEST_PAGE);
+        CHECK(r.hart.csrs.regs[MTVAL] == 0x40000000);
+    }
+    // Every G-stage leaf is a user page; one without U is a fault.
+    {
+        GuestRig r(false);
+        poke(r.hart, G_ROOT, pte(RAM, GLEAF & ~PTE_U));
+        CHECK(r.runGuest(VS, LD, GPA_DATA) == EXCEPTION_INSTR_GUEST_PAGE);
+    }
+    // No hardware A/D update in the G-stage either.
+    {
+        GuestRig r(false);
+        poke(r.hart, G_ROOT, pte(RAM, GLEAF & ~PTE_D));
+        CHECK(r.runGuest(VS, LD, GPA_DATA) == RETIRED);
+        CHECK(r.runGuest(VS, SD, GPA_DATA) == EXCEPTION_STORE_GUEST_PAGE);
+    }
+    // MPRV with MPV makes M-mode's loads a guest's.
+    {
+        GuestRig r(false);
+        r.hart.csrs.regs[MSTATUS] |= MSTATUS_MPRV | MSTATUS_MPV;
+        r.hart.csrs.regs[MSTATUS] = (r.hart.csrs.regs[MSTATUS] & ~(MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT))
+                                  | (PRIV_S << MSTATUS_MPP_SHIFT);
+        r.hart.regs[A1] = GPA_DATA;
+        CHECK(r.run(M, LD) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+    }
+}
+
+static void vsStage() {
+    {
+        GuestRig r(true);
+        CHECK(r.runGuest(VS, LD, VA_PAGE + 8) == RETIRED);
+        CHECK(r.hart.regs[A0] == peek(r.hart, RAM + GPA_DATA + 8));
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+        // A VS-stage fault is an ordinary page fault, the guest's to take.
+        r.hart.csrs.regs[MEDELEG] = MEDELEG_DELEGATABLE;
+        r.hart.csrs.regs[HEDELEG] = HEDELEG_DELEGATABLE;
+        CHECK(r.runGuest(VS, LD, VA_PAGE + 0x1000) == EXCEPTION_LOAD_PAGE);
+        CHECK(r.mode() == VS);
+        CHECK(r.hart.csrs.regs[VSTVAL] == VA_PAGE + 0x1000);
+        // VU cannot reach a supervisor page.
+        CHECK(r.runGuest(VU, LD, VA_PAGE) == EXCEPTION_INSTR_PAGE);
+    }
+    // A VS-stage page table in unmapped guest physical memory: a guest-page
+    // fault of the access's type, naming the PTE, with htinst saying it was
+    // the walk's.
+    {
+        GuestRig r(true);
+        r.hart.csrs.regs[MEDELEG] = MEDELEG_DELEGATABLE;
+        poke(r.hart, RAM + 0x1000 + 8 * 1, pte(0x40000000, PTE_V));
+        CHECK(r.runGuest(VS, SD, VA_PAGE) == EXCEPTION_STORE_GUEST_PAGE);
+        CHECK(r.mode() == HS);
+        CHECK(r.hart.csrs.regs[STVAL] == VA_PAGE);
+        CHECK(r.hart.csrs.regs[HTVAL] == 0x40000000 >> 2);
+        CHECK(r.hart.csrs.regs[HTINST] == TINST_VS_PT_READ);
+    }
+    // vsstatus.SUM and MXR, not sstatus's, govern the VS-stage.
+    {
+        GuestRig r(true);
+        poke(r.hart, RAM + 0x3000, pte(GPA_DATA, PTE_V | PTE_X | PTE_U | PTE_A));
+        r.hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == EXCEPTION_LOAD_PAGE);
+        r.hart.csrs.regs[VSSTATUS] |= MSTATUS_SUM;
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == EXCEPTION_LOAD_PAGE);
+        r.hart.csrs.regs[VSSTATUS] |= MSTATUS_MXR;
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == RETIRED);
+        r.hart.csrs.regs[VSSTATUS] &= ~MSTATUS_MXR;
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == EXCEPTION_LOAD_PAGE);
+        // mstatus.MXR reaches the VS-stage too.
+        r.hart.csrs.regs[MSTATUS] |= MSTATUS_MXR;
+        CHECK(r.runGuest(VS, LD, VA_PAGE) == RETIRED);
+    }
+}
+
+static void guestTlb() {
+    // A cached translation goes stale until a fence: here a G-stage leaf
+    // loses W, and only HFENCE.GVMA makes stores see it.
+    GuestRig r(true);
+    CHECK(r.runGuest(VS, SD, VA_PAGE) == RETIRED);
+    poke(r.hart, G_ROOT, pte(RAM, GLEAF & ~PTE_W));
+    r.hart.regs[12] = 5;
+    CHECK(r.runGuest(VS, SD, VA_PAGE) == RETIRED);
+    CHECK(peek(r.hart, RAM + GPA_DATA) == 5);
+    // SFENCE.VMA in HS is not a guest's fence.
+    CHECK(r.run(HS, 0x12058073) == RETIRED);    // sfence.vma a1, x0
+    CHECK(r.runGuest(VS, SD, VA_PAGE) == RETIRED);
+    CHECK(r.run(HS, HFENCE_GVMA) == RETIRED);
+    CHECK(r.runGuest(VS, SD, VA_PAGE) == EXCEPTION_STORE_GUEST_PAGE);
+    // A guest entry does not match outside the guest: HS at the same
+    // address reaches physical VA_PAGE, which is no memory at all.
+    r.hart.regs[A1] = VA_PAGE;
+    CHECK(r.run(HS, LD) == EXCEPTION_LOAD_ACCESS);
+    // Two address spaces at once: switching vsatp needs no fence.
+    GuestRig t(true);
+    poke(t.hart, RAM + 0x8000 + 8 * 1, pte(0x2000, PTE_V));     // a second root,
+    poke(t.hart, RAM + 0x8000, pte(0x4000, PTE_V));             // same tables
+    const u64 first = t.hart.csrs.regs[VSATP];
+    const u64 second = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (1ull << SATP_ASID_SHIFT) | 0x8;
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == RETIRED);
+    t.hart.csrs.regs[VSATP] = second;
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == RETIRED);
+    // Unmapped under the second root, its cached entry goes stale until a
+    // fence...
+    poke(t.hart, RAM + 0x8000 + 8 * 1, 0);
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == RETIRED);
+    CHECK(t.run(HS, HFENCE_VVMA) == RETIRED);
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == EXCEPTION_LOAD_PAGE);
+    // ...and an entry the first root filled is never the second's.
+    t.hart.csrs.regs[VSATP] = first;
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == RETIRED);
+    t.hart.csrs.regs[VSATP] = second;
+    CHECK(t.runGuest(VS, LD, VA_PAGE) == EXCEPTION_LOAD_PAGE);
+}
+
+static void guestPointerMasking() {
+    // henvcfg.PMM masks VS's addresses, sign-extending under an Sv39
+    // vsatp; senvcfg.PMM is VU's, not VS's.
+    GuestRig r(true);
+    r.hart.csrs.regs[SENVCFG] = ENVCFG_PMM_PMLEN16 << ENVCFG_PMM_SHIFT;
+    CHECK(r.runGuest(VS, LD, VA_PAGE | (0xabcdull << 48)) == EXCEPTION_LOAD_PAGE);
+    r.hart.csrs.regs[HENVCFG] = ENVCFG_PMM_PMLEN16 << ENVCFG_PMM_SHIFT;
+    CHECK(r.runGuest(VS, LD, VA_PAGE | (0xabcdull << 48)) == RETIRED);
+    CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+}
+
 int main() {
     csrAccess();
     trapRouting();
@@ -398,6 +595,10 @@ int main() {
     guestInstructions();
     counters();
     interrupts();
+    gstage();
+    vsStage();
+    guestTlb();
+    guestPointerMasking();
     if (failures) {
         std::fprintf(stderr, "hypervisor: %d check(s) failed\n", failures);
         return 1;
