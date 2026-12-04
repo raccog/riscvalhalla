@@ -11,13 +11,17 @@ RISCV_PREFIX ?= riscv64-elf-
 # these rather than replacing them.
 override CXXFLAGS += -MMD -MP -Wall -Wextra -std=c++20 -Isrc -g
 
+# The debug build records commits (--commit-log); release and PGO do not,
+# which spares them the hooks' cost (see COMMIT_RECORDING in rv64gc.h).
+RECORD_FLAGS := -DRVH_COMMIT_LOG
+
 obj_dir/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(CXXFLAGS) $(RECORD_FLAGS) -c -o $@ $<
 
 obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(CXXFLAGS) $(RECORD_FLAGS) -c -o $@ $<
 
 .PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
@@ -156,7 +160,7 @@ pgo: obj_dir/riscvalhalla.dtb
 # --prefix=$(SPIKE) in riscv-isa-sim, then make install). Optimized, in an
 # object directory of its own; -DRVH_COSIM is what turns the option on.
 SPIKE ?= $(HOME)/riscv/spike
-COSIM_FLAGS := -O2 -DRVH_COSIM -I$(SPIKE)/include
+COSIM_FLAGS := -O2 -DRVH_COSIM $(RECORD_FLAGS) -I$(SPIKE)/include
 COSIM_SRC := $(LIB_SRC) src/cosim.cpp src/spikeref.cpp
 COSIM_OBJS := $(COSIM_SRC:%.cpp=obj_dir/cosim/%.o)
 COSIM_LIBS := -L$(SPIKE)/lib -Wl,-rpath,$(SPIKE)/lib -lriscv

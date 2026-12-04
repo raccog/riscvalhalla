@@ -415,9 +415,15 @@ hart's rd into Spike.
 `afterStep` (either one takes `run()`'s hooked loop, which is also why
 `--gdb` refuses `--cosim`/`--commit-log`); `simulate` calls it in its own
 loop, and mirrors its HTIF tohost acknowledgement, a write behind the
-hart's back, into Spike with `Cosim::writeMemory`. With no builder, the
-hooks cost a null test per data access and a store of `lastMip` per step;
-a 40M-step release boot measured 65-66 MIPS against 66-67 before them.
+hart's back, into Spike with `Cosim::writeMemory`.
+
+The hart's recording hooks (`memLog`, `ioLog`, `lastMip`) exist only where
+`RVH_COMMIT_LOG` is defined: the debug build (`RECORD_FLAGS` in the
+Makefile) and the cosim build have it, the release and PGO builds do not,
+and there `COMMIT_RECORDING` is false and every hook compiles away; their
+`machine` refuses `--commit-log`. Compiled in, the hooks cost a 40M-step
+release boot about 2% (65-66 MIPS against 66-67) even with nothing
+recording. Write any new hook as `if (COMMIT_RECORDING && ...)`.
 
 The build is optional and separate: `make cosim` compiles the library and
 front ends again with `-DRVH_COSIM` into `obj_dir/cosim/` and links

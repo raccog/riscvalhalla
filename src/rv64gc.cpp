@@ -152,7 +152,7 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
                 nextDue = 0;
                 u64 value = 0;
                 const bool ok = mapping.device->read(addr - mapping.base, len, value);
-                if (ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, false, ok});
+                if (COMMIT_RECORDING && ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, false, ok});
                 if (ok) return value;
                 break;
             }
@@ -173,7 +173,7 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
             mapping.due = 0;
             nextDue = 0;
             const bool ok = mapping.device->write(addr - mapping.base, len, value);
-            if (ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, true, ok});
+            if (COMMIT_RECORDING && ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, true, ok});
             if (ok) return;
             break;
         }
@@ -2892,7 +2892,7 @@ u64 Hart::translate(u64 vaddr, Access type) {
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
-    if (memLog) [[unlikely]] {
+    if (COMMIT_RECORDING && memLog) [[unlikely]] {
         const u64 masked = maskAddress(vaddr);
         const u64 value = loadMasked(masked, len, type);
         memLog->push_back({masked, len, value, false});
@@ -2932,7 +2932,7 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
     vaddr = maskAddress(vaddr);
-    if (memLog) [[unlikely]] {
+    if (COMMIT_RECORDING && memLog) [[unlikely]] {
         storeMasked(vaddr, len, value);
         memLog->push_back({vaddr, len, len < 8 ? value & ((1ull << (8 * len)) - 1) : value, true});
         return;
@@ -3263,8 +3263,9 @@ void Hart::step() {
     const u64 priv = csrs.privilege;
     memory.tickDevices(*this, ++stepCount);
     // Almost always zero, which spares the priority walk below.
-    lastMip = csrs.mip();
-    const bool interruptible = lastMip & csrs.regs[MIE];
+    const u64 mip = csrs.mip();
+    if constexpr (COMMIT_RECORDING) lastMip = mip;
+    const bool interruptible = mip & csrs.regs[MIE];
     if (waiting) {
         if (!interruptible) {
             csrs.tickCounters(false, priv);

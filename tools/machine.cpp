@@ -49,7 +49,7 @@ static void usage(const char *argv0) {
         << "  --gdb PORT            wait, stopped at the entry point, for gdb to\n"
         << "                        connect on localhost:PORT (target remote :PORT)\n"
         << "  --commit-log FILE     write a line per step in spike's --log-commits\n"
-        << "                        format\n"
+        << "                        format (debug and cosim builds only)\n"
 #ifdef RVH_COSIM
         << "  --cosim               check every step against Spike in lockstep and\n"
         << "                        stop at the first difference (exit status 3)\n"
@@ -192,6 +192,11 @@ int main(int argc, char **argv) {
     // A commit record per step, for a log or for the lockstep check. The
     // hooks this takes route run() through its hooked loop, which a debugger
     // uses too, so the two do not mix.
+    if (!commitLogPath.empty() && !COMMIT_RECORDING) {
+        std::cerr << "machine: this build does not record commits; --commit-log needs the\n"
+                     "debug build (obj_dir/machine) or the cosim build (make cosim)\n";
+        return 2;
+    }
     if ((cosimOn || !commitLogPath.empty()) && gdbPort >= 0) {
         std::cerr << "machine: --gdb cannot be combined with --cosim or --commit-log\n";
         return 2;

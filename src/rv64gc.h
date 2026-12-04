@@ -649,6 +649,16 @@ struct Exception {
     Exception(u64 code, u64 val, bool interrupt = false);
 };
 
+// Whether this build can make commit records (src/commit.h): the debug and
+// cosim builds define RVH_COMMIT_LOG, the release and PGO builds do not,
+// and in them every recording hook below compiles away. The hooks cost the
+// release boot about 2% even when nothing records.
+#ifdef RVH_COMMIT_LOG
+constexpr bool COMMIT_RECORDING = true;
+#else
+constexpr bool COMMIT_RECORDING = false;
+#endif
+
 // What a commit record (src/commit.h) keeps of an access, when something is
 // recording: the hart's explicit data accesses at their (masked) virtual
 // address, and the device accesses beneath them by physical address -- the

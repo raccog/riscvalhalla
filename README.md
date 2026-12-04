@@ -134,7 +134,9 @@ a device read returns what the hart read, and a device write must match
 the hart's. A read of a cycle or hpm counter takes the hart's value, since
 Spike never sees idle steps or counts events.
 
-Every front end, in every build, can also write a commit log in
-Spike's `--log-commits` format with `--commit-log FILE`, which diffs
+The debug and cosim builds (`obj_dir/machine`, `obj_dir/simulate` and
+`obj_dir/cosim/*`) can also write a commit log in Spike's `--log-commits`
+format with `--commit-log FILE`, which diffs
 against `spike --log-commits` or against an RTL testbench that writes the
-same format.
+same format. The release and PGO builds leave the recording out, for
+speed, and refuse the option.
