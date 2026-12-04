@@ -2645,6 +2645,12 @@ u64 Hart::execute() {
             }
         }
         case FUNCT3_MOP:
+            // H's hypervisor loads and stores share the funct3 with the
+            // MOPs, at funct7 0110xxx where the MOPs have bit 6 set.
+            if ((instr.funct7() >> 3) == FUNCT7_HLSV_TOP) {
+                hypervisorAccess(instr);
+                break;
+            }
             if ((instr.funct7() & FUNCT7_MOP_FIXED_MASK) != FUNCT7_MOP_FIXED_BITS) {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
@@ -3599,6 +3605,42 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr + lowLen);
     }
+}
+
+// HLV, HLVX and HSV: a load or store made as a guest would make it, with
+// V = 1 at hstatus.SPVP's privilege, from HS-mode or M-mode, or U-mode
+// when hstatus.HU allows. funct7 is 0110 then the size (B, H, W, D) then
+// 0 for a load, 1 for a store; a load's rs2 is 0 (signed), 1 (unsigned,
+// but for D) or 3 (HLVX, H and W only), and a store's rd is 0.
+void Hart::hypervisorAccess(const Instr &instr) {
+    const u32 f7 = instr.funct7();
+    const bool isStore = f7 & 1;
+    const unsigned sizeLog = (f7 >> 1) & 3;
+    const unsigned kind = isStore ? 0 : instr.rs2();
+    const bool valid = isStore ? instr.rd() == 0
+                     : kind == 0 || (kind == 1 && sizeLog < 3)
+                       || (kind == 3 && (sizeLog == 1 || sizeLog == 2));
+    if (!valid) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    if (csrs.virt) throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
+    if (csrs.privilege < ((csrs.regs[HSTATUS] & HSTATUS_HU) ? PRIV_U : PRIV_S))
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+
+    const u64 len = 1ull << sizeLog;
+    const u64 addr = regs[instr.rs1()];
+    // Left set if the access faults: the trap's GVA reads forcedVirt.
+    forcedVirt = true;
+    hlvx = kind == 3;
+    if (isStore) {
+        store(addr, len, regs[instr.rs2()]);
+    } else {
+        u64 value = load(addr, len, Access::Load);
+        if (kind == 0 && len < 8) {
+            const unsigned shift = 64 - 8 * static_cast<unsigned>(len);
+            value = static_cast<u64>(static_cast<i64>(value << shift) >> shift);
+        }
+        if (instr.rd()) regs[instr.rd()] = value;
+    }
+    forcedVirt = hlvx = false;
 }
 
 // A CBO.* runs in M-mode always, in (H)S-mode when menvcfg enables it and in

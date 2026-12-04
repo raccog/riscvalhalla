@@ -388,6 +388,7 @@ constexpr u16 UNARYC_NOT = 0b101;
 // 0 and bit 0 selecting MOP.R (0) vs MOP.RR (1). MOP.R further requires rs2
 // bits 4:2 fixed at 0b111 so the field can't be mistaken for a real operand.
 constexpr u32 FUNCT3_MOP = 0b100;
+constexpr u32 FUNCT7_HLSV_TOP = 0b0110;   // funct7[6:3] of HLV, HLVX and HSV
 constexpr u32 FUNCT7_MOP_FIXED_MASK = 0b1011000;
 constexpr u32 FUNCT7_MOP_FIXED_BITS = 0b1000000;
 constexpr u32 FUNCT7_MOP_RR_BIT = 0b0000001;
@@ -1520,6 +1521,7 @@ struct Hart {
     // nothing else, since there is no cache to act on.
     void cacheBlockManage(u64 vaddr);
     void requireCbo(u64 field, const Instr &instr) const;
+    void hypervisorAccess(const Instr &instr);
     // Zicboz's CBO.ZERO: a store of zeros to the whole block at rs1.
     void cacheBlockZero(u64 vaddr);
     u32 fetchInstr(u64 vaddr);

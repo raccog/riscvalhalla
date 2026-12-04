@@ -588,6 +588,84 @@ static void guestPointerMasking() {
     CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
 }
 
+constexpr u32 hlv(u32 f7, u32 rs2) { return (f7 << 25) | (rs2 << 20) | (A1 << 15) | (FUNCT3_MOP << 12) | (A0 << 7) | OPCODE_SYSTEM; }
+constexpr u32 hsv(u32 f7) { return (f7 << 25) | (12u << 20) | (A1 << 15) | (FUNCT3_MOP << 12) | OPCODE_SYSTEM; }
+constexpr u32 HLV_B = hlv(0b0110000, 0), HLV_BU = hlv(0b0110000, 1);
+constexpr u32 HLV_H = hlv(0b0110010, 0), HLVX_HU = hlv(0b0110010, 3);
+constexpr u32 HLV_W = hlv(0b0110100, 0), HLV_WU = hlv(0b0110100, 1), HLVX_WU = hlv(0b0110100, 3);
+constexpr u32 HLV_D = hlv(0b0110110, 0);
+constexpr u32 HSV_W = hsv(0b0110101), HSV_D = hsv(0b0110111);
+
+static void hypervisorLoadsStores() {
+    // From HS, through the guest's two stages at SPVP's privilege.
+    {
+        GuestRig r(true);
+        r.hart.csrs.regs[HSTATUS] |= HSTATUS_SPVP;
+        r.hart.regs[A1] = VA_PAGE;
+        CHECK(r.run(HS, HLV_D) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+        CHECK(r.run(HS, HLV_W) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x55667788ull);
+        poke(r.hart, RAM + GPA_DATA, 0x80);
+        CHECK(r.run(HS, HLV_B) == RETIRED);
+        CHECK(r.hart.regs[A0] == ~0x7full);
+        CHECK(r.run(HS, HLV_BU) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x80);
+        r.hart.regs[12] = 0xfeedfacecafebeefull;
+        CHECK(r.run(HS, HSV_D) == RETIRED);
+        CHECK(peek(r.hart, RAM + GPA_DATA) == 0xfeedfacecafebeefull);
+        CHECK(r.run(HS, HLV_WU) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0xcafebeefull);
+        // HS's own translation is untouched.
+        CHECK(r.mode() == HS);
+        // SPVP = U cannot reach a supervisor page.
+        r.hart.csrs.regs[HSTATUS] &= ~HSTATUS_SPVP;
+        CHECK(r.run(HS, HLV_D) == EXCEPTION_LOAD_PAGE);
+        CHECK(r.hart.csrs.regs[MTVAL] == VA_PAGE);
+        CHECK(r.hart.csrs.regs[MSTATUS] & MSTATUS_GVA);
+        CHECK(!(r.hart.csrs.regs[MSTATUS] & MSTATUS_MPV));
+        // HLVX needs execute permission, not read: the data page has none.
+        r.hart.csrs.regs[HSTATUS] |= HSTATUS_SPVP;
+        CHECK(r.run(HS, HLVX_WU) == EXCEPTION_LOAD_PAGE);
+        // The guest's code page (VA 0, gpa 0, which is RAM, where run()
+        // puts the instruction) is execute-only: HLV cannot read it, HLVX
+        // can.
+        r.hart.regs[A1] = 0;
+        CHECK(r.run(HS, HLV_W) == EXCEPTION_LOAD_PAGE);
+        r.hart.regs[A1] = 0;
+        CHECK(r.run(HS, HLVX_WU) == RETIRED);
+        CHECK(r.hart.regs[A0] == HLVX_WU);
+        // With vsatp Bare, through the G-stage alone.
+        r.hart.regs[A1] = 0;
+        r.hart.csrs.regs[VSATP] = 0;
+        CHECK(r.run(HS, HLVX_WU) == RETIRED);
+        CHECK(r.hart.regs[A0] == HLVX_WU);
+        CHECK(r.run(HS, HLVX_HU) == RETIRED);
+        CHECK(r.hart.regs[A0] == (HLVX_WU & 0xffff));
+        // G-stage faults are guest-page faults, from HS too.
+        r.hart.regs[A1] = 0x40000000;
+        CHECK(r.run(HS, HSV_W) == EXCEPTION_STORE_GUEST_PAGE);
+        CHECK(r.hart.csrs.regs[MTVAL2] == 0x40000000 >> 2);
+    }
+    // Where they may run: HS and M, U only with hstatus.HU, never a guest.
+    {
+        GuestRig r(false);
+        r.hart.regs[A1] = GPA_DATA;
+        CHECK(r.run(M, HLV_D) == RETIRED);
+        CHECK(r.run(U, HLV_D) == ILLEGAL);
+        r.hart.csrs.regs[HSTATUS] |= HSTATUS_HU;
+        r.hart.regs[A1] = GPA_DATA;
+        CHECK(r.run(U, HLV_D) == RETIRED);
+        CHECK(r.hart.regs[A0] == 0x1122334455667788ull);
+        CHECK(r.runGuest(VS, HLV_D, GPA_DATA) == VIRTUAL);
+        CHECK(r.runGuest(VU, HLV_D, GPA_DATA) == VIRTUAL);
+        // Reserved encodings are illegal, even in a guest.
+        CHECK(r.runGuest(VS, hlv(0b0110110, 1), GPA_DATA) == ILLEGAL);   // HLV.DU
+        CHECK(r.runGuest(VS, hlv(0b0110000, 3), GPA_DATA) == ILLEGAL);   // HLVX.BU
+        CHECK(r.runGuest(VS, hsv(0b0110101) | (1u << 7), GPA_DATA) == ILLEGAL);
+    }
+}
+
 int main() {
     csrAccess();
     trapRouting();
@@ -599,6 +677,7 @@ int main() {
     vsStage();
     guestTlb();
     guestPointerMasking();
+    hypervisorLoadsStores();
     if (failures) {
         std::fprintf(stderr, "hypervisor: %d check(s) failed\n", failures);
         return 1;
