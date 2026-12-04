@@ -29,7 +29,7 @@
 // set, both of which the hart has as a matter of course.
 constexpr const char *COSIM_DEFAULT_ISA =
     "rv64imafdcv_zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b"
-    "_zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb_zvbb_zvkb_zvfhmin"
+    "_zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb_zvbb_zvkb_zvfhmin_zvkt"
     "_zicclsm_ziccid_za64rs_svinval_svpbmt_svnapot_svade_sstc_sscofpmf_smstateen_ssnpm_supm";
 
 class Cosim {

@@ -731,7 +731,17 @@ same goes for the `Zvfhmin` group (`--extensions Zvfhmin`), whose two tests
 were backed by 100 randomized half-precision conversion programs that
 matched Spike under cosim.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V, Zvbb (so Zvkb), Zvfhmin, B (Zba + Zbb +
+Zkt and Zvkt are claims, not instructions: each promises that a listed set
+of instructions (scalar ones for Zkt; vector ones, Zvbb/Zvkb's among
+them, in the vector crypto spec's Zvkt list) takes time independent of
+its data. A one-step-
+per-instruction interpreter meets that by construction, so the claim is
+only the yaml, `sail.json`, the dts and (for Zvkt) `COSIM_DEFAULT_ISA`;
+neither has an arch-test group, so the Makefile and `tests/simulate.cpp`
+have nothing to add. Re-check both if timing is ever modelled, and in the
+RTL, where a multiplier or divider with an early out would break them.
+
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V, Zvbb (so Zvkb), Zvfhmin, Zvkt, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U V` plus MXL=64. `misa.C` is set on the strength of Zca
