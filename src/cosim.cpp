@@ -48,6 +48,8 @@ bool isIdentity(unsigned addr) {
 // - pmpcfg's reserved R=0 W=1: the hart, as sail, writes the entry with no
 //   permission at all, Spike drops W alone and keeps X. Tolerated in an
 //   entry the hart holds with none of R, W and X and Spike without R or W.
+// - mhpmevent's selector: the hart holds 32 bits of it (bits 31:0), as sail
+//   does; Spike holds bits 55:0.
 struct KnownWarl {
     unsigned addr;
     u64 bits;
@@ -86,6 +88,7 @@ u64 tolerated(unsigned addr, u64 d, u64 r) {
         const u64 rfs = (r >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
         if (rfs == MSTATUS_FS_DIRTY && dfs != MSTATUS_FS_OFF) return FS_BITS | MSTATUS_SD;
     }
+    if (addr >= MHPMEVENT3 && addr < MHPMEVENT3 + 29) return 0x00ffffff00000000ull;
     return 0;
 }
 
@@ -120,7 +123,22 @@ bool writesMisa(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
         && (c.insn >> 20) == MISA;
 }
+// And a misaligned AMO, LR or SC, which the spec lets raise either an
+// address-misaligned or an access fault. The hart (as sail.json and the DUT
+// yaml say) raises address-misaligned before translating; Spike, with
+// Zicclsm, translates both halves and then raises an access fault.
+bool isMisalignedAtomic(const Commit &c) {
+    return c.trap && !c.interrupt && c.insnLen == 4 && (c.insn & 0x7f) == 0x2f
+        && (c.cause == EXCEPTION_LOAD_MISALIGN || c.cause == EXCEPTION_STORE_MISALIGN);
+}
+// And a write to mcountinhibit, whose own retirement minstret counts in
+// Spike when the write sets IR and not on the hart, as in sail.
+bool writesMcountinhibit(const Commit &c) {
+    return !c.trap && c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
+        && (c.insn >> 20) == MCOUNTINHIBIT;
+}
 bool resyncable(const Commit &c) {
+    if (isMisalignedAtomic(c) || writesMcountinhibit(c)) return true;
     return !c.trap && c.insnLen == 4
         && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c)
             || writesMisa(c));
@@ -304,7 +322,9 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         for (const DeviceAccess &a : c.io) io.push_back({a.paddr, a.len, a.data, a.store, a.ok});
         // Bring the tolerated differences the last step made into line,
         // before this step so that its commit log does not show it.
-        for (unsigned a : ALIGNED_CSRS) {
+        std::vector<unsigned> aligned(std::begin(ALIGNED_CSRS), std::end(ALIGNED_CSRS));
+        for (unsigned a = MHPMEVENT3; a < MHPMEVENT3 + 29; ++a) aligned.push_back(a);
+        for (unsigned a : aligned) {
             const auto d = dut.csr(a);
             const auto r = ref.csr(a);
             if (!d || !r || *d == *r) continue;

@@ -62,9 +62,11 @@ constexpr const char *DEFAULT_ARCH_DIR =
 // same body under env/v, which faults every page it touches in one at a time
 // and then memcmp/memcpys all 63 of them back out through evict() on the way to
 // its ecall. That costs a little over 21000 steps for the worst of them
-// (rv64ui-v-ma_data), so the budget is the round number above it with room to
-// spare.
-constexpr u64 DEFAULT_MAX_STEPS = 50000;
+// (rv64ui-v-ma_data). rv64uziccid-v-ziccid wants more: it jumps across
+// 8 KiB-aligned stretches to force I$ evictions, and under env/v each one is
+// a fresh page fault, about 89000 steps in all. The budget leaves room above
+// that.
+constexpr u64 DEFAULT_MAX_STEPS = 200000;
 // An arch test walks a long table of operand pairs, so it needs a budget an
 // order of magnitude past what a riscv-test wants -- and the interrupt tests
 // need far more. InterruptsSstc waits out RVTEST_IDLE_FOR_TIMER_INTERRUPT's
@@ -101,7 +103,8 @@ constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicbom", "Zicbop", "Zicboz", "Zimop", "Zihintntl", "Zihintpause", "Zihpm", "Zca", "Zcb", "ZcbM",
     "ZcbZba", "ZcbZbb", "Zcmop", "F", "D", "Zcd", "ZfaF", "ZfaD", "Zfhmin", "ZfhminD",
     "Vls8", "Vls16", "Vls32", "Vls64", "Vx8", "Vx16", "Vx32", "Vx64",
-    "Zvbb8", "Zvbb16", "Zvbb32", "Zvbb64", "Zvkb8", "Zvkb16", "Zvkb32", "Zvkb64", "Zvfhmin"};
+    "Zvbb8", "Zvbb16", "Zvbb32", "Zvbb64", "Zvkb8", "Zvkb16", "Zvkb32", "Zvkb64", "Zvfhmin",
+    "Misalign", "MisalignD", "MisalignF", "MisalignZca", "ZihintntlZca"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "Svpbmt", "Svnapot", "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
@@ -109,7 +112,9 @@ constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "InterruptsSstc", "ExceptionsZicboS", "ExceptionsZicboSm", "ExceptionsZicboU",
     "SvZicbo", "Zic64bZicboz", "Smstateen", "Ssstateen", "PMPS", "PMPSm", "PMPU",
     "PMPF", "PMPZaamo", "PMPZalrsc", "PMPZca", "PMPZicbo", "SvPMP", "SvPMPZicbo",
-    "SmV", "SmVF"};
+    "SmV", "SmVF", "Sm", "S", "U", "ExceptionsS", "ExceptionsSm", "ExceptionsU",
+    "ExceptionsZaamo", "ExceptionsZalrsc", "ExceptionsSvZaamo", "ExceptionsSvZalrsc",
+    "InterruptsS", "InterruptsSSm", "InterruptsSm", "InterruptsU", "ZicntrS", "ZicntrU", "UV"};
 
 // The riscv-arch-test model header (config/riscvalhalla-rv64gc/rvmodel_macros.h)
 // expects a spike-shaped platform beside the RAM the test is linked into: a
@@ -118,6 +123,9 @@ constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
 constexpr u64 UART_BASE = 0x10000000;
 constexpr u64 UART_SIZE = 0x1000;
 constexpr u64 CLINT_BASE = 0x02000000;
+// sail.json's simple_interrupt_generator base, which the model header names.
+constexpr u64 SIG_BASE = 0x0C000000;
+constexpr u64 SAIL_STEPS_PER_TICK = 2;
 
 // Both suites link into RAM at DRAM_BASE. Most riscv-tests stay inside the
 // megapage their virtual-memory environment maps for its kernel, but
@@ -375,6 +383,65 @@ static void addDram(Hart &hart) {
     }
 }
 
+// sail's Simple Interrupt Generator (its doc/SimpleInterruptGenerator.md,
+// v1.1), which the model header's RVMODEL_SET/CLR_*_INT macros write: the
+// only way an arch test can raise an external interrupt or have a platform
+// set SSIP. `platform` (offset 4) takes bit 31 = set or clear and a mask of
+// SSI, MSI, SEI and MEI; any other bit faults. MEI drives mip.MEIP, there
+// being no PLIC here to share it; SEI is the line beside software's SEIP bit
+// (Csrs::seipLine), ORed on read and not by CSRRS/CSRRC. SSI has no line of
+// its own, so the write lands on mip.SSIP itself, once, and so does MSI: the
+// CLINT's msip drives that bit too, and a level held here would overwrite
+// the CLINT's on every tick. `guest` (offset 8)
+// sets hgeip bits, and with GEILEN 0 there is no valid file to name, so every
+// write faults. Only aligned words reach it, and 12-31 are reserved.
+struct SimpleInterruptGenerator : Device {
+    static constexpr u64 SIZE = 0x20;
+    static constexpr u32 VERSION = 0x00010001;
+    static constexpr u32 SET = 1u << 31;
+    static constexpr u32 LINES = MIP_SSIP | MIP_MSIP | MIP_SEIP | MIP_MEIP;
+
+    static constexpr u32 EDGES = MIP_SSIP | MIP_MSIP;
+
+    u32 levels = 0;       // MEI and SEI as last written
+    u32 edgeSet = 0;      // SSI/MSI writes waiting for the next tick
+    u32 edgeClear = 0;
+
+    bool read(u64 offset, u64 len, u64 &value) override {
+        if (len != 4 || offset >= 12 || offset % 4) return false;
+        value = offset == 0 ? VERSION : 0;
+        return true;
+    }
+
+    bool write(u64 offset, u64 len, u64 value) override {
+        if (len != 4 || offset >= 12 || offset % 4) return false;
+        const u32 word = static_cast<u32>(value);
+        if (offset == 0) return true;
+        if (offset == 8) return false;
+        if (word & ~(SET | LINES)) return false;
+        const u32 bits = word & LINES;
+        if (word & SET) {
+            levels |= bits & ~EDGES;
+            edgeSet |= bits & EDGES;
+            edgeClear &= ~bits;
+        } else {
+            levels &= ~bits;
+            edgeClear |= bits & EDGES;
+            edgeSet &= ~bits;
+        }
+        return true;
+    }
+
+    u64 tick(Hart &hart) override {
+        u64 &mip = hart.csrs.regs[MIP];
+        mip = (levels & MIP_MEIP) ? (mip | MIP_MEIP) : (mip & ~MIP_MEIP);
+        hart.csrs.seipLine = levels & MIP_SEIP;
+        mip = (mip | edgeSet) & ~static_cast<u64>(edgeClear);
+        edgeSet = edgeClear = 0;
+        return NEVER;
+    }
+};
+
 // Puts the rest of the platform an arch test expects around the ELF it was
 // handed. An ELF only carries the parts of RAM that hold something, but the
 // linker script gave the test the whole window: its stack sits in a hole
@@ -404,7 +471,14 @@ static void addPlatform(Hart &hart, Console *console) {
     // mtime has to move for a test that arms mtimecmp and then waits on MTIP
     // (the Zawrs resume tests spin on WRS.NTO until it fires). The hart ticks
     // the CLINT itself at the top of every step, so nothing here drives it.
-    hart.memory.addDevice(CLINT_BASE, CLINT_SIZE, std::make_shared<Clint>());
+    // mtime ticks every 2 steps, as sail.json's instructions_per_tick has it:
+    // a test that arms a timer and then runs on must see it fire where sail
+    // did, or the interrupt lands in the middle of the wrong code.
+    auto clint = std::make_shared<Clint>();
+    clint->setStepsPerTick(SAIL_STEPS_PER_TICK);
+    hart.memory.addDevice(CLINT_BASE, CLINT_SIZE, clint);
+    hart.memory.addDevice(SIG_BASE, SimpleInterruptGenerator::SIZE,
+                          std::make_shared<SimpleInterruptGenerator>());
 }
 
 // riscv-arch-test links a model-support section into every test it builds, and

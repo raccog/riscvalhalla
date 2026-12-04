@@ -116,9 +116,22 @@
 #define CLINT_BASE_ADDRESS 0x02000000
 #define MSIP_ADDRESS (CLINT_BASE_ADDRESS + 0x0)
 
-#define RVMODEL_SET_MEXT_INT(_R1, _R2)
+// External and supervisor software interrupts go through sail's Simple
+// Interrupt Generator (sail.json's simple_interrupt_generator, base
+// 0xC000000), which tests/simulate.cpp models for the arch tests: a write to
+// its `platform` register sets (bit 31 set) or clears the mip bits named.
+// sail runs the same writes when it makes the expected signatures.
+#define SIG_ADDRESS (0xC000000 + 0x4)
 
-#define RVMODEL_CLR_MEXT_INT(_R1, _R2)
+#define RVMODEL_SET_MEXT_INT(_R1, _R2) \
+  li _R1, (1 << 31) | (1 << 11); \
+  li _R2, SIG_ADDRESS; \
+  sw _R1, 0(_R2);
+
+#define RVMODEL_CLR_MEXT_INT(_R1, _R2) \
+  li _R1, (1 << 11); \
+  li _R2, SIG_ADDRESS; \
+  sw _R1, 0(_R2);
 
 #define RVMODEL_SET_MSW_INT(_R1, _R2) \
   li _R1, 1; \
@@ -131,19 +144,24 @@
 
 ##### Supervisor Interrupts #####
 
-#define SPIKE_SSIP_ADDRESS (CLINT_BASE_ADDRESS + 0xC000)
+#define RVMODEL_SET_SEXT_INT(_R1, _R2) \
+  li _R1, (1 << 31) | (1 << 9); \
+  li _R2, SIG_ADDRESS; \
+  sw _R1, 0(_R2);
 
-#define RVMODEL_SET_SEXT_INT(_R1, _R2)
-
-#define RVMODEL_CLR_SEXT_INT(_R1, _R2)
+#define RVMODEL_CLR_SEXT_INT(_R1, _R2) \
+  li _R1, (1 << 9); \
+  li _R2, SIG_ADDRESS; \
+  sw _R1, 0(_R2);
 
 #define RVMODEL_SET_SSW_INT(_R1, _R2) \
-  li _R1, 1; \
-  li _R2, SPIKE_SSIP_ADDRESS; \
+  li _R1, (1 << 31) | (1 << 1); \
+  li _R2, SIG_ADDRESS; \
   sw _R1, 0(_R2);
 
 #define RVMODEL_CLR_SSW_INT(_R1, _R2) \
-  li _R2, SPIKE_SSIP_ADDRESS; \
-  sw zero, 0(_R2);
+  li _R1, (1 << 1); \
+  li _R2, SIG_ADDRESS; \
+  sw _R1, 0(_R2);
 
 #endif // _RVMODEL_MACROS_H

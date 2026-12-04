@@ -26,7 +26,8 @@ make hyp-tests             # riscv-hyp-tests alone (cosim-hyp-tests: against Spi
 ```
 
 Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
-over the 37 known failures, which would stop make before anything after it.
+over the 40 known failures (see "Known failures" below), which would stop
+make before anything after it.
 
 Flags given on the command line add to the Makefile's own rather than
 replacing them (its `CXXFLAGS` line is `override`), so
@@ -422,10 +423,17 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   at `0x10000000`, a `Clint` at `0x02000000`) and collects what the UART
   transmits to recover the test's own failure text. Both suites report
   through the HTIF `tohost` word. The retiring store stream is still
-  snooped, but only to follow the two halves of a `tohost` write. Spike's
-  SSIP register at CLINT+0xC000, which the model header's
-  `RVMODEL_SET_SSW_INT` writes, is not modelled: it falls in the CLINT's
-  reserved space.
+  snooped, but only to follow the two halves of a `tohost` write. The
+  arch platform also has sail's Simple Interrupt Generator at
+  `0xC000000` (`sail.json`'s `simple_interrupt_generator`), which the model
+  header's `RVMODEL_SET/CLR_{MEXT,SEXT,SSW}_INT` write as sail's own
+  RVA23 config does: MEI and SEI are levels (SEI on `Csrs::seipLine`), SSI
+  and MSI land on mip once, so the CLINT's msip still owns MSIP. Its CLINT
+  ticks mtime every 2 steps, `sail.json`'s `instructions_per_tick`, so a
+  timer armed "soon" fires where sail's did; the `Interrupts*` groups
+  depend on it. A riscv-test's budget is 200000 steps, which
+  `rv64uziccid-v-ziccid` needs (about 89000: under env/v every 8 KiB
+  stride it takes to force I$ evictions is a fresh page fault).
 
 ## Lockstep co-simulation
 
@@ -491,8 +499,9 @@ code, each with its reason, rather than stopping:
   on them as the hart does. OpenSBI probes several.
 - `tolerated()` lists WARL bits the two choose differently (stateen bits
   Spike keeps writable, medeleg bits 0 and 18, reserved xtvec modes, misa
-  being writable in Spike, tdata2 as plain storage on the hart, and FS going
-  Dirty in Spike on any FP instruction that could set fflags). A difference
+  being writable in Spike, tdata2 as plain storage on the hart, FS going
+  Dirty in Spike on any FP instruction that could set fflags, and
+  mhpmevent's selector, 32 bits on the hart and in sail, 56 in Spike). A difference
   only there is not reported, and Spike is given the hart's bits before the
   next step.
 - `resyncable()` names instructions whose outcome may differ: WRS.NTO and
@@ -502,7 +511,12 @@ code, each with its reason, rather than stopping:
   vfredusum/vfwredusum, where Spike canonicalizes a NaN vs1[0] when no
   element is active and sail passes it through. Also any CSR instruction
   naming misa: the hart's is read-only (`MUTABLE_MISA_*` false), Spike's
-  writable, and riscv-hyp-tests clears H in it. After one, Spike is set to
+  writable, and riscv-hyp-tests clears H in it. A misaligned AMO, LR or
+  SC: the hart raises address-misaligned before translating, as
+  `sail.json` and the DUT yaml say; Spike, with Zicclsm, translates and
+  raises an access fault (the spec allows either). And a write to
+  `mcountinhibit` setting IR, whose own retirement Spike counts in
+  `minstret` and the hart, like sail, does not. After one, Spike is set to
   the hart's state (misa first, and only the CSRs that differ: Spike aborts
   on an fcsr write while FS is Off), memory the SC touched included.
 - Spike's vl and vtype take no CSR write, so `start` and a resync set them
@@ -861,7 +875,13 @@ Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V,
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc, and H with the
 rest of Sha (Shcounterenw, Shgatpa, Shtvala, Shvsatpa, Shvstvala,
-Shvstvecd). `misa` is read-only and reads back `A B C D F H I M S U V`
+Shvstvecd), plus the named features RVA23 lists (Ziccif, Ziccrse,
+Ziccamoa, Zicclsm, Za64rs, Ssccptr, Sstvecd, Sstvala, Sscounterenw,
+Ssu64xl, Ss1p13), which the hart has as a matter of course and which the
+DUT yaml, `sail.json`, the dts and `COSIM_DEFAULT_ISA` all name. That is
+every mandatory entry of RVA23U64 and RVA23S64 (audited against the
+profile on 2026-12-04, tag `rva23-v1.0`); none of the profile's options
+is claimed. `misa` is read-only and reads back `A B C D F H I M S U V`
 plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
@@ -879,6 +899,26 @@ way, and are gone. The deliberate exception:
   riscv-tests' `rv64mi-p-breakpoint` reads `tselect` and fails if it traps.
   `tdata1` reads zero (no trigger), so OpenSBI lists `sdtrig` in its banner
   but finds no triggers to offer.
+
+## Known failures
+
+`make tests` passes 3096 of 3136. The 40 that fail:
+
+- 36 riscv-tests for extensions the hart lacks and RVA23 makes optional:
+  `rv64uzbc` (Zbc), `rv64uzbkb` (Zbkb), `rv64uzbkx` (Zbkx) and `rv64uzfh`
+  (Zfh, all but `ldst` and `recoding`), each in -p- and -v- forms.
+- 4 arch tests in `Sm` (`Sm_mcsr_access-00`, `Sm_mcsr_walk-00..02`), whose
+  expected values come from sail 0.13.1, which has no H. H makes mideleg's
+  VS bits read-only one (and SGEI's, as Spike does; with GEILEN 0 it can
+  never pend), and mie/mip bit 2 (VSSIE/VSSIP) writable, so mideleg reads
+  0x3666 where sail says 0x2222, and the walks' first such bit differs.
+  The rest of the `Sm` group passes. They will pass once sail has H.
+  Under `make cosim-tests`, `Sm_mcsr_walk-00` stops earlier, as a
+  divergence: it writes mstatus.MPP = 0b10, which the hart (as sail) ignores
+  and Spike makes U. Tolerating that hid real differences (it broke
+  `rv64si-p-dirty`'s check), so it is left reported.
+
+riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 
 ## Git
 
