@@ -51,6 +51,7 @@ implemented_extensions:
   - { name: Zve64f, version: "= 1.0.0" }
   - { name: Zve64d, version: "= 1.0.0" }
   - { name: Zvbb, version: "= 1.0.0" }
+  - { name: Zvfhmin, version: "= 1.0.0" }
   - { name: Zvkb, version: "= 1.0.0" }
   - { name: Zvl32b, version: "= 1.0.0" }
   - { name: Zvl64b, version: "= 1.0.0" }

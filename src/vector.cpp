@@ -1198,7 +1198,8 @@ u64 toInt16(u64 a, bool isSigned, unsigned rm, unsigned &flags) {
 }  // namespace
 
 // OPFVV and OPFVF. Only SEW 32 and 64 have arithmetic (no Zvfh); SEW 16
-// reaches the conversions between 16-bit integers and singles. Every one
+// reaches the conversions between 16-bit integers and singles, and
+// Zvfhmin's between halves and singles. Every one
 // needs F's state on (mstatus.FS) and a valid frm, even those that round
 // nothing, as in sail.
 void Hart::executeVectorFp(const Instr &instr) {
@@ -1447,15 +1448,16 @@ void Hart::executeVectorFp(const Instr &instr) {
             break;
         }
         if (kind > 2) throw illegal();
-        // Which SEWs each conversion has: F->F only from or to doubles
-        // (SEW 32), integer->float from 16 (into singles) or 32, float->
+        // Which SEWs each conversion has: F->F between singles and doubles
+        // (SEW 32), and between halves and singles (SEW 16, Zvfhmin; not
+        // round-to-odd, which is Zvfh's), integer->float from 16 (into singles) or 32, float->
         // integer from singles (SEW 32) widening, and narrowing from
         // singles into 16 bits or from doubles into 32.
         bool ok;
         if (kind == 1) {
-            ok = op == 5 ? false : (op == 2 || op == 3) ? (sew == 16 || sew == 32) : sew == 32;
+            ok = op == 5 ? false : (op == 2 || op == 3 || op == 4) ? (sew == 16 || sew == 32) : sew == 32;
         } else {
-            ok = (op == 2 || op == 3 || op == 4 || op == 5) ? sew == 32 : (sew == 16 || sew == 32);
+            ok = (op == 2 || op == 3 || op == 5) ? sew == 32 : (sew == 16 || sew == 32);
         }
         if (!ok || !validEmul(lmul + 1)) throw illegal();
         requireStartZero();
@@ -1469,7 +1471,8 @@ void Hart::executeVectorFp(const Instr &instr) {
                 const u64 a = get(vs2, i, bytes);
                 u64 r;
                 if (op == 4) {
-                    r = softfp::convert(Fmt::D, Fmt::S, a, rm, flags);
+                    r = sew == 16 ? softfp::convert(Fmt::S, Fmt::H, a, rm, flags)
+                                  : softfp::convert(Fmt::D, Fmt::S, a, rm, flags);
                 } else if (op == 2 || op == 3) {
                     // A 16-bit integer becomes a single, a 32-bit one a double.
                     const u64 x = isSigned ? static_cast<u64>(sext(a, sew)) : a;
@@ -1487,7 +1490,8 @@ void Hart::executeVectorFp(const Instr &instr) {
                 const u64 a = get(vs2, i, 2 * bytes);
                 u64 r;
                 if (op == 4) {
-                    r = softfp::convert(Fmt::S, Fmt::D, a, rm, flags);
+                    r = sew == 16 ? softfp::convert(Fmt::H, Fmt::S, a, rm, flags)
+                                  : softfp::convert(Fmt::S, Fmt::D, a, rm, flags);
                 } else if (op == 5) {
                     // Round to odd: truncate, and jam a 1 into the lowest
                     // bit of anything inexact.
