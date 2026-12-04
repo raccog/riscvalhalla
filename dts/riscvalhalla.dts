@@ -58,21 +58,29 @@
             // string, newer kernels prefer the list. The string orders
             // multi-letter extensions as the ISA spec requires -- by the
             // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
-            // Zb), then alphabetically, then the S extensions. B is spelled
-            // out as Zba/Zbb/Zbs, which every parser knows.
-            riscv,isa = "rv64imafdcvh_zic64b_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_zvbb_zve32f_zve32x_zve64d_zve64f_zve64x_zvfhmin_zvkb_zvkt_zvl128b_zvl32b_zvl64b_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_sscofpmf_ssnpm_ssstateen_sstc_svade_svinval_svnapot_svpbmt";
+            // Zb), then alphabetically, then the S extensions. B is given
+            // both as itself and as Zba/Zbb/Zbs: the binding requires b
+            // wherever all three appear, and older parsers know only those.
+            // RVA23's named features (Ziccif, Ziccrse, Ziccamoa, Zicclsm,
+            // Za64rs, Ssccptr, Sstvecd, Sstvala, Sscounterenw, Ssu64xl) are
+            // listed too, since the binding defines them; Supm is not, as the
+            // binding says a tree for S- or M-mode software must leave it out
+            // (Ssnpm says it already).
+            riscv,isa = "rv64imafdcbvh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_zvbb_zve32f_zve32x_zve64d_zve64f_zve64x_zvfhmin_zvkb_zvkt_zvl128b_zvl32b_zvl64b_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
-            riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
-                "zic64b", "zicbom", "zicbop", "zicboz", "zicntr", "zicond",
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "b",
+                "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif",
+                "zicclsm", "ziccrse", "zicntr", "zicond",
                 "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
                 "zimop", "zmmul",
-                "zaamo", "zalrsc", "zawrs", "zfa", "zfhmin",
+                "za64rs", "zaamo", "zalrsc", "zawrs", "zfa", "zfhmin",
                 "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
                 "v", "zvbb", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x",
                 "zvfhmin", "zvkb", "zvkt", "zvl128b", "zvl32b", "zvl64b", "h",
                 "sha", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
-                "shvstvala", "shvstvecd", "smstateen", "sscofpmf", "ssnpm", "ssstateen", "sstc", "svade",
-                "svinval", "svnapot", "svpbmt";
+                "shvstvala", "shvstvecd", "smstateen", "ssccptr", "sscofpmf",
+                "sscounterenw", "ssnpm", "ssstateen", "sstc", "sstvala",
+                "sstvecd", "ssu64xl", "svade", "svinval", "svnapot", "svpbmt";
 
             cpu0_intc: interrupt-controller {
                 #address-cells = <0>;

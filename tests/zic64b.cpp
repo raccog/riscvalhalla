@@ -74,7 +74,7 @@ static void everyPlaceSays64() {
     const std::string dts = slurp("dts/riscvalhalla.dts");
     for (const char *kind : {"cbom", "cbop", "cboz"})
         CHECK(says(dts, (std::string("riscv,") + kind + "-block-size = <64>;").c_str()));
-    CHECK(says(dts, R"(riscv,isa = "rv64imafdcvh_zic64b_)"));
+    CHECK(says(dts, R"(riscv,isa = "rv64imafdcbvh_zic64b_)"));
     CHECK(says(dts, R"("zic64b",)"));
 
     const std::string yaml = slurp("config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml");

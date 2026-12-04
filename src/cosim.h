@@ -26,11 +26,16 @@
 // The hart's extensions as Spike names them. Zicclsm gives misaligned loads
 // and stores in hardware, as the hart (and sail.json) does; Ziccid makes a
 // store visible to the fetches after it, and Za64rs a 64-byte reservation
-// set, both of which the hart has as a matter of course.
+// set, both of which the hart has as a matter of course. B puts misa.B in
+// Spike's misa, as in the hart's; RVA23's other named features (Ziccif,
+// Ziccrse, Ziccamoa, Ssccptr, Sstvecd, Sstvala, Sscounterenw, Ssu64xl) change
+// nothing in Spike and are named so its ISA reads as the hart's does.
 constexpr const char *COSIM_DEFAULT_ISA =
-    "rv64imafdcvh_zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b"
+    "rv64imafdcbvh_zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b"
     "_zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb_zvbb_zvkb_zvfhmin_zvkt"
-    "_zicclsm_ziccid_za64rs_svinval_svpbmt_svnapot_svade_sstc_sscofpmf_smstateen_ssnpm_supm"
+    "_ziccif_ziccrse_ziccamoa_zicclsm_ziccid_za64rs"
+    "_svinval_svpbmt_svnapot_svade_sstc_sscofpmf_smstateen_ssnpm_supm"
+    "_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl"
     "_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
 
 class Cosim {
