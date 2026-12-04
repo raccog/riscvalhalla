@@ -4,6 +4,7 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 #include <deque>
 #include <set>
@@ -118,7 +119,30 @@ constexpr unsigned ALIGNED_CSRS[] = {
 constexpr unsigned KEY_CSRS[] = {
     MSTATUS, MEPC, MCAUSE, MTVAL, MIE, MIP, MEDELEG, MIDELEG, MTVEC,
     SEPC, SCAUSE, STVAL, STVEC, SATP, MENVCFG, SENVCFG, FCSR, MINSTRET,
+    VSTART, VCSR, VL, VTYPE,
 };
+
+std::string vhex(const u8 *bytes) {
+    std::string out = "0x";
+    char byte[4];
+    for (usize i = VLEN_BYTES; i-- > 0;) {
+        std::snprintf(byte, sizeof byte, "%02x", bytes[i]);
+        out += byte;
+    }
+    return out;
+}
+
+// Spike's vector state set from the hart's: the registers, and vl and
+// vtype, which only a vset can write.
+void copyVector(SpikeRef &ref, ArchState &dut) {
+    u8 bytes[VLEN_BYTES];
+    for (unsigned i = 0; i < NUM_REGS; ++i) {
+        dut.v(i, bytes);
+        ref.setV(i, bytes);
+    }
+    const auto vl = dut.csr(VL), vtype = dut.csr(VTYPE);
+    if (vl && vtype) ref.setVlVtype(*vl, *vtype);
+}
 
 std::string hex(u64 value) {
     char buf[24];
@@ -190,6 +214,7 @@ std::string Cosim::start(ArchState &dut) {
     ref.setPc(dut.pc());
     for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
     for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
+    copyVector(ref, dut);
     // Spike keeps CSRs for extensions it was not asked for (PMP with no
     // regions, Sdtrig's tinfo and contexts, Sdext's dcsr, mseccfg); the hart
     // has only those of what it claims, and OpenSBI probes for the rest by
@@ -296,6 +321,13 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         for (unsigned i = 0; i < NUM_REGS; ++i)
             if (ref.f(i) != dut.f(i))
                 diff << "  f" << i << ": hart " << hex(dut.f(i)) << ", reference " << hex(ref.f(i)) << "\n";
+        for (unsigned i = 0; i < NUM_REGS; ++i) {
+            u8 d[VLEN_BYTES], r[VLEN_BYTES];
+            dut.v(i, d);
+            ref.v(i, r);
+            if (std::memcmp(d, r, VLEN_BYTES))
+                diff << "  v" << i << ": hart " << vhex(d) << ", reference " << vhex(r) << "\n";
+        }
 
         std::set<unsigned> csrs(std::begin(KEY_CSRS), std::end(KEY_CSRS));
         for (const CsrWrite &w : c.csrWrites) csrs.insert(w.addr);
@@ -334,6 +366,7 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         ref.setPriv(static_cast<unsigned>(dut.priv()));
         for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
         for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
+        copyVector(ref, dut);
         for (unsigned a : KEY_CSRS)
             if (a != MIP)
                 if (const auto d = dut.csr(a)) ref.setCsr(a, *d);

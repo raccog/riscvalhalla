@@ -156,7 +156,7 @@
       // - "ExtContext_TwoState" allows {Off, Dirty}, and writes of Initial and Clean get written as Dirty.
       // - "ExtContext_Off" allows only {Off}.  This makes the field read-only zero.
       "fs_legal_states": "ExtContext_FourState",
-      "vs_legal_states": "ExtContext_Off"
+      "vs_legal_states": "ExtContext_FourState"
     },
     // Set the version of the privileged ISA. `"Privileged_ISA_1_13"`
     // is the latest that the Sail model supports.  The other
@@ -470,11 +470,11 @@
       // For e.g. Zve32x and Zve32f require `elen_exp` >= 5,
       // Zve64x, Zve64f, and Zve64d require `elen_exp` >= 6,
       // and V requires `elen_exp` >= 6 and `vlen_exp` >= 7.
-      "support_level": "Disabled",
+      "support_level": "Full",
       // `vlen_exp` and `elen_exp` should be between 3 and 16,
       // inclusive.  If `support_level` is `"Disabled"`, then these
       // should be left as 3 (or any other legal value).
-      "vlen_exp": 8,
+      "vlen_exp": 7,
       "elen_exp": 6,
       "reserved_behavior": {
         // This determines how to handle attempts by vsetvli, vsetivli,

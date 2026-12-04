@@ -1,4 +1,4 @@
-LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp
+LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp
 TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
@@ -232,7 +232,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole -- which is what made Svinval a no-op here until now.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,Zihpm,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz,Smstateen,Ssstateen,PMPS,PMPSm,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,SvPMP,SvPMPZicbo
+ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,Zihpm,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz,Smstateen,Ssstateen,PMPS,PMPSm,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,SvPMP,SvPMPZicbo,SmV,Vls8,Vls16,Vls32,Vls64,Vx8,Vx16,Vx32,Vx64
 
 .PHONY: riscv-arch-test
 riscv-arch-test:

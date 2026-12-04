@@ -51,6 +51,9 @@ constexpr u32 OPCODE_BRANCH = 0b1100011;
 constexpr u32 OPCODE_JALR = 0b1100111;
 constexpr u32 OPCODE_JAL = 0b1101111;
 constexpr u32 OPCODE_SYSTEM = 0b1110011;
+// V: the arithmetic and vset{i}vl{i}. Vector loads and stores share
+// LOAD-FP and STORE-FP, at the widths F and D leave free (VWIDTH_*).
+constexpr u32 OPCODE_OP_V = 0b1010111;
 
 constexpr u32 FUNCT12_CLZ = 0x600;
 constexpr u32 FUNCT12_CTZ = 0x601;
@@ -259,6 +262,15 @@ constexpr u32 RS2_FLI = 0b00001;
 constexpr u32 FUNCT3_FLI = 0b000;
 constexpr u32 FUNCT3_FCVTMOD_RM = 0b001;
 
+// The vector loads' and stores' width field (funct3 of LOAD-FP/STORE-FP),
+// the element width of the data or, for an indexed access, of the indices.
+// FLH/FLW/FLD hold 001, 010 and 011, which is how the two families share
+// the opcodes.
+constexpr u32 VWIDTH_8 = 0b000;
+constexpr u32 VWIDTH_16 = 0b101;
+constexpr u32 VWIDTH_32 = 0b110;
+constexpr u32 VWIDTH_64 = 0b111;
+
 // frm sits above fflags in fcsr. The rounding modes themselves are numbered
 // in softfp.h.
 constexpr unsigned FCSR_FRM_SHIFT = 5;
@@ -388,6 +400,35 @@ constexpr u64 SATP_ASID_MASK = 0xffff;
 constexpr unsigned FFLAGS = 0x001;
 constexpr unsigned FRM = 0x002;
 constexpr unsigned FCSR = 0x003;
+// Vector CSRs. vxsat and vxrm are fields of vcsr, as fflags and frm are of
+// fcsr; vl, vtype and vlenb are read-only, and only vset{i}vl{i} (and a
+// fault-only-first load trimming vl) change the first two.
+constexpr unsigned VSTART = 0x008;
+constexpr unsigned VXSAT = 0x009;
+constexpr unsigned VXRM = 0x00a;
+constexpr unsigned VCSR = 0x00f;
+constexpr unsigned VL = 0xc20;
+constexpr unsigned VTYPE = 0xc21;
+constexpr unsigned VLENB = 0xc22;
+// The vector unit's shape: VLEN 128 (Zvl128b, what V requires) and ELEN 64
+// (Zve64d). VLMAX is at most VLEN at SEW 8 and LMUL 8, so vstart needs 7
+// bits, all of them writable.
+constexpr unsigned VLEN = 128;
+constexpr unsigned VLEN_BYTES = VLEN / 8;
+constexpr unsigned ELEN = 64;
+constexpr u64 VSTART_MASK = VLEN - 1;
+// vtype: vill in the top bit, the rest reserved above vma.
+constexpr u64 VTYPE_VILL = 1ull << 63;
+constexpr unsigned VTYPE_VMA_SHIFT = 7;
+constexpr unsigned VTYPE_VTA_SHIFT = 6;
+constexpr unsigned VTYPE_VSEW_SHIFT = 3;
+constexpr u64 VTYPE_RESERVED = ~0ull << 8;
+constexpr unsigned VCSR_VXRM_SHIFT = 1;
+// The fixed-point rounding modes vxrm names.
+constexpr unsigned VXRM_RNU = 0;
+constexpr unsigned VXRM_RNE = 1;
+constexpr unsigned VXRM_RDN = 2;
+constexpr unsigned VXRM_ROD = 3;
 // Unprivileged Counter/Timers
 constexpr unsigned CYCLE = 0xc00;
 constexpr unsigned TIME = 0xc01;
@@ -462,15 +503,18 @@ constexpr u64 MSTATUS_MPP_MASK = 0b11;
 // them. The rest of the encoding only matters to software deciding whether the
 // register file is worth saving, so nothing here distinguishes Initial from
 // Clean -- an FP write goes straight to Dirty either way.
+constexpr unsigned MSTATUS_VS_SHIFT = 9;
 constexpr unsigned MSTATUS_FS_SHIFT = 13;
 constexpr u64 MSTATUS_FS_MASK = 0b11;
 constexpr u64 MSTATUS_FS_OFF = 0;
 constexpr u64 MSTATUS_FS_INITIAL = 1;
 constexpr u64 MSTATUS_FS_CLEAN = 2;
 constexpr u64 MSTATUS_FS_DIRTY = 3;
+// mstatus.VS is the same for the vector unit, with the same four values;
+// Off makes every vector instruction and vector CSR access illegal.
 // SD summarizes the extension state fields: read-only 1 while any of them is
-// Dirty. FS is the only one this hart has -- there is no vector unit, and XS
-// is read-only zero -- so SD is exactly FS == Dirty.
+// Dirty. FS and VS are the ones this hart has -- XS is read-only zero -- so
+// SD is FS == Dirty or VS == Dirty.
 constexpr u64 MSTATUS_SD = 1ull << 63;
 constexpr unsigned MISA = 0x301;
 constexpr unsigned MEDELEG = 0x302;
@@ -645,7 +689,7 @@ constexpr unsigned PTE_PBMT_SHIFT = 61;
 constexpr u64 PTE_PBMT_MASK = 3ull << PTE_PBMT_SHIFT;
 constexpr u64 PTE_PBMT_RESERVED = 3ull << PTE_PBMT_SHIFT;
 
-// MISA includes 1 at bit 63 and bits set for A, B, C, D, F, I, M, S, and U
+// MISA includes 1 at bit 63 and bits set for A, B, C, D, F, I, M, S, U and V
 constexpr u64 MISA_64 = 2ull << 62;
 constexpr u64 MISA_A = 1;
 constexpr u64 MISA_B = 1ull << 1;
@@ -656,8 +700,9 @@ constexpr u64 MISA_I = 1ull << 8;
 constexpr u64 MISA_M = 1ull << 12;
 constexpr u64 MISA_S = 1ull << 18;
 constexpr u64 MISA_U = 1ull << 20;
-constexpr u64 MISA_VAL =
-    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
+constexpr u64 MISA_V = 1ull << 21;
+constexpr u64 MISA_VAL = MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M
+                         | MISA_S | MISA_U | MISA_V;
 
 template <unsigned bits>
 i64 sext(u64 value) {
@@ -1147,6 +1192,11 @@ struct Hart {
     Registers regs;
     FloatRegisters fregs;
     Csrs csrs;
+    // The 32 vector registers, VLEN bits each and contiguous, so that a
+    // register group is one run of bytes and element i of a group starting
+    // at vN sits at vregs + N * VLEN_BYTES + i * SEW/8 whatever the LMUL.
+    // Elements are little-endian, as the host is (see Memory).
+    alignas(16) u8 vregs[NUM_REGS * VLEN_BYTES];
     bool halted = false;
 
     bool reserveValid = false;
@@ -1295,6 +1345,29 @@ struct Hart {
     void executeFp(const Instr &instr);
     // OP-FP with fmt = H: the part of it Zfhmin has.
     void executeZfhmin(const Instr &instr);
+
+    // V: everything is in vector.cpp. Every vector instruction and vector
+    // CSR access first checks mstatus.VS, as the FP ones check FS; an
+    // instruction that completes marks the state Dirty, since each leaves
+    // vstart written (zero), which sail and Spike both count as a change.
+    void requireVector(const Instr &instr) const;
+    void markVsDirty();
+    // OP-V, and LOAD-FP/STORE-FP at a vector width.
+    void executeVector(const Instr &instr);
+    void executeVectorMemory(const Instr &instr);
+    void executeVset(const Instr &instr);
+    void executeVectorInt(const Instr &instr);
+    void executeVectorFp(const Instr &instr);
+    // Element `index` of the register group at `reg`, `bytes` wide.
+    u64 velt(unsigned reg, u64 index, unsigned bytes) const;
+    void setVelt(unsigned reg, u64 index, unsigned bytes, u64 value);
+    bool vmaskBit(unsigned reg, u64 index) const {
+        return (vregs[reg * VLEN_BYTES + index / 8] >> (index % 8)) & 1;
+    }
+    void setVmaskBit(unsigned reg, u64 index, bool value) {
+        u8 &b = vregs[reg * VLEN_BYTES + index / 8];
+        b = static_cast<u8>((b & ~(1u << (index % 8))) | (value ? 1u << (index % 8) : 0));
+    }
 
     std::optional<u64> pendingInterrupt();
     void trapEntry(const Exception &e);

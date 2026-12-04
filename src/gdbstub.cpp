@@ -80,6 +80,13 @@ static const char *csrName(unsigned addr) {
     case FFLAGS: return "fflags";
     case FRM: return "frm";
     case FCSR: return "fcsr";
+    case VSTART: return "vstart";
+    case VXSAT: return "vxsat";
+    case VXRM: return "vxrm";
+    case VCSR: return "vcsr";
+    case VL: return "vl";
+    case VTYPE: return "vtype";
+    case VLENB: return "vlenb";
     case CYCLE: return "cycle";
     case TIME: return "time";
     case INSTRET: return "instret";

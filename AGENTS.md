@@ -449,7 +449,7 @@ Before each step Spike gets the commit's `irq` bits (backdoor into mip;
 Spike keeps software SEIP in mvip and ORs them, as the hart does) and its
 time (`time->sync`, which also works out Sstc's STIP). Spike's commit log
 (to /dev/null unless `--cosim-log`) is how it reports what a step wrote.
-After the step: pc, privilege, every x and f register, `KEY_CSRS` plus any
+After the step: pc, privilege, every x, f and v register, `KEY_CSRS` plus any
 CSR either side wrote, and the stores in order. Counters (mcycle and the
 hpm counters; Spike never sees idle steps and counts no events) are not
 compared, and a CSR read of one, or of mvendorid/marchid/mimpid, copies the
@@ -493,6 +493,8 @@ code, each with its reason, rather than stopping:
   and SC to an address other than its LR's (Spike's reservation set is the
   64-byte block under Za64rs, the hart's the LR's bytes). After one, Spike
   is set to the hart's state, memory the SC touched included.
+- Spike's vl and vtype take no CSR write, so `start` and a resync set them
+  through its `set_vl`, as a vsetvl would (`SpikeRef::setVlVtype`).
 - Spike is given Sv39 only (`set_max_vaddr_bits(39)`) with its 16 ASID
   bits, and 16 PMP regions at 4-byte granularity, matching the hart. Spike
   resets PMP entry 0 to grant everything, which the hart does not; `start`
@@ -505,7 +507,10 @@ throughout. Bugs it found then: `Csrs::debugRead` raised FS for every CSR,
 so gdb (and the checker) read mstatus/sstatus as FS Dirty without SD. Again
 with PMP and 16-bit ASIDs: all 1026 tests, and a boot through `fpu` and
 `poweroff` with OpenSBI's PMP regions and Linux's ASID allocator in use,
-with no divergence.
+with no divergence. With V's integer half: all 2947 tests (the 1920 vector
+ones included) with no divergence; Spike checks a few overlaps sail does
+not and the reverse (a mask destination over a source, v0 as a masked
+source), but no test reaches them.
 
 When a mismatch report names a CSR or instruction that is a deliberate
 choice (sail's), add it to `tolerated()` or `resyncable()` with the reason;
@@ -673,10 +678,35 @@ Full Zfh is absent, so riscv-tests' rv64uzfh fails except `ldst` and
 `recoding`. `tests/zfhmin.cpp` covers rounding, tininess, boxing and the
 reserved .H encodings.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
+V (with Zve32x/f, Zve64x/f/d and Zvl32b/64b/128b) is `src/vector.cpp`:
+VLEN 128, ELEN 64, the 32 registers one contiguous `Hart::vregs` so that a
+group is a run of bytes. Where the spec leaves a choice the hart takes
+sail's (`sail.json`'s V block, mirrored in the DUT yaml's V params): tail
+and inactive elements are always left undisturbed whatever vta/vma say, a
+reserved vtype sets vill (vl 0, rd 0) instead of trapping, vset with
+rd = rs1 = x0 sets vill if SEW/LMUL would change, AVL between VLMAX and
+2*VLMAX gives VLMAX, a nonzero vstart makes every arithmetic instruction
+illegal (and vmv.x.s/vmv.s.x, and the ones the spec says must start at 0),
+a vstart at or past VLMAX is illegal everywhere, and a masked instruction
+whose data source is v0 is illegal (v0 would be read at two EEWs).
+`mstatus.VS` gates the instructions and the vector CSRs like FS; any vector
+instruction that completes, and any element of a load/store that starts,
+marks it Dirty, since each writes vstart. Loads and stores run element by
+element with vstart at the element in progress, so a fault resumes there;
+fault-only-first traps only on element 0 and otherwise cuts vl, keeping
+the fields of the faulting segment already loaded, as sail does.
+Arithmetic reads its sources from a copy of the register file, so legal
+overlaps never feed an element its own result. `vmaskBit`/`velt` address
+elements in a group. The arch groups are `Vls8`-`Vls64` (memory), `Vx8`-
+`Vx64` (integer, mask, permute, reduction, fixed point) and `SmV` (VS,
+vset, vcsr); the floating-point instructions are not decoded yet (`SmVF`
+waits on them), so they trap. riscv-tests has no vector tests. Linux 6.8's
+config has no `RISCV_ISA_V`, so the boot never uses V.
+
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V (integer), B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
-back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
+back `A B C D F I M S U V` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
 is legal, and only an odd one traps.

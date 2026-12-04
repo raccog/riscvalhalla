@@ -11,6 +11,8 @@
 
 #include "rv64gc.h"
 
+#include <array>
+#include <cstring>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -37,6 +39,7 @@ struct Commit {
     // compares whole register files rather than these lists.
     std::vector<std::pair<u8, u64>> xWrites;
     std::vector<std::pair<u8, u64>> fWrites;
+    std::vector<std::pair<u8, std::array<u8, VLEN_BYTES>>> vWrites;
     // CSRs the step changed, counters excepted (they move every step), at
     // the value an M-mode read returns.
     std::vector<CsrWrite> csrWrites;
@@ -71,6 +74,7 @@ private:
     std::vector<u64> csrBefore;
     u64 xBefore[NUM_REGS];
     u64 fBefore[NUM_REGS];
+    u8 vBefore[NUM_REGS * VLEN_BYTES];
     u64 pc = 0;
     u64 priv = 0;
     u64 timeBefore = 0;
@@ -101,6 +105,8 @@ struct ArchState {
     virtual u64 priv() = 0;
     virtual u64 x(unsigned reg) = 0;
     virtual u64 f(unsigned reg) = 0;
+    // A vector register's VLEN bits, element 0's byte first.
+    virtual void v(unsigned reg, u8 *out) = 0;
     // As an M-mode read returns it, or nullopt for a CSR the hart lacks.
     virtual std::optional<u64> csr(unsigned addr) = 0;
     virtual std::vector<u16> csrs() = 0;    // every CSR the hart has
@@ -117,6 +123,9 @@ struct HartState : ArchState {
     u64 priv() override { return hart.csrs.privilege; }
     u64 x(unsigned reg) override { return hart.regs[reg]; }
     u64 f(unsigned reg) override { return hart.fregs[reg]; }
+    void v(unsigned reg, u8 *out) override {
+        std::memcpy(out, hart.vregs + reg * VLEN_BYTES, VLEN_BYTES);
+    }
     std::optional<u64> csr(unsigned addr) override { return hart.csrs.debugRead(addr); }
     bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) override {
         const auto p = hart.debugTranslate(vaddr);

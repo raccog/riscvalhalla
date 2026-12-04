@@ -32,6 +32,7 @@ void CommitBuilder::begin() {
         xBefore[i] = hart.regs[i];
         fBefore[i] = hart.fregs[i];
     }
+    std::memcpy(vBefore, hart.vregs, sizeof vBefore);
     for (usize i = 0; i < csrs.size(); ++i) csrBefore[i] = hart.csrs.regs[csrs[i]];
 
     // Read the instruction the step is about to run the way a debugger
@@ -80,6 +81,15 @@ bool CommitBuilder::end(Commit &out) {
         if (hart.regs[i] != xBefore[i]) out.xWrites.push_back({static_cast<u8>(i), hart.regs[i]});
     for (usize i = 0; i < NUM_REGS; ++i)
         if (hart.fregs[i] != fBefore[i]) out.fWrites.push_back({static_cast<u8>(i), hart.fregs[i]});
+    out.vWrites.clear();
+    for (usize i = 0; i < NUM_REGS; ++i) {
+        const u8 *now = hart.vregs + i * VLEN_BYTES;
+        if (std::memcmp(now, vBefore + i * VLEN_BYTES, VLEN_BYTES)) {
+            std::array<u8, VLEN_BYTES> value;
+            std::memcpy(value.data(), now, VLEN_BYTES);
+            out.vWrites.push_back({static_cast<u8>(i), value});
+        }
+    }
 
     out.csrWrites.clear();
     for (usize i = 0; i < csrs.size(); ++i) {
@@ -165,6 +175,17 @@ void writeCommitLog(std::ostream &out, const Commit &c) {
         std::snprintf(reg, sizeof reg, " f%-2u ", r);
         out << reg;
         hex(out, v, 8);
+    }
+    // A vector register as one number, its last byte first, as Spike
+    // writes it.
+    for (const auto &[r, v] : c.vWrites) {
+        std::snprintf(reg, sizeof reg, " v%-2u ", r);
+        out << reg << "0x";
+        for (usize i = VLEN_BYTES; i-- > 0;) {
+            char byte[4];
+            std::snprintf(byte, sizeof byte, "%02x", v[i]);
+            out << byte;
+        }
     }
     for (const CsrWrite &w : c.csrWrites) {
         out << " c" << w.addr << "_" << csrNameOf(w.addr) << " ";

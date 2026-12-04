@@ -34,6 +34,11 @@ public:
     void setX(unsigned reg, uint64_t value);
     uint64_t f(unsigned reg) const;     // the low 64 bits (FLEN is 64)
     void setF(unsigned reg, uint64_t value);
+    // A vector register's VLEN bits, element 0's byte first.
+    void v(unsigned reg, uint8_t *out) const;
+    void setV(unsigned reg, const uint8_t *in);
+    // vl and vtype, which no CSR write can set: as a vsetvl would.
+    void setVlVtype(uint64_t vl, uint64_t vtype);
     // An unchecked write, as Spike's own CSR instructions make it once
     // they have passed their permission checks. False if Spike lacks it.
     bool setCsr(unsigned addr, uint64_t value);

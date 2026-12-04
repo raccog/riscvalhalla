@@ -145,6 +145,21 @@ void SpikeRef::setF(unsigned reg, uint64_t value) {
     impl->proc->get_state()->FPR.write(reg, freg_t{{value, ~uint64_t(0)}});
 }
 
+void SpikeRef::v(unsigned reg, uint8_t *out) const {
+    const auto &vu = impl->proc->VU;
+    std::memcpy(out, static_cast<const uint8_t *>(vu.reg_file) + reg * vu.vlenb, vu.vlenb);
+}
+
+void SpikeRef::setV(unsigned reg, const uint8_t *in) {
+    auto &vu = impl->proc->VU;
+    std::memcpy(static_cast<uint8_t *>(vu.reg_file) + reg * vu.vlenb, in, vu.vlenb);
+}
+
+void SpikeRef::setVlVtype(uint64_t vl, uint64_t vtype) {
+    // A nonzero rd and rs1 take reqVL as the AVL and skip the x0,x0 check.
+    impl->proc->VU.set_vl(1, 1, vl, vtype);
+}
+
 bool SpikeRef::setCsr(unsigned addr, uint64_t value) {
     auto &map = impl->proc->get_state()->csrmap;
     auto it = map.find(addr);

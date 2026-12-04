@@ -1,6 +1,7 @@
 #include "rv64gc.h"
 
 #include <bit>
+#include <cstring>
 
 // Memory moves guest values in and out of RAM with memcpy, which is only the
 // guest's (little-endian) byte order on a little-endian host.
@@ -464,7 +465,7 @@ static u64 legalizeSatp(u64 old, u64 written) {
 }
 
 // SD is read-only and derived: it reads as 1 exactly while an extension state
-// field is Dirty, and FS is the only such field on this hart. Deriving it on
+// field is Dirty, FS or VS on this hart. Deriving it on
 // write rather than at read time keeps the stored mstatus self-consistent, so
 // the paths that reach regs[MSTATUS] directly -- trapEntry and trapExit --
 // do not each have to maintain it. Both mstatus and sstatus write FS, so both
@@ -478,8 +479,10 @@ static u64 legalizeStatus(u64 old, u64 written) {
     if (((written >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK) == 2) {
         written = (written & ~(MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT)) | (old & (MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT));
     }
-    u64 fs = (written >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
-    return (written & ~MSTATUS_SD) | (fs == MSTATUS_FS_DIRTY ? MSTATUS_SD : 0);
+    const u64 fs = (written >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
+    const u64 vs = (written >> MSTATUS_VS_SHIFT) & MSTATUS_FS_MASK;
+    const bool dirty = fs == MSTATUS_FS_DIRTY || vs == MSTATUS_FS_DIRTY;
+    return (written & ~MSTATUS_SD) | (dirty ? MSTATUS_SD : 0);
 }
 
 // xtvec.MODE is WARL over Direct and Vectored. A reserved mode keeps the old
@@ -506,6 +509,18 @@ Csrs::Csrs() {
     implement({0, 0x1f, 0x1f, FFLAGS, FCSR});
     implement({0, 0x7, 0x7, FRM, FCSR, 5});
     implement({0, 0xff, 0xff, FCSR});
+    // Vector CSRs. vstart takes every value an element index can have;
+    // vxsat and vxrm are vcsr's fields. vl and vtype are read-only here,
+    // set by vset{i}vl{i} alone, and reset to vill with vl 0 -- the
+    // recommended reset, under which a vector instruction traps until
+    // software picks a vtype.
+    implement({0, VSTART_MASK, VSTART_MASK, VSTART});
+    implement({0, 0x1, 0x1, VXSAT, VCSR});
+    implement({0, 0x3, 0x3, VXRM, VCSR, VCSR_VXRM_SHIFT});
+    implement({0, 0x7, 0x7, VCSR});
+    implement({0, 0, ~0ull, VL});
+    implement({VTYPE_VILL, 0, ~0ull, VTYPE});
+    implement({VLEN_BYTES, 0, ~0ull, VLENB});
 
     // A CSR exists here only if the extension it belongs to is claimed and
     // implemented. Holding one as plain storage for an absent extension
@@ -526,10 +541,10 @@ Csrs::Csrs() {
     // sstatus is the S-mode view of mstatus (SIE, SPIE, SPP) and sie/sip are
     // the S-mode views of mie/mip (SSI, STI, SEI).
     // UXL is read-only 2 (64-bit U-mode) and is visible through sstatus too.
-    // FS and SD are in the S view as well: a context switch is S-mode's job,
-    // and it has to reach them to decide whether the FP register file needs
-    // saving, without holding mstatus.
-    implement({0, 0x80000000000C6122, 0x80000003000C6122, SSTATUS, MSTATUS,
+    // FS, VS and SD are in the S view as well: a context switch is S-mode's
+    // job, and it has to reach them to decide whether the FP and vector
+    // register files need saving, without holding mstatus.
+    implement({0, 0x80000000000C6722, 0x80000003000C6722, SSTATUS, MSTATUS,
                std::nullopt, legalizeStatus});
     // Through sie and sip, a bit is visible only while mideleg hands its
     // interrupt to S-mode; Csrs::read and write narrow these masks by it.
@@ -585,8 +600,9 @@ Csrs::Csrs() {
     // 64-bit only, so they reset to 2 and are excluded from the write mask.
     // FS is writable now that there is an FP register file behind it, and it
     // resets to Off so that an FP instruction traps until software turns the
-    // unit on. SD sits in the write mask only so legalizeStatus can place it.
-    implement({0xa00000000, 0x80000000007E79AA, 0x8000000F007E79AA, MSTATUS,
+    // unit on. VS (10:9) is the same for the vector unit. SD sits in the
+    // write mask only so legalizeStatus can place it.
+    implement({0xa00000000, 0x80000000007E7FAA, 0x8000000F007E7FAA, MSTATUS,
                std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, MEDELEG_DELEGATABLE, ~0ull, MEDELEG});
@@ -677,6 +693,17 @@ void Csrs::reset() {
     updatePmp();
 }
 
+// The CSRs mstatus.FS and mstatus.VS gate: with the field Off, any access
+// to them is illegal, exactly as the instructions are.
+static bool isFpCsr(unsigned addr) { return addr >= FFLAGS && addr <= FCSR; }
+static bool isVectorCsr(unsigned addr) {
+    return addr == VSTART || addr == VXSAT || addr == VXRM || addr == VCSR
+        || (addr >= VL && addr <= VLENB);
+}
+static u64 extensionField(u64 mstatus, unsigned shift) {
+    return (mstatus >> shift) & MSTATUS_FS_MASK;
+}
+
 u64 Csrs::read(unsigned addr) {
     return readImpl(addr, true);
 }
@@ -715,9 +742,12 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
-    // access to them traps, exactly as an FP instruction would.
-    if (addr >= FFLAGS && addr <= FCSR
-            && ((regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+    // access to them traps, exactly as an FP instruction would; the vector
+    // CSRs likewise with VS.
+    if (isFpCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_FS_SHIFT) == MSTATUS_FS_OFF) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
+    if (isVectorCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_VS_SHIFT) == MSTATUS_FS_OFF) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // Throw exception if not implemented
@@ -756,9 +786,11 @@ bool Csrs::stateenAllows(unsigned addr) const {
 std::optional<u64> Csrs::debugRead(unsigned addr) {
     const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
     privilege = PRIV_M;
-    // Only the FP CSRs need FS on; raised for the rest, mstatus and sstatus
-    // would read back as Dirty (without SD) instead of what they hold.
-    if (addr >= FFLAGS && addr <= FCSR) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    // Only the FP and vector CSRs need FS or VS on; raised for the rest,
+    // mstatus and sstatus would read back as Dirty (without SD) instead of
+    // what they hold.
+    if (isFpCsr(addr)) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    if (isVectorCsr(addr)) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT;
     std::optional<u64> value;
     try {
         value = read(addr);
@@ -771,9 +803,10 @@ std::optional<u64> Csrs::debugRead(unsigned addr) {
 
 bool Csrs::debugWrite(unsigned addr, u64 value) {
     const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
-    const bool fpCsr = addr >= FFLAGS && addr <= FCSR;
+    const bool fpCsr = isFpCsr(addr), vectorCsr = isVectorCsr(addr);
     privilege = PRIV_M;
     if (fpCsr) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    if (vectorCsr) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT;
     bool ok = true;
     try {
         write(addr, value);
@@ -781,9 +814,9 @@ bool Csrs::debugWrite(unsigned addr, u64 value) {
         ok = false;
     }
     privilege = savedPrivilege;
-    // A write to an FP CSR leaves FS (and SD) as it found them; any other
-    // write, mstatus's own included, stands.
-    if (fpCsr) regs[MSTATUS] = savedStatus;
+    // A write to an FP or vector CSR leaves FS, VS and SD as it found them;
+    // any other write, mstatus's own included, stands.
+    if (fpCsr || vectorCsr) regs[MSTATUS] = savedStatus;
     return ok;
 }
 
@@ -814,9 +847,12 @@ void Csrs::write(unsigned addr, u64 value) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
-    // access to them traps, exactly as an FP instruction would.
-    if (addr >= FFLAGS && addr <= FCSR
-            && ((regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+    // access to them traps, exactly as an FP instruction would; the vector
+    // CSRs likewise with VS.
+    if (isFpCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_FS_SHIFT) == MSTATUS_FS_OFF) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
+    if (isVectorCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_VS_SHIFT) == MSTATUS_FS_OFF) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // Throw exception if not implemented
@@ -860,8 +896,11 @@ void Csrs::write(unsigned addr, u64 value) {
         regs[MIP] = (regs[MIP] & ~MIP_STIP) | (stipNow ? MIP_STIP : 0);
     }
     // A write to any view of fcsr modifies FP state, which makes it Dirty
-    // whether or not the value changed.
+    // whether or not the value changed; so does one to vstart or vcsr for
+    // the vector state (sail's set_vstart and write_vcsr).
     if (addr == FCSR) regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;
+    if (addr == VSTART || addr == VCSR)
+        regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT) | MSTATUS_SD;
 }
 
 // The read half of a CSRRS/CSRRC leaves out the SEIP line (see seipLine);
@@ -1058,6 +1097,7 @@ void Hart::reset(u64 entry) {
     waiting = false;
     regs.clear();
     fregs.clear();
+    std::memset(vregs, 0, sizeof vregs);
     csrs.reset();
 
     reserveValid = false;
@@ -2432,6 +2472,23 @@ u64 Hart::execute() {
         break;
     case OPCODE_LOAD_FP:
     case OPCODE_STORE_FP:
+        // The widths F and D leave unused (and FLQ's 100, which no Q makes
+        // reserved) are V's: 000 for 8-bit elements, 101/110/111 for 16/32/64.
+        switch (instr.funct3()) {
+        case VWIDTH_8:
+        case VWIDTH_16:
+        case VWIDTH_32:
+        case VWIDTH_64:
+            executeVector(instr);
+            break;
+        default:
+            executeFp(instr);
+            break;
+        }
+        break;
+    case OPCODE_OP_V:
+        executeVector(instr);
+        break;
     case OPCODE_MADD:
     case OPCODE_MSUB:
     case OPCODE_NMSUB:
