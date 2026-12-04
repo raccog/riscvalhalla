@@ -8,6 +8,7 @@
 //   tohost == 1                    passed
 //   tohost odd, > 1                failed
 //   tohost's top 16 bits 0x0101    HTIF console write (see HTIF_CONSOLE_TAG)
+//   tohost even, a RAM address     proxy-kernel syscall (see SYS_WRITE)
 //   tohost even, non-zero, other   unsupported HTIF request
 //
 // riscv-tests puts the number of the self-test that failed in the upper bits,
@@ -24,6 +25,7 @@
 //   simulate --isa-dir DIR    take riscv-tests from somewhere else
 //   simulate --arch-dir DIR   take riscv-arch-test from somewhere else
 //   simulate --max-steps N    step budget before a test counts as a timeout
+//   simulate --ram MIB        RAM for a riscv-test-style ELF (default 4)
 //   simulate --trace          with an ELF, print every instruction as it runs
 //   simulate -v               print a line for every test, not just failures
 //   simulate --commit-log F   with an ELF, write spike's --log-commits format
@@ -80,6 +82,15 @@ constexpr u64 TOHOST_PASS = 1;
 constexpr u64 HTIF_CONSOLE_TAG = 0x0101000000000000ull;
 constexpr u64 HTIF_TAG_MASK = 0xffff000000000000ull;
 
+// Bare-metal suites built on the old proxy-kernel stubs (riscv-hyp-tests'
+// platform/spike/syscalls.c among them) print by pointing tohost at a 64-byte
+// block {which, arg0, arg1, arg2} and spinning until fromhost goes non-zero;
+// the host leaves the syscall's return value in the block's first word.
+// write(fd, buf, len) is the only call they make. fromhost is the next
+// 64-byte-aligned word after tohost, as in every riscv-test environment.
+constexpr u64 SYS_WRITE = 64;
+constexpr u64 FROMHOST_OFFSET = 64;
+
 // The test groups to run, named by their directory rather than by an extension:
 // riscv-arch-test lays out elfs/<suite>/<group>, where the suite is the tests/
 // subtree the group came from. That is why "Sv" and "ExceptionsSv" appear here
@@ -114,6 +125,9 @@ constexpr u64 CLINT_BASE = 0x02000000;
 // table, at 2 MiB, and touches pages up to 64 KiB beyond that. 4 MiB covers it.
 constexpr u64 DRAM_BASE = 0x80000000;
 constexpr u64 DRAM_SIZE = 0x400000;
+// --ram widens it for a bare-metal suite that wants more, as riscv-hyp-tests
+// (256 MiB) does.
+static u64 dramSize = DRAM_SIZE;
 
 // Diverged: the lockstep check against Spike found the hart and the
 // reference disagreeing, whatever the test itself went on to report.
@@ -124,6 +138,7 @@ struct Result {
     Status status = Status::Error;
     std::string detail;
     std::string report;     // the whole cosim report, for a divergence
+    std::string output;     // what the program wrote through proxy syscalls
     u64 steps = 0;
     bool started = false;   // false when the ELF never made it into the hart
 };
@@ -355,8 +370,8 @@ static void addDram(Hart &hart) {
     for (const auto &[base, region] : hart.memory.regions) {
         end = std::max(end, region.base + region.size);
     }
-    if (end < DRAM_BASE + DRAM_SIZE) {
-        hart.memory.addRegion(end, DRAM_BASE + DRAM_SIZE - end);
+    if (end < DRAM_BASE + dramSize) {
+        hart.memory.addRegion(end, DRAM_BASE + dramSize - end);
     }
 }
 
@@ -412,6 +427,26 @@ static bool findTohost(const Elf &elf, u64 &addr) {
         }
     }
     return false;
+}
+
+// Serves a proxy-kernel syscall whose block sits at `block` (see SYS_WRITE),
+// appending what it writes to `out`. False when `block` is not one.
+static bool proxySyscall(Hart &hart, u64 tohostAddr, u64 block, std::string &out) {
+    if (block & 7) return false;
+    try {
+        const u64 which = hart.memory.read(block, 8, Access::Load);
+        if (which != SYS_WRITE) return false;
+        const u64 buf = hart.memory.read(block + 16, 8, Access::Load);
+        const u64 len = hart.memory.read(block + 24, 8, Access::Load);
+        for (u64 i = 0; i < len; ++i)
+            out += static_cast<char>(hart.memory.read(buf + i, 1, Access::Load));
+        hart.memory.write(block, 8, len, Access::Store);
+        hart.memory.write(tohostAddr, 8, 0, Access::Store);
+        hart.memory.write(tohostAddr + FROMHOST_OFFSET, 8, 1, Access::Store);
+    } catch (const Exception &) {
+        return false;
+    }
+    return true;
 }
 
 // Loads `path` into `hart` and runs it until it reports through tohost, faults,
@@ -546,9 +581,21 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
                             ? "test " + std::to_string(tohost >> 1) + " failed"
                             : reported;
                     return result;
-                } else {
+                } else if (!proxySyscall(hart, tohostAddr, tohost, result.output)) {
                     result.detail = "unsupported HTIF request (tohost=" + hex(tohost) + ")";
                     return result;
+                } else {
+#ifdef RVH_COSIM
+                    // As with the console acknowledgement: the reference has
+                    // to see what the host wrote behind the hart's back.
+                    if (cosim) {
+                        const u64 words[3] = {hart.memory.read(tohost, 8, Access::Load), 0, 1};
+                        cosim->writeMemory(tohost, reinterpret_cast<const u8 *>(&words[0]), 8);
+                        cosim->writeMemory(tohostAddr, reinterpret_cast<const u8 *>(&words[1]), 8);
+                        cosim->writeMemory(tohostAddr + FROMHOST_OFFSET,
+                                           reinterpret_cast<const u8 *>(&words[2]), 8);
+                    }
+#endif
                 }
             }
         }
@@ -713,6 +760,7 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace, const Check
     Result result = runElf(path, maxSteps, hart, &console,
                            trace ? &tracer : nullptr, checks);
     if (trace) std::cout << "\n";
+    std::cout << result.output;
 
     std::cout << path.string() << ": " << statusText(result.status);
     if (!result.detail.empty()) {
@@ -835,6 +883,8 @@ static void usage(const char *program) {
         << DEFAULT_MAX_STEPS << "\n"
         << "                   for a riscv-test, " << DEFAULT_ARCH_MAX_STEPS
         << " for an arch test)\n"
+        << "  --ram MIB        RAM a riscv-test-style ELF gets at 0x80000000\n"
+        << "                   (default " << (DRAM_SIZE >> 20) << ")\n"
         << "  --trace          print every instruction as it runs (needs an ELF)\n"
         << "  --commit-log F   write each step to F in spike's --log-commits format\n"
         << "                   (needs an ELF)\n"
@@ -883,7 +933,7 @@ int main(int argc, char **argv) {
             else if (arg == "--cosim-isa") checks.cosimIsa = value;
             else checks.cosimLog = value;
         } else if (arg == "--isa-dir" || arg == "--arch-dir"
-                || arg == "--max-steps") {
+                || arg == "--max-steps" || arg == "--ram") {
             if (i + 1 >= argc) {
                 std::cerr << arg << " needs an argument\n";
                 return 2;
@@ -892,6 +942,8 @@ int main(int argc, char **argv) {
                 isaDir = argv[++i];
             } else if (arg == "--arch-dir") {
                 archDir = argv[++i];
+            } else if (arg == "--ram") {
+                dramSize = std::strtoull(argv[++i], nullptr, 0) << 20;
             } else {
                 maxSteps = std::strtoull(argv[++i], nullptr, 0);
             }

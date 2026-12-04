@@ -8,6 +8,13 @@ TOOL_OBJS := $(TOOL_SRC:%.cpp=obj_dir/%.o)
 RISCV_PREFIX ?= riscv64-elf-
 H_TESTS := obj_dir/h/hypervisor.elf
 
+# riscv-hyp-tests (github.com/josecm/riscv-hyp-tests), cloned beside Spike.
+# It wants newlib's headers, which the Homebrew toolchain lacks, and nothing
+# else from newlib. The tests and cosim-tests targets run it when it is there.
+HYP_DIR ?= $(HOME)/riscv/src/riscv-hyp-tests
+HYP_LIBC_INCLUDE ?= $(HOME)/riscv/riscv64-unknown-elf/include
+HYP_HAVE := $(wildcard $(HYP_DIR)/rvh_test.c)
+
 # override, so flags given on the command line (CXXFLAGS=-O2) are added to
 # these rather than replacing them.
 override CXXFLAGS += -MMD -MP -Wall -Wextra -std=c++20 -Isrc -g
@@ -53,8 +60,10 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/pmp
 	./obj_dir/hypervisor
 	./obj_dir/gdbstub
-	./obj_dir/simulate
 	for t in $(H_TESTS); do ./obj_dir/simulate $$t || exit 1; done
+	$(if $(HYP_HAVE),$(MAKE) hyp-tests)
+	# Last: it exits non-zero over the 37 known failures (see AGENTS.md).
+	./obj_dir/simulate
 
 # Options go through SIM_ARGS, since make claims anything starting with a dash
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
@@ -186,8 +195,9 @@ cosim: obj_dir/cosim/simulate obj_dir/cosim/machine
 
 # Both ISA suites with every step checked against Spike.
 cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
-	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 	for t in $(H_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
+	$(if $(HYP_HAVE),$(MAKE) cosim-hyp-tests)
+	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 
 # The platform's device tree (dts/riscvalhalla.dts).
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
@@ -226,6 +236,37 @@ obj_dir/h/%.elf: tests/h/%.S riscv-tests/env/p/link.ld
 	$(RISCV_PREFIX)gcc -march=rv64gc_h -mabi=lp64 -nostdlib -nostartfiles \
 		-Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld -o $@ $<
 
+# riscv-hyp-tests, built from its own sources but with the Spike platform's
+# HTIF stubs, at LOG_DETAIL so that a failing check is named. The cosim build
+# swaps in tests/hyp/cosim_register.c, which leaves out hfence_test (see
+# there). simulate serves its printf syscalls and gives it the 256 MiB its
+# platform.h promises; tests/hyp/check.sh judges the output.
+HYP_SRCS = $(addprefix $(HYP_DIR)/,main.c page_tables.c rvh_test.c interrupt_tests.c \
+	translation_tests.c virtual_instruction.c hfence_tests.c wfi_tests.c tinst_tests.c \
+	platform/spike/syscalls.c boot.S handlers.S)
+HYP_CFLAGS = -D LOG_LEVEL=LOG_DETAIL -march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -O3 \
+	-I$(HYP_DIR)/inc -I$(HYP_DIR)/platform/spike/inc -isystem $(HYP_LIBC_INCLUDE)
+HYP_SIM_ARGS := --ram 256 --max-steps 300000000
+
+obj_dir/hyp/linker.ld: $(HYP_DIR)/linker.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(HYP_CFLAGS) -E -P -x assembler-with-cpp $< > $@
+
+obj_dir/hyp/rvh_test.elf: $(HYP_SRCS) $(HYP_DIR)/test_register.c obj_dir/hyp/linker.ld
+	$(RISCV_PREFIX)gcc $(HYP_CFLAGS) -nostdlib -static -Wl,--no-warn-rwx-segments \
+		-T obj_dir/hyp/linker.ld $(HYP_SRCS) $(HYP_DIR)/test_register.c -lgcc -o $@
+
+obj_dir/hyp/rvh_test-cosim.elf: $(HYP_SRCS) tests/hyp/cosim_register.c obj_dir/hyp/linker.ld
+	$(RISCV_PREFIX)gcc $(HYP_CFLAGS) -nostdlib -static -Wl,--no-warn-rwx-segments \
+		-T obj_dir/hyp/linker.ld $(HYP_SRCS) tests/hyp/cosim_register.c -lgcc -o $@
+
+hyp-tests: obj_dir/simulate obj_dir/hyp/rvh_test.elf
+	tests/hyp/check.sh ./obj_dir/simulate $(HYP_SIM_ARGS) obj_dir/hyp/rvh_test.elf
+
+cosim-hyp-tests: obj_dir/cosim/simulate obj_dir/hyp/rvh_test-cosim.elf
+	tests/hyp/check.sh ./obj_dir/cosim/simulate --cosim $(HYP_SIM_ARGS) obj_dir/hyp/rvh_test-cosim.elf
+
+.PHONY: hyp-tests cosim-hyp-tests
 .PHONY: riscv-tests
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)

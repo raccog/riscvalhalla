@@ -7,7 +7,8 @@ instructions; `CLAUDE.md` only points here, so put changes in this file.
 ## Commands
 
 ```
-make tests                 # build everything, run the unit tests, both ISA suites and tests/h
+make tests                 # build everything, run the unit tests, both ISA suites, tests/h
+                           # and riscv-hyp-tests (if cloned)
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
@@ -20,8 +21,12 @@ make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release b
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
 make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
-make cosim-tests           # both ISA suites and tests/h with every step checked against Spike
+make cosim-tests           # the same, less the unit tests, every step checked against Spike
+make hyp-tests             # riscv-hyp-tests alone (cosim-hyp-tests: against Spike)
 ```
+
+Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
+over the 37 known failures, which would stop make before anything after it.
 
 Flags given on the command line add to the Makefile's own rather than
 replacing them (its `CXXFLAGS` line is `override`), so
@@ -56,6 +61,7 @@ make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
 ./obj_dir/simulate -v                              # a line per test, not just failures
 ./obj_dir/simulate --trace <elf>                   # one line per retired instruction
 ./obj_dir/simulate --max-steps N <elf>             # widen the timeout budget
+./obj_dir/simulate --ram 256 <elf>                 # more RAM than a riscv-test's 4 MiB
 ```
 
 `--trace` disassembly comes from the objdump listing the suites leave beside
@@ -494,8 +500,11 @@ code, each with its reason, rather than stopping:
   SC to an address other than its LR's (Spike's reservation set is the
   64-byte block under Za64rs, the hart's the LR's bytes), and
   vfredusum/vfwredusum, where Spike canonicalizes a NaN vs1[0] when no
-  element is active and sail passes it through. After one, Spike is set
-  to the hart's state, memory the SC touched included.
+  element is active and sail passes it through. Also any CSR instruction
+  naming misa: the hart's is read-only (`MUTABLE_MISA_*` false), Spike's
+  writable, and riscv-hyp-tests clears H in it. After one, Spike is set to
+  the hart's state (misa first, and only the CSRs that differ: Spike aborts
+  on an fcsr write while FS is Off), memory the SC touched included.
 - Spike's vl and vtype take no CSR write, so `start` and a resync set them
   through its `set_vl`, as a vsetvl would (`SpikeRef::setVlVtype`).
 - Spike is given Sv39 only (`set_max_vaddr_bits(39)`) with its 16 ASID
@@ -522,7 +531,8 @@ not and the reverse (a mask destination over a source, v0 as a masked
 source), but no test reaches them. With H: all 3047, and `tests/h`'s
 directed guest program (595 steps in VS and VU), with no divergence --
 neither suite ever sets V, so that program is what checks a guest. A
-boot to the shell (45M steps) has no divergence either.
+boot to the shell (45M steps) has no divergence either, nor does
+riscv-hyp-tests (less hfence_test, see the H section).
 
 When a mismatch report names a CSR or instruction that is a deliberate
 choice (sail's), add it to `tolerated()` or `resyncable()` with the reason;
@@ -803,7 +813,33 @@ pointer masking and the hypervisor loads and stores. `tests/h/` holds
 bare-metal programs (assembled by the Makefile into `obj_dir/h/`, built
 like a riscv-test with `riscv-tests/env/p/link.ld`) that `make tests` runs
 on the hart and `make cosim-tests` against Spike; `hypervisor.S` runs a
-guest through all of the above. riscv-arch-test has no H tests, so the DUT
+guest through all of the above.
+
+riscv-hyp-tests (github.com/josecm/riscv-hyp-tests, cloned into
+`~/riscv/src/riscv-hyp-tests` with Ryan's OK; `HYP_DIR` points elsewhere)
+runs too, from `make tests` and `make cosim-tests` whenever it is there, and
+on its own as `make hyp-tests` / `make cosim-hyp-tests`. The Makefile builds
+it from its sources with the Spike platform's HTIF stubs, at LOG_DETAIL so a
+failing check is named, with Homebrew's `riscv64-elf-gcc` and libgcc plus
+newlib's headers from `~/riscv` (`HYP_LIBC_INCLUDE`): neither toolchain has
+both, and the suite's own Makefile works with neither. It prints through
+proxy-kernel `write` syscalls, which `simulate` serves (`proxySyscall`), and
+wants the 256 MiB its platform.h names (`--ram 256`). It always exits 0, so
+`tests/hyp/check.sh` judges its output: every FAILED check has to be in
+`tests/hyp/expected-failures`, which gives the reason for each of the 8.
+None is a bug, and Spike given the hart's ISA string fails the same ones,
+except the three WFI-under-TW/VTW checks (the resyncable difference above).
+The rest are expectations the suite got wrong or made implementation-specific:
+- a stale guest TLB entry surviving an HS SFENCE.VMA;
+- `time` being absent;
+- LCOFIP being read-only;
+- GVA = 0 for an HLVX fault.
+Its other 110 checks pass. Under cosim it runs with `tests/hyp/cosim_register.c`
+in place of its test_register.c, which leaves out hfence_test: that test
+reads through entries it made stale on purpose, and the hart keeps them where
+Spike walks again. The rest runs lockstep with no divergence.
+
+riscv-arch-test has no H tests, so the DUT
 yaml claims H and the Sha set (with H's params; UDB will not take GEILEN
 0, so it says 1) and nothing else changes there. Spike, not sail, is the
 reference for H's choices: `tinst` is zero but for that implicit read, a

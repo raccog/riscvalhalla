@@ -1,0 +1,31 @@
+# riscv-hyp-tests checks the hart fails on purpose, one name per line as the
+# suite prints it. tests/hyp/check.sh fails the run on any FAILED check not
+# named here. Each is a stale or implementation-specific expectation, not a
+# bug: Spike given the hart's ISA string fails the same ones, except the three
+# WFI checks.
+
+# WFI under mstatus.TW or hstatus.VTW with an interrupt already pending: the
+# spec lets it trap only after an implementation-defined wait, and the hart
+# (as sail, max_time_to_wait) completes it, since it need not wait at all.
+# Spike traps at once, which is what the suite expects.
+S-mode wfi triggers illegal instructions exception when mstatus.tw = 1
+VS-mode wfi causes illegal instruction exception when mstatus.tw = 1
+VS-mode wfi triggers virtual inst. exception when hstatus.vtw = 1
+
+# Expects an HS-level SFENCE.VMA to leave a guest TLB entry for a G-stage PTE
+# it changed in place; keeping or dropping one is the implementation's. (The
+# suite's other two TLB checks pass here, though Spike fails them.)
+hs sfence doest not affect guest level tlb entries
+
+# Expects time to be absent, so a read traps even with mcounteren.TM and
+# hcounteren.TM set. Zicntr, which RVA23 requires, has it.
+vs access to time casuses succsseful with mcounteren.tm and hcounteren.tm set
+
+# Expects mip.LCOFIP (bit 13) to be read-only after writing all ones to mip;
+# Sscofpmf makes it writable, in sip too once delegated.
+sip
+mip
+
+# Expects mstatus.GVA = 0 for a page fault on HLVX.WU, but the address in
+# mtval is a guest virtual one, for which the spec sets GVA.
+hs hlvxwu on vs-level non-exec page leads to lpf

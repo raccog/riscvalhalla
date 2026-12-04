@@ -113,9 +113,17 @@ bool isUnorderedFpSum(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == OPCODE_OP_V && ((c.insn >> 12) & 7) == 0b001
         && (f6 == 0b000001 || f6 == 0b110001);
 }
+// And any CSR instruction naming misa: the hart's is read-only (the DUT
+// config's MUTABLE_MISA_* are false), Spike's writable, so clearing a letter
+// there -- riscv-hyp-tests clears H -- turns the extension off in Spike alone.
+bool writesMisa(const Commit &c) {
+    return c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
+        && (c.insn >> 20) == MISA;
+}
 bool resyncable(const Commit &c) {
     return !c.trap && c.insnLen == 4
-        && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c));
+        && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c)
+            || writesMisa(c));
 }
 
 // The CSRs `tolerated` may let differ.
@@ -381,9 +389,16 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
         for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
         copyVector(ref, dut);
+        // misa first: what the other CSRs may hold depends on its letters.
+        // Only what differs is written: Spike aborts on an fcsr or vector
+        // CSR write while mstatus.FS or VS is Off.
+        const auto align = [&](unsigned a) {
+            if (const auto d = dut.csr(a))
+                if (ref.csr(a) != d) ref.setCsr(a, *d);
+        };
+        align(MISA);
         for (unsigned a : KEY_CSRS)
-            if (a != MIP)
-                if (const auto d = dut.csr(a)) ref.setCsr(a, *d);
+            if (a != MIP) align(a);
         if (isSc(c)) {
             std::vector<std::pair<u64, u64>> written;   // vaddr, len: either side's
             for (const auto &[vaddr, data, len] : ref.stores()) written.push_back({vaddr, len});
