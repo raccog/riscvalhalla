@@ -140,13 +140,13 @@ void Platform::boot(u64 entry, u64 dtbAddr) {
 
 Platform::RunResult Platform::run(u64 maxSteps, const std::function<bool()> &poll,
                                   u64 pollSteps) {
-    // Two copies of the loop, so that one without a debugger pays nothing
-    // for the hook.
-    return beforeStep ? runLoop<true>(maxSteps, poll, pollSteps)
+    // Two copies of the loop, so that one without a debugger or checker
+    // pays nothing for the hooks.
+    return (beforeStep || afterStep) ? runLoop<true>(maxSteps, poll, pollSteps)
                       : runLoop<false>(maxSteps, poll, pollSteps);
 }
 
-template <bool Debug>
+template <bool Hooked>
 Platform::RunResult Platform::runLoop(u64 maxSteps, const std::function<bool()> &poll,
                                       u64 pollSteps) {
     RunResult result{Stop::StepLimit, 0, 0};
@@ -178,8 +178,8 @@ Platform::RunResult Platform::runLoop(u64 maxSteps, const std::function<bool()> 
                 untilPoll -= skip;
             }
         }
-        if constexpr (Debug) {
-            if (!beforeStep()) {
+        if constexpr (Hooked) {
+            if (beforeStep && !beforeStep()) {
                 result.stop = Stop::Debug;
                 return result;
             }
@@ -198,6 +198,12 @@ Platform::RunResult Platform::runLoop(u64 maxSteps, const std::function<bool()> 
             hart.step();
         }
         ++result.steps;
+        if constexpr (Hooked) {
+            if (afterStep && !afterStep()) {
+                result.stop = Stop::Requested;
+                return result;
+            }
+        }
         if (finisher->request != TestFinisher::Request::None) {
             switch (finisher->request) {
             case TestFinisher::Request::Pass:

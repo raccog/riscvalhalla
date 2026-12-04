@@ -7,14 +7,20 @@
 // Ctrl-C included -- goes to the guest. Ctrl-A x quits, as in QEMU; Ctrl-A
 // Ctrl-A sends a literal Ctrl-A.
 
+#include "commit.h"
 #include "gdbstub.h"
 #include "platform.h"
+#ifdef RVH_COSIM
+#include "cosim.h"
+#endif
 
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
+#include <memory>
 #include <iostream>
 #include <string>
 #include <termios.h>
@@ -42,6 +48,14 @@ static void usage(const char *argv0) {
         << "                        is attached)\n"
         << "  --gdb PORT            wait, stopped at the entry point, for gdb to\n"
         << "                        connect on localhost:PORT (target remote :PORT)\n"
+        << "  --commit-log FILE     write a line per step in spike's --log-commits\n"
+        << "                        format\n"
+#ifdef RVH_COSIM
+        << "  --cosim               check every step against Spike in lockstep and\n"
+        << "                        stop at the first difference (exit status 3)\n"
+        << "  --cosim-isa ISA       Spike's ISA string (default: the hart's)\n"
+        << "  --cosim-log FILE      Spike's own commit log\n"
+#endif
         << "  -v                    print how the run ended and how fast it went\n"
         << "\n"
         << "Ctrl-A x quits. Exit status: 0 when the guest powers off, the guest's\n"
@@ -102,6 +116,9 @@ int main(int argc, char **argv) {
     bool idleSleep = true;
     bool verbose = false;
     long gdbPort = -1;
+    std::string commitLogPath;
+    bool cosimOn = false;
+    std::string cosimIsa, cosimLog;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -135,6 +152,12 @@ int main(int argc, char **argv) {
             }
             gdbPort = static_cast<long>(port);
         }
+        else if (arg == "--commit-log") commitLogPath = value();
+#ifdef RVH_COSIM
+        else if (arg == "--cosim") cosimOn = true;
+        else if (arg == "--cosim-isa") cosimIsa = value();
+        else if (arg == "--cosim-log") cosimLog = value();
+#endif
         else if (arg == "--no-idle-sleep") idleSleep = false;
         else if (arg == "-v") verbose = true;
         else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
@@ -165,6 +188,63 @@ int main(int argc, char **argv) {
         std::cerr << "machine: warning: no --dtb; firmware gets a1 = 0\n";
     }
     platform.boot(entry, dtbAddr);
+
+    // A commit record per step, for a log or for the lockstep check. The
+    // hooks this takes route run() through its hooked loop, which a debugger
+    // uses too, so the two do not mix.
+    if ((cosimOn || !commitLogPath.empty()) && gdbPort >= 0) {
+        std::cerr << "machine: --gdb cannot be combined with --cosim or --commit-log\n";
+        return 2;
+    }
+    CommitBuilder builder(platform.hart);
+    HartState hartState(platform.hart);
+    Commit commit;
+    std::unique_ptr<std::ofstream> commitLog;
+    if (!commitLogPath.empty()) {
+        commitLog = std::make_unique<std::ofstream>(commitLogPath);
+        if (!*commitLog) {
+            std::cerr << "machine: cannot write " << commitLogPath << "\n";
+            return 2;
+        }
+    }
+    std::string mismatch;
+#ifdef RVH_COSIM
+    std::unique_ptr<Cosim> cosim;
+    if (cosimOn) {
+        try {
+            cosim = std::make_unique<Cosim>(cosimIsa.empty() ? COSIM_DEFAULT_ISA : cosimIsa, cosimLog);
+        } catch (const std::exception &e) {
+            std::cerr << "machine: " << e.what() << "\n";
+            return 2;
+        }
+        cosim->addHartMemory(platform.hart.memory);
+        const std::string differs = cosim->start(hartState);
+        if (!differs.empty() && verbose)
+            std::cerr << "machine: how Spike differs from the hart at reset:\n"
+                      << differs;
+    }
+#endif
+    if (cosimOn || commitLog) {
+        platform.beforeStep = [&] {
+            builder.begin();
+            return true;
+        };
+        platform.afterStep = [&] {
+            if (!builder.end(commit)) return true;
+            if (commitLog) writeCommitLog(*commitLog, commit);
+#ifdef RVH_COSIM
+            if (cosim) {
+                if (auto report = cosim->step(commit, hartState)) {
+                    mismatch = *report;
+                    const std::string csrs = cosim->compareCsrs(hartState);
+                    if (!csrs.empty()) mismatch += "every CSR that differs now:\n" + csrs;
+                    return false;
+                }
+            }
+#endif
+            return true;
+        };
+    }
 
     // Output is buffered and flushed at each poll, a few times a millisecond
     // at typical speeds, rather than a write() per byte.
@@ -281,6 +361,13 @@ int main(int argc, char **argv) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::fflush(stdout);
     restoreTerminal();
+    if (commitLog) commitLog->flush();
+
+    if (!mismatch.empty()) {
+        std::cerr << "\n" << mismatch;
+        std::cerr << "machine: stopped after " << result.steps << " steps\n";
+        return 3;
+    }
 
     int status = 0;
     const char *how = "";

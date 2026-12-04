@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 constexpr u64 EXCEPTION_INSTR_MISALIGN = 0;
@@ -648,6 +649,24 @@ struct Exception {
     Exception(u64 code, u64 val, bool interrupt = false);
 };
 
+// What a commit record (src/commit.h) keeps of an access, when something is
+// recording: the hart's explicit data accesses at their (masked) virtual
+// address, and the device accesses beneath them by physical address -- the
+// latter being exactly what a reference model cannot work out for itself.
+struct MemAccess {
+    u64 vaddr;
+    u64 len;
+    u64 data;   // the value loaded or stored
+    bool store;
+};
+struct DeviceAccess {
+    u64 paddr;
+    u64 len;
+    u64 data;
+    bool store;
+    bool ok;    // false when the device refused it (an access fault)
+};
+
 struct MemRegion {
     u64 base;
     u64 size;
@@ -663,6 +682,9 @@ struct MemRegion {
 };
 
 struct Hart;
+
+// A CSR's name as gdb and the commit log know it ("csr<N>" for one without).
+std::string csrNameOf(unsigned addr);
 
 // A memory-mapped device. Unlike a MemRegion, which is plain storage, a device
 // sees each access as it happens, which is what lets a read have side effects
@@ -747,6 +769,10 @@ struct Memory {
     // the mip bits they drive.
     void scheduleAllDevices();
     void loadElf(const Elf &elf);
+
+    // Set while a commit record is being built: every device access is
+    // appended. RAM accesses never look at it.
+    std::vector<DeviceAccess> *ioLog = nullptr;
 
 private:
     mutable const MemRegion *lastRegion = nullptr;
@@ -980,6 +1006,8 @@ public:
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);
     bool isImplemented(unsigned addr) const { return implemented.test(addr); }
+    // Every implemented CSR that has storage of its own (not an alias).
+    std::vector<u16> storedCsrs() const;
     // A debugger's access: read() and write() as M-mode makes them, and with
     // fflags, frm and fcsr reachable while mstatus.FS is Off (which it is left
     // at). Nothing is thrown; a CSR the hart lacks, or one M cannot write,
@@ -1124,6 +1152,14 @@ struct Hart {
     // access it stopped on.
     std::vector<Watchpoint> watchpoints;
     bool watchSuppressed = false;
+
+    // Set while a commit record is being built (src/commit.h): load and store
+    // append each access that completes. Null in normal running, which costs
+    // each access one test.
+    std::vector<MemAccess> *memLog = nullptr;
+    // mip as the last step's interrupt selection saw it, after the devices
+    // ticked -- what a lockstep reference has to be handed.
+    u64 lastMip = 0;
     void checkWatch(u64 vaddr, u64 len, bool write) const;
 
     // A debugger's view of memory, at virtual addresses translated as the
@@ -1136,6 +1172,9 @@ struct Hart {
     bool debugRead(u64 vaddr, u8 *out, u64 len) const;
     bool debugWrite(u64 vaddr, const u8 *in, u64 len);
     void store(u64 vaddr, u64 len, u64 value);
+    // load and store once the address is masked, unrecorded.
+    u64 loadMasked(u64 vaddr, u64 len, Access type);
+    void storeMasked(u64 vaddr, u64 len, u64 value);
     // Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL, once the envcfg gates
     // have let them through: the checks a block at rs1 must pass, and
     // nothing else, since there is no cache to act on.

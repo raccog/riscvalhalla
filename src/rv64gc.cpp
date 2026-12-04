@@ -131,6 +131,12 @@ bool DeviceMapping::contains(u64 addr, u64 len) const {
     return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
 }
 
+// Out of line, so that a commit record's bookkeeping does not swell the
+// access paths every step runs through.
+[[gnu::noinline]] static void recordIo(std::vector<DeviceAccess> *log, const DeviceAccess &a) {
+    log->push_back(a);
+}
+
 u64 Memory::read(u64 addr, u64 len, Access type) const {
     if (const MemRegion *region = findRegion(addr, len)) {
         return region->read(addr, len, type);
@@ -145,9 +151,9 @@ u64 Memory::read(u64 addr, u64 len, Access type) const {
                 mapping.due = 0;
                 nextDue = 0;
                 u64 value = 0;
-                if (mapping.device->read(addr - mapping.base, len, value)) {
-                    return value;
-                }
+                const bool ok = mapping.device->read(addr - mapping.base, len, value);
+                if (ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, false, ok});
+                if (ok) return value;
                 break;
             }
         }
@@ -166,9 +172,9 @@ void Memory::write(u64 addr, u64 len, u64 value, Access type) {
         if (mapping.contains(addr, len)) {
             mapping.due = 0;
             nextDue = 0;
-            if (mapping.device->write(addr - mapping.base, len, value)) {
-                return;
-            }
+            const bool ok = mapping.device->write(addr - mapping.base, len, value);
+            if (ioLog) [[unlikely]] recordIo(ioLog, {addr, len, value, true, ok});
+            if (ok) return;
             break;
         }
     }
@@ -640,6 +646,13 @@ Csrs::Csrs() {
     reset();
 }
 
+std::vector<u16> Csrs::storedCsrs() const {
+    std::vector<u16> out;
+    for (const auto &[addr, entry] : table)
+        if (!entry.alias) out.push_back(addr);
+    return out;
+}
+
 void Csrs::implement(const CsrEntry &entry) {
     implemented.set(entry.addr);
     table[entry.addr] = entry;
@@ -734,7 +747,9 @@ bool Csrs::stateenAllows(unsigned addr) const {
 std::optional<u64> Csrs::debugRead(unsigned addr) {
     const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
     privilege = PRIV_M;
-    regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    // Only the FP CSRs need FS on; raised for the rest, mstatus and sstatus
+    // would read back as Dirty (without SD) instead of what they hold.
+    if (addr >= FFLAGS && addr <= FCSR) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
     std::optional<u64> value;
     try {
         value = read(addr);
@@ -2877,8 +2892,16 @@ u64 Hart::translate(u64 vaddr, Access type) {
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
-    // Faults name the masked address, as in sail: it is the one accessed.
-    vaddr = maskAddress(vaddr);
+    if (memLog) [[unlikely]] {
+        const u64 masked = maskAddress(vaddr);
+        const u64 value = loadMasked(masked, len, type);
+        memLog->push_back({masked, len, value, false});
+        return value;
+    }
+    return loadMasked(maskAddress(vaddr), len, type);
+}
+
+[[gnu::always_inline]] inline u64 Hart::loadMasked(u64 vaddr, u64 len, Access type) {
     if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, false);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
@@ -2909,6 +2932,15 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
     vaddr = maskAddress(vaddr);
+    if (memLog) [[unlikely]] {
+        storeMasked(vaddr, len, value);
+        memLog->push_back({vaddr, len, len < 8 ? value & ((1ull << (8 * len)) - 1) : value, true});
+        return;
+    }
+    storeMasked(vaddr, len, value);
+}
+
+[[gnu::always_inline]] inline void Hart::storeMasked(u64 vaddr, u64 len, u64 value) {
     if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, true);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
@@ -3231,7 +3263,8 @@ void Hart::step() {
     const u64 priv = csrs.privilege;
     memory.tickDevices(*this, ++stepCount);
     // Almost always zero, which spares the priority walk below.
-    const bool interruptible = csrs.mip() & csrs.regs[MIE];
+    lastMip = csrs.mip();
+    const bool interruptible = lastMip & csrs.regs[MIE];
     if (waiting) {
         if (!interruptible) {
             csrs.tickCounters(false, priv);

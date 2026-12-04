@@ -96,3 +96,45 @@ Options go through `SIM_ARGS`, since make claims anything starting with a dash
 for itself:
 
     make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
+
+## Lockstep co-simulation against Spike
+
+`make cosim` builds `obj_dir/cosim/simulate` and `obj_dir/cosim/machine`,
+the usual front ends with `--cosim`, which runs Spike beside the hart and
+compares every step: pc, privilege, all x and f registers, the trap CSRs
+and any CSR either side wrote, and every store. It stops at the first
+difference with a report: the instruction, what differs, both sides'
+commit-log lines and the dozen steps before it.
+
+It needs Spike (riscv-isa-sim) installed, by default in `~/riscv/spike`
+(`SPIKE=` to point elsewhere):
+
+    git clone https://github.com/riscv-software-src/riscv-isa-sim
+    cd riscv-isa-sim && git submodule update --init
+    mkdir build && cd build
+    ../configure --prefix=$HOME/riscv/spike --with-boost=$(brew --prefix boost)
+    make -j && make install
+
+Then:
+
+    make cosim-tests                                  # both suites, every step checked
+    ./obj_dir/cosim/simulate --cosim riscv-tests/isa/rv64ui-p-add
+    ./obj_dir/cosim/machine --cosim -v --dtb obj_dir/riscvalhalla.dtb \
+        --kernel boot/Image boot/fw_jump.bin          # Linux, checked throughout
+
+A test whose run differs from Spike shows as `DIVERGED`, whatever it went
+on to report; `machine` exits with status 3. `-v` also lists how Spike
+differs from the hart at reset. `--cosim-log FILE` keeps Spike's own commit
+log, and `--cosim-isa` overrides the extensions Spike is given. The check
+runs at about 0.4 MIPS, so a Linux boot to the shell takes a minute or so.
+
+Spike has no devices here: what the hart's devices did is handed to it.
+Its interrupt lines and `time` are set from the hart's before each step,
+a device read returns what the hart read, and a device write must match
+the hart's. A read of a cycle or hpm counter takes the hart's value, since
+Spike never sees idle steps or counts events.
+
+Every front end, in every build, can also write a commit log in
+Spike's `--log-commits` format with `--commit-log FILE`, which diffs
+against `spike --log-commits` or against an RTL testbench that writes the
+same format.

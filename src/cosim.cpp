@@ -1,0 +1,355 @@
+#include "cosim.h"
+
+#include "spikeref.h"
+
+#include <cinttypes>
+#include <cstdio>
+#include <algorithm>
+#include <deque>
+#include <set>
+#include <sstream>
+
+namespace {
+
+// Counters the hart and the reference cannot agree on: cycles pass in idle
+// steps the reference never sees, and the hpm counters count events it does
+// not. minstret is deterministic and is compared; time is handed over.
+bool isCounter(unsigned addr) {
+    return addr == MCYCLE || addr == CYCLE || addr == TIME
+        || (addr >= MHPMCOUNTER3 && addr <= MHPMCOUNTER31)
+        || (addr >= HPMCOUNTER3 && addr <= HPMCOUNTER31);
+}
+
+// Each implementation's own: Spike says it is Spike.
+bool isIdentity(unsigned addr) {
+    return addr == MVENDORID || addr == MARCHID || addr == MIMPID;
+}
+
+// Where Spike and the hart (configured as sail.json describes it) choose
+// differently and neither is wrong. A difference confined to these bits is
+// not reported, and Spike takes the hart's value where it can hold it, so
+// that the two go on from the same state:
+//
+// - Spike keeps Sdtrig's scontext gate (bit 57) and the custom-state bit 0
+//   writable in the stateen registers, and SE in mstateen1-3; the hart holds
+//   all of them at zero.
+// - The hart keeps medeleg's instruction-misaligned bit writable, which
+//   Spike ties to zero with C (the exception cannot happen), and its
+//   software-check bit (18), which Spike has only with Zicfilp or Zicfiss.
+// - A reserved xtvec mode (2 or 3) keeps the old mode on the hart, as
+//   sail's Xtvec_Ignore does; Spike clears bit 1, so a 3 becomes Vectored.
+// - misa is read-only on the hart; Spike lets M-mode clear extensions.
+// - tdata2 is plain storage on the hart (for riscv-tests' breakpoint test,
+//   which only needs it not to trap); Spike, with no triggers, holds zero.
+// - mstatus.FS: the hart marks the FP state Dirty only when fflags changes
+//   (sail's Fflags_Dirty_Precise), Spike on every instruction that could
+//   change it. Tolerated only that way round: Spike Dirty, the hart not Off.
+struct KnownWarl {
+    unsigned addr;
+    u64 bits;
+};
+constexpr KnownWarl KNOWN_WARL[] = {
+    {MSTATEEN0, (1ull << 57) | 1},
+    {MSTATEEN0 + 1, 1ull << 63},
+    {MSTATEEN0 + 2, 1ull << 63},
+    {MSTATEEN0 + 3, 1ull << 63},
+    {SSTATEEN0, 1},
+    {MEDELEG, (1ull << 18) | 1},
+    {MTVEC, 1},
+    {STVEC, 1},
+    {MISA, 0x3ffffff},
+    {TDATA2, ~0ull},
+};
+
+constexpr u64 FS_BITS = MSTATUS_FS_MASK << MSTATUS_FS_SHIFT;
+
+// The bits of `addr` in which hart value `d` and reference value `r` may
+// differ.
+u64 tolerated(unsigned addr, u64 d, u64 r) {
+    for (const KnownWarl &k : KNOWN_WARL)
+        if (k.addr == addr) return k.bits;
+    if (addr == MSTATUS || addr == SSTATUS) {
+        const u64 dfs = (d >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
+        const u64 rfs = (r >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
+        if (rfs == MSTATUS_FS_DIRTY && dfs != MSTATUS_FS_OFF) return FS_BITS | MSTATUS_SD;
+    }
+    return 0;
+}
+
+// Instructions whose outcome may differ, not just a CSR's bits, and after
+// which Spike is brought to the hart's state rather than the run stopped:
+// both are allowed to trap under mstatus.TW, and the hart (as sail) lets
+// WRS.NTO complete at once and a WFI that need not wait complete too,
+// where Spike traps on both.
+//
+// SC is the other: whether one to an address other than its LR's succeeds
+// depends on the size of the reservation set, which is the
+// implementation's. The hart's is the LR's own bytes, as sail's; Spike's,
+// with Za64rs, is the 64-byte block. Then the memory the SC would have
+// written is brought into line too.
+bool isSc(const Commit &c) {
+    return c.insnLen == 4 && (c.insn & 0x7f) == 0x2f && (c.insn >> 27) == 0b00011;
+}
+bool resyncable(const Commit &c) {
+    return !c.trap && c.insnLen == 4
+        && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c));
+}
+
+// The CSRs `tolerated` may let differ.
+constexpr unsigned ALIGNED_CSRS[] = {
+    MSTATEEN0, MSTATEEN0 + 1, MSTATEEN0 + 2, MSTATEEN0 + 3, SSTATEEN0,
+    MEDELEG, MTVEC, STVEC, MISA, TDATA2, MSTATUS,
+};
+
+// Compared after every step whatever it did: a trap writes most of these
+// without any instruction naming them.
+constexpr unsigned KEY_CSRS[] = {
+    MSTATUS, MEPC, MCAUSE, MTVAL, MIE, MIP, MEDELEG, MIDELEG, MTVEC,
+    SEPC, SCAUSE, STVAL, STVEC, SATP, MENVCFG, SENVCFG, FCSR, MINSTRET,
+};
+
+std::string hex(u64 value) {
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "0x%016" PRIx64, value);
+    return buf;
+}
+
+std::string line(const Commit &c) {
+    std::ostringstream out;
+    writeCommitLog(out, c);
+    std::string s = out.str();
+    while (!s.empty() && s.back() == '\n') s.pop_back();
+    // A trap is two lines; one reads better in a report.
+    for (auto pos = s.find("\ncore   0:          "); pos != std::string::npos;
+         pos = s.find("\ncore   0:          "))
+        s.replace(pos, 20, ",");
+    return s;
+}
+
+}  // namespace
+
+struct Cosim::Impl {
+    SpikeRef ref;
+    std::deque<Commit> history;  // formatted only for a report
+    u64 count = 0;
+    u64 resyncs = 0;
+
+    Impl(const std::string &isa, const std::string &log) : ref(isa, log, CACHE_BLOCK_SIZE) {}
+
+    // The reference's account of a step, in the commit log's format.
+    std::string refLine(const Commit &c, unsigned priv) const {
+        std::ostringstream out;
+        char word[16];
+        std::snprintf(word, sizeof word, "0x%0*x", c.insnLen == 2 ? 4 : 8, c.insn);
+        out << "core   0: " << priv << " " << hex(c.pc) << " (" << word << ")";
+        for (const auto &[r, v] : ref.xWrites()) out << " x" << r << " " << hex(v);
+        for (const auto &[r, v] : ref.fWrites()) out << " f" << r << " " << hex(v);
+        for (const auto &[a, v] : ref.csrWrites())
+            out << " c" << a << "_" << SpikeRef::csrName(a) << " " << hex(v);
+        for (const auto &[a, v, n] : ref.stores()) out << " mem " << hex(a) << " " << hex(v);
+        return out.str();
+    }
+};
+
+Cosim::Cosim(const std::string &isa, const std::string &log)
+    : impl(std::make_unique<Impl>(isa, log)) {}
+
+Cosim::~Cosim() = default;
+
+u64 Cosim::steps() const { return impl->count; }
+u64 Cosim::resyncs() const { return impl->resyncs; }
+
+void Cosim::addMemory(u64 paddr, const u8 *data, u64 len) {
+    impl->ref.addRam(paddr, len);
+    impl->ref.writeMemory(paddr, data, len);
+}
+
+void Cosim::writeMemory(u64 paddr, const u8 *data, u64 len) {
+    impl->ref.writeMemory(paddr, data, len);
+}
+
+void Cosim::addHartMemory(const Memory &memory) {
+    for (const auto &[base, region] : memory.regions)
+        addMemory(region.base, region.data.data(), region.size);
+}
+
+std::string Cosim::start(ArchState &dut) {
+    SpikeRef &ref = impl->ref;
+    ref.setPc(dut.pc());
+    for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
+    for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
+    // Spike keeps CSRs for extensions it was not asked for (PMP with no
+    // regions, Sdtrig's tinfo and contexts, Sdext's dcsr, mseccfg); the hart
+    // has only those of what it claims, and OpenSBI probes for the rest by
+    // reading them. Which CSRs exist is the hart's to say, so Spike loses
+    // the ones the hart lacks and traps on them too. With -v the front ends
+    // list them.
+    std::string removed;
+    const std::vector<u16> have = dut.csrs();
+    std::vector<unsigned> refCsrs = ref.csrs();
+    std::sort(refCsrs.begin(), refCsrs.end());
+    for (unsigned a : refCsrs) {
+        if (a >= CSR_REGS || std::find(have.begin(), have.end(), a) != have.end()) continue;
+        ref.removeCsr(a);
+        removed += " " + ref.csrName(a);
+    }
+    for (u16 a : have) {
+        if (isCounter(a) || isIdentity(a)) continue;
+        const auto d = dut.csr(a);
+        const auto r = ref.csr(a);
+        if (d && r && *d != *r) ref.setCsr(a, *d);
+    }
+    std::string out = compareCsrs(dut, true);
+    if (!removed.empty()) out += "  removed from the reference, which the hart lacks:" + removed + "\n";
+    return out;
+}
+
+std::string Cosim::compareCsrs(ArchState &dut, bool oneSided) {
+    std::ostringstream out;
+    std::vector<std::string> dutOnly, refOnly;
+    std::set<unsigned> all;
+    for (u16 a : dut.csrs()) all.insert(a);
+    for (unsigned a : impl->ref.csrs()) if (a < CSR_REGS) all.insert(a);
+    for (unsigned a : all) {
+        if (isCounter(a) || isIdentity(a)) continue;
+        const auto d = dut.csr(a);
+        const auto r = impl->ref.csr(a);
+        if (d && !r) dutOnly.push_back(csrNameOf(a));
+        else if (r && !d) refOnly.push_back(csrNameOf(a));
+        else if (d && r && ((*d ^ *r) & ~tolerated(a, *d, *r)))
+            out << "  " << csrNameOf(a) << ": hart " << hex(*d) << ", reference " << hex(*r) << "\n";
+    }
+    const auto list = [&](const char *what, const std::vector<std::string> &names) {
+        if (names.empty()) return;
+        out << "  " << what << ":";
+        for (const auto &n : names) out << " " << n;
+        out << "\n";
+    };
+    if (oneSided) {
+        list("only the hart has", dutOnly);
+        list("only the reference has", refOnly);
+    }
+    return out.str();
+}
+
+std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
+    SpikeRef &ref = impl->ref;
+    std::ostringstream diff;
+    bool ran = false;
+
+    if (ref.pc() != c.pc || ref.priv() != c.priv) {
+        diff << "  the reference is at pc " << hex(ref.pc()) << " in mode " << ref.priv()
+             << ", the hart began this step at " << hex(c.pc) << " in mode "
+             << static_cast<unsigned>(c.priv) << "\n";
+    } else {
+        std::vector<SpikeRef::Io> io;
+        io.reserve(c.io.size());
+        for (const DeviceAccess &a : c.io) io.push_back({a.paddr, a.len, a.data, a.store, a.ok});
+        // Bring the tolerated differences the last step made into line,
+        // before this step so that its commit log does not show it.
+        for (unsigned a : ALIGNED_CSRS) {
+            const auto d = dut.csr(a);
+            const auto r = ref.csr(a);
+            if (!d || !r || *d == *r) continue;
+            if (const u64 bits = tolerated(a, *d, *r); (*d ^ *r) & bits)
+                ref.setCsr(a, (*r & ~bits) | (*d & bits));
+        }
+        ref.step(COMMIT_IRQ_MASK, c.irq, c.time, io);
+
+        // A counter read takes the hart's value: see isCounter.
+        if (!c.trap && c.insnLen == 4 && (c.insn & 0x7f) == OPCODE_SYSTEM && ((c.insn >> 12) & 3)) {
+            const unsigned rd = (c.insn >> 7) & 31;
+            const unsigned csr = c.insn >> 20;
+            if (rd && (isIdentity(csr) || (isCounter(csr) && csr != TIME))) ref.setX(rd, dut.x(rd));
+            // So does a read of a known WARL difference, where that is all
+            // that differs.
+            const u64 dv = dut.x(rd), rv = ref.x(rd);
+            if (rd && dv != rv && !((dv ^ rv) & ~tolerated(csr, dv, rv))) ref.setX(rd, dv);
+        }
+        ran = true;
+
+        if (!ref.ioError().empty()) diff << "  " << ref.ioError() << "\n";
+        else if (ref.ioUsed() < c.io.size()) {
+            const DeviceAccess &a = c.io[ref.ioUsed()];
+            diff << "  the hart made a device " << (a.store ? "write" : "read") << " at "
+                 << hex(a.paddr) << " that the reference did not\n";
+        }
+        if (ref.pc() != dut.pc())
+            diff << "  pc: hart " << hex(dut.pc()) << ", reference " << hex(ref.pc()) << "\n";
+        if (ref.priv() != dut.priv())
+            diff << "  privilege: hart " << dut.priv() << ", reference " << ref.priv() << "\n";
+        for (unsigned i = 1; i < NUM_REGS; ++i)
+            if (ref.x(i) != dut.x(i))
+                diff << "  x" << i << ": hart " << hex(dut.x(i)) << ", reference " << hex(ref.x(i)) << "\n";
+        for (unsigned i = 0; i < NUM_REGS; ++i)
+            if (ref.f(i) != dut.f(i))
+                diff << "  f" << i << ": hart " << hex(dut.f(i)) << ", reference " << hex(ref.f(i)) << "\n";
+
+        std::set<unsigned> csrs(std::begin(KEY_CSRS), std::end(KEY_CSRS));
+        for (const CsrWrite &w : c.csrWrites) csrs.insert(w.addr);
+        for (const auto &[a, v] : ref.csrWrites()) csrs.insert(a);
+        for (unsigned a : csrs) {
+            if (isCounter(a) || isIdentity(a)) continue;
+            const auto d = dut.csr(a);
+            const auto r = ref.csr(a);
+            if (!d && !r) continue;
+            if (!d || !r || ((*d ^ *r) & ~tolerated(a, *d, *r)))
+                diff << "  " << csrNameOf(a) << ": hart " << (d ? hex(*d) : "absent")
+                     << ", reference " << (r ? hex(*r) : "absent") << "\n";
+        }
+
+        std::vector<std::tuple<u64, u64, unsigned>> stores;
+        for (const MemAccess &a : c.mem)
+            if (a.store) stores.push_back({a.vaddr, a.data, static_cast<unsigned>(a.len)});
+        const auto refStores = ref.stores();
+        for (usize i = 0; i < std::max(stores.size(), refStores.size()); ++i) {
+            const auto say = [&](const std::tuple<u64, u64, unsigned> &s) {
+                return std::to_string(std::get<2>(s)) + " bytes " + hex(std::get<1>(s)) + " at "
+                     + hex(std::get<0>(s));
+            };
+            if (i >= refStores.size())
+                diff << "  store of " << say(stores[i]) << " by the hart only\n";
+            else if (i >= stores.size())
+                diff << "  store of " << say(refStores[i]) << " by the reference only\n";
+            else if (stores[i] != refStores[i])
+                diff << "  store: hart " << say(stores[i]) << ", reference " << say(refStores[i]) << "\n";
+        }
+    }
+
+    ++impl->count;
+    if (!diff.str().empty() && ran && resyncable(c)) {
+        ref.setPc(dut.pc());
+        ref.setPriv(static_cast<unsigned>(dut.priv()));
+        for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
+        for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
+        for (unsigned a : KEY_CSRS)
+            if (a != MIP)
+                if (const auto d = dut.csr(a)) ref.setCsr(a, *d);
+        if (isSc(c)) {
+            std::vector<std::pair<u64, u64>> written;   // vaddr, len: either side's
+            for (const auto &[vaddr, data, len] : ref.stores()) written.push_back({vaddr, len});
+            for (const MemAccess &a : c.mem) if (a.store) written.push_back({a.vaddr, a.len});
+            for (const auto &[vaddr, len] : written) {
+                u8 bytes[8];
+                u64 paddr = 0;
+                if (len <= 8 && dut.readMemory(vaddr, bytes, len, paddr))
+                    ref.writeMemory(paddr, bytes, len);
+            }
+        }
+        ++impl->resyncs;
+        diff.str("");
+    }
+    if (diff.str().empty()) {
+        impl->history.push_back(c);
+        if (impl->history.size() > 12) impl->history.pop_front();
+        return std::nullopt;
+    }
+
+    std::ostringstream report;
+    report << "cosim: mismatch at step " << c.order << ", pc " << hex(c.pc);
+    if (c.insnLen) report << ": " << ref.disassemble(c.insn);
+    report << "\n" << diff.str() << "  hart:      " << line(c) << "\n  reference: " << (ran ? impl->refLine(c, c.priv) : "(not run)")
+           << "\nthe steps before it, which agreed:\n";
+    for (const Commit &h : impl->history) report << "  " << line(h) << "\n";
+    return report.str();
+}

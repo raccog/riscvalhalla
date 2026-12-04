@@ -100,6 +100,11 @@ struct Platform {
     // and returning false stops run() there with Stop::Debug, the step not
     // taken. Unset, run() takes a loop without the call.
     std::function<bool()> beforeStep;
+    // Called after every step run() takes (not after idle skips, which run
+    // nothing), for a checker such as the lockstep co-simulation: returning
+    // false stops run() with Stop::Requested. Takes the same loop as
+    // beforeStep.
+    std::function<bool()> afterStep;
 
     // Called with the number of steps run() is about to skip while the hart
     // waits in WFI, before it skips them -- for a front end that wants to
@@ -121,7 +126,7 @@ struct Platform {
                   u64 pollSteps = 1 << 16);
 
 private:
-    template <bool Debug>
+    template <bool Hooked>
     RunResult runLoop(u64 maxSteps, const std::function<bool()> &poll, u64 pollSteps);
     std::vector<std::pair<u64, u64>> loaded;  // [base, end) of each image
     MemRegion &ram();

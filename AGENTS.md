@@ -19,6 +19,8 @@ make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
 make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
+make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
+make cosim-tests           # both ISA suites with every step checked against Spike
 ```
 
 Flags given on the command line add to the Makefile's own rather than
@@ -374,13 +376,94 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   `RVMODEL_SET_SSW_INT` writes, is not modelled: it falls in the CLINT's
   reserved space.
 
+## Lockstep co-simulation
+
+`src/commit.{h,cpp}` define the `Commit`, one RVFI-shaped record per step
+(an instruction retired, or an exception or interrupt taken instead), and
+`CommitBuilder`, which makes one around `Hart::step`: it snapshots the x, f
+and stored CSR values before and diffs them after, and while it is between
+`begin()` and `end()` the hart appends its data accesses (`Hart::memLog`,
+from `load`/`store`) and every device access (`Memory::ioLog`, recorded out
+of line). `Hart::lastMip` keeps mip as the step's interrupt selection saw
+it. A commit also carries the device-driven mip lines (`irq`: MEIP, MSIP,
+MTIP, the PLIC's SEIP line, LCOFIP) and `time`. A step that only waited in
+WFI makes no commit. `writeCommitLog` prints Spike's `--log-commits` format
+(traps on a line of their own), which is what `--commit-log` writes. An RTL
+testbench is meant to fill the same `Commit` from its RVFI port and
+implement `ArchState` (whole register files, CSRs, memory reads) over its
+own state, and so reuse both the log and the checker unchanged.
+
+`src/cosim.{h,cpp}` is the checker, `Cosim::step(commit, state)`, over
+`src/spikeref.{h,cpp}`, which wraps one Spike `processor_t` behind an
+interface with no Spike or project types: Spike's `encoding.h` macros and
+`mmu.h` constants collide with `rv64gc.h`'s names, so the two never share
+a translation unit. SpikeRef is its own `simif_t`: RAM is page-sparse and
+copied from the hart's regions at the start, and everything else is a
+device window whose loads are answered, and stores checked, from the
+commit's device accesses (an address with none behind it faults on both).
+Before each step Spike gets the commit's `irq` bits (backdoor into mip;
+Spike keeps software SEIP in mvip and ORs them, as the hart does) and its
+time (`time->sync`, which also works out Sstc's STIP). Spike's commit log
+(to /dev/null unless `--cosim-log`) is how it reports what a step wrote.
+After the step: pc, privilege, every x and f register, `KEY_CSRS` plus any
+CSR either side wrote, and the stores in order. Counters (mcycle and the
+hpm counters; Spike never sees idle steps and counts no events) are not
+compared, and a CSR read of one, or of mvendorid/marchid/mimpid, copies the
+hart's rd into Spike.
+
+`machine` hooks the builder in through `Platform::beforeStep` and
+`afterStep` (either one takes `run()`'s hooked loop, which is also why
+`--gdb` refuses `--cosim`/`--commit-log`); `simulate` calls it in its own
+loop, and mirrors its HTIF tohost acknowledgement, a write behind the
+hart's back, into Spike with `Cosim::writeMemory`. With no builder, the
+hooks cost a null test per data access and a store of `lastMip` per step;
+a 40M-step release boot measured 65-66 MIPS against 66-67 before them.
+
+The build is optional and separate: `make cosim` compiles the library and
+front ends again with `-DRVH_COSIM` into `obj_dir/cosim/` and links
+`$(SPIKE)/lib/libriscv` (default `~/riscv/spike`, Spike built from
+riscv-isa-sim master on 2026-12-04). Nothing else depends on Spike.
+
+Where Spike and the hart may legitimately differ, the checker says so in
+code, each with its reason, rather than stopping:
+
+- `Cosim::start` aligns Spike to the hart at reset (pc, registers, every
+  CSR both have, since reset values are the implementation's) and removes
+  from Spike's CSR map every CSR the hart lacks (PMP with zero regions,
+  tinfo, tdata3, the contexts, dcsr/dpc/dscratch, mseccfg), so Spike traps
+  on them as the hart does. OpenSBI probes several.
+- `tolerated()` lists WARL bits the two choose differently (stateen bits
+  Spike keeps writable, medeleg bits 0 and 18, reserved xtvec modes, misa
+  being writable in Spike, tdata2 as plain storage on the hart, and FS going
+  Dirty in Spike on any FP instruction that could set fflags). A difference
+  only there is not reported, and Spike is given the hart's bits before the
+  next step.
+- `resyncable()` names instructions whose outcome may differ: WRS.NTO and
+  WFI under mstatus.TW (the hart completes them as sail does, Spike traps),
+  and SC to an address other than its LR's (Spike's reservation set is the
+  64-byte block under Za64rs, the hart's the LR's bytes). After one, Spike
+  is set to the hart's state, memory the SC touched included.
+- Spike is given Sv39 only and no ASID bits (`set_max_vaddr_bits(39)`,
+  `IMPL_MMU_ASID` off), matching the hart; so `sv39_satp_access_test`
+  fails the same way under both and does not diverge.
+
+Run on everything here on 2026-12-04: all 933 tests run in lockstep with no
+divergence (the 39 non-passing tests fail the same way under Spike's
+checking), and a Linux boot to the shell, `fpu` and `poweroff` matched
+throughout. Bugs it found then: `Csrs::debugRead` raised FS for every CSR,
+so gdb (and the checker) read mstatus/sstatus as FS Dirty without SD.
+
+When a mismatch report names a CSR or instruction that is a deliberate
+choice (sail's), add it to `tolerated()` or `resyncable()` with the reason;
+otherwise it is a bug in one of the two, and usually the hart's.
+
 ## Keeping the arch-test config in step
 
 `riscv-arch-test` generates its tests against the DUT description in
 `config/riscvalhalla-rv64gc/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
 dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
-an extension, update all five in the same change:
+an extension, update all six in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
@@ -401,6 +484,8 @@ an extension, update all five in the same change:
    (in canonical order: Zi, Zm, Za, Zc, Zb, Zk, then S) and the
    `riscv,isa-extensions` list. These are what OpenSBI and Linux go by, so an
    extension missing there goes unused and one claimed wrongly gets used
+6. `COSIM_DEFAULT_ISA` in `src/cosim.h`, the extensions Spike is given for
+   the lockstep check; one missing there makes Spike trap on its encodings
 
 Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL change nothing, there being
 no cache, but they still gate and fault as the spec says. Below M they

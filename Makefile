@@ -1,4 +1,4 @@
-LIB_SRC  := src/clint.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp
+LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp
 TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
@@ -148,6 +148,37 @@ release: obj_dir/release/machine
 pgo: obj_dir/riscvalhalla.dtb
 	CXX="$(CXX)" CXXFLAGS_BASE="-std=c++20 -Isrc" RELEASE_FLAGS="$(RELEASE_FLAGS)" \
 		tools/pgo.sh $(LIB_SRC) $(TOOL_SRC)
+
+# Lockstep co-simulation against Spike (src/cosim.h): obj_dir/cosim/simulate
+# and obj_dir/cosim/machine, the usual front ends built with --cosim, which
+# checks every step against Spike's libriscv and stops at the first
+# difference. Needs Spike installed under SPIKE (configure
+# --prefix=$(SPIKE) in riscv-isa-sim, then make install). Optimized, in an
+# object directory of its own; -DRVH_COSIM is what turns the option on.
+SPIKE ?= $(HOME)/riscv/spike
+COSIM_FLAGS := -O2 -DRVH_COSIM -I$(SPIKE)/include
+COSIM_SRC := $(LIB_SRC) src/cosim.cpp src/spikeref.cpp
+COSIM_OBJS := $(COSIM_SRC:%.cpp=obj_dir/cosim/%.o)
+COSIM_LIBS := -L$(SPIKE)/lib -Wl,-rpath,$(SPIKE)/lib -lriscv
+-include $(COSIM_OBJS:.o=.d) obj_dir/cosim/tests/simulate.d obj_dir/cosim/tools/machine.d
+
+obj_dir/cosim/%.o: %.cpp
+	@test -f $(SPIKE)/include/riscv/processor.h || { echo "Spike not found under SPIKE=$(SPIKE)"; exit 1; }
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(COSIM_FLAGS) -c -o $@ $<
+
+obj_dir/cosim/simulate: $(COSIM_OBJS) obj_dir/cosim/tests/simulate.o
+	$(CXX) $(CXXFLAGS) $(COSIM_FLAGS) $^ $(COSIM_LIBS) -o $@
+
+obj_dir/cosim/machine: $(COSIM_OBJS) obj_dir/cosim/tools/machine.o
+	$(CXX) $(CXXFLAGS) $(COSIM_FLAGS) $^ $(COSIM_LIBS) -o $@
+
+.PHONY: cosim cosim-tests
+cosim: obj_dir/cosim/simulate obj_dir/cosim/machine
+
+# Both ISA suites with every step checked against Spike.
+cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test
+	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 
 # The platform's device tree (dts/riscvalhalla.dts).
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts

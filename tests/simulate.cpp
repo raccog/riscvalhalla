@@ -26,11 +26,17 @@
 //   simulate --max-steps N    step budget before a test counts as a timeout
 //   simulate --trace          with an ELF, print every instruction as it runs
 //   simulate -v               print a line for every test, not just failures
+//   simulate --commit-log F   with an ELF, write spike's --log-commits format
+//   simulate --cosim          check every step against Spike (make cosim)
 
 #include "clint.h"
+#include "commit.h"
 #include "elf.h"
 #include "rv64gc.h"
 #include "uart.h"
+#ifdef RVH_COSIM
+#include "cosim.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -39,6 +45,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -104,11 +111,15 @@ constexpr u64 CLINT_BASE = 0x02000000;
 constexpr u64 DRAM_BASE = 0x80000000;
 constexpr u64 DRAM_SIZE = 0x400000;
 
-enum class Status { Pass, Fail, Timeout, Error };
+// Diverged: the lockstep check against Spike found the hart and the
+// reference disagreeing, whatever the test itself went on to report.
+enum class Status { Pass, Fail, Timeout, Error, Diverged };
+constexpr int STATUS_COUNT = 5;
 
 struct Result {
     Status status = Status::Error;
     std::string detail;
+    std::string report;     // the whole cosim report, for a divergence
     u64 steps = 0;
     bool started = false;   // false when the ELF never made it into the hart
 };
@@ -126,6 +137,7 @@ static const char *statusText(Status status) {
     case Status::Fail:    return "FAIL";
     case Status::Timeout: return "TIMEOUT";
     case Status::Error:   return "ERROR";
+    case Status::Diverged: return "DIVERGED";
     }
     return "?";
 }
@@ -403,8 +415,19 @@ static bool findTohost(const Elf &elf, u64 &addr) {
 // whichever suite the ELF turns out to belong to. A non-null `tracer` gets a
 // line per step; a non-null `console` collects the UART traffic of an arch
 // test, and is left alone for a riscv-test, which has none.
+// What to do with a commit record of each step: write it to a log, check it
+// against Spike, both or neither.
+struct Checks {
+    std::ostream *commitLog = nullptr;
+    bool cosim = false;
+    std::string cosimIsa;
+    std::string cosimLog;
+    bool verbose = false;
+};
+
 static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
-                     Console *console = nullptr, const Tracer *tracer = nullptr) {
+                     Console *console = nullptr, const Tracer *tracer = nullptr,
+                     const Checks &checks = {}) {
     Result result;
 
     Elf elf;
@@ -441,6 +464,24 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
     else addDram(hart);
     hart.reset(elf.header.entry);
     result.started = true;
+
+    std::unique_ptr<CommitBuilder> builder;
+    HartState hartState(hart);
+    Commit commit;
+#ifdef RVH_COSIM
+    std::unique_ptr<Cosim> cosim;
+    if (checks.cosim) {
+        cosim = std::make_unique<Cosim>(checks.cosimIsa.empty() ? COSIM_DEFAULT_ISA : checks.cosimIsa,
+                                        checks.cosimLog);
+        cosim->addHartMemory(hart.memory);
+        const std::string differs = cosim->start(hartState);
+        if (checks.verbose && !differs.empty())
+            std::cout << "how Spike differs from the hart at reset:\n" << differs;
+    }
+    if (cosim || checks.commitLog) builder = std::make_unique<CommitBuilder>(hart);
+#else
+    if (checks.commitLog) builder = std::make_unique<CommitBuilder>(hart);
+#endif
 
     // Both the pass/fail halt and the HTIF console write land tohost in two
     // 32-bit stores (the low word, then a high word that says what the low
@@ -483,6 +524,14 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
                 } else if ((tohost & HTIF_TAG_MASK) == HTIF_CONSOLE_TAG) {
                     if (console) console->text += static_cast<char>(tohost & 0xff);
                     hart.memory.write(tohostAddr, 8, 0, Access::Store);
+#ifdef RVH_COSIM
+                    // The acknowledgement goes behind the hart's back, so
+                    // the reference has to be told of it.
+                    if (cosim) {
+                        const u64 zero = 0;
+                        cosim->writeMemory(tohostAddr, reinterpret_cast<const u8 *>(&zero), 8);
+                    }
+#endif
                 } else if (tohost & 1) {
                     result.status = Status::Fail;
                     // riscv-tests puts the number of the self-test that failed in
@@ -525,11 +574,28 @@ static Result runElf(const fs::path &path, u64 maxSteps, Hart &hart,
             storeAddr = hart.regs[instr.rs1()] + instr.immS();
         }
 
+        if (builder) builder->begin();
         try {
             hart.step();
         } catch (const Exception &e) {
             result.detail = std::string(exceptionName(e.code)) + " at pc=" + hex(hart.pc);
             return result;
+        }
+        if (builder && builder->end(commit)) {
+            if (checks.commitLog) writeCommitLog(*checks.commitLog, commit);
+#ifdef RVH_COSIM
+            if (cosim) {
+                if (auto report = cosim->step(commit, hartState)) {
+                    result.status = Status::Diverged;
+                    result.report = *report;
+                    const std::string csrs = cosim->compareCsrs(hartState);
+                    if (!csrs.empty()) result.report += "every CSR that differs now:\n" + csrs;
+                    result.detail = report->substr(0, report->find('\n'));
+                    if (result.detail.rfind("cosim: ", 0) == 0) result.detail.erase(0, 7);
+                    return result;
+                }
+            }
+#endif
         }
 
         if (store && !hart.trapped) {
@@ -631,7 +697,7 @@ static void dumpRegs(const Hart &hart) {
     }
 }
 
-static int runSingle(const fs::path &path, u64 maxSteps, bool trace) {
+static int runSingle(const fs::path &path, u64 maxSteps, bool trace, const Checks &checks) {
     Hart hart;
     Tracer tracer;
     if (trace) {
@@ -641,7 +707,7 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace) {
 
     Console console;
     Result result = runElf(path, maxSteps, hart, &console,
-                           trace ? &tracer : nullptr);
+                           trace ? &tracer : nullptr, checks);
     if (trace) std::cout << "\n";
 
     std::cout << path.string() << ": " << statusText(result.status);
@@ -652,6 +718,7 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace) {
     if (result.started) {
         std::cout << "  steps: " << std::dec << result.steps << "\n";
         std::cout << "  pc:    " << hex(hart.pc) << "\n";
+        if (!result.report.empty()) std::cout << result.report;
         if (result.status != Status::Pass) {
             dumpRegs(hart);
         }
@@ -697,7 +764,7 @@ static void collect(std::vector<TestCase> &tests, const fs::path &dir,
 }
 
 static int runAll(const fs::path &isaDir, const fs::path &archDir, u64 maxSteps,
-                  bool verbose) {
+                  bool verbose, const Checks &checks) {
     std::vector<TestCase> tests;
     collect(tests, isaDir, discoverTests, "riscv-tests");
     collect(tests, archDir, discoverArchTests, "riscv-arch-test");
@@ -705,7 +772,7 @@ static int runAll(const fs::path &isaDir, const fs::path &archDir, u64 maxSteps,
     std::cout << "\n";
 
     std::map<std::string, Tally> suites;
-    u64 counts[4] = {0, 0, 0, 0};
+    u64 counts[STATUS_COUNT] = {};
     usize width = 0;
     for (const auto &test : tests) {
         width = std::max(width, test.path.filename().string().size());
@@ -714,7 +781,7 @@ static int runAll(const fs::path &isaDir, const fs::path &archDir, u64 maxSteps,
     for (const auto &test : tests) {
         Hart hart;
         Console console;
-        Result result = runElf(test.path, maxSteps, hart, &console);
+        Result result = runElf(test.path, maxSteps, hart, &console, nullptr, checks);
 
         Tally &tally = suites[test.suite];
         tally.total += 1;
@@ -742,8 +809,10 @@ static int runAll(const fs::path &isaDir, const fs::path &archDir, u64 maxSteps,
     std::cout << "\n  " << passed << "/" << tests.size() << " passed"
               << "   " << counts[static_cast<int>(Status::Fail)] << " failed"
               << "   " << counts[static_cast<int>(Status::Timeout)] << " timed out"
-              << "   " << counts[static_cast<int>(Status::Error)] << " errored"
-              << "\n";
+              << "   " << counts[static_cast<int>(Status::Error)] << " errored";
+    if (checks.cosim)
+        std::cout << "   " << counts[static_cast<int>(Status::Diverged)] << " diverged from Spike";
+    std::cout << "\n";
 
     return passed == tests.size() ? 0 : 1;
 }
@@ -763,6 +832,14 @@ static void usage(const char *program) {
         << "                   for a riscv-test, " << DEFAULT_ARCH_MAX_STEPS
         << " for an arch test)\n"
         << "  --trace          print every instruction as it runs (needs an ELF)\n"
+        << "  --commit-log F   write each step to F in spike's --log-commits format\n"
+        << "                   (needs an ELF)\n"
+#ifdef RVH_COSIM
+        << "  --cosim          check every step against Spike in lockstep; a test\n"
+        << "                   whose run differs is DIVERGED, with a report\n"
+        << "  --cosim-isa ISA  Spike's ISA string (default: the hart's)\n"
+        << "  --cosim-log F    Spike's own commit log (needs an ELF)\n"
+#endif
         << "  -v, --verbose    print a line for every test, not just failures\n"
         << "  -h, --help       show this message\n";
 }
@@ -776,6 +853,8 @@ int main(int argc, char **argv) {
     bool verbose = false;
     bool trace = false;
     fs::path single;
+    Checks checks;
+    std::string commitLogPath;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -786,6 +865,19 @@ int main(int argc, char **argv) {
             verbose = true;
         } else if (arg == "--trace") {
             trace = true;
+#ifdef RVH_COSIM
+        } else if (arg == "--cosim") {
+            checks.cosim = true;
+#endif
+        } else if (arg == "--commit-log" || arg == "--cosim-isa" || arg == "--cosim-log") {
+            if (i + 1 >= argc) {
+                std::cerr << arg << " needs an argument\n";
+                return 2;
+            }
+            const std::string value = argv[++i];
+            if (arg == "--commit-log") commitLogPath = value;
+            else if (arg == "--cosim-isa") checks.cosimIsa = value;
+            else checks.cosimLog = value;
         } else if (arg == "--isa-dir" || arg == "--arch-dir"
                 || arg == "--max-steps") {
             if (i + 1 >= argc) {
@@ -811,12 +903,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    checks.verbose = verbose;
     if (!single.empty()) {
-        return runSingle(single, maxSteps, trace);
+        std::ofstream commitLog;
+        if (!commitLogPath.empty()) {
+            commitLog.open(commitLogPath);
+            if (!commitLog) {
+                std::cerr << "cannot write " << commitLogPath << "\n";
+                return 2;
+            }
+            checks.commitLog = &commitLog;
+        }
+        return runSingle(single, maxSteps, trace, checks);
     }
-    if (trace) {
-        std::cerr << "--trace needs a single ELF file to run\n";
+    if (trace || !commitLogPath.empty() || !checks.cosimLog.empty()) {
+        std::cerr << "--trace, --commit-log and --cosim-log need a single ELF file to run\n";
         return 2;
     }
-    return runAll(isaDir, archDir, maxSteps, verbose);
+    return runAll(isaDir, archDir, maxSteps, verbose, checks);
 }

@@ -72,8 +72,10 @@ bool parseRegister(const std::string &text, u64 &value) {
     return true;
 }
 
+}  // namespace
+
 // The names gdb knows the CSRs by; numbered ones are worked out below.
-const char *csrName(unsigned addr) {
+static const char *csrName(unsigned addr) {
     switch (addr) {
     case FFLAGS: return "fflags";
     case FRM: return "frm";
@@ -138,6 +140,8 @@ std::string csrNameOf(unsigned addr) {
     std::snprintf(buf, sizeof buf, "csr%u", addr);
     return buf;
 }
+
+namespace {
 
 const char *ABI_NAMES[32] = {
     "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "fp", "s1", "a0",
