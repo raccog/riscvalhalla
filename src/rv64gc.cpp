@@ -499,7 +499,7 @@ Csrs::Csrs() {
 
     // A CSR exists here only if the extension it belongs to is claimed and
     // implemented. Holding one as plain storage for an absent extension
-    // (Smstateen, Sscsrind, Smrnmi, PMP, seed and others once were) swallows
+    // (Sscsrind, Smrnmi, PMP, seed and others once were) swallows
     // the illegal-instruction trap that software -- OpenSBI among it --
     // probes for, and lets it program state that does nothing.
 
@@ -534,6 +534,11 @@ Csrs::Csrs() {
     // Supervisor Configuration
     implement({0, ENVCFG_SENVCFG_WRITABLE, ENVCFG_SENVCFG_WRITABLE, SENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
+    // Ssstateen. Every bit sstateen0 could hold (C, FCSR, JVT) gates state
+    // that is absent or always on here, so all four are read-only zero; they
+    // exist so that S-mode's access to them follows mstateenN.SE.
+    for (unsigned addr = SSTATEEN0; addr <= SSTATEEN3; ++addr)
+        implement({0, 0, 0xffffffff, static_cast<u16>(addr)});
     // Supervisor Trap Handling
     implement({0, ~0ull, ~0ull, SSCRATCH});
     // C extension enabled, so IALIGN=16.
@@ -596,6 +601,11 @@ Csrs::Csrs() {
     // Machine Configuration
     implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
+    // Smstateen. Reset clears every writable bit, so until M-mode opts in,
+    // senvcfg and sstateen0 trap below M.
+    implement({0, MSTATEEN0_WRITABLE, ~0ull, MSTATEEN0});
+    for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr)
+        implement({0, 0, ~0ull, static_cast<u16>(addr)});
     // No PMP entries (sail.json's pmp.count is 0), so no pmpcfg or pmpaddr:
     // the spec lets a hart with none leave them all unimplemented.
     // Debug/Trace Registers
@@ -675,6 +685,9 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     if ((addr & 0xff0) == 0x7b0) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
+    if (!stateenAllows(addr)) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
     // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
     // access to them traps, exactly as an FP instruction would.
     if (addr >= FFLAGS && addr <= FCSR
@@ -703,6 +716,17 @@ u64 Csrs::sViewMask(unsigned addr) const {
     return (addr == SIE || addr == SIP) ? regs[MIDELEG] : ~0ull;
 }
 
+// Below M, sstateenN needs mstateenN.SE and senvcfg needs mstateen0.ENVCFG.
+// U-mode is already refused both by privilege, and without H there is no
+// hstateen to consult and no virtual-instruction case: a refusal is illegal.
+bool Csrs::stateenAllows(unsigned addr) const {
+    if (privilege == PRIV_M) return true;
+    if (addr >= SSTATEEN0 && addr <= SSTATEEN3)
+        return regs[MSTATEEN0 + (addr - SSTATEEN0)] & STATEEN_SE;
+    if (addr == SENVCFG) return regs[MSTATEEN0] & MSTATEEN0_ENVCFG;
+    return true;
+}
+
 void Csrs::write(unsigned addr, u64 value) {
     // Throw exception for writing to read-only CSRs
     if ((addr >> 10) == 0b11) {
@@ -724,6 +748,9 @@ void Csrs::write(unsigned addr, u64 value) {
     }
     // Throw exception for accessing debug registers
     if ((addr & 0xff0) == 0x7b0) {
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    }
+    if (!stateenAllows(addr)) {
         throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
     }
     // fflags, frm and fcsr are FP state, and with mstatus.FS Off every

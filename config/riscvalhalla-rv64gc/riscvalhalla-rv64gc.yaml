@@ -46,6 +46,7 @@ implemented_extensions:
   - { name: Zcb, version: "= 1.0.0" }
   - { name: S, version: "= 1.13" }
   - { name: Sm, version: "= 1.13.0" }
+  - { name: Smstateen, version: "= 1.0.0" }
   - { name: U, version: "= 1.0.0" }
   - { name: Svinval, version: "= 1.0" }
   - { name: Sv39, version: "= 1.0" }
@@ -59,6 +60,7 @@ implemented_extensions:
   - { name: Ssu64xl, version: "= 1.0" }
   - { name: Sscofpmf, version: "= 1.0.0" }
   - { name: Sscounterenw, version: "= 1.0" }
+  - { name: Ssstateen, version: "= 1.0.0" }
   - { name: Sstc, version: "= 1.0.0" }
 
 params:
@@ -193,6 +195,9 @@ params:
   MTVEC_BASE_ALIGNMENT_DIRECT: 4
   MTVEC_BASE_ALIGNMENT_VECTORED: 4
   MTVEC_ILLEGAL_WRITE_BEHAVIOR: retain
+  # Smstateen params: mstateen0.ENVCFG gates senvcfg; every other gate is
+  # for state the hart lacks, so read-only zero (rv64gc.h's MSTATEEN0_*)
+  MSTATEEN_ENVCFG_TYPE: rw
   # Zihpm params: event 1 counts cycles and 2 instructions retired
   # (HPM_EVENT_* in rv64gc.h); 0 is no event.
   HPM_EVENTS: [0, 1, 2]

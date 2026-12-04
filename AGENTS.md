@@ -432,6 +432,21 @@ Sscofpmf tests yet; `tests/sscofpmf.cpp` covers it. Linux's config has no
 `RISCV_PMU_SBI`, so only OpenSBI uses the counters (its banner shows
 `MHPM Info : 29` and `MIDELEG 0x2222`).
 
+Smstateen and Ssstateen: `mstateen0` holds SE0 and ENVCFG and nothing
+else -- every other gate is for state the hart lacks (Zcmt's `jvt`, the
+AIA, Sdtrig's `scontext`, Ssqosid, Ssctr; FCSR matters only under Zfinx) or
+custom state, read-only zero as `sail.json`'s `C_readonly_zero` says.
+`sstateen0` therefore holds nothing either, which leaves SE1-3 nothing to
+enable: `mstateen1-3` are read-only zero, as sail's legalizers make them,
+so `sstateen1-3` trap below M whatever M-mode writes. Below M,
+`Csrs::stateenAllows` refuses `sstateenN` without mstateenN.SE and
+`senvcfg` without mstateen0.ENVCFG; both reset clear, so S-mode reaches
+`senvcfg` only once M opts in (OpenSBI does, finding `mstateen0` by
+probing it, and lists `smstateen` in its banner). The gate is on the CSR
+alone: the CBO checks still read `senvcfg`'s bits. No H, so no `hstateen`
+and no virtual-instruction case. The DUT yaml needs
+`MSTATEEN_ENVCFG_TYPE: rw`. `tests/stateen.cpp` covers the masks and gates.
+
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
 its arch tests come in four groups (`Zcb`, `ZcbM`, `ZcbZba`, `ZcbZbb`). All
@@ -466,7 +481,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Sscofpmf and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssstateen and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
@@ -475,7 +490,7 @@ is legal, and only an odd one traps.
 A CSR exists only if its extension is claimed and implemented: one held as
 plain storage for an absent extension swallows the illegal-instruction trap
 sail takes and software probes for (OpenSBI decides what a hart has partly by
-which CSRs trap). `stimecmp` before Sstc, and the `*stateen`, `*iselect`/
+which CSRs trap). `stimecmp` before Sstc, the `*stateen` before Smstateen, and the `*iselect`/
 `*ireg`, Smrnmi, `seed`, `mseccfg`, `srmcfg`, Ssctr, `mtinst`/
 `mtval2` and PMP CSRs were all once held that way, and are gone. The
 deliberate exceptions:

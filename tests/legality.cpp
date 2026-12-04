@@ -156,11 +156,11 @@ static void hpmCountersAreWritable() {
 
 static void absentExtensionsHaveNoCsrs() {
     // seed, scountinhibit, siselect/sireg, scontext, srmcfg,
-    // sstateen0, sctrctl, mtinst, mtval2, miselect, mseccfg, pmpcfg0,
-    // pmpaddr0, mstateen0, mnscratch and mnstatus.
+    // sctrctl, mtinst, mtval2, miselect, mseccfg, pmpcfg0, pmpaddr0,
+    // mnscratch, mnstatus, and hstateen0 (no H).
     for (unsigned addr : {0x015u, 0x120u, 0x150u, 0x151u, 0x5a8u, 0x181u,
-                          0x10cu, 0x14eu, 0x34au, 0x34bu, 0x350u, 0x747u, 0x3a0u,
-                          0x3b0u, 0x30cu, 0x740u, 0x744u}) {
+                          0x14eu, 0x34au, 0x34bu, 0x350u, 0x747u, 0x3a0u,
+                          0x3b0u, 0x740u, 0x744u, 0x60cu}) {
         Csrs csrs;
         csrs.reset();
         CHECK(readTraps(csrs, addr));

@@ -395,6 +395,9 @@ constexpr unsigned STVEC = 0x105;
 constexpr unsigned SCOUNTEREN = 0x106;
 // Supervisor Configuration
 constexpr unsigned SENVCFG = 0x10a;
+// Ssstateen. sstateenN is the low half of mstateenN as S-mode sees it.
+constexpr unsigned SSTATEEN0 = 0x10c;
+constexpr unsigned SSTATEEN3 = 0x10f;
 // Supervisor Trap Handling
 constexpr unsigned SSCRATCH = 0x140;
 constexpr unsigned SEPC = 0x141;
@@ -495,6 +498,18 @@ constexpr u64 ENVCFG_CBZE = 1ull << 7;
 constexpr u64 ENVCFG_SENVCFG_WRITABLE =
     ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_SENVCFG_WRITABLE;
+// Smstateen. mstateenN's SE bit lets the modes below M reach sstateenN, and
+// mstateen0's ENVCFG lets them reach senvcfg. Every other bit gates state
+// this hart lacks (Zcmt's jvt, the AIA, Sdtrig's scontext, Ssqosid, Ssctr;
+// FCSR only matters under Zfinx) or custom state (C), so is read-only zero,
+// as sail.json's C_readonly_zero has it. That leaves SE1-3 nothing to
+// enable -- sstateen1-3 hold no bits -- so they are read-only zero as well
+// (sail's legalize_mstateen1-3), and sstateen1-3 trap below M for good.
+constexpr unsigned MSTATEEN0 = 0x30c;
+constexpr unsigned MSTATEEN3 = 0x30f;
+constexpr u64 STATEEN_SE = 1ull << 63;
+constexpr u64 MSTATEEN0_ENVCFG = 1ull << 62;
+constexpr u64 MSTATEEN0_WRITABLE = STATEEN_SE | MSTATEEN0_ENVCFG;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -901,6 +916,7 @@ private:
     void implement(const CsrEntry &entry);
     u64 readImpl(unsigned addr, bool withSeipLine);
     u64 sViewMask(unsigned addr) const;
+    bool stateenAllows(unsigned addr) const;
 
 public:
     u64 regs[CSR_REGS];
