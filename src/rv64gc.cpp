@@ -564,9 +564,9 @@ Csrs::Csrs() {
     // low until software arms it, whenever STCE is turned on.
     implement({~0ull, ~0ull, ~0ull, STIMECMP});
     // Supervisor Protection and Translation
-    // ASID is hardwired to 0 (ASIDLEN=0): there is no TLB for an ASID to tag,
-    // so only MODE and PPN are writable.
-    implement({0, 0xF0000FFFFFFFFFFFull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
+    // MODE, all 16 ASID bits and PPN: every bit is writable, and legalizeSatp
+    // turns away the modes there are none of.
+    implement({0, ~0ull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
 
     // Machine Information Registers
     // Nothing here has an ID to report, and there is no configuration
@@ -616,8 +616,16 @@ Csrs::Csrs() {
     implement({0, MSTATEEN0_WRITABLE, ~0ull, MSTATEEN0});
     for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr)
         implement({0, 0, ~0ull, static_cast<u16>(addr)});
-    // No PMP entries (sail.json's pmp.count is 0), so no pmpcfg or pmpaddr:
-    // the spec lets a hart with none leave them all unimplemented.
+    // Machine Memory Protection: 16 entries, so pmpcfg0 and pmpcfg2 and
+    // pmpaddr0-15; the CSRs of entries 16-63 do not exist, as in sail with
+    // pmp.count 16. Reset clears every entry's A and L (the spec's one
+    // requirement), which leaves S and U no memory at all until M-mode
+    // grants some. Locks and the reserved R=0 W=1 are write() and
+    // legalizePmpcfg's.
+    implement({0, ~0ull, ~0ull, PMPCFG0});
+    implement({0, ~0ull, ~0ull, PMPCFG2});
+    for (unsigned i = 0; i < PMP_ENTRIES; ++i)
+        implement({0, PMPADDR_MASK, ~0ull, static_cast<u16>(PMPADDR0 + i)});
     // Debug/Trace Registers
     implement({0, 0, ~0ull, TSELECT});
     implement({0, 0, ~0ull, TDATA1});
@@ -666,6 +674,7 @@ void Csrs::reset() {
     privilege = PRIV_M;
     hpmWritten = 0;
     updateHpmCounting();
+    updatePmp();
 }
 
 u64 Csrs::read(unsigned addr) {
@@ -827,6 +836,11 @@ void Csrs::write(unsigned addr, u64 value) {
     // so a WARL field whose illegal values reject the whole write can return
     // `old` unchanged. The write mask still applies to whatever it returns.
     if (entry.legalize) value = entry.legalize(old, value);
+    const bool pmp = addr == PMPCFG0 || addr == PMPCFG2
+                  || (addr >= PMPADDR0 && addr < PMPADDR0 + PMP_ENTRIES);
+    if (addr == PMPCFG0 || addr == PMPCFG2) value = legalizePmpcfg(old, value);
+    if (addr >= PMPADDR0 && addr < PMPADDR0 + PMP_ENTRIES && pmpaddrLocked(addr - PMPADDR0))
+        value = old;
     // A shifted entry names a field sitting inside the register it aliases, so
     // the value and the mask both move into place before the merge and the
     // bits on either side of the field keep what the register already held.
@@ -841,6 +855,7 @@ void Csrs::write(unsigned addr, u64 value) {
         hpmWritten |= 1u << (addr - MHPMCOUNTER3 + 3);
     if ((addr >= MHPMEVENT3 && addr <= MHPMEVENT31) || addr == MCOUNTINHIBIT)
         updateHpmCounting();
+    if (pmp) updatePmp();
     if (stipLatch && !(regs[MENVCFG] & MENVCFG_STCE)) {
         regs[MIP] = (regs[MIP] & ~MIP_STIP) | (stipNow ? MIP_STIP : 0);
     }
@@ -929,6 +944,92 @@ u64 Csrs::cyclesUntilOverflow(u64 priv) const {
     return until;
 }
 
+// Each entry's byte on its own: a locked one keeps what it holds whatever is
+// written, and reserved bits 6:5 read zero. R=0 W=1 is reserved, and is
+// written as no permission at all, as sail does (Spike drops W alone): of
+// the legal values, the one that grants least.
+u64 Csrs::legalizePmpcfg(u64 old, u64 written) const {
+    u64 value = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const u8 before = static_cast<u8>(old >> (8 * i));
+        u8 cfg = static_cast<u8>(written >> (8 * i)) & PMP_CFG_WRITABLE;
+        if (before & PMP_L) cfg = before;
+        else if ((cfg & PMP_W) && !(cfg & PMP_R)) cfg &= ~(PMP_R | PMP_W | PMP_X);
+        value |= static_cast<u64>(cfg) << (8 * i);
+    }
+    return value;
+}
+
+// A locked entry's address is locked with it, and so is the address below a
+// locked TOR entry, which is that entry's base.
+bool Csrs::pmpaddrLocked(unsigned entry) const {
+    if (pmpCfg(entry) & PMP_L) return true;
+    if (entry + 1 >= PMP_ENTRIES) return false;
+    const u8 next = pmpCfg(entry + 1);
+    return (next & PMP_L) && ((next & PMP_A_MASK) >> PMP_A_SHIFT) == PMP_A_TOR;
+}
+
+void Csrs::updatePmp() {
+    pmpRuleCount = 0;
+    pmpBindsM = false;
+    for (unsigned i = 0; i < PMP_ENTRIES; ++i) {
+        const u8 cfg = pmpCfg(i);
+        const u64 addr = regs[PMPADDR0 + i];
+        u64 lo, hi;
+        switch ((cfg & PMP_A_MASK) >> PMP_A_SHIFT) {
+        case PMP_A_TOR:
+            // Entry 0's base is address 0; every other's is the pmpaddr below
+            // it, whatever that entry's own mode.
+            lo = i == 0 ? 0 : regs[PMPADDR0 + i - 1] << PMP_SHIFT;
+            hi = addr << PMP_SHIFT;
+            break;
+        case PMP_A_NA4:
+            lo = addr << PMP_SHIFT;
+            hi = lo + 4;
+            break;
+        case PMP_A_NAPOT: {
+            // The trailing ones give the size: n of them, 2^(n+3) bytes.
+            // All 54 bits set is the whole of the 56-bit physical space and
+            // then some, which the u64 still holds.
+            const unsigned ones = std::countr_one(addr);
+            lo = (addr & ~((2ull << ones) - 1)) << PMP_SHIFT;
+            hi = lo + (1ull << (ones + 3));
+            break;
+        }
+        default:
+            continue;
+        }
+        if (lo >= hi) continue;
+        pmpRules[pmpRuleCount++] = {lo, hi, static_cast<u8>(cfg & (PMP_R | PMP_W | PMP_X)),
+                                    static_cast<bool>(cfg & PMP_L)};
+        if (cfg & PMP_L) pmpBindsM = true;
+    }
+    pmpChanged = true;
+}
+
+bool Csrs::pmpGrants(u64 addr, u64 len, u8 need, u64 priv) const {
+    const u64 last = addr + len - 1;
+    for (unsigned i = 0; i < pmpRuleCount; ++i) {
+        const PmpRule &rule = pmpRules[i];
+        if (last < rule.lo || addr >= rule.hi) continue;
+        // An access only partly inside the entry it first touches fails,
+        // whatever the entry allows.
+        if (addr < rule.lo || last >= rule.hi) return false;
+        return (priv == PRIV_M && !rule.locked) || (rule.perm & need);
+    }
+    return priv == PRIV_M;
+}
+
+u8 Csrs::pmpPagePerms(u64 page) const {
+    const u64 last = page + PGSIZE - 1;
+    for (unsigned i = 0; i < pmpRuleCount; ++i) {
+        const PmpRule &rule = pmpRules[i];
+        if (last < rule.lo || page >= rule.hi) continue;
+        return (page >= rule.lo && last < rule.hi) ? rule.perm : 0;
+    }
+    return 0;
+}
+
 u64 Csrs::scountovf() const {
     u64 value = 0;
     for (unsigned n = 3; n <= 31; ++n)
@@ -964,7 +1065,6 @@ void Hart::reset(u64 entry) {
     reserveSize = 0;
 
     flushTlb();
-    tlbSatp = 0;
 
     // The reset cleared the mip bits devices drive; let them drive them again.
     memory.scheduleAllDevices();
@@ -1925,6 +2025,15 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT5_SC:
+            // An SC is checked as the store it would be -- translation, PMP
+            // and PMAs -- before its reservation is, so one that would fault
+            // faults even without a reservation to fail on, as in sail. The
+            // misaligned cases are already out (above).
+            if (instr.funct3() == FUNCT3_AMO_32 || instr.funct3() == FUNCT3_AMO_64) {
+                const u64 size = instr.funct3() == FUNCT3_AMO_32 ? 4 : 8;
+                if (!memory.mapped(translate(rs1, Access::Store, size), size))
+                    throw Exception(EXCEPTION_STORE_ACCESS, rs1);
+            }
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
                 if (reserveValid && reserveSize == 4 && (reserveAddr & ~7ull) == (rs1 & ~7ull)) {
@@ -2210,9 +2319,11 @@ u64 Hart::execute() {
                             || (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 20) & 1) == 1)) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
-                    // Whatever address and ASID it names, flushing everything
-                    // is always a correct (if blunt) way to honor it.
-                    flushTlb();
+                    // rs1 = x0 means every address and rs2 = x0 every
+                    // ASID; ASID bits above ASIDLEN are ignored.
+                    fenceTlb(instr.rs1() ? std::optional<u64>(regs[instr.rs1()]) : std::nullopt,
+                             instr.rs2() ? std::optional<u64>(regs[instr.rs2()] & SATP_ASID_MASK)
+                                         : std::nullopt);
                     break;
                 case FUNCT7_SFENCE_W_INVAL_IR:
                     // rs2 picks SFENCE.W.INVAL (0) or SFENCE.INVAL.IR (1);
@@ -2719,6 +2830,52 @@ void Hart::flushTlb() {
     for (auto &entry : dtlb) entry.vpn = ~0ull;
 }
 
+void Hart::fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid) {
+    if (!vaddr && !asid) {
+        flushTlb();
+        return;
+    }
+    const auto fence = [&](TlbEntry &entry) {
+        if (entry.vpn == ~0ull) return;
+        if (asid && ((entry.pte & PTE_G)
+                     || ((entry.satp >> SATP_ASID_SHIFT) & SATP_ASID_MASK) != *asid))
+            return;
+        // A superpage's leaf, or a NAPOT one, maps every 4 KiB page cached
+        // from it, so fencing any address in it drops them all.
+        const u64 level = (entry.pte >> TLB_LEVEL_SHIFT) & 3;
+        const unsigned span = (entry.pte & PTE_N) ? 4 : VPN_BITS * level;
+        if (vaddr && ((entry.vpn ^ (*vaddr >> PAGE_SHIFT)) >> span) != 0) return;
+        entry.vpn = ~0ull;
+    };
+    for (auto &entry : itlb) fence(entry);
+    for (auto &entry : dtlb) fence(entry);
+}
+
+static u8 pmpNeed(Access type) {
+    // An AMO reads through its store's type, and needs W for it, which
+    // implies R: pmpcfg never holds W without R.
+    return type == Access::Fetch ? PMP_X : type == Access::Load ? PMP_R : PMP_W;
+}
+
+void Hart::pmpCheck(u64 paddr, u64 vaddr, u64 len, Access type, u64 priv) const {
+    const u8 need = pmpNeed(type);
+    if (std::has_single_bit(len) && !(paddr & (len - 1))) {
+        if (!csrs.pmpGrants(paddr, len, need, priv)) throwAccessFault(type, vaddr);
+        return;
+    }
+    if (paddr + len < paddr) throwAccessFault(type, vaddr);
+    // A misaligned access is checked as the aligned pieces sail splits it
+    // into, each on its own and lowest first. Those are never wider than the
+    // access's alignment, which is below 8, so none crosses a 4-byte grain
+    // and checking grain by grain is the same; the piece that fails begins
+    // where its grain does, or at the access itself.
+    for (u64 at = paddr, end = paddr + len; at < end;) {
+        const u64 next = std::min((at | 3) + 1, end);
+        if (!csrs.pmpGrants(at, next - at, need, priv)) throwAccessFault(type, vaddr + (at - paddr));
+        at = next;
+    }
+}
+
 // Whether a leaf PTE allows the access: every check walk() makes once it has
 // found a leaf, short of the ones a cached entry has already passed (its PPN
 // is aligned and A is set, or it would not have been filled).
@@ -2759,20 +2916,23 @@ u64 Hart::maskAddress(u64 vaddr) const {
     return vaddr & ((1ull << keep) - 1);
 }
 
-u64 Hart::translate(u64 vaddr, Access type) {
+u64 Hart::translate(u64 vaddr, Access type, u64 len) {
     // MPRV redirects load/store (never fetch) through MPP's privilege.
     u64 priv = csrs.privilege;
     u64 mstatus = csrs.regs[MSTATUS];
     if (type != Access::Fetch && (mstatus & MSTATUS_MPRV))
         priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
 
-    u64 satp = csrs.regs[SATP];
-    if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
+    const u64 satp = csrs.regs[SATP];
+    if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39) {
+        // M-mode is bound only by locked entries, and needs no look without.
+        if (priv != PRIV_M || csrs.pmpBindsM) pmpCheck(vaddr, vaddr, len, type, priv);
         return vaddr;
+    }
 
-    if (satp != tlbSatp) {
+    if (csrs.pmpChanged) [[unlikely]] {
         flushTlb();
-        tlbSatp = satp;
+        csrs.pmpChanged = false;
     }
     // A non-canonical vaddr never matches: entries are only filled from
     // canonical ones, and the tag keeps every upper bit.
@@ -2782,9 +2942,16 @@ u64 Hart::translate(u64 vaddr, Access type) {
     // leaf reserved again at once, fence or not, as in sail, which caches
     // nothing.
     const bool pbmte = csrs.regs[MENVCFG] & MENVCFG_PBMTE;
-    if (entry.vpn == (vaddr >> PAGE_SHIFT) && tlbPermits(entry.pte, type, priv, mstatus)
+    if (entry.vpn == (vaddr >> PAGE_SHIFT) && (entry.satp == satp || (entry.pte & PTE_G))
+            && tlbPermits(entry.pte, type, priv, mstatus)
             && (pbmte || !(entry.pte & PTE_PBMT_MASK))) {
-        return (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+        const u64 phys = (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+        // A page PMP does not wholly grant (split between entries, or not
+        // granted at all) is checked access by access, which raises the
+        // fault if there is one.
+        if (!(entry.pte & (static_cast<u64>(pmpNeed(type)) << TLB_PMP_SHIFT))) [[unlikely]]
+            pmpCheck(phys, vaddr, len, type, priv);
+        return phys;
     }
 
     if (sext<39>(vaddr) != static_cast<i64>(vaddr)) {
@@ -2792,17 +2959,24 @@ u64 Hart::translate(u64 vaddr, Access type) {
     }
 
     u64 root = (satp & SATP_PPN_MASK) << PAGE_SHIFT;
+    // G on a pointer makes everything below it global too.
+    u64 global = 0;
     for (int i = LEVELS - 1; i >= 0; --i) {
         u64 vpn = (vaddr >> (VPN_BITS * i + PAGE_SHIFT)) & VPN_MASK;
+        const u64 pteAddr = root + vpn * PTESIZE;
+        // PMP checks the walk's reads as S-mode loads, whoever made the
+        // access, and a refusal is the access's own access fault.
+        if (!csrs.pmpGrants(pteAddr, PTESIZE, PMP_R, PRIV_S)) throwAccessFault(type, vaddr);
         u64 pte;
         try {
-            pte = memory.read(root + vpn * PTESIZE, PTESIZE, type);
+            pte = memory.read(pteAddr, PTESIZE, type);
         } catch (const Exception &e) {
             // A fault reading a PTE reports the access that started the walk:
             // the cause it raised stands, the address it named does not.
             throw Exception(e.code, vaddr);
         }
 
+        global |= pte & PTE_G;
         bool readable = pte & PTE_R;
         bool writable = pte & PTE_W;
         // Write-without-read is a reserved encoding, so it faults rather than
@@ -2884,8 +3058,14 @@ u64 Hart::translate(u64 vaddr, Access type) {
         }
 
         const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
-        entry = {vaddr >> PAGE_SHIFT, page, pte};
-        return (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+        const u8 perms = csrs.pmpPagePerms(page << PAGE_SHIFT);
+        entry = {vaddr >> PAGE_SHIFT, page,
+                 pte | global | (static_cast<u64>(perms) << TLB_PMP_SHIFT)
+                     | (static_cast<u64>(i) << TLB_LEVEL_SHIFT),
+                 satp};
+        const u64 phys = (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+        if (!(perms & pmpNeed(type))) pmpCheck(phys, vaddr, len, type, priv);
+        return phys;
     }
 
     throwPageFault(type, vaddr);
@@ -2906,9 +3086,10 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         // A fault on the translated physical access still names the vaddr
-        // that caused it, same as a fault during the page-table walk itself.
+        // that caused it; translate's own already do.
+        const u64 phys = translate(vaddr, type, len);
         try {
-            return memory.read(translate(vaddr, type), len, type);
+            return memory.read(phys, len, type);
         } catch (const Exception &e) {
             throw Exception(e.code, vaddr);
         }
@@ -2917,13 +3098,15 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
     // load crosses page boundaries
     u64 lowLen = PGSIZE - offset;
     u64 low, high;
+    const u64 lowPhys = translate(vaddr, type, lowLen);
     try {
-        low = memory.read(translate(vaddr, type), lowLen, type);
+        low = memory.read(lowPhys, lowLen, type);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr);
     }
+    const u64 highPhys = translate(vaddr + lowLen, type, len - lowLen);
     try {
-        high = memory.read(translate(vaddr + lowLen, type), len - lowLen, type);
+        high = memory.read(highPhys, len - lowLen, type);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr + lowLen);
     }
@@ -2944,8 +3127,9 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
     if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, true);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
+        const u64 phys = translate(vaddr, Access::Store, len);
         try {
-            memory.write(translate(vaddr, Access::Store), len, value, Access::Store);
+            memory.write(phys, len, value, Access::Store);
         } catch (const Exception &e) {
             throw Exception(e.code, vaddr);
         }
@@ -2956,17 +3140,8 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
     // either is written, so a page fault on the second leaves no half-store
     // behind in the first.
     u64 lowLen = PGSIZE - offset;
-    u64 lowPhys, highPhys;
-    try {
-        lowPhys = translate(vaddr, Access::Store);
-    } catch (const Exception &e) {
-        throw Exception(e.code, vaddr);
-    }
-    try {
-        highPhys = translate(vaddr + lowLen, Access::Store);
-    } catch (const Exception &e) {
-        throw Exception(e.code, vaddr + lowLen);
-    }
+    const u64 lowPhys = translate(vaddr, Access::Store, lowLen);
+    const u64 highPhys = translate(vaddr + lowLen, Access::Store, len - lowLen);
     try {
         memory.write(lowPhys, lowLen, value, Access::Store);
     } catch (const Exception &e) {
@@ -2998,7 +3173,7 @@ void Hart::cacheBlockManage(u64 vaddr) {
     // store's, at rs1 rather than the block's base, as sail does.
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
     try {
-        if (!memory.mapped(translate(block, Access::Load), CACHE_BLOCK_SIZE))
+        if (!memory.mapped(translate(block, Access::Load, CACHE_BLOCK_SIZE), CACHE_BLOCK_SIZE))
             throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
     } catch (const Exception &e) {
         u64 code = e.code;
@@ -3018,7 +3193,7 @@ void Hart::cacheBlockZero(u64 vaddr) {
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
     if (!watchpoints.empty()) [[unlikely]] checkWatch(block, CACHE_BLOCK_SIZE, true);
     try {
-        const u64 phys = translate(block, Access::Store);
+        const u64 phys = translate(block, Access::Store, CACHE_BLOCK_SIZE);
         if (!memory.inRam(phys, CACHE_BLOCK_SIZE))
             throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
         // A doubleword can straddle two abutting regions, which takes it a
@@ -3114,7 +3289,20 @@ u32 Hart::fetchInstr(u64 vaddr) {
     // after it belong to the next instruction, and must not reach decode or
     // mtval.
     if ((vaddr & (PGSIZE - 1)) <= PGSIZE - 4) {
-        const u64 phys = translate(vaddr, Access::Fetch);
+        // PMP is checked as for a fetch of the halves: the half after a
+        // compressed instruction may be one it must not touch. Checking the
+        // word answers for both halves at once, except when PMP refuses its
+        // second half alone -- only possible at 2 mod 4, where the halves
+        // sit in two 4-byte PMP grains -- and then whether the instruction
+        // needs that half is the halfword path's to find out. Every other
+        // fault translate raises names vaddr, and is the fetch's.
+        u64 phys;
+        try {
+            phys = translate(vaddr, Access::Fetch, 4);
+        } catch (const Exception &e) {
+            if (e.val != vaddr + 2) throw;
+            goto halves;
+        }
         if (const MemRegion *region = memory.findRegion(phys, 4)) {
             const u32 raw = static_cast<u32>(region->read(phys, 4, Access::Fetch));
             return (raw & 3) == 3 ? raw : (raw & 0xffff);
@@ -3123,10 +3311,11 @@ u32 Hart::fetchInstr(u64 vaddr) {
         // at all): the halfword path decides what that means.
     }
 
+halves:
     const auto half = [&](u64 addr) -> u32 {
         try {
             return static_cast<u32>(
-                memory.read(translate(addr, Access::Fetch), 2, Access::Fetch));
+                memory.read(translate(addr, Access::Fetch, 2), 2, Access::Fetch));
         } catch (const Exception &e) {
             // translate reports the PTE it stumbled on and Memory the physical
             // address, but a fetch fault names the virtual address of the half

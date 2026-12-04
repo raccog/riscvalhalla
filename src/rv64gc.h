@@ -377,9 +377,12 @@ constexpr u64 PRIV_M = 0b11;
 constexpr u64 SATP_MODE_SHIFT = 60;
 constexpr u64 SATP_MODE_BARE = 0;
 constexpr u64 SATP_MODE_SV39 = 8;
-// satp.PPN is bits 43:0. ASID (59:44) is hardwired to 0, so it never
-// contributes to the root page table's address.
+// satp.PPN is bits 43:0 and ASID 59:44, all 16 of its bits writable
+// (ASIDLEN 16, the most Sv39 allows): Linux takes up its ASID allocator only
+// when there are more ASIDs than harts to hand them to.
 constexpr u64 SATP_PPN_MASK = 0xfffffffffffull;
+constexpr unsigned SATP_ASID_SHIFT = 44;
+constexpr u64 SATP_ASID_MASK = 0xffff;
 
 // Floating Point CSRs
 constexpr unsigned FFLAGS = 0x001;
@@ -409,6 +412,30 @@ constexpr unsigned SIP = 0x144;
 constexpr unsigned STIMECMP = 0x14d;
 // Supervisor Protection and Translation
 constexpr unsigned SATP = 0x180;
+
+// Machine Memory Protection. 16 entries, as Spike and the RVA23 sail config
+// have (OpenSBI probes for however many there are), at G = 0: every region
+// is a multiple of 4 bytes and NA4 is selectable. On RV64 only the even pmpcfg exist, each holding
+// eight entries' configuration bytes, so 16 entries need pmpcfg0 and 2.
+constexpr unsigned PMPCFG0 = 0x3a0;
+constexpr unsigned PMPCFG2 = 0x3a2;
+constexpr unsigned PMPADDR0 = 0x3b0;
+constexpr unsigned PMP_ENTRIES = 16;
+// pmpaddr holds bits 55:2 of a 56-bit physical address.
+constexpr u64 PMPADDR_MASK = (1ull << 54) - 1;
+constexpr unsigned PMP_SHIFT = 2;
+// One entry's configuration byte. Bits 6:5 are reserved and read zero.
+constexpr u8 PMP_R = 1u << 0;
+constexpr u8 PMP_W = 1u << 1;
+constexpr u8 PMP_X = 1u << 2;
+constexpr unsigned PMP_A_SHIFT = 3;
+constexpr u8 PMP_A_MASK = 3u << PMP_A_SHIFT;
+constexpr u8 PMP_L = 1u << 7;
+constexpr u8 PMP_CFG_WRITABLE = PMP_L | PMP_A_MASK | PMP_X | PMP_W | PMP_R;
+constexpr u8 PMP_A_OFF = 0;
+constexpr u8 PMP_A_TOR = 1;
+constexpr u8 PMP_A_NA4 = 2;
+constexpr u8 PMP_A_NAPOT = 3;
 
 // Machine Information Registers
 constexpr unsigned MVENDORID = 0xf11;
@@ -1013,6 +1040,36 @@ public:
     // scountovf as the current mode reads it.
     u64 scountovf() const;
 
+    // PMP, decoded from pmpcfg/pmpaddr on every write to them: the active
+    // entries in priority order as byte ranges [lo, hi), an entry that can
+    // match nothing (OFF, or a TOR whose top is not above its base) left out.
+    struct PmpRule {
+        u64 lo;
+        u64 hi;
+        u8 perm;  // PMP_R | PMP_W | PMP_X
+        bool locked;
+    };
+    std::array<PmpRule, PMP_ENTRIES> pmpRules{};
+    unsigned pmpRuleCount = 0;
+    // Whether any active entry is locked. Only a locked entry binds M-mode,
+    // so without one M's accesses need no check at all.
+    bool pmpBindsM = false;
+    // Set by every PMP write (and reset); the hart's TLB caches PMP's verdict
+    // on each page, and drops it all when this is set.
+    bool pmpChanged = true;
+    // Whether PMP lets a `priv`-mode access needing `need` (PMP_R/W/X) touch
+    // [addr, addr + len). The first entry that matches any byte decides, and
+    // it must match every byte; matching none allows M alone.
+    bool pmpGrants(u64 addr, u64 len, u8 need, u64 priv) const;
+    // What S and U may do anywhere in the 4 KiB page at `page`, as PMP_R/W/X:
+    // the permissions of the entry covering all of it, or 0 when none does
+    // (the page is split between entries, or touched by none) and each access
+    // has to be checked on its own.
+    u8 pmpPagePerms(u64 page) const;
+    u8 pmpCfg(unsigned entry) const {
+        return static_cast<u8>(regs[PMPCFG0 + 2 * (entry / 8)] >> (8 * (entry % 8)));
+    }
+
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);
     bool isImplemented(unsigned addr) const { return implemented.test(addr); }
@@ -1053,6 +1110,11 @@ private:
     // written value is what the next read sees, not written-plus-one.
     u32 hpmWritten = 0;
     void updateHpmCounting();
+    void updatePmp();
+    // The WARL rules of a pmpcfg write, entry by entry, and whether a
+    // pmpaddr write is locked out.
+    u64 legalizePmpcfg(u64 old, u64 written) const;
+    bool pmpaddrLocked(unsigned entry) const;
     // Adds n to every counter in `mask` not inhibited in mode `priv`, setting
     // OF and LCOFIP on a wrap.
     void countHpm(u32 mask, u64 priv, u64 n);
@@ -1121,9 +1183,11 @@ struct Hart {
     Instr decode();
     u64 execute();
 
-    // Virtual to physical for one access, through the TLB below when it can
-    // and the Sv39 walk when it cannot.
-    u64 translate(u64 vaddr, Access type);
+    // Virtual to physical for the `len` bytes of one access, through the TLB
+    // below when it can and the Sv39 walk when it cannot, and PMP-checked:
+    // every fault an access can take short of the PMAs is raised here, named
+    // by virtual address.
+    u64 translate(u64 vaddr, Access type, u64 len = 1);
 
     // A direct-mapped software TLB per access kind, so code and data pages
     // do not evict each other. An entry caches a leaf's translation (at 4 KiB
@@ -1133,18 +1197,39 @@ struct Hart {
     // a walk that succeeded fills an entry, so A is always set; a hit whose
     // check fails goes back to the walk, which raises the fault (or finds the
     // PTE changed in memory and refills). The spec lets translations go stale
-    // until SFENCE.VMA, which flushes everything, as does any change of satp
-    // -- there is no ASID to tag entries with.
+    // until SFENCE.VMA. Entries are tagged with the whole satp they were
+    // filled under (MODE, ASID and root), so switching satp needs no flush
+    // and switching back finds them again, unless another address space's
+    // page took the slot meanwhile; a global one (G anywhere on its
+    // walk) matches under any satp. Each also carries PMP's verdict on its
+    // page for S and U, so a hit needs no PMP check either; any PMP write
+    // drops them all.
     struct TlbEntry {
         u64 vpn = ~0ull;  // vaddr >> 12, or ~0 when empty (no vaddr shifts to it)
         u64 ppn = 0;      // physical address >> 12
-        u64 pte = 0;      // the leaf PTE, for its permission bits
+        u64 pte = 0;      // the leaf PTE, and in its reserved bits the below
+        u64 satp = 0;     // the satp it was filled under
     };
+    // A cached PTE's bits 60:54 are reserved, so zero in any leaf that got
+    // this far, and hold the rest of what an entry needs, keeping it 32
+    // bytes: Csrs::pmpPagePerms of the page at TLB_PMP_SHIFT, and the leaf's
+    // level at TLB_LEVEL_SHIFT (with N, how much a fence must take). G is
+    // set if any PTE on the walk had it.
+    static constexpr unsigned TLB_PMP_SHIFT = 54;
+    static constexpr unsigned TLB_LEVEL_SHIFT = 57;
     static constexpr usize TLB_ENTRIES = 256;
     std::array<TlbEntry, TLB_ENTRIES> itlb{};
     std::array<TlbEntry, TLB_ENTRIES> dtlb{};
-    u64 tlbSatp = 0;  // the satp the entries were filled under
     void flushTlb();
+    // SFENCE.VMA (and SINVAL.VMA): the entries for one virtual address, or
+    // all of them, and for one ASID, or all. Naming an ASID spares global
+    // entries; naming an address drops every entry its leaf covers.
+    void fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid);
+    // Throws `type`'s access fault unless PMP lets a `priv`-mode access touch
+    // [paddr, paddr + len), naming `vaddr` -- or, for a misaligned access, the
+    // first piece of it that fails, as an access split into aligned pieces
+    // reports it.
+    void pmpCheck(u64 paddr, u64 vaddr, u64 len, Access type, u64 priv) const;
 
     // Ssnpm's pointer masking of an explicit data access's effective address
     // (never a fetch or a page-table read). load, store and the CBO.* apply

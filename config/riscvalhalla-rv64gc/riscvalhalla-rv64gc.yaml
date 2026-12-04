@@ -99,7 +99,7 @@ params:
   SXLEN: [64]
   S_MODE_ENDIANNESS: little
   MUTABLE_MISA_S: false
-  ASID_WIDTH: 0
+  ASID_WIDTH: 16
   SATP_MODE_BARE: true
   STVEC_MODES: [0, 1]
   STVEC_BASE_ALIGNMENT_VECTORED: 4
@@ -242,7 +242,12 @@ params:
       true,
       true,
     ]
-  NUM_PMP_ENTRIES: 0
+  NUM_PMP_ENTRIES: 16
+  PMP_GRANULARITY: 2
+  NUM_USABLE_PMP_ENTRIES: 16
+  PMP_NA4_SUPPORTED: true
+  PMP_NAPOT_SUPPORTED: true
+  PMP_TOR_SUPPORTED: true
   HPM_COUNTER_EN:
     [
       false,

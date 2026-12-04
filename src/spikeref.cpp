@@ -99,7 +99,8 @@ SpikeRef::SpikeRef(const std::string &isa, const std::string &logPath, unsigned 
     m.isa = isa;
     m.cfg.isa = m.isa.c_str();
     m.cfg.priv = "MSU";
-    m.cfg.pmpregions = 0;
+    m.cfg.pmpregions = 16;
+    m.cfg.pmpgranularity = 4;
     m.cfg.cache_blocksz = cacheBlock;
     m.cfg.trigger_count = 0;
     // The commit log is how Spike says what a step wrote, so it is always
@@ -109,9 +110,8 @@ SpikeRef::SpikeRef(const std::string &isa, const std::string &logPath, unsigned 
     m.proc = std::make_unique<processor_t>(m.cfg.isa, m.cfg.priv, &m.cfg, &m, 0, false,
                                            m.log, std::cerr);
     m.harts[0] = m.proc.get();
-    // Sv39 and Bare only, and no ASID bits: the hart's ASIDLEN is 0.
+    // Sv39 and Bare only, with the hart's 16 ASID bits.
     m.proc->set_max_vaddr_bits(39);
-    m.proc->set_impl(IMPL_MMU_ASID, false);
     m.proc->set_impl(IMPL_MMU_VMID, false);
     m.proc->reset();
     m.proc->enable_log_commits();

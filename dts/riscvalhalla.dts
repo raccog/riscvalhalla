@@ -48,6 +48,11 @@
             riscv,cbom-block-size = <64>;
             riscv,cbop-block-size = <64>;
             riscv,cboz-block-size = <64>;
+            // PMP, in the properties Spike's own trees carry: 16 entries at
+            // 4-byte granularity. OpenSBI finds both by probing the CSRs
+            // and Linux never looks, so these only say what is there.
+            riscv,pmpregions = <16>;
+            riscv,pmpgranularity = <4>;
 
             // Both forms, as QEMU does: older kernels and OpenSBI read the
             // string, newer kernels prefer the list. The string orders

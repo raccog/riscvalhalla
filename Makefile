@@ -28,7 +28,7 @@ all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/simulate riscv-tests riscv-arch-test
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/plic
@@ -49,6 +49,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/zfa
 	./obj_dir/zfhmin
 	./obj_dir/legality
+	./obj_dir/pmp
 	./obj_dir/gdbstub
 	./obj_dir/simulate
 
@@ -231,7 +232,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole -- which is what made Svinval a no-op here until now.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,Zihpm,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz,Smstateen,Ssstateen
+ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,Zihpm,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz,Smstateen,Ssstateen,PMPS,PMPSm,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,SvPMP,SvPMPZicbo
 
 .PHONY: riscv-arch-test
 riscv-arch-test:

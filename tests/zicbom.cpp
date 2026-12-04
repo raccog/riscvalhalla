@@ -7,6 +7,7 @@
 // device being touched.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 
@@ -79,6 +80,7 @@ static u64 run(u32 op, u64 priv, u64 menvcfg, u64 senvcfg, u64 mstatus = 0) {
     Hart hart;
     hart.memory.addRegion(RAM, 0x10000);
     hart.reset(RAM);
+    openPmp(hart);
     hart.memory.write(RAM, 4, cbo(op), Access::Store);
     hart.regs[A0] = DATA + 0x13;
     hart.csrs.regs[MTVEC] = TRAP_VECTOR;
@@ -138,6 +140,7 @@ static std::shared_ptr<Counter> setUp(Hart &hart, u64 flags) {
     auto device = std::make_shared<Counter>();
     hart.memory.addDevice(DEVICE, 0x1000, device);
     hart.reset(RAM);
+    openPmp(hart);
     poke(hart, ROOT + 1 * 8, table(L1));
     poke(hart, L1 + 0 * 8, table(L0));
     poke(hart, L0 + 1 * 8, leaf(DATA, flags));

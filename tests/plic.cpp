@@ -4,6 +4,7 @@
 
 #include "plic.h"
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 #include <cstring>
@@ -165,6 +166,7 @@ static std::shared_ptr<Plic> makeHart(Hart &hart) {
     auto plic = std::make_shared<Plic>();
     hart.memory.addDevice(PLIC_BASE, PLIC_SIZE, plic);
     hart.reset(RAM_BASE);
+    openPmp(hart);
     hart.store(PLIC_BASE + priorityReg(4), 4, 1);
     return plic;
 }

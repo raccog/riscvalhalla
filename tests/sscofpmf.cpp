@@ -5,6 +5,7 @@
 // Sscofpmf tests yet, and sail counts no events, so nothing else covers this.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 #include <cstring>
@@ -58,6 +59,7 @@ static void makeHart(Hart &hart) {
     for (u64 i = 0; i < RAM_SIZE; i += 4) std::memcpy(&ram.data[i], &NOP, 4);
     hart.memory.addRegion(ram);
     hart.reset(RAM_BASE);
+    openPmp(hart);
     hart.csrs.regs[MTVEC] = TRAP_VECTOR;
     hart.csrs.regs[STVEC] = TRAP_VECTOR;
 }

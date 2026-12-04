@@ -122,11 +122,55 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   in one place. Only a successful walk fills, so cached entries have A set
   and a store to a clean page still faults. A hit on an NC or IO entry also
   re-reads `menvcfg.PBMTE`, so clearing it needs no fence
-  (`tests/svpbmt.cpp`). Any change of `satp` and every
-  SFENCE.VMA/SINVAL.VMA flush it all (ASIDLEN is 0). `fetchInstr` translates
-  once and reads 4 bytes when the instruction cannot straddle a page, handing
-  a compressed instruction back as its 16 bits; otherwise it takes the
-  halfword path. `tests/tlb.cpp` checks what must and must not need a fence.
+  (`tests/svpbmt.cpp`). satp's ASID is 16 bits, all writable (Linux's
+  ASID allocator takes them up), and entries are tagged with the whole satp
+  they were filled under, so a satp switch flushes nothing: an entry matches
+  only under its own satp, or any if it is global (G anywhere on its walk).
+  SFENCE.VMA/SINVAL.VMA drop what rs1 and rs2 name (`Hart::fenceTlb`): an
+  ASID spares global entries, and an address takes every 4 KiB entry cached
+  from the superpage or NAPOT leaf that maps it. An entry is 32 bytes: its
+  PMP verdict and leaf level ride in the cached PTE's reserved bits 60:54.
+  `fetchInstr` translates once and reads 4 bytes when the instruction cannot
+  straddle a page, handing a compressed instruction back as its 16 bits;
+  otherwise it takes the halfword path. `tests/tlb.cpp` checks what must and
+  must not need a fence, ASIDs included.
+- PMP: 16 entries at G = 0 (4-byte grain, NA4 selectable), so `pmpcfg0`,
+  `pmpcfg2` and `pmpaddr0-15`; the CSRs of entries 16-63 do not exist, as in
+  sail with `pmp.count` 16. Reset clears every A and L, the spec's one rule,
+  which leaves S and U no memory until M grants some (riscv-tests, the arch
+  tests' boot and OpenSBI all do; hand-written unit tests call
+  `tests/pmp_open.h`). `Csrs::write` applies the locks (a locked entry's
+  cfg and address, and the address below a locked TOR entry) and
+  `legalizePmpcfg` the WARL rules: bits 6:5 read zero and the reserved R=0
+  W=1 becomes no permission at all, as sail does (Spike drops W alone, which
+  `tolerated()` allows). Each write re-decodes the entries into byte ranges
+  (`Csrs::pmpRules`, priority order, OFF and empty TOR left out), and
+  `pmpGrants` is the check: the first entry touching any byte decides and
+  must cover all of them, and no match allows M alone. `translate` takes
+  the access's length and makes every check: M skips it unless an entry is
+  locked (`pmpBindsM`); the walk's PTE reads are S-mode loads, refused as the
+  access's own access fault; a TLB entry caches `pmpPagePerms`, what PMP
+  grants S and U over the whole page (0 when the page is split or ungranted,
+  and then each access is checked), and any PMP write drops the TLB. A
+  misaligned access is checked as the aligned pieces sail splits it into,
+  the failing piece naming the fault, and a store is checked whole before
+  any byte is written. A fetch is checked half by half: the fast path checks
+  the word, and if PMP refuses its second half alone (2 mod 4, two grains)
+  the halfword path decides whether the instruction needed it. AMOs need W
+  (W implies R), CBO.ZERO is a store and the other CBOs a load's check
+  reported as a store's. An SC is checked as its store (translation, PMP,
+  PMAs) before its reservation, so one that would fault faults even when it
+  would have failed, as sail does. `tests/pmp.cpp` covers the CSR rules,
+  matching, priority, locks, the walk, the TLB's cache and fetch halves;
+  the arch groups are `PMPS`, `PMPSm`, `PMPU`, `PMPF`, `PMPZaamo`,
+  `PMPZalrsc`, `PMPZca`, `PMPZicbo`, `SvPMP` and `SvPMPZicbo`, whose DUT
+  yaml needs `NUM_PMP_ENTRIES`, `PMP_GRANULARITY` (log2 bytes, 2) and the
+  rest beside them. The device tree states the count and grain in Spike's
+  `riscv,pmpregions`/`riscv,pmpgranularity`, though OpenSBI probes both
+  (its banner: `PMP Count : 16`, `Granularity : 2 bits`, `Address Bits:
+  54`). On a Linux boot OpenSBI's last entry grants S everything, so pages
+  cache a full grant and PMP costs nothing measurable (66-67 MIPS release,
+  as before).
 - `Memory::findRegion` checks the last region hit before searching, and
   `MemRegion` copies guest values with fixed-size `memcpy`s (a
   variable-length one is a library call); both assume a little-endian host,
@@ -435,7 +479,7 @@ code, each with its reason, rather than stopping:
 
 - `Cosim::start` aligns Spike to the hart at reset (pc, registers, every
   CSR both have, since reset values are the implementation's) and removes
-  from Spike's CSR map every CSR the hart lacks (PMP with zero regions,
+  from Spike's CSR map every CSR the hart lacks (PMP entries 16-63,
   tinfo, tdata3, the contexts, dcsr/dpc/dscratch, mseccfg), so Spike traps
   on them as the hart does. OpenSBI probes several.
 - `tolerated()` lists WARL bits the two choose differently (stateen bits
@@ -449,15 +493,19 @@ code, each with its reason, rather than stopping:
   and SC to an address other than its LR's (Spike's reservation set is the
   64-byte block under Za64rs, the hart's the LR's bytes). After one, Spike
   is set to the hart's state, memory the SC touched included.
-- Spike is given Sv39 only and no ASID bits (`set_max_vaddr_bits(39)`,
-  `IMPL_MMU_ASID` off), matching the hart; so `sv39_satp_access_test`
-  fails the same way under both and does not diverge.
+- Spike is given Sv39 only (`set_max_vaddr_bits(39)`) with its 16 ASID
+  bits, and 16 PMP regions at 4-byte granularity, matching the hart. Spike
+  resets PMP entry 0 to grant everything, which the hart does not; `start`
+  hands Spike the hart's (cleared) values.
 
 Run on everything here on 2026-12-04: all 933 tests run in lockstep with no
 divergence (the 39 non-passing tests fail the same way under Spike's
 checking), and a Linux boot to the shell, `fpu` and `poweroff` matched
 throughout. Bugs it found then: `Csrs::debugRead` raised FS for every CSR,
-so gdb (and the checker) read mstatus/sstatus as FS Dirty without SD.
+so gdb (and the checker) read mstatus/sstatus as FS Dirty without SD. Again
+with PMP and 16-bit ASIDs: all 1026 tests, and a boot through `fpu` and
+`poweroff` with OpenSBI's PMP regions and Linux's ASID allocator in use,
+with no divergence.
 
 When a mismatch report names a CSR or instruction that is a deliberate
 choice (sail's), add it to `tolerated()` or `resyncable()` with the reason;
@@ -627,7 +675,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
@@ -638,15 +686,13 @@ plain storage for an absent extension swallows the illegal-instruction trap
 sail takes and software probes for (OpenSBI decides what a hart has partly by
 which CSRs trap). `stimecmp` before Sstc, the `*stateen` before Smstateen, and the `*iselect`/
 `*ireg`, Smrnmi, `seed`, `mseccfg`, `srmcfg`, Ssctr, `mtinst`/
-`mtval2` and PMP CSRs were all once held that way, and are gone. The
-deliberate exceptions:
+`mtval2` and (before PMP was enforced) the PMP CSRs were all once held that
+way, and are gone. The deliberate exception:
 
 - `tselect`, `tdata1` and `tdata2` exist (Sdtrig is not claimed):
   riscv-tests' `rv64mi-p-breakpoint` reads `tselect` and fails if it traps.
   `tdata1` reads zero (no trigger), so OpenSBI lists `sdtrig` in its banner
   but finds no triggers to offer.
-- No PMP entries (`pmp.count` 0 in `sail.json`), so `rv64mi-p-pmpaddr`,
-  which assumes PMP, is a known failure alongside the `satp.ASID` one.
 
 ## Git
 

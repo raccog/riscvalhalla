@@ -5,6 +5,7 @@
 // needed), and a device window is refused without the device being written.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 
@@ -84,6 +85,7 @@ static u64 run(u64 priv, u64 menvcfg, u64 senvcfg, u64 mstatus = 0) {
     Hart hart;
     hart.memory.addRegion(RAM, 0x10000);
     hart.reset(RAM);
+    openPmp(hart);
     fill(hart);
     hart.memory.write(RAM, 4, CBO_ZERO, Access::Store);
     hart.regs[A0] = DATA + 0x80 + 0x13;
@@ -122,6 +124,7 @@ static std::shared_ptr<Counter> setUp(Hart &hart, u64 flags) {
     auto device = std::make_shared<Counter>();
     hart.memory.addDevice(DEVICE, 0x1000, device);
     hart.reset(RAM);
+    openPmp(hart);
     hart.memory.write(ROOT + 1 * 8, 8, table(L1), Access::Store);
     hart.memory.write(L1 + 0 * 8, 8, table(L0), Access::Store);
     hart.memory.write(L0 + 1 * 8, 8, leaf(DATA, flags), Access::Store);
@@ -212,6 +215,7 @@ static void spansRegions() {
     hart.memory.addRegion(BASE, 0x23);
     hart.memory.addRegion(BASE + 0x23, 0x1000 - 0x23);
     hart.reset(BASE);
+    openPmp(hart);
     for (u64 i = 0; i < 0x80; ++i) hart.memory.write(BASE + i, 1, 0xff, Access::Store);
     CHECK(zero(hart, BASE + 0x3f) == ~0ull);
     for (u64 i = 0; i < 0x80; ++i)

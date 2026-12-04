@@ -7,6 +7,7 @@
 // TLB entry, and N combined with Svpbmt.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 
@@ -50,6 +51,7 @@ static void poke(Hart &hart, u64 addr, u64 value) {
 static void setUp(Hart &hart) {
     hart.memory.addRegion(RAM, 0x400000);
     hart.reset(RAM);
+    openPmp(hart);
     poke(hart, ROOT + 1 * 8, table(L1));
     poke(hart, ROOT + 2 * 8, ppnBits(RAM >> 12) | RWX);
     poke(hart, L1 + 0 * 8, table(L0));

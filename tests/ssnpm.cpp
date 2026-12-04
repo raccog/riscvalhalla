@@ -7,6 +7,7 @@
 // page-crossing accesses all go through it.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 
@@ -63,6 +64,7 @@ static u64 fault(F f, u64 *val = nullptr) {
 static void setUp(Hart &hart, u64 priv, u64 senvcfg, bool sv39) {
     hart.memory.addRegion(RAM, 0x10000);
     hart.reset(RAM);
+    openPmp(hart);
     poke(hart, ROOT + ((VLOW >> 30) & 0x1ff) * 8, gigaLeaf(RAM));
     poke(hart, ROOT + ((VHIGH >> 30) & 0x1ff) * 8, gigaLeaf(RAM));
     poke(hart, DATA, 0x5eed);

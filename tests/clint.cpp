@@ -5,6 +5,7 @@
 
 #include "clint.h"
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 #include <memory>
@@ -40,6 +41,7 @@ static std::shared_ptr<Clint> makeHart(Hart &hart, u64 mieBits) {
     auto clint = std::make_shared<Clint>();
     hart.memory.addDevice(CLINT_BASE, CLINT_SIZE, clint);
     hart.reset(RAM_BASE);
+    openPmp(hart);
     hart.csrs.regs[MTVEC] = TRAP_VECTOR;
     hart.csrs.regs[MIE] = mieBits;
     hart.csrs.regs[MSTATUS] |= MSTATUS_MIE;

@@ -5,6 +5,7 @@
 // effect at once, fence or not, as it does in sail, which caches nothing.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 
@@ -44,6 +45,7 @@ static void poke(Hart &hart, u64 addr, u64 value) {
 static void setUp(Hart &hart, u64 type, bool pbmte) {
     hart.memory.addRegion(RAM, 0x400000);
     hart.reset(RAM);
+    openPmp(hart);
     poke(hart, ROOT + 1 * 8, table(L1));
     poke(hart, ROOT + 2 * 8, leaf(RAM, pbmt(type)));
     poke(hart, L1 + 0 * 8, table(L0));

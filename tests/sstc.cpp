@@ -6,6 +6,7 @@
 
 #include "clint.h"
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 #include <cstring>
@@ -57,6 +58,7 @@ static std::shared_ptr<Clint> makeHart(Hart &hart) {
     auto clint = std::make_shared<Clint>();
     hart.memory.addDevice(CLINT_BASE, CLINT_SIZE, clint);
     hart.reset(RAM_BASE);
+    openPmp(hart);
     hart.csrs.regs[MTVEC] = TRAP_VECTOR;
     hart.csrs.regs[STVEC] = TRAP_VECTOR;
     // mtimecmp resets to 0, which would leave MTIP up; nothing here wants it.
@@ -211,6 +213,7 @@ static void noTimeSource() {
     for (u64 i = 0; i < RAM_SIZE; i += 4) std::memcpy(&ram.data[i], &NOP, 4);
     hart.memory.addRegion(ram);
     hart.reset(RAM_BASE);
+    openPmp(hart);
     Csrs &csrs = hart.csrs;
     csrs.write(MENVCFG, MENVCFG_STCE);
     csrs.write(STIMECMP, csrs.read(TIME) + 2);

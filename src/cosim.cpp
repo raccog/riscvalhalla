@@ -44,6 +44,9 @@ bool isIdentity(unsigned addr) {
 // - mstatus.FS: the hart marks the FP state Dirty only when fflags changes
 //   (sail's Fflags_Dirty_Precise), Spike on every instruction that could
 //   change it. Tolerated only that way round: Spike Dirty, the hart not Off.
+// - pmpcfg's reserved R=0 W=1: the hart, as sail, writes the entry with no
+//   permission at all, Spike drops W alone and keeps X. Tolerated in an
+//   entry the hart holds with none of R, W and X and Spike without R or W.
 struct KnownWarl {
     unsigned addr;
     u64 bits;
@@ -68,6 +71,15 @@ constexpr u64 FS_BITS = MSTATUS_FS_MASK << MSTATUS_FS_SHIFT;
 u64 tolerated(unsigned addr, u64 d, u64 r) {
     for (const KnownWarl &k : KNOWN_WARL)
         if (k.addr == addr) return k.bits;
+    if (addr == PMPCFG0 || addr == PMPCFG2) {
+        u64 bits = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const u64 dc = d >> (8 * i), rc = r >> (8 * i);
+            if (!(dc & (PMP_R | PMP_W | PMP_X)) && !(rc & (PMP_R | PMP_W)))
+                bits |= static_cast<u64>(PMP_X) << (8 * i);
+        }
+        return bits;
+    }
     if (addr == MSTATUS || addr == SSTATUS) {
         const u64 dfs = (d >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
         const u64 rfs = (r >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
@@ -98,7 +110,7 @@ bool resyncable(const Commit &c) {
 // The CSRs `tolerated` may let differ.
 constexpr unsigned ALIGNED_CSRS[] = {
     MSTATEEN0, MSTATEEN0 + 1, MSTATEEN0 + 2, MSTATEEN0 + 3, SSTATEEN0,
-    MEDELEG, MTVEC, STVEC, MISA, TDATA2, MSTATUS,
+    MEDELEG, MTVEC, STVEC, MISA, TDATA2, MSTATUS, PMPCFG0, PMPCFG2,
 };
 
 // Compared after every step whatever it did: a trap writes most of these

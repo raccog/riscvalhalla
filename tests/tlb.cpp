@@ -6,6 +6,7 @@
 // path did.
 
 #include "rv64gc.h"
+#include "pmp_open.h"
 
 #include <cstdio>
 #include <cstring>
@@ -56,6 +57,7 @@ static void pteAt(Hart &hart, u64 l0, u64 vaddr, u64 pte) {
 static void setUp(Hart &hart) {
     hart.memory.addRegion(RAM, 0x10000);
     hart.reset(VCODE);
+    openPmp(hart);
     poke(hart, ROOT + 1 * 8, table(L1));
     poke(hart, L1 + 0 * 8, table(L0));
     pteAt(hart, L0, VCODE, leaf(CODE, PTE_R | PTE_X));
@@ -128,7 +130,9 @@ static void flushes() {
     hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
     CHECK(hart.load(VDATA, 8) == 0x1111);
 
-    // A new satp takes effect at once: entries filled under the old one go.
+    // A new satp takes effect at once: entries filled under the old one are
+    // tagged with it, so they no longer match (and match again once it is
+    // back).
     hart.csrs.regs[SATP] = satpFor(ROOT2);
     CHECK(hart.load(VDATA, 8) == 0x2222);
     hart.csrs.regs[SATP] = satpFor(ROOT);
@@ -150,6 +154,77 @@ static void flushes() {
     // An unmapped page faults however often it is tried.
     CHECK(fault([&] { hart.load(VNONE, 8); }) == EXCEPTION_LOAD_PAGE);
     CHECK(fault([&] { hart.load(VNONE, 8); }) == EXCEPTION_LOAD_PAGE);
+}
+
+static u64 satpAsid(u64 root, u64 asid) { return satpFor(root) | (asid << SATP_ASID_SHIFT); }
+
+static u32 sfenceVma(u32 rs1, u32 rs2) {
+    return (FUNCT7_SFENCE_VMA << 25) | (rs2 << 20) | (rs1 << 15) | 0x73;
+}
+
+// ASIDs: satp holds all 16 bits, entries are kept per address space across
+// satp switches, and SFENCE.VMA drops only what its rs1 and rs2 name. The
+// stale reads below are what the spec allows until a fence, pinned so a
+// fence that drops too little shows up.
+static void asids() {
+    {
+        Csrs csrs;
+        csrs.reset();
+        csrs.write(SATP, satpAsid(ROOT, 0xffff));
+        CHECK(csrs.read(SATP) == satpAsid(ROOT, 0xffff));
+    }
+    Hart hart;
+    setUp(hart);
+    hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
+    hart.csrs.regs[SATP] = satpAsid(ROOT, 1);
+    CHECK(hart.load(VDATA, 8) == 0x1111);
+    // Rewrite ASID 1's PTE: its entry outlives a switch away and back. (The
+    // TLB is direct-mapped, so ASID 2 touching VDATA would take the slot.)
+    pteAt(hart, L0, VDATA, leaf(OTHER, PTE_R | PTE_W | PTE_U | PTE_D));
+    hart.csrs.regs[SATP] = satpAsid(ROOT2, 2);
+    CHECK(fault([&] { hart.load(VNONE, 8); }) == EXCEPTION_LOAD_PAGE);
+    hart.csrs.regs[SATP] = satpAsid(ROOT, 1);
+    CHECK(hart.load(VDATA, 8) == 0x1111);
+    // A fence for ASID 2 leaves it; one for ASID 1 (as an instruction:
+    // rs1 = x0, rs2 = a0) drops it.
+    hart.fenceTlb(std::nullopt, 2);
+    CHECK(hart.load(VDATA, 8) == 0x1111);
+    hart.memory.write(CODE, 4, sfenceVma(0, 10), Access::Store);
+    hart.regs[10] = 0x10001;  // bits above ASIDLEN are ignored
+    hart.pc = VCODE;
+    hart.step();
+    CHECK(!hart.trapped);
+    CHECK(hart.load(VDATA, 8) == 0x2222);
+
+    // A global page survives an ASID's fence and is seen under every ASID,
+    // but an address fence takes it.
+    pteAt(hart, L0, VDATA, leaf(DATA, PTE_R | PTE_W | PTE_U | PTE_D | PTE_G));
+    hart.flushTlb();
+    CHECK(hart.load(VDATA, 8) == 0x1111);
+    pteAt(hart, L0, VDATA, leaf(OTHER, PTE_R | PTE_W | PTE_U | PTE_D | PTE_G));
+    hart.fenceTlb(std::nullopt, 1);
+    hart.csrs.regs[SATP] = satpAsid(ROOT2, 3);  // whose own map says OTHER
+    CHECK(hart.load(VDATA, 8) == 0x1111);
+    hart.fenceTlb(VDATA + 0x123, std::nullopt);
+    CHECK(hart.load(VDATA, 8) == 0x2222);
+}
+
+// An address fence drops every 4 KiB entry cached from the superpage (or
+// NAPOT) leaf that maps the address, not just the one for that page.
+static void fenceCoversSuperpages() {
+    Hart hart;
+    setUp(hart);
+    // VPN2 = 2: a megapage at 0x80200000 onto RAM's first 2 MiB.
+    constexpr u64 VMEGA = 0x80000000;
+    poke(hart, ROOT + 2 * 8, table(L1B));
+    poke(hart, L1B, leaf(RAM, PTE_R | PTE_W | PTE_D));
+    CHECK(hart.load(VMEGA + DATA - RAM, 8) == 0x1111);
+    CHECK(hart.load(VMEGA + OTHER - RAM, 8) == 0x2222);
+    poke(hart, L1B, leaf(RAM + 0x200000, PTE_R | PTE_W | PTE_D));
+    hart.fenceTlb(VMEGA + DATA - RAM, std::nullopt);
+    // Both pages walk again, and find the leaf's new (unbacked) frame.
+    CHECK(fault([&] { hart.load(VMEGA + OTHER - RAM, 8); }) == EXCEPTION_LOAD_ACCESS);
+    CHECK(fault([&] { hart.load(VMEGA + DATA - RAM, 8); }) == EXCEPTION_LOAD_ACCESS);
 }
 
 static void fetchFastPath() {
@@ -247,6 +322,8 @@ int main() {
     splitStoreIsAllOrNothing();
     permissionsAreLive();
     flushes();
+    asids();
+    fenceCoversSuperpages();
     fetchFastPath();
     prefetchesNeverFault();
     if (failures) {
