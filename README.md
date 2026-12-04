@@ -53,7 +53,7 @@ instruction, for a debugger on `localhost:PORT`:
 and in another terminal (any riscv64 gdb: `brew install riscv64-elf-gdb`,
 or `gdb-multiarch`):
 
-    riscv64-elf-gdb -ex 'target remote :1234'       # add vmlinux for symbols
+    riscv64-elf-gdb boot/vmlinux -ex 'target remote :1234' -ex 'break start_kernel'
 
 Registers (x, f, the pc, every CSR the hart has, and `$priv` for the
 privilege mode) read and write; memory goes through the page tables the
@@ -68,16 +68,17 @@ guest run on; `kill` ends the machine. LLDB works too:
 ## Booting Linux
 
 `linux/build.sh` builds a kernel with a tiny shell as `/init` and copies it
-to `boot/Image`:
+to `boot/Image`, with its ELF beside it as `boot/vmlinux` for a debugger:
 
-    linux/build.sh
+    linux/build.sh                 # DEBUG_INFO=1 adds DWARF to vmlinux
     make boot KERNEL=boot/Image
 
-It needs a Linux host with a riscv64 cross compiler (on macOS, an OrbStack
-or Docker container with this repository mounted); the script's header
-lists the packages. The hart has no FPU, so the kernel is built with
-`CONFIG_FPU=n` and `/init` with no C library. Type `help` at the prompt,
-and `poweroff` to stop the machine.
+On Linux it needs a riscv64 cross compiler (the script's header lists the
+packages). On macOS it runs itself in Docker (OrbStack or Docker Desktop):
+it builds an Ubuntu image with the tools once, and keeps the kernel tree in
+a Docker volume, `riscvalhalla-linux`, since a kernel tree cannot live on
+a case-insensitive filesystem. `/init` is built with no C library. Type
+`help` at the prompt, and `poweroff` to stop the machine.
 
 ## Testing
 

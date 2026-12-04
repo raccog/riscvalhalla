@@ -4,14 +4,25 @@
 #
 #   linux/build.sh                          # fetch linux-$LINUX_VERSION from kernel.org
 #   KERNEL_SRC=~/src/linux linux/build.sh   # or build a tree you already have
+#   DEBUG_INFO=1 linux/build.sh             # DWARF in vmlinux, for gdb
 #   make boot KERNEL=boot/Image
 #
-# Kernel builds need a Linux host; on macOS, run this in an OrbStack or Docker
-# Linux container with the repository mounted. It needs a riscv64 Linux cross
-# compiler and the kernel's usual build dependencies -- on Debian/Ubuntu:
+# It also leaves the kernel's ELF beside the Image, as boot/vmlinux, for a
+# debugger's symbols (machine --gdb).
+#
+# Kernel builds need a Linux host. On macOS the script runs itself in a
+# Docker container (OrbStack's or Docker Desktop's), in an Ubuntu 24.04 image
+# it builds once with what is listed below. The kernel tree and build live
+# in a Docker volume, riscvalhalla-linux, not in this checkout: macOS's
+# case-insensitive filesystem cannot hold a kernel tree, which has files
+# whose names differ only in case. Only boot/Image and boot/vmlinux come
+# back. KERNEL_SRC is not supported there.
+#
+# On Linux it needs a riscv64 Linux cross compiler and the kernel's usual
+# build dependencies -- on Debian/Ubuntu:
 #
 #   apt install gcc-riscv64-linux-gnu make flex bison bc libssl-dev \
-#               libelf-dev cpio xz-utils curl
+#               libelf-dev cpio xz-utils curl rsync
 #
 # Any riscv64 GCC works for both the kernel and /init: the kernel picks its
 # own -march, and /init is built -nostdlib, so no toolchain library is linked.
@@ -23,11 +34,35 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
+
+if [ "$(uname -s)" = Darwin ]; then
+    if [ -n "${KERNEL_SRC:-}" ]; then
+        echo "build.sh: KERNEL_SRC is not supported on macOS (see the header)" >&2
+        exit 1
+    fi
+    command -v docker > /dev/null || {
+        echo "build.sh: on macOS this needs docker (OrbStack or Docker Desktop)" >&2
+        exit 1
+    }
+    image=riscvalhalla-linux-build
+    echo ">> preparing the $image container image"
+    docker build -q -t "$image" - > /dev/null <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        --no-install-recommends gcc-riscv64-linux-gnu gcc libc6-dev make \
+        flex bison bc libssl-dev libelf-dev cpio xz-utils curl \
+        ca-certificates python3 rsync && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+    exec docker run --rm -v riscvalhalla-linux:/work -v "$repo":/repo \
+        -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e CROSS_COMPILE \
+        "$image" bash /repo/linux/build.sh
+fi
+
 work=${WORK:-$repo/obj_dir/linux}
 cross=${CROSS_COMPILE:-riscv64-linux-gnu-}
 version=${LINUX_VERSION:-6.8.12}
 src=${KERNEL_SRC:-}
-jobs=${JOBS:-$(nproc)}
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
 mkdir -p "$work" "$repo/boot"
 
@@ -61,12 +96,22 @@ kmake() {
     make -C "$src" O="$work/build" ARCH=riscv CROSS_COMPILE="$cross" "$@"
 }
 mkdir -p "$work/build"
-kmake -s KCONFIG_ALLCONFIG="$here/riscvalhalla.config" allnoconfig
+allconfig=$here/riscvalhalla.config
+if [ -n "${DEBUG_INFO:-}" ]; then
+    # DWARF goes only into vmlinux: the Image is stripped either way.
+    allconfig=$work/riscvalhalla-debug.config
+    { cat "$here/riscvalhalla.config"
+      echo "CONFIG_DEBUG_KERNEL=y"
+      echo "CONFIG_DEBUG_INFO_DWARF5=y"; } > "$allconfig"
+fi
+kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
 "$src/scripts/config" --file "$work/build/.config" \
     --set-str INITRAMFS_SOURCE "$work/initramfs.list"
 kmake -s olddefconfig
-for option in "CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" \
-              "CONFIG_SERIAL_8250_CONSOLE=y" "CONFIG_BLK_DEV_INITRD=y"; do
+required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
+          "CONFIG_BLK_DEV_INITRD=y")
+if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
+for option in "${required[@]}"; do
     grep -qx "$option" "$work/build/.config" || {
         echo "build.sh: $option did not survive configuration" >&2
         exit 1
@@ -100,4 +145,5 @@ if [ "$size" -ge $((0x2000000)) ]; then
     exit 1
 fi
 cp "$image" "$repo/boot/Image"
-echo ">> boot/Image ($size bytes). Boot it with: make boot KERNEL=boot/Image"
+cp "$work/build/vmlinux" "$repo/boot/vmlinux"
+echo ">> boot/Image ($size bytes) and boot/vmlinux. Boot it with: make boot KERNEL=boot/Image"

@@ -17,7 +17,7 @@ make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
 make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release build
-linux/build.sh             # build boot/Image: Linux + linux/init.c (Linux host only)
+linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
 ```
 
@@ -312,9 +312,15 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   values and frm modes across a couple of hundred `sched_yield`s each, which
   fails if the kernel does not keep FP state per process. `build.sh` does all of it
   out of tree (`O=`), from a kernel tree you give it (`KERNEL_SRC`) or one it
-  fetches from kernel.org, and copies the Image to `boot/Image`. It needs a
-  Linux host with a riscv64 cross compiler (an OrbStack container on macOS);
-  it was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
+  fetches from kernel.org, and copies the Image to `boot/Image` and the ELF
+  to `boot/vmlinux` (`DEBUG_INFO=1` adds `CONFIG_DEBUG_KERNEL` and DWARF 5,
+  which change the Image little). It needs a Linux host with a riscv64
+  cross compiler. On macOS it re-runs itself with `docker run` in an
+  Ubuntu 24.04 image it builds (`riscvalhalla-linux-build`), with the
+  checkout at `/repo` and the work directory in the `riscvalhalla-linux`
+  volume: macOS's case-insensitive filesystem cannot hold a kernel tree, so
+  only the two outputs land in the checkout, and source paths in vmlinux's
+  DWARF are `/work/linux-<version>/...`. It was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
   24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
   20-40M steps, and `poweroff` ends the run with status 0. With F, D and
   `CONFIG_FPU`, a full lp64d userland (BusyBox on a distribution libc) can
