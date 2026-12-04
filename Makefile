@@ -6,6 +6,7 @@ TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
 TOOL_OBJS := $(TOOL_SRC:%.cpp=obj_dir/%.o)
 
 RISCV_PREFIX ?= riscv64-elf-
+H_TESTS := obj_dir/h/hypervisor.elf
 
 # override, so flags given on the command line (CXXFLAGS=-O2) are added to
 # these rather than replacing them.
@@ -28,7 +29,7 @@ all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/plic
@@ -53,6 +54,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/hypervisor
 	./obj_dir/gdbstub
 	./obj_dir/simulate
+	for t in $(H_TESTS); do ./obj_dir/simulate $$t || exit 1; done
 
 # Options go through SIM_ARGS, since make claims anything starting with a dash
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
@@ -183,8 +185,9 @@ obj_dir/cosim/machine: $(COSIM_OBJS) obj_dir/cosim/tools/machine.o
 cosim: obj_dir/cosim/simulate obj_dir/cosim/machine
 
 # Both ISA suites with every step checked against Spike.
-cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test
+cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
+	for t in $(H_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
 
 # The platform's device tree (dts/riscvalhalla.dts).
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
@@ -214,6 +217,14 @@ clean:
 
 lint:
 	@echo "No RTL yet - nothing to lint."
+
+# Directed tests of the H extension (tests/h), which neither suite has:
+# bare-metal programs that report through tohost as a riscv-test does.
+# (H_TESTS is set at the top, where the targets that need it can see it.)
+obj_dir/h/%.elf: tests/h/%.S riscv-tests/env/p/link.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc -march=rv64gc_h -mabi=lp64 -nostdlib -nostartfiles \
+		-Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld -o $@ $<
 
 .PHONY: riscv-tests
 riscv-tests:
