@@ -718,13 +718,13 @@
       "supported": false
     },
     "Zvbb": {
-      "supported": false
+      "supported": true
     },
     "Zvbc": {
       "supported": false
     },
     "Zvkb": {
-      "supported": false
+      "supported": true
     },
     "Zvkg": {
       "supported": false

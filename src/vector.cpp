@@ -412,9 +412,13 @@ void Hart::executeVectorInt(const Instr &instr) {
     // The second operand, element i's: vs1's, x[rs1]'s or the immediate's
     // low SEW bits. The immediate is sign-extended except where it is a
     // count or an index (shifts, slides, gathers), where it is uimm5.
+    // vror.vi takes a sixth bit from funct6's lowest.
     const bool uimm = vi && (f6 == 0b100101 || (f6 >= 0b101000 && f6 <= 0b101111)
-                             || f6 == 0b001100 || f6 == 0b001110 || f6 == 0b001111);
-    const u64 scalar = vi ? (uimm ? u64(vs1) : static_cast<u64>(sext(vs1, 5))) : regs[vs1];
+                             || f6 == 0b001100 || f6 == 0b001110 || f6 == 0b001111
+                             || f6 == 0b110101);
+    const bool ror6 = vi && (f6 >> 1) == 0b01010;
+    const u64 scalar = ror6 ? (u64(f6 & 1) << 5 | vs1)
+                     : vi ? (uimm ? u64(vs1) : static_cast<u64>(sext(vs1, 5))) : regs[vs1];
     const auto op1 = [&](u64 i) { return vv ? get(vs1, i, bytes) : trunc(scalar, sew); };
 
     // The checks of sail's illegal_normal and its relatives. A nonzero
@@ -426,13 +430,14 @@ void Hart::executeVectorInt(const Instr &instr) {
     // EEW 1: one register, two EEWs.
     const auto requireSrc = [&](unsigned reg) { if (masked && reg == 0) throw illegal(); };
     const auto requireAligned = [&](unsigned reg, int emul) { if (!alignedGroup(reg, emul)) throw illegal(); };
-    const auto checkSingle = [&] {
+    // `unary`: vs1 picks the operation and is no register.
+    const auto checkSingle = [&](bool unary = false) {
         requireStartZero();
         requireDest();
         requireAligned(vd, lmul);
         requireAligned(vs2, lmul);
         requireSrc(vs2);
-        if (vv) {
+        if (vv && !unary) {
             requireAligned(vs1, lmul);
             requireSrc(vs1);
         }
@@ -459,6 +464,44 @@ void Hart::executeVectorInt(const Instr &instr) {
             checkSingle();
             each([&](u64 i) { return get(vs2, i, bytes) - op1(i); });
             return;
+        case 0b000001:  // vandn (Zvkb): vs2 & ~(vs1 or x[rs1])
+            if (vi) throw illegal();
+            checkSingle();
+            each([&](u64 i) { return get(vs2, i, bytes) & ~op1(i); });
+            return;
+        case 0b010100: case 0b010101: {
+            // vror, and vrol (010101) but for .vi, where 010101 is vror
+            // with the immediate's sixth bit set (Zvkb). The amount takes
+            // log2(SEW) bits.
+            checkSingle();
+            const bool left = f6 & 1 && !vi;
+            each([&](u64 i) {
+                const u64 a = get(vs2, i, bytes);
+                unsigned sh = op1(i) & (sew - 1);
+                if (left && sh) sh = sew - sh;
+                return sh ? (a >> sh) | (a << (sew - sh)) : a;
+            });
+            return;
+        }
+        case 0b110101: {
+            // vwsll (Zvbb): vs2 zero-extended to 2*SEW and shifted left by
+            // the amount's low log2(2*SEW) bits; .vi's immediate is uimm5.
+            if (sew > 32 || !validEmul(lmul + 1)) throw illegal();
+            requireStartZero();
+            requireDest();
+            requireAligned(vd, lmul + 1);
+            requireSrc(vs2);
+            if (!validRegOverlap(vs2, vd, lmul, lmul + 1)) throw illegal();
+            if (vv) {
+                requireSrc(vs1);
+                if (!validRegOverlap(vs1, vd, lmul, lmul + 1)) throw illegal();
+            }
+            const unsigned wide = 2 * sew;
+            for (u64 i = vstart; i < vl; ++i)
+                if (active(i))
+                    setVelt(vd, i, 2 * bytes, trunc(get(vs2, i, bytes) << (op1(i) & (wide - 1)), wide));
+            return;
+        }
         case 0b000011:  // vrsub
             if (vv) throw illegal();
             checkSingle();
@@ -795,8 +838,32 @@ void Hart::executeVectorInt(const Instr &instr) {
         requireStartZero();
         if (vl > 0) setVelt(vd, 0, bytes, trunc(scalar, sew));
         return;
-    case F6_VXUNARY0: {  // vzext.vf2/4/8, vsext.vf2/4/8
+    case F6_VXUNARY0: {  // vzext.vf2/4/8, vsext.vf2/4/8, and Zvbb's unary ops
         if (!vv) throw illegal();
+        if (vs1 >= 0b01000) {
+            // vbrev8 vrev8 (Zvkb), vbrev vclz vctz vcpop.v (Zvbb), element
+            // by element at SEW.
+            if (vs1 == 0b01011 || vs1 > 0b01110) throw illegal();
+            checkSingle(true);
+            const auto brev8 = [](u64 v) {
+                v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
+                v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
+                return ((v >> 4) & 0x0f0f0f0f0f0f0f0full) | ((v & 0x0f0f0f0f0f0f0f0full) << 4);
+            };
+            const auto rev8 = [&](u64 v) { return __builtin_bswap64(v) >> (64 - sew); };
+            each([&](u64 i) -> u64 {
+                const u64 a = get(vs2, i, bytes);
+                switch (vs1) {
+                case 0b01000: return brev8(a);
+                case 0b01001: return rev8(a);
+                case 0b01010: return rev8(brev8(a));
+                case 0b01100: return a ? __builtin_clzll(a) - (64 - sew) : sew;
+                case 0b01101: return a ? __builtin_ctzll(a) : sew;
+                default: return __builtin_popcountll(a);
+                }
+            });
+            return;
+        }
         unsigned factorPow;
         switch (vs1) {
         case 0b00110: case 0b00111: factorPow = 1; break;

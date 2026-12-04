@@ -89,7 +89,8 @@ constexpr const char *ARCH_UNPRIV_GROUPS[] = {"I", "M", "Zicsr", "Zmmul",
     "Zicntr", "Zifencei", "Zalrsc", "Zaamo", "Zba", "Zbb", "Zbs", "Zicond",
     "Zicbom", "Zicbop", "Zicboz", "Zimop", "Zihintntl", "Zihintpause", "Zihpm", "Zca", "Zcb", "ZcbM",
     "ZcbZba", "ZcbZbb", "Zcmop", "F", "D", "Zcd", "ZfaF", "ZfaD", "Zfhmin", "ZfhminD",
-    "Vls8", "Vls16", "Vls32", "Vls64", "Vx8", "Vx16", "Vx32", "Vx64"};
+    "Vls8", "Vls16", "Vls32", "Vls64", "Vx8", "Vx16", "Vx32", "Vx64",
+    "Zvbb8", "Zvbb16", "Zvbb32", "Zvbb64", "Zvkb8", "Zvkb16", "Zvkb32", "Zvkb64"};
 
 constexpr const char *ARCH_PRIV_GROUPS[] = {"Sv", "Svbare", "Svade", "Svinval",
     "Svpbmt", "Svnapot", "ExceptionsSv", "Za64rs", "Ssccptr", "Sstvala", "Sstvecd", "Ssu64xl", "Sscounterenw",
