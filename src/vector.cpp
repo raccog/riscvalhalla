@@ -11,6 +11,7 @@
 
 #include "rv64gc.h"
 
+#include <bit>
 #include <cstring>
 
 namespace {
@@ -695,8 +696,9 @@ void Hart::executeVectorInt(const Instr &instr) {
             if (!vv) throw illegal();
             if (sew > 32) throw illegal();
             requireStartZero();
-            requireAligned(vs2, lmul);
             requireSrc(vs2);
+            requireSrc(vs1);
+            if (!validSrcOverlap(vs2, sew, lmul, vs1, 2 * sew, 0)) throw illegal();
             if (vl == 0) return;
             u64 acc = get(vs1, 0, bytes * 2);
             for (u64 i = 0; i < vl; ++i)
@@ -722,6 +724,7 @@ void Hart::executeVectorInt(const Instr &instr) {
         requireStartZero();
         requireAligned(vs2, lmul);
         requireSrc(vs2);
+        requireSrc(vs1);
         if (vl == 0) return;
         u64 acc = get(vs1, 0, bytes);
         for (u64 i = 0; i < vl; ++i) {
@@ -990,6 +993,490 @@ void Hart::executeVectorInt(const Instr &instr) {
     }
 }
 
+namespace {
+
+// The vector estimate instructions' 7-bit tables, indexed by the
+// significand's top bits (and, for the square root, the exponent's lowest).
+constexpr u8 RSQRT7_TABLE[128] = {
+    52, 51, 50, 48, 47, 46, 44, 43, 42, 41, 40, 39, 38, 36, 35, 34,
+    33, 32, 31, 30, 30, 29, 28, 27, 26, 25, 24, 23, 23, 22, 21, 20,
+    19, 19, 18, 17, 16, 16, 15, 14, 14, 13, 12, 12, 11, 10, 10, 9,
+    9, 8, 7, 7, 6, 6, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
+    127, 125, 123, 121, 119, 118, 116, 114, 113, 111, 109, 108, 106, 105, 103, 102,
+    100, 99, 97, 96, 95, 93, 92, 91, 90, 88, 87, 86, 85, 84, 83, 82,
+    80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70, 70, 69, 68, 67, 66,
+    65, 64, 63, 63, 62, 61, 60, 59, 59, 58, 57, 56, 56, 55, 54, 53,
+};
+constexpr u8 RECIP7_TABLE[128] = {
+    127, 125, 123, 121, 119, 117, 116, 114, 112, 110, 109, 107, 105, 104, 102, 100,
+    99, 97, 96, 94, 93, 91, 90, 88, 87, 85, 84, 83, 81, 80, 79, 77,
+    76, 75, 74, 72, 71, 70, 69, 68, 66, 65, 64, 63, 62, 61, 60, 59,
+    58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43,
+    42, 41, 40, 40, 39, 38, 37, 36, 35, 35, 34, 33, 32, 31, 31, 30,
+    29, 28, 28, 27, 26, 25, 25, 24, 23, 23, 22, 21, 21, 20, 19, 19,
+    18, 17, 17, 16, 15, 15, 14, 14, 13, 12, 12, 11, 11, 10, 9, 9,
+    8, 8, 7, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
+};
+
+// One format's field widths, for the estimates.
+struct FpLayout {
+    unsigned expBits, sigBits;
+    u64 canonicalNan;
+    explicit FpLayout(softfp::Fmt fmt)
+        : expBits(fmt == softfp::Fmt::D ? 11 : 8), sigBits(fmt == softfp::Fmt::D ? 52 : 23),
+          canonicalNan(fmt == softfp::Fmt::D ? softfp::F64_CANONICAL_NAN : softfp::F32_CANONICAL_NAN) {}
+    u64 expMask() const { return (u64(1) << expBits) - 1; }
+    u64 sigMask() const { return (u64(1) << sigBits) - 1; }
+    u64 pack(u64 sign, u64 exp, u64 sig) const {
+        return (sign << (expBits + sigBits)) | ((exp & expMask()) << sigBits) | (sig & sigMask());
+    }
+    u64 inf(u64 sign) const { return pack(sign, expMask(), 0); }
+};
+
+// FCLASS's bits, by name, for the estimates' special cases.
+constexpr u32 CLASS_NEG_INF = 1 << 0, CLASS_NEG_NORMAL = 1 << 1, CLASS_NEG_SUBNORMAL = 1 << 2,
+              CLASS_NEG_ZERO = 1 << 3, CLASS_POS_ZERO = 1 << 4, CLASS_POS_SUBNORMAL = 1 << 5,
+              CLASS_POS_INF = 1 << 7, CLASS_SNAN = 1 << 8, CLASS_QNAN = 1 << 9;
+
+// A subnormal's significand normalized: the exponent it would have (zero or
+// below) and the significand with its leading one shifted out.
+void normalize(const FpLayout &f, u64 &exp, u64 &sig, unsigned &leadingZeros) {
+    leadingZeros = static_cast<unsigned>(std::countl_zero(sig << (64 - f.sigBits)));
+    exp = static_cast<u64>(-static_cast<i64>(leadingZeros));
+    sig = (sig << (1 + leadingZeros)) & f.sigMask();
+}
+
+// vfrsqrt7: 1/sqrt(x) to 7 bits, the spec's table and special cases.
+u64 rsqrt7(softfp::Fmt fmt, u64 a, unsigned &flags) {
+    const FpLayout f(fmt);
+    const u32 cls = softfp::classify(fmt, a);
+    if (cls & (CLASS_NEG_INF | CLASS_NEG_NORMAL | CLASS_NEG_SUBNORMAL | CLASS_SNAN)) {
+        flags |= softfp::FLAG_NV;
+        return f.canonicalNan;
+    }
+    if (cls & CLASS_QNAN) return f.canonicalNan;
+    if (cls & (CLASS_NEG_ZERO | CLASS_POS_ZERO)) {
+        flags |= softfp::FLAG_DZ;
+        return f.inf(cls & CLASS_NEG_ZERO ? 1 : 0);
+    }
+    if (cls & CLASS_POS_INF) return 0;
+    u64 exp = (a >> f.sigBits) & f.expMask(), sig = a & f.sigMask();
+    if (cls & CLASS_POS_SUBNORMAL) {
+        unsigned lz;
+        normalize(f, exp, sig, lz);
+    }
+    const unsigned idx = static_cast<unsigned>(((exp & 1) << 6) | (sig >> (f.sigBits - 6)));
+    const i64 bias = (i64(1) << (f.expBits - 1)) - 1;
+    const u64 outExp = static_cast<u64>((3 * bias - 1 - static_cast<i64>(exp)) / 2);
+    return f.pack(0, outExp, u64(RSQRT7_TABLE[idx]) << (f.sigBits - 7));
+}
+
+// vfrec7: 1/x to 7 bits. A subnormal small enough that its reciprocal
+// overflows rounds per rm to infinity or the largest finite value.
+u64 recip7(softfp::Fmt fmt, u64 a, unsigned rm, unsigned &flags) {
+    const FpLayout f(fmt);
+    const u32 cls = softfp::classify(fmt, a);
+    const u64 sign = a >> (f.expBits + f.sigBits) & 1;
+    if (cls & (CLASS_NEG_INF | CLASS_POS_INF)) return f.pack(sign, 0, 0);
+    if (cls & (CLASS_NEG_ZERO | CLASS_POS_ZERO)) {
+        flags |= softfp::FLAG_DZ;
+        return f.inf(sign);
+    }
+    if (cls & CLASS_SNAN) {
+        flags |= softfp::FLAG_NV;
+        return f.canonicalNan;
+    }
+    if (cls & CLASS_QNAN) return f.canonicalNan;
+    u64 exp = (a >> f.sigBits) & f.expMask(), sig = a & f.sigMask();
+    if (cls & (CLASS_NEG_SUBNORMAL | CLASS_POS_SUBNORMAL)) {
+        unsigned lz;
+        normalize(f, exp, sig, lz);
+        if (lz > 1) {
+            flags |= softfp::FLAG_NX | softfp::FLAG_OF;
+            const bool toMax = rm == softfp::RM_RTZ || (rm == softfp::RM_RDN && !sign)
+                            || (rm == softfp::RM_RUP && sign);
+            return toMax ? f.pack(sign, f.expMask() - 1, f.sigMask()) : f.inf(sign);
+        }
+    }
+    const unsigned idx = static_cast<unsigned>(sig >> (f.sigBits - 7));
+    const i64 bias = (i64(1) << (f.expBits - 1)) - 1;
+    u64 outExp = static_cast<u64>(2 * bias - 1 - static_cast<i64>(exp)) & f.expMask();
+    u64 outSig = u64(RECIP7_TABLE[idx]) << (f.sigBits - 7);
+    if (outExp == 0) {
+        outSig = (outSig >> 1) | (u64(1) << (f.sigBits - 1));
+    } else if (outExp == f.expMask()) {
+        outExp = 0;
+        outSig = (outSig >> 2) | (u64(1) << (f.sigBits - 2));
+    }
+    return f.pack(sign, outExp, outSig);
+}
+
+// An f32 converted to a 16-bit integer: through 32 bits, then saturated,
+// where saturating raises NV alone (sail's riscv_f32ToI16).
+u64 toInt16(u64 a, bool isSigned, unsigned rm, unsigned &flags) {
+    unsigned f = 0;
+    const u64 r = softfp::toInt(softfp::Fmt::S, a, 32, isSigned, rm, f);
+    if (isSigned) {
+        const i64 v = static_cast<i32>(r);
+        if (v > 0x7fff) { flags |= softfp::FLAG_NV; return 0x7fff; }
+        if (v < -0x8000) { flags |= softfp::FLAG_NV; return 0x8000; }
+    } else if (static_cast<u32>(r) > 0xffff) {
+        flags |= softfp::FLAG_NV;
+        return 0xffff;
+    }
+    flags |= f;
+    return r & 0xffff;
+}
+
+}  // namespace
+
+// OPFVV and OPFVF. Only SEW 32 and 64 have arithmetic (no Zvfh); SEW 16
+// reaches the conversions between 16-bit integers and singles. Every one
+// needs F's state on (mstatus.FS) and a valid frm, even those that round
+// nothing, as in sail.
 void Hart::executeVectorFp(const Instr &instr) {
-    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    using softfp::Fmt;
+    const auto illegal = [&] { return Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw); };
+    requireFpu(instr);
+    const u32 f6 = instr.funct6();
+    const bool vv = instr.funct3() == OPFVV;
+    const bool masked = !vm(instr);
+    const unsigned vd = instr.rd(), vs1 = instr.rs1(), vs2 = instr.rs2();
+    const VType vt(csrs.regs[VTYPE]);
+    const u64 vl = csrs.regs[VL];
+    const u64 vstart = csrs.regs[VSTART];
+    const unsigned sew = 8u << (vt.sewPow - 3);
+    const unsigned bytes = vt.sewBytes();
+    const int lmul = vt.lmulPow;
+    if (vt.vill) throw illegal();
+    const unsigned rm = (csrs.regs[FCSR] >> FCSR_FRM_SHIFT) & 7;
+    if (rm > softfp::RM_RMM) throw illegal();
+
+    alignas(16) u8 src[sizeof vregs];
+    std::memcpy(src, vregs, sizeof vregs);
+    const auto get = [&](unsigned reg, u64 i, unsigned b) {
+        u64 v = 0;
+        std::memcpy(&v, src + reg * VLEN_BYTES + i * b, b);
+        return v;
+    };
+    const auto bit = [&](unsigned reg, u64 i) { return (src[reg * VLEN_BYTES + i / 8] >> (i % 8)) & 1; };
+    const auto active = [&](u64 i) { return !masked || bit(0, i); };
+    unsigned flags = 0;
+
+    const bool arith = sew == 32 || sew == 64;
+    const Fmt fmt = sew == 64 ? Fmt::D : Fmt::S;
+    const auto requireArith = [&] { if (!arith) throw illegal(); };
+    // The widening forms take singles to doubles: SEW 32 only.
+    const auto requireWiden = [&] { if (sew != 32 || !validEmul(lmul + 1)) throw illegal(); };
+    const auto requireStartZero = [&] { if (vstart != 0) throw illegal(); };
+    const auto requireDest = [&] { if (masked && vd == 0) throw illegal(); };
+    const auto requireSrc = [&](unsigned reg) { if (masked && reg == 0) throw illegal(); };
+    const auto requireAligned = [&](unsigned reg, int emul) { if (!alignedGroup(reg, emul)) throw illegal(); };
+    // `unary`: vs1 selects the operation rather than naming a register.
+    const auto checkSingle = [&](bool unary = false) {
+        requireArith();
+        requireStartZero();
+        requireDest();
+        requireAligned(vd, lmul);
+        requireAligned(vs2, lmul);
+        requireSrc(vs2);
+        if (vv && !unary) {
+            requireAligned(vs1, lmul);
+            requireSrc(vs1);
+        }
+    };
+    // f[rs1] at SEW, unboxed; read only once SEW is known to be 32 or 64.
+    const auto scalar = [&] { return readFp(fmt, vs1); };
+    const auto each = [&](auto &&f) {
+        const u64 fs = vv ? 0 : scalar();
+        for (u64 i = vstart; i < vl; ++i)
+            if (active(i)) setVelt(vd, i, bytes, f(i, vv ? get(vs1, i, bytes) : fs));
+    };
+    const auto signBit = u64(1) << (sew - 1);
+
+    switch (f6) {
+    case 0b000000: case 0b000010: case 0b000100: case 0b000110:
+    case 0b001000: case 0b001001: case 0b001010:
+    case 0b100000: case 0b100100:
+        checkSingle();
+        each([&](u64 i, u64 b) -> u64 {
+            const u64 a = get(vs2, i, bytes);
+            switch (f6) {
+            case 0b000000: return softfp::add(fmt, a, b, rm, flags);
+            case 0b000010: return softfp::sub(fmt, a, b, rm, flags);
+            case 0b000100: return softfp::min(fmt, a, b, flags);
+            case 0b000110: return softfp::max(fmt, a, b, flags);
+            case 0b001000: return (a & ~signBit) | (b & signBit);
+            case 0b001001: return (a & ~signBit) | (~b & signBit);
+            case 0b001010: return a ^ (b & signBit);
+            case 0b100000: return softfp::div(fmt, a, b, rm, flags);
+            default: return softfp::mul(fmt, a, b, rm, flags);
+            }
+        });
+        break;
+    case 0b100001: case 0b100111:  // vfrdiv.vf vfrsub.vf: the scalar first
+        if (vv) throw illegal();
+        checkSingle();
+        each([&](u64 i, u64 b) {
+            const u64 a = get(vs2, i, bytes);
+            return f6 == 0b100001 ? softfp::div(fmt, b, a, rm, flags) : softfp::sub(fmt, b, a, rm, flags);
+        });
+        break;
+    case 0b001110:  // vfslide1up.vf
+        if (vv) throw illegal();
+        checkSingle();
+        if (vd == vs2) throw illegal();
+        each([&](u64 i, u64 b) { return i == 0 ? b : get(vs2, i - 1, bytes); });
+        break;
+    case 0b001111:  // vfslide1down.vf
+        if (vv) throw illegal();
+        checkSingle();
+        each([&](u64 i, u64 b) { return i + 1 == vl ? b : get(vs2, i + 1, bytes); });
+        break;
+    case 0b101000: case 0b101001: case 0b101010: case 0b101011:
+    case 0b101100: case 0b101101: case 0b101110: case 0b101111: {
+        // vfmadd vfnmadd vfmsub vfnmsub (vd is a factor) and vfmacc
+        // vfnmacc vfmsac vfnmsac (vd is the addend); bit 0 negates the
+        // product, bit 1 the addend unless bit 0 does it too.
+        checkSingle();
+        const bool vdFactor = !(f6 & 0b100);
+        const bool negProduct = f6 & 1;
+        const bool negAddend = ((f6 >> 1) & 1) != negProduct;
+        each([&](u64 i, u64 b) {
+            const u64 a = get(vs2, i, bytes), d = get(vd, i, bytes);
+            return vdFactor ? softfp::mulAdd(fmt, b, d, a, negProduct, negAddend, rm, flags)
+                            : softfp::mulAdd(fmt, b, a, d, negProduct, negAddend, rm, flags);
+        });
+        break;
+    }
+    case 0b110000: case 0b110010: case 0b110100: case 0b110110: case 0b111000:
+    case 0b111100: case 0b111101: case 0b111110: case 0b111111: {
+        // The widening ops: singles in, doubles out; the .w forms take vs2
+        // already double.
+        requireWiden();
+        requireStartZero();
+        requireDest();
+        requireAligned(vd, lmul + 1);
+        requireSrc(vs2);
+        const bool wideSrc = f6 == 0b110100 || f6 == 0b110110;
+        if (wideSrc) requireAligned(vs2, lmul + 1);
+        else if (!validRegOverlap(vs2, vd, lmul, lmul + 1)) throw illegal();
+        if (vv) {
+            requireSrc(vs1);
+            if (!validRegOverlap(vs1, vd, lmul, lmul + 1)) throw illegal();
+        }
+        const auto widen = [&](u64 x) { return softfp::convert(Fmt::D, Fmt::S, x, rm, flags); };
+        const u64 fs = vv ? 0 : readFp(Fmt::S, vs1);
+        for (u64 i = vstart; i < vl; ++i) {
+            if (!active(i)) continue;
+            const u64 a = wideSrc ? get(vs2, i, 8) : widen(get(vs2, i, 4));
+            const u64 b = widen(vv ? get(vs1, i, 4) : fs);
+            const u64 d = get(vd, i, 8);
+            u64 r;
+            switch (f6) {
+            case 0b110000: case 0b110100: r = softfp::add(Fmt::D, a, b, rm, flags); break;
+            case 0b110010: case 0b110110: r = softfp::sub(Fmt::D, a, b, rm, flags); break;
+            case 0b111000: r = softfp::mul(Fmt::D, a, b, rm, flags); break;
+            default: {
+                const bool negProduct = f6 & 1;
+                const bool negAddend = ((f6 >> 1) & 1) != negProduct;
+                r = softfp::mulAdd(Fmt::D, b, a, d, negProduct, negAddend, rm, flags);
+                break;
+            }
+            }
+            setVelt(vd, i, 8, r);
+        }
+        break;
+    }
+    case 0b011000: case 0b011001: case 0b011011: case 0b011100:
+    case 0b011101: case 0b011111: {
+        // The compares, into a mask; vmfgt and vmfge exist only as .vf.
+        if (vv && (f6 == 0b011101 || f6 == 0b011111)) throw illegal();
+        requireArith();
+        requireStartZero();
+        requireAligned(vs2, lmul);
+        requireSrc(vs2);
+        if (vv) {
+            requireAligned(vs1, lmul);
+            requireSrc(vs1);
+        }
+        const u64 fs = vv ? 0 : scalar();
+        for (u64 i = vstart; i < vl; ++i) {
+            if (!active(i)) continue;
+            const u64 a = get(vs2, i, bytes), b = vv ? get(vs1, i, bytes) : fs;
+            bool r;
+            switch (f6) {
+            case 0b011000: r = softfp::eq(fmt, a, b, flags); break;
+            case 0b011001: r = softfp::le(fmt, a, b, flags); break;
+            case 0b011011: r = softfp::lt(fmt, a, b, flags); break;
+            case 0b011100: r = !softfp::eq(fmt, a, b, flags); break;
+            case 0b011101: r = softfp::lt(fmt, b, a, flags); break;
+            default: r = softfp::le(fmt, b, a, flags); break;
+            }
+            setVmaskBit(vd, i, r);
+        }
+        break;
+    }
+    case 0b010111: {  // vfmerge.vfm (masked) / vfmv.v.f
+        if (vv) throw illegal();
+        requireArith();
+        requireStartZero();
+        requireAligned(vd, lmul);
+        const u64 fs = scalar();
+        if (masked) {
+            if (vd == 0 || vs2 == 0) throw illegal();
+            requireAligned(vs2, lmul);
+            for (u64 i = vstart; i < vl; ++i) setVelt(vd, i, bytes, bit(0, i) ? fs : get(vs2, i, bytes));
+        } else {
+            if (vs2 != 0) throw illegal();
+            for (u64 i = vstart; i < vl; ++i) setVelt(vd, i, bytes, fs);
+        }
+        break;
+    }
+    case 0b010000:
+        requireArith();
+        if (masked) throw illegal();
+        // sail.json's vstart.zero_required.scalar_move.
+        requireStartZero();
+        if (vv) {  // vfmv.f.s
+            if (vs1 != 0) throw illegal();
+            writeFp(fmt, vd, get(vs2, 0, bytes));
+        } else {   // vfmv.s.f
+            if (vs2 != 0) throw illegal();
+            if (vl > 0) setVelt(vd, 0, bytes, scalar());
+        }
+        break;
+    case 0b010011: {  // VFUNARY1: vfsqrt, vfrsqrt7, vfrec7, vfclass
+        if (!vv) throw illegal();
+        if (vs1 != 0b00000 && vs1 != 0b00100 && vs1 != 0b00101 && vs1 != 0b10000) throw illegal();
+        checkSingle(true);
+        each([&](u64 i, u64) -> u64 {
+            const u64 a = get(vs2, i, bytes);
+            switch (vs1) {
+            case 0b00000: return softfp::sqrt(fmt, a, rm, flags);
+            case 0b00100: return rsqrt7(fmt, a, flags);
+            case 0b00101: return recip7(fmt, a, rm, flags);
+            default: return softfp::classify(fmt, a);
+            }
+        });
+        break;
+    }
+    case 0b010010: {  // VFUNARY0: the conversions, picked by vs1
+        if (!vv) throw illegal();
+        const unsigned kind = vs1 >> 3;   // 0 single-width, 1 widening, 2 narrowing
+        const unsigned op = vs1 & 7;
+        // op: 0 f->xu, 1 f->x, 2 xu->f, 3 x->f, 4 f->f, 5 f->f round-to-odd,
+        // 6 f->xu RTZ, 7 f->x RTZ.
+        const unsigned opRm = op >= 6 ? softfp::RM_RTZ : rm;
+        const bool isSigned = op & 1;
+        if (kind == 0) {
+            if (op == 4 || op == 5) throw illegal();
+            checkSingle(true);
+            each([&](u64 i, u64) -> u64 {
+                const u64 a = get(vs2, i, bytes);
+                if (op == 2 || op == 3) return softfp::fromInt(fmt, a, sew, isSigned, opRm, flags);
+                return trunc(softfp::toInt(fmt, a, sew, isSigned, opRm, flags), sew);
+            });
+            break;
+        }
+        if (kind > 2) throw illegal();
+        // Which SEWs each conversion has: F->F only from or to doubles
+        // (SEW 32), integer->float from 16 (into singles) or 32, float->
+        // integer from singles (SEW 32) widening, and narrowing from
+        // singles into 16 bits or from doubles into 32.
+        bool ok;
+        if (kind == 1) {
+            ok = op == 5 ? false : (op == 2 || op == 3) ? (sew == 16 || sew == 32) : sew == 32;
+        } else {
+            ok = (op == 2 || op == 3 || op == 4 || op == 5) ? sew == 32 : (sew == 16 || sew == 32);
+        }
+        if (!ok || !validEmul(lmul + 1)) throw illegal();
+        requireStartZero();
+        requireDest();
+        requireSrc(vs2);
+        if (kind == 1) {
+            requireAligned(vd, lmul + 1);
+            if (!validRegOverlap(vs2, vd, lmul, lmul + 1)) throw illegal();
+            for (u64 i = vstart; i < vl; ++i) {
+                if (!active(i)) continue;
+                const u64 a = get(vs2, i, bytes);
+                u64 r;
+                if (op == 4) {
+                    r = softfp::convert(Fmt::D, Fmt::S, a, rm, flags);
+                } else if (op == 2 || op == 3) {
+                    // A 16-bit integer becomes a single, a 32-bit one a double.
+                    const u64 x = isSigned ? static_cast<u64>(sext(a, sew)) : a;
+                    r = softfp::fromInt(sew == 16 ? Fmt::S : Fmt::D, x, 64, isSigned, opRm, flags);
+                } else {
+                    r = softfp::toInt(Fmt::S, a, 64, isSigned, opRm, flags);
+                }
+                setVelt(vd, i, 2 * bytes, r);
+            }
+        } else {
+            requireAligned(vd, lmul);
+            if (!validRegOverlap(vs2, vd, lmul + 1, lmul)) throw illegal();
+            for (u64 i = vstart; i < vl; ++i) {
+                if (!active(i)) continue;
+                const u64 a = get(vs2, i, 2 * bytes);
+                u64 r;
+                if (op == 4) {
+                    r = softfp::convert(Fmt::S, Fmt::D, a, rm, flags);
+                } else if (op == 5) {
+                    // Round to odd: truncate, and jam a 1 into the lowest
+                    // bit of anything inexact.
+                    unsigned f = 0;
+                    r = softfp::convert(Fmt::S, Fmt::D, a, softfp::RM_RTZ, f);
+                    if ((f & softfp::FLAG_NX) && softfp::classify(Fmt::S, r) & ~(CLASS_SNAN | CLASS_QNAN)) r |= 1;
+                    flags |= f;
+                } else if (op == 2 || op == 3) {
+                    r = softfp::fromInt(Fmt::S, a, 64, isSigned, opRm, flags);
+                } else if (sew == 16) {
+                    r = toInt16(a, isSigned, opRm, flags);
+                } else {
+                    r = trunc(softfp::toInt(Fmt::D, a, 32, isSigned, opRm, flags), 32);
+                }
+                setVelt(vd, i, bytes, r);
+            }
+        }
+        break;
+    }
+    case 0b000001: case 0b000011: case 0b000101: case 0b000111: {
+        // vfredusum vfredosum vfredmin vfredmax: in element order, the
+        // unordered sum too, as sail and Spike both do it.
+        if (!vv) throw illegal();
+        requireArith();
+        requireStartZero();
+        requireAligned(vs2, lmul);
+        requireSrc(vs2);
+        requireSrc(vs1);
+        if (vl == 0) break;
+        u64 acc = get(vs1, 0, bytes);
+        for (u64 i = 0; i < vl; ++i) {
+            if (!active(i)) continue;
+            const u64 a = get(vs2, i, bytes);
+            if (f6 == 0b000101) acc = softfp::min(fmt, acc, a, flags);
+            else if (f6 == 0b000111) acc = softfp::max(fmt, acc, a, flags);
+            else acc = softfp::add(fmt, acc, a, rm, flags);
+        }
+        setVelt(vd, 0, bytes, acc);
+        break;
+    }
+    case 0b110001: case 0b110011: {  // vfwredusum vfwredosum
+        if (!vv || sew != 32) throw illegal();
+        requireStartZero();
+        requireSrc(vs2);
+        requireSrc(vs1);
+        if (!validSrcOverlap(vs2, sew, lmul, vs1, 2 * sew, 0)) throw illegal();
+        if (vl == 0) break;
+        u64 acc = get(vs1, 0, 8);
+        for (u64 i = 0; i < vl; ++i)
+            if (active(i))
+                acc = softfp::add(Fmt::D, acc, softfp::convert(Fmt::D, Fmt::S, get(vs2, i, 4), rm, flags), rm, flags);
+        setVelt(vd, 0, 8, acc);
+        break;
+    }
+    default:
+        throw illegal();
+    }
+    accrueFflags(flags);
 }

@@ -103,9 +103,19 @@ u64 tolerated(unsigned addr, u64 d, u64 r) {
 bool isSc(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == 0x2f && (c.insn >> 27) == 0b00011;
 }
+// And vfredusum/vfwredusum with no active element: the order of an
+// unordered sum is the implementation's, and Spike's (a tree, in effect)
+// adds the identity to vs1[0], so a NaN there comes out canonical and a
+// signaling one raises NV; the hart, as sail, sums in element order and
+// passes vs1[0] through untouched.
+bool isUnorderedFpSum(const Commit &c) {
+    const u32 f6 = c.insn >> 26;
+    return c.insnLen == 4 && (c.insn & 0x7f) == OPCODE_OP_V && ((c.insn >> 12) & 7) == 0b001
+        && (f6 == 0b000001 || f6 == 0b110001);
+}
 bool resyncable(const Commit &c) {
     return !c.trap && c.insnLen == 4
-        && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c));
+        && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c));
 }
 
 // The CSRs `tolerated` may let differ.

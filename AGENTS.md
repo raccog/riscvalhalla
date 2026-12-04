@@ -490,9 +490,11 @@ code, each with its reason, rather than stopping:
   next step.
 - `resyncable()` names instructions whose outcome may differ: WRS.NTO and
   WFI under mstatus.TW (the hart completes them as sail does, Spike traps),
-  and SC to an address other than its LR's (Spike's reservation set is the
-  64-byte block under Za64rs, the hart's the LR's bytes). After one, Spike
-  is set to the hart's state, memory the SC touched included.
+  SC to an address other than its LR's (Spike's reservation set is the
+  64-byte block under Za64rs, the hart's the LR's bytes), and
+  vfredusum/vfwredusum, where Spike canonicalizes a NaN vs1[0] when no
+  element is active and sail passes it through. After one, Spike is set
+  to the hart's state, memory the SC touched included.
 - Spike's vl and vtype take no CSR write, so `start` and a resync set them
   through its `set_vl`, as a vsetvl would (`SpikeRef::setVlVtype`).
 - Spike is given Sv39 only (`set_max_vaddr_bits(39)`) with its 16 ASID
@@ -507,8 +509,8 @@ throughout. Bugs it found then: `Csrs::debugRead` raised FS for every CSR,
 so gdb (and the checker) read mstatus/sstatus as FS Dirty without SD. Again
 with PMP and 16-bit ASIDs: all 1026 tests, and a boot through `fpu` and
 `poweroff` with OpenSBI's PMP regions and Linux's ASID allocator in use,
-with no divergence. With V's integer half: all 2947 tests (the 1920 vector
-ones included) with no divergence; Spike checks a few overlaps sail does
+with no divergence. With V: all 2948 tests (the 1922 vector ones
+included), and a boot to the shell, with no divergence; Spike checks a few overlaps sail does
 not and the reverse (a mask destination over a source, v0 as a masked
 source), but no test reaches them.
 
@@ -697,13 +699,22 @@ fault-only-first traps only on element 0 and otherwise cuts vl, keeping
 the fields of the faulting segment already loaded, as sail does.
 Arithmetic reads its sources from a copy of the register file, so legal
 overlaps never feed an element its own result. `vmaskBit`/`velt` address
-elements in a group. The arch groups are `Vls8`-`Vls64` (memory), `Vx8`-
-`Vx64` (integer, mask, permute, reduction, fixed point) and `SmV` (VS,
-vset, vcsr); the floating-point instructions are not decoded yet (`SmVF`
-waits on them), so they trap. riscv-tests has no vector tests. Linux 6.8's
-config has no `RISCV_ISA_V`, so the boot never uses V.
+elements in a group. Floating point (`executeVectorFp`) runs on
+`src/softfp` at SEW 32 and 64 (no Zvfh, so SEW 16 reaches only the
+conversions between 16-bit integers and singles); every one of them needs
+FS on and a valid frm, even moves and sign injections, as in sail, and FS
+goes Dirty only when fflags changes. vfredusum sums in element order like
+vfredosum. vfncvt.rod rounds toward zero and ORs a 1 into an inexact
+result. vfrec7/vfrsqrt7 are the spec's tables. The arch groups are
+`Vls8`-`Vls64` (memory), `Vx8`-`Vx64` (integer, mask, permute, reduction,
+fixed point), `SmV` (VS, vset, vcsr) and `SmVF` (VS with FS);
+riscv-arch-test generates no vector FP arithmetic tests yet, so that part
+was checked against Spike with randomized programs (100 of 400
+instructions each, special values, every frm, masks, LMUL 1/2, 1 and 2,
+the widening and narrowing forms) under cosim. riscv-tests has no vector
+tests. Linux 6.8's config has no `RISCV_ISA_V`, so the boot never uses V.
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V (integer), B (Zba + Zbb +
+Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
 Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U V` plus MXL=64. `misa.C` is set on the strength of Zca
