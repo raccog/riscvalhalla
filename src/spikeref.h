@@ -29,7 +29,8 @@ public:
     uint64_t pc() const;
     void setPc(uint64_t pc);
     unsigned priv() const;
-    void setPriv(unsigned priv);
+    bool virt() const;      // H's V bit
+    void setPriv(unsigned priv, bool virt = false);
     uint64_t x(unsigned reg) const;
     void setX(unsigned reg, uint64_t value);
     uint64_t f(unsigned reg) const;     // the low 64 bits (FLEN is 64)

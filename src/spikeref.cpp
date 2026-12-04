@@ -110,9 +110,10 @@ SpikeRef::SpikeRef(const std::string &isa, const std::string &logPath, unsigned 
     m.proc = std::make_unique<processor_t>(m.cfg.isa, m.cfg.priv, &m.cfg, &m, 0, false,
                                            m.log, std::cerr);
     m.harts[0] = m.proc.get();
-    // Sv39 and Bare only, with the hart's 16 ASID bits.
+    // Sv39 and Bare only, with the hart's 16 ASID bits, and with H the
+    // hart's 14 VMID bits.
     m.proc->set_max_vaddr_bits(39);
-    m.proc->set_impl(IMPL_MMU_VMID, false);
+    m.proc->set_impl(IMPL_MMU_VMID, true);
     m.proc->reset();
     m.proc->enable_log_commits();
 }
@@ -137,6 +138,18 @@ void SpikeRef::writeMemory(uint64_t paddr, const uint8_t *data, uint64_t len) {
 uint64_t SpikeRef::pc() const { return impl->proc->get_state()->pc; }
 void SpikeRef::setPc(uint64_t pc) { impl->proc->get_state()->pc = pc; }
 unsigned SpikeRef::priv() const { return impl->proc->get_state()->prv; }
+bool SpikeRef::virt() const { return impl->proc->get_state()->v; }
+
+namespace {
+// CSRs are read and written as M-mode sees them, where in V = 1 the
+// supervisor CSRs would reach their VS-mode stand-ins instead.
+struct MView {
+    state_t &s;
+    bool v;
+    explicit MView(state_t &s) : s(s), v(s.v) { s.v = false; }
+    ~MView() { s.v = v; }
+};
+}  // namespace
 uint64_t SpikeRef::x(unsigned reg) const { return impl->proc->get_state()->XPR[reg]; }
 void SpikeRef::setX(unsigned reg, uint64_t value) { impl->proc->get_state()->XPR.write(reg, value); }
 uint64_t SpikeRef::f(unsigned reg) const { return impl->proc->get_state()->FPR[reg].v[0]; }
@@ -164,7 +177,10 @@ bool SpikeRef::setCsr(unsigned addr, uint64_t value) {
     auto &map = impl->proc->get_state()->csrmap;
     auto it = map.find(addr);
     if (it == map.end()) return false;
-    it->second->write(value);
+    {
+        MView view(*impl->proc->get_state());
+        it->second->write(value);
+    }
     // A counter written by an instruction skips that instruction's
     // increment; written from outside, there is no instruction, so the
     // flag that would skip the next one's is cleared.
@@ -174,8 +190,9 @@ bool SpikeRef::setCsr(unsigned addr, uint64_t value) {
     return true;
 }
 
-void SpikeRef::setPriv(unsigned priv) {
+void SpikeRef::setPriv(unsigned priv, bool virt) {
     impl->proc->get_state()->prv = priv;
+    impl->proc->get_state()->v = virt;
     impl->proc->get_mmu()->flush_tlb();
 }
 
@@ -185,6 +202,7 @@ std::optional<uint64_t> SpikeRef::csr(unsigned addr) const {
     auto &map = impl->proc->get_state()->csrmap;
     auto it = map.find(addr);
     if (it == map.end()) return std::nullopt;
+    MView view(*impl->proc->get_state());
     return it->second->read();
 }
 

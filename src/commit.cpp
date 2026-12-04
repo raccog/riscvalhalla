@@ -27,6 +27,7 @@ void CommitBuilder::begin() {
     waitingBefore = hart.waiting;
     pc = hart.pc;
     priv = hart.csrs.privilege;
+    virt = hart.csrs.virt;
     timeBefore = hart.csrs.regs[TIME];
     for (usize i = 0; i < NUM_REGS; ++i) {
         xBefore[i] = hart.regs[i];
@@ -67,6 +68,8 @@ bool CommitBuilder::end(Commit &out) {
     out.nextPc = hart.pc;
     out.priv = static_cast<u8>(priv);
     out.nextPriv = static_cast<u8>(hart.csrs.privilege);
+    out.virt = virt;
+    out.nextVirt = hart.csrs.virt;
     out.trap = hart.trapped;
     out.interrupt = hart.trapped && hart.lastTrap.interrupt;
     out.cause = hart.trapped ? hart.lastTrap.code : 0;

@@ -29,6 +29,16 @@ constexpr u64 EXCEPTION_INSTR_PAGE = 12;
 constexpr u64 EXCEPTION_LOAD_PAGE = 13;
 constexpr u64 EXCEPTION_STORE_PAGE = 15;
 constexpr u64 EXCEPTION_DOUBLE_TRAP = 16;
+// H's causes: an ECALL from VS-mode, the guest-page faults G-stage
+// translation raises (stval/mtval the guest virtual address, htval/mtval2
+// the guest physical one >> 2), and the virtual-instruction exception, which
+// VS and VU take for what HS-mode could have done but the hypervisor has to
+// see first.
+constexpr u64 EXCEPTION_VS_ECALL = 10;
+constexpr u64 EXCEPTION_INSTR_GUEST_PAGE = 20;
+constexpr u64 EXCEPTION_LOAD_GUEST_PAGE = 21;
+constexpr u64 EXCEPTION_VIRTUAL_INSTR = 22;
+constexpr u64 EXCEPTION_STORE_GUEST_PAGE = 23;
 
 constexpr u32 OPCODE_LOAD = 0b0000011;
 constexpr u32 OPCODE_LOAD_FP = 0b0000111;
@@ -80,6 +90,10 @@ constexpr u32 FUNCT7_BINV = 0b0110100;
 constexpr u32 FUNCT7_SFENCE_VMA = 0b0001001;
 constexpr u32 FUNCT7_SINVAL_VMA = 0b0001011;
 constexpr u32 FUNCT7_SFENCE_W_INVAL_IR = 0b0001100;
+constexpr u32 FUNCT7_HFENCE_VVMA = 0b0010001;
+constexpr u32 FUNCT7_HFENCE_GVMA = 0b0110001;
+constexpr u32 FUNCT7_HINVAL_VVMA = 0b0010011;
+constexpr u32 FUNCT7_HINVAL_GVMA = 0b0110011;
 constexpr u32 FUNCT7_ZICOND = 0b0000111;
 
 constexpr u32 FUNCT6_SLLI = 0b000000;
@@ -383,6 +397,9 @@ constexpr u32 RS2_MOP_R_FIXED_BITS = 0b11100;
 constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
 constexpr u64 PRIV_M = 0b11;
+// A mode as the counters' inhibit bits see it: a privilege, with this bit
+// set for VS and VU (Csrs::mode).
+constexpr u64 MODE_VIRT = 0b100;
 
 // satp.MODE. Only Bare and Sv39 are supported; Sv48 and Sv57 are not, and
 // writing either of them leaves satp untouched.
@@ -454,6 +471,76 @@ constexpr unsigned STIMECMP = 0x14d;
 // Supervisor Protection and Translation
 constexpr unsigned SATP = 0x180;
 
+// Hypervisor (H). HS-mode reaches these and the VS CSRs below; from VS or VU
+// any access HS-mode could make is a virtual-instruction exception instead.
+constexpr unsigned HSTATUS = 0x600;
+constexpr unsigned HEDELEG = 0x602;
+constexpr unsigned HIDELEG = 0x603;
+constexpr unsigned HIE = 0x604;
+constexpr unsigned HTIMEDELTA = 0x605;
+constexpr unsigned HCOUNTEREN = 0x606;
+constexpr unsigned HGEIE = 0x607;
+constexpr unsigned HENVCFG = 0x60a;
+constexpr unsigned HSTATEEN0 = 0x60c;
+constexpr unsigned HSTATEEN3 = 0x60f;
+constexpr unsigned HTVAL = 0x643;
+constexpr unsigned HIP = 0x644;
+constexpr unsigned HVIP = 0x645;
+constexpr unsigned HTINST = 0x64a;
+constexpr unsigned HGATP = 0x680;
+constexpr unsigned HGEIP = 0xe12;
+// The VS CSRs: VS-mode's own copies of the supervisor CSRs. An access to
+// one of those from VS-mode lands on its copy here (Csrs::virtualAlias),
+// and the hardware reads the copies whenever V = 1 -- vsatp for the
+// VS-stage walk, vstvec for a trap taken in VS-mode, and so on.
+constexpr unsigned VSSTATUS = 0x200;
+constexpr unsigned VSIE = 0x204;
+constexpr unsigned VSTVEC = 0x205;
+constexpr unsigned VSSCRATCH = 0x240;
+constexpr unsigned VSEPC = 0x241;
+constexpr unsigned VSCAUSE = 0x242;
+constexpr unsigned VSTVAL = 0x243;
+constexpr unsigned VSIP = 0x244;
+constexpr unsigned VSTIMECMP = 0x24d;
+constexpr unsigned VSATP = 0x280;
+// What a trap into M-mode adds with H: the guest physical address of a
+// guest-page fault, and the (transformed) trapping instruction.
+constexpr unsigned MTINST = 0x34a;
+constexpr unsigned MTVAL2 = 0x34b;
+
+// hstatus. VSXL (33:32) is read-only 2, VS-mode being 64-bit only; VSBE is
+// read-only zero, and so is VGEIN with no guest external interrupts
+// (GEILEN 0). SPV and SPVP are what SRET returns to, and GVA says the trap
+// just taken wrote a guest virtual address to stval. HU lets U-mode run the
+// hypervisor loads and stores. HUPMM is Ssnpm's pointer masking for those
+// loads and stores when U-mode makes them.
+constexpr u64 HSTATUS_GVA = 1ull << 6;
+constexpr u64 HSTATUS_SPV = 1ull << 7;
+constexpr u64 HSTATUS_SPVP = 1ull << 8;
+constexpr u64 HSTATUS_HU = 1ull << 9;
+constexpr u64 HSTATUS_VTVM = 1ull << 20;
+constexpr u64 HSTATUS_VTW = 1ull << 21;
+constexpr u64 HSTATUS_VTSR = 1ull << 22;
+constexpr unsigned HSTATUS_HUPMM_SHIFT = 48;
+constexpr u64 HSTATUS_HUPMM_MASK = 3ull << HSTATUS_HUPMM_SHIFT;
+constexpr u64 HSTATUS_VSXL_64 = 2ull << 32;
+constexpr u64 HSTATUS_WRITABLE = HSTATUS_GVA | HSTATUS_SPV | HSTATUS_SPVP | HSTATUS_HU
+                                 | HSTATUS_VTVM | HSTATUS_VTW | HSTATUS_VTSR | HSTATUS_HUPMM_MASK;
+
+// hgatp. Sv39x4 is Sv39 with a root table four times the size, so a guest
+// physical address has 41 bits and the root page number's low two bits are
+// zero. VMID is 14 bits, the most RV64 allows. Bare and Sv39x4 are the only
+// modes; a write of any other keeps the old mode.
+constexpr u64 HGATP_MODE_SV39X4 = 8;
+constexpr unsigned HGATP_VMID_SHIFT = 44;
+constexpr u64 HGATP_VMID_MASK = 0x3fff;
+constexpr u64 HGATP_PPN_MASK = 0xfffffffffffull & ~3ull;
+constexpr unsigned GPA_BITS = 41;
+// The pseudoinstruction htinst/mtinst names for a guest-page fault raised by
+// a VS-stage page-table read: an RV64 load, as the spec encodes implicit
+// accesses (0x3020 would be a write, and the walk never writes a PTE).
+constexpr u64 TINST_VS_PT_READ = 0x3000;
+
 // Machine Memory Protection. 16 entries, as Spike and the RVA23 sail config
 // have (OpenSBI probes for however many there are), at G = 0: every region
 // is a multiple of 4 bytes and NA4 is selectable. On RV64 only the even pmpcfg exist, each holding
@@ -516,6 +603,18 @@ constexpr u64 MSTATUS_FS_DIRTY = 3;
 // Dirty. FS and VS are the ones this hart has -- XS is read-only zero -- so
 // SD is FS == Dirty or VS == Dirty.
 constexpr u64 MSTATUS_SD = 1ull << 63;
+// H: MPV is the V an MRET returns to, as MPP is the privilege, and GVA says
+// the trap into M-mode wrote a guest virtual address to mtval.
+constexpr u64 MSTATUS_GVA = 1ull << 38;
+constexpr u64 MSTATUS_MPV = 1ull << 39;
+// The fields both mstatus and vsstatus hold, at the same places.
+constexpr u64 MSTATUS_SIE = 1ull << 1;
+constexpr u64 MSTATUS_MIE = 1ull << 3;
+constexpr u64 MSTATUS_SPIE = 1ull << 5;
+constexpr u64 MSTATUS_MPIE = 1ull << 7;
+constexpr u64 MSTATUS_SPP = 1ull << 8;
+constexpr u64 MSTATUS_TVM = 1ull << 20;
+constexpr u64 MSTATUS_TSR = 1ull << 22;
 constexpr unsigned MISA = 0x301;
 constexpr unsigned MEDELEG = 0x302;
 constexpr unsigned MIDELEG = 0x303;
@@ -548,12 +647,25 @@ constexpr u64 MIP_MEIP = 1ull << 11;
 // Sscofpmf's local counter-overflow interrupt. Software-writable in mip (and
 // in sip once delegated), so a handler clears it there itself.
 constexpr u64 MIP_LCOFIP = 1ull << 13;
+// H's interrupts. VSSIP, VSTIP and VSEIP are VS-mode's software, timer and
+// external interrupts, which hideleg can hand on to VS-mode, where they read
+// one bit lower (as SSIP, STIP, SEIP). SGEIP is the guest external interrupt
+// summary, always zero here with no guest interrupt files (GEILEN 0). All
+// four are delegated to HS-mode for good: mideleg holds them at one.
+constexpr u64 MIP_VSSIP = 1ull << 2;
+constexpr u64 MIP_VSTIP = 1ull << 6;
+constexpr u64 MIP_VSEIP = 1ull << 10;
+constexpr u64 MIP_SGEIP = 1ull << 12;
+constexpr u64 MIP_VS_MASK = MIP_VSSIP | MIP_VSTIP | MIP_VSEIP;
+constexpr u64 MIP_HS_MASK = MIP_VS_MASK | MIP_SGEIP;
 // Machine Configuration
 constexpr unsigned MENVCFG = 0x30a;
 // STimecmp Enable: lets S-mode reach stimecmp and makes it drive mip.STIP.
+// henvcfg's, at the same place, does the same for VS-mode and vstimecmp.
 constexpr u64 MENVCFG_STCE = 1ull << 63;
 // Svpbmt's enable. While it is clear, a leaf PTE's PBMT field is reserved and
-// faults like the bits around it; there is no H, so no henvcfg.PBMTE.
+// faults like the bits around it. menvcfg's governs the HS-level walk and
+// the G-stage, henvcfg's the VS-stage.
 constexpr u64 MENVCFG_PBMTE = 1ull << 62;
 constexpr u64 ENVCFG_FIOM = 1ull << 0;
 // Cache-block enables, in both menvcfg and senvcfg, gating each CBO.* below
@@ -582,6 +694,10 @@ constexpr u64 ENVCFG_CBO_WRITABLE =
     ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK;
 constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_CBO_WRITABLE;
+// henvcfg is VS-mode's menvcfg: the same cache-block enables, STCE and PBMTE
+// (each writable only while menvcfg's is set, as Spike has it), and PMM,
+// which with Ssnpm masks VS-mode's data addresses.
+constexpr u64 HENVCFG_WRITABLE = MENVCFG_WRITABLE | ENVCFG_PMM_MASK;
 // Smstateen. mstateenN's SE bit lets the modes below M reach sstateenN, and
 // mstateen0's ENVCFG lets them reach senvcfg. Every other bit gates state
 // this hart lacks (Zcmt's jvt, the AIA, Sdtrig's scontext, Ssqosid, Ssctr;
@@ -621,11 +737,14 @@ constexpr u64 MHPMEVENT_OF = 1ull << 63;
 constexpr u64 MHPMEVENT_MINH = 1ull << 62;
 constexpr u64 MHPMEVENT_SINH = 1ull << 61;
 constexpr u64 MHPMEVENT_UINH = 1ull << 60;
+constexpr u64 MHPMEVENT_VSINH = 1ull << 59;
+constexpr u64 MHPMEVENT_VUINH = 1ull << 58;
 // The event selector is bits 31:0, as sail keeps it: any value is held, and
 // those below that name an event count it; the rest count nothing.
 constexpr u64 MHPMEVENT_EVENT = 0xffffffff;
 constexpr u64 MHPMEVENT_WRITABLE = MHPMEVENT_OF | MHPMEVENT_MINH | MHPMEVENT_SINH
-                                   | MHPMEVENT_UINH | MHPMEVENT_EVENT;
+                                   | MHPMEVENT_UINH | MHPMEVENT_VSINH | MHPMEVENT_VUINH
+                                   | MHPMEVENT_EVENT;
 // The events: the same numbers as the SBI PMU's hardware events, so the
 // device tree's riscv,event-to-mhpmevent map is the identity. Zero is "no
 // event", as the spec reserves it.
@@ -642,7 +761,15 @@ constexpr u64 COUNTEREN_IMPLEMENTED = 0xffffffff;
 constexpr u64 COUNTINHIBIT_IMPLEMENTED = 0xfffffffd;
 // Exceptions M-mode may hand to S-mode, as sail.json's medeleg
 // delegatable_bits has them: not ECALL from M (11), nor reserved causes.
-constexpr u64 MEDELEG_DELEGATABLE = 0xcb3ff;
+// With H, M-mode may also hand HS-mode the ECALL from VS-mode, the guest-page
+// faults and the virtual-instruction exception.
+constexpr u64 MEDELEG_DELEGATABLE = 0xcb3ff | (1ull << EXCEPTION_VS_ECALL)
+                                    | (0xfull << EXCEPTION_INSTR_GUEST_PAGE);
+// What HS-mode may hand on to VS-mode: all of that but the ECALLs from HS
+// and VS (and M) and H's own causes, which only a hypervisor can handle.
+constexpr u64 HEDELEG_DELEGATABLE = MEDELEG_DELEGATABLE
+    & ~((1ull << EXCEPTION_S_ECALL) | (1ull << EXCEPTION_VS_ECALL) | (1ull << EXCEPTION_M_ECALL)
+        | (0xfull << EXCEPTION_INSTR_GUEST_PAGE));
 
 constexpr unsigned LEVELS = 3;
 constexpr unsigned PTESIZE = 8;
@@ -689,19 +816,20 @@ constexpr unsigned PTE_PBMT_SHIFT = 61;
 constexpr u64 PTE_PBMT_MASK = 3ull << PTE_PBMT_SHIFT;
 constexpr u64 PTE_PBMT_RESERVED = 3ull << PTE_PBMT_SHIFT;
 
-// MISA includes 1 at bit 63 and bits set for A, B, C, D, F, I, M, S, U and V
+// MISA includes 1 at bit 63 and bits set for A, B, C, D, F, H, I, M, S, U and V
 constexpr u64 MISA_64 = 2ull << 62;
 constexpr u64 MISA_A = 1;
 constexpr u64 MISA_B = 1ull << 1;
 constexpr u64 MISA_C = 1ull << 2;
 constexpr u64 MISA_D = 1ull << 3;
 constexpr u64 MISA_F = 1ull << 5;
+constexpr u64 MISA_H = 1ull << 7;
 constexpr u64 MISA_I = 1ull << 8;
 constexpr u64 MISA_M = 1ull << 12;
 constexpr u64 MISA_S = 1ull << 18;
 constexpr u64 MISA_U = 1ull << 20;
 constexpr u64 MISA_V = 1ull << 21;
-constexpr u64 MISA_VAL = MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M
+constexpr u64 MISA_VAL = MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_H | MISA_I | MISA_M
                          | MISA_S | MISA_U | MISA_V;
 
 template <unsigned bits>
@@ -717,8 +845,21 @@ struct Exception {
     u64 code;
     u64 val;
     bool interrupt;
+    // What a trap into HS or M writes to htval/mtval2 and htinst/mtinst:
+    // the guest physical address >> 2 of a guest-page fault, and the
+    // pseudoinstruction for one raised by a VS-stage page-table read. Zero
+    // for everything else.
+    u64 tval2 = 0;
+    u64 tinst = 0;
 
     Exception(u64 code, u64 val, bool interrupt = false);
+    // The same fault, naming another address: what a fault caught below an
+    // access becomes once it is the access's.
+    Exception at(u64 newVal) const {
+        Exception e = *this;
+        e.val = newVal;
+        return e;
+    }
 };
 
 // Whether this build can make commit records (src/commit.h): the debug and
@@ -1036,11 +1177,27 @@ private:
     void implement(const CsrEntry &entry);
     u64 readImpl(unsigned addr, bool withSeipLine);
     u64 sViewMask(unsigned addr) const;
-    bool stateenAllows(unsigned addr) const;
+    // Every check an access to `addr` must pass, from the mode the hart is
+    // in, returning the CSR it lands on: the VS copy of a supervisor CSR
+    // when V = 1, otherwise `addr` itself. Throws the illegal- or
+    // virtual-instruction exception the access takes instead.
+    unsigned checkAccess(unsigned addr, bool write) const;
+    // The checks particular to one CSR (counter enables, TVM, stateen,
+    // Sstc, FS and VS), made as a `priv`-mode access with V = `v`.
+    unsigned checkGates(unsigned addr, u64 priv, bool v) const;
 
 public:
     u64 regs[CSR_REGS];
     u64 privilege = PRIV_M;
+    // H's virtualization mode. With it set, privilege S is VS-mode and U is
+    // VU-mode; it is never set in M-mode.
+    bool virt = false;
+    // The mode as the counters' inhibit bits tell it apart: the privilege,
+    // with MODE_VIRT for VS and VU.
+    u64 mode() const { return privilege | (virt ? MODE_VIRT : 0); }
+    // VS-mode's copy of a supervisor CSR (sstatus -> vsstatus and so on),
+    // or 0 for a CSR VS-mode reaches as it is.
+    static unsigned virtualAlias(unsigned addr);
 
     // Set when the instruction just executed wrote minstret directly, so
     // tickCounters can skip the automatic increment: the write's value, not
@@ -1074,10 +1231,19 @@ public:
     // that a change reach STIP eventually, which live is the strongest form
     // of. The stored bit is left alone meanwhile; see write() for what it
     // becomes when STCE clears.
+    //
+    // hvip's VSTIP and VSEIP are ORed in as they are (its VSSIP is mip's own
+    // bit), and while henvcfg.STCE is set so is Sstc's VS-mode comparison,
+    // against the guest's time: time + htimedelta >= vstimecmp. Unlike STIP
+    // that one is never stored, since hvip.VSTIP, not mip, is how software
+    // raises VSTIP itself (Spike's sync clears it with STCE).
     u64 mip() const {
-        u64 value = regs[MIP] | (seipLine ? MIP_SEIP : 0);
+        u64 value = regs[MIP] | regs[HVIP] | (seipLine ? MIP_SEIP : 0);
         if (regs[MENVCFG] & MENVCFG_STCE) {
             value = (value & ~MIP_STIP) | (time() >= regs[STIMECMP] ? MIP_STIP : 0);
+        }
+        if (regs[HENVCFG] & MENVCFG_STCE) [[unlikely]] {
+            if (time() + regs[HTIMEDELTA] >= regs[VSTIMECMP]) value |= MIP_VSTIP;
         }
         return value;
     }
@@ -1128,6 +1294,9 @@ public:
     bool debugWrite(unsigned addr, u64 value);
     void bitset(unsigned addr, u64 mask);
     void bitclear(unsigned addr, u64 mask);
+    // Marks the FP (MSTATUS_FS_SHIFT) or vector (MSTATUS_VS_SHIFT) state
+    // Dirty: in mstatus, and with V = 1 in vsstatus too, as H requires.
+    void markDirty(unsigned shift);
 
     // Advances mcycle every step and minstret on a retired instruction,
     // honoring mcountinhibit's CY and IR inhibit bits, and the hpm counters
@@ -1209,6 +1378,11 @@ struct Hart {
     bool trapped = false;
     Exception lastTrap{0, 0};
 
+    // Set for the length of a hypervisor load or store (HLV, HLVX, HSV): its
+    // access is a guest's, at hstatus.SPVP's privilege.
+    bool forcedVirt = false;
+    bool dataAccessVirt() const;
+
     // Steps begun since the hart was made, idle steps included: the clock
     // devices schedule their ticks against and keep time by. Never reset.
     u64 stepCount = 0;
@@ -1275,6 +1449,8 @@ struct Hart {
     // all of them, and for one ASID, or all. Naming an ASID spares global
     // entries; naming an address drops every entry its leaf covers.
     void fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid);
+    // HFENCE.VVMA and HFENCE.GVMA (and the HINVALs): every guest entry.
+    void fenceGuestTlb();
     // Throws `type`'s access fault unless PMP lets a `priv`-mode access touch
     // [paddr, paddr + len), naming `vaddr` -- or, for a misaligned access, the
     // first piece of it that fails, as an access split into aligned pieces
@@ -1324,7 +1500,7 @@ struct Hart {
     // have let them through: the checks a block at rs1 must pass, and
     // nothing else, since there is no cache to act on.
     void cacheBlockManage(u64 vaddr);
-    bool cboEnabled(u64 field) const;
+    void requireCbo(u64 field, const Instr &instr) const;
     // Zicboz's CBO.ZERO: a store of zeros to the whole block at rs1.
     void cacheBlockZero(u64 vaddr);
     u32 fetchInstr(u64 vaddr);

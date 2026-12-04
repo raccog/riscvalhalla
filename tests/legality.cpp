@@ -156,12 +156,12 @@ static void hpmCountersAreWritable() {
 
 static void absentExtensionsHaveNoCsrs() {
     // seed, scountinhibit, siselect/sireg, scontext, srmcfg,
-    // sctrctl, mtinst, mtval2, miselect, mseccfg, mnscratch, mnstatus,
-    // hstateen0 (no H), and the PMP CSRs past the 16 entries there are:
-    // pmpcfg1 (RV32's alone), pmpcfg4, pmpcfg14 and pmpaddr16 and 63.
+    // sctrctl, miselect, mseccfg, mnscratch, mnstatus, vsiselect, and the
+    // PMP CSRs past the 16 entries there are: pmpcfg1 (RV32's alone),
+    // pmpcfg4, pmpcfg14 and pmpaddr16 and 63.
     for (unsigned addr : {0x015u, 0x120u, 0x150u, 0x151u, 0x5a8u, 0x181u,
-                          0x14eu, 0x34au, 0x34bu, 0x350u, 0x747u, 0x740u,
-                          0x744u, 0x60cu, 0x3a1u, 0x3a4u, 0x3aeu, 0x3c0u, 0x3efu}) {
+                          0x14eu, 0x350u, 0x747u, 0x740u,
+                          0x744u, 0x250u, 0x3a1u, 0x3a4u, 0x3aeu, 0x3c0u, 0x3efu}) {
         Csrs csrs;
         csrs.reset();
         CHECK(readTraps(csrs, addr));

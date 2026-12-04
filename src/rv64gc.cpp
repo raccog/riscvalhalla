@@ -504,6 +504,34 @@ static u64 legalizeEnvcfg(u64 old, u64 written) {
     return written;
 }
 
+// hgatp.MODE is WARL over Bare and Sv39x4. Another mode keeps the old one
+// while the rest of the write lands, and the root page number's low two
+// bits stay zero (the Sv39x4 root is 16 KiB), as Spike has it.
+static u64 legalizeHgatp(u64 old, u64 written) {
+    const u64 mode = written >> SATP_MODE_SHIFT;
+    if (mode != SATP_MODE_BARE && mode != HGATP_MODE_SV39X4)
+        written = (written & ~(0xfull << SATP_MODE_SHIFT)) | (old & (0xfull << SATP_MODE_SHIFT));
+    return written & ~3ull;
+}
+
+// vsatp written by name, rather than as satp from VS-mode, keeps its old mode
+// for one the hart lacks and takes the rest: the spec's other choice, and
+// Spike's.
+static u64 legalizeVsatp(u64 old, u64 written) {
+    const u64 mode = written >> SATP_MODE_SHIFT;
+    if (mode != SATP_MODE_BARE && mode != SATP_MODE_SV39)
+        written = (written & ~(0xfull << SATP_MODE_SHIFT)) | (old & (0xfull << SATP_MODE_SHIFT));
+    return written;
+}
+
+// hstatus.HUPMM's reserved 0b01 keeps the field as it was, as senvcfg.PMM's
+// does.
+static u64 legalizeHstatus(u64 old, u64 written) {
+    if (((written & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT) == ENVCFG_PMM_RESERVED)
+        written = (written & ~HSTATUS_HUPMM_MASK) | (old & HSTATUS_HUPMM_MASK);
+    return written;
+}
+
 Csrs::Csrs() {
     // Floating Point CSRs
     implement({0, 0x1f, 0x1f, FFLAGS, FCSR});
@@ -583,6 +611,55 @@ Csrs::Csrs() {
     // turns away the modes there are none of.
     implement({0, ~0ull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
 
+    // Hypervisor (H). hstatus resets with VSXL = 2 (VS-mode is 64-bit only).
+    implement({HSTATUS_VSXL_64, HSTATUS_WRITABLE, HSTATUS_WRITABLE | (3ull << 32), HSTATUS,
+               std::nullopt, std::nullopt, legalizeHstatus});
+    implement({0, HEDELEG_DELEGATABLE, ~0ull, HEDELEG});
+    // hideleg hands VS-mode its own three interrupts. LCOFI stays with HS:
+    // without the AIA's hvien there is no VS-level counter overflow (Spike
+    // has hideleg's mask as MIP_VS_MASK alone).
+    implement({0, MIP_VS_MASK, ~0ull, HIDELEG});
+    // hie and hip are the H bits of mie and mip. Of hip only VSSIP is
+    // writable; VSTIP and VSEIP are hvip's (and Sstc's), SGEIP the guest
+    // interrupt files', of which there are none.
+    implement({0, MIP_HS_MASK, MIP_HS_MASK, HIE, MIE});
+    implement({0, MIP_VSSIP, MIP_HS_MASK, HIP, MIP});
+    // hvip's VSSIP is mip's bit itself (read() and write() route it), so
+    // this register holds VSTIP and VSEIP, which mip() ORs in.
+    implement({0, MIP_VSTIP | MIP_VSEIP, MIP_VS_MASK, HVIP});
+    implement({0, ~0ull, ~0ull, HTIMEDELTA});
+    // Shcounterenw: every bit is writable, as in mcounteren and scounteren.
+    implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, HCOUNTEREN});
+    // GEILEN is 0: no guest external interrupt files, so hgeie and hgeip
+    // hold nothing.
+    implement({0, 0, ~0ull, HGEIE});
+    implement({0, 0, ~0ull, HGEIP});
+    implement({0, HENVCFG_WRITABLE, HENVCFG_WRITABLE, HENVCFG,
+               std::nullopt, std::nullopt, legalizeEnvcfg});
+    // hstateen0 holds SE and ENVCFG, opening sstateen0 and senvcfg to
+    // VS-mode; mstateenN masks it (read() and write()). hstateen1-3 have
+    // nothing to hold, as mstateen1-3 do not.
+    implement({0, MSTATEEN0_WRITABLE, ~0ull, HSTATEEN0});
+    for (unsigned addr = HSTATEEN0 + 1; addr <= HSTATEEN3; ++addr)
+        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+    implement({0, ~0ull, ~0ull, HTVAL});
+    implement({0, ~0ull, ~0ull, HTINST});
+    implement({0, ~0ull, ~0ull, HGATP, std::nullopt, std::nullopt, legalizeHgatp});
+    // The VS CSRs, VS-mode's supervisor CSRs. vsstatus has sstatus's fields
+    // (UXL read-only 2); vsie and vsip are views of mie and mip that read()
+    // and write() work out, so they hold nothing of their own.
+    implement({0x200000000, 0x80000000000C6722, 0x80000003000C6722, VSSTATUS,
+               std::nullopt, std::nullopt, legalizeStatus});
+    implement({0, 0, 0, VSIE, MIE});
+    implement({0, 0, 0, VSIP, MIP});
+    implement({0, ~0ull, ~0ull, VSTVEC, std::nullopt, std::nullopt, legalizeTvec});
+    implement({0, ~0ull, ~0ull, VSSCRATCH});
+    implement({0, ~1ull, ~0ull, VSEPC});
+    implement({0, ~0ull, 0x800000000000001f, VSCAUSE});
+    implement({0, ~0ull, ~0ull, VSTVAL});
+    implement({~0ull, ~0ull, ~0ull, VSTIMECMP});
+    implement({0, ~0ull, ~0ull, VSATP, std::nullopt, std::nullopt, legalizeVsatp});
+
     // Machine Information Registers
     // Nothing here has an ID to report, and there is no configuration
     // structure, so they are all read-only zero.
@@ -602,15 +679,17 @@ Csrs::Csrs() {
     // resets to Off so that an FP instruction traps until software turns the
     // unit on. VS (10:9) is the same for the vector unit. SD sits in the
     // write mask only so legalizeStatus can place it.
-    implement({0xa00000000, 0x80000000007E7FAA, 0x8000000F007E7FAA, MSTATUS,
+    // With H, MPV (39) and GVA (38) are writable too.
+    implement({0xa00000000, 0x800000C0007E7FAA, 0x800000CF007E7FAA, MSTATUS,
                std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, MEDELEG_DELEGATABLE, ~0ull, MEDELEG});
     // LCOFI (13) is delegatable, as sail has it: Linux's perf handles the
-    // overflow in S-mode.
-    implement({0, 0x2222, ~0ull, MIDELEG});
-    // Likewise mie covers both the M and S interrupt-enable bits.
-    implement({0, 0x2aaa, 0x2aaa, MIE});
+    // overflow in S-mode. H's four (VSSI, VSTI, VSEI, SGEI) are delegated
+    // for good: they reset set and lie outside the write mask.
+    implement({MIP_HS_MASK, 0x2222, ~0ull, MIDELEG});
+    // Likewise mie covers the M, S and H interrupt-enable bits.
+    implement({0, 0x2aaa | MIP_HS_MASK, 0x2aaa | MIP_HS_MASK, MIE});
     implement({0, ~0ull, ~0ull, MTVEC, std::nullopt, std::nullopt, legalizeTvec});
     // Every bit is writable (sail.json's mcounteren_writable_bits). Sstc
     // makes TM the gate on S-mode's stimecmp, and an SBI that finds the
@@ -623,7 +702,11 @@ Csrs::Csrs() {
     implement({0, ~1ull, ~0ull, MEPC});
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
-    implement({0, 0x2222, 0x2aaa, MIP});
+    implement({0, ~0ull, ~0ull, MTINST});
+    implement({0, ~0ull, ~0ull, MTVAL2});
+    // VSSIP is writable here (hip's and hvip's VSSIP are this bit); VSTIP
+    // and VSEIP come from hvip and Sstc, through mip().
+    implement({0, 0x2222 | MIP_VSSIP, 0x2aaa | MIP_HS_MASK, MIP});
     // Machine Configuration
     implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
@@ -708,57 +791,132 @@ u64 Csrs::read(unsigned addr) {
     return readImpl(addr, true);
 }
 
+unsigned Csrs::virtualAlias(unsigned addr) {
+    switch (addr) {
+    case SSTATUS: return VSSTATUS;
+    case SIE: return VSIE;
+    case STVEC: return VSTVEC;
+    case SSCRATCH: return VSSCRATCH;
+    case SEPC: return VSEPC;
+    case SCAUSE: return VSCAUSE;
+    case STVAL: return VSTVAL;
+    case SIP: return VSIP;
+    case STIMECMP: return VSTIMECMP;
+    case SATP: return VSATP;
+    default: return 0;
+    }
+}
+
+[[noreturn]] static void illegalCsr() { throw Exception(EXCEPTION_ILLEGAL_INSTR, 0); }
+[[noreturn]] static void virtualCsr() { throw Exception(EXCEPTION_VIRTUAL_INSTR, 0); }
+
+unsigned Csrs::checkAccess(unsigned addr, bool write) const {
+    // A CSR the hart lacks is illegal from every mode, VS and VU included:
+    // the virtual-instruction exception is only for what HS-mode has. The
+    // debug registers (0x7b0-0x7bf) are reachable from Debug Mode alone,
+    // which this hart has none of.
+    if (!implemented.test(addr) || (addr & 0xff0) == 0x7b0) illegalCsr();
+    if (write && (addr >> 10) == 0b11) illegalCsr();
+    // Bits 9:8 name the lowest privilege allowed: U, S, H (HS-mode and the
+    // VS CSRs) or M. HS-mode ranks between S and M for this, which is what
+    // keeps VS-mode out of the hypervisor's CSRs.
+    const unsigned need = (addr >> 8) & 0b11;
+    const unsigned have = privilege == PRIV_M ? 3 : privilege == PRIV_S ? (virt ? 1 : 2) : 0;
+    if (have < need) {
+        // From VS or VU, an access HS-mode could make (TVM aside) is the
+        // hypervisor's to emulate or refuse: a virtual-instruction
+        // exception. One HS-mode could not make either is illegal.
+        if (virt && need <= 2) {
+            checkGates(addr, PRIV_S, false);
+            virtualCsr();
+        }
+        illegalCsr();
+    }
+    return checkGates(addr, privilege, virt);
+}
+
+unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v) const {
+    const auto stateen = [&](unsigned index) { return regs[MSTATEEN0 + index]; };
+    switch (addr) {
+    case SATP:
+        // TVM traps HS-mode's satp, and VTVM VS-mode's (which is vsatp).
+        if (v ? (regs[HSTATUS] & HSTATUS_VTVM) != 0 : (priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)))
+            v ? virtualCsr() : illegalCsr();
+        break;
+    case HGATP:
+        if (!v && priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)) illegalCsr();
+        break;
+    case STIMECMP:
+    case VSTIMECMP:
+        // Below M, (v)stimecmp needs menvcfg.STCE and mcounteren.TM; from
+        // VS-mode it needs henvcfg.STCE and hcounteren.TM too, and lacking
+        // those is the hypervisor's business.
+        if (priv < PRIV_M && (!(regs[MENVCFG] & MENVCFG_STCE) || !(regs[MCOUNTEREN] & MCOUNTEREN_TM)))
+            illegalCsr();
+        if (v && (!(regs[HCOUNTEREN] & MCOUNTEREN_TM) || !(regs[HENVCFG] & MENVCFG_STCE)))
+            virtualCsr();
+        break;
+    case SENVCFG:
+        if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_ENVCFG)) illegalCsr();
+        if (v && !(regs[HSTATEEN0] & stateen(0) & MSTATEEN0_ENVCFG)) virtualCsr();
+        break;
+    case HENVCFG:
+        if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_ENVCFG)) illegalCsr();
+        break;
+    default:
+        if (addr >= SSTATEEN0 && addr <= SSTATEEN3) {
+            const unsigned i = addr - SSTATEEN0;
+            if (priv < PRIV_M && !(stateen(i) & STATEEN_SE)) illegalCsr();
+            if (v && !(regs[HSTATEEN0 + i] & stateen(i) & STATEEN_SE)) virtualCsr();
+        } else if (addr >= HSTATEEN0 && addr <= HSTATEEN3) {
+            if (priv < PRIV_M && !(stateen(addr - HSTATEEN0) & STATEEN_SE)) illegalCsr();
+        } else if ((addr & ~0x1fu) == 0xc00) {
+            // cycle/time/instret/hpmcounterN: below M only if mcounteren
+            // enables the bit; in VS and VU only if hcounteren does too, and
+            // in U and VU only if scounteren does as well.
+            const u64 bit = 1ull << (addr & 0x1f);
+            if (priv < PRIV_M && !(regs[MCOUNTEREN] & bit)) illegalCsr();
+            if (v && !(regs[HCOUNTEREN] & bit)) virtualCsr();
+            if (priv == PRIV_U && !(regs[SCOUNTEREN] & bit)) v ? virtualCsr() : illegalCsr();
+        } else if (isFpCsr(addr) || isVectorCsr(addr)) {
+            // fflags, frm and fcsr are FP state, and with FS Off every
+            // access to them is illegal, exactly as an FP instruction is;
+            // the vector CSRs likewise with VS. With V = 1 vsstatus's field
+            // must be on as well as mstatus's.
+            const unsigned shift = isFpCsr(addr) ? MSTATUS_FS_SHIFT : MSTATUS_VS_SHIFT;
+            if (extensionField(regs[MSTATUS], shift) == MSTATUS_FS_OFF
+                    || (v && extensionField(regs[VSSTATUS], shift) == MSTATUS_FS_OFF))
+                illegalCsr();
+        }
+        break;
+    }
+    if (v) {
+        if (const unsigned alias = virtualAlias(addr)) return alias;
+    }
+    return addr;
+}
+
 u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
-    // Throw exception for reading without appropriate privilege
-    if (privilege < ((addr >> 8) & 0b11)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // cycle/time/instret/hpmcounters are visible below M only if mcounteren
-    // enables the bit, and below S only if scounteren also enables it.
-    if ((addr & ~0x1fu) == 0xc00) {
-        u64 bit = 1ull << (addr & 0x1f);
-        if (privilege < PRIV_M && !(regs[MCOUNTEREN] & bit)) {
-            throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-        }
-        if (privilege < PRIV_S && !(regs[SCOUNTEREN] & bit)) {
-            throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-        }
-    }
-    // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
-    if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Below M, stimecmp needs both mcounteren.TM and menvcfg.STCE. Without
-    // H there is no virtual-instruction case, so either missing is illegal.
-    if (addr == STIMECMP && privilege < PRIV_M
-            && (!(regs[MCOUNTEREN] & MCOUNTEREN_TM) || !(regs[MENVCFG] & MENVCFG_STCE))) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Throw exception for accessing debug registers
-    if ((addr & 0xff0) == 0x7b0) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    if (!stateenAllows(addr)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
-    // access to them traps, exactly as an FP instruction would; the vector
-    // CSRs likewise with VS.
-    if (isFpCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_FS_SHIFT) == MSTATUS_FS_OFF) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    if (isVectorCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_VS_SHIFT) == MSTATUS_FS_OFF) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Throw exception if not implemented
-    if (!implemented.test(addr)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    addr = checkAccess(addr, false);
+    // The views no mask and alias can express: VS-mode's interrupt CSRs,
+    // which show the VS bits of mip and mie one place lower and only where
+    // hideleg delegates them, hvip, whose VSSIP is mip's, and hstateenN,
+    // where every bit mstateenN clears reads zero.
+    switch (addr) {
+    case VSIP: return (mip() & regs[HIDELEG] & MIP_VS_MASK) >> 1;
+    case VSIE: return (regs[MIE] & regs[HIDELEG] & MIP_VS_MASK) >> 1;
+    case HVIP: return (regs[HVIP] | regs[MIP]) & MIP_VS_MASK;
+    default:
+        if (addr >= HSTATEEN0 && addr <= HSTATEEN3) return regs[addr] & regs[MSTATEEN0 + addr - HSTATEEN0];
+        break;
     }
     const CsrEntry &entry = table[addr];
     const u64 readMask = entry.readMask & sViewMask(addr);
     addr = entry.alias ? *entry.alias : addr;
+    // VS and VU read the guest's time, which is the hart's offset by
+    // htimedelta.
     u64 reg = (addr == MIP && withSeipLine) ? mip()
-            : addr == TIME ? time()
+            : addr == TIME ? time() + (virt ? regs[HTIMEDELTA] : 0)
             : addr == SCOUNTOVF ? scountovf()
             : regs[addr];
     u64 val = entry.shift ? reg >> *entry.shift : reg;
@@ -772,20 +930,11 @@ u64 Csrs::sViewMask(unsigned addr) const {
     return (addr == SIE || addr == SIP) ? regs[MIDELEG] : ~0ull;
 }
 
-// Below M, sstateenN needs mstateenN.SE and senvcfg needs mstateen0.ENVCFG.
-// U-mode is already refused both by privilege, and without H there is no
-// hstateen to consult and no virtual-instruction case: a refusal is illegal.
-bool Csrs::stateenAllows(unsigned addr) const {
-    if (privilege == PRIV_M) return true;
-    if (addr >= SSTATEEN0 && addr <= SSTATEEN3)
-        return regs[MSTATEEN0 + (addr - SSTATEEN0)] & STATEEN_SE;
-    if (addr == SENVCFG) return regs[MSTATEEN0] & MSTATEEN0_ENVCFG;
-    return true;
-}
-
 std::optional<u64> Csrs::debugRead(unsigned addr) {
     const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
+    const bool savedVirt = virt;
     privilege = PRIV_M;
+    virt = false;
     // Only the FP and vector CSRs need FS or VS on; raised for the rest,
     // mstatus and sstatus would read back as Dirty (without SD) instead of
     // what they hold.
@@ -797,14 +946,17 @@ std::optional<u64> Csrs::debugRead(unsigned addr) {
     } catch (const Exception &) {
     }
     privilege = savedPrivilege;
+    virt = savedVirt;
     regs[MSTATUS] = savedStatus;
     return value;
 }
 
 bool Csrs::debugWrite(unsigned addr, u64 value) {
     const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
+    const bool savedVirt = virt;
     const bool fpCsr = isFpCsr(addr), vectorCsr = isVectorCsr(addr);
     privilege = PRIV_M;
+    virt = false;
     if (fpCsr) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
     if (vectorCsr) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT;
     bool ok = true;
@@ -814,6 +966,7 @@ bool Csrs::debugWrite(unsigned addr, u64 value) {
         ok = false;
     }
     privilege = savedPrivilege;
+    virt = savedVirt;
     // A write to an FP or vector CSR leaves FS, VS and SD as it found them;
     // any other write, mstatus's own included, stands.
     if (fpCsr || vectorCsr) regs[MSTATUS] = savedStatus;
@@ -821,46 +974,36 @@ bool Csrs::debugWrite(unsigned addr, u64 value) {
 }
 
 void Csrs::write(unsigned addr, u64 value) {
-    // Throw exception for writing to read-only CSRs
-    if ((addr >> 10) == 0b11) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    const unsigned target = checkAccess(addr, true);
+    // VS-mode's satp turns away a mode the hart lacks whole, as satp does;
+    // a write to vsatp by name only keeps the old mode (legalizeVsatp), as
+    // Spike has the two.
+    if (addr == SATP && target == VSATP) value = legalizeSatp(regs[VSATP], value);
+    addr = target;
+    switch (addr) {
+    case VSIP: {
+        const u64 mask = regs[HIDELEG] & MIP_VSSIP;
+        regs[MIP] = (regs[MIP] & ~mask) | ((value << 1) & mask);
+        return;
     }
-    // Throw exception for writing without appropriate privilege
-    if (privilege < ((addr >> 8) & 0b11)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    case VSIE: {
+        const u64 mask = regs[HIDELEG] & MIP_VS_MASK;
+        regs[MIE] = (regs[MIE] & ~mask) | ((value << 1) & mask);
+        return;
     }
-    // TVM traps satp access from S-mode, not the rest of the S-mode CSRs.
-    if (addr == SATP && privilege == PRIV_S && ((regs[MSTATUS] >> 20) & 1) == 1) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Below M, stimecmp needs both mcounteren.TM and menvcfg.STCE. Without
-    // H there is no virtual-instruction case, so either missing is illegal.
-    if (addr == STIMECMP && privilege < PRIV_M
-            && (!(regs[MCOUNTEREN] & MCOUNTEREN_TM) || !(regs[MENVCFG] & MENVCFG_STCE))) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Throw exception for accessing debug registers
-    if ((addr & 0xff0) == 0x7b0) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    if (!stateenAllows(addr)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // fflags, frm and fcsr are FP state, and with mstatus.FS Off every
-    // access to them traps, exactly as an FP instruction would; the vector
-    // CSRs likewise with VS.
-    if (isFpCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_FS_SHIFT) == MSTATUS_FS_OFF) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    if (isVectorCsr(addr) && extensionField(regs[MSTATUS], MSTATUS_VS_SHIFT) == MSTATUS_FS_OFF) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
-    }
-    // Throw exception if not implemented
-    if (!implemented.test(addr)) {
-        throw Exception(EXCEPTION_ILLEGAL_INSTR, 0);
+    case HVIP:
+        regs[MIP] = (regs[MIP] & ~MIP_VSSIP) | (value & MIP_VSSIP);
+        regs[HVIP] = value & (MIP_VSTIP | MIP_VSEIP);
+        return;
+    default:
+        break;
     }
     const CsrEntry &entry = table[addr];
-    const u64 writeMask = entry.writeMask & sViewMask(addr);
+    u64 writeMask = entry.writeMask & sViewMask(addr);
+    // henvcfg's STCE and PBMTE take a write only while menvcfg's are set
+    // (Spike's henvcfg); hstateenN's bits only where mstateenN's are.
+    if (addr == HENVCFG) writeMask &= regs[MENVCFG] | ~(MENVCFG_STCE | MENVCFG_PBMTE);
+    if (addr >= HSTATEEN0 && addr <= HSTATEEN3) writeMask &= regs[MSTATEEN0 + addr - HSTATEEN0];
     addr = entry.alias ? *entry.alias : addr;
     u64 old = regs[addr];
     // Clearing STCE hands STIP back to software, holding the value Sstc last
@@ -897,10 +1040,15 @@ void Csrs::write(unsigned addr, u64 value) {
     }
     // A write to any view of fcsr modifies FP state, which makes it Dirty
     // whether or not the value changed; so does one to vstart or vcsr for
-    // the vector state (sail's set_vstart and write_vcsr).
-    if (addr == FCSR) regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;
-    if (addr == VSTART || addr == VCSR)
-        regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT) | MSTATUS_SD;
+    // the vector state (sail's set_vstart and write_vcsr). With V = 1 the
+    // guest's vsstatus goes Dirty as well.
+    if (addr == FCSR) markDirty(MSTATUS_FS_SHIFT);
+    if (addr == VSTART || addr == VCSR) markDirty(MSTATUS_VS_SHIFT);
+}
+
+void Csrs::markDirty(unsigned shift) {
+    regs[MSTATUS] |= (MSTATUS_FS_DIRTY << shift) | MSTATUS_SD;
+    if (virt) regs[VSSTATUS] |= (MSTATUS_FS_DIRTY << shift) | MSTATUS_SD;
 }
 
 // The read half of a CSRRS/CSRRC leaves out the SEIP line (see seipLine);
@@ -938,8 +1086,15 @@ void Csrs::idleCounters(u64 n, u64 priv) {
     regs[TIME] += n;
 }
 
-u64 Csrs::inhibitBit(u64 priv) {
-    return priv == PRIV_M ? MHPMEVENT_MINH : priv == PRIV_S ? MHPMEVENT_SINH : MHPMEVENT_UINH;
+// `mode` is Csrs::mode()'s: VS and VU have inhibit bits of their own.
+u64 Csrs::inhibitBit(u64 mode) {
+    switch (mode) {
+    case PRIV_M: return MHPMEVENT_MINH;
+    case PRIV_S: return MHPMEVENT_SINH;
+    case PRIV_S | MODE_VIRT: return MHPMEVENT_VSINH;
+    case PRIV_U | MODE_VIRT: return MHPMEVENT_VUINH;
+    default: return MHPMEVENT_UINH;
+    }
 }
 
 void Csrs::updateHpmCounting() {
@@ -1073,8 +1228,11 @@ u64 Csrs::scountovf() const {
     u64 value = 0;
     for (unsigned n = 3; n <= 31; ++n)
         value |= (regs[MHPMEVENT3 + n - 3] >> 63) << n;
-    // S-mode sees only the counters M-mode has opened to it.
-    return privilege == PRIV_M ? value : value & regs[MCOUNTEREN];
+    // S-mode sees only the counters M-mode has opened to it, and VS-mode
+    // only those HS-mode has opened to it as well.
+    if (privilege != PRIV_M) value &= regs[MCOUNTEREN];
+    if (virt) value &= regs[HCOUNTEREN];
+    return value;
 }
 
 Hart::Hart() : pc{0} {}
@@ -1083,7 +1241,7 @@ void Hart::idle(u64 steps) {
     stepCount += steps;
     // What `steps` calls to tickCounters(false) would have done: cycles pass
     // (unless inhibited), nothing retires, and time moves on.
-    csrs.idleCounters(steps, csrs.privilege);
+    csrs.idleCounters(steps, csrs.mode());
 }
 
 void Hart::loadElf(const Elf &elf) {
@@ -2287,17 +2445,13 @@ u64 Hart::execute() {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
             switch (instr.rs1() == 0 ? instr.func12() : ~0u) {
-            case FUNCT12_ECALL: {
-                if (csrs.privilege == PRIV_M) {
-                    throw Exception(EXCEPTION_M_ECALL, 0);
-                } else if (csrs.privilege == PRIV_S) {
-                    throw Exception(EXCEPTION_S_ECALL, 0);
-                } else if (csrs.privilege == PRIV_U) {
-                    throw Exception(EXCEPTION_U_ECALL, 0);
-                }
-                throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
-                break;
-            }
+            case FUNCT12_ECALL:
+                // VS-mode's ECALL has a cause of its own (10); VU-mode's is
+                // U-mode's.
+                if (csrs.privilege == PRIV_M) throw Exception(EXCEPTION_M_ECALL, 0);
+                if (csrs.privilege == PRIV_S)
+                    throw Exception(csrs.virt ? EXCEPTION_VS_ECALL : EXCEPTION_S_ECALL, 0);
+                throw Exception(EXCEPTION_U_ECALL, 0);
             case FUNCT12_EBREAK:
                 throw Exception(EXCEPTION_BREAKPOINT, pc);
             case FUNCT12_MRET:
@@ -2308,11 +2462,15 @@ u64 Hart::execute() {
                 next_pc = pc;
                 break;
             case FUNCT12_SRET:
-                // mstatus.TSR keeps S-mode from returning on its own, so that
-                // M-mode software can step in on every sret.
-                if (csrs.privilege < PRIV_S
-                        || (csrs.privilege == PRIV_S
-                            && ((csrs.regs[MSTATUS] >> 22) & 1))) {
+                // In V = 1, SRET is VS-mode's own unless hstatus.VTSR hands
+                // it to HS-mode; VU-mode's is a virtual instruction. In V = 0,
+                // mstatus.TSR keeps HS-mode from returning on its own, so
+                // that M-mode software can step in on every SRET.
+                if (csrs.virt) {
+                    if (csrs.privilege == PRIV_U || (csrs.regs[HSTATUS] & HSTATUS_VTSR))
+                        throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
+                } else if (csrs.privilege < PRIV_S
+                        || (csrs.privilege == PRIV_S && (csrs.regs[MSTATUS] & MSTATUS_TSR))) {
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                 }
                 trapExit(PRIV_S);
@@ -2333,13 +2491,19 @@ u64 Hart::execute() {
                 // spec lets a wait trap once it outlasts a bounded time; the
                 // bound here is zero. U-mode WFI always traps, as sail.json's
                 // wfi_available_to_user_mode = false has it, and S-mode WFI
-                // traps under mstatus.TW when it would have to wait.
+                // traps under mstatus.TW when it would have to wait. With
+                // TW clear, VU-mode's WFI is a virtual instruction, and so is
+                // a VS-mode WFI that would wait under hstatus.VTW.
+                const bool tw = csrs.regs[MSTATUS] & MSTATUS_TW;
                 if (csrs.privilege == PRIV_U) {
-                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    throw Exception(csrs.virt && !tw ? EXCEPTION_VIRTUAL_INSTR : EXCEPTION_ILLEGAL_INSTR,
+                                    instr.raw);
                 }
                 const bool wake = csrs.mip() & csrs.regs[MIE];
-                if (!wake && csrs.privilege == PRIV_S && (csrs.regs[MSTATUS] & MSTATUS_TW)) {
-                    throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                if (!wake && csrs.privilege == PRIV_S) {
+                    if (tw) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    if (csrs.virt && (csrs.regs[HSTATUS] & HSTATUS_VTW))
+                        throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
                 }
                 // The WFI itself retires either way, so a wake-up interrupt
                 // is taken with the PC already past it, as the spec requires.
@@ -2348,15 +2512,19 @@ u64 Hart::execute() {
             }
             default:
                 // SFENCE.VMA, SINVAL.VMA, SFENCE.W.INVAL and SFENCE.INVAL.IR
-                // are all S-mode-or-higher: illegal in U-mode outright. TVM
-                // only traps supervisor MMU management proper (SFENCE.VMA
-                // and SINVAL.VMA), not the ordering fences: SFENCE.W.INVAL
-                // and SFENCE.INVAL.IR stay legal in S-mode regardless of TVM.
+                // are all S-mode-or-higher: illegal in U-mode outright, and a
+                // virtual instruction in VU-mode. TVM (VTVM in VS-mode) only
+                // traps supervisor MMU management proper (SFENCE.VMA and
+                // SINVAL.VMA), not the ordering fences: SFENCE.W.INVAL and
+                // SFENCE.INVAL.IR stay legal in S-mode regardless of TVM.
                 switch (instr.funct7()) {
                 case FUNCT7_SFENCE_VMA:
                 case FUNCT7_SINVAL_VMA:
-                    if (csrs.privilege == PRIV_U
-                            || (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 20) & 1) == 1)) {
+                    if (csrs.virt) {
+                        if (csrs.privilege == PRIV_U || (csrs.regs[HSTATUS] & HSTATUS_VTVM))
+                            throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
+                    } else if (csrs.privilege == PRIV_U
+                            || (csrs.privilege == PRIV_S && (csrs.regs[MSTATUS] & MSTATUS_TVM))) {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
                     // rs1 = x0 means every address and rs2 = x0 every
@@ -2372,9 +2540,27 @@ u64 Hart::execute() {
                         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                     }
                     if (csrs.privilege == PRIV_U) {
-                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                        throw Exception(csrs.virt ? EXCEPTION_VIRTUAL_INSTR : EXCEPTION_ILLEGAL_INSTR,
+                                        instr.raw);
                     }
                     break;
+                case FUNCT7_HFENCE_VVMA:
+                case FUNCT7_HINVAL_VVMA:
+                case FUNCT7_HFENCE_GVMA:
+                case FUNCT7_HINVAL_GVMA: {
+                    // HS-mode's (and M-mode's) fences for the guest's two
+                    // translation stages; TVM keeps the G-stage ones from
+                    // HS-mode as it does SFENCE.VMA.
+                    const bool gstage = instr.funct7() == FUNCT7_HFENCE_GVMA
+                                     || instr.funct7() == FUNCT7_HINVAL_GVMA;
+                    if (csrs.virt) throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
+                    if (csrs.privilege == PRIV_U
+                            || (gstage && csrs.privilege == PRIV_S && (csrs.regs[MSTATUS] & MSTATUS_TVM))) {
+                        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                    }
+                    fenceGuestTlb();
+                    break;
+                }
                 default:
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
                 }
@@ -2511,17 +2697,17 @@ u64 Hart::execute() {
             switch (instr.func12()) {
             case FUNCT12_CBO_CLEAN:
             case FUNCT12_CBO_FLUSH:
-                if (!cboEnabled(ENVCFG_CBCFE)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                requireCbo(ENVCFG_CBCFE, instr);
                 cacheBlockManage(rs1);
                 break;
             case FUNCT12_CBO_INVAL:
                 // CBIE only chooses between flushing and invalidating, which
                 // without a cache are the same nothing; 0b00 alone matters.
-                if (!cboEnabled(ENVCFG_CBIE_MASK)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                requireCbo(ENVCFG_CBIE_MASK, instr);
                 cacheBlockManage(rs1);
                 break;
             case FUNCT12_CBO_ZERO:
-                if (!cboEnabled(ENVCFG_CBZE)) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+                requireCbo(ENVCFG_CBZE, instr);
                 cacheBlockZero(rs1);
                 break;
             default:
@@ -2538,8 +2724,13 @@ u64 Hart::execute() {
     return next_pc;
 }
 
+// FS has to be on in mstatus, and in a guest in vsstatus too; either off is
+// an illegal instruction, not a virtual one.
 void Hart::requireFpu(const Instr &instr) const {
-    if (((csrs.regs[MSTATUS] >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF) {
+    const auto off = [](u64 status) {
+        return ((status >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF;
+    };
+    if (off(csrs.regs[MSTATUS]) || (csrs.virt && off(csrs.regs[VSSTATUS]))) {
         // The Zcd forms land here too, and a compressed instruction reports
         // its own 16 bits, not whatever follows it.
         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.isCompressed() ? instr.rawC() : instr.raw);
@@ -2558,9 +2749,7 @@ unsigned Hart::roundingMode(const Instr &instr) const {
     return rm;
 }
 
-void Hart::markFpDirty() {
-    csrs.regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT) | MSTATUS_SD;
-}
+void Hart::markFpDirty() { csrs.markDirty(MSTATUS_FS_SHIFT); }
 
 // The flags accrue. FS goes Dirty only when fflags actually changes, which is
 // sail's Fflags_Dirty_Precise: an instruction raising a flag already set has
@@ -2908,6 +3097,8 @@ void Hart::fenceTlb(std::optional<u64> vaddr, std::optional<u64> asid) {
     for (auto &entry : dtlb) fence(entry);
 }
 
+void Hart::fenceGuestTlb() { flushTlb(); }
+
 static u8 pmpNeed(Access type) {
     // An AMO reads through its store's type, and needs W for it, which
     // implies R: pmpcfg never holds W without R.
@@ -3211,14 +3402,21 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
     }
 }
 
-// A CBO.* runs in M-mode always, in S-mode when menvcfg enables it and in
-// U-mode when senvcfg does too. The real privilege counts, not MPRV's: the
-// gate is on executing the instruction, not on the access it makes. `field`
-// is a one-bit enable, or CBIE, which any value but 0b00 opens.
-bool Hart::cboEnabled(u64 field) const {
-    if (csrs.privilege == PRIV_M) return true;
-    if (!(csrs.regs[MENVCFG] & field)) return false;
-    return csrs.privilege == PRIV_S || (csrs.regs[SENVCFG] & field);
+// A CBO.* runs in M-mode always, in (H)S-mode when menvcfg enables it and in
+// U-mode when senvcfg does too; in VS-mode henvcfg must enable it as well,
+// and in VU-mode senvcfg too, and what menvcfg allows but henvcfg or senvcfg
+// withholds from a guest is a virtual instruction. The real privilege counts,
+// not MPRV's: the gate is on executing the instruction, not on the access it
+// makes. `field` is a one-bit enable, or CBIE, which any value but 0b00 opens.
+void Hart::requireCbo(u64 field, const Instr &instr) const {
+    if (csrs.privilege == PRIV_M) return;
+    const bool m = csrs.regs[MENVCFG] & field;
+    const bool h = csrs.regs[HENVCFG] & field;
+    const bool s = csrs.regs[SENVCFG] & field;
+    if (!m || (csrs.privilege == PRIV_U && !csrs.virt && !s))
+        throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
+    if (csrs.virt && (!h || (csrs.privilege == PRIV_U && !s)))
+        throw Exception(EXCEPTION_VIRTUAL_INSTR, instr.raw);
 }
 
 void Hart::cacheBlockManage(u64 vaddr) {
@@ -3396,117 +3594,195 @@ static u64 trapVector(u64 tvec, u64 code, bool interrupt) {
     return base;
 }
 
+// Whether a load or store the current instruction makes is a guest's (V = 1
+// translation and protection): from VS or VU, under MPRV with MPV set and
+// MPP below M, and for the hypervisor loads and stores.
+bool Hart::dataAccessVirt() const {
+    if (forcedVirt) return true;
+    const u64 mstatus = csrs.regs[MSTATUS];
+    if (mstatus & MSTATUS_MPRV)
+        return (mstatus & MSTATUS_MPV) && ((mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK) != PRIV_M;
+    return csrs.virt;
+}
+
 void Hart::trapEntry(const Exception &e) {
-    u64 deleg = e.interrupt ? csrs.regs[MIDELEG] : csrs.regs[MEDELEG];
-    bool to_s = csrs.privilege <= PRIV_S && ((deleg >> (e.code & 0x3f)) & 1);
-    if (to_s) {
-        // Save PC to SEPC
-        csrs.regs[SEPC] = pc;
-        // Save cause and interrupt bit to SCAUSE
-        csrs.regs[SCAUSE] = (e.code & 0x3f) | (e.interrupt ? (1ull << 63) : 0);
-        // Save val to STVAL
-        csrs.regs[STVAL] = e.val;
-
-        u64 sstatus = csrs.regs[MSTATUS];
-        // Save privilege
-        sstatus = (sstatus & ~(1ull << 8)) | ((csrs.privilege & 1) << 8);
-        // Save interrupt enable bit
-        sstatus = (sstatus & ~(1ull << 5)) | (((sstatus >> 1) & 1) << 5);
-        // Disable interrupts
-        sstatus &= ~(1ull << 1);
-        csrs.regs[MSTATUS] = sstatus;
-
-        csrs.privilege = PRIV_S;
-        // Jump to trap handler
-        pc = trapVector(csrs.regs[STVEC], e.code, e.interrupt);
-        return;
+    const u64 bit = e.code & 0x3f;
+    const u64 interruptBit = e.interrupt ? 1ull << 63 : 0;
+    const u64 priv = csrs.privilege;
+    const bool fromVirt = csrs.virt;
+    // GVA (hstatus or mstatus) says the trap wrote a guest virtual address to
+    // stval or mtval: an address-carrying exception raised by a guest's
+    // fetch (or EBREAK, whose tval is its pc) or a guest's load or store.
+    bool gva = false;
+    if (!e.interrupt) {
+        switch (e.code) {
+        case EXCEPTION_INSTR_MISALIGN:
+        case EXCEPTION_INSTR_ACCESS:
+        case EXCEPTION_BREAKPOINT:
+        case EXCEPTION_INSTR_PAGE:
+        case EXCEPTION_INSTR_GUEST_PAGE:
+            gva = fromVirt;
+            break;
+        case EXCEPTION_LOAD_MISALIGN:
+        case EXCEPTION_LOAD_ACCESS:
+        case EXCEPTION_STORE_MISALIGN:
+        case EXCEPTION_STORE_ACCESS:
+        case EXCEPTION_LOAD_PAGE:
+        case EXCEPTION_STORE_PAGE:
+        case EXCEPTION_LOAD_GUEST_PAGE:
+        case EXCEPTION_STORE_GUEST_PAGE:
+            gva = dataAccessVirt();
+            break;
+        default:
+            break;
+        }
     }
 
-    // Save PC to MEPC
+    if (priv <= PRIV_S) {
+        // From VS or VU, what HS-mode has delegated onward (hedeleg, under
+        // medeleg's; hideleg, for VS-mode's own interrupts) goes straight to
+        // VS-mode; what M-mode has delegated goes to HS-mode.
+        const u64 hsDeleg = e.interrupt ? csrs.regs[MIDELEG] : csrs.regs[MEDELEG];
+        const u64 vsDeleg = !fromVirt ? 0
+                          : e.interrupt ? csrs.regs[HIDELEG]
+                          : csrs.regs[MEDELEG] & csrs.regs[HEDELEG];
+        if ((vsDeleg >> bit) & 1) {
+            // VS-mode sees its interrupts where an S-mode would: VSSI, VSTI
+            // and VSEI arrive as SSI, STI and SEI.
+            const u64 cause = e.interrupt && (e.code == 2 || e.code == 6 || e.code == 10)
+                            ? e.code - 1 : e.code;
+            csrs.regs[VSEPC] = pc;
+            csrs.regs[VSCAUSE] = cause | interruptBit;
+            csrs.regs[VSTVAL] = e.val;
+            u64 s = csrs.regs[VSSTATUS];
+            s = (s & ~MSTATUS_SPP) | (priv == PRIV_S ? MSTATUS_SPP : 0);
+            s = (s & ~MSTATUS_SPIE) | ((s & MSTATUS_SIE) ? MSTATUS_SPIE : 0);
+            s &= ~MSTATUS_SIE;
+            csrs.regs[VSSTATUS] = s;
+            csrs.privilege = PRIV_S;
+            pc = trapVector(csrs.regs[VSTVEC], cause, e.interrupt);
+            return;
+        }
+        if ((hsDeleg >> bit) & 1) {
+            csrs.regs[SEPC] = pc;
+            csrs.regs[SCAUSE] = bit | interruptBit;
+            csrs.regs[STVAL] = e.val;
+            csrs.regs[HTVAL] = e.tval2;
+            csrs.regs[HTINST] = e.tinst;
+            u64 s = csrs.regs[MSTATUS];
+            s = (s & ~MSTATUS_SPP) | (priv == PRIV_S ? MSTATUS_SPP : 0);
+            s = (s & ~MSTATUS_SPIE) | ((s & MSTATUS_SIE) ? MSTATUS_SPIE : 0);
+            s &= ~MSTATUS_SIE;
+            csrs.regs[MSTATUS] = s;
+            // SPV and SPVP are where SRET (and the hypervisor loads and
+            // stores) go back to; SPVP is left alone by a trap from V = 0.
+            u64 h = csrs.regs[HSTATUS];
+            if (fromVirt) h = (h & ~HSTATUS_SPVP) | (priv == PRIV_S ? HSTATUS_SPVP : 0);
+            h = (h & ~HSTATUS_SPV) | (fromVirt ? HSTATUS_SPV : 0);
+            h = (h & ~HSTATUS_GVA) | (gva ? HSTATUS_GVA : 0);
+            csrs.regs[HSTATUS] = h;
+            csrs.privilege = PRIV_S;
+            csrs.virt = false;
+            pc = trapVector(csrs.regs[STVEC], e.code, e.interrupt);
+            return;
+        }
+    }
+
     csrs.regs[MEPC] = pc;
-    // Save cause and interrupt bit to MCAUSE
-    csrs.regs[MCAUSE] = (e.code & 0x3f) | (e.interrupt ? (1ull << 63) : 0);
-    // Save val to MTVAL
+    csrs.regs[MCAUSE] = bit | interruptBit;
     csrs.regs[MTVAL] = e.val;
-
+    csrs.regs[MTVAL2] = e.tval2;
+    csrs.regs[MTINST] = e.tinst;
     u64 mstatus = csrs.regs[MSTATUS];
-    // Save privilege
-    mstatus = (mstatus & ~(3ull << 11)) | (csrs.privilege << 11);
-    // Save interrupt enable bit
-    mstatus = (mstatus & ~(1ull << 7)) | (((mstatus >> 3) & 1) << 7);
-    // Disable interrupts
-    mstatus &= ~(1ull << 3);
+    mstatus = (mstatus & ~(MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT)) | (priv << MSTATUS_MPP_SHIFT);
+    mstatus = (mstatus & ~MSTATUS_MPIE) | ((mstatus & MSTATUS_MIE) ? MSTATUS_MPIE : 0);
+    mstatus &= ~MSTATUS_MIE;
+    mstatus = (mstatus & ~MSTATUS_MPV) | (fromVirt ? MSTATUS_MPV : 0);
+    mstatus = (mstatus & ~MSTATUS_GVA) | (gva ? MSTATUS_GVA : 0);
     csrs.regs[MSTATUS] = mstatus;
-
     csrs.privilege = PRIV_M;
-    // Jump to trap handler
+    csrs.virt = false;
     pc = trapVector(csrs.regs[MTVEC], e.code, e.interrupt);
 }
 
 void Hart::trapExit(u64 from) {
+    if (from == PRIV_S && csrs.virt) {
+        // SRET in VS-mode returns within the guest, by vsstatus and vsepc.
+        u64 s = csrs.regs[VSSTATUS];
+        const u64 prev = (s & MSTATUS_SPP) ? PRIV_S : PRIV_U;
+        s = (s & ~MSTATUS_SIE) | ((s & MSTATUS_SPIE) ? MSTATUS_SIE : 0);
+        s |= MSTATUS_SPIE;
+        s &= ~MSTATUS_SPP;
+        csrs.regs[VSSTATUS] = s;
+        csrs.privilege = prev;
+        pc = csrs.regs[VSEPC];
+        return;
+    }
     if (from == PRIV_S) {
-        // Restore interrupts
-        csrs.regs[MSTATUS] &= ~(1ull << 1);
-        csrs.regs[MSTATUS] |= ((csrs.regs[MSTATUS] >> 5) & 1) << 1;
-        csrs.regs[MSTATUS] |= (1ull << 5);
-        // Restore privilege
-        csrs.privilege = (csrs.regs[MSTATUS] >> 8) & PRIV_S;
-        // Clear MPRV
-        csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
-        // Clear SPP
-        csrs.regs[MSTATUS] &= ~(PRIV_S << 8);
-
-        // Jump to return address
+        // From HS-mode (or M-mode) SRET goes to SPP's privilege with
+        // hstatus.SPV's V, and MPRV clears as on any return below M.
+        u64 s = csrs.regs[MSTATUS];
+        const u64 prev = (s & MSTATUS_SPP) ? PRIV_S : PRIV_U;
+        s = (s & ~MSTATUS_SIE) | ((s & MSTATUS_SPIE) ? MSTATUS_SIE : 0);
+        s |= MSTATUS_SPIE;
+        s &= ~(MSTATUS_SPP | MSTATUS_MPRV);
+        csrs.regs[MSTATUS] = s;
+        const bool prevVirt = csrs.regs[HSTATUS] & HSTATUS_SPV;
+        csrs.regs[HSTATUS] &= ~HSTATUS_SPV;
+        csrs.privilege = prev;
+        csrs.virt = prevVirt;
         pc = csrs.regs[SEPC];
         return;
     }
 
-    // Restore interrupts
-    csrs.regs[MSTATUS] &= ~(1ull << 3);
-    csrs.regs[MSTATUS] |= ((csrs.regs[MSTATUS] >> 7) & 1) << 3;
-    csrs.regs[MSTATUS] |= (1ull << 7);
-    // Restore privilege
-    csrs.privilege = (csrs.regs[MSTATUS] >> 11) & PRIV_M;
-    if (csrs.privilege != PRIV_M) {
-        // Clear MPRV
-        csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
-    }
-    // Clear MPP
-    csrs.regs[MSTATUS] &= ~(PRIV_M << 11);
-
-    // Jump to return address
+    u64 s = csrs.regs[MSTATUS];
+    const u64 prev = (s >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+    const bool prevVirt = (s & MSTATUS_MPV) && prev != PRIV_M;
+    s = (s & ~MSTATUS_MIE) | ((s & MSTATUS_MPIE) ? MSTATUS_MIE : 0);
+    s |= MSTATUS_MPIE;
+    if (prev != PRIV_M) s &= ~MSTATUS_MPRV;
+    s &= ~((MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT) | MSTATUS_MPV);
+    csrs.regs[MSTATUS] = s;
+    csrs.privilege = prev;
+    csrs.virt = prevVirt;
     pc = csrs.regs[MEPC];
 }
 
 std::optional<u64> Hart::pendingInterrupt() {
-    u64 pending = csrs.mip() & csrs.regs[MIE];
+    const u64 pending = csrs.mip() & csrs.regs[MIE];
     if (!pending) return std::nullopt;
 
-    // Priority: MEI, MSI, MTI, SEI, SSI, STI, then Sscofpmf's LCOFI.
-    constexpr u64 order[] = {11, 3, 7, 9, 1, 5, 13};
+    // Priority: MEI, MSI, MTI, SEI, SSI, STI, then H's SGEI, VSEI, VSSI and
+    // VSTI, then Sscofpmf's LCOFI.
+    constexpr u64 order[] = {11, 3, 7, 9, 1, 5, 12, 10, 2, 6, 13};
+    const auto highest = [&](u64 set) -> std::optional<u64> {
+        for (u64 bit : order)
+            if ((set >> bit) & 1) return bit;
+        return std::nullopt;
+    };
 
-    u64 mPending = pending & ~csrs.regs[MIDELEG];
-    u64 sPending = pending &  csrs.regs[MIDELEG];
-
-    bool mEnabled = csrs.privilege < PRIV_M ||
-        (csrs.privilege == PRIV_M && ((csrs.regs[MSTATUS] >> 3) & 1));
-    bool sEnabled = csrs.privilege < PRIV_S ||
-        (csrs.privilege == PRIV_S && ((csrs.regs[MSTATUS] >> 1) & 1));
-
-    for (u64 bit : order) {
-        if (mEnabled && (mPending >> bit) & 1)
-            return bit;
-    }
-    for (u64 bit : order) {
-        if (sEnabled && (sPending >> bit) & 1)
-            return bit;
-    }
+    const u64 priv = csrs.privilege;
+    const bool virt = csrs.virt;
+    const u64 mstatus = csrs.regs[MSTATUS];
+    // M-level interrupts first, then HS-level (those mideleg gives S and
+    // hideleg keeps), which VS and VU cannot mask, then VS-level, which are
+    // only taken in VS or VU, under vsstatus.SIE.
+    const bool mEnabled = priv < PRIV_M || (mstatus & MSTATUS_MIE);
+    if (mEnabled)
+        if (auto bit = highest(pending & ~csrs.regs[MIDELEG])) return bit;
+    const bool hsEnabled = virt || priv < PRIV_S || (priv == PRIV_S && (mstatus & MSTATUS_SIE));
+    if (hsEnabled)
+        if (auto bit = highest(pending & csrs.regs[MIDELEG] & ~csrs.regs[HIDELEG])) return bit;
+    if (virt && (priv < PRIV_S || (csrs.regs[VSSTATUS] & MSTATUS_SIE)))
+        if (auto bit = highest(pending & csrs.regs[HIDELEG])) return bit;
     return std::nullopt;
 }
 
 void Hart::step() {
     trapped = false;
-    const u64 priv = csrs.privilege;
+    forcedVirt = false;
+    // The mode the step runs in, as the counters' inhibit bits see it.
+    const u64 priv = csrs.mode();
     memory.tickDevices(*this, ++stepCount);
     // Almost always zero, which spares the priority walk below.
     const u64 mip = csrs.mip();

@@ -167,7 +167,7 @@ Platform::RunResult Platform::runLoop(u64 maxSteps, const std::function<bool()> 
             // So does a cycle counter's overflow, once LCOFI is enabled: a
             // cycle passes each step, waiting or not.
             if (csrs.regs[MIE] & MIP_LCOFIP)
-                skip = std::min(skip, csrs.cyclesUntilOverflow(csrs.privilege));
+                skip = std::min(skip, csrs.cyclesUntilOverflow(csrs.mode()));
             skip = skip ? skip - 1 : 0;
             skip = std::min(skip, untilPoll - 1);
             if (maxSteps) skip = std::min(skip, maxSteps - result.steps - 1);

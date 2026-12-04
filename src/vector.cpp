@@ -46,14 +46,16 @@ constexpr int VLEN_POW = 7;
 
 static_assert(VLEN == 1u << VLEN_POW);
 
+// VS has to be on in mstatus, and in a guest in vsstatus too.
 void Hart::requireVector(const Instr &instr) const {
-    if (((csrs.regs[MSTATUS] >> MSTATUS_VS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF)
+    const auto off = [](u64 status) {
+        return ((status >> MSTATUS_VS_SHIFT) & MSTATUS_FS_MASK) == MSTATUS_FS_OFF;
+    };
+    if (off(csrs.regs[MSTATUS]) || (csrs.virt && off(csrs.regs[VSSTATUS])))
         throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
 }
 
-void Hart::markVsDirty() {
-    csrs.regs[MSTATUS] |= (MSTATUS_FS_DIRTY << MSTATUS_VS_SHIFT) | MSTATUS_SD;
-}
+void Hart::markVsDirty() { csrs.markDirty(MSTATUS_VS_SHIFT); }
 
 u64 Hart::velt(unsigned reg, u64 index, unsigned bytes) const {
     const u64 at = reg * VLEN_BYTES + index * bytes;

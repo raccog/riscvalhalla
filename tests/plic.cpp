@@ -15,7 +15,6 @@ constexpr u64 RAM_BASE = 0x80000000;
 constexpr u64 RAM_SIZE = 0x1000;
 constexpr u64 TRAP_VECTOR = RAM_BASE + 0x800;
 constexpr u32 NOP = 0x00000013;
-constexpr u64 MSTATUS_SIE = 1ull << 1;
 
 static int failures = 0;
 

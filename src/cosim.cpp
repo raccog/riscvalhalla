@@ -130,6 +130,8 @@ constexpr unsigned KEY_CSRS[] = {
     MSTATUS, MEPC, MCAUSE, MTVAL, MIE, MIP, MEDELEG, MIDELEG, MTVEC,
     SEPC, SCAUSE, STVAL, STVEC, SATP, MENVCFG, SENVCFG, FCSR, MINSTRET,
     VSTART, VCSR, VL, VTYPE,
+    HSTATUS, HEDELEG, HIDELEG, HTVAL, HTINST, HGATP, HENVCFG, MTVAL2, MTINST,
+    VSSTATUS, VSEPC, VSCAUSE, VSTVAL, VSTVEC, VSATP,
 };
 
 std::string vhex(const u8 *bytes) {
@@ -284,10 +286,10 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
     std::ostringstream diff;
     bool ran = false;
 
-    if (ref.pc() != c.pc || ref.priv() != c.priv) {
+    if (ref.pc() != c.pc || ref.priv() != c.priv || ref.virt() != c.virt) {
         diff << "  the reference is at pc " << hex(ref.pc()) << " in mode " << ref.priv()
-             << ", the hart began this step at " << hex(c.pc) << " in mode "
-             << static_cast<unsigned>(c.priv) << "\n";
+             << (ref.virt() ? " (V)" : "") << ", the hart began this step at " << hex(c.pc)
+             << " in mode " << static_cast<unsigned>(c.priv) << (c.virt ? " (V)" : "") << "\n";
     } else {
         std::vector<SpikeRef::Io> io;
         io.reserve(c.io.size());
@@ -325,6 +327,8 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
             diff << "  pc: hart " << hex(dut.pc()) << ", reference " << hex(ref.pc()) << "\n";
         if (ref.priv() != dut.priv())
             diff << "  privilege: hart " << dut.priv() << ", reference " << ref.priv() << "\n";
+        if (ref.virt() != dut.virt())
+            diff << "  V: hart " << dut.virt() << ", reference " << ref.virt() << "\n";
         for (unsigned i = 1; i < NUM_REGS; ++i)
             if (ref.x(i) != dut.x(i))
                 diff << "  x" << i << ": hart " << hex(dut.x(i)) << ", reference " << hex(ref.x(i)) << "\n";
@@ -373,7 +377,7 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
     ++impl->count;
     if (!diff.str().empty() && ran && resyncable(c)) {
         ref.setPc(dut.pc());
-        ref.setPriv(static_cast<unsigned>(dut.priv()));
+        ref.setPriv(static_cast<unsigned>(dut.priv()), dut.virt());
         for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
         for (unsigned i = 0; i < NUM_REGS; ++i) ref.setF(i, dut.f(i));
         copyVector(ref, dut);

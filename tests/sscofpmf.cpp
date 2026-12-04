@@ -15,8 +15,6 @@ constexpr u64 RAM_SIZE = 0x1000;
 constexpr u64 TRAP_VECTOR = RAM_BASE + 0x800;
 constexpr u32 NOP = 0x00000013;    // addi x0, x0, 0
 constexpr u32 ECALL = 0x00000073;
-constexpr u64 MSTATUS_MIE = 1ull << 3;
-constexpr u64 MSTATUS_SIE = 1ull << 1;
 constexpr u64 MCAUSE_INTERRUPT = 1ull << 63;
 constexpr u64 LCOFI = 13;
 
@@ -71,10 +69,9 @@ static void putWord(Hart &hart, u64 addr, u32 word) {
 static void eventFields() {
     Csrs csrs;
     csrs.reset();
-    // OF, MINH, SINH, UINH and a 32-bit selector, as sail keeps them;
-    // VSINH and VUINH are zero without H.
+    // OF, MINH, SINH, UINH, H's VSINH and VUINH, and a 32-bit selector.
     csrs.write(event(3), ~0ull);
-    CHECK(csrs.read(event(3)) == 0xf0000000ffffffffull);
+    CHECK(csrs.read(event(3)) == 0xfc000000ffffffffull);
     CHECK(csrs.read(event(31)) == 0);
 }
 
@@ -230,9 +227,11 @@ static void interruptBits() {
     Csrs csrs;
     csrs.reset();
     csrs.write(MIE, ~0ull);
-    CHECK(csrs.read(MIE) == 0x2aaa);
+    // H's VSSIE, VSTIE, VSEIE and SGEIE sit beside the rest; mideleg holds
+    // their bits read-only one.
+    CHECK(csrs.read(MIE) == (0x2aaa | MIP_HS_MASK));
     csrs.write(MIDELEG, ~0ull);
-    CHECK(csrs.read(MIDELEG) == 0x2222);
+    CHECK(csrs.read(MIDELEG) == (0x2222 | MIP_HS_MASK));
     csrs.write(MIP, MIP_LCOFIP);
     CHECK(csrs.read(MIP) == MIP_LCOFIP);
     CHECK(csrs.read(SIP) == MIP_LCOFIP);

@@ -30,6 +30,8 @@ struct Commit {
     u8 insnLen = 0;         // 2 or 4, or 0 with insn
     u8 priv = 0;            // the mode the step ran in
     u8 nextPriv = 0;
+    bool virt = false;      // and H's V bit with it
+    bool nextVirt = false;
     bool trap = false;      // an exception or interrupt instead of a retire
     bool interrupt = false;
     u64 cause = 0;
@@ -77,6 +79,7 @@ private:
     u8 vBefore[NUM_REGS * VLEN_BYTES];
     u64 pc = 0;
     u64 priv = 0;
+    bool virt = false;
     u64 timeBefore = 0;
     bool waitingBefore = false;
     u32 insn = 0;
@@ -103,6 +106,8 @@ struct ArchState {
     virtual ~ArchState() = default;
     virtual u64 pc() = 0;
     virtual u64 priv() = 0;
+    // H's V bit; a hart without H leaves it false.
+    virtual bool virt() { return false; }
     virtual u64 x(unsigned reg) = 0;
     virtual u64 f(unsigned reg) = 0;
     // A vector register's VLEN bits, element 0's byte first.
@@ -121,6 +126,7 @@ struct HartState : ArchState {
     explicit HartState(Hart &hart) : hart(hart) {}
     u64 pc() override { return hart.pc; }
     u64 priv() override { return hart.csrs.privilege; }
+    bool virt() override { return hart.csrs.virt; }
     u64 x(unsigned reg) override { return hart.regs[reg]; }
     u64 f(unsigned reg) override { return hart.fregs[reg]; }
     void v(unsigned reg, u8 *out) override {
