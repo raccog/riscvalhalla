@@ -495,9 +495,21 @@ constexpr u64 ENVCFG_CBIE_ILLEGAL = 0b00;
 constexpr u64 ENVCFG_CBIE_RESERVED = 0b10;
 constexpr u64 ENVCFG_CBCFE = 1ull << 6;
 constexpr u64 ENVCFG_CBZE = 1ull << 7;
-constexpr u64 ENVCFG_SENVCFG_WRITABLE =
+// Ssnpm: senvcfg.PMM sets how many upper bits of a U-mode data address are
+// ignored -- none (0b00), 7 (0b10) or 16 (0b11). 0b01 is reserved, and a
+// write of it keeps the field's old value, as sail's legalizer does. The
+// same field in menvcfg (Smnpm, masking for S) and mseccfg (Smmpm, for M)
+// is not implemented: RVA23 asks only for U's, so menvcfg.PMM is read-only
+// zero and sail.json leaves both unsupported.
+constexpr unsigned ENVCFG_PMM_SHIFT = 32;
+constexpr u64 ENVCFG_PMM_MASK = 3ull << ENVCFG_PMM_SHIFT;
+constexpr u64 ENVCFG_PMM_RESERVED = 0b01;
+constexpr u64 ENVCFG_PMM_PMLEN7 = 0b10;
+constexpr u64 ENVCFG_PMM_PMLEN16 = 0b11;
+constexpr u64 ENVCFG_CBO_WRITABLE =
     ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
-constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_SENVCFG_WRITABLE;
+constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK;
+constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_CBO_WRITABLE;
 // Smstateen. mstateenN's SE bit lets the modes below M reach sstateenN, and
 // mstateen0's ENVCFG lets them reach senvcfg. Every other bit gates state
 // this hart lacks (Zcmt's jvt, the AIA, Sdtrig's scontext, Ssqosid, Ssctr;
@@ -1066,6 +1078,12 @@ struct Hart {
     std::array<TlbEntry, TLB_ENTRIES> dtlb{};
     u64 tlbSatp = 0;  // the satp the entries were filled under
     void flushTlb();
+
+    // Ssnpm's pointer masking of an explicit data access's effective address
+    // (never a fetch or a page-table read). load, store and the CBO.* apply
+    // it themselves; it is idempotent, so an address masked early (the AMOs',
+    // for their reservation and misaligned tval) can be passed on as it is.
+    u64 maskAddress(u64 vaddr) const;
 
     // The AMOs read through their store's access type: an AMO reports a
     // store/AMO fault for both halves of its read-modify-write.

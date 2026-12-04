@@ -485,9 +485,13 @@ static u64 legalizeTvec(u64 old, u64 written) {
 
 // CBIE's reserved 0b10 becomes 0b00 (sail's Xenvcfg_ClearPermissions), the
 // one choice that cannot hand a lower mode an operation nobody enabled.
-static u64 legalizeEnvcfg(u64, u64 written) {
+// PMM's reserved 0b01 leaves the field as it was, as sail's legalizer does
+// for a PMLEN it does not support.
+static u64 legalizeEnvcfg(u64 old, u64 written) {
     if (((written & ENVCFG_CBIE_MASK) >> ENVCFG_CBIE_SHIFT) == ENVCFG_CBIE_RESERVED)
         written &= ~ENVCFG_CBIE_MASK;
+    if (((written & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT) == ENVCFG_PMM_RESERVED)
+        written = (written & ~ENVCFG_PMM_MASK) | (old & ENVCFG_PMM_MASK);
     return written;
 }
 
@@ -1828,6 +1832,9 @@ u64 Hart::execute() {
         }
         break;
     case OPCODE_AMO:
+        // Masked up front, so the reservation, SC's match against it and a
+        // misaligned trap's tval all see the address actually accessed.
+        rs1 = maskAddress(rs1);
         // MISALIGNED_AMO is false, so a read-modify-write AMO traps rather
         // than splitting the access, and LRSC_MISALIGNED_BEHAVIOR makes SC
         // trap whether or not its reservation is still live. LR is excluded:
@@ -2684,6 +2691,27 @@ static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
     return false;
 }
 
+u64 Hart::maskAddress(u64 vaddr) const {
+    // The common case pays one test: PMM is clear unless U has asked for it.
+    const u64 pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    if (!pmm) return vaddr;
+    // senvcfg.PMM governs U alone, and under MPRV the privilege the access
+    // is made at counts, as for its translation. MXR turns masking off for
+    // every access (sail's is_pmm_applicable): software reading code as data
+    // with it set means the address as written.
+    const u64 mstatus = csrs.regs[MSTATUS];
+    u64 priv = csrs.privilege;
+    if (mstatus & MSTATUS_MPRV) priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+    if (priv != PRIV_U || (mstatus & MSTATUS_MXR)) return vaddr;
+    // The low XLEN-PMLEN bits survive. A virtual address is sign-extended
+    // from the top of them, so it is canonical whenever the bits Sv39 reads
+    // are; a physical one (satp Bare) is zero-extended.
+    const unsigned keep = 64 - (pmm == ENVCFG_PMM_PMLEN7 ? 7 : 16);
+    if ((csrs.regs[SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
+        return static_cast<u64>(static_cast<i64>(vaddr << (64 - keep)) >> (64 - keep));
+    return vaddr & ((1ull << keep) - 1);
+}
+
 u64 Hart::translate(u64 vaddr, Access type) {
     // MPRV redirects load/store (never fetch) through MPP's privilege.
     u64 priv = csrs.privilege;
@@ -2817,6 +2845,8 @@ u64 Hart::translate(u64 vaddr, Access type) {
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
+    // Faults name the masked address, as in sail: it is the one accessed.
+    vaddr = maskAddress(vaddr);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         // A fault on the translated physical access still names the vaddr
@@ -2845,6 +2875,7 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 }
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
+    vaddr = maskAddress(vaddr);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         try {
@@ -2893,6 +2924,7 @@ bool Hart::cboEnabled(u64 field) const {
 }
 
 void Hart::cacheBlockManage(u64 vaddr) {
+    vaddr = maskAddress(vaddr);
     // A block may be cleaned, flushed or invalidated wherever a load or a
     // store may go. In Sv39 W implies R, so that is the load check (MXR
     // included); A must be set, D is never looked at, and the whole block
@@ -2911,6 +2943,7 @@ void Hart::cacheBlockManage(u64 vaddr) {
 }
 
 void Hart::cacheBlockZero(u64 vaddr) {
+    vaddr = maskAddress(vaddr);
     // One translation covers the block, which cannot cross a page: it is a
     // store's, so W and D are needed and faults are a store's already. Only
     // main memory supports CBO.ZERO (sail.json's supports_cbo_zero), so a

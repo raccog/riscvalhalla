@@ -778,7 +778,7 @@
       "supported": true
     },
     "Ssnpm": {
-      "supported": false,
+      "supported": true,
       "supported_pmlen_7": true,
       "supported_pmlen_16": true
     },

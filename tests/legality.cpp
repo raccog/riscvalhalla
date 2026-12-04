@@ -175,7 +175,9 @@ static void maskedFields() {
     CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM
                                  | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE));
     csrs.write(SENVCFG, ~0ull);
-    CHECK(csrs.read(SENVCFG) == (ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE));
+    // Ssnpm's PMM (0b11, PMLEN 16) is senvcfg's alone; menvcfg has no Smnpm.
+    CHECK(csrs.read(SENVCFG) == (ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE
+                                 | ENVCFG_PMM_MASK));
     // CBIE's reserved 0b10 is written as 0b00, whatever was there before.
     for (unsigned addr : {MENVCFG, SENVCFG}) {
         csrs.write(addr, 0b10ull << ENVCFG_CBIE_SHIFT);

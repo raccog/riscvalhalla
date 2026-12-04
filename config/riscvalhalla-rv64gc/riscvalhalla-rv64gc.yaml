@@ -55,6 +55,7 @@ implemented_extensions:
   - { name: Svnapot, version: "= 1.0.0" }
   - { name: Svbare, version: "= 1.0" }
   - { name: Ssccptr, version: "= 1.0" }
+  - { name: Ssnpm, version: "= 1.0.0" }
   - { name: Sstvala, version: "= 1.0" }
   - { name: Sstvecd, version: "= 1.0" }
   - { name: Ssu64xl, version: "= 1.0" }
@@ -62,6 +63,7 @@ implemented_extensions:
   - { name: Sscounterenw, version: "= 1.0" }
   - { name: Ssstateen, version: "= 1.0.0" }
   - { name: Sstc, version: "= 1.0.0" }
+  - { name: Supm, version: "= 1.0.0" }
 
 params:
   # M params
@@ -198,6 +200,9 @@ params:
   # Smstateen params: mstateen0.ENVCFG gates senvcfg; every other gate is
   # for state the hart lacks, so read-only zero (rv64gc.h's MSTATEEN0_*)
   MSTATEEN_ENVCFG_TYPE: rw
+  # Ssnpm params: UDB takes one PMLEN; senvcfg.PMM accepts both 7 and 16
+  # (sail.json's supported_pmlen_7/16), and 7 is the one RVA23 requires.
+  PMLEN: 7
   # Zihpm params: event 1 counts cycles and 2 instructions retired
   # (HPM_EVENT_* in rv64gc.h); 0 is no event.
   HPM_EVENTS: [0, 1, 2]

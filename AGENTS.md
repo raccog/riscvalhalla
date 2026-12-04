@@ -447,6 +447,25 @@ alone: the CBO checks still read `senvcfg`'s bits. No H, so no `hstateen`
 and no virtual-instruction case. The DUT yaml needs
 `MSTATEEN_ENVCFG_TYPE: rw`. `tests/stateen.cpp` covers the masks and gates.
 
+Ssnpm (and with it Supm, which on a hart with S asks for nothing more):
+`senvcfg.PMM` (bits 33:32) masks the upper 7 (0b10) or 16 (0b11) bits of
+every U-mode data address; 0b01 is reserved and a write of it keeps the
+old field, as sail's legalizer does. `Hart::maskAddress` applies it at the
+top of `load`, `store` and both CBO paths, and the AMO case masks rs1 up
+front so LR/SC's reservation and an AMO's misaligned tval see the masked
+address. It is idempotent, which is what makes masking twice harmless. The
+privilege is the access's (MPRV with MPP=U is masked), MXR turns it off,
+fetches and page-table reads never see it, and every fault names the
+masked address. Under Sv39 the kept bits are sign-extended, so a tagged
+upper-half pointer is canonical once masked and PMLEN 16 still leaves bits
+47:39 to the canonical check; under Bare they are zero-extended. Neither
+Smnpm (`menvcfg.PMM`, masking S) nor Smmpm (`mseccfg.PMM`, M) is
+implemented -- RVA23 needs only U's -- so `menvcfg.PMM` is read-only zero
+and both stay unsupported in `sail.json`. riscv-arch-test has no
+pointer-masking tests (the S group's CSR walk only checks PMM never reads
+0b01); `tests/ssnpm.cpp` covers it. Linux 6.8 predates its use
+(`PR_SET_TAGGED_ADDR_CTRL` arrived in 6.13), so the boot never sets PMM.
+
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
 its arch tests come in four groups (`Zcb`, `ZcbM`, `ZcbZba`, `ZcbZbb`). All
@@ -481,7 +500,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssstateen and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
