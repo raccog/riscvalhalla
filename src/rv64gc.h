@@ -470,6 +470,9 @@ constexpr u64 MIP_SSIP = 1ull << 1;
 constexpr u64 MIP_STIP = 1ull << 5;
 constexpr u64 MIP_SEIP = 1ull << 9;
 constexpr u64 MIP_MEIP = 1ull << 11;
+// Sscofpmf's local counter-overflow interrupt. Software-writable in mip (and
+// in sip once delegated), so a handler clears it there itself.
+constexpr u64 MIP_LCOFIP = 1ull << 13;
 // Machine Configuration
 constexpr unsigned MENVCFG = 0x30a;
 // STimecmp Enable: lets S-mode reach stimecmp and makes it drive mip.STIP.
@@ -501,25 +504,43 @@ constexpr unsigned MCYCLE = 0xb00;
 constexpr unsigned MINSTRET = 0xb02;
 // Machine Counter Setup
 constexpr unsigned MCOUNTINHIBIT = 0x320;
-// mhpmevent3..31 are contiguous from 0x323. No hardware performance monitor is
-// implemented, so the spec's leave-them-zero option applies -- but zero has to
-// come from a register that exists, not from an unimplemented address. The
-// privileged spec makes all 29 mandatory whether or not anything counts, and
-// the arch-test boot code writes every one of them, so leaving them out put 29
-// illegal-instruction traps into the startup of every arch test.
+// mhpmevent3..31 are contiguous from 0x323, and the privileged spec makes
+// all 29 mandatory; the arch-test boot code writes every one of them.
 constexpr unsigned MHPMEVENT3 = 0x323;
 constexpr unsigned MHPMEVENT31 = 0x33f;
-// Zihpm's counters, which must exist alongside the events even when nothing
-// counts: read-only zero, as the events are.
+// Zihpm's counters. All 29 are 64-bit and writable; what they count is up to
+// their event register.
 constexpr unsigned MHPMCOUNTER3 = 0xb03;
 constexpr unsigned MHPMCOUNTER31 = 0xb1f;
 constexpr unsigned HPMCOUNTER3 = 0xc03;
 constexpr unsigned HPMCOUNTER31 = 0xc1f;
-// The counters this hart has: CY, TM and IR. They are the only writable bits
-// of mcounteren and scounteren, and CY and IR the only ones of mcountinhibit
-// (time is not a counter the hart can stop).
-constexpr u64 COUNTEREN_IMPLEMENTED = 0x7;
-constexpr u64 COUNTINHIBIT_IMPLEMENTED = 0x5;
+// Sscofpmf's fields of mhpmeventN. OF is set when the counter wraps and
+// raises LCOFI only on its 0 -> 1 edge; the xINH bits stop the counter while
+// the hart is in that mode. VSINH and VUINH (59, 58) are read-only zero
+// without H.
+constexpr u64 MHPMEVENT_OF = 1ull << 63;
+constexpr u64 MHPMEVENT_MINH = 1ull << 62;
+constexpr u64 MHPMEVENT_SINH = 1ull << 61;
+constexpr u64 MHPMEVENT_UINH = 1ull << 60;
+// The event selector is bits 31:0, as sail keeps it: any value is held, and
+// those below that name an event count it; the rest count nothing.
+constexpr u64 MHPMEVENT_EVENT = 0xffffffff;
+constexpr u64 MHPMEVENT_WRITABLE = MHPMEVENT_OF | MHPMEVENT_MINH | MHPMEVENT_SINH
+                                   | MHPMEVENT_UINH | MHPMEVENT_EVENT;
+// The events: the same numbers as the SBI PMU's hardware events, so the
+// device tree's riscv,event-to-mhpmevent map is the identity. Zero is "no
+// event", as the spec reserves it.
+constexpr u64 HPM_EVENT_CYCLES = 1;
+constexpr u64 HPM_EVENT_INSTRET = 2;
+// Sscofpmf: S-mode's read-only view of the OF bits, bit N for mhpmeventN,
+// each masked by mcounteren below M.
+constexpr unsigned SCOUNTOVF = 0xda0;
+// Every counter is implemented, so every bit of mcounteren and scounteren is
+// writable (Sscounterenw needs scounteren's for each counter that exists),
+// and every bit of mcountinhibit but TM's: time is not a counter the hart
+// can stop.
+constexpr u64 COUNTEREN_IMPLEMENTED = 0xffffffff;
+constexpr u64 COUNTINHIBIT_IMPLEMENTED = 0xfffffffd;
 // Exceptions M-mode may hand to S-mode, as sail.json's medeleg
 // delegatable_bits has them: not ECALL from M (11), nor reserved causes.
 constexpr u64 MEDELEG_DELEGATABLE = 0xcb3ff;
@@ -925,14 +946,46 @@ public:
         return value;
     }
 
+    // scountovf as the current mode reads it.
+    u64 scountovf() const;
+
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);
     void bitset(unsigned addr, u64 mask);
     void bitclear(unsigned addr, u64 mask);
 
     // Advances mcycle every step and minstret on a retired instruction,
-    // honoring mcountinhibit's CY and IR inhibit bits.
-    void tickCounters(bool instructionRetired);
+    // honoring mcountinhibit's CY and IR inhibit bits, and the hpm counters
+    // counting those events. `priv` is the mode the step ran in, which is
+    // what Sscofpmf's xINH bits filter on, not the mode a trap left behind.
+    void tickCounters(bool instructionRetired, u64 priv);
+
+    // n cycles pass with nothing retiring, in mode `priv`: idle()'s share.
+    void idleCounters(u64 n, u64 priv);
+
+    // How many cycles until a cycle-counting hpm counter overflows in mode
+    // `priv`, or UINT64_MAX if none counts there. The platform's WFI skip
+    // stops short of it, so the overflow interrupt wakes the hart on time.
+    u64 cyclesUntilOverflow(u64 priv) const;
+
+private:
+    // Which hpm counters (bit N for counter N) count cycles, and which count
+    // instructions retired: those whose event selects it and whose
+    // mcountinhibit bit is clear. Recomputed on a write to either, so a step
+    // with no counter programmed -- every step of a Linux boot -- pays
+    // nothing for them.
+    u32 hpmCycles = 0;
+    u32 hpmInstret = 0;
+    // Counters written by the instruction just executed: like minstret, the
+    // written value is what the next read sees, not written-plus-one.
+    u32 hpmWritten = 0;
+    void updateHpmCounting();
+    // Adds n to every counter in `mask` not inhibited in mode `priv`, setting
+    // OF and LCOFIP on a wrap.
+    void countHpm(u32 mask, u64 priv, u64 n);
+    static u64 inhibitBit(u64 priv);
+
+public:
 };
 
 struct Hart {

@@ -21,10 +21,10 @@ obj_dir/tests/%.o: tests/%.cpp
 
 .PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
--include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d) $(RELEASE_OBJS:.o=.d)
+-include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/simulate riscv-tests riscv-arch-test
+tests: obj_dir/clint obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/simulate riscv-tests riscv-arch-test
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/plic
@@ -33,6 +33,7 @@ tests: obj_dir/clint obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_
 	./obj_dir/failures
 	./obj_dir/fpu
 	./obj_dir/sstc
+	./obj_dir/sscofpmf
 	./obj_dir/svpbmt
 	./obj_dir/svnapot
 	./obj_dir/zicbom
@@ -123,6 +124,10 @@ obj_dir/machine: $(LIB_OBJS) obj_dir/tools/machine.o
 # measured no faster, and would tie the binary to this machine.
 RELEASE_FLAGS ?= -O3 -flto
 RELEASE_OBJS := $(LIB_SRC:%.cpp=obj_dir/release/%.o) obj_dir/release/tools/machine.o
+# Included here, not with the others above: an include expands its list at
+# once, and above this line RELEASE_OBJS is still empty, which left the
+# release objects with no header dependencies at all.
+-include $(RELEASE_OBJS:.o=.d)
 
 obj_dir/release/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -188,7 +193,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole -- which is what made Svinval a no-op here until now.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz
+ARCH_TEST_EXTENSIONS := I,M,F,D,Zcd,Zihpm,ZfaF,ZfaD,Zfhmin,ZfhminD,ExceptionsF,SmF,UF,ZicsrF,Zicsr,Zmmul,Zicntr,Zifencei,Zalrsc,Zaamo,Zba,Zbb,Zbs,Sv,Svbare,Svade,Svinval,Svpbmt,Svnapot,ExceptionsSv,Za64rs,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Sscounterenw,Zicond,Zicbom,Zicbop,Zicboz,ExceptionsZicboS,ExceptionsZicboSm,ExceptionsZicboU,SvZicbo,Zimop,Zihintntl,Zihintpause,Zca,ExceptionsZc,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,ZawrsS,ZawrsSm,ZawrsU,InterruptsSstc,Zic64bZicboz
 
 .PHONY: riscv-arch-test
 riscv-arch-test:

@@ -106,8 +106,8 @@ static void countersReachUserMode() {
     csrs.reset();
     csrs.write(MCOUNTEREN, ~0ull);
     csrs.write(SCOUNTEREN, ~0ull);
-    CHECK(csrs.read(MCOUNTEREN) == 0x7);
-    CHECK(csrs.read(SCOUNTEREN) == 0x7);
+    CHECK(csrs.read(MCOUNTEREN) == 0xffffffff);
+    CHECK(csrs.read(SCOUNTEREN) == 0xffffffff);
 
     // What Linux's vDSO does: rdtime in U-mode, once S-mode has set TM.
     csrs.privilege = PRIV_U;
@@ -126,28 +126,39 @@ static void countersReachUserMode() {
     CHECK(readTraps(csrs, TIME));
 }
 
-static void hpmCountersAreZero() {
+static void hpmCountersAreWritable() {
     Csrs csrs;
     csrs.reset();
     for (unsigned n = 3; n <= 31; ++n) {
+        const u64 value = 0x0123456789abcdefull + n;
         CHECK(!readTraps(csrs, MHPMCOUNTER3 + n - 3));
-        csrs.write(MHPMCOUNTER3 + n - 3, ~0ull);
-        CHECK(csrs.read(MHPMCOUNTER3 + n - 3) == 0);
-        CHECK(!readTraps(csrs, HPMCOUNTER3 + n - 3));
-        CHECK(csrs.read(HPMCOUNTER3 + n - 3) == 0);
+        csrs.write(MHPMCOUNTER3 + n - 3, value);
+        CHECK(csrs.read(MHPMCOUNTER3 + n - 3) == value);
+        CHECK(csrs.read(HPMCOUNTER3 + n - 3) == value);
         CHECK(writeTraps(csrs, HPMCOUNTER3 + n - 3));  // a read-only address
     }
-    // Below M, mcounteren has no bit to open them with.
-    csrs.write(MCOUNTEREN, ~0ull);
+    // Below M, each opens with its own mcounteren bit, and below S with
+    // scounteren's too.
     csrs.privilege = PRIV_S;
     CHECK(readTraps(csrs, HPMCOUNTER3));
+    csrs.privilege = PRIV_M;
+    csrs.write(MCOUNTEREN, 1u << 3);
+    csrs.privilege = PRIV_S;
+    CHECK(!readTraps(csrs, HPMCOUNTER3));
+    CHECK(readTraps(csrs, HPMCOUNTER3 + 1));
+    csrs.privilege = PRIV_U;
+    CHECK(readTraps(csrs, HPMCOUNTER3));
+    csrs.privilege = PRIV_M;
+    csrs.write(SCOUNTEREN, 1u << 3);
+    csrs.privilege = PRIV_U;
+    CHECK(!readTraps(csrs, HPMCOUNTER3));
 }
 
 static void absentExtensionsHaveNoCsrs() {
-    // seed, scountinhibit, scountovf, siselect/sireg, scontext, srmcfg,
+    // seed, scountinhibit, siselect/sireg, scontext, srmcfg,
     // sstateen0, sctrctl, mtinst, mtval2, miselect, mseccfg, pmpcfg0,
     // pmpaddr0, mstateen0, mnscratch and mnstatus.
-    for (unsigned addr : {0x015u, 0x120u, 0xda0u, 0x150u, 0x151u, 0x5a8u, 0x181u,
+    for (unsigned addr : {0x015u, 0x120u, 0x150u, 0x151u, 0x5a8u, 0x181u,
                           0x10cu, 0x14eu, 0x34au, 0x34bu, 0x350u, 0x747u, 0x3a0u,
                           0x3b0u, 0x30cu, 0x740u, 0x744u}) {
         Csrs csrs;
@@ -174,9 +185,9 @@ static void maskedFields() {
     csrs.write(MEDELEG, ~0ull);
     CHECK(csrs.read(MEDELEG) == MEDELEG_DELEGATABLE);
     CHECK(!(csrs.read(MEDELEG) & (1ull << EXCEPTION_M_ECALL)));
-    // Time is not a counter mcountinhibit can stop, and there are no others.
+    // Time is not a counter mcountinhibit can stop.
     csrs.write(MCOUNTINHIBIT, ~0ull);
-    CHECK(csrs.read(MCOUNTINHIBIT) == 0x5);
+    CHECK(csrs.read(MCOUNTINHIBIT) == 0xfffffffd);
 }
 
 static void sViewsFollowMideleg() {
@@ -272,7 +283,7 @@ int main() {
     mppIsWarl();
     tvecModeIsWarl();
     countersReachUserMode();
-    hpmCountersAreZero();
+    hpmCountersAreWritable();
     absentExtensionsHaveNoCsrs();
     maskedFields();
     sViewsFollowMideleg();

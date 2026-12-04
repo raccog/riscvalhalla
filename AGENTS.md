@@ -410,6 +410,28 @@ it implies is stated in four places that must agree: `CACHE_BLOCK_SIZE` in
 `rv64gc.h` and in the DUT yaml, `cache_block_size_exp` in `sail.json`, and
 the `riscv,cbo*-block-size` properties in the device tree.
 
+Zihpm and Sscofpmf: all 29 `mhpmcounterN` are writable 64-bit counters,
+and `mhpmeventN` selects what each counts -- 1 cycles, 2 instructions
+retired (`HPM_EVENT_*`), the SBI PMU's own numbers, which is why the device
+tree's `riscv,pmu` node needs no `riscv,event-to-mhpmevent` -- and holds
+any other value in its 32-bit selector, counting nothing, as sail does. Sail
+counts no event at all, so the arch tests (`Zihpm`, `Sscounterenw`) only
+reach counters left at event 0, where the two agree. Every bit of
+`mcounteren`, `scounteren` and `mcountinhibit` (but TM's) is writable.
+Sscofpmf adds OF and MINH/SINH/UINH to the event (VSINH/VUINH are zero
+without H), `scountovf` (the OF bits, masked by `mcounteren` below M), and
+LCOFI, interrupt 13: writable in `mip` and, once delegated, `sip`, and
+below STI in priority. A wrap sets OF and raises LCOFIP only if OF was
+clear. The xINH bits filter on the mode the step ran in, so an ECALL from U
+counts as U's. `Csrs` keeps a mask of the counters that count each event,
+recomputed on a write to an event or `mcountinhibit`, so a step with none
+programmed pays one test; a counter written by an instruction skips that
+step's increment, as `minstret` does. `Platform::run`'s WFI skip stops at a
+cycle counter's overflow when LCOFIE is set. riscv-arch-test has no
+Sscofpmf tests yet; `tests/sscofpmf.cpp` covers it. Linux's config has no
+`RISCV_PMU_SBI`, so only OpenSBI uses the counters (its banner shows
+`MHPM Info : 29` and `MIDELEG 0x2222`).
+
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
 its arch tests come in four groups (`Zcb`, `ZcbM`, `ZcbZba`, `ZcbZbb`). All
@@ -444,7 +466,7 @@ reserved .H encodings.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm (with no counters), and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt and Sstc. `misa` is read-only and reads
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with Sv39, Svbare, Svade, Svinval, Svpbmt, Sscofpmf and Sstc. `misa` is read-only and reads
 back `A B C D F I M S U` plus MXL=64. `misa.C` is set on the strength of Zca
 and Zcd, which together are the whole of C on RV64 with D: C also implies Zcf,
 but Zcf exists only on RV32. So IALIGN is 16 -- a jump target with bit 1 set
@@ -454,14 +476,10 @@ A CSR exists only if its extension is claimed and implemented: one held as
 plain storage for an absent extension swallows the illegal-instruction trap
 sail takes and software probes for (OpenSBI decides what a hart has partly by
 which CSRs trap). `stimecmp` before Sstc, and the `*stateen`, `*iselect`/
-`*ireg`, Smrnmi, `seed`, `mseccfg`, `scountovf`, `srmcfg`, Ssctr, `mtinst`/
+`*ireg`, Smrnmi, `seed`, `mseccfg`, `srmcfg`, Ssctr, `mtinst`/
 `mtval2` and PMP CSRs were all once held that way, and are gone. The
 deliberate exceptions:
 
-- Zihpm's `mhpmevent3-31`, `mhpmcounter3-31` and `hpmcounter3-31` exist and
-  read zero: the extension requires them, counting or not, and the arch-test
-  boot code writes every `mhpmevent`. Below M, `hpmcounterN` traps, since
-  `mcounteren` has no writable bit for it.
 - `tselect`, `tdata1` and `tdata2` exist (Sdtrig is not claimed):
   riscv-tests' `rv64mi-p-breakpoint` reads `tselect` and fails if it traps.
   `tdata1` reads zero (no trigger), so OpenSBI lists `sdtrig` in its banner

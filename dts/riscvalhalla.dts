@@ -55,7 +55,7 @@
             // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
             // Zb), then alphabetically, then the S extensions. B is spelled
             // out as Zba/Zbb/Zbs, which every parser knows.
-            riscv,isa = "rv64imafdc_zic64b_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sstc_svade_svinval_svnapot_svpbmt";
+            riscv,isa = "rv64imafdc_zic64b_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sscofpmf_sstc_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
                 "zic64b", "zicbom", "zicbop", "zicboz", "zicntr", "zicond",
@@ -63,7 +63,7 @@
                 "zimop", "zmmul",
                 "zaamo", "zalrsc", "zawrs", "zfa", "zfhmin",
                 "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
-                "sstc", "svade", "svinval", "svnapot", "svpbmt";
+                "sscofpmf", "sstc", "svade", "svinval", "svnapot", "svpbmt";
 
             cpu0_intc: interrupt-controller {
                 #address-cells = <0>;
@@ -72,6 +72,17 @@
                 compatible = "riscv,cpu-intc";
             };
         };
+    };
+
+    // OpenSBI's map from SBI PMU events to the counters that can count
+    // them: cycles (1) on mcycle or any hpm counter, instructions (2) on
+    // minstret or any. With no riscv,event-to-mhpmevent, OpenSBI writes the
+    // event number itself into mhpmevent, which is why HPM_EVENT_CYCLES
+    // and HPM_EVENT_INSTRET in rv64gc.h are 1 and 2.
+    pmu {
+        compatible = "riscv,pmu";
+        riscv,event-to-mhpmcounters = <0x1 0x1 0xfffffff9>,
+                                      <0x2 0x2 0xfffffffc>;
     };
 
     // These sit at the root, not on the bus: they have no address of their

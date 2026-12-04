@@ -523,12 +523,13 @@ Csrs::Csrs() {
                std::nullopt, legalizeStatus});
     // Through sie and sip, a bit is visible only while mideleg hands its
     // interrupt to S-mode; Csrs::read and write narrow these masks by it.
-    implement({0, 0x222, 0x222, SIE, MIE});
+    implement({0, 0x2222, 0x2222, SIE, MIE});
     implement({0, ~0ull, ~0ull, STVEC, std::nullopt, std::nullopt, legalizeTvec});
-    // CY, TM and IR are writable (sail.json's scounteren_writable_bits 0x7,
-    // and Sscounterenw requires it): Linux sets them so that user space reads
-    // the clock directly -- the vDSO's clock_gettime is an rdtime in U-mode,
-    // which with these stuck at zero dies of SIGILL in every libc program.
+    // Every bit is writable (sail.json's scounteren_writable_bits, and
+    // Sscounterenw requires it for each counter that exists). Linux sets CY,
+    // TM and IR so that user space reads the clock directly -- the vDSO's
+    // clock_gettime is an rdtime in U-mode, which with these stuck at zero
+    // dies of SIGILL in every libc program.
     implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, SCOUNTEREN});
     // Supervisor Configuration
     implement({0, ENVCFG_SENVCFG_WRITABLE, ENVCFG_SENVCFG_WRITABLE, SENVCFG,
@@ -539,10 +540,11 @@ Csrs::Csrs() {
     implement({0, ~1ull, ~0ull, SEPC});
     implement({0, ~0ull, 0x800000000000001f, SCAUSE});
     implement({0, ~0ull, ~0ull, STVAL});
-    // Of sip, only SSIP is writable. STIP and SEIP are set by the timer and
-    // the interrupt controller (and by M-mode through mip); a write through
-    // sip must not reach them.
-    implement({0, 0x2, 0x222, SIP, MIP});
+    // Of sip, only SSIP and LCOFIP are writable. STIP and SEIP are set by
+    // the timer and the interrupt controller (and by M-mode through mip); a
+    // write through sip must not reach them. LCOFIP is set by an overflow but
+    // left for the handler to clear, which Sscofpmf lets it do through sip.
+    implement({0, 0x2002, 0x2222, SIP, MIP});
     // Sstc. stimecmp has no architectural reset value; all ones keeps STIP
     // low until software arms it, whenever STCE is turned on.
     implement({~0ull, ~0ull, ~0ull, STIMECMP});
@@ -573,12 +575,14 @@ Csrs::Csrs() {
                std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, MEDELEG_DELEGATABLE, ~0ull, MEDELEG});
-    implement({0, 0x222, ~0ull, MIDELEG});
+    // LCOFI (13) is delegatable, as sail has it: Linux's perf handles the
+    // overflow in S-mode.
+    implement({0, 0x2222, ~0ull, MIDELEG});
     // Likewise mie covers both the M and S interrupt-enable bits.
-    implement({0, 0xaaa, 0xaaa, MIE});
+    implement({0, 0x2aaa, 0x2aaa, MIE});
     implement({0, ~0ull, ~0ull, MTVEC, std::nullopt, std::nullopt, legalizeTvec});
-    // CY, TM and IR are writable (sail.json's mcounteren_writable_bits 0x7).
-    // Sstc makes TM the gate on S-mode's stimecmp, and an SBI that finds the
+    // Every bit is writable (sail.json's mcounteren_writable_bits). Sstc
+    // makes TM the gate on S-mode's stimecmp, and an SBI that finds the
     // bits writable lets S-mode read the counters directly instead of
     // trapping to have every rdtime and rdcycle emulated.
     implement({0, COUNTEREN_IMPLEMENTED, 0xffffffff, MCOUNTEREN});
@@ -588,7 +592,7 @@ Csrs::Csrs() {
     implement({0, ~1ull, ~0ull, MEPC});
     implement({0, ~0ull, 0x800000000000001f, MCAUSE});
     implement({0, ~0ull, ~0ull, MTVAL});
-    implement({0, 0x222, 0xaaa, MIP});
+    implement({0, 0x2222, 0x2aaa, MIP});
     // Machine Configuration
     implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
@@ -603,18 +607,21 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, MINSTRET});
     // Machine Counter Setup
     implement({0, COUNTINHIBIT_IMPLEMENTED, 0xffffffff, MCOUNTINHIBIT});
-    // A write mask of zero is what makes these read-only zero without trapping:
-    // mhpmevent is a read/write address, so a csrw to one is legal and simply
-    // has nothing to land on.
+    // The event selects what a counter counts (HPM_EVENT_*); Sscofpmf adds
+    // OF and the mode inhibits above it. A write here, or to mcountinhibit,
+    // recomputes which counters count (updateHpmCounting).
     for (unsigned addr = MHPMEVENT3; addr <= MHPMEVENT31; ++addr)
-        implement({0, 0, ~0ull, static_cast<u16>(addr)});
-    // Zihpm's counters, read-only zero the same way. Below M the counter-
-    // enable check in read() traps hpmcounterN, since mcounteren holds none
-    // of their bits.
+        implement({0, MHPMEVENT_WRITABLE, ~0ull, static_cast<u16>(addr)});
+    // Zihpm's counters, writable at full width. Below M the counter-enable
+    // check in read() gates hpmcounterN on mcounteren and scounteren.
     for (unsigned addr = MHPMCOUNTER3; addr <= MHPMCOUNTER31; ++addr)
-        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+        implement({0, ~0ull, ~0ull, static_cast<u16>(addr)});
     for (unsigned addr = HPMCOUNTER3; addr <= HPMCOUNTER31; ++addr)
-        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+        implement({0, 0, ~0ull, static_cast<u16>(addr),
+                   static_cast<u16>(addr - HPMCOUNTER3 + MHPMCOUNTER3)});
+    // Sscofpmf. Its value is gathered from the OF bits on every read (see
+    // readImpl), so the register itself holds nothing.
+    implement({0, 0, ~0ull, SCOUNTOVF});
 
     reset();
 }
@@ -630,6 +637,8 @@ void Csrs::reset() {
         regs[addr] = entry.resetValue;
     }
     privilege = PRIV_M;
+    hpmWritten = 0;
+    updateHpmCounting();
 }
 
 u64 Csrs::read(unsigned addr) {
@@ -681,6 +690,7 @@ u64 Csrs::readImpl(unsigned addr, bool withSeipLine) {
     addr = entry.alias ? *entry.alias : addr;
     u64 reg = (addr == MIP && withSeipLine) ? mip()
             : addr == TIME ? time()
+            : addr == SCOUNTOVF ? scountovf()
             : regs[addr];
     u64 val = entry.shift ? reg >> *entry.shift : reg;
     return val & readMask;
@@ -749,6 +759,10 @@ void Csrs::write(unsigned addr, u64 value) {
     u64 mask = writeMask << shift;
     regs[addr] = ((value << shift) & mask) | (old & ~mask);
     if (addr == MINSTRET) instretWritten = true;
+    if (addr >= MHPMCOUNTER3 && addr <= MHPMCOUNTER31)
+        hpmWritten |= 1u << (addr - MHPMCOUNTER3 + 3);
+    if ((addr >= MHPMEVENT3 && addr <= MHPMEVENT31) || addr == MCOUNTINHIBIT)
+        updateHpmCounting();
     if (stipLatch && !(regs[MENVCFG] & MENVCFG_STCE)) {
         regs[MIP] = (regs[MIP] & ~MIP_STIP) | (stipNow ? MIP_STIP : 0);
     }
@@ -767,7 +781,7 @@ void Csrs::bitclear(unsigned addr, u64 mask) {
     write(addr, readImpl(addr, false) & ~mask);
 }
 
-void Csrs::tickCounters(bool instructionRetired) {
+void Csrs::tickCounters(bool instructionRetired, u64 priv) {
     if (!(regs[MCOUNTINHIBIT] & 0x1)) regs[MCYCLE]++;
     // A direct write to minstret suppresses the automatic increment for the
     // instruction that wrote it, so the value written -- not written-plus-
@@ -775,10 +789,74 @@ void Csrs::tickCounters(bool instructionRetired) {
     if (instructionRetired && !instretWritten && !(regs[MCOUNTINHIBIT] & 0x4))
         regs[MINSTRET]++;
     instretWritten = false;
+    if (hpmCycles | hpmInstret) {
+        countHpm(hpmCycles & ~hpmWritten, priv, 1);
+        if (instructionRetired) countHpm(hpmInstret & ~hpmWritten, priv, 1);
+    }
+    hpmWritten = 0;
     // time tracks a real-time clock rather than the retired-instruction
-    // counters, so mcountinhibit (which only has CY and IR bits) never
+    // counters, so mcountinhibit (whose TM bit is read-only zero) never
     // gates it.
     regs[TIME]++;
+}
+
+void Csrs::idleCounters(u64 n, u64 priv) {
+    if (!(regs[MCOUNTINHIBIT] & 0x1)) regs[MCYCLE] += n;
+    countHpm(hpmCycles, priv, n);
+    regs[TIME] += n;
+}
+
+u64 Csrs::inhibitBit(u64 priv) {
+    return priv == PRIV_M ? MHPMEVENT_MINH : priv == PRIV_S ? MHPMEVENT_SINH : MHPMEVENT_UINH;
+}
+
+void Csrs::updateHpmCounting() {
+    hpmCycles = hpmInstret = 0;
+    for (unsigned n = 3; n <= 31; ++n) {
+        if (regs[MCOUNTINHIBIT] & (1ull << n)) continue;
+        const u64 event = regs[MHPMEVENT3 + n - 3] & MHPMEVENT_EVENT;
+        if (event == HPM_EVENT_CYCLES) hpmCycles |= 1u << n;
+        if (event == HPM_EVENT_INSTRET) hpmInstret |= 1u << n;
+    }
+}
+
+void Csrs::countHpm(u32 mask, u64 priv, u64 n) {
+    const u64 inhibit = inhibitBit(priv);
+    for (; mask; mask &= mask - 1) {
+        const unsigned i = std::countr_zero(mask);
+        u64 &event = regs[MHPMEVENT3 + i - 3];
+        if (event & inhibit) continue;
+        u64 &counter = regs[MHPMCOUNTER3 + i - 3];
+        const u64 before = counter;
+        counter += n;
+        // A wrap sets OF, and only setting it -- not finding it already set
+        // -- raises LCOFIP: software that leaves OF set has said it has not
+        // handled the last overflow, and gets no second interrupt for it.
+        if (counter < before) {
+            if (!(event & MHPMEVENT_OF)) regs[MIP] |= MIP_LCOFIP;
+            event |= MHPMEVENT_OF;
+        }
+    }
+}
+
+u64 Csrs::cyclesUntilOverflow(u64 priv) const {
+    u64 until = UINT64_MAX;
+    const u64 inhibit = inhibitBit(priv);
+    for (u32 mask = hpmCycles; mask; mask &= mask - 1) {
+        const unsigned i = std::countr_zero(mask);
+        if (regs[MHPMEVENT3 + i - 3] & inhibit) continue;
+        const u64 counter = regs[MHPMCOUNTER3 + i - 3];
+        if (counter) until = std::min(until, -counter);
+    }
+    return until;
+}
+
+u64 Csrs::scountovf() const {
+    u64 value = 0;
+    for (unsigned n = 3; n <= 31; ++n)
+        value |= (regs[MHPMEVENT3 + n - 3] >> 63) << n;
+    // S-mode sees only the counters M-mode has opened to it.
+    return privilege == PRIV_M ? value : value & regs[MCOUNTEREN];
 }
 
 Hart::Hart() : pc{0} {}
@@ -787,8 +865,7 @@ void Hart::idle(u64 steps) {
     stepCount += steps;
     // What `steps` calls to tickCounters(false) would have done: cycles pass
     // (unless inhibited), nothing retires, and time moves on.
-    if (!(csrs.regs[MCOUNTINHIBIT] & 0x1)) csrs.regs[MCYCLE] += steps;
-    csrs.regs[TIME] += steps;
+    csrs.idleCounters(steps, csrs.privilege);
 }
 
 void Hart::loadElf(const Elf &elf) {
@@ -2972,8 +3049,8 @@ std::optional<u64> Hart::pendingInterrupt() {
     u64 pending = csrs.mip() & csrs.regs[MIE];
     if (!pending) return std::nullopt;
 
-    // Priority: MEI, MSI, MTI, SEI, SSI, STI
-    constexpr u64 order[] = {11, 3, 7, 9, 1, 5};
+    // Priority: MEI, MSI, MTI, SEI, SSI, STI, then Sscofpmf's LCOFI.
+    constexpr u64 order[] = {11, 3, 7, 9, 1, 5, 13};
 
     u64 mPending = pending & ~csrs.regs[MIDELEG];
     u64 sPending = pending &  csrs.regs[MIDELEG];
@@ -2996,12 +3073,13 @@ std::optional<u64> Hart::pendingInterrupt() {
 
 void Hart::step() {
     trapped = false;
+    const u64 priv = csrs.privilege;
     memory.tickDevices(*this, ++stepCount);
     // Almost always zero, which spares the priority walk below.
     const bool interruptible = csrs.mip() & csrs.regs[MIE];
     if (waiting) {
         if (!interruptible) {
-            csrs.tickCounters(false);
+            csrs.tickCounters(false, priv);
             return;
         }
         waiting = false;
@@ -3011,7 +3089,7 @@ void Hart::step() {
         trapped = true;
         lastTrap = e;
         trapEntry(e);
-        csrs.tickCounters(false);
+        csrs.tickCounters(false, priv);
         return;
     }
     try {
@@ -3019,12 +3097,12 @@ void Hart::step() {
         regs[0] = 0;
         if (!halted)
             pc = next_pc;
-        csrs.tickCounters(true);
+        csrs.tickCounters(true, priv);
     } catch (const Exception& e) {
         trapped = true;
         lastTrap = e;
         trapEntry(e);
-        csrs.tickCounters(false);
+        csrs.tickCounters(false, priv);
     }
 }
 
