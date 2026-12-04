@@ -42,6 +42,29 @@ options; pass them through `MACHINE_ARGS`.
 
 Building the device tree needs `dtc` (`brew install dtc`).
 
+## Debugging with gdb
+
+`--gdb PORT` makes the machine wait, stopped at the firmware's first
+instruction, for a debugger on `localhost:PORT`:
+
+    ./obj_dir/release/machine --gdb 1234 --dtb obj_dir/riscvalhalla.dtb \
+        --kernel boot/Image boot/fw_jump.bin
+
+and in another terminal (any riscv64 gdb: `brew install riscv64-elf-gdb`,
+or `gdb-multiarch`):
+
+    riscv64-elf-gdb -ex 'target remote :1234'       # add vmlinux for symbols
+
+Registers (x, f, the pc, every CSR the hart has, and `$priv` for the
+privilege mode) read and write; memory goes through the page tables the
+current mode uses, so kernel and user addresses work once the MMU is on.
+`break`, `stepi`, `continue`, `watch`/`rwatch`/`awatch` and Ctrl-C all work.
+Breakpoints are kept by the simulator, not written into guest memory, so
+they work on read-only pages and leave the guest's own `ebreak`s alone. The
+UART stays on the machine's terminal. `detach` (or quitting gdb) lets the
+guest run on; `kill` ends the machine. LLDB works too:
+`lldb -o 'gdb-remote 1234'`.
+
 ## Booting Linux
 
 `linux/build.sh` builds a kernel with a tiny shell as `/init` and copies it

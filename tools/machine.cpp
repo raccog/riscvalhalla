@@ -7,6 +7,7 @@
 // Ctrl-C included -- goes to the guest. Ctrl-A x quits, as in QEMU; Ctrl-A
 // Ctrl-A sends a literal Ctrl-A.
 
+#include "gdbstub.h"
 #include "platform.h"
 
 #include <chrono>
@@ -37,11 +38,15 @@ static void usage(const char *argv0) {
         << "                        10000000), used to pace idle time\n"
         << "  --no-idle-sleep       skip idle time as fast as possible instead of\n"
         << "                        letting it pass at wall-clock speed\n"
-        << "  --max-steps N         stop after N steps\n"
+        << "  --max-steps N         stop after N steps (counted once no debugger\n"
+        << "                        is attached)\n"
+        << "  --gdb PORT            wait, stopped at the entry point, for gdb to\n"
+        << "                        connect on localhost:PORT (target remote :PORT)\n"
         << "  -v                    print how the run ended and how fast it went\n"
         << "\n"
         << "Ctrl-A x quits. Exit status: 0 when the guest powers off, the guest's\n"
-        << "code when it reports failure, 124 at --max-steps, 130 on Ctrl-A x.\n";
+        << "code when it reports failure, 124 at --max-steps, 130 on Ctrl-A x or\n"
+        << "a kill from gdb.\n";
 }
 
 // Raw mode for the life of the run, restored however the process ends: on
@@ -96,6 +101,7 @@ int main(int argc, char **argv) {
     u64 timebaseHz = 10000000;
     bool idleSleep = true;
     bool verbose = false;
+    long gdbPort = -1;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -121,6 +127,14 @@ int main(int argc, char **argv) {
         else if (arg == "--steps-per-tick") stepsPerTick = number();
         else if (arg == "--max-steps") maxSteps = number();
         else if (arg == "--timebase") timebaseHz = number();
+        else if (arg == "--gdb") {
+            const u64 port = number();
+            if (port > 65535) {
+                std::cerr << "--gdb: not a port: " << port << "\n";
+                return 2;
+            }
+            gdbPort = static_cast<long>(port);
+        }
         else if (arg == "--no-idle-sleep") idleSleep = false;
         else if (arg == "-v") verbose = true;
         else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
@@ -207,11 +221,55 @@ int main(int argc, char **argv) {
         }
     };
 
+    // With --gdb, the debugger has the guest until it detaches (or its
+    // connection drops), and then the guest runs on as it would have
+    // without one. The terminal is raw only while gdb is connected, since
+    // accept() waits for it in the user's own terminal.
+    int gdbFd = -1, gdbListenFd = -1;
+    if (gdbPort >= 0) {
+        try {
+            u16 port = static_cast<u16>(gdbPort);
+            gdbListenFd = gdbListen(port);
+            std::cerr << "machine: waiting for gdb on localhost:" << port << "\n";
+            gdbFd = gdbAccept(gdbListenFd);
+        } catch (const std::exception &e) {
+            std::cerr << "machine: " << e.what() << "\n";
+            return 2;
+        }
+    }
+
     enterRawMode();
     const auto start = std::chrono::steady_clock::now();
-    Platform::RunResult result;
+    Platform::RunResult result{Platform::Stop::StepLimit, 0, 0};
     try {
-        result = platform.run(maxSteps, poll);
+        bool runOn = true;
+        if (gdbFd >= 0) {
+            GdbStub stub(platform, gdbFd);
+            stub.onStop = [] { std::fflush(stdout); };
+            const GdbStub::Outcome outcome = stub.serve(poll);
+            close(gdbFd);
+            close(gdbListenFd);
+            switch (outcome.end) {
+            case GdbStub::End::Finished:
+            case GdbStub::End::Quit:
+                result = outcome.result;
+                runOn = false;
+                break;
+            case GdbStub::End::Killed:
+                result = {Platform::Stop::Debug, 0, 0};
+                runOn = false;
+                break;
+            case GdbStub::End::Detached:
+            case GdbStub::End::Disconnected:
+                break;
+            }
+            result.steps = stub.steps;
+        }
+        if (runOn) {
+            const u64 before = result.steps;
+            result = platform.run(maxSteps, poll);
+            result.steps += before;
+        }
     } catch (const std::exception &e) {
         std::fflush(stdout);
         restoreTerminal();
@@ -245,6 +303,10 @@ int main(int argc, char **argv) {
         break;
     case Platform::Stop::Requested:
         how = "quit with Ctrl-A x";
+        status = 130;
+        break;
+    case Platform::Stop::Debug:
+        how = "killed from gdb";
         status = 130;
         break;
     }

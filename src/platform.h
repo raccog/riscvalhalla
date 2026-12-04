@@ -5,7 +5,9 @@
 #include "rv64gc.h"
 #include "uart.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -83,12 +85,21 @@ struct Platform {
     // RISC-V firmware expects: a0 = hart ID, a1 = device tree address.
     void boot(u64 entry, u64 dtbAddr);
 
-    enum class Stop { Pass, Fail, Reset, StepLimit, Requested };
+    // Debug: beforeStep refused a step, or a watchpoint caught an access
+    // (RunResult::watch says which).
+    enum class Stop { Pass, Fail, Reset, StepLimit, Requested, Debug };
     struct RunResult {
         Stop stop;
         u64 steps;
         u16 failCode;
+        std::optional<WatchpointHit> watch = std::nullopt;
     };
+
+    // For a debugger: called before every step run() takes (after any idle
+    // skip, so with the hart still waiting if the skip did not wake it),
+    // and returning false stops run() there with Stop::Debug, the step not
+    // taken. Unset, run() takes a loop without the call.
+    std::function<bool()> beforeStep;
 
     // Called with the number of steps run() is about to skip while the hart
     // waits in WFI, before it skips them -- for a front end that wants to
@@ -110,6 +121,8 @@ struct Platform {
                   u64 pollSteps = 1 << 16);
 
 private:
+    template <bool Debug>
+    RunResult runLoop(u64 maxSteps, const std::function<bool()> &poll, u64 pollSteps);
     std::vector<std::pair<u64, u64>> loaded;  // [base, end) of each image
     MemRegion &ram();
 };

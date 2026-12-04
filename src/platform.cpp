@@ -140,6 +140,15 @@ void Platform::boot(u64 entry, u64 dtbAddr) {
 
 Platform::RunResult Platform::run(u64 maxSteps, const std::function<bool()> &poll,
                                   u64 pollSteps) {
+    // Two copies of the loop, so that one without a debugger pays nothing
+    // for the hook.
+    return beforeStep ? runLoop<true>(maxSteps, poll, pollSteps)
+                      : runLoop<false>(maxSteps, poll, pollSteps);
+}
+
+template <bool Debug>
+Platform::RunResult Platform::runLoop(u64 maxSteps, const std::function<bool()> &poll,
+                                      u64 pollSteps) {
     RunResult result{Stop::StepLimit, 0, 0};
     u64 untilPoll = pollSteps;
     while (maxSteps == 0 || result.steps < maxSteps) {
@@ -169,7 +178,25 @@ Platform::RunResult Platform::run(u64 maxSteps, const std::function<bool()> &pol
                 untilPoll -= skip;
             }
         }
-        hart.step();
+        if constexpr (Debug) {
+            if (!beforeStep()) {
+                result.stop = Stop::Debug;
+                return result;
+            }
+            // A watchpoint stops the step before its access, which leaves
+            // the instruction unexecuted and the PC on it. The devices have
+            // been ticked and the step counted, as for a step that waited.
+            try {
+                hart.step();
+            } catch (const WatchpointHit &hit) {
+                ++result.steps;
+                result.stop = Stop::Debug;
+                result.watch = hit;
+                return result;
+            }
+        } else {
+            hart.step();
+        }
         ++result.steps;
         if (finisher->request != TestFinisher::Request::None) {
             switch (finisher->request) {

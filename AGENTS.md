@@ -37,6 +37,7 @@ Boot firmware, and optionally a kernel, on the platform (QEMU virt layout):
 ```
 ./obj_dir/machine --dtb virt.dtb --kernel Image fw_jump.bin
 ./obj_dir/machine -v --max-steps N ...              # how it ended, steps, MIPS
+./obj_dir/machine --gdb 1234 ...                    # wait for gdb on localhost:1234
 ```
 
 The terminal is in raw mode while it runs, so Ctrl-C goes to the guest;
@@ -327,6 +328,35 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   the keyboard itself, at each poll, and feeds the UART from a queue, so
   Ctrl-A x works even when the guest has stopped reading. Output is buffered
   and flushed at each poll.
+- `src/gdbstub.{h,cpp}` — the GDB Remote Serial Protocol stub behind
+  `machine --gdb PORT` (localhost only; the machine waits for the
+  connection, stopped at the entry point). Target XML describes the hart
+  with gdb's own RISC-V register numbers: x0-x31, the pc (32), f0-f31
+  (33-64), every implemented CSR at 65 + its address, and `priv` at 4161.
+  CSRs go through `Csrs::debugRead/debugWrite`, which act as M and reach
+  the FP CSRs with FS Off without changing FS. Memory goes through
+  `Hart::debugTranslate`, a walk of the current mode's Sv39 table with no
+  permission checks, faults or TLB fills, and reaches RAM only: a device
+  read can have side effects. Breakpoints (Z0 and Z1 alike) are a set of
+  PCs checked by `Platform::beforeStep`, never EBREAKs in memory; set,
+  that hook makes `run()` take a second copy of its loop, so a run without
+  a debugger pays nothing (40M-step Linux boot measured the same, 68
+  MIPS). Watchpoints (Z2-Z4) are `Hart::watchpoints`, checked in `load`,
+  `store` and CBO.ZERO behind one `empty()` test; a match throws
+  `WatchpointHit` before the access, leaving the instruction unexecuted,
+  which is the timing RISC-V gdb assumes (nonsteppable watchpoints).
+  Resuming suppresses the watchpoint on the instruction it last stopped,
+  and skips a breakpoint on the first instruction, so a client that does
+  not step over them itself still makes progress. While debugging,
+  `Hart::wakeAlone` gives a WFI's wake-up a step of its own, so a
+  breakpoint on the instruction after it is seen before it runs. Ctrl-C
+  (0x03) is read at each poll, every 16K steps. Detach, or a dropped
+  connection, clears breakpoints and watchpoints and lets the machine run
+  on as normal; `--max-steps` counts only from then. No riscv gdb is
+  installed here: it was tried with Apple's lldb (`gdb-remote`), which
+  drove breakpoints at kernel addresses, a watchpoint, Ctrl-C and FP/CSR
+  registers through a Linux boot. `tests/gdbstub.cpp` speaks the protocol
+  over a socket pair to hand-encoded guests.
 - `tests/simulate.cpp` — the testbench that runs both suites. It detects an
   arch test by the `.text.rvmodel` section, and for those adds the platform the
   generated tests assume (RAM backing the linker-script holes, a `Uart16550`

@@ -731,6 +731,38 @@ bool Csrs::stateenAllows(unsigned addr) const {
     return true;
 }
 
+std::optional<u64> Csrs::debugRead(unsigned addr) {
+    const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
+    privilege = PRIV_M;
+    regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    std::optional<u64> value;
+    try {
+        value = read(addr);
+    } catch (const Exception &) {
+    }
+    privilege = savedPrivilege;
+    regs[MSTATUS] = savedStatus;
+    return value;
+}
+
+bool Csrs::debugWrite(unsigned addr, u64 value) {
+    const u64 savedPrivilege = privilege, savedStatus = regs[MSTATUS];
+    const bool fpCsr = addr >= FFLAGS && addr <= FCSR;
+    privilege = PRIV_M;
+    if (fpCsr) regs[MSTATUS] |= MSTATUS_FS_DIRTY << MSTATUS_FS_SHIFT;
+    bool ok = true;
+    try {
+        write(addr, value);
+    } catch (const Exception &) {
+        ok = false;
+    }
+    privilege = savedPrivilege;
+    // A write to an FP CSR leaves FS (and SD) as it found them; any other
+    // write, mstatus's own included, stands.
+    if (fpCsr) regs[MSTATUS] = savedStatus;
+    return ok;
+}
+
 void Csrs::write(unsigned addr, u64 value) {
     // Throw exception for writing to read-only CSRs
     if ((addr >> 10) == 0b11) {
@@ -2847,6 +2879,7 @@ u64 Hart::translate(u64 vaddr, Access type) {
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
     // Faults name the masked address, as in sail: it is the one accessed.
     vaddr = maskAddress(vaddr);
+    if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, false);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         // A fault on the translated physical access still names the vaddr
@@ -2876,6 +2909,7 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
     vaddr = maskAddress(vaddr);
+    if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, true);
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         try {
@@ -2950,6 +2984,7 @@ void Hart::cacheBlockZero(u64 vaddr) {
     // device window is an access fault, not 64 bytes of writes with side
     // effects. Faults name rs1, as in sail.
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
+    if (!watchpoints.empty()) [[unlikely]] checkWatch(block, CACHE_BLOCK_SIZE, true);
     try {
         const u64 phys = translate(block, Access::Store);
         if (!memory.inRam(phys, CACHE_BLOCK_SIZE))
@@ -2966,6 +3001,66 @@ void Hart::cacheBlockZero(u64 vaddr) {
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr);
     }
+}
+
+void Hart::checkWatch(u64 vaddr, u64 len, bool write) const {
+    if (watchSuppressed) return;
+    for (const Watchpoint &w : watchpoints) {
+        if (!(write ? w.onWrite : w.onRead)) continue;
+        // Overlap of [vaddr, vaddr + len) and [w.addr, w.addr + w.len),
+        // written so that neither end can wrap.
+        if (vaddr - w.addr < w.len || w.addr - vaddr < len)
+            throw WatchpointHit{vaddr, write, w};
+    }
+}
+
+std::optional<u64> Hart::debugTranslate(u64 vaddr) const {
+    const u64 satp = csrs.regs[SATP];
+    if (csrs.privilege == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39)
+        return vaddr;
+    if (sext<39>(vaddr) != static_cast<i64>(vaddr)) return std::nullopt;
+    u64 root = (satp & SATP_PPN_MASK) << PAGE_SHIFT;
+    for (int i = LEVELS - 1; i >= 0; --i) {
+        const u64 vpn = (vaddr >> (VPN_BITS * i + PAGE_SHIFT)) & VPN_MASK;
+        const u64 at = root + vpn * PTESIZE;
+        const MemRegion *region = memory.findRegion(at, PTESIZE);
+        if (!region) return std::nullopt;
+        const u64 pte = region->read(at, PTESIZE, Access::Load);
+        if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W))) return std::nullopt;
+        const u64 ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+        if (!(pte & (PTE_R | PTE_X))) {
+            root = ppn << PAGE_SHIFT;
+            continue;
+        }
+        // A superpage takes its low page-number bits from the address, and
+        // so does a 64 KiB NAPOT page its low four.
+        u64 low = (1ull << (VPN_BITS * i)) - 1;
+        if (i == 0 && (pte & PTE_N)) low = PTE_NAPOT_PPN_MASK;
+        const u64 page = (ppn & ~low) | ((vaddr >> PAGE_SHIFT) & low);
+        return (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
+    }
+    return std::nullopt;
+}
+
+bool Hart::debugRead(u64 vaddr, u8 *out, u64 len) const {
+    for (u64 i = 0; i < len; ++i) {
+        const std::optional<u64> phys = debugTranslate(vaddr + i);
+        const MemRegion *region = phys ? memory.findRegion(*phys, 1) : nullptr;
+        if (!region) return false;
+        out[i] = region->data[*phys - region->base];
+    }
+    return true;
+}
+
+bool Hart::debugWrite(u64 vaddr, const u8 *in, u64 len) {
+    for (u64 i = 0; i < len; ++i) {
+        const std::optional<u64> phys = debugTranslate(vaddr + i);
+        // findRegion is const, but the region it finds is the Memory's own.
+        auto *region = const_cast<MemRegion *>(phys ? memory.findRegion(*phys, 1) : nullptr);
+        if (!region) return false;
+        region->data[*phys - region->base] = in[i];
+    }
+    return true;
 }
 
 u32 Hart::fetchInstr(u64 vaddr) {
@@ -3143,6 +3238,12 @@ void Hart::step() {
             return;
         }
         waiting = false;
+        // The wake-up gets a step of its own, for a debugger that has to see
+        // the PC before the instruction after the WFI runs.
+        if (wakeAlone) [[unlikely]] {
+            csrs.tickCounters(false, priv);
+            return;
+        }
     }
     if (std::optional<u64> cause; interruptible && (cause = pendingInterrupt())) {
         Exception e{*cause, 0, true};

@@ -979,6 +979,13 @@ public:
 
     u64 read(unsigned addr);
     void write(unsigned addr, u64 value);
+    bool isImplemented(unsigned addr) const { return implemented.test(addr); }
+    // A debugger's access: read() and write() as M-mode makes them, and with
+    // fflags, frm and fcsr reachable while mstatus.FS is Off (which it is left
+    // at). Nothing is thrown; a CSR the hart lacks, or one M cannot write,
+    // gives nullopt or false.
+    std::optional<u64> debugRead(unsigned addr);
+    bool debugWrite(unsigned addr, u64 value);
     void bitset(unsigned addr, u64 mask);
     void bitclear(unsigned addr, u64 mask);
 
@@ -1016,6 +1023,24 @@ private:
 public:
 };
 
+// A debugger's data watchpoint: [addr, addr + len) in virtual addresses,
+// caught on reads, writes or both.
+struct Watchpoint {
+    u64 addr;
+    u64 len;
+    bool onRead;
+    bool onWrite;
+};
+
+// Thrown out of step() by an access a watchpoint covers, before the access
+// is made and so before the instruction has changed anything: the PC still
+// names it. Not an Exception, so the hart's own trap handling never sees it.
+struct WatchpointHit {
+    u64 addr;    // the address the access began at
+    bool write;
+    Watchpoint watch;
+};
+
 struct Hart {
     Memory memory;
     u64 pc;
@@ -1042,6 +1067,10 @@ struct Hart {
     // is (mip & mie, whatever the global enables), step() ticks the devices
     // and executes nothing.
     bool waiting = false;
+    // Set by a debugger: a step that ends a wait does only that, leaving the
+    // interrupt or the instruction that follows to the next step, so that a
+    // breakpoint on it is seen first. Costs a wait one step.
+    bool wakeAlone = false;
 
     Hart();
     // Pinned in place: its Memory cannot move (see there), and a CLINT holds
@@ -1088,6 +1117,24 @@ struct Hart {
     // The AMOs read through their store's access type: an AMO reports a
     // store/AMO fault for both halves of its read-modify-write.
     u64 load(u64 vaddr, u64 len, Access type = Access::Load);
+
+    // Debugger watchpoints over load, store and CBO.ZERO (see WatchpointHit).
+    // Empty in normal running, which costs each access one test.
+    // `watchSuppressed` lets the instruction a debugger resumes at make the
+    // access it stopped on.
+    std::vector<Watchpoint> watchpoints;
+    bool watchSuppressed = false;
+    void checkWatch(u64 vaddr, u64 len, bool write) const;
+
+    // A debugger's view of memory, at virtual addresses translated as the
+    // current privilege would (Sv39 below M with satp set, otherwise the
+    // identity) but without permission checks, faults or TLB fills. Only RAM
+    // is reachable: a device register can have side effects on a read. Each
+    // returns false, having copied nothing more, at the first byte it cannot
+    // reach.
+    std::optional<u64> debugTranslate(u64 vaddr) const;
+    bool debugRead(u64 vaddr, u8 *out, u64 len) const;
+    bool debugWrite(u64 vaddr, const u8 *in, u64 len);
     void store(u64 vaddr, u64 len, u64 value);
     // Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL, once the envcfg gates
     // have let them through: the checks a block at rs1 must pass, and
