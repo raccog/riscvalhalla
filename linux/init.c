@@ -2,7 +2,8 @@
 // kernel's own header-only libc (tools/include/nolibc) so that it needs no C
 // library at all. It is compiled for rv64imafdc with -nostdlib; its fpu
 // command checks that the kernel gives user space a working FPU and keeps
-// each process's FP state its own.
+// each process's FP state its own, and its mtag command memory tagging
+// (Zimt, linux/patches) through the arm64-MTE-style ABI.
 //
 // It mounts the pseudo-filesystems, prints the kernel banner, and reads
 // commands from the console. The kernel's tty layer does the echo and line
@@ -132,6 +133,193 @@ static void fpu(void) {
            mine || theirs ? "CORRUPTED" : "ok");
 }
 
+// --- mtag: Zimt memory tagging, from user space -------------------------
+//
+// Run under machine --zimt with the tree that claims it (make boot-zimt):
+// prctl turns on the tagged address ABI with PMLEN 7 and synchronous tag
+// checks, PROT_MTE asks for checked memory, and a mismatch is a SIGSEGV
+// with SEGV_MTESERR and the tagged address in si_addr. Each check that
+// should fault runs in a child, which reports what its handler saw.
+
+#ifndef PROT_MTE
+#define PROT_MTE 0x20
+#endif
+#ifndef PR_MTE_TCF_SYNC
+#define PR_MTE_TCF_SYNC (1UL << 1)
+#define PR_MTE_TAG_SHIFT 3
+#endif
+#ifndef PR_PMLEN_SHIFT
+#define PR_PMLEN_SHIFT 24
+#endif
+#define SEGV_MTESERR_CODE 9
+
+// Zimt's instructions, as .insn (MOP.RR.0/1, the immediate where rs2 goes).
+#define MT_STR(x) #x
+#define GENTAG()                                                              \
+    ({                                                                        \
+        unsigned long _t;                                                     \
+        __asm__ volatile(".insn r 0x73, 4, 0x43, %0, x0, x0" : "=r"(_t));     \
+        _t;                                                                   \
+    })
+#define SETTAG(p, n)                                                          \
+    __asm__ volatile(".insn r 0x73, 4, 0x41, x0, %0, x" MT_STR(n) ::"r"(p) : "memory")
+
+static void *withTag(const void *p, unsigned long tag) {
+    return (void *)(((unsigned long)p & ~(0xful << 60)) | (tag << 60));
+}
+
+// Tags [p, p + size) (size a multiple of 16) with p's tag.
+static void tagRange(void *p, unsigned long size) {
+    for (unsigned long off = 0; off < size; off += 16 * 16) {
+        char *q = (char *)p + off;
+        if (size - off >= 256) SETTAG(q, 15);
+        else for (unsigned long o = 0; o < size - off; o += 16) SETTAG(q + o, 0);
+    }
+}
+
+static volatile unsigned long mtExpect;
+
+static void mtHandler(int sig, void *info, void *uc) {
+    (void)sig; (void)uc;
+    const int code = ((int *)info)[2];
+    const unsigned long addr = *(unsigned long *)((char *)info + 16);
+    exit(code != SEGV_MTESERR_CODE ? 2 : addr != mtExpect ? 3 : 42);
+}
+
+static void mtCatch(void) {
+    struct { void *handler; unsigned long flags; unsigned long mask; } sa = {
+        (void *)mtHandler, 4 /* SA_SIGINFO */, 0};
+    my_syscall4(__NR_rt_sigaction, SIGSEGV, &sa, 0, 8);
+}
+
+static int mtFailures;
+
+static void mtCheck(const char *what, int ok) {
+    printf("mtag: %s: %s\n", what, ok ? "ok" : "FAILED");
+    if (!ok) ++mtFailures;
+}
+
+// Runs `access` on `p` in a child: 42 means it took a tag-check SIGSEGV at
+// `expect`; 0 that it ran without one.
+static int mtChild(void (*access)(volatile char *), volatile char *p, unsigned long expect) {
+    pid_t child = fork();
+    if (child == 0) {
+        mtExpect = expect;
+        mtCatch();
+        access(p);
+        exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 100 + WTERMSIG(status);
+}
+
+static void mtLoad(volatile char *p) { (void)*p; }
+static void mtStore(volatile char *p) { *p = 1; }
+
+// A minimal tagging allocator over one PROT_MTE arena: 64-byte blocks, a
+// fresh tag each, retagged 0 when freed.
+#define MT_BLOCKS 256
+static char *mtArena;
+static unsigned char mtUsed[MT_BLOCKS];
+
+static void *mtAlloc(void) {
+    for (int i = 0; i < MT_BLOCKS; ++i)
+        if (!mtUsed[i]) {
+            mtUsed[i] = 1;
+            char *p = withTag(mtArena + 64 * i, GENTAG() >> 60);
+            tagRange(p, 64);
+            return p;
+        }
+    return 0;
+}
+
+static void mtFree(void *p) {
+    mtUsed[((char *)withTag(p, 0) - mtArena) / 64] = 0;
+    tagRange(withTag(p, 0), 64);
+}
+
+static void mtag(void) {
+    mtFailures = 0;
+    const unsigned long ctrl = PR_TAGGED_ADDR_ENABLE | (7ul << PR_PMLEN_SHIFT) |
+                               PR_MTE_TCF_SYNC | (0xfffeul << PR_MTE_TAG_SHIFT);
+    if (prctl(PR_SET_TAGGED_ADDR_CTRL, ctrl, 0, 0, 0) < 0) {
+        printf("mtag: prctl failed: error %d (boot with --zimt and its tree?)\n", errno);
+        return;
+    }
+    const long got = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+    mtCheck("prctl reads back sync checks and tags 1-15", got == (long)ctrl);
+
+    char *heap = mmap(0, 1 << 16, PROT_READ | PROT_WRITE | PROT_MTE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (heap == MAP_FAILED) {
+        printf("mtag: mmap(PROT_MTE) failed: error %d\n", errno);
+        return;
+    }
+    const unsigned long t = GENTAG() >> 60;
+    mtCheck("gentag gives a nonzero tag", t != 0);
+    char *p = withTag(heap, t);
+    tagRange(p, 64);
+    for (int i = 0; i < 64; ++i) p[i] = (char)i;
+    int sum = 0;
+    for (int i = 0; i < 64; ++i) sum += p[i];
+    mtCheck("64 tagged bytes, written and read back", sum == 64 * 63 / 2);
+    mtCheck("one past them: SIGSEGV, SEGV_MTESERR, tagged si_addr",
+            mtChild(mtLoad, (volatile char *)p + 64, (unsigned long)p + 64) == 42);
+    mtCheck("a store through the wrong tag faults too",
+            mtChild(mtStore, withTag(p, t % 15 + 1), (unsigned long)withTag(p, t % 15 + 1)) == 42);
+
+    // The tagged address ABI: the kernel takes tagged pointers.
+    memcpy(p, "mtag: (written from a tagged buffer)\n", 37);
+    mtCheck("write() takes the tagged buffer", write(1, p, 37) == 37);
+
+    // fork copies the tag table with the rest of the mm.
+    pid_t child = fork();
+    if (child == 0) exit(p[3] == 'g' ? 0 : 1);
+    int status = 1;
+    waitpid(child, &status, 0);
+    mtCheck("a forked child keeps the tags", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // Memory without PROT_MTE is never checked.
+    char *plain = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mtCheck("a tagged pointer into plain memory is not checked",
+            mtChild(mtStore, withTag(plain, 9), 0) == 0);
+    // ... until mprotect adds PROT_MTE, to the page already there too.
+    my_syscall3(__NR_mprotect, plain, 4096, PROT_READ | PROT_WRITE | PROT_MTE);
+    mtCheck("mprotect(PROT_MTE) makes it checked",
+            mtChild(mtStore, withTag(plain, 9), (unsigned long)withTag(plain, 9)) == 42);
+
+    // The allocator: a use after free faults; a churn in bounds never does.
+    mtArena = heap + 4096;
+    char *a = mtAlloc();
+    mtFree(a);
+    mtCheck("use after free faults",
+            mtChild(mtLoad, (volatile char *)a, (unsigned long)a) == 42);
+    child = fork();
+    if (child == 0) {
+        mtExpect = 0;
+        mtCatch();
+        void *slots[64] = {0};
+        unsigned long seed = 1;
+        for (int i = 0; i < 3000; ++i) {
+            seed = seed * 6364136223846793005ul + 1442695040888963407ul;
+            const unsigned slot = (seed >> 33) % 64;
+            if (slots[slot]) mtFree(slots[slot]);
+            char *q = mtAlloc();
+            q[0] = 1;
+            q[63] = 2;
+            slots[slot] = q;
+        }
+        exit(0);
+    }
+    waitpid(child, &status, 0);
+    mtCheck("3000 allocations in bounds: no faults",
+            WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    prctl(PR_SET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+    printf("mtag: %s\n", mtFailures ? "FAILED" : "all passed");
+}
+
 static void help(void) {
     put("commands:\n"
         "  echo ARGS...   print the arguments\n"
@@ -144,6 +332,7 @@ static void help(void) {
         "  free           the top of /proc/meminfo\n"
         "  interrupts     /proc/interrupts: timer, UART, IPIs\n"
         "  fpu            check user-space FP and its context switching\n"
+        "  mtag           check memory tagging (Zimt; make boot-zimt)\n"
         "  poweroff       power off through SBI and the test finisher\n"
         "  reboot         ask for a reset (the simulator stops)\n");
 }
@@ -188,6 +377,8 @@ static void run(int argc, char **argv) {
         cat("/proc/interrupts");
     } else if (!strcmp(cmd, "fpu")) {
         fpu();
+    } else if (!strcmp(cmd, "mtag")) {
+        mtag();
     } else if (!strcmp(cmd, "poweroff") || !strcmp(cmd, "exit")) {
         halt(LINUX_REBOOT_CMD_POWER_OFF);
     } else if (!strcmp(cmd, "reboot")) {

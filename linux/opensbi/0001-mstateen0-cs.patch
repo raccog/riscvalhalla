@@ -1,0 +1,17 @@
+Open mstateen0's bit 0 to S-mode where the hart implements it.
+
+The memory-tagging draft (Zimt, Svatag) gates svittu and the tag-exclusion
+CSRs on an mstateen0 bit it has not placed yet; riscvalhalla's hart uses
+bit 0, writable only when the hart has Zimt (machine --zimt), so setting it
+does nothing on a hart without it.
+
+--- a/lib/sbi/sbi_hart.c
++++ b/lib/sbi/sbi_hart.c
+@@ -93,6 +93,7 @@
+ 		mstateen_val |= SMSTATEEN_STATEN;
+ 		mstateen_val |= SMSTATEEN0_CONTEXT;
+ 		mstateen_val |= SMSTATEEN0_HSENVCFG;
++		mstateen_val |= SMSTATEEN0_CS;
+ 
+ 		if (sbi_hart_has_extension(scratch, SBI_HART_EXT_SMAIA))
+ 			mstateen_val |= (SMSTATEEN0_AIA | SMSTATEEN0_IMSIC);

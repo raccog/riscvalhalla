@@ -80,6 +80,16 @@ a Docker volume, `riscvalhalla-linux`, since a kernel tree cannot live on
 a case-insensitive filesystem. `/init` is built with no C library. Type
 `help` at the prompt, and `poweroff` to stop the machine.
 
+The kernel is 6.18 LTS with `linux/patches` applied, which add memory
+tagging for user programs (Zimt, the draft RISC-V extension) with Arm
+MTE's interface: `prctl(PR_SET_TAGGED_ADDR_CTRL)` with `PR_MTE_TCF_SYNC`,
+`PROT_MTE` memory, and SIGSEGV (`SEGV_MTESERR`) on a tag mismatch. To boot
+with it, build the firmware once and run the tagged boot, then type `mtag`
+at the prompt:
+
+    linux/build-opensbi.sh         # boot/fw_jump-zimt.bin
+    make boot-zimt KERNEL=boot/Image
+
 ## Testing
 
 `make tests` runs both ISA suites through the simulator:

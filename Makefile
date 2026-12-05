@@ -211,6 +211,14 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIM
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
 	@mkdir -p obj_dir
 	dtc -I dts -O dtb -o $@ $<
+# The same platform for a hart run with --zimt: the tree also names Zimt and
+# Svatag, which is what Linux (linux/patches) goes by. Zimt stays out of the
+# default tree as it is optional and a draft.
+obj_dir/riscvalhalla-zimt.dtb: dts/riscvalhalla.dts
+	@mkdir -p obj_dir
+	sed -e 's/_zimop_/_zimop_zimt_/' -e 's/_svade_/_svade_svatag_/' \
+	    -e 's/"zimop",/"zimop", "zimt",/' -e 's/"svade",/"svade", "svatag",/' $< \
+	    | dtc -I dts -O dtb -o $@ -
 
 dtb: obj_dir/riscvalhalla.dtb
 
@@ -224,11 +232,16 @@ dtb: obj_dir/riscvalhalla.dtb
 # gitignored. It runs the release build; MACHINE=obj_dir/pgo/machine runs
 # the PGO build (after make pgo) and MACHINE=obj_dir/machine the debug one.
 FW ?= boot/fw_jump.bin
+ZIMT_FW ?= boot/fw_jump-zimt.bin
 KERNEL ?=
 MACHINE_ARGS ?=
 MACHINE ?= obj_dir/release/machine
 boot: $(MACHINE) obj_dir/riscvalhalla.dtb
 	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
+# The boot with memory tagging: --zimt, the tree that claims it, and the
+# OpenSBI build that opens its CSRs to the kernel (linux/build-opensbi.sh).
+boot-zimt: $(MACHINE) obj_dir/riscvalhalla-zimt.dtb
+	./$(MACHINE) --zimt --dtb obj_dir/riscvalhalla-zimt.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(ZIMT_FW)
 
 clean:
 	rm -rf obj_dir

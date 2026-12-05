@@ -1,0 +1,586 @@
+diff --color -ruN a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig	2026-12-04 22:03:59
++++ b/arch/riscv/Kconfig	2026-12-04 22:06:21
+@@ -563,6 +563,22 @@
+ 
+ 	  If you don't know what to do here, say Y.
+ 
++config RISCV_ISA_ZIMT
++	bool "Zimt memory tagging for userspace (draft extension)"
++	depends on 64BIT && MMU && RISCV_ISA_SUPM
++	select ARCH_USES_HIGH_VMA_FLAGS
++	default n
++	help
++	  Add support for the draft RISC-V memory-tagging extension Zimt,
++	  with Svatag's virtually indexed tag table, for userspace, when
++	  the hart claims "zimt" in its device tree. A process opts in with
++	  prctl(PR_SET_TAGGED_ADDR_CTRL, ... | PR_MTE_TCF_SYNC) and asks for
++	  tag-checked memory with PROT_MTE, as on arm64 with MTE. A tag
++	  mismatch is a SIGSEGV with si_code SEGV_MTESERR.
++
++	  The draft is unratified: its CSR numbers, mstateen bit and PTE bit
++	  are this kernel's choices (riscvalhalla's).
++
+ config RISCV_ISA_SUPM
+ 	bool "Supm extension for userspace pointer masking"
+ 	depends on 64BIT
+diff --color -ruN a/arch/riscv/include/asm/asm-prototypes.h b/arch/riscv/include/asm/asm-prototypes.h
+--- a/arch/riscv/include/asm/asm-prototypes.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/asm-prototypes.h	2026-12-04 22:06:21
+@@ -51,6 +51,7 @@
+ DECLARE_DO_ERROR_INFO(do_trap_ecall_s);
+ DECLARE_DO_ERROR_INFO(do_trap_ecall_m);
+ DECLARE_DO_ERROR_INFO(do_trap_break);
++DECLARE_DO_ERROR_INFO(do_trap_software_check);
+ 
+ asmlinkage void ret_from_fork_kernel(void *fn_arg, int (*fn)(void *), struct pt_regs *regs);
+ asmlinkage void ret_from_fork_user(struct pt_regs *regs);
+diff --color -ruN a/arch/riscv/include/asm/csr.h b/arch/riscv/include/asm/csr.h
+--- a/arch/riscv/include/asm/csr.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/csr.h	2026-12-04 22:06:21
+@@ -108,6 +108,7 @@
+ #define EXC_INST_PAGE_FAULT	12
+ #define EXC_LOAD_PAGE_FAULT	13
+ #define EXC_STORE_PAGE_FAULT	15
++#define EXC_SOFTWARE_CHECK	18
+ #define EXC_INST_GUEST_PAGE_FAULT	20
+ #define EXC_LOAD_GUEST_PAGE_FAULT	21
+ #define EXC_VIRTUAL_INST_FAULT		22
+@@ -210,6 +211,10 @@
+ #define ENVCFG_PMM_PMLEN_0		(_AC(0x0, ULL) << 32)
+ #define ENVCFG_PMM_PMLEN_7		(_AC(0x2, ULL) << 32)
+ #define ENVCFG_PMM_PMLEN_16		(_AC(0x3, ULL) << 32)
++/* Zimt (draft): tagging for the next mode down; 0b10 is 4-bit tags. */
++#define ENVCFG_MT_MODE			(_AC(0x3, ULL) << 34)
++#define ENVCFG_MT_MODE_OFF		(_AC(0x0, ULL) << 34)
++#define ENVCFG_MT_MODE_TAG4		(_AC(0x2, ULL) << 34)
+ #define ENVCFG_CBZE			(_AC(1, UL) << 7)
+ #define ENVCFG_CBCFE			(_AC(1, UL) << 6)
+ #define ENVCFG_CBIE_SHIFT		4
+@@ -310,6 +315,11 @@
+ #define CSR_STVEC		0x105
+ #define CSR_SCOUNTEREN		0x106
+ #define CSR_SENVCFG		0x10a
++/* Svatag/Zimt (draft): numbers not yet assigned; riscvalhalla's. */
++#define CSR_SVITTU		0x5c0
++#define CSR_SENVMTAGEXCLUDE0	0x5c1
++/* The software-check exception's stval for a Zimt tag mismatch. */
++#define SWCHECK_TAG_MISMATCH	4
+ #define CSR_SSTATEEN0		0x10c
+ #define CSR_SSCRATCH		0x140
+ #define CSR_SEPC		0x141
+diff --color -ruN a/arch/riscv/include/asm/hwcap.h b/arch/riscv/include/asm/hwcap.h
+--- a/arch/riscv/include/asm/hwcap.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/hwcap.h	2026-12-04 22:06:21
+@@ -106,6 +106,7 @@
+ #define RISCV_ISA_EXT_ZAAMO		97
+ #define RISCV_ISA_EXT_ZALRSC		98
+ #define RISCV_ISA_EXT_ZICBOP		99
++#define RISCV_ISA_EXT_ZIMT		100
+ 
+ #define RISCV_ISA_EXT_XLINUXENVCFG	127
+ 
+diff --color -ruN a/arch/riscv/include/asm/mman.h b/arch/riscv/include/asm/mman.h
+--- a/arch/riscv/include/asm/mman.h	1969-12-31 19:00:00
++++ b/arch/riscv/include/asm/mman.h	2026-12-04 22:06:21
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_RISCV_MMAN_H
++#define _ASM_RISCV_MMAN_H
++
++#include <uapi/asm/mman.h>
++
++#if defined(CONFIG_RISCV_ISA_ZIMT) && !defined(__ASSEMBLY__)
++#include <linux/fs.h>
++#include <linux/shmem_fs.h>
++#include <linux/types.h>
++#include <asm/cpufeature.h>
++
++/*
++ * Zimt's PROT_MTE, as arm64's MTE has it: VM_MTE marks the pages tagged
++ * (vm_get_page_prot sets the PTE's MTAG bit), and only anonymous and shmem
++ * mappings may have it (VM_MTE_ALLOWED). Svatag keeps tags by virtual
++ * address in the process's own memory, so any memory could be tagged; the
++ * restriction keeps the ABI arm64's.
++ */
++static inline vm_flags_t arch_calc_vm_prot_bits(unsigned long prot,
++						unsigned long pkey)
++{
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT) && (prot & PROT_MTE))
++		return VM_MTE;
++	return 0;
++}
++#define arch_calc_vm_prot_bits(prot, pkey) arch_calc_vm_prot_bits(prot, pkey)
++
++static inline vm_flags_t arch_calc_vm_flag_bits(struct file *file,
++						unsigned long flags)
++{
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT) &&
++	    ((flags & MAP_ANONYMOUS) || shmem_file(file)))
++		return VM_MTE_ALLOWED;
++	return 0;
++}
++#define arch_calc_vm_flag_bits(file, flags) arch_calc_vm_flag_bits(file, flags)
++
++static inline bool arch_validate_prot(unsigned long prot,
++				      unsigned long addr __always_unused)
++{
++	unsigned long supported = PROT_READ | PROT_WRITE | PROT_EXEC | PROT_SEM;
++
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT))
++		supported |= PROT_MTE;
++	return (prot & ~supported) == 0;
++}
++#define arch_validate_prot(prot, addr) arch_validate_prot(prot, addr)
++
++static inline bool arch_validate_flags(vm_flags_t vm_flags)
++{
++	return !(vm_flags & VM_MTE) || (vm_flags & VM_MTE_ALLOWED);
++}
++#define arch_validate_flags(vm_flags) arch_validate_flags(vm_flags)
++#endif
++
++#endif /* _ASM_RISCV_MMAN_H */
+diff --color -ruN a/arch/riscv/include/asm/mmu.h b/arch/riscv/include/asm/mmu.h
+--- a/arch/riscv/include/asm/mmu.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/mmu.h	2026-12-04 22:06:21
+@@ -30,6 +30,10 @@
+ #ifdef CONFIG_RISCV_ISA_SUPM
+ 	u8 pmlen;
+ #endif
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	/* Zimt: this mm's tag table (Svatag), 0 until a thread opts in. */
++	unsigned long mtag_table;
++#endif
+ } mm_context_t;
+ 
+ /* Lock the pointer masking mode because this mm is multithreaded */
+diff --color -ruN a/arch/riscv/include/asm/pgtable-64.h b/arch/riscv/include/asm/pgtable-64.h
+--- a/arch/riscv/include/asm/pgtable-64.h	2026-12-04 22:04:22
++++ b/arch/riscv/include/asm/pgtable-64.h	2026-12-04 22:06:21
+@@ -172,7 +172,7 @@
+ #define _PAGE_CHG_MASK  (~(unsigned long)(_PAGE_PRESENT | _PAGE_READ |	\
+ 					  _PAGE_WRITE | _PAGE_EXEC |	\
+ 					  _PAGE_USER | _PAGE_GLOBAL |	\
+-					  _PAGE_MTMASK))
++					  _PAGE_MTMASK | _PAGE_MTAG))
+ 
+ static inline int pud_present(pud_t pud)
+ {
+diff --color -ruN a/arch/riscv/include/asm/pgtable-bits.h b/arch/riscv/include/asm/pgtable-bits.h
+--- a/arch/riscv/include/asm/pgtable-bits.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/pgtable-bits.h	2026-12-04 22:06:21
+@@ -19,6 +19,12 @@
+ #define _PAGE_SOFT      (3 << 8)    /* Reserved for software */
+ 
+ #define _PAGE_SPECIAL   (1 << 8)    /* RSW: 0x1 */
++/*
++ * Zimt (draft): a tag-checked data page, or with X a tag-check-exempt code
++ * page. The draft leaves the bit open; riscvalhalla's hart takes RSW's bit
++ * 9, which the kernel otherwise leaves alone in this configuration.
++ */
++#define _PAGE_MTAG      (1 << 9)    /* RSW: 0x2 */
+ #define _PAGE_TABLE     _PAGE_PRESENT
+ 
+ /*
+diff --color -ruN a/arch/riscv/include/asm/processor.h b/arch/riscv/include/asm/processor.h
+--- a/arch/riscv/include/asm/processor.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/processor.h	2026-12-04 22:06:21
+@@ -110,6 +110,11 @@
+ 	struct __riscv_d_ext_state fstate;
+ 	unsigned long bad_cause;
+ 	unsigned long envcfg;
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	/* Zimt: the tag table's base (svittu) and gentag's exclusion mask. */
++	unsigned long svittu;
++	unsigned long mtag_exclude;
++#endif
+ 	unsigned long sum;
+ 	u32 riscv_v_flags;
+ 	u32 vstate_ctrl;
+diff --color -ruN a/arch/riscv/include/asm/switch_to.h b/arch/riscv/include/asm/switch_to.h
+--- a/arch/riscv/include/asm/switch_to.h	2026-12-04 22:03:59
++++ b/arch/riscv/include/asm/switch_to.h	2026-12-04 22:06:21
+@@ -88,6 +88,18 @@
+ 			:: "r" (next->thread.envcfg) : "memory");
+ }
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
++static inline void __switch_to_mtag(struct task_struct *next)
++{
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT)) {
++		csr_write(CSR_SVITTU, next->thread.svittu);
++		csr_write(CSR_SENVMTAGEXCLUDE0, next->thread.mtag_exclude);
++	}
++}
++#else
++#define __switch_to_mtag(__next) do { } while (0)
++#endif
++
+ extern struct task_struct *__switch_to(struct task_struct *,
+ 				       struct task_struct *);
+ 
+@@ -122,6 +134,7 @@
+ 	if (switch_to_should_flush_icache(__next))	\
+ 		local_flush_icache_all();		\
+ 	__switch_to_envcfg(__next);			\
++	__switch_to_mtag(__next);			\
+ 	((last) = __switch_to(__prev, __next));		\
+ } while (0)
+ 
+diff --color -ruN a/arch/riscv/include/uapi/asm/mman.h b/arch/riscv/include/uapi/asm/mman.h
+--- a/arch/riscv/include/uapi/asm/mman.h	1969-12-31 19:00:00
++++ b/arch/riscv/include/uapi/asm/mman.h	2026-12-04 22:06:21
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_ASM_RISCV_MMAN_H
++#define _UAPI_ASM_RISCV_MMAN_H
++
++#include <asm-generic/mman.h>
++
++/* Zimt (draft): tag-checked memory. arm64's value, so code ports as is. */
++#define PROT_MTE	0x20
++
++#endif /* _UAPI_ASM_RISCV_MMAN_H */
+diff --color -ruN a/arch/riscv/kernel/cpufeature.c b/arch/riscv/kernel/cpufeature.c
+--- a/arch/riscv/kernel/cpufeature.c	2026-12-04 22:03:59
++++ b/arch/riscv/kernel/cpufeature.c	2026-12-04 22:06:21
+@@ -526,6 +526,7 @@
+ 	__RISCV_ISA_EXT_DATA_VALIDATE(zvksh, RISCV_ISA_EXT_ZVKSH, riscv_ext_vector_crypto_validate),
+ 	__RISCV_ISA_EXT_BUNDLE_VALIDATE(zvksg, riscv_zvksg_bundled_exts, riscv_ext_vector_crypto_validate),
+ 	__RISCV_ISA_EXT_DATA_VALIDATE(zvkt, RISCV_ISA_EXT_ZVKT, riscv_ext_vector_crypto_validate),
++	__RISCV_ISA_EXT_DATA(zimt, RISCV_ISA_EXT_ZIMT),
+ 	__RISCV_ISA_EXT_DATA(smaia, RISCV_ISA_EXT_SMAIA),
+ 	__RISCV_ISA_EXT_DATA(smmpm, RISCV_ISA_EXT_SMMPM),
+ 	__RISCV_ISA_EXT_SUPERSET(smnpm, RISCV_ISA_EXT_SMNPM, riscv_xlinuxenvcfg_exts),
+diff --color -ruN a/arch/riscv/kernel/entry.S b/arch/riscv/kernel/entry.S
+--- a/arch/riscv/kernel/entry.S	2026-12-04 22:03:59
++++ b/arch/riscv/kernel/entry.S	2026-12-04 22:06:21
+@@ -465,6 +465,9 @@
+ 	RISCV_PTR do_page_fault   /* load page fault */
+ 	RISCV_PTR do_trap_unknown
+ 	RISCV_PTR do_page_fault   /* store page fault */
++	RISCV_PTR do_trap_unknown /* 16: double trap */
++	RISCV_PTR do_trap_unknown /* 17 */
++	RISCV_PTR do_trap_software_check
+ SYM_DATA_END_LABEL(excp_vect_table, SYM_L_LOCAL, excp_vect_table_end)
+ 
+ #ifndef CONFIG_MMU
+diff --color -ruN a/arch/riscv/kernel/process.c b/arch/riscv/kernel/process.c
+--- a/arch/riscv/kernel/process.c	2026-12-04 22:03:59
++++ b/arch/riscv/kernel/process.c	2026-12-04 22:06:21
+@@ -18,6 +18,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/personality.h>
+ #include <linux/entry-common.h>
++#include <linux/mman.h>
+ 
+ #include <asm/asm-prototypes.h>
+ #include <asm/unistd.h>
+@@ -188,6 +189,16 @@
+ 	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_SUPM))
+ 		envcfg_update_bits(current, ENVCFG_PMM, ENVCFG_PMM_PMLEN_0);
+ #endif
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	/* A new program starts untagged; the old mm's tag table is gone. */
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT)) {
++		envcfg_update_bits(current, ENVCFG_MT_MODE, ENVCFG_MT_MODE_OFF);
++		current->thread.svittu = 0;
++		current->thread.mtag_exclude = 0;
++		csr_write(CSR_SVITTU, 0);
++		csr_write(CSR_SENVMTAGEXCLUDE0, 0);
++	}
++#endif
+ }
+ 
+ void arch_release_task_struct(struct task_struct *tsk)
+@@ -277,7 +288,32 @@
+ static bool have_user_pmlen_7;
+ static bool have_user_pmlen_16;
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
+ /*
++ * Zimt: tag checking for a thread, arm64 MTE's way -- PR_MTE_TCF_SYNC with
++ * the tagged address ABI on, and PR_MTE_TAG_MASK the tags gentag may pick
++ * (its inverse is senvmtagexclude0). Tags are 4 bits in bits 63:60, which
++ * either PMLEN masks. The tag table (Svatag) is the mm's: TASK_SIZE >> 5
++ * bytes, two tags each, of anonymous memory mapped on first use, untouched
++ * pages reading as tag 0. Fork copies it with the rest of the mm.
++ */
++static bool have_zimt;
++
++static unsigned long mtag_table_size(void)
++{
++	return TASK_SIZE >> 5;
++}
++
++static unsigned long mtag_exclude_from_arg(unsigned long arg)
++{
++	unsigned long exclude = ~FIELD_GET(PR_MTE_TAG_MASK, arg) & 0xffff;
++
++	/* Excluding all 16 is not allowed; leave gentag tag 0 alone. */
++	return exclude == 0xffff ? 0xfffe : exclude;
++}
++#endif
++
++/*
+  * Control the relaxed ABI allowing tagged user addresses into the kernel.
+  */
+ static unsigned int tagged_addr_disabled;
+@@ -289,7 +325,14 @@
+ 	struct mm_struct *mm = task->mm;
+ 	unsigned long pmm;
+ 	u8 pmlen;
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	unsigned long table = 0, spare = 0;
++	bool mtag = arg & PR_MTE_TCF_SYNC;
+ 
++	if (have_zimt)
++		valid_mask |= PR_MTE_TCF_MASK | PR_MTE_TAG_MASK;
++#endif
++
+ 	if (!riscv_has_extension_unlikely(RISCV_ISA_EXT_SUPM))
+ 		return -EINVAL;
+ 
+@@ -327,8 +370,27 @@
+ 	if (!(arg & PR_TAGGED_ADDR_ENABLE))
+ 		pmlen = PMLEN_0;
+ 
+-	if (mmap_write_lock_killable(mm))
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	/* Only synchronous checks; and tags need the tagged address ABI. */
++	if ((arg & PR_MTE_TCF_ASYNC) || (mtag && !pmlen))
++		return -EINVAL;
++	if (mtag && !READ_ONCE(mm->context.mtag_table)) {
++		if (task != current)
++			return -EINVAL;
++		table = vm_mmap(NULL, 0, mtag_table_size(), PROT_READ | PROT_WRITE,
++				MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, 0);
++		if (IS_ERR_VALUE(table))
++			return table;
++	}
++#endif
++
++	if (mmap_write_lock_killable(mm)) {
++#ifdef CONFIG_RISCV_ISA_ZIMT
++		if (table)
++			vm_munmap(table, mtag_table_size());
++#endif
+ 		return -EINTR;
++	}
+ 
+ 	if (test_bit(MM_CONTEXT_LOCK_PMLEN, &mm->context.flags) && mm->context.pmlen != pmlen) {
+ 		mmap_write_unlock(mm);
+@@ -338,8 +400,29 @@
+ 	envcfg_update_bits(task, ENVCFG_PMM, pmm);
+ 	mm->context.pmlen = pmlen;
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	if (have_zimt) {
++		if (table && mm->context.mtag_table)
++			spare = table;	/* another thread got there first */
++		else if (table)
++			mm->context.mtag_table = table;
++		task->thread.svittu = mm->context.mtag_table;
++		task->thread.mtag_exclude = mtag_exclude_from_arg(arg);
++		if (task == current) {
++			csr_write(CSR_SVITTU, task->thread.svittu);
++			csr_write(CSR_SENVMTAGEXCLUDE0, task->thread.mtag_exclude);
++		}
++		envcfg_update_bits(task, ENVCFG_MT_MODE,
++				   mtag ? ENVCFG_MT_MODE_TAG4 : ENVCFG_MT_MODE_OFF);
++	}
++#endif
++
+ 	mmap_write_unlock(mm);
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	if (spare)
++		vm_munmap(spare, mtag_table_size());
++#endif
+ 	return 0;
+ }
+ 
+@@ -370,6 +453,14 @@
+ 	if (task->mm->context.pmlen)
+ 		ret |= PR_TAGGED_ADDR_ENABLE;
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	if (have_zimt) {
++		if ((task->thread.envcfg & ENVCFG_MT_MODE) == ENVCFG_MT_MODE_TAG4)
++			ret |= PR_MTE_TCF_SYNC;
++		ret |= FIELD_PREP(PR_MTE_TAG_MASK, ~task->thread.mtag_exclude & 0xffff);
++	}
++#endif
++
+ 	return ret;
+ }
+ 
+@@ -409,6 +500,17 @@
+ 	csr_clear(CSR_ENVCFG, ENVCFG_PMM);
+ 	have_user_pmlen_7 = try_to_set_pmm(ENVCFG_PMM_PMLEN_7);
+ 	have_user_pmlen_16 = try_to_set_pmm(ENVCFG_PMM_PMLEN_16);
++
++#ifdef CONFIG_RISCV_ISA_ZIMT
++	/* MT_MODE is WARL too: 4-bit tags only if the field takes them. */
++	if (riscv_has_extension_unlikely(RISCV_ISA_EXT_ZIMT)) {
++		csr_set(CSR_ENVCFG, ENVCFG_MT_MODE_TAG4);
++		have_zimt = (csr_read_clear(CSR_ENVCFG, ENVCFG_MT_MODE) &
++			     ENVCFG_MT_MODE) == ENVCFG_MT_MODE_TAG4;
++		pr_info("Zimt: %s\n", have_zimt ? "4-bit memory tags for userspace"
++						 : "claimed, but MT_MODE takes no 4-bit tags");
++	}
++#endif
+ 
+ 	if (!register_sysctl("abi", tagged_addr_sysctl_table))
+ 		return -EINVAL;
+diff --color -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
+--- a/arch/riscv/kernel/traps.c	2026-12-04 22:03:59
++++ b/arch/riscv/kernel/traps.c	2026-12-04 22:06:21
+@@ -307,6 +307,99 @@
+ }
+ NOKPROBE_SYMBOL(handle_break);
+ 
++#ifdef CONFIG_RISCV_ISA_ZIMT
++/*
++ * The address a tag-checked access was made through, for si_addr, from the
++ * instruction at epc: the software-check exception's stval says only why
++ * (4, a tag mismatch). It keeps the pointer's tag, as arm64's does. 0 when
++ * the instruction cannot be read or is not one with a plain base + offset.
++ */
++static unsigned long mtag_fault_address(struct pt_regs *regs)
++{
++	const unsigned long __user *u = (const void __user *)regs->epc;
++	unsigned long *x = (unsigned long *)regs;	/* x[n] is xn, n > 0 */
++	u16 lo, hi;
++	u32 insn;
++	unsigned int rs1;
++	long imm = 0;
++
++	if (get_user(lo, (const u16 __user *)u))
++		return 0;
++	if ((lo & 3) != 3) {
++		unsigned int f3 = lo >> 13;
++
++		if ((lo & 3) != 0)
++			return 0;	/* sp-based (never checked) or not memory */
++		rs1 = 8 + ((lo >> 7) & 7);
++		switch (f3) {
++		case 2: case 6:		/* c.lw, c.sw */
++			imm = (((lo >> 10) & 7) << 3) | (((lo >> 6) & 1) << 2) |
++			      (((lo >> 5) & 1) << 6);
++			break;
++		case 1: case 3: case 5: case 7:	/* c.fld, c.ld, c.fsd, c.sd */
++			imm = (((lo >> 10) & 7) << 3) | (((lo >> 5) & 3) << 6);
++			break;
++		case 4:			/* Zcb's c.lbu, c.lh(u), c.sb, c.sh */
++			if (((lo >> 10) & 1) == 0)
++				imm = ((lo >> 6) & 1) | (((lo >> 5) & 1) << 1);
++			else
++				imm = ((lo >> 5) & 1) << 1;
++			break;
++		default:
++			return 0;
++		}
++	} else {
++		if (get_user(hi, (const u16 __user *)u + 1))
++			return 0;
++		insn = lo | ((u32)hi << 16);
++		rs1 = (insn >> 15) & 31;
++		switch (insn & 0x7f) {
++		case 0x03: case 0x07:	/* loads (a vector load: its base) */
++			imm = (long)(s32)insn >> 20;
++			break;
++		case 0x23: case 0x27:	/* stores */
++			imm = ((long)(s32)insn >> 25 << 5) | ((insn >> 7) & 31);
++			break;
++		case 0x2f: case 0x73: case 0x0f:	/* AMOs, checktag, CBO.ZERO */
++			break;
++		default:
++			return 0;
++		}
++	}
++	return (rs1 ? x[rs1] : 0) + imm;
++}
++
++/*
++ * A software-check exception. The one this kernel raises it for is Zimt's
++ * tag mismatch (stval 4), in user mode: SIGSEGV with SEGV_MTESERR, as for
++ * an arm64 synchronous tag-check fault. Anything else, or one in the
++ * kernel, which never runs with tagging on, is unexpected.
++ */
++asmlinkage __visible __trap_section void do_trap_software_check(struct pt_regs *regs)
++{
++	if (user_mode(regs)) {
++		irqentry_enter_from_user_mode(regs);
++		local_irq_enable();
++		current->thread.bad_cause = regs->cause;
++		if (regs->badaddr == SWCHECK_TAG_MISMATCH)
++			do_trap(regs, SIGSEGV, SEGV_MTESERR, mtag_fault_address(regs));
++		else
++			do_trap(regs, SIGSEGV, SEGV_ACCERR, regs->epc);
++		local_irq_disable();
++		irqentry_exit_to_user_mode(regs);
++	} else {
++		irqentry_state_t state = irqentry_nmi_enter(regs);
++
++		do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->epc,
++			      "Oops - software check");
++		irqentry_nmi_exit(regs, state);
++	}
++}
++#else
++DO_ERROR_INFO(do_trap_software_check,
++	SIGILL, ILL_ILLTRP, "software check");
++#endif
++
+ asmlinkage __visible __trap_section void do_trap_break(struct pt_regs *regs)
+ {
+ 	if (user_mode(regs)) {
+diff --color -ruN a/arch/riscv/mm/init.c b/arch/riscv/mm/init.c
+--- a/arch/riscv/mm/init.c	2026-12-04 22:03:59
++++ b/arch/riscv/mm/init.c	2026-12-04 22:06:21
+@@ -391,7 +391,18 @@
+ 	[VM_SHARED | VM_EXEC | VM_WRITE]		= PAGE_SHARED_EXEC,
+ 	[VM_SHARED | VM_EXEC | VM_WRITE | VM_READ]	= PAGE_SHARED_EXEC
+ };
+-DECLARE_VM_GET_PAGE_PROT
++
++pgprot_t vm_get_page_prot(vm_flags_t vm_flags)
++{
++	pgprot_t prot = protection_map[vm_flags &
++				       (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED)];
++
++	/* Zimt: PROT_MTE marks the page tagged (exempt code, with X). */
++	if (IS_ENABLED(CONFIG_RISCV_ISA_ZIMT) && (vm_flags & VM_MTE))
++		prot = __pgprot(pgprot_val(prot) | _PAGE_MTAG);
++	return prot;
++}
++EXPORT_SYMBOL(vm_get_page_prot);
+ 
+ void __set_fixmap(enum fixed_addresses idx, phys_addr_t phys, pgprot_t prot)
+ {
+diff --color -ruN a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+--- a/fs/proc/task_mmu.c	2026-12-04 22:03:59
++++ b/fs/proc/task_mmu.c	2026-12-04 22:06:21
+@@ -1189,7 +1189,7 @@
+ 		[ilog2(VM_MERGEABLE)]	= "mg",
+ 		[ilog2(VM_UFFD_MISSING)]= "um",
+ 		[ilog2(VM_UFFD_WP)]	= "uw",
+-#ifdef CONFIG_ARM64_MTE
++#if defined(CONFIG_ARM64_MTE) || defined(CONFIG_RISCV_ISA_ZIMT)
+ 		[ilog2(VM_MTE)]		= "mt",
+ 		[ilog2(VM_MTE_ALLOWED)]	= "",
+ #endif
+diff --color -ruN a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h	2026-12-04 22:03:59
++++ b/include/linux/mm.h	2026-12-04 22:06:21
+@@ -401,7 +401,7 @@
+ # define VM_MAPPED_COPY	VM_ARCH_1	/* T if mapped copy of data (nommu mmap) */
+ #endif
+ 
+-#if defined(CONFIG_ARM64_MTE)
++#if defined(CONFIG_ARM64_MTE) || defined(CONFIG_RISCV_ISA_ZIMT)
+ # define VM_MTE		VM_HIGH_ARCH_4	/* Use Tagged memory for access control */
+ # define VM_MTE_ALLOWED	VM_HIGH_ARCH_5	/* Tagged memory permitted */
+ #else

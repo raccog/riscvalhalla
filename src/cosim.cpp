@@ -173,6 +173,21 @@ bool isTagFault(const Commit &c) {
     return c.trap && !c.interrupt && c.cause == EXCEPTION_SOFTWARE_CHECK
         && c.tval == SWCHECK_TAG_MISMATCH;
 }
+// A U-mode fault on the tag table itself: a load page or access fault
+// (store, for settag) whose tval is a tag's address, taken while loading or
+// storing the tag of an access Spike makes without one. Linux takes these
+// to fill in the table's pages on demand.
+static bool isTagTableFault(const Commit &c, ArchState &dut) {
+    if (!c.trap || c.interrupt || c.priv != PRIV_U || c.virt) return false;
+    if (c.cause != EXCEPTION_LOAD_PAGE && c.cause != EXCEPTION_LOAD_ACCESS
+        && c.cause != EXCEPTION_STORE_PAGE && c.cause != EXCEPTION_STORE_ACCESS)
+        return false;
+    const auto senvcfg = dut.csr(SENVCFG);
+    const auto svittu = dut.csr(SVITTU);
+    if (!senvcfg || !svittu || ((*senvcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT) != ENVCFG_MT_TAG4)
+        return false;
+    return c.tval >= *svittu && c.tval - *svittu < (1ull << 38) >> 5;
+}
 bool isZimtCsr(unsigned a) { return a == SVITTU || a == SENVMTAGEXCLUDE0 || a == SENVMTAGEXCLUDE1; }
 bool namesZimtCsr(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
@@ -478,7 +493,23 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
     }
 
     ++impl->count;
-    if (!diff.str().empty() && ran && resyncable(c)) {
+    // settag: the table bytes it may have written, as the hart has them,
+    // whether or not anything else differed -- Spike never writes them,
+    // but reads them when the kernel copies the table's pages (a fork).
+    // rs1 is unchanged; its address bits are below PMLEN 7's.
+    if (ran && !c.trap && isZimtMop(c) && (c.insn >> 25) == FUNCT7_MOP_RR0 && ((c.insn >> 7) & 31) == 0) {
+        const u64 rs1 = dut.x((c.insn >> 15) & 31) & ((1ull << 57) - 1) & ~15ull;
+        const u64 chunks = ((c.insn >> 20) & 15) + 1;
+        if (const auto svittu = dut.csr(SVITTU)) {
+            for (u64 at = *svittu + (rs1 >> 5); at <= *svittu + ((rs1 + 16 * (chunks - 1)) >> 5); ++at) {
+                u8 byte;
+                u64 paddr = 0;
+                if (dut.readMemory(at, &byte, 1, paddr)) ref.writeMemory(paddr, &byte, 1);
+            }
+        }
+    }
+    const bool tableFault = isTagTableFault(c, dut);
+    if (!diff.str().empty() && ran && (resyncable(c) || tableFault)) {
         ref.setPc(dut.pc());
         ref.setPriv(static_cast<unsigned>(dut.priv()), dut.virt());
         for (unsigned i = 1; i < NUM_REGS; ++i) ref.setX(i, dut.x(i));
@@ -494,20 +525,7 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         align(MISA);
         for (unsigned a : KEY_CSRS)
             if (a != MIP) align(a);
-        if (isZimtMop(c) && (c.insn >> 25) == FUNCT7_MOP_RR0 && ((c.insn >> 7) & 31) == 0) {
-            // settag: the table bytes it may have written, as the hart has
-            // them. rs1 is unchanged; its address bits are below PMLEN 7's.
-            const u64 rs1 = dut.x((c.insn >> 15) & 31) & ((1ull << 57) - 1) & ~15ull;
-            const u64 chunks = ((c.insn >> 20) & 15) + 1;
-            if (const auto svittu = dut.csr(SVITTU)) {
-                for (u64 at = *svittu + (rs1 >> 5); at <= *svittu + ((rs1 + 16 * (chunks - 1)) >> 5); ++at) {
-                    u8 byte;
-                    u64 paddr = 0;
-                    if (dut.readMemory(at, &byte, 1, paddr)) ref.writeMemory(paddr, &byte, 1);
-                }
-            }
-        }
-        if (isSc(c) || isTagFault(c)) {
+        if (isSc(c) || isTagFault(c) || tableFault) {
             std::vector<std::pair<u64, u64>> written;   // vaddr, len: either side's
             for (const auto &[vaddr, data, len] : ref.stores()) written.push_back({vaddr, len});
             for (const MemAccess &a : c.mem) if (a.store) written.push_back({a.vaddr, a.len});
@@ -516,7 +534,7 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
                 u64 paddr = 0;
                 // A tag fault's pointer is a U-mode one, tagged: its
                 // address is the bits below PMLEN 7's.
-                const u64 at = isTagFault(c) ? vaddr & ((1ull << 57) - 1) : vaddr;
+                const u64 at = isTagFault(c) || tableFault ? vaddr & ((1ull << 57) - 1) : vaddr;
                 if (len <= 8 && dut.readMemory(at, bytes, len, paddr))
                     ref.writeMemory(paddr, bytes, len);
             }

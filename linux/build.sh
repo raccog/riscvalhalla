@@ -21,14 +21,15 @@
 # On Linux it needs a riscv64 Linux cross compiler and the kernel's usual
 # build dependencies -- on Debian/Ubuntu:
 #
-#   apt install gcc-riscv64-linux-gnu make flex bison bc libssl-dev \
+#   apt install gcc-riscv64-linux-gnu make flex bison bc libssl-dev patch \
 #               libelf-dev cpio xz-utils curl rsync
 #
 # Any riscv64 GCC works for both the kernel and /init: the kernel picks its
 # own -march, and /init is built -nostdlib, so no toolchain library is linked.
 #
-# Tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu 24.04's
-# riscv64-linux-gnu-gcc 13.3.
+# The default is 6.18.66 (LTS), with linux/patches applied: user pointer
+# masking (6.13+) and riscvalhalla's Zimt memory tagging. Tested with Ubuntu
+# 24.04's riscv64-linux-gnu-gcc 13.3.
 
 set -euo pipefail
 
@@ -51,7 +52,7 @@ FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         --no-install-recommends gcc-riscv64-linux-gnu gcc libc6-dev make \
         flex bison bc libssl-dev libelf-dev cpio xz-utils curl \
-        ca-certificates python3 rsync && rm -rf /var/lib/apt/lists/*
+        ca-certificates python3 rsync patch && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     exec docker run --rm -v riscvalhalla-linux:/work -v "$repo":/repo \
         -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e CROSS_COMPILE \
@@ -60,7 +61,7 @@ fi
 
 work=${WORK:-$repo/obj_dir/linux}
 cross=${CROSS_COMPILE:-riscv64-linux-gnu-}
-version=${LINUX_VERSION:-6.8.12}
+version=${LINUX_VERSION:-6.18.66}
 src=${KERNEL_SRC:-}
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
@@ -78,6 +79,24 @@ if [ -z "$src" ]; then
     fi
 fi
 src=$(cd "$src" && pwd)
+
+# linux/patches/*.patch, applied in order (Zimt memory tagging). The tree
+# remembers what it was given, and a changed set is swapped in by
+# reverting the old one first, so editing a patch needs no fresh tree.
+patches=$(cat "$here"/patches/*.patch 2> /dev/null || true)
+stamp=$src/.riscvalhalla-patches
+if [ "$patches" != "$(cat "$stamp" 2> /dev/null || true)" ]; then
+    if [ -s "$stamp" ]; then
+        echo ">> reverting the previous patches"
+        patch -s -R -p1 -d "$src" < "$stamp"
+    fi
+    rm -f "$stamp"
+    if [ -n "$patches" ]; then
+        echo ">> applying linux/patches"
+        printf '%s\n' "$patches" | patch -s -p1 -d "$src"
+        printf '%s\n' "$patches" > "$stamp"
+    fi
+fi
 
 # gen_init_cpio's file list, with absolute paths so the build directory does
 # not matter. The kernel packs it itself: no root, no cpio tool.
@@ -109,7 +128,7 @@ kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
     --set-str INITRAMFS_SOURCE "$work/initramfs.list"
 kmake -s olddefconfig
 required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
-          "CONFIG_BLK_DEV_INITRD=y")
+          "CONFIG_BLK_DEV_INITRD=y" "CONFIG_RISCV_ISA_SUPM=y" "CONFIG_RISCV_ISA_ZIMT=y")
 if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
 for option in "${required[@]}"; do
     grep -qx "$option" "$work/build/.config" || {

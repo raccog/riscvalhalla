@@ -28,6 +28,8 @@ make zimt-bench            # the tagging allocator's benchmark, with and without
 make cosim-zimt-tests      # both bare-metal Zimt programs against Spike
 make pmm-tests             # pointer masking: unit tests and the bare-metal Smnpm/Smmpm test
 make cosim-pmm-tests       # the bare-metal test against Spike
+linux/build-opensbi.sh     # boot/fw_jump-zimt.bin: OpenSBI with mstateen0.C (Zimt)
+make boot-zimt KERNEL=boot/Image  # --zimt, its device tree and that firmware; `mtag` at the prompt
 ```
 
 Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
@@ -379,8 +381,11 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   checkout at `/repo` and the work directory in the `riscvalhalla-linux`
   volume: macOS's case-insensitive filesystem cannot hold a kernel tree, so
   only the two outputs land in the checkout, and source paths in vmlinux's
-  DWARF are `/work/linux-<version>/...`. It was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
-  24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
+  DWARF are `/work/linux-<version>/...`. The kernel is 6.18.66 (LTS;
+  Ryan moved it from 6.8.12 on 2026-12-05 for user pointer masking, new in
+  6.13), with `linux/patches/*.patch` applied in order: the tree keeps a
+  copy of what it was given and swaps a changed set in by reverting the
+  old. Tested with Ubuntu 24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
   20-40M steps, and `poweroff` ends the run with status 0. With F, D and
   `CONFIG_FPU`, a full lp64d userland (BusyBox on a distribution libc) can
   run; what is missing is only a way to get one into the initramfs.
@@ -702,9 +707,9 @@ OR of the five fields (mseccfg's and menvcfg's joined it with Smnpm and
 Smmpm, at no measurable cost). riscv-arch-test has no pointer-masking
 tests (the S group's CSR walk only checks PMM never reads 0b01);
 `tests/ssnpm.cpp` covers all three, and `tests/pmm/pmm_test.S` runs M's
-and S's masking bare metal, on the hart and against Spike. Linux 6.8
-predates its use
-(`PR_SET_TAGGED_ADDR_CTRL` arrived in 6.13), so the boot never sets PMM.
+and S's masking bare metal, on the hart and against Spike. The 6.18
+kernel turns U's on for a process through `PR_SET_TAGGED_ADDR_CTRL`
+(probing senvcfg.PMM for PMLEN 7 and 16); it never masks S's own.
 
 Zimt, memory tagging, is optional (`--zimt` on `simulate` and `machine`,
 `Hart::enableZimt` before the hart runs) and off by default: it follows
@@ -773,7 +778,10 @@ precise faults only (the draft dropped async). Ryan chose all four of those.
 - Cosim: Spike has no Zimt, so `resyncable()` takes the four MOPs, a
   tag-check fault (whose access Spike makes; a store it made is undone
   from the hart's memory), and CSR instructions naming Zimt's CSRs; a
-  settag's table bytes are copied into Spike. `tolerated()` lets
+  settag's table bytes are copied into Spike. A U-mode load or store
+  page or access fault whose tval is in the tag table (the tag of an
+  access Spike makes without one; Linux fills the table's pages in that
+  way) is resynced the same way (`isTagTableFault`). `tolerated()` lets
   senvcfg.MT_MODE differ. Under pointer masking the hart logs a store's
   masked address and Spike the address as given, so while any PMM field
   is on, a hart store at Spike's address masked to PMLEN 7 or 16 (either
@@ -782,6 +790,33 @@ precise faults only (the draft dropped async). Ryan chose all four of those.
   `monitor tags ADDR [LEN]` prints each chunk's tag (through the current
   mode's translation, ADDR's tag bits ignored) and `monitor zimt` the
   state and counts (`tests/gdbstub.cpp`).
+- Linux (`linux/patches/0001-riscv-zimt-memory-tagging.patch`, on 6.18,
+  `CONFIG_RISCV_ISA_ZIMT`) uses it for user programs with arm64 MTE's
+  ABI. It goes by "zimt" in the device tree, which only
+  `obj_dir/riscvalhalla-zimt.dtb` names (the Makefile adds zimt and
+  svatag to the default tree), and probes MT_MODE for 4-bit tags.
+  `prctl(PR_SET_TAGGED_ADDR_CTRL)` with the tagged address ABI and
+  `PR_MTE_TCF_SYNC` sets senvcfg.MT_MODE for the thread, with
+  `PR_MTE_TAG_MASK`'s inverse as senvmtagexclude0 (async is refused); on a
+  process's first enable the kernel maps its tag table, TASK_SIZE >> 5
+  bytes (8 GiB) of `MAP_NORESERVE` anonymous memory, as svittu. Because
+  Svatag keeps tags by virtual address in the process's own memory, swap,
+  fork, the zero page and page migration need nothing: only mremap leaves
+  tags behind at the old address. `PROT_MTE` (0x20, as arm64) on an
+  anonymous or shmem mapping sets VM_MTE, which `vm_get_page_prot` turns
+  into the PTE's MTAG bit (`_PAGE_MTAG`, RSW bit 9, kept out of
+  `_PAGE_CHG_MASK` so mprotect can change it). A software-check exception
+  (cause 18, a new vector entry) with stval 4 from U is SIGSEGV
+  `SEGV_MTESERR`, si_addr decoded from the instruction (base register +
+  offset, tag included). svittu, the exclusion mask and envcfg switch with
+  the thread; exec turns tagging off. S needs mstateen0.C, which stock
+  OpenSBI keeps but never sets, so `linux/build-opensbi.sh` builds
+  1.5.1's generic fw_jump with `linux/opensbi/*.patch` as
+  `boot/fw_jump-zimt.bin`. `linux/init.c`'s `mtag` command checks it
+  end to end: prctl read-back, gentag, in-bounds use, overflow and
+  wrong-tag faults with their si_code and si_addr, a tagged buffer passed
+  to write(), tags across fork, plain memory unchecked until
+  mprotect(PROT_MTE), use after free, and a 3000-allocation churn.
 
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why
@@ -849,7 +884,7 @@ riscv-arch-test generates no vector FP arithmetic tests yet, so that part
 was checked against Spike with randomized programs (100 of 400
 instructions each, special values, every frm, masks, LMUL 1/2, 1 and 2,
 the widening and narrowing forms) under cosim. riscv-tests has no vector
-tests. Linux 6.8's config has no `RISCV_ISA_V`, so the boot never uses V.
+tests. The kernel config has no `RISCV_ISA_V`, so the boot never uses V.
 
 Zvbb (and so Zvkb, which it contains) is in `executeVectorInt` too:
 vandn, vror/vrol (vror.vi takes funct6's low bit as the immediate's sixth),
