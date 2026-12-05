@@ -420,7 +420,7 @@ static void sMode() {
         c.write(MENVMTAGEXCLUDE0, ~0ull);
         CHECK(c.read(MENVMTAGEXCLUDE0) == 0);
         c.write(MTAGCFG, ~0ull);
-        CHECK(c.read(MTAGCFG) == MTAGCFG_STCMA);
+        CHECK(c.read(MTAGCFG) == (MTAGCFG_STCMA | MTAGCFG_STCD));
         c.privilege = PRIV_S;
         bool illegal = false;
         try {
@@ -494,6 +494,17 @@ static void sMode() {
     hart.flushTlb();
     hart.csrs.regs[MTAGCFG] = 0;
     hart.csrs.regs[SENVCFG] = 0;
+    // mtagcfg.STCD: S's checks off, settag still working; U's still on.
+    hart.csrs.privilege = PRIV_S;
+    hart.csrs.regs[MTAGCFG] = MTAGCFG_STCD;
+    hart.regs[A0] = tagged(VKERN + off + 0x40, 9);
+    hart.regs[A1] = 0;
+    runFrom(hart, CODE, {settag(A0, 0), ld(A1, A0, 0x10), checktag(A0, 3)});
+    CHECK(!hart.trapped && peekByte(hart, tagByte + 2) == 0x09);
+    hart.csrs.regs[MTAGCFG] = 0;
+    runFrom(hart, CODE, {ld(A1, A0, 0x10)});
+    CHECK(tagMismatch(hart));
+    hart.csrs.privilege = PRIV_S;
     // Under Bare an untagged pointer's tag bits are 0, and STCMA matches
     // those instead (Linux boots with satp Bare).
     {

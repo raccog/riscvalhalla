@@ -106,8 +106,8 @@ diff -ruN a/arch/riscv/include/asm/kasan.h b/arch/riscv/include/asm/kasan.h
  #endif /* __ASM_KASAN_H */
 diff -ruN a/arch/riscv/include/asm/mte-kasan.h b/arch/riscv/include/asm/mte-kasan.h
 --- a/arch/riscv/include/asm/mte-kasan.h	1969-12-31 19:00:00
-+++ b/arch/riscv/include/asm/mte-kasan.h	2026-12-04 23:15:42
-@@ -0,0 +1,60 @@
++++ b/arch/riscv/include/asm/mte-kasan.h	2026-12-05 12:21:58
+@@ -0,0 +1,63 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Hardware tag-based KASAN on Zimt, riscvalhalla's draft memory tagging:
@@ -154,13 +154,16 @@ diff -ruN a/arch/riscv/include/asm/mte-kasan.h b/arch/riscv/include/asm/mte-kasa
 +void mte_set_mem_tag_range(void *addr, size_t size, u8 tag, bool init);
 +
 +/*
-+ * The firmware turns checking on for S-mode (menvcfg.MT_MODE); it is
-+ * precise, as the draft is, so every mode is sync, and there is no
-+ * write-only mode.
++ * The firmware turns tagging on for S-mode (menvcfg.MT_MODE), and turns
++ * the checks themselves off and on when asked (riscvalhalla's SBI call,
++ * mtagcfg.STCD), as arm64 does with SCTLR_EL1.TCF. Checks are precise, as
++ * the draft's are, so every mode is sync, and there is no write-only mode.
 + */
-+static inline void mte_enable_kernel_sync(void) { }
-+static inline void mte_enable_kernel_async(void) { }
-+static inline void mte_enable_kernel_asymm(void) { }
++bool riscv_kasan_set_checks(bool on);
++
++static inline void mte_enable_kernel_sync(void) { riscv_kasan_set_checks(true); }
++static inline void mte_enable_kernel_async(void) { riscv_kasan_set_checks(true); }
++static inline void mte_enable_kernel_asymm(void) { riscv_kasan_set_checks(true); }
 +static inline int mte_enable_kernel_store_only(void) { return -EINVAL; }
 +
 +#endif /* CONFIG_KASAN_HW_TAGS */
@@ -277,7 +280,7 @@ diff -ruN a/arch/riscv/kernel/setup.c b/arch/riscv/kernel/setup.c
  
 diff -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
 --- a/arch/riscv/kernel/traps.c	2026-12-04 23:16:26
-+++ b/arch/riscv/kernel/traps.c	2026-12-04 23:44:16
++++ b/arch/riscv/kernel/traps.c	2026-12-05 12:21:58
 @@ -22,6 +22,7 @@
  #include <linux/irq.h>
  #include <linux/kexec.h>
@@ -286,7 +289,7 @@ diff -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
  
  #include <asm/asm-prototypes.h>
  #include <asm/bug.h>
-@@ -308,85 +309,241 @@
+@@ -308,85 +309,242 @@
  NOKPROBE_SYMBOL(handle_break);
  
  #ifdef CONFIG_RISCV_ISA_ZIMT
@@ -520,9 +523,10 @@ diff -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
 + * tag mismatch (stval 4). From user mode: SIGSEGV with SEGV_MTESERR, as for
 + * an arm64 synchronous tag-check fault. From the kernel, under hardware
 + * tag-based KASAN: a KASAN report, after which the kernel carries on as
-+ * arm64's does, but with that access unchecked rather than all of them
-+ * (S-mode can't turn its own checks off): it is emulated, or failing that
-+ * (FP, vector, CBO.ZERO) its base register becomes a native pointer, whose
++ * arm64's does, with tag checks off (the firmware's call; KASAN's tests
++ * turn them on again), retrying the access. A firmware without that call:
++ * the access alone goes unchecked -- it is emulated, or failing that (LR,
++ * FP, vector, CBO.ZERO) its base register becomes a native pointer, whose
 + * tag, 0xF, matches anything. Anything else is unexpected.
   */
  asmlinkage __visible __trap_section void do_trap_software_check(struct pt_regs *regs)
@@ -546,7 +550,7 @@ diff -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
 +		irqentry_state_t state = irqentry_enter(regs);
 +
 +		kasan_report((void *)a.addr, a.size, a.write, regs->epc);
-+		if (!mtag_emulate(regs, &a))
++		if (!riscv_kasan_set_checks(false) && !mtag_emulate(regs, &a))
 +			((unsigned long *)regs)[a.rs1] |= 0xFUL << 60;
 +		irqentry_exit(regs, state);
 +#endif
@@ -618,8 +622,8 @@ diff -ruN a/arch/riscv/mm/init.c b/arch/riscv/mm/init.c
  }
 diff -ruN a/arch/riscv/mm/kasan_hw_tags.c b/arch/riscv/mm/kasan_hw_tags.c
 --- a/arch/riscv/mm/kasan_hw_tags.c	1969-12-31 19:00:00
-+++ b/arch/riscv/mm/kasan_hw_tags.c	2026-12-04 23:26:26
-@@ -0,0 +1,152 @@
++++ b/arch/riscv/mm/kasan_hw_tags.c	2026-12-05 12:21:58
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hardware tag-based KASAN on Zimt with Svatag (riscvalhalla's draft
@@ -647,7 +651,25 @@ diff -ruN a/arch/riscv/mm/kasan_hw_tags.c b/arch/riscv/mm/kasan_hw_tags.c
 +#include <asm/cpufeature.h>
 +#include <asm/csr.h>
 +#include <asm/mte-kasan.h>
++#include <asm/sbi.h>
 +#include <asm/tlbflush.h>
++
++/* riscvalhalla's OpenSBI call (linux/opensbi/kasan/0002-*). */
++#define SBI_EXT_RIVH_ZIMT		0x085A4D54
++#define SBI_EXT_RIVH_ZIMT_SET_CHECKS	0
++
++static bool have_set_checks __ro_after_init;
++
++/* S-mode's tag checks off or on, if the firmware offers it. */
++bool riscv_kasan_set_checks(bool on)
++{
++	struct sbiret ret;
++
++	if (!have_set_checks)
++		return false;
++	ret = sbi_ecall(SBI_EXT_RIVH_ZIMT, SBI_EXT_RIVH_ZIMT_SET_CHECKS, on, 0, 0, 0, 0, 0);
++	return !ret.error;
++}
 +
 +bool riscv_kasan_hw_tags __ro_after_init;
 +
@@ -724,9 +746,11 @@ diff -ruN a/arch/riscv/mm/kasan_hw_tags.c b/arch/riscv/mm/kasan_hw_tags.c
 +	local_flush_tlb_all();
 +	alias_offset = (unsigned long)__va(table) - tstart;
 +	csr_write(CSR_SVITTS, svitts_value());
++	have_set_checks = sbi_probe_extension(SBI_EXT_RIVH_ZIMT) > 0;
 +	riscv_kasan_hw_tags = true;
-+	pr_info("KASAN hw tags: S-mode tag table at %lx, %lu KiB, svitts %lx\n",
-+		tstart, (tend - tstart) >> 10, svitts_value());
++	pr_info("KASAN hw tags: S-mode tag table at %lx, %lu KiB, svitts %lx%s\n",
++		tstart, (tend - tstart) >> 10, svitts_value(),
++		have_set_checks ? "" : " (no firmware call to turn checks off after a report)");
 +
 +	/*
 +	 * Only the linear map is tagged-data memory, so tags on vmalloc'd

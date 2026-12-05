@@ -109,6 +109,8 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     // a kernel address under Sv39, 0 for any under Bare -- is untagged, and
     // matches every memory tag, as under Arm's TCMA0 and TCMA1.
     if (tagS && tag == (vaddr >> 60) && (csrs.regs[MTAGCFG] & MTAGCFG_STCMA)) return;
+    // mtagcfg.STCD (also riscvalhalla's): S-mode's checks off.
+    if (tagS && (csrs.regs[MTAGCFG] & MTAGCFG_STCD)) return;
     for (u64 chunk = vaddr & ~15ull; chunk - vaddr < len || chunk < vaddr; chunk += 16)
         if (loadTag(chunk) != tag) {
             ++tagStats.mismatches;

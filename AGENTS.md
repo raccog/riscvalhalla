@@ -750,7 +750,9 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
   address with, 0xF for a kernel address under Sv39 and 0 under Bare
   (where the kernel starts, and where every access is checked). It is off
   at reset and checked first in `compareTags`, so dropping it is one line
-  there and the CSR.
+  there and the CSR. Ryan chose this over the strict draft (2026-12-05).
+  Bit 1, STCD, turns S-mode's checks off while leaving the tag
+  instructions working (Arm's TCF = None), for the firmware call below.
 - A pointer's tag is bits 63:60. Each 16-byte chunk has a 4-bit tag in
   U-mode's virtually indexed tag table, two to a byte (the even chunk in
   the low nibble), at `svittu + (va >> 5)`, read through U-mode's own
@@ -906,15 +908,19 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
   (vmalloc pages are not MTAG, so it would check nothing), though 6.18
   needs `CONFIG_KASAN_VMALLOC` to build HW_TAGS at all; slabs align to
   16 (`ARCH_SLAB_MINALIGN`). A tag mismatch in the kernel is a
-  `kasan_report`, then, since S can't turn its own checks off as arm64
-  does, the faulting access is emulated through the untagged pointer
-  (integer loads, stores, AMOs, checktag) or else its base register made
-  native (LR, whose reservation cannot survive the trap, FP, vector).
-  `make boot-kasan` runs KASAN's KUnit suite at boot: 59 pass, 16 skip
-  (generic-mode, stack, Clang or SLUB_RCU_DEBUG tests) and kasan_atomics
-  fails, because after its first cmpxchg (an LR/SC loop) the pointer's
-  register is native and the later atomics go unchecked. The same, to the
-  prompt, in lockstep with Spike: 0 mismatches (about 45 minutes).
+  `kasan_report`, then checks off and the access retried, as arm64 does:
+  S can't write mtagcfg, so `linux/opensbi/kasan/0002-*` adds an SBI call
+  in the experimental space (EID 0x085A4D54, function 0, a0 = on) that
+  sets or clears STCD, and `mte_enable_kernel_sync` (KASAN's tests call
+  it after each expected fault) turns them back on. On a firmware without
+  that call the faulting access alone goes unchecked: emulated through the
+  untagged pointer (integer loads, stores, AMOs, checktag) or else its
+  base register made native (LR, whose reservation cannot survive the
+  trap, FP, vector); kasan_atomics then fails, as its pointer stays
+  native after its first LR/SC cmpxchg. `make boot-kasan` runs KASAN's
+  KUnit suite at boot: 60 pass and 16 skip (generic-mode, stack, Clang or
+  SLUB_RCU_DEBUG tests). The same, to the prompt, in lockstep with Spike:
+  0 mismatches (about 45 minutes).
 
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why

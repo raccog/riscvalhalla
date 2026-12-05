@@ -1,0 +1,73 @@
+An SBI call, in the experimental extension space, that turns S-mode's
+Zimt tag checks off and on (riscvalhalla's custom mtagcfg.STCD), for
+Linux's hardware tag-based KASAN: arm64's turns checking off after a
+report and on again when asked, and S-mode cannot write mtagcfg itself.
+
+diff -ruN a/lib/sbi/objects.mk b/lib/sbi/objects.mk
+--- a/lib/sbi/objects.mk	2026-12-05 12:21:33
++++ b/lib/sbi/objects.mk	2026-12-05 12:21:33
+@@ -56,6 +56,9 @@
+ libsbi-objs-$(CONFIG_SBI_ECALL_VENDOR) += sbi_ecall_vendor.o
+ 
+ carray-sbi_ecall_exts-$(CONFIG_SBI_ECALL_DBTR) += ecall_dbtr
++
++carray-sbi_ecall_exts-y += ecall_zimt
++libsbi-objs-y += sbi_ecall_zimt.o
+ libsbi-objs-$(CONFIG_SBI_ECALL_DBTR) += sbi_ecall_dbtr.o
+ 
+ carray-sbi_ecall_exts-$(CONFIG_SBI_ECALL_SSE) += ecall_sse
+diff -ruN a/lib/sbi/sbi_ecall_zimt.c b/lib/sbi/sbi_ecall_zimt.c
+--- a/lib/sbi/sbi_ecall_zimt.c	1969-12-31 19:00:00
++++ b/lib/sbi/sbi_ecall_zimt.c	2026-12-05 12:21:33
+@@ -0,0 +1,51 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * riscvalhalla's Zimt (draft memory tagging) control for S-mode, in the
++ * experimental extension space. One function, SET_CHECKS (0): a0 = 0
++ * turns S-mode's tag checks off, anything else on again, through the
++ * hart's custom mtagcfg.STCD (0x7c2, bit 1), which leaves the tag
++ * instructions working. Linux's hardware tag-based KASAN uses it as arm64
++ * uses SCTLR_EL1.TCF: off after a report, on when asked. Offered only
++ * where S-mode tagging is on (menvcfg.MT_MODE = 0b10).
++ */
++
++#include <sbi/riscv_asm.h>
++#include <sbi/riscv_encoding.h>
++#include <sbi/sbi_ecall.h>
++#include <sbi/sbi_error.h>
++#include <sbi/sbi_trap.h>
++
++#define SBI_EXT_RIVH_ZIMT		0x085A4D54	/* "ZMT" */
++#define SBI_EXT_RIVH_ZIMT_SET_CHECKS	0
++#define CSR_MTAGCFG			0x7c2
++#define MTAGCFG_STCD			2
++
++static int sbi_ecall_zimt_handler(unsigned long extid, unsigned long funcid,
++				  struct sbi_trap_regs *regs,
++				  struct sbi_ecall_return *out)
++{
++	if (funcid != SBI_EXT_RIVH_ZIMT_SET_CHECKS)
++		return SBI_ENOTSUPP;
++	if (regs->a0)
++		csr_clear(CSR_MTAGCFG, MTAGCFG_STCD);
++	else
++		csr_set(CSR_MTAGCFG, MTAGCFG_STCD);
++	return 0;
++}
++
++struct sbi_ecall_extension ecall_zimt;
++
++static int sbi_ecall_zimt_register_extensions(void)
++{
++	if (((csr_read(CSR_MENVCFG) >> 34) & 3) != 2)
++		return 0;
++	return sbi_ecall_register_extension(&ecall_zimt);
++}
++
++struct sbi_ecall_extension ecall_zimt = {
++	.extid_start		= SBI_EXT_RIVH_ZIMT,
++	.extid_end		= SBI_EXT_RIVH_ZIMT,
++	.register_extensions	= sbi_ecall_zimt_register_extensions,
++	.handle			= sbi_ecall_zimt_handler,
++};

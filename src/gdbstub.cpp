@@ -421,7 +421,8 @@ std::string GdbStub::monitor(const std::string &command) {
              "senvmtagexclude0", hart.csrs.regs[SENVMTAGEXCLUDE0]);
         mode("S", hart.csrs.regs[MENVCFG], "menvcfg", "svitts", hart.csrs.regs[SVITTS],
              "menvmtagexclude0", hart.csrs.regs[MENVMTAGEXCLUDE0]);
-        out << "mtagcfg.STCMA " << (hart.csrs.regs[MTAGCFG] & MTAGCFG_STCMA) << "\n"
+        out << "mtagcfg.STCMA " << (hart.csrs.regs[MTAGCFG] & MTAGCFG_STCMA) << ", STCD "
+            << ((hart.csrs.regs[MTAGCFG] & MTAGCFG_STCD) >> 1) << "\n"
             << hart.tagStats.checkedAccesses << " checked accesses, " << hart.tagStats.tagLoads
             << " tag loads, " << hart.tagStats.tagStores << " tag stores, "
             << hart.tagStats.mismatches << " mismatches\n";

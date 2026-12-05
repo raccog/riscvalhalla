@@ -755,6 +755,10 @@ constexpr unsigned MENVMTAGEXCLUDE1 = 0x7c1;
 // its native kernel pointers. Reset clears it.
 constexpr unsigned MTAGCFG = 0x7c2;
 constexpr u64 MTAGCFG_STCMA = 1;
+// Bit 1, STCD: S-mode's tag checks off, its tag instructions still working
+// (Arm's SCTLR_EL1.TCF = None), so the firmware can let a kernel turn its
+// checks off after a report and on again, as arm64's KASAN does.
+constexpr u64 MTAGCFG_STCD = 2;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;

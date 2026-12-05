@@ -790,7 +790,7 @@ void Csrs::enableZimt() {
     implement({0, 0xffff, ~0ull, MENVMTAGEXCLUDE0, std::nullopt, std::nullopt,
                legalizeTagExclude});
     implement({0, 0, ~0ull, MENVMTAGEXCLUDE1});
-    implement({0, MTAGCFG_STCMA, ~0ull, MTAGCFG});
+    implement({0, MTAGCFG_STCMA | MTAGCFG_STCD, ~0ull, MTAGCFG});
     reset();
 }
 
