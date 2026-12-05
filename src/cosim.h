@@ -34,7 +34,7 @@ constexpr const char *COSIM_DEFAULT_ISA =
     "rv64imafdcbvh_zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b"
     "_zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb_zvbb_zvkb_zvfhmin_zvkt"
     "_ziccif_ziccrse_ziccamoa_zicclsm_ziccid_za64rs"
-    "_svinval_svpbmt_svnapot_svade_sstc_sscofpmf_smstateen_ssnpm_supm"
+    "_svinval_svpbmt_svnapot_svade_sstc_sscofpmf_smstateen_smnpm_smmpm_ssnpm_supm"
     "_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl"
     "_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
 

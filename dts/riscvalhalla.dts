@@ -66,7 +66,7 @@
             // listed too, since the binding defines them; Supm is not, as the
             // binding says a tree for S- or M-mode software must leave it out
             // (Ssnpm says it already).
-            riscv,isa = "rv64imafdcbvh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_zvbb_zve32f_zve32x_zve64d_zve64f_zve64x_zvfhmin_zvkb_zvkt_zvl128b_zvl32b_zvl64b_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
+            riscv,isa = "rv64imafdcbvh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_zvbb_zve32f_zve32x_zve64d_zve64f_zve64x_zvfhmin_zvkb_zvkt_zvl128b_zvl32b_zvl64b_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smmpm_smnpm_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "b",
                 "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif",
@@ -78,7 +78,8 @@
                 "v", "zvbb", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x",
                 "zvfhmin", "zvkb", "zvkt", "zvl128b", "zvl32b", "zvl64b", "h",
                 "sha", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
-                "shvstvala", "shvstvecd", "smstateen", "ssccptr", "sscofpmf",
+                "shvstvala", "shvstvecd", "smmpm", "smnpm", "smstateen", "ssccptr",
+                "sscofpmf",
                 "sscounterenw", "ssnpm", "ssstateen", "sstc", "sstvala",
                 "sstvecd", "ssu64xl", "svade", "svinval", "svnapot", "svpbmt";
 

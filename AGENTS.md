@@ -26,6 +26,8 @@ make hyp-tests             # riscv-hyp-tests alone (cosim-hyp-tests: against Spi
 make zimt-tests            # Zimt (memory tagging): unit tests and the bare-metal test
 make zimt-bench            # the tagging allocator's benchmark, with and without --zimt
 make cosim-zimt-tests      # both bare-metal Zimt programs against Spike
+make pmm-tests             # pointer masking: unit tests and the bare-metal Smnpm/Smmpm test
+make cosim-pmm-tests       # the bare-metal test against Spike
 ```
 
 Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
@@ -498,7 +500,7 @@ code, each with its reason, rather than stopping:
 - `Cosim::start` aligns Spike to the hart at reset (pc, registers, every
   CSR both have, since reset values are the implementation's) and removes
   from Spike's CSR map every CSR the hart lacks (PMP entries 16-63,
-  tinfo, tdata3, the contexts, dcsr/dpc/dscratch, mseccfg), so Spike traps
+  tinfo, tdata3, the contexts, dcsr/dpc/dscratch), so Spike traps
   on them as the hart does. OpenSBI probes several.
 - `tolerated()` lists WARL bits the two choose differently (stateen bits
   Spike keeps writable, medeleg bits 0 and 18, reserved xtvec modes, misa
@@ -507,6 +509,14 @@ code, each with its reason, rather than stopping:
   mhpmevent's selector, 32 bits on the hart and in sail, 56 in Spike). A difference
   only there is not reported, and Spike is given the hart's bits before the
   next step.
+- `reservedField()`: a CSR instruction writing a reserved value to
+  mstatus.MPP (0b10) or a PMM field (0b01, in senvcfg, henvcfg, menvcfg,
+  mseccfg or hstatus.HUPMM) leaves the old value in sail and the hart, but
+  U or 0b00 in Spike. Only after such a write, and only in that field, the
+  difference is not reported and Spike gets the hart's value at once,
+  after the step: aligned before the next step, as `tolerated()`'s bits
+  are, the hart's value is already the one after it, so a CSR read in the
+  step (or a trap's or xRET's MPP) would see the wrong one.
 - `resyncable()` names instructions whose outcome may differ: WRS.NTO and
   WFI under mstatus.TW (the hart completes them as sail does, Spike traps),
   SC to an address other than its LR's (Spike's reservation set is the
@@ -670,23 +680,30 @@ mstateen0.ENVCFG, and from a guest `sstateenN` and `senvcfg` also need
 hstateen's bit, whose absence there is a virtual instruction. The DUT yaml needs
 `MSTATEEN_ENVCFG_TYPE: rw`. `tests/stateen.cpp` covers the masks and gates.
 
-Ssnpm (and with it Supm, which on a hart with S asks for nothing more):
-`senvcfg.PMM` (bits 33:32) masks the upper 7 (0b10) or 16 (0b11) bits of
-every U-mode data address; 0b01 is reserved and a write of it keeps the
-old field, as sail's legalizer does. `Hart::maskAddress` applies it at the
-top of `load`, `store` and both CBO paths, and the AMO case masks rs1 up
-front so LR/SC's reservation and an AMO's misaligned tval see the masked
-address. It is idempotent, which is what makes masking twice harmless. The
-privilege is the access's (MPRV with MPP=U is masked), MXR turns it off,
-fetches and page-table reads never see it, and every fault names the
-masked address. Under Sv39 the kept bits are sign-extended, so a tagged
-upper-half pointer is canonical once masked and PMLEN 16 still leaves bits
-47:39 to the canonical check; under Bare they are zero-extended. Neither
-Smnpm (`menvcfg.PMM`, masking S) nor Smmpm (`mseccfg.PMM`, M) is
-implemented -- RVA23 needs only U's -- so `menvcfg.PMM` is read-only zero
-and both stay unsupported in `sail.json`. riscv-arch-test has no
-pointer-masking tests (the S group's CSR walk only checks PMM never reads
-0b01); `tests/ssnpm.cpp` covers it. Linux 6.8 predates its use
+Pointer masking: Ssnpm (and with it Supm, which on a hart with S asks
+for nothing more), Smnpm and Smmpm. A PMM field (bits 33:32) masks the
+upper 7 (0b10) or 16 (0b11) bits of every data address of one mode:
+`senvcfg.PMM` U's (and VU's), `henvcfg.PMM` VS's, `menvcfg.PMM` S/HS's
+(Smnpm) and `mseccfg.PMM` M's own (Smmpm; `mseccfg` holds nothing else,
+since Smepmp, Zkr and Zicfilp are absent). 0b01 is reserved and a write of
+it keeps the old field, as sail's legalizer does (Spike writes 0b00).
+`Hart::maskAddress` applies it at the top of `load`, `store` and both CBO
+paths, and the AMO case masks rs1 up front so LR/SC's reservation and an
+AMO's misaligned tval see the masked address. It is idempotent, which is
+what makes masking twice harmless. Which field applies is chosen as
+Spike's `get_pmlen` does, by the access's privilege (MPRV's MPP counts;
+`hstatus.HUPMM` for an HLV/HSV from U); below M, MXR turns it off, but not
+in M; HLVX, fetches and page-table reads never see it, and every fault
+names the masked address. Under Sv39 the kept bits are sign-extended, so a
+tagged upper-half pointer is canonical once masked and PMLEN 16 still
+leaves bits 47:39 to the canonical check; under Bare, and always in M,
+they are zero-extended. The common path pays one test, `pmmActive`: the
+OR of the five fields (mseccfg's and menvcfg's joined it with Smnpm and
+Smmpm, at no measurable cost). riscv-arch-test has no pointer-masking
+tests (the S group's CSR walk only checks PMM never reads 0b01);
+`tests/ssnpm.cpp` covers all three, and `tests/pmm/pmm_test.S` runs M's
+and S's masking bare metal, on the hart and against Spike. Linux 6.8
+predates its use
 (`PR_SET_TAGGED_ADDR_CTRL` arrived in 6.13), so the boot never sets PMM.
 
 Zimt, memory tagging, is optional (`--zimt` on `simulate` and `machine`,
@@ -757,9 +774,10 @@ precise faults only (the draft dropped async). Ryan chose all four of those.
   tag-check fault (whose access Spike makes; a store it made is undone
   from the hart's memory), and CSR instructions naming Zimt's CSRs; a
   settag's table bytes are copied into Spike. `tolerated()` lets
-  senvcfg.MT_MODE differ. Under Ssnpm the hart logs a store's masked
-  address and Spike the address as given, so U-mode stores compare only
-  the bits PMLEN keeps.
+  senvcfg.MT_MODE differ. Under pointer masking the hart logs a store's
+  masked address and Spike the address as given, so while any PMM field
+  is on, a hart store at Spike's address masked to PMLEN 7 or 16 (either
+  extension) is the same store.
 - GDB: no RISC-V gdb speaks memory tags (the packets are AArch64's), so
   `monitor tags ADDR [LEN]` prints each chunk's tag (through the current
   mode's translation, ADDR's tag bits ignored) and `monitor zimt` the
@@ -952,7 +970,7 @@ RTL, where a multiplier or divider with an early out would break them.
 
 Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), F, D, Zfa, Zfhmin, V, Zvbb (so Zvkb), Zvfhmin, Zvkt, B (Zba + Zbb +
 Zbs), Zca, Zcb, Zcd, Zcmop, Zawrs, Zicsr, Zicntr, Zifencei, Zicond, Zic64b, Zicbom, Zicbop, Zicboz, Zimop,
-Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Ssstateen and Sstc, and H with the
+Zihintntl, Zihintpause, Zihpm, and M/S/U mode with PMP (16 entries), Sv39 (16-bit ASIDs), Svbare, Svade, Svinval, Svpbmt, Smstateen, Sscofpmf, Ssnpm (so Supm), Smnpm, Smmpm, Ssstateen and Sstc, and H with the
 rest of Sha (Shcounterenw, Shgatpa, Shtvala, Shvsatpa, Shvstvala,
 Shvstvecd), plus the named features RVA23 lists (Ziccif, Ziccrse,
 Ziccamoa, Zicclsm, Za64rs, Ssccptr, Sstvecd, Sstvala, Sscounterenw,

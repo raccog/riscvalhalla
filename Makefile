@@ -9,6 +9,7 @@ RISCV_PREFIX ?= riscv64-elf-
 H_TESTS := obj_dir/h/hypervisor.elf
 ZIMT_TESTS := obj_dir/zimt-elf/zimt_test.elf
 ZIMT_SIM_ARGS := --zimt --ram 8 --max-steps 2000000000
+PMM_TESTS := obj_dir/pmm-elf/pmm_test.elf
 
 # riscv-hyp-tests (github.com/josecm/riscv-hyp-tests), cloned beside Spike.
 # It wants newlib's headers, which the Homebrew toolchain lacks, and nothing
@@ -38,7 +39,7 @@ all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
 # going to add RTL testbenches here
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/zimt obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS)
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/zimt obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS) $(PMM_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/plic
@@ -65,6 +66,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/gdbstub
 	for t in $(H_TESTS); do ./obj_dir/simulate $$t || exit 1; done
 	for t in $(ZIMT_TESTS); do ./obj_dir/simulate $(ZIMT_SIM_ARGS) $$t || exit 1; done
+	for t in $(PMM_TESTS); do ./obj_dir/simulate $$t || exit 1; done
 	$(if $(HYP_HAVE),$(MAKE) hyp-tests)
 	# Last: it exits non-zero over the 40 known failures (see AGENTS.md).
 	./obj_dir/simulate
@@ -198,9 +200,10 @@ obj_dir/cosim/machine: $(COSIM_OBJS) obj_dir/cosim/tools/machine.o
 cosim: obj_dir/cosim/simulate obj_dir/cosim/machine
 
 # Both ISA suites with every step checked against Spike.
-cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS)
+cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS) $(ZIMT_TESTS) $(PMM_TESTS)
 	for t in $(H_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
 	for t in $(ZIMT_TESTS); do ./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) $$t || exit 1; done
+	for t in $(PMM_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
 	$(if $(HYP_HAVE),$(MAKE) cosim-hyp-tests)
 	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 
@@ -319,3 +322,14 @@ cosim-zimt-tests: obj_dir/cosim/simulate obj_dir/zimt-elf/zimt_test.elf obj_dir/
 	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_test.elf
 	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_bench.elf
 .PHONY: zimt-tests zimt-bench cosim-zimt-tests
+
+# Smnpm and Smmpm, bare metal (tests/pmm): M's and S's own masking.
+obj_dir/pmm-elf/%.elf: tests/pmm/%.S tests/zimt/link.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(ZIMT_CFLAGS) -o $@ $<
+pmm-tests: obj_dir/ssnpm obj_dir/simulate $(PMM_TESTS)
+	./obj_dir/ssnpm
+	for t in $(PMM_TESTS); do ./obj_dir/simulate $$t || exit 1; done
+cosim-pmm-tests: obj_dir/cosim/simulate $(PMM_TESTS)
+	for t in $(PMM_TESTS); do ./obj_dir/cosim/simulate --cosim $$t || exit 1; done
+.PHONY: pmm-tests cosim-pmm-tests

@@ -722,6 +722,8 @@ Csrs::Csrs() {
     // Machine Configuration
     implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
+    implement({0, MSECCFG_WRITABLE, MSECCFG_WRITABLE, MSECCFG,
+               std::nullopt, std::nullopt, legalizeEnvcfg});
     // Smstateen. Reset clears every writable bit, so until M-mode opts in,
     // senvcfg and sstateen0 trap below M.
     implement({0, MSTATEEN0_WRITABLE, ~0ull, MSTATEEN0});
@@ -1308,7 +1310,8 @@ Instr Hart::decode() {
 // is on only where masking is, and every PMM field is clear unless software
 // asked for masking somewhere.
 [[gnu::always_inline]] inline bool Hart::pmmActive() const {
-    return (csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK;
+    return (csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | csrs.regs[MENVCFG] | csrs.regs[MSECCFG]
+            | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK;
 }
 
 [[gnu::always_inline]] inline u64 Hart::checkAddress(u64 vaddr, u64 len, Access type) {
@@ -3220,18 +3223,17 @@ static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
 }
 
 u64 Hart::maskAddress(u64 vaddr) const {
-    // The common case pays one test: every PMM field is clear unless
-    // software has asked for masking somewhere.
-    static_assert(HSTATUS_HUPMM_SHIFT - ENVCFG_PMM_SHIFT == 16);
-    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK))
-        [[likely]] return vaddr;
+    if (!pmmActive()) [[likely]] return vaddr;
     // The privilege (and V) the access is made at counts, as for its
-    // translation: MPRV's, or a hypervisor load or store's. senvcfg.PMM
-    // governs U and VU, henvcfg.PMM VS, and hstatus.HUPMM a hypervisor load
-    // or store made from U-mode; HS has none (no Smnpm). MXR, in mstatus or
-    // for a guest in vsstatus, turns masking off for every access (sail's
+    // translation: MPRV's, or a hypervisor load or store's. mseccfg.PMM
+    // governs M (Smmpm), menvcfg.PMM S/HS (Smnpm), henvcfg.PMM VS,
+    // senvcfg.PMM U and VU, and hstatus.HUPMM a hypervisor load or store
+    // made from U-mode -- Spike's get_pmlen, in its order. Below M, MXR, in
+    // mstatus or for a guest in vsstatus, turns masking off (sail's
     // is_pmm_applicable): software reading code as data with it set means
-    // the address as written. So does an HLVX's.
+    // the address as written. So does an HLVX's, in any mode.
+    static_assert(HSTATUS_HUPMM_SHIFT - ENVCFG_PMM_SHIFT == 16);
+    if (hlvx) return vaddr;
     const u64 mstatus = csrs.regs[MSTATUS];
     u64 priv = csrs.privilege;
     bool virt = csrs.virt;
@@ -3242,22 +3244,28 @@ u64 Hart::maskAddress(u64 vaddr) const {
         priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
         virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
     }
-    if (priv == PRIV_M || hlvx) return vaddr;
-    if ((mstatus | (virt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR) return vaddr;
-    u64 pmm;
-    if (priv == PRIV_S)
-        pmm = virt ? (csrs.regs[HENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT : 0;
-    else if (forcedVirt && csrs.privilege == PRIV_U)
-        pmm = (csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT;
-    else
-        pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    u64 env;
+    unsigned shift = ENVCFG_PMM_SHIFT;
+    if (priv == PRIV_M) {
+        env = csrs.regs[MSECCFG];
+    } else if ((mstatus | (virt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR) {
+        return vaddr;
+    } else if (priv == PRIV_S) {
+        env = csrs.regs[virt ? HENVCFG : MENVCFG];
+    } else if (forcedVirt && csrs.privilege == PRIV_U) {
+        env = csrs.regs[HSTATUS];
+        shift = HSTATUS_HUPMM_SHIFT;
+    } else {
+        env = csrs.regs[SENVCFG];
+    }
+    const u64 pmm = (env >> shift) & 3;
     if (pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16) return vaddr;
     // The low XLEN-PMLEN bits survive. A virtual address is sign-extended
     // from the top of them, so it is canonical whenever the bits Sv39 reads
-    // are; a physical one (satp, or for a guest vsatp, Bare) is
-    // zero-extended.
+    // are; a physical one (M's, or under satp -- for a guest vsatp -- Bare)
+    // is zero-extended.
     const unsigned keep = 64 - (pmm == ENVCFG_PMM_PMLEN7 ? 7 : 16);
-    if ((csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
+    if (priv != PRIV_M && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
         return static_cast<u64>(static_cast<i64>(vaddr << (64 - keep)) >> (64 - keep));
     return vaddr & ((1ull << keep) - 1);
 }

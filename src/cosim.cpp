@@ -86,9 +86,11 @@ u64 tolerated(unsigned addr, u64 d, u64 r) {
         return bits;
     }
     if (addr == MSTATUS || addr == SSTATUS) {
+        u64 bits = 0;
         const u64 dfs = (d >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
         const u64 rfs = (r >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
-        if (rfs == MSTATUS_FS_DIRTY && dfs != MSTATUS_FS_OFF) return FS_BITS | MSTATUS_SD;
+        if (rfs == MSTATUS_FS_DIRTY && dfs != MSTATUS_FS_OFF) bits |= FS_BITS | MSTATUS_SD;
+        return bits;
     }
     if (addr >= MHPMEVENT3 && addr < MHPMEVENT3 + 29) return 0x00ffffff00000000ull;
     return 0;
@@ -105,6 +107,24 @@ u64 tolerated(unsigned addr, u64 d, u64 r) {
 // implementation's. The hart's is the LR's own bytes, as sail's; Spike's,
 // with Za64rs, is the 64-byte block. Then the memory the SC would have
 // written is brought into line too.
+// The field of `addr` a write of a reserved value leaves differing, if
+// that is how hart value `d` and reference value `r` differ: mstatus.MPP's
+// 0b10 (Spike writes U, legalize_privilege) and a PMM field's 0b01 (Spike
+// writes 0b00); sail and the hart keep the old value.
+static u64 reservedField(unsigned addr, u64 d, u64 r) {
+    u64 f = 0;
+    if (addr == MSTATUS) f = MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT;
+    else if (addr == SENVCFG || addr == HENVCFG || addr == MENVCFG || addr == MSECCFG) f = ENVCFG_PMM_MASK;
+    else if (addr == HSTATUS) f = HSTATUS_HUPMM_MASK;
+    return f && (r & f) == 0 && (d & f) != 0 ? f : 0;
+}
+
+// Whether `c` is a CSR instruction naming `csr` that did not trap.
+static bool writesCsr(const Commit &c, unsigned csr) {
+    return !c.trap && c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
+        && (c.insn >> 20) == csr;
+}
+
 bool isSc(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == 0x2f && (c.insn >> 27) == 0b00011;
 }
@@ -269,6 +289,16 @@ void Cosim::addHartMemory(const Memory &memory) {
         addMemory(region.base, region.data.data(), region.size);
 }
 
+// Whether software has turned pointer masking on anywhere: the PMM field
+// of senvcfg, henvcfg, menvcfg (Smnpm), mseccfg (Smmpm) or hstatus.HUPMM.
+static bool pmmOn(ArchState &dut) {
+    u64 any = 0;
+    for (unsigned a : {SENVCFG, HENVCFG, MENVCFG, MSECCFG})
+        if (const auto v = dut.csr(a)) any |= *v;
+    if (const auto v = dut.csr(HSTATUS)) any |= *v >> (HSTATUS_HUPMM_SHIFT - ENVCFG_PMM_SHIFT);
+    return any & ENVCFG_PMM_MASK;
+}
+
 std::string Cosim::start(ArchState &dut) {
     SpikeRef &ref = impl->ref;
     ref.setPc(dut.pc());
@@ -401,6 +431,15 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
             const auto d = dut.csr(a);
             const auto r = ref.csr(a);
             if (!d && !r) continue;
+            // A field written with a reserved value: sail (and the hart)
+            // keep the old value, Spike writes another. Spike is given the
+            // hart's after the step (before the next would hand a read in
+            // that step the new value, and traps and xRET change MPP).
+            if (d && r && writesCsr(c, a))
+                if (const u64 f = reservedField(a, *d, *r); f && ((*d ^ *r) & ~tolerated(a, *d, *r) & ~f) == 0) {
+                    ref.setCsr(a, (*r & ~f) | (*d & f));
+                    continue;
+                }
             if (!d || !r || ((*d ^ *r) & ~tolerated(a, *d, *r)))
                 diff << "  " << csrNameOf(a) << ": hart " << (d ? hex(*d) : "absent")
                      << ", reference " << (r ? hex(*r) : "absent") << "\n";
@@ -410,15 +449,18 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
         for (const MemAccess &a : c.mem)
             if (a.store) stores.push_back({a.vaddr, a.data, static_cast<unsigned>(a.len)});
         auto refStores = ref.stores();
-        // Under Ssnpm the hart records a store's masked address, Spike the
-        // address as given: a U-mode store compares the bits PMLEN keeps.
-        if (const auto senvcfg = dut.csr(SENVCFG); senvcfg && c.priv == PRIV_U && !c.virt) {
-            const u64 pmm = (*senvcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
-            if (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16) {
-                const u64 keep = (1ull << (pmm == ENVCFG_PMM_PMLEN7 ? 57 : 48)) - 1;
-                for (usize i = 0; i < std::min(stores.size(), refStores.size()); ++i)
-                    if (((std::get<0>(stores[i]) ^ std::get<0>(refStores[i])) & keep) == 0)
-                        std::get<0>(refStores[i]) = std::get<0>(stores[i]);
+        // Under pointer masking the hart records a store's masked address,
+        // Spike the address as given. While any PMM field is on, a store
+        // whose address is Spike's masked to PMLEN 7 or 16 (sign- or
+        // zero-extended) is the same store.
+        if (pmmOn(dut)) {
+            for (usize i = 0; i < std::min(stores.size(), refStores.size()); ++i) {
+                const u64 d = std::get<0>(stores[i]), r = std::get<0>(refStores[i]);
+                for (unsigned keep : {57u, 48u}) {
+                    const u64 zext = r & ((1ull << keep) - 1);
+                    const u64 sext = static_cast<u64>(static_cast<i64>(r << (64 - keep)) >> (64 - keep));
+                    if (d == zext || d == sext) std::get<0>(refStores[i]) = d;
+                }
             }
         }
         for (usize i = 0; i < std::max(stores.size(), refStores.size()); ++i) {

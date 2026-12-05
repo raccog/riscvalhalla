@@ -156,11 +156,11 @@ static void hpmCountersAreWritable() {
 
 static void absentExtensionsHaveNoCsrs() {
     // seed, scountinhibit, siselect/sireg, scontext, srmcfg,
-    // sctrctl, miselect, mseccfg, mnscratch, mnstatus, vsiselect, and the
+    // sctrctl, miselect, mnscratch, mnstatus, vsiselect, and the
     // PMP CSRs past the 16 entries there are: pmpcfg1 (RV32's alone),
     // pmpcfg4, pmpcfg14 and pmpaddr16 and 63.
     for (unsigned addr : {0x015u, 0x120u, 0x150u, 0x151u, 0x5a8u, 0x181u,
-                          0x14eu, 0x350u, 0x747u, 0x740u,
+                          0x14eu, 0x350u, 0x740u,
                           0x744u, 0x250u, 0x3a1u, 0x3a4u, 0x3aeu, 0x3c0u, 0x3efu}) {
         Csrs csrs;
         csrs.reset();
@@ -174,9 +174,10 @@ static void maskedFields() {
     csrs.reset();
     csrs.write(MENVCFG, ~0ull);
     CHECK(csrs.read(MENVCFG) == (MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_FIOM
-                                 | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE));
+                                 | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE
+                                 | ENVCFG_PMM_MASK));
     csrs.write(SENVCFG, ~0ull);
-    // Ssnpm's PMM (0b11, PMLEN 16) is senvcfg's alone; menvcfg has no Smnpm.
+    // Ssnpm's PMM (0b11, PMLEN 16), as menvcfg's is Smnpm's.
     CHECK(csrs.read(SENVCFG) == (ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE
                                  | ENVCFG_PMM_MASK));
     // CBIE's reserved 0b10 is written as 0b00, whatever was there before.

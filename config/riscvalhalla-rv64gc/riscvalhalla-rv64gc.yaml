@@ -68,6 +68,8 @@ implemented_extensions:
   - { name: Shvstvecd, version: "= 1.0.0" }
   - { name: Sm, version: "= 1.13.0" }
   - { name: Smstateen, version: "= 1.0.0" }
+  - { name: Smnpm, version: "= 1.0.0" }
+  - { name: Smmpm, version: "= 1.0.0" }
   - { name: U, version: "= 1.0.0" }
   - { name: Svinval, version: "= 1.0" }
   - { name: Sv39, version: "= 1.0" }

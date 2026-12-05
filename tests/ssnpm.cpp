@@ -1,9 +1,11 @@
-// Tests for Ssnpm. riscv-arch-test has no pointer-masking tests yet; its S
-// group's CSR walk only checks that senvcfg.PMM never reads back the
-// reserved 0b01. These pin down the field's legalization and the masking
-// itself: which accesses it covers (U's, MPRV's when MPP is U, never S's or
-// M's own, nothing while MXR is set), sign- against zero-extension, that
-// faults name the masked address, and that LR/SC and the AMOs, CBOs and
+// Tests for pointer masking: Ssnpm (senvcfg.PMM, U), Smnpm (menvcfg.PMM, S)
+// and Smmpm (mseccfg.PMM, M). riscv-arch-test has no pointer-masking tests
+// yet; its S group's CSR walk only checks that senvcfg.PMM never reads back
+// the reserved 0b01. These pin down the fields' legalization and the masking
+// itself: which field covers which access (by the access's privilege, so
+// MPRV's MPP counts), MXR turning it off below M but not in M,
+// sign- against zero-extension (M's addresses are physical), that faults
+// name the masked address, and that LR/SC and the AMOs, CBOs and
 // page-crossing accesses all go through it.
 
 #include "rv64gc.h"
@@ -88,9 +90,23 @@ static void pmmLegalization() {
     // Setting bit 32 over 0b10 makes 0b11, which is legal.
     csrs.write(SENVCFG, (csrs.read(SENVCFG) | (1ull << 32)));
     CHECK((csrs.read(SENVCFG) & ENVCFG_PMM_MASK) == PMLEN16);
-    // No Smnpm: menvcfg.PMM is read-only zero, so S is never masked.
-    csrs.write(MENVCFG, ENVCFG_PMM_MASK);
-    CHECK((csrs.read(MENVCFG) & ENVCFG_PMM_MASK) == 0);
+    // menvcfg (Smnpm) and mseccfg (Smmpm) legalize theirs the same way;
+    // mseccfg has nothing else.
+    for (unsigned addr : {MENVCFG, MSECCFG}) {
+        csrs.write(addr, PMLEN7);
+        CHECK((csrs.read(addr) & ENVCFG_PMM_MASK) == PMLEN7);
+        csrs.write(addr, ENVCFG_PMM_RESERVED << ENVCFG_PMM_SHIFT);
+        CHECK((csrs.read(addr) & ENVCFG_PMM_MASK) == PMLEN7);
+        csrs.write(addr, PMLEN16);
+        CHECK((csrs.read(addr) & ENVCFG_PMM_MASK) == PMLEN16);
+    }
+    csrs.write(MSECCFG, ~0ull);
+    CHECK(csrs.read(MSECCFG) == PMLEN16);
+    csrs.write(MSECCFG, 0);
+    CHECK(csrs.read(MSECCFG) == 0);
+    // Below M, mseccfg does not exist.
+    csrs.privilege = PRIV_S;
+    CHECK(fault([&] { csrs.read(MSECCFG); }) == EXCEPTION_ILLEGAL_INSTR);
 }
 
 // With satp Bare a U-mode address is physical: the kept bits are
@@ -164,6 +180,91 @@ static void whoIsMasked() {
         setUp(hart, PRIV_U, 0, false);
         CHECK(fault([&] { hart.load(tagged, 8); }) == EXCEPTION_LOAD_ACCESS);
     }
+}
+
+// Smnpm: menvcfg.PMM masks S's accesses (and MPRV's with MPP=S), not U's;
+// senvcfg.PMM does not reach S. Under Sv39 S's addresses sign-extend like
+// U's, and MXR turns masking off.
+static void smnpm() {
+    const u64 tagged = DATA | (0xabcdull << 48);
+    {
+        Hart hart;
+        setUp(hart, PRIV_S, 0, false);
+        hart.csrs.regs[MENVCFG] = PMLEN16;
+        CHECK(hart.load(tagged, 8) == 0x5eed);
+        hart.store(DATA | (0x7full << 57), 8, 0x77);
+        CHECK(peek(hart, DATA) == 0x77);
+        hart.csrs.regs[MSTATUS] |= MSTATUS_MXR;
+        CHECK(fault([&] { hart.load(tagged, 8); }) == EXCEPTION_LOAD_ACCESS);
+        hart.csrs.regs[MSTATUS] &= ~MSTATUS_MXR;
+        hart.csrs.privilege = PRIV_U;
+        CHECK(fault([&] { hart.load(tagged, 8); }) == EXCEPTION_LOAD_ACCESS);
+        hart.csrs.privilege = PRIV_M;
+        CHECK(fault([&] { hart.load(tagged, 8); }) == EXCEPTION_LOAD_ACCESS);
+        hart.csrs.regs[MSTATUS] |= MSTATUS_MPRV | (PRIV_S << MSTATUS_MPP_SHIFT);
+        CHECK(hart.load(tagged, 8) == 0x77);
+    }
+    {
+        Hart hart;
+        setUp(hart, PRIV_S, PMLEN16, false);
+        hart.csrs.regs[MENVCFG] = PMLEN7;
+        u64 tval = 0;
+        CHECK(fault([&] { hart.load(DATA | (1ull << 56), 8); }, &tval) == EXCEPTION_LOAD_ACCESS);
+        CHECK(tval == (DATA | (1ull << 56)));
+    }
+    {
+        Hart hart;
+        setUp(hart, PRIV_S, 0, true);
+        hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
+        hart.csrs.regs[MENVCFG] = PMLEN16;
+        CHECK(hart.load(((VHIGH + 0x8000) & ((1ull << 48) - 1)) | (0x5a5aull << 48), 8) == 0x5eed);
+        u64 tval = 0;
+        CHECK(fault([&] { hart.load((VLOW + 0x8000) | (1ull << 40), 8); }, &tval)
+              == EXCEPTION_LOAD_PAGE);
+        CHECK(tval == ((VLOW + 0x8000) | (1ull << 40)));
+    }
+    // A guest's VS-mode is henvcfg's, never menvcfg's.
+    {
+        Hart hart;
+        setUp(hart, PRIV_S, 0, false);
+        hart.csrs.virt = true;
+        hart.csrs.regs[MENVCFG] = PMLEN16;
+        CHECK(hart.maskAddress(tagged) == tagged);
+        hart.csrs.regs[HENVCFG] = PMLEN16;
+        CHECK(hart.maskAddress(tagged) == DATA);
+    }
+}
+
+// Smmpm: mseccfg.PMM masks M's own accesses, and MPRV's with MPP=M. M's
+// addresses are physical, so the kept bits zero-extend even under satp
+// Sv39, and MXR does not turn it off. MPRV with MPP=U goes by senvcfg.
+static void smmpm() {
+    const u64 tagged = DATA | (0xabcdull << 48);
+    Hart hart;
+    setUp(hart, PRIV_M, 0, true);
+    hart.csrs.regs[MSECCFG] = PMLEN16;
+    CHECK(hart.load(tagged, 8) == 0x5eed);
+    CHECK(hart.maskAddress(DATA | (0xffffull << 48)) == DATA);
+    CHECK(hart.maskAddress(DATA | (1ull << 47)) == (DATA | (1ull << 47)));
+    hart.csrs.regs[MSTATUS] |= MSTATUS_MXR;
+    CHECK(hart.load(tagged, 8) == 0x5eed);
+    hart.csrs.regs[MSTATUS] |= MSTATUS_MPRV | (PRIV_M << MSTATUS_MPP_SHIFT);
+    CHECK(hart.load(tagged, 8) == 0x5eed);
+    hart.csrs.regs[MSTATUS] &= ~(MSTATUS_MXR | (MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT));
+    CHECK(hart.maskAddress(tagged) == tagged);
+    hart.csrs.regs[SENVCFG] = PMLEN16;
+    CHECK(hart.maskAddress(tagged) == DATA);
+    hart.csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
+    hart.csrs.regs[MSECCFG] = PMLEN7;
+    u64 tval = 0;
+    CHECK(fault([&] { hart.store(DATA | (1ull << 56), 8, 0); }, &tval) == EXCEPTION_STORE_ACCESS);
+    CHECK(tval == (DATA | (1ull << 56)));
+    // An HLVX is never masked, in M as anywhere.
+    hart.hlvx = true;
+    CHECK(hart.maskAddress(tagged) == tagged);
+    hart.hlvx = false;
+    // Nor is a fetch.
+    CHECK(fault([&] { hart.fetchInstr(RAM | (1ull << 48)); }) == EXCEPTION_INSTR_ACCESS);
 }
 
 // Fetches are never masked: a U-mode jump to a tagged PC faults.
@@ -255,6 +356,8 @@ int main() {
     sv39SignExtends();
     whoIsMasked();
     fetchesAreNot();
+    smnpm();
+    smmpm();
     atomics();
     cbos();
     pageCrossing();
@@ -262,6 +365,6 @@ int main() {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("ssnpm: all passed\n");
+    std::printf("ssnpm: all passed (with Smnpm and Smmpm)\n");
     return 0;
 }
