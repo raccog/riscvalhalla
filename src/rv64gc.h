@@ -740,6 +740,18 @@ constexpr u64 STATEEN0_C = 1ull << 0;
 constexpr unsigned SVITTU = 0x5c0;
 constexpr unsigned SENVMTAGEXCLUDE0 = 0x5c1;
 constexpr unsigned SENVMTAGEXCLUDE1 = 0x5c2;
+// S-mode's (menvcfg.MT_MODE): svitts, the base of S-mode's tag table (same
+// gate), and M's exclusion mask for S-mode's gentag, at custom M-mode
+// addresses.
+constexpr unsigned SVITTS = 0x5c3;
+constexpr unsigned MENVMTAGEXCLUDE0 = 0x7c0;
+constexpr unsigned MENVMTAGEXCLUDE1 = 0x7c1;
+// Not the draft's: mtagcfg, riscvalhalla's own M-mode control. Its bit 0,
+// STCMA, makes pointer tag 0xF match any memory tag on S-mode's checked
+// accesses -- Arm MTE's TCR_EL1.TCMA1, which Linux's hardware-tag KASAN
+// relies on for its untagged (0xF...) kernel pointers. Reset clears it.
+constexpr unsigned MTAGCFG = 0x7c2;
+constexpr u64 MTAGCFG_STCMA = 1;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -1534,13 +1546,18 @@ struct Hart {
     // pointer masking applied (so MXR, which turns masking off, turns
     // tagging off too). `current` asks about the mode the hart is in
     // instead, as the tag instructions do.
-    bool tagging(bool current) const;
+    bool tagging(bool current) const { return tagPriv(current) >= 0; }
+    // Which mode's tagging applies: PRIV_U (senvcfg.MT_MODE, svittu) or
+    // PRIV_S (menvcfg.MT_MODE, svitts), or -1 for none.
+    int tagPriv(bool current) const;
     // Zimt's instructions (MOP.RR.0/1 when enabled). Returns rd's value.
     u64 executeZimt(const Instr &instr, u64 rs1);
     // Svatag's table: the address of the byte holding the tag of the chunk
     // at `vaddr`, and loading or storing that tag. A fault on the table is
     // a load's (store's for settag) naming the tag's address.
+    // The table is the tagging mode's (tagPriv): tagS picks S-mode's.
     u64 tagAddress(u64 vaddr) const;
+    bool tagS = false;
     u8 loadTag(u64 vaddr);
     void storeTag(u64 vaddr, u8 tag);
     // Svatag's protection of the table: an access overlapping it faults.

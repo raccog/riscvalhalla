@@ -717,15 +717,29 @@ the RISC-V memory-tagging task group's draft (riscv/riscv-memory-tagging,
 read on 2026-12-04), which nothing ratified yet, and off, the arch tests
 see senvcfg and mstateen0 exactly as sail does. It is claimed nowhere (not
 the device tree, `sail.json`, the DUT yaml or `COSIM_DEFAULT_ISA`). What is
-implemented is the draft's U-mode: Zimt with Svatag's tag table, 4-bit tags,
-precise faults only (the draft dropped async). Ryan chose all four of those.
+implemented is the draft's U-mode and S-mode: Zimt with Svatag's tag table,
+4-bit tags, precise faults only (the draft dropped async). Ryan chose all
+four of those, and later S-mode for the kernel's own memory (with Smnpm).
 
 - `senvcfg.MT_MODE` (bits 35:34): 0b10 turns tagging on for U-mode, 0b11
   (7-bit tags) and the reserved 0b01 keep the field. Tagging also needs
   pointer masking on (`senvcfg.PMM`), and is off wherever masking is
-  (MXR, S, M, a guest, HLV/HSV); MPRV with MPP=U is checked (the draft's
-  `mstatus.MTAG_I` opt-out is not implemented). menvcfg/mseccfg/henvcfg's
+  (MXR, M, a guest, HLV/HSV); MPRV with MPP=U is checked (the draft's
+  `mstatus.MTAG_I` opt-out is not implemented). mseccfg/henvcfg's
   MT_MODE, `hstatus.VUMT_MODE` and Smvatag are not implemented.
+- `menvcfg.MT_MODE` does the same for S-mode, with `menvcfg.PMM`
+  (`Hart::tagPriv` picks the mode; `tagS` says which table the current
+  check uses). S has its own table base `svitts` (0x5c3) and exclusion
+  mask `menvmtagexclude0/1` (0x7c0/0x7c1, M-mode CSRs as the draft has
+  them). Under Sv39 S's table spans the tags of the upper half,
+  [2^64 - 2^38, 2^64). S's accesses to user (PTE_U) pages are never
+  checked; MPRV with MPP=S is S's.
+- The draft has no match-all tag, and Linux's hardware tag-based KASAN
+  needs one (a native kernel pointer, its top bits all ones, carries tag
+  0xF). `mtagcfg` (0x7c2, custom M-mode, riscvalhalla's alone) bit 0
+  STCMA makes S-mode's pointer tag 0xF match every memory tag, as Arm's
+  TCMA1; it is off at reset and checked first in `compareTags`, so
+  dropping it is one line there and the CSR.
 - A pointer's tag is bits 63:60. Each 16-byte chunk has a 4-bit tag in
   U-mode's virtually indexed tag table, two to a byte (the even chunk in
   the low nibble), at `svittu + (va >> 5)`, read through U-mode's own
@@ -747,7 +761,7 @@ precise faults only (the draft dropped async). Ryan chose all four of those.
   on a tag-check-exempt page (MTAG and X). A mismatch is a software-check
   exception (cause 18) with tval 4. Before any of that, an access
   overlapping the table is an access fault: under Sv39 the table spans
-  the tags of [0, 2^38) (8 GiB from svittu), under Bare the tags of RAM,
+  the tags of [0, 2^38) (8 GiB from svittu; S's, see above), under Bare the tags of RAM,
   lowest byte to highest (the draft leaves Bare to the implementation).
 - The instructions are Zimop's MOP.RR.0/1 with rs2's top bit clear and
   its low four bits an immediate: `settag rs1, #n` (MOP.RR.0, rd = 0) tags
@@ -781,14 +795,16 @@ precise faults only (the draft dropped async). Ryan chose all four of those.
   settag's table bytes are copied into Spike. A U-mode load or store
   page or access fault whose tval is in the tag table (the tag of an
   access Spike makes without one; Linux fills the table's pages in that
-  way) is resynced the same way (`isTagTableFault`). `tolerated()` lets
-  senvcfg.MT_MODE differ. Under pointer masking the hart logs a store's
+  way) is resynced the same way (`isTagTableFault`, U's table or S's by
+  the trap's privilege). `tolerated()` lets senvcfg and menvcfg's
+  MT_MODE differ. Under pointer masking the hart logs a store's
   masked address and Spike the address as given, so while any PMM field
   is on, a hart store at Spike's address masked to PMLEN 7 or 16 (either
   extension) is the same store.
 - GDB: no RISC-V gdb speaks memory tags (the packets are AArch64's), so
-  `monitor tags ADDR [LEN]` prints each chunk's tag (through the current
-  mode's translation, ADDR's tag bits ignored) and `monitor zimt` the
+  `monitor tags ADDR [LEN]` prints each chunk's tag (from the current
+  mode's table, svitts in S, through its translation, ADDR's tag bits
+  ignored) and `monitor zimt` the
   state and counts (`tests/gdbstub.cpp`).
 - Linux (`linux/patches/0001-riscv-zimt-memory-tagging.patch`, on 6.18,
   `CONFIG_RISCV_ISA_ZIMT`) uses it for user programs with arm64 MTE's

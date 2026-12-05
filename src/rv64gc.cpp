@@ -782,6 +782,15 @@ void Csrs::enableZimt() {
     implement({0, 0xffff, ~0ull, SENVMTAGEXCLUDE0, std::nullopt, std::nullopt,
                legalizeTagExclude});
     implement({0, 0, ~0ull, SENVMTAGEXCLUDE1});
+    // S-mode's tagging: menvcfg.MT_MODE, svitts, M's exclusion mask for S,
+    // and mtagcfg (the custom match-all bit).
+    table[MENVCFG].writeMask |= ENVCFG_MT_MASK;
+    table[MENVCFG].readMask |= ENVCFG_MT_MASK;
+    implement({0, ~0xfffull, ~0ull, SVITTS});
+    implement({0, 0xffff, ~0ull, MENVMTAGEXCLUDE0, std::nullopt, std::nullopt,
+               legalizeTagExclude});
+    implement({0, 0, ~0ull, MENVMTAGEXCLUDE1});
+    implement({0, MTAGCFG_STCMA, ~0ull, MTAGCFG});
     reset();
 }
 
@@ -889,6 +898,7 @@ unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v) const {
         if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_ENVCFG)) illegalCsr();
         break;
     case SVITTU:
+    case SVITTS:
     case SENVMTAGEXCLUDE0:
     case SENVMTAGEXCLUDE1:
         // Zimt's CSRs, behind mstateen0.C. A guest has no Zimt (henvcfg

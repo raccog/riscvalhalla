@@ -15,44 +15,55 @@ namespace {
 }  // namespace
 
 // Zimt, the RISC-V memory-tagging draft (riscv/riscv-memory-tagging, Nov
-// 2026), with Svatag's tag table, for U-mode only: senvcfg.MT_MODE. A pointer
-// carries a 4-bit tag in bits 63:60, which pointer masking leaves out of the
-// address; each 16-byte chunk of memory has a 4-bit tag in U-mode's tag
-// table, two to a byte (the even chunk's in the low nibble) at
-// svittu + (vaddr >> 5). A checked access compares the two, chunk by chunk.
+// 2026), with Svatag's tag table, for U-mode (senvcfg.MT_MODE, svittu) and
+// S-mode (menvcfg.MT_MODE, svitts). A pointer carries a 4-bit tag in bits
+// 63:60, which pointer masking leaves out of the address; each 16-byte chunk
+// of memory has a 4-bit tag in the mode's tag table, two to a byte (the even
+// chunk's in the low nibble) at base + (vaddr >> 5), wrapping. A checked
+// access compares the two, chunk by chunk.
 
-bool Hart::tagging(bool current) const {
-    if (!zimt) return false;
-    const u64 senvcfg = csrs.regs[SENVCFG];
-    if (((senvcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT) != ENVCFG_MT_TAG4) return false;
-    const u64 pmm = (senvcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
-    if (pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16) return false;
-    if (current) return csrs.privilege == PRIV_U && !csrs.virt;
-    // An access: at MPRV's privilege (mstatus.MTAG_I, the draft's opt-out,
-    // is not implemented, so it reads as clear), never a hypervisor load or
-    // store's, and not under MXR, which turns masking off.
-    const u64 mstatus = csrs.regs[MSTATUS];
-    if (forcedVirt || (mstatus & MSTATUS_MXR)) return false;
+int Hart::tagPriv(bool current) const {
+    if (!zimt) return -1;
+    const auto on = [](u64 envcfg) {
+        const u64 pmm = (envcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+        return ((envcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT) == ENVCFG_MT_TAG4
+            && (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16);
+    };
     u64 priv = csrs.privilege;
     bool virt = csrs.virt;
-    if (mstatus & MSTATUS_MPRV) {
-        priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
-        virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
+    if (!current) {
+        // An access: at MPRV's privilege (mstatus.MTAG_I, the draft's
+        // opt-out, is not implemented, so it reads as clear), never a
+        // hypervisor load or store's, and not under MXR, which turns
+        // masking off.
+        const u64 mstatus = csrs.regs[MSTATUS];
+        if (forcedVirt || (mstatus & MSTATUS_MXR)) return -1;
+        if (mstatus & MSTATUS_MPRV) {
+            priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+            virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
+        }
     }
-    return priv == PRIV_U && !virt;
+    if (virt) return -1;
+    if (priv == PRIV_U && on(csrs.regs[SENVCFG])) return PRIV_U;
+    if (priv == PRIV_S && on(csrs.regs[MENVCFG])) return PRIV_S;
+    return -1;
 }
 
-u64 Hart::tagAddress(u64 vaddr) const { return csrs.regs[SVITTU] + (vaddr >> 5); }
+u64 Hart::tagAddress(u64 vaddr) const {
+    return csrs.regs[tagS ? SVITTS : SVITTU] + (vaddr >> 5);
+}
 
-// Under Sv39 the table spans the tags of U-mode's half, [0, 2^38): 8 GiB
-// from svittu. Under Bare the draft leaves the span to the implementation;
-// here it is the tags of main memory, from its lowest byte to its highest,
-// so that code and data may sit anywhere outside the table itself.
+// Under Sv39 the table spans the tags of the mode's half: U's [0, 2^38),
+// S's the top 2^38 bytes, 8 GiB either way. Under Bare the draft leaves the
+// span to the implementation; here it is the tags of main memory, from its
+// lowest byte to its highest, so that code and data may sit anywhere
+// outside the table itself.
 void Hart::checkTagTableOverlap(u64 vaddr, u64 len, Access type) const {
     u64 start, end;
     if ((csrs.regs[SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39) {
-        start = tagAddress(0);
-        end = tagAddress(1ull << 38);
+        const u64 low = tagS ? ~0ull << 38 : 0;
+        start = tagAddress(low);
+        end = start + ((1ull << 38) >> 5);
     } else {
         if (memory.regions.empty()) return;
         const auto &last = memory.regions.rbegin()->second;
@@ -90,6 +101,9 @@ void Hart::storeTag(u64 vaddr, u8 tag) {
 }
 
 void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
+    // mtagcfg.STCMA (riscvalhalla's, not the draft's): S-mode's tag 0xF
+    // matches every memory tag.
+    if (tagS && tag == 0xf && (csrs.regs[MTAGCFG] & MTAGCFG_STCMA)) return;
     for (u64 chunk = vaddr & ~15ull; chunk - vaddr < len || chunk < vaddr; chunk += 16)
         if (loadTag(chunk) != tag) {
             ++tagStats.mismatches;
@@ -99,7 +113,10 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
 
 [[gnu::noinline]] u64 Hart::checkAddressSlow(u64 vaddr, u64 len, Access type) {
     const u64 masked = maskAddress(vaddr);
-    if (!zimt || !tagging(false)) [[likely]] return masked;
+    if (!zimt) [[likely]] return masked;
+    const int mode = tagPriv(false);
+    if (mode < 0) return masked;
+    tagS = mode == PRIV_S;
     // An AMO's first access is checked with the tag its pointer carried
     // (maskAmoAddress kept it), its second not again.
     if (amoStep == stepCount) {
@@ -142,8 +159,10 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
         for (u64 at = masked; at - masked < len; at = (at | (PGSIZE - 1)) + 1) {
             const u64 piece = std::min(len - (at - masked), PGSIZE - (at & (PGSIZE - 1)));
             translate(at, type, piece);
+            // S-mode's accesses to user pages are never checked.
             const TlbEntry &data = dtlb[(at >> PAGE_SHIFT) & (TLB_ENTRIES - 1)];
-            if (data.vpn == (at >> PAGE_SHIFT) && (data.pte & (PTE_MTAG | PTE_X)) == PTE_MTAG)
+            if (data.vpn == (at >> PAGE_SHIFT) && (data.pte & (PTE_MTAG | PTE_X)) == PTE_MTAG
+                    && !(tagS && (data.pte & PTE_U)))
                 taggedPage = true;
         }
         if (!taggedPage) return masked;
@@ -160,7 +179,9 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     if ((instr.funct7() != FUNCT7_MOP_RR0 && instr.funct7() != FUNCT7_MOP_RR1) || (instr.rs2() & 0x10))
         return 0;
     const u64 imm = instr.rs2() & 0xf;
-    const bool on = tagging(true);
+    const int mode = tagPriv(true);
+    const bool on = mode >= 0;
+    tagS = mode == PRIV_S;
     if (instr.funct7() == FUNCT7_MOP_RR0) {
         // settag rs1, #n: rs1's tag to chunks 0..n from rs1's (masked)
         // address. Any other rd is a plain MOP.
@@ -186,7 +207,7 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     if (instr.rs1() != 0 || !on) return 0;
     // gentag rd: a uniformly chosen tag of those the exclusion mask allows
     // (it always allows one), in bits 63:60 of an otherwise clear rd.
-    const u64 allowed = ~csrs.regs[SENVMTAGEXCLUDE0] & 0xffff;
+    const u64 allowed = ~csrs.regs[tagS ? MENVMTAGEXCLUDE0 : SENVMTAGEXCLUDE0] & 0xffff;
     tagSeed ^= tagSeed << 13;
     tagSeed ^= tagSeed >> 7;
     tagSeed ^= tagSeed << 17;

@@ -62,6 +62,7 @@ constexpr KnownWarl KNOWN_WARL[] = {
     {MSTATEEN0 + 3, 1ull << 63},
     {SSTATEEN0, 1},
     {SENVCFG, ENVCFG_MT_MASK},
+    {MENVCFG, ENVCFG_MT_MASK},
     {MEDELEG, (1ull << 18) | 1},
     {MTVEC, 1},
     {STVEC, 1},
@@ -173,22 +174,38 @@ bool isTagFault(const Commit &c) {
     return c.trap && !c.interrupt && c.cause == EXCEPTION_SOFTWARE_CHECK
         && c.tval == SWCHECK_TAG_MISMATCH;
 }
-// A U-mode fault on the tag table itself: a load page or access fault
-// (store, for settag) whose tval is a tag's address, taken while loading or
-// storing the tag of an access Spike makes without one. Linux takes these
-// to fill in the table's pages on demand.
+// The tag table of privilege `priv` (U or S), if tagging is on there:
+// its base CSR's value.
+static std::optional<u64> tagTable(ArchState &dut, u64 priv) {
+    if (priv != PRIV_U && priv != PRIV_S) return std::nullopt;
+    const auto envcfg = dut.csr(priv == PRIV_U ? SENVCFG : MENVCFG);
+    const auto base = dut.csr(priv == PRIV_U ? SVITTU : SVITTS);
+    if (!envcfg || !base || ((*envcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT) != ENVCFG_MT_TAG4)
+        return std::nullopt;
+    return base;
+}
+// A tagged pointer's address under Sv39 and PMLEN 7: bits 56:0, sign
+// extended (a kernel pointer's top bits are ones).
+static u64 untag(u64 v) { return static_cast<u64>(static_cast<i64>(v << 7) >> 7); }
+// A U- or S-mode fault on the tag table itself: a load page or access
+// fault (store, for settag) whose tval is a tag's address, taken while
+// loading or storing the tag of an access Spike makes without one. Linux
+// takes these to fill in the table's pages on demand.
 static bool isTagTableFault(const Commit &c, ArchState &dut) {
-    if (!c.trap || c.interrupt || c.priv != PRIV_U || c.virt) return false;
+    if (!c.trap || c.interrupt || c.virt) return false;
     if (c.cause != EXCEPTION_LOAD_PAGE && c.cause != EXCEPTION_LOAD_ACCESS
         && c.cause != EXCEPTION_STORE_PAGE && c.cause != EXCEPTION_STORE_ACCESS)
         return false;
-    const auto senvcfg = dut.csr(SENVCFG);
-    const auto svittu = dut.csr(SVITTU);
-    if (!senvcfg || !svittu || ((*senvcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT) != ENVCFG_MT_TAG4)
-        return false;
-    return c.tval >= *svittu && c.tval - *svittu < (1ull << 38) >> 5;
+    const auto base = tagTable(dut, c.priv);
+    if (!base) return false;
+    // The tags of the mode's half of Sv39's addresses.
+    const u64 start = *base + ((c.priv == PRIV_S ? ~0ull << 38 : 0) >> 5);
+    return c.tval - start < (1ull << 38) >> 5;
 }
-bool isZimtCsr(unsigned a) { return a == SVITTU || a == SENVMTAGEXCLUDE0 || a == SENVMTAGEXCLUDE1; }
+bool isZimtCsr(unsigned a) {
+    return a == SVITTU || a == SENVMTAGEXCLUDE0 || a == SENVMTAGEXCLUDE1 || a == SVITTS
+        || a == MENVMTAGEXCLUDE0 || a == MENVMTAGEXCLUDE1 || a == MTAGCFG;
+}
 bool namesZimtCsr(const Commit &c) {
     return c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
         && isZimtCsr(c.insn >> 20);
@@ -498,10 +515,11 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
     // but reads them when the kernel copies the table's pages (a fork).
     // rs1 is unchanged; its address bits are below PMLEN 7's.
     if (ran && !c.trap && isZimtMop(c) && (c.insn >> 25) == FUNCT7_MOP_RR0 && ((c.insn >> 7) & 31) == 0) {
-        const u64 rs1 = dut.x((c.insn >> 15) & 31) & ((1ull << 57) - 1) & ~15ull;
+        const u64 rs1 = untag(dut.x((c.insn >> 15) & 31)) & ~15ull;
         const u64 chunks = ((c.insn >> 20) & 15) + 1;
-        if (const auto svittu = dut.csr(SVITTU)) {
-            for (u64 at = *svittu + (rs1 >> 5); at <= *svittu + ((rs1 + 16 * (chunks - 1)) >> 5); ++at) {
+        if (const auto base = tagTable(dut, c.priv)) {
+            const u64 first = *base + (rs1 >> 5), last = *base + ((rs1 + 16 * (chunks - 1)) >> 5);
+            for (u64 at = first; at - first <= last - first; ++at) {
                 u8 byte;
                 u64 paddr = 0;
                 if (dut.readMemory(at, &byte, 1, paddr)) ref.writeMemory(paddr, &byte, 1);
@@ -532,9 +550,9 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
             for (const auto &[vaddr, len] : written) {
                 u8 bytes[8];
                 u64 paddr = 0;
-                // A tag fault's pointer is a U-mode one, tagged: its
-                // address is the bits below PMLEN 7's.
-                const u64 at = isTagFault(c) || tableFault ? vaddr & ((1ull << 57) - 1) : vaddr;
+                // A tag fault's pointer is tagged: its address is the
+                // bits below PMLEN 7's.
+                const u64 at = isTagFault(c) || tableFault ? untag(vaddr) : vaddr;
                 if (len <= 8 && dut.readMemory(at, bytes, len, paddr))
                     ref.writeMemory(paddr, bytes, len);
             }

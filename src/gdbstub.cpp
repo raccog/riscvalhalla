@@ -395,9 +395,10 @@ std::string GdbStub::insertPoint(const std::string &args, bool insert) {
 //
 //   monitor tags ADDR [LEN]   the 4-bit tag of each 16-byte chunk of
 //                             [ADDR, ADDR + LEN) (LEN 256 by default), read
-//                             from svittu's table through the current
-//                             mode's translation; ADDR's own tag bits
-//                             (63:57, PMLEN 7's) are ignored
+//                             from the current mode's table (svitts in
+//                             S-mode, svittu otherwise) through its
+//                             translation; ADDR's own tag bits (63:57,
+//                             PMLEN 7's) are ignored, bit 56 extended
 //   monitor zimt              whether Zimt is on, its CSRs, and its counts
 std::string GdbStub::monitor(const std::string &command) {
     Hart &hart = platform.hart;
@@ -407,13 +408,20 @@ std::string GdbStub::monitor(const std::string &command) {
     std::ostringstream out;
     if (word == "zimt") {
         if (!hart.zimt) return "Zimt is not implemented (run with --zimt)\n";
-        const u64 senvcfg = hart.csrs.regs[SENVCFG];
-        const u64 mt = (senvcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT;
-        const u64 pmm = (senvcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
-        const bool on = mt == ENVCFG_MT_TAG4 && (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16);
-        out << "senvcfg.MT_MODE " << mt << ", senvcfg.PMM " << pmm << ": U-mode tagging "
-            << (on ? "on" : "off") << "\n" << std::hex << "svittu 0x" << hart.csrs.regs[SVITTU]
-            << ", senvmtagexclude0 0x" << hart.csrs.regs[SENVMTAGEXCLUDE0] << std::dec << "\n"
+        const auto mode = [&](const char *name, u64 envcfg, const char *mname, const char *table,
+                              u64 base, const char *exclude, u64 mask) {
+            const u64 mt = (envcfg & ENVCFG_MT_MASK) >> ENVCFG_MT_SHIFT;
+            const u64 pmm = (envcfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+            const bool on = mt == ENVCFG_MT_TAG4 && (pmm == ENVCFG_PMM_PMLEN7 || pmm == ENVCFG_PMM_PMLEN16);
+            out << mname << ".MT_MODE " << mt << ", " << mname << ".PMM " << pmm << ": " << name
+                << "-mode tagging " << (on ? "on" : "off") << "\n" << std::hex << table << " 0x"
+                << base << ", " << exclude << " 0x" << mask << std::dec << "\n";
+        };
+        mode("U", hart.csrs.regs[SENVCFG], "senvcfg", "svittu", hart.csrs.regs[SVITTU],
+             "senvmtagexclude0", hart.csrs.regs[SENVMTAGEXCLUDE0]);
+        mode("S", hart.csrs.regs[MENVCFG], "menvcfg", "svitts", hart.csrs.regs[SVITTS],
+             "menvmtagexclude0", hart.csrs.regs[MENVMTAGEXCLUDE0]);
+        out << "mtagcfg.STCMA " << (hart.csrs.regs[MTAGCFG] & MTAGCFG_STCMA) << "\n"
             << hart.tagStats.checkedAccesses << " checked accesses, " << hart.tagStats.tagLoads
             << " tag loads, " << hart.tagStats.tagStores << " tag stores, "
             << hart.tagStats.mismatches << " mismatches\n";
@@ -430,8 +438,9 @@ std::string GdbStub::monitor(const std::string &command) {
         } catch (const std::exception &) {
             return "usage: monitor tags ADDR [LEN]\n";
         }
-        addr &= (1ull << 57) - 1;
+        addr = static_cast<u64>(static_cast<i64>(addr << 7) >> 7);
         len = std::min<u64>(len, 4096);
+        hart.tagS = hart.csrs.privilege == PRIV_S;
         out << std::hex;
         for (u64 chunk = addr & ~15ull; chunk < addr + len; chunk += 16) {
             u8 byte;

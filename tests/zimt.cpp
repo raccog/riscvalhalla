@@ -1,5 +1,5 @@
 // Tests for Zimt, the draft memory-tagging extension, with Svatag's tag
-// table, in U-mode (senvcfg.MT_MODE). No suite has tests for it. These pin
+// table, in U-mode (senvcfg.MT_MODE) and S-mode (menvcfg.MT_MODE). No suite has tests for it. These pin
 // down the CSRs and their gates, the four instructions with tagging on,
 // off and absent, which accesses are checked (U's regular loads, stores,
 // AMOs and CBO.ZERO, not sp-based ones, not those from an exempt code
@@ -41,7 +41,7 @@ constexpr u32 T0 = 5;
 constexpr u32 A0 = 10;
 constexpr u32 A1 = 11;
 
-static u64 tagged(u64 addr, u64 tag) { return addr | (tag << 60); }
+static u64 tagged(u64 addr, u64 tag) { return (addr & ((1ull << 60) - 1)) | (tag << 60); }
 
 static u32 mop(u32 funct7, u32 rd, u32 rs1, u32 imm) {
     return (funct7 << 25) | (imm << 20) | (rs1 << 15) | (FUNCT3_MOP << 12) | (rd << 7)
@@ -380,6 +380,125 @@ static void sv39Pages() {
     CHECK(!hart.trapped);
 }
 
+// S-mode's tagging: menvcfg.MT_MODE with menvcfg.PMM, its own table at
+// svitts, its own exclusion mask, unchecked accesses to user pages, MPRV's
+// accesses at S, and riscvalhalla's mtagcfg.STCMA, under which S-mode's
+// tag 0xF matches everything. (A kernel pointer's tag replaces its top
+// bits, all ones, so an untagged one carries 0xF.)
+static void sMode() {
+    {
+        Csrs c;
+        c.enableZimt();
+        c.write(MENVCFG, MT4 | PMLEN7);
+        CHECK(c.read(MENVCFG) == (MT4 | PMLEN7));
+        c.write(SVITTS, ~0ull);
+        CHECK(c.read(SVITTS) == ~0xfffull);
+        c.write(MENVMTAGEXCLUDE0, ~0ull);
+        CHECK(c.read(MENVMTAGEXCLUDE0) == 0);
+        c.write(MTAGCFG, ~0ull);
+        CHECK(c.read(MTAGCFG) == MTAGCFG_STCMA);
+        c.privilege = PRIV_S;
+        bool illegal = false;
+        try {
+            c.read(SVITTS);
+        } catch (const Exception &e) {
+            illegal = e.code == EXCEPTION_ILLEGAL_INSTR;
+        }
+        CHECK(illegal);
+    }
+    Hart hart;
+    setUp(hart, true, 0);
+    constexpr u64 VKERN = 0xffffffc000000000;  // RAM, tagged, S's
+    constexpr u64 VUSER = 0xc0000000;          // RAM, tagged, U's
+    constexpr u64 VTABLE = 0xffffffe000000000; // the table's first GiB
+    const auto giga = [](u64 phys, u64 bits) {
+        return ((phys >> 12) << 10) | PTE_V | PTE_A | PTE_D | bits;
+    };
+    const auto slot = [](u64 va) { return ROOT + ((va >> 30) & 0x1ff) * 8; };
+    poke(hart, slot(RAM), giga(RAM, PTE_R | PTE_W | PTE_X));
+    poke(hart, slot(VKERN), giga(RAM, PTE_R | PTE_W | PTE_MTAG));
+    poke(hart, slot(VUSER), giga(RAM, PTE_R | PTE_W | PTE_MTAG | PTE_U));
+    poke(hart, slot(VTABLE), giga(RAM, PTE_R | PTE_W));
+    const u64 svitts = VTABLE + (TABLE - RAM) - (VKERN >> 5);
+    hart.csrs.regs[SVITTS] = svitts;
+    hart.csrs.regs[SATP] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (ROOT >> 12);
+    hart.csrs.regs[MENVCFG] = MT4 | PMLEN7;
+    hart.csrs.regs[MSTATUS] |= MSTATUS_SUM;
+    hart.csrs.privilege = PRIV_S;
+
+    const u64 off = DATA - RAM;
+    const u64 tagByte = TABLE + (off >> 5);
+    hart.regs[A0] = tagged(VKERN + off, 6);
+    run(hart, {settag(A0, 0), ld(A1, A0, 0)});
+    CHECK(!hart.trapped && peekByte(hart, tagByte) == 0x06 && hart.regs[A1] == 0x5eed);
+    hart.regs[A0] = tagged(VKERN + off, 7);
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(tagMismatch(hart));
+    hart.csrs.privilege = PRIV_S;
+    // U's tagged pages are not checked for S, even under SUM.
+    hart.regs[A0] = tagged(VUSER + off, 7);
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(!hart.trapped && hart.regs[A1] == 0x5eed);
+    // S's table is out of bounds to S.
+    hart.regs[A0] = VTABLE + (TABLE - RAM);
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(hart.trapped && hart.lastTrap.code == EXCEPTION_LOAD_ACCESS);
+    hart.csrs.privilege = PRIV_S;
+
+    // Tag 0xF: a mismatch, until mtagcfg.STCMA makes it match all.
+    hart.regs[A0] = tagged(VKERN + off, 0xf);
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(tagMismatch(hart));
+    hart.csrs.privilege = PRIV_S;
+    hart.csrs.regs[MTAGCFG] = MTAGCFG_STCMA;
+    hart.regs[A1] = 0;
+    runFrom(hart, CODE, {ld(A1, A0, 0), checktag(A0, 3)});
+    CHECK(!hart.trapped && hart.regs[A1] == 0x5eed);
+    // ... in S only: U's 0xF still mismatches.
+    hart.csrs.regs[SENVCFG] = MT4 | PMLEN7;
+    hart.csrs.regs[SVITTU] = svitts;
+    poke(hart, slot(VKERN), giga(RAM, PTE_R | PTE_W | PTE_MTAG | PTE_U));
+    poke(hart, slot(RAM), giga(RAM, PTE_R | PTE_W | PTE_X | PTE_U));
+    poke(hart, slot(VTABLE), giga(RAM, PTE_R | PTE_W | PTE_U));
+    hart.flushTlb();
+    hart.csrs.privilege = PRIV_U;
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(tagMismatch(hart));
+    poke(hart, slot(VKERN), giga(RAM, PTE_R | PTE_W | PTE_MTAG));
+    poke(hart, slot(RAM), giga(RAM, PTE_R | PTE_W | PTE_X));
+    poke(hart, slot(VTABLE), giga(RAM, PTE_R | PTE_W));
+    hart.flushTlb();
+    hart.csrs.regs[MTAGCFG] = 0;
+    hart.csrs.regs[SENVCFG] = 0;
+
+    // gentag in S draws from menvmtagexclude0.
+    hart.csrs.regs[MENVMTAGEXCLUDE0] = 0xffff & ~(1u << 9);
+    hart.csrs.privilege = PRIV_S;
+    runFrom(hart, CODE, {gentag(T0)});
+    CHECK(!hart.trapped && hart.regs[T0] == 9ull << 60);
+
+    // M's accesses under MPRV with MPP = S are S's, and checked.
+    hart.csrs.privilege = PRIV_M;
+    hart.csrs.regs[MSTATUS] = (hart.csrs.regs[MSTATUS] & ~(MSTATUS_MPP_MASK << MSTATUS_MPP_SHIFT))
+                              | MSTATUS_MPRV | (PRIV_S << MSTATUS_MPP_SHIFT) | MSTATUS_SUM;
+    hart.regs[A0] = tagged(VKERN + off, 7);
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(tagMismatch(hart));
+    // With MXR set, masking and tagging are off: the tagged pointer is not
+    // canonical, a page fault.
+    hart.csrs.privilege = PRIV_S;
+    hart.csrs.regs[MSTATUS] &= ~MSTATUS_MPRV;
+    hart.csrs.regs[MSTATUS] |= MSTATUS_MXR;
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(hart.trapped && hart.lastTrap.code == EXCEPTION_LOAD_PAGE);
+    hart.csrs.regs[MSTATUS] &= ~MSTATUS_MXR;
+    // menvcfg's MT_MODE off: nothing is checked.
+    hart.csrs.privilege = PRIV_S;
+    hart.csrs.regs[MENVCFG] = PMLEN7;
+    runFrom(hart, CODE, {ld(A1, A0, 0)});
+    CHECK(!hart.trapped && hart.regs[A1] == 0x5eed);
+}
+
 int main() {
     csrs();
     offAndAbsent();
@@ -387,6 +506,7 @@ int main() {
     settagAndChecks();
     tableProtection();
     sv39Pages();
+    sMode();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
