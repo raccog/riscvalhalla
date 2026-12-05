@@ -848,9 +848,8 @@ static int runSingle(const fs::path &path, u64 maxSteps, bool trace, const Check
         std::cout << "  steps: " << std::dec << result.steps << "\n";
         std::cout << "  pc:    " << hex(hart.pc) << "\n";
         if (hart.zimt) {
-            std::cout << "  zimt:  " << hart.tagStats.checkedAccesses << " checked accesses, "
-                      << hart.tagStats.tagLoads << " tag loads, " << hart.tagStats.tagStores
-                      << " tag stores, " << hart.tagStats.mismatches << " mismatches\n";
+            const std::string report = hart.tagStatsReport("         ");
+            std::cout << "  zimt:  " << report.substr(9);
         }
         if (!result.report.empty()) std::cout << result.report;
         if (result.status != Status::Pass) {

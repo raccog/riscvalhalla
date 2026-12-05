@@ -25,19 +25,28 @@ void *tmalloc(size_t n) {
         heap_top += 16 + size;
         *(uint64_t *)header = size;
     }
+#ifdef ZIMT_NOTAG
+    return header + 16;
+#else
     void *p = with_tag(header + 16, pointer_tag((void *)GENTAG()));
     settag_range(p, size);
     return p;
+#endif
 }
 
 void tfree(void *p) {
     if (!p) return;
+#ifdef ZIMT_NOTAG
+    char *body = p;
+    const size_t size = *(uint64_t *)(body - 16);
+#else
     // The first chunk must still carry p's tag: a double free, or a
     // pointer the allocator never gave out, faults here.
     CHECKTAG(p, 0);
     char *body = with_tag(p, 0);
     const size_t size = *(uint64_t *)(body - 16);
     settag_range(body, size);
+#endif
     if (size <= CLASS_MAX) {
         *(void **)body = free_lists[size / 16];
         free_lists[size / 16] = body;

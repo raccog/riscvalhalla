@@ -164,6 +164,12 @@ obj_dir/release/machine: $(RELEASE_OBJS)
 
 release: obj_dir/release/machine
 
+# simulate with the same flags, for timing bare-metal programs
+# (tools/zimt-overhead.py): the debug build's speed says little.
+obj_dir/release/simulate: $(LIB_SRC:%.cpp=obj_dir/release/%.o) obj_dir/release/tests/simulate.o
+	$(CXX) $(CXXFLAGS) $(RELEASE_FLAGS) $^ -o $@
+-include obj_dir/release/tests/simulate.d
+
 # The release build plus profile-guided optimization, trained on a Linux
 # boot -- another 1.2x or so, since the profile tells the compiler which of
 # execute()'s many paths are hot. Needs boot/Image and boot/fw_jump.bin; see
@@ -332,6 +338,39 @@ ZIMT_RT = tests/zimt/crt.S tests/zimt/rt.c tests/zimt/tagalloc.c
 obj_dir/zimt-elf/%.elf: tests/zimt/%.c $(ZIMT_RT) tests/zimt/rt.h tests/zimt/tagalloc.h tests/zimt/link.ld
 	@mkdir -p $(dir $@)
 	$(RISCV_PREFIX)gcc $(ZIMT_CFLAGS) -o $@ $(ZIMT_RT) $< -lgcc
+# The benchmark's allocator with no tagging instructions at all: the
+# baseline for what tagging adds to it (tools/zimt-overhead.py).
+obj_dir/zimt-elf/zimt_bench_notag.elf: tests/zimt/zimt_bench.c $(ZIMT_RT) tests/zimt/rt.h tests/zimt/tagalloc.h tests/zimt/link.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(ZIMT_CFLAGS) -DZIMT_NOTAG -o $@ $(ZIMT_RT) $< -lgcc
+# riscv-tests' benchmarks on the same runtime (tests/zimt/bmark), each run
+# often enough to take a few million instructions. No FP: the runtime
+# leaves mstatus.FS off, and the soft-float libgcc will not link at
+# 0x80000000 (medlow), so spmv and mm are left out.
+BMARK_DIR := riscv-tests/benchmarks
+ZIMT_BMARKS := dhrystone median qsort rsort towers vvadd multiply memcpy
+BMARK_REPS_dhrystone := 40
+BMARK_REPS_median := 400
+BMARK_REPS_qsort := 40
+BMARK_REPS_rsort := 40
+BMARK_REPS_towers := 400
+BMARK_REPS_vvadd := 1000
+BMARK_REPS_multiply := 100
+BMARK_REPS_memcpy := 100
+BMARK_CFLAGS = $(ZIMT_CFLAGS) -march=rv64imac_zicsr -std=gnu99 -fno-common -DPREALLOCATE=1 \
+	-fpermissive -Wno-implicit-int -Wno-implicit-function-declaration -I tests/zimt/bmark
+# The benchmark's own sources, main renamed bench_main, in one relocatable
+# object (the runtime's crt.S calls the real main, in bmark.c).
+.PRECIOUS: obj_dir/zimt-elf/bmark-%.o
+obj_dir/zimt-elf/bmark-%.o: tests/zimt/bmark/encoding.h
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(BMARK_CFLAGS) -Dmain=bench_main -I $(BMARK_DIR)/common -I $(BMARK_DIR)/$* \
+	    -r -o $@ $(wildcard $(BMARK_DIR)/$*/*.c)
+obj_dir/zimt-elf/bmark-%.elf: obj_dir/zimt-elf/bmark-%.o tests/zimt/bmark/bmark.c $(ZIMT_RT) tests/zimt/rt.h tests/zimt/link.ld
+	$(RISCV_PREFIX)gcc $(BMARK_CFLAGS) -DBMARK_NAME='"$*"' -DBMARK_REPS=$(BMARK_REPS_$*) \
+	    -o $@ $(ZIMT_RT) tests/zimt/bmark/bmark.c $< -lgcc
+zimt-overhead: obj_dir/release/simulate obj_dir/zimt-elf/zimt_bench.elf obj_dir/zimt-elf/zimt_bench_notag.elf $(ZIMT_BMARKS:%=obj_dir/zimt-elf/bmark-%.elf)
+	tools/zimt-overhead.py
 zimt-tests: obj_dir/zimt obj_dir/simulate obj_dir/zimt-elf/zimt_test.elf
 	./obj_dir/zimt
 	./obj_dir/simulate $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_test.elf
@@ -341,7 +380,7 @@ zimt-bench: obj_dir/simulate obj_dir/zimt-elf/zimt_bench.elf
 cosim-zimt-tests: obj_dir/cosim/simulate obj_dir/zimt-elf/zimt_test.elf obj_dir/zimt-elf/zimt_bench.elf
 	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_test.elf
 	./obj_dir/cosim/simulate --cosim $(ZIMT_SIM_ARGS) obj_dir/zimt-elf/zimt_bench.elf
-.PHONY: zimt-tests zimt-bench cosim-zimt-tests
+.PHONY: zimt-tests zimt-bench zimt-overhead cosim-zimt-tests
 
 # Smnpm and Smmpm, bare metal (tests/pmm): M's and S's own masking.
 obj_dir/pmm-elf/%.elf: tests/pmm/%.S tests/zimt/link.ld

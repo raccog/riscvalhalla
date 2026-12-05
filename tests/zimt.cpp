@@ -295,6 +295,30 @@ static void settagAndChecks() {
     CHECK(!hart.trapped && peek(hart, DATA + 0x10) == 0);
 }
 
+// tagStats, which tools/zimt-overhead.py reads: what was checked and what
+// was not, the tag traffic, the instructions and the table pages written.
+static void stats() {
+    Hart hart;
+    setUp(hart);
+    hart.regs[A0] = tagged(DATA + 0x10, 3);
+    run(hart, {settag(A0, 1)});
+    hart.regs[SP] = DATA;
+    runFrom(hart, CODE, {ld(A1, A0, 0), ld(A1, A0, 0x8), ld(A1, A0, 0x18), ld(A1, SP, 0),
+                         checktag(A0, 1)});
+    const auto &t = hart.tagStats;
+    CHECK(!hart.trapped);
+    CHECK(t.settags == 1 && t.settagChunks == 2 && t.checktags == 1);
+    CHECK(t.taggedModeAccesses == 4 && t.spExempt == 1 && t.pageExempt == 0);
+    // Each load sits in one chunk (ld 0x18 reads 0x28..0x2f, chunk 2).
+    CHECK(t.checkedAccesses == 3 && t.multiChunk == 0);
+    CHECK(t.tagLoads == 3 + 2 && t.tagStores == 2 && t.mismatches == 0);
+    CHECK(t.tagPagesWritten.size() == 1 && t.sCheckedAccesses == 0);
+    hart.regs[A0] = tagged(DATA + 0x14, 3);
+    runFrom(hart, CODE, {ld(A1, A0, 0x8)});  // 0x1c..0x23: chunks 1 and 2
+    CHECK(!hart.trapped && t.multiChunk == 1 && t.tagLoads == 7);
+    CHECK(hart.tagStatsReport("").find("4 checked accesses, 7 tag loads") == 0);
+}
+
 // The table is out of bounds to regular accesses and to settag; a fault
 // reading it names the tag's address.
 static void tableProtection() {
@@ -525,6 +549,7 @@ int main() {
     offAndAbsent();
     gentagAndAddtag();
     settagAndChecks();
+    stats();
     tableProtection();
     sv39Pages();
     sMode();

@@ -4,7 +4,9 @@
 // So an overflow into the next block (whose header is tag 0), a
 // use-after-free and a double free (tfree checks the body's tag) each fault
 // with a tag mismatch; reallocation reuses a tag with chance 1/15.
-// Without Zimt the tags are all 0 and it is a plain size-class allocator.
+// Without Zimt the tags are all 0 and it is a plain size-class allocator;
+// built with -DZIMT_NOTAG it has no tagging instructions at all, the
+// baseline zimt_bench's instruction counts are measured against.
 #pragma once
 
 #include <stddef.h>

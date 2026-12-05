@@ -44,6 +44,8 @@ static void usage(const char *argv0) {
         << "                        10000000), used to pace idle time\n"
         << "  --no-idle-sleep       skip idle time as fast as possible instead of\n"
         << "                        letting it pass at wall-clock speed\n"
+        << "  --stop-at TEXT        stop (exit 0) once the guest's console has\n"
+        << "                        printed TEXT, for timing a boot to its prompt\n"
         << "  --zimt                implement Zimt, the draft memory-tagging\n"
         << "                        extension (U-mode, Svatag's tag table)\n"
         << "  --max-steps N         stop after N steps (counted once no debugger\n"
@@ -118,6 +120,7 @@ int main(int argc, char **argv) {
     bool idleSleep = true;
     bool verbose = false;
     bool zimt = false;
+    std::string stopAt;
     long gdbPort = -1;
     std::string commitLogPath;
     bool cosimOn = false;
@@ -163,6 +166,7 @@ int main(int argc, char **argv) {
 #endif
         else if (arg == "--no-idle-sleep") idleSleep = false;
         else if (arg == "--zimt") zimt = true;
+        else if (arg == "--stop-at") stopAt = value();
         else if (arg == "-v") verbose = true;
         else if (arg == "-h" || arg == "--help") { usage(argv[0]); return 0; }
         else if (!arg.empty() && arg[0] == '-') {
@@ -260,7 +264,19 @@ int main(int argc, char **argv) {
     // at typical speeds, rather than a write() per byte.
     static char outBuf[1 << 16];
     std::setvbuf(stdout, outBuf, _IOFBF, sizeof outBuf);
-    platform.uart->onTransmit = [](u8 byte) { std::fputc(byte, stdout); };
+    // --stop-at: the console's last bytes, matched as they come.
+    std::string tail;
+    bool stopped = false;
+    if (stopAt.empty()) {
+        platform.uart->onTransmit = [](u8 byte) { std::fputc(byte, stdout); };
+    } else {
+        platform.uart->onTransmit = [&](u8 byte) {
+            std::fputc(byte, stdout);
+            tail.push_back(static_cast<char>(byte));
+            if (tail.size() > stopAt.size()) tail.erase(0, tail.size() - stopAt.size());
+            if (tail == stopAt) stopped = true;
+        };
+    }
 
     // Keyboard input is read here, at each poll, rather than by the UART
     // itself: Ctrl-A x has to work even when the guest has stopped reading
@@ -287,7 +303,7 @@ int main(int argc, char **argv) {
                 input.push_back(*byte);
             }
         }
-        return !quit;
+        return !quit && !stopped;
     };
 
     // While the guest waits in WFI, Platform::run skips the wait instead of
@@ -399,8 +415,8 @@ int main(int argc, char **argv) {
         status = 124;
         break;
     case Platform::Stop::Requested:
-        how = "quit with Ctrl-A x";
-        status = 130;
+        how = stopped ? "stopped at --stop-at's text" : "quit with Ctrl-A x";
+        status = stopped ? 0 : 130;
         break;
     case Platform::Stop::Debug:
         how = "killed from gdb";
@@ -421,6 +437,7 @@ int main(int argc, char **argv) {
                   << " skipped idle) in " << seconds << " s, " << idleSlept
                   << " s of it asleep; " << (busy > 0 ? ran / busy / 1e6 : 0)
                   << " MIPS, pc=0x" << std::hex << platform.hart.pc << std::dec << "\n";
+        if (platform.hart.zimt) std::cerr << platform.hart.tagStatsReport("machine: zimt: ");
     }
     return status;
 }

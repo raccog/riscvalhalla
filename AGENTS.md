@@ -25,6 +25,8 @@ make cosim-tests           # the same, less the unit tests, every step checked a
 make hyp-tests             # riscv-hyp-tests alone (cosim-hyp-tests: against Spike)
 make zimt-tests            # Zimt (memory tagging): unit tests and the bare-metal test
 make zimt-bench            # the tagging allocator's benchmark, with and without --zimt
+make zimt-overhead         # what tagging costs: zimt_bench and riscv-tests' benchmarks, off and on
+tools/zimt-overhead.py --boot      # the same for Linux to its prompt: plain, --zimt, KASAN
 make cosim-zimt-tests      # both bare-metal Zimt programs against Spike
 make pmm-tests             # pointer masking: unit tests and the bare-metal Smnpm/Smmpm test
 make cosim-pmm-tests       # the bare-metal test against Spike
@@ -55,6 +57,7 @@ Boot firmware, and optionally a kernel, on the platform (QEMU virt layout):
 ```
 ./obj_dir/machine --dtb virt.dtb --kernel Image fw_jump.bin
 ./obj_dir/machine -v --max-steps N ...              # how it ended, steps, MIPS
+./obj_dir/machine -v --stop-at "Type help." ...     # stop (exit 0) at init's prompt
 ./obj_dir/machine --gdb 1234 ...                    # wait for gdb on localhost:1234
 ```
 
@@ -795,8 +798,46 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
   faults), a tagging allocator (`tagalloc.c`: a fresh nonzero tag per
   block, tag 0 for headers and freed memory, checktag on free), a directed
   test (`zimt_test.c`) and a benchmark (`zimt_bench.c`), all run with
-  `--zimt --ram 8`. simulate's report adds a `zimt:` line of
-  `Hart::tagStats` (checked accesses, tag loads and stores, mismatches).
+  `--zimt --ram 8`. simulate's report adds `zimt:` lines of
+  `Hart::tagStats` (`tagStatsReport`: checked accesses, tag loads and
+  stores, mismatches; accesses made with tagging on and those sp-based or
+  on untagged pages; Zimt instructions run; S-mode's share; tag-table
+  pages written), as does machine's `-v`. Every count sits on Zimt's own
+  paths, so a run without --zimt pays nothing (release Linux boot 65.3-65.6
+  MIPS before them, 65.2-65.4 after).
+- Overhead (`make zimt-overhead`, `tools/zimt-overhead.py --boot`, measured
+  2026-12-05 on the release builds). `obj_dir/release/simulate` exists for
+  it. `tests/zimt/bmark` builds riscv-tests' integer benchmarks on the
+  Zimt runtime (main renamed `bench_main`, run `BMARK_REPS_*` times; spmv
+  and mm need soft float, which will not link at 0x80000000); they carry
+  no tags, so under --zimt every non-sp access is checked against tag 0.
+  zimt_bench is also built with `-DZIMT_NOTAG`, an allocator with no
+  tagging instructions, the baseline for its instruction counts.
+  - Instructions: the tagging allocator adds 51% to zimt_bench's churn and
+    67% to its tree (settag per chunk dominates: 494K settags for 841K
+    chunks); untagged code adds none. Linux's KASAN kernel goes from 74.8M
+    instructions to the prompt with kasan=off to 109.6M on (+47%; 106K
+    settags, 712K chunks). The KASAN kernel's config (ftrace, frame
+    pointers, KUnit) alone is 3.5x the plain kernel's 21.4M; its KUnit
+    suite makes 321M.
+  - Tag traffic: no tag cache is modeled, so every checked access reads
+    one tag byte (two if it straddles chunks, which none of the benchmarks
+    did): 0.74-1.0 tag reads per U data access for the benchmarks (sp-based
+    ones go unchecked: 26% of towers', 12% of Dhrystone's), 0.59 reads and
+    0.31 writes for zimt_bench. The KASAN boot checks 10.2M S accesses but
+    reads only 2.2M tags: native kernel pointers match all (STCMA).
+  - Storage: a tag byte per 32 bytes, 3.1%. The bare-metal table is fixed
+    (RAM/32 at its top); zimt_bench wrote 12 KiB of it. KASAN reserves
+    RAM/32 (4 MiB of 128) and wrote 132 KiB of it by the prompt; a Linux
+    process's table is 8 GiB of MAP_NORESERVE, paid for as it is touched.
+  - Simulator speed: --zimt with tagging never turned on costs nothing
+    (65.3 MIPS either way). On, every access takes `checkAddressSlow`
+    (re-reading the instruction for its base register, the table bounds,
+    the tag): the U-mode benchmarks drop 1.5-1.7x (about 49 to 31 MIPS on
+    simulate), multiply (0.02 accesses per instruction) not at all; the
+    KASAN kernel runs 68.2 MIPS without Zimt and 39.9 with S-mode tagging
+    on even under kasan=off, where STCMA skips every tag read, so the cost
+    is the slow path itself, not the tag loads.
 - Cosim: Spike has no Zimt, so `resyncable()` takes the four MOPs, a
   tag-check fault (whose access Spike makes; a store it made is undone
   from the hart's memory, read as the trapping step's privilege

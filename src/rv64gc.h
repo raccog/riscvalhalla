@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 constexpr u64 EXCEPTION_INSTR_MISALIGN = 0;
@@ -1678,11 +1679,30 @@ struct Hart {
     // gentag's pseudorandom source: xorshift64, seeded the same every run
     // so that runs repeat.
     u64 tagSeed = 0x9e3779b97f4a7c15ull;
-    // What tagging cost, for a benchmark to report: accesses checked, the
-    // tag-table bytes read and written, and the checks that failed.
+    // What tagging cost, for a benchmark to report (tagStatsReport). Every
+    // count is kept on Zimt's own paths, so a hart without --zimt pays
+    // nothing for them.
     struct TagStats {
+        // Accesses checked, the tag-table bytes read and written for them
+        // and for settag, and the checks that failed.
         u64 checkedAccesses = 0, tagLoads = 0, tagStores = 0, mismatches = 0;
+        // Regular accesses made with tagging on for their mode, and those of
+        // them left unchecked: based on sp, or (Sv39) not to a tagged-data
+        // page or made by tag-check-exempt code.
+        u64 taggedModeAccesses = 0, spExempt = 0, pageExempt = 0;
+        // Checked accesses that spanned two chunks (two tag loads).
+        u64 multiChunk = 0;
+        // Zimt's instructions as they ran, tagging on or off: settag (and
+        // the chunks it tagged), checktag, gentag and addtag.
+        u64 settags = 0, settagChunks = 0, checktags = 0, gentags = 0, addtags = 0;
+        // S-mode's share (the kernel's own memory, svitts).
+        u64 sCheckedAccesses = 0, sTagLoads = 0, sTagStores = 0;
+        // The tag table's pages that a tag was ever stored in, by physical
+        // page number: the storage tagging actually used.
+        std::unordered_set<u64> tagPagesWritten;
     } tagStats;
+    // tagStats as lines of text, each starting with indent.
+    std::string tagStatsReport(const std::string &indent) const;
     // An AMO masks its address up front (maskAmoAddress), so its tag check,
     // made at its first access, takes the tag from amoPointer, and its
     // second access is not checked again. Good for the step it was set in.

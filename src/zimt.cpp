@@ -75,6 +75,7 @@ void Hart::checkTagTableOverlap(u64 vaddr, u64 len, Access type) const {
 
 u8 Hart::loadTag(u64 vaddr) {
     ++tagStats.tagLoads;
+    if (tagS) ++tagStats.sTagLoads;
     const u64 at = tagAddress(vaddr);
     const u64 phys = translate(at, Access::Load, 1);
     u64 byte;
@@ -88,8 +89,10 @@ u8 Hart::loadTag(u64 vaddr) {
 
 void Hart::storeTag(u64 vaddr, u8 tag) {
     ++tagStats.tagStores;
+    if (tagS) ++tagStats.sTagStores;
     const u64 at = tagAddress(vaddr);
     const u64 phys = translate(at, Access::Store, 1);
+    tagStats.tagPagesWritten.insert(phys >> PAGE_SHIFT);
     try {
         const u64 byte = memory.read(phys, 1, Access::Store);
         const unsigned shift = (vaddr >> 4) & 1 ? 4 : 0;
@@ -126,6 +129,7 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
         vaddr = amoPointer;
         amoTagDone = true;
     }
+    ++tagStats.taggedModeAccesses;
     // Svatag: a regular access may not reach the tag table.
     checkTagTableOverlap(masked, len, type);
 
@@ -140,8 +144,12 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     const bool compressed = (raw & 3) != 3;
     if (compressed) {
         const u32 f3 = (raw >> 13) & 7;
-        if ((raw & 3) == 2 && f3 != 0 && f3 != 4) return masked;
+        if ((raw & 3) == 2 && f3 != 0 && f3 != 4) {
+            ++tagStats.spExempt;
+            return masked;
+        }
     } else if (((raw >> 15) & 31) == 2) {
+        ++tagStats.spExempt;
         return masked;
     }
 
@@ -152,8 +160,10 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
         const TlbEntry &code = itlb[(pc >> PAGE_SHIFT) & (TLB_ENTRIES - 1)];
         const bool straddles = !compressed && (pc & (PGSIZE - 1)) > PGSIZE - 4;
         if (!straddles && code.vpn == (pc >> PAGE_SHIFT)
-                && (code.pte & (PTE_MTAG | PTE_X)) == (PTE_MTAG | PTE_X))
+                && (code.pte & (PTE_MTAG | PTE_X)) == (PTE_MTAG | PTE_X)) {
+            ++tagStats.pageExempt;
             return masked;
+        }
         // Only a tagged-data page (MTAG without X) is checked, but an access
         // touching one is checked over both its pages. Translating here
         // raises the access's own page faults ahead of any tag's.
@@ -167,10 +177,15 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
                     && !(tagS && (data.pte & PTE_U)))
                 taggedPage = true;
         }
-        if (!taggedPage) return masked;
+        if (!taggedPage) {
+            ++tagStats.pageExempt;
+            return masked;
+        }
     }
     // Bare: every page is a tagged-data page.
     ++tagStats.checkedAccesses;
+    if (tagS) ++tagStats.sCheckedAccesses;
+    if (((masked & 15) + len) > 16) ++tagStats.multiChunk;
     compareTags(masked, len, vaddr >> 60);
     return masked;
 }
@@ -188,7 +203,9 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
         // settag rs1, #n: rs1's tag to chunks 0..n from rs1's (masked)
         // address. Any other rd is a plain MOP.
         if (instr.rd() != 0) return 0;
+        ++tagStats.settags;
         if (!on) return 0;
+        tagStats.settagChunks += imm + 1;
         const u64 base = maskAddress(rs1) & ~15ull;
         const u64 len = (imm + 1) * 16;
         checkTagTableOverlap(base, len, Access::Store);
@@ -199,14 +216,18 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     if (instr.rd() == 0) {
         // checktag rs1, #n: compare rs1's tag over chunks 0..n, whatever
         // the pages say.
+        ++tagStats.checktags;
         if (on) compareTags(maskAddress(rs1) & ~15ull, (imm + 1) * 16, rs1 >> 60);
         return 0;
     }
     if (imm != 0) {
         // addtag rd, rs1, #imm: with Zimt present but off, a move.
+        ++tagStats.addtags;
         return on ? rs1 + (imm << 60) : rs1;
     }
-    if (instr.rs1() != 0 || !on) return 0;
+    if (instr.rs1() != 0) return 0;
+    ++tagStats.gentags;
+    if (!on) return 0;
     // gentag rd: a uniformly chosen tag of those the exclusion mask allows
     // (it always allows one), in bits 63:60 of an otherwise clear rd.
     const u64 allowed = ~csrs.regs[tagS ? MENVMTAGEXCLUDE0 : SENVMTAGEXCLUDE0] & 0xffff;
@@ -220,3 +241,24 @@ void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
     return tag << 60;
 }
 
+
+std::string Hart::tagStatsReport(const std::string &indent) const {
+    const TagStats &t = tagStats;
+    std::string out;
+    const auto line = [&](const std::string &text) { out += indent + text + "\n"; };
+    const auto n = [](u64 v) { return std::to_string(v); };
+    line(n(t.checkedAccesses) + " checked accesses, " + n(t.tagLoads) + " tag loads, "
+         + n(t.tagStores) + " tag stores, " + n(t.mismatches) + " mismatches");
+    line(n(t.taggedModeAccesses) + " accesses with tagging on: " + n(t.spExempt)
+         + " sp-based, " + n(t.pageExempt) + " untagged pages or exempt code, "
+         + n(t.multiChunk) + " checked over two chunks");
+    line("instructions: " + n(t.settags) + " settag (" + n(t.settagChunks) + " chunks), "
+         + n(t.checktags) + " checktag, " + n(t.gentags) + " gentag, " + n(t.addtags)
+         + " addtag");
+    line("S-mode: " + n(t.sCheckedAccesses) + " checked accesses, " + n(t.sTagLoads)
+         + " tag loads, " + n(t.sTagStores) + " tag stores");
+    line("tag table: " + n(t.tagPagesWritten.size()) + " pages written ("
+         + n(t.tagPagesWritten.size() * 4) + " KiB, tagging " + n(t.tagPagesWritten.size() * 128)
+         + " KiB)");
+    return out;
+}
