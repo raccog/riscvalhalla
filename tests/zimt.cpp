@@ -383,8 +383,8 @@ static void sv39Pages() {
 // S-mode's tagging: menvcfg.MT_MODE with menvcfg.PMM, its own table at
 // svitts, its own exclusion mask, unchecked accesses to user pages, MPRV's
 // accesses at S, and riscvalhalla's mtagcfg.STCMA, under which S-mode's
-// tag 0xF matches everything. (A kernel pointer's tag replaces its top
-// bits, all ones, so an untagged one carries 0xF.)
+// untagged pointers match everything. (A kernel pointer's tag replaces its
+// top bits, all ones, so an untagged one carries 0xF.)
 static void sMode() {
     {
         Csrs c;
@@ -445,7 +445,7 @@ static void sMode() {
     CHECK(hart.trapped && hart.lastTrap.code == EXCEPTION_LOAD_ACCESS);
     hart.csrs.privilege = PRIV_S;
 
-    // Tag 0xF: a mismatch, until mtagcfg.STCMA makes it match all.
+    // Tag 0xF: a mismatch, until mtagcfg.STCMA makes it (untagged) match all.
     hart.regs[A0] = tagged(VKERN + off, 0xf);
     runFrom(hart, CODE, {ld(A1, A0, 0)});
     CHECK(tagMismatch(hart));
@@ -470,6 +470,27 @@ static void sMode() {
     hart.flushTlb();
     hart.csrs.regs[MTAGCFG] = 0;
     hart.csrs.regs[SENVCFG] = 0;
+    // Under Bare an untagged pointer's tag bits are 0, and STCMA matches
+    // those instead (Linux boots with satp Bare).
+    {
+        Hart bare;
+        setUp(bare, true, 0);
+        bare.csrs.regs[MENVCFG] = MT4 | PMLEN7;
+        bare.csrs.regs[SVITTS] = SVITTU_BARE;
+        bare.csrs.privilege = PRIV_S;
+        bare.regs[A0] = tagged(DATA, 5);
+        run(bare, {settag(A0, 0)});
+        bare.regs[A0] = DATA;
+        runFrom(bare, CODE, {ld(A1, A0, 0)});
+        CHECK(tagMismatch(bare));
+        bare.csrs.privilege = PRIV_S;
+        bare.csrs.regs[MTAGCFG] = MTAGCFG_STCMA;
+        runFrom(bare, CODE, {ld(A1, A0, 0)});
+        CHECK(!bare.trapped && bare.regs[A1] == 0x5eed);
+        bare.regs[A0] = tagged(DATA, 0xf);
+        runFrom(bare, CODE, {ld(A1, A0, 0)});
+        CHECK(tagMismatch(bare));
+    }
 
     // gentag in S draws from menvmtagexclude0.
     hart.csrs.regs[MENVMTAGEXCLUDE0] = 0xffff & ~(1u << 9);

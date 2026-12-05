@@ -1,0 +1,804 @@
+diff -ruN a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig	2026-12-04 23:16:26
++++ b/arch/riscv/Kconfig	2026-12-04 23:14:48
+@@ -201,7 +201,7 @@
+ 	select HOTPLUG_CORE_SYNC_DEAD if HOTPLUG_CPU
+ 	select IRQ_DOMAIN
+ 	select IRQ_FORCED_THREADING
+-	select KASAN_VMALLOC if KASAN
++	select KASAN_VMALLOC if KASAN_GENERIC
+ 	select LOCK_MM_AND_FIND_VMA
+ 	select MMU_GATHER_RCU_TABLE_FREE if SMP && MMU
+ 	select MODULES_USE_ELF_RELA if MODULES
+@@ -567,6 +567,7 @@
+ 	bool "Zimt memory tagging for userspace (draft extension)"
+ 	depends on 64BIT && MMU && RISCV_ISA_SUPM
+ 	select ARCH_USES_HIGH_VMA_FLAGS
++	select HAVE_ARCH_KASAN_HW_TAGS
+ 	default n
+ 	help
+ 	  Add support for the draft RISC-V memory-tagging extension Zimt,
+@@ -575,6 +576,11 @@
+ 	  prctl(PR_SET_TAGGED_ADDR_CTRL, ... | PR_MTE_TCF_SYNC) and asks for
+ 	  tag-checked memory with PROT_MTE, as on arm64 with MTE. A tag
+ 	  mismatch is a SIGSEGV with si_code SEGV_MTESERR.
++
++	  With KASAN_HW_TAGS, the kernel's own memory is tagged too, for
++	  hardware tag-based KASAN, when the firmware turns on S-mode
++	  tagging (menvcfg.MT_MODE and PMM) and riscvalhalla's match-all
++	  bit for tag 0xF (mtagcfg.STCMA). Sv39 only.
+ 
+ 	  The draft is unratified: its CSR numbers, mstateen bit and PTE bit
+ 	  are this kernel's choices (riscvalhalla's).
+diff -ruN a/arch/riscv/include/asm/cache.h b/arch/riscv/include/asm/cache.h
+--- a/arch/riscv/include/asm/cache.h	2026-12-04 23:27:10
++++ b/arch/riscv/include/asm/cache.h	2026-12-04 23:27:18
+@@ -24,6 +24,11 @@
+ #define ARCH_SLAB_MINALIGN	16
+ #endif
+ 
++/* Hardware tag-based KASAN tags whole 16-byte chunks (Zimt's granule). */
++#ifdef CONFIG_KASAN_HW_TAGS
++#define ARCH_SLAB_MINALIGN	16
++#endif
++
+ #ifndef __ASSEMBLER__
+ 
+ extern int dma_cache_alignment;
+diff -ruN a/arch/riscv/include/asm/csr.h b/arch/riscv/include/asm/csr.h
+--- a/arch/riscv/include/asm/csr.h	2026-12-04 23:16:26
++++ b/arch/riscv/include/asm/csr.h	2026-12-04 23:14:48
+@@ -318,6 +318,7 @@
+ /* Svatag/Zimt (draft): numbers not yet assigned; riscvalhalla's. */
+ #define CSR_SVITTU		0x5c0
+ #define CSR_SENVMTAGEXCLUDE0	0x5c1
++#define CSR_SVITTS		0x5c3
+ /* The software-check exception's stval for a Zimt tag mismatch. */
+ #define SWCHECK_TAG_MISMATCH	4
+ #define CSR_SSTATEEN0		0x10c
+diff -ruN a/arch/riscv/include/asm/kasan.h b/arch/riscv/include/asm/kasan.h
+--- a/arch/riscv/include/asm/kasan.h	2026-12-04 23:16:26
++++ b/arch/riscv/include/asm/kasan.h	2026-12-04 23:14:48
+@@ -33,13 +33,43 @@
+ #define KASAN_SHADOW_START	((KASAN_SHADOW_END - KASAN_SHADOW_SIZE) & PGDIR_MASK)
+ #define KASAN_SHADOW_END	MODULES_LOWEST_VADDR
+ 
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ #define KASAN_SHADOW_OFFSET	_AC(CONFIG_KASAN_SHADOW_OFFSET, UL)
+ 
+ void kasan_init(void);
+ asmlinkage void kasan_early_init(void);
+ void kasan_swapper_init(void);
+ 
++#endif
++
++#ifdef CONFIG_KASAN_HW_TAGS
++/*
++ * Hardware tag-based KASAN on Zimt: no shadow. The region above, which
++ * generic KASAN's shadow would take, holds S-mode's tag table instead
++ * (arch/riscv/mm/kasan_hw_tags.c).
++ */
++#include <asm/page.h>
++#include <asm/mte-kasan.h>
++
++#define arch_kasan_set_tag(addr, tag)	__tag_set(addr, tag)
++#define arch_kasan_reset_tag(addr)	__tag_reset(addr)
++#define arch_kasan_get_tag(addr)	__tag_get(addr)
++
++#define arch_enable_tag_checks_sync()		mte_enable_kernel_sync()
++#define arch_enable_tag_checks_async()		mte_enable_kernel_async()
++#define arch_enable_tag_checks_asymm()		mte_enable_kernel_asymm()
++#define arch_enable_tag_checks_write_only()	mte_enable_kernel_store_only()
++#define arch_suppress_tag_checks_start()	do { } while (0)
++#define arch_suppress_tag_checks_stop()		do { } while (0)
++#define arch_force_async_tag_fault()		do { } while (0)
++#define arch_get_random_tag()			mte_get_random_tag()
++#define arch_get_mem_tag(addr)			mte_get_mem_tag(addr)
++#define arch_set_mem_tag_range(addr, size, tag, init)	\
++			mte_set_mem_tag_range((addr), (size), (tag), (init))
++
++void __init kasan_hw_tags_setup(void);
++#else
++static inline void kasan_hw_tags_setup(void) { }
+ #endif
+ #endif
+ #endif /* __ASM_KASAN_H */
+diff -ruN a/arch/riscv/include/asm/mte-kasan.h b/arch/riscv/include/asm/mte-kasan.h
+--- a/arch/riscv/include/asm/mte-kasan.h	1969-12-31 19:00:00
++++ b/arch/riscv/include/asm/mte-kasan.h	2026-12-04 23:15:42
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Hardware tag-based KASAN on Zimt, riscvalhalla's draft memory tagging:
++ * the hooks mm/kasan expects of an architecture, named as arm64's MTE ones
++ * are because mm/kasan names them so. See arch/riscv/mm/kasan_hw_tags.c.
++ */
++#ifndef __ASM_MTE_KASAN_H
++#define __ASM_MTE_KASAN_H
++
++#define MTE_GRANULE_SIZE	16
++#define MTE_GRANULE_MASK	(~(MTE_GRANULE_SIZE - 1))
++
++#ifndef __ASSEMBLER__
++
++#include <linux/types.h>
++
++#ifdef CONFIG_KASAN_HW_TAGS
++
++/* Set once S-mode tagging is found on and the tag table is in place. */
++extern bool riscv_kasan_hw_tags;
++
++static inline bool system_supports_mte(void)
++{
++	return riscv_kasan_hw_tags;
++}
++
++/*
++ * gentag: a random tag the exclusion mask allows (the firmware excludes
++ * 0xE and 0xF). 0xE is KASAN_TAG_INVALID's and 0xF the native pointers'
++ * match-all tag, so neither is ever handed out, whatever the mask.
++ */
++static inline u8 mte_get_random_tag(void)
++{
++	unsigned long t;
++
++	do {
++		asm volatile(".insn r 0x73, 4, 0x43, %0, x0, x0" : "=r"(t));
++		t >>= 60;
++	} while (t >= 0xE);
++	return 0xF0 | t;
++}
++
++u8 mte_get_mem_tag(void *addr);
++void mte_set_mem_tag_range(void *addr, size_t size, u8 tag, bool init);
++
++/*
++ * The firmware turns checking on for S-mode (menvcfg.MT_MODE); it is
++ * precise, as the draft is, so every mode is sync, and there is no
++ * write-only mode.
++ */
++static inline void mte_enable_kernel_sync(void) { }
++static inline void mte_enable_kernel_async(void) { }
++static inline void mte_enable_kernel_asymm(void) { }
++static inline int mte_enable_kernel_store_only(void) { return -EINVAL; }
++
++#endif /* CONFIG_KASAN_HW_TAGS */
++
++#endif /* __ASSEMBLER__ */
++
++#endif /* __ASM_MTE_KASAN_H */
+diff -ruN a/arch/riscv/include/asm/page.h b/arch/riscv/include/asm/page.h
+--- a/arch/riscv/include/asm/page.h	2026-12-04 23:16:26
++++ b/arch/riscv/include/asm/page.h	2026-12-04 23:14:48
+@@ -163,8 +163,31 @@
+ #define kernel_mapping_va_to_pa(y) ((unsigned long)(y) - kernel_map.va_kernel_pa_offset)
+ #endif
+ 
++#ifdef CONFIG_KASAN_HW_TAGS
++/*
++ * Hardware tag-based KASAN on Zimt: a kernel pointer's tag is the 4 bits
++ * 63:60, which pointer masking (PMLEN 7) leaves out of the address, and
++ * KASAN's tag byte is 0xF0 | it, so a native pointer, its top bits all
++ * ones, carries KASAN_TAG_KERNEL (0xFF). Resetting the tag sign-extends
++ * bit 56, as the hart does.
++ */
++#define __tag_shifted(tag)	((u64)(tag) << 60)
++#define __tag_reset(addr)	\
++	((__force __typeof__(addr))((s64)((__force u64)(addr) << 7) >> 7))
++#define __tag_get(addr)		((u8)(0xF0 | ((__force u64)(addr) >> 60)))
++
++static inline const void *__tag_set(const void *addr, u8 tag)
++{
++	u64 __addr = (u64)addr & ~__tag_shifted(0xF);
++
++	return (const void *)(__addr | __tag_shifted(tag & 0xF));
++}
++#else
++#define __tag_reset(addr)	(addr)
++#endif
++
+ #define __va_to_pa_nodebug(x)	({						\
+-	unsigned long _x = x;							\
++	unsigned long _x = __tag_reset((unsigned long)(x));			\
+ 	is_linear_mapping(_x) ?							\
+ 		linear_mapping_va_to_pa(_x) : kernel_mapping_va_to_pa(_x);	\
+ 	})
+@@ -188,7 +211,16 @@
+ #define pfn_to_virt(pfn)	(__va(pfn_to_phys(pfn)))
+ 
+ #define virt_to_page(vaddr)	(pfn_to_page(virt_to_pfn(vaddr)))
++#ifdef CONFIG_KASAN_HW_TAGS
++/* The page's address carries its KASAN tag, as on arm64. */
++#define page_to_virt(page)	({						\
++	__typeof__(page) __page = page;						\
++	(void *)__tag_set(pfn_to_virt(page_to_pfn(__page)),			\
++			  page_kasan_tag(__page));				\
++})
++#else
+ #define page_to_virt(page)	(pfn_to_virt(page_to_pfn(page)))
++#endif
+ 
+ #define sym_to_pfn(x)           __phys_to_pfn(__pa_symbol(x))
+ 
+@@ -202,7 +234,7 @@
+ #endif /* __ASSEMBLER__ */
+ 
+ #define virt_addr_valid(vaddr)	({						\
+-	unsigned long _addr = (unsigned long)vaddr;				\
++	unsigned long _addr = __tag_reset((unsigned long)(vaddr));		\
+ 	(unsigned long)(_addr) >= PAGE_OFFSET && pfn_valid(virt_to_pfn(_addr));	\
+ })
+ 
+diff -ruN a/arch/riscv/include/asm/string.h b/arch/riscv/include/asm/string.h
+--- a/arch/riscv/include/asm/string.h	2026-12-04 23:16:26
++++ b/arch/riscv/include/asm/string.h	2026-12-04 23:14:48
+@@ -31,7 +31,7 @@
+ #endif
+ 
+ /* For those files which don't want to check by kasan. */
+-#if defined(CONFIG_KASAN) && !defined(__SANITIZE_ADDRESS__)
++#if (defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)) && !defined(__SANITIZE_ADDRESS__)
+ #define memcpy(dst, src, len) __memcpy(dst, src, len)
+ #define memset(s, c, n) __memset(s, c, n)
+ #define memmove(dst, src, len) __memmove(dst, src, len)
+diff -ruN a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+--- a/arch/riscv/kernel/head.S	2026-12-04 23:16:26
++++ b/arch/riscv/kernel/head.S	2026-12-04 23:14:48
+@@ -332,7 +332,7 @@
+ 	addi sp, sp, -PT_SIZE_ON_STACK
+ 	scs_load_current
+ 
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	call kasan_early_init
+ #endif
+ 	/* Start the kernel */
+diff -ruN a/arch/riscv/kernel/setup.c b/arch/riscv/kernel/setup.c
+--- a/arch/riscv/kernel/setup.c	2026-12-04 23:16:26
++++ b/arch/riscv/kernel/setup.c	2026-12-04 23:14:48
+@@ -343,7 +343,7 @@
+ 
+ 	init_resources();
+ 
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	kasan_init();
+ #endif
+ 
+@@ -358,6 +358,8 @@
+ 
+ 	riscv_init_cbo_blocksizes();
+ 	riscv_fill_hwcap();
++	/* After the hwcaps (it needs Zimt's) and before the slab allocator. */
++	kasan_hw_tags_setup();
+ 	apply_boot_alternatives();
+ 	init_rt_signal_env();
+ 
+diff -ruN a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
+--- a/arch/riscv/kernel/traps.c	2026-12-04 23:16:26
++++ b/arch/riscv/kernel/traps.c	2026-12-04 23:44:16
+@@ -22,6 +22,7 @@
+ #include <linux/irq.h>
+ #include <linux/kexec.h>
+ #include <linux/entry-common.h>
++#include <linux/kasan.h>
+ 
+ #include <asm/asm-prototypes.h>
+ #include <asm/bug.h>
+@@ -308,85 +309,241 @@
+ NOKPROBE_SYMBOL(handle_break);
+ 
+ #ifdef CONFIG_RISCV_ISA_ZIMT
++enum mtag_kind { MTAG_LOAD, MTAG_STORE, MTAG_AMO, MTAG_CHECKTAG, MTAG_OTHER };
++
++/* A tag-checked access, as decoded from the instruction that made it. */
++struct mtag_access {
++	unsigned long addr;	/* base register + offset, the tag kept */
++	unsigned int rs1;	/* the base register */
++	size_t size;
++	bool write;
++	/* What mtag_emulate() needs: */
++	enum mtag_kind kind;	/* MTAG_OTHER: FP, vector, CBO.ZERO */
++	unsigned int rd, rs2;
++	bool sign;		/* a load's result is sign-extended */
++	unsigned int funct5;	/* an AMO's */
++	unsigned int len;	/* the instruction's, 2 or 4 */
++};
++
+ /*
+- * The address a tag-checked access was made through, for si_addr, from the
+- * instruction at epc: the software-check exception's stval says only why
+- * (4, a tag mismatch). It keeps the pointer's tag, as arm64's does. 0 when
+- * the instruction cannot be read or is not one with a plain base + offset.
++ * Decodes the instruction at epc, for the address a tag-checked access was
++ * made through: the software-check exception's stval says only why (4, a
++ * tag mismatch). False when the instruction cannot be read or is not one
++ * with a plain base + offset.
+  */
+-static unsigned long mtag_fault_address(struct pt_regs *regs)
++static bool mtag_decode(struct pt_regs *regs, struct mtag_access *a)
+ {
+-	const unsigned long __user *u = (const void __user *)regs->epc;
++	const u16 *pc = (const u16 *)regs->epc;
+ 	unsigned long *x = (unsigned long *)regs;	/* x[n] is xn, n > 0 */
++	bool user = user_mode(regs);
+ 	u16 lo, hi;
+ 	u32 insn;
+-	unsigned int rs1;
+ 	long imm = 0;
+ 
+-	if (get_user(lo, (const u16 __user *)u))
+-		return 0;
++	if (user ? get_user(lo, (const u16 __user *)pc) : get_kernel_nofault(lo, pc))
++		return false;
++	a->kind = MTAG_OTHER;
++	a->sign = true;
+ 	if ((lo & 3) != 3) {
+ 		unsigned int f3 = lo >> 13;
+ 
+ 		if ((lo & 3) != 0)
+-			return 0;	/* sp-based (never checked) or not memory */
+-		rs1 = 8 + ((lo >> 7) & 7);
++			return false;	/* sp-based (never checked) or not memory */
++		a->len = 2;
++		a->rs1 = 8 + ((lo >> 7) & 7);
++		a->rd = a->rs2 = 8 + ((lo >> 2) & 7);
+ 		switch (f3) {
+ 		case 2: case 6:		/* c.lw, c.sw */
+ 			imm = (((lo >> 10) & 7) << 3) | (((lo >> 6) & 1) << 2) |
+ 			      (((lo >> 5) & 1) << 6);
++			a->size = 4;
++			a->write = f3 == 6;
++			a->kind = a->write ? MTAG_STORE : MTAG_LOAD;
+ 			break;
+ 		case 1: case 3: case 5: case 7:	/* c.fld, c.ld, c.fsd, c.sd */
+ 			imm = (((lo >> 10) & 7) << 3) | (((lo >> 5) & 3) << 6);
++			a->size = 8;
++			a->write = f3 >= 5;
++			if (f3 == 3 || f3 == 7)
++				a->kind = a->write ? MTAG_STORE : MTAG_LOAD;
+ 			break;
+ 		case 4:			/* Zcb's c.lbu, c.lh(u), c.sb, c.sh */
+-			if (((lo >> 10) & 1) == 0)
++			if (((lo >> 10) & 1) == 0) {
+ 				imm = ((lo >> 6) & 1) | (((lo >> 5) & 1) << 1);
+-			else
++				a->size = 1;
++				a->sign = false;
++			} else {
+ 				imm = ((lo >> 5) & 1) << 1;
++				a->size = 2;
++				a->sign = (lo >> 6) & 1;
++			}
++			a->write = (lo >> 11) & 1;
++			a->kind = a->write ? MTAG_STORE : MTAG_LOAD;
+ 			break;
+ 		default:
+-			return 0;
++			return false;
+ 		}
+ 	} else {
+-		if (get_user(hi, (const u16 __user *)u + 1))
+-			return 0;
++		if (user ? get_user(hi, (const u16 __user *)pc + 1) : get_kernel_nofault(hi, pc + 1))
++			return false;
+ 		insn = lo | ((u32)hi << 16);
+-		rs1 = (insn >> 15) & 31;
++		a->len = 4;
++		a->rs1 = (insn >> 15) & 31;
++		a->rd = (insn >> 7) & 31;
++		a->rs2 = (insn >> 20) & 31;
++		a->size = 1 << ((insn >> 12) & 3);
++		a->write = false;
+ 		switch (insn & 0x7f) {
+-		case 0x03: case 0x07:	/* loads (a vector load: its base) */
++		case 0x03:		/* integer loads */
++			a->sign = !((insn >> 14) & 1);
++			a->kind = MTAG_LOAD;
+ 			imm = (long)(s32)insn >> 20;
+ 			break;
++		case 0x07:		/* FP loads (a vector load: its base) */
++			imm = (long)(s32)insn >> 20;
++			break;
+ 		case 0x23: case 0x27:	/* stores */
+ 			imm = ((long)(s32)insn >> 25 << 5) | ((insn >> 7) & 31);
++			a->write = true;
++			if ((insn & 0x7f) == 0x23)
++				a->kind = MTAG_STORE;
+ 			break;
+-		case 0x2f: case 0x73: case 0x0f:	/* AMOs, checktag, CBO.ZERO */
++		case 0x2f:		/* AMOs */
++			a->write = true;
++			a->kind = MTAG_AMO;
++			a->funct5 = insn >> 27;
+ 			break;
++		case 0x73:		/* checktag rs1, #n */
++			a->size = (((insn >> 20) & 15) + 1) * 16;
++			a->kind = MTAG_CHECKTAG;
++			break;
++		case 0x0f:		/* CBO.ZERO */
++			a->size = 64;
++			a->write = true;
++			break;
+ 		default:
+-			return 0;
++			return false;
+ 		}
+ 	}
+-	return (rs1 ? x[rs1] : 0) + imm;
++	a->addr = (a->rs1 ? x[a->rs1] : 0) + imm;
++	return true;
+ }
+ 
++#ifdef CONFIG_KASAN_HW_TAGS
++static u64 mtag_sext(u64 v, size_t size)
++{
++	return size >= 8 ? v : (u64)((s64)(v << (64 - 8 * size)) >> (64 - 8 * size));
++}
++
++static u64 mtag_zext(u64 v, size_t size)
++{
++	return size >= 8 ? v : v & ((1ULL << (8 * size)) - 1);
++}
++
+ /*
++ * Makes a reported access as though it had matched, through the pointer
++ * with its tag reset (which matches anything), and steps past it: an
++ * integer load, store or AMO, or checktag. An AMO is atomic only on one
++ * hart with interrupts off, as here. Not LR: the reservation it would make
++ * does not outlive the trap's return, so its SC would fail, unchecked,
++ * and the loop take LR's fault again for ever. False for that and
++ * anything else, or a fault on the access.
++ */
++static bool mtag_emulate(struct pt_regs *regs, const struct mtag_access *a)
++{
++	unsigned long *x = (unsigned long *)regs;
++	void *p = (void *)__tag_reset(a->addr);
++	u64 src = a->rs2 ? x[a->rs2] : 0, old = 0, res, val;
++	size_t size = a->size;
++
++	switch (a->kind) {
++	case MTAG_CHECKTAG:
++		break;
++	case MTAG_LOAD:
++		if (copy_from_kernel_nofault(&old, p, size))
++			return false;
++		if (a->rd)
++			x[a->rd] = a->sign ? mtag_sext(old, size) : mtag_zext(old, size);
++		break;
++	case MTAG_STORE:
++		if (copy_to_kernel_nofault(p, &src, size))
++			return false;
++		break;
++	case MTAG_AMO:
++		if (size > 8 || a->funct5 == 0x02)
++			return false;
++		if (a->funct5 == 0x03) {	/* sc: its LR matched, so it succeeds */
++			if (copy_to_kernel_nofault(p, &src, size))
++				return false;
++			res = 0;
++		} else {
++			if (copy_from_kernel_nofault(&old, p, size))
++				return false;
++			res = mtag_sext(old, size);
++			switch (a->funct5) {
++			case 0x01: val = src; break;			/* amoswap */
++			case 0x00: val = old + src; break;		/* amoadd */
++			case 0x04: val = old ^ src; break;		/* amoxor */
++			case 0x0c: val = old & src; break;		/* amoand */
++			case 0x08: val = old | src; break;		/* amoor */
++			case 0x10: val = (s64)mtag_sext(old, size) < (s64)mtag_sext(src, size) ? old : src; break;
++			case 0x14: val = (s64)mtag_sext(old, size) > (s64)mtag_sext(src, size) ? old : src; break;
++			case 0x18: val = mtag_zext(old, size) < mtag_zext(src, size) ? old : src; break;
++			case 0x1c: val = mtag_zext(old, size) > mtag_zext(src, size) ? old : src; break;
++			case 0x05:					/* amocas */
++				val = mtag_zext(old, size) == mtag_zext(a->rd ? x[a->rd] : 0, size) ? src : old;
++				break;
++			default:
++				return false;
++			}
++			if (copy_to_kernel_nofault(p, &val, size))
++				return false;
++		}
++		if (a->rd)
++			x[a->rd] = res;
++		break;
++	default:
++		return false;
++	}
++	regs->epc += a->len;
++	return true;
++}
++#endif
++
++/*
+  * A software-check exception. The one this kernel raises it for is Zimt's
+- * tag mismatch (stval 4), in user mode: SIGSEGV with SEGV_MTESERR, as for
+- * an arm64 synchronous tag-check fault. Anything else, or one in the
+- * kernel, which never runs with tagging on, is unexpected.
++ * tag mismatch (stval 4). From user mode: SIGSEGV with SEGV_MTESERR, as for
++ * an arm64 synchronous tag-check fault. From the kernel, under hardware
++ * tag-based KASAN: a KASAN report, after which the kernel carries on as
++ * arm64's does, but with that access unchecked rather than all of them
++ * (S-mode can't turn its own checks off): it is emulated, or failing that
++ * (FP, vector, CBO.ZERO) its base register becomes a native pointer, whose
++ * tag, 0xF, matches anything. Anything else is unexpected.
+  */
+ asmlinkage __visible __trap_section void do_trap_software_check(struct pt_regs *regs)
+ {
++	struct mtag_access a;
++
+ 	if (user_mode(regs)) {
+ 		irqentry_enter_from_user_mode(regs);
+ 		local_irq_enable();
+ 		current->thread.bad_cause = regs->cause;
+ 		if (regs->badaddr == SWCHECK_TAG_MISMATCH)
+-			do_trap(regs, SIGSEGV, SEGV_MTESERR, mtag_fault_address(regs));
++			do_trap(regs, SIGSEGV, SEGV_MTESERR,
++				mtag_decode(regs, &a) ? a.addr : 0);
+ 		else
+ 			do_trap(regs, SIGSEGV, SEGV_ACCERR, regs->epc);
+ 		local_irq_disable();
+ 		irqentry_exit_to_user_mode(regs);
++#ifdef CONFIG_KASAN_HW_TAGS
++	} else if (regs->badaddr == SWCHECK_TAG_MISMATCH && mtag_decode(regs, &a) && a.rs1 != 0) {
++		irqentry_state_t state = irqentry_enter(regs);
++
++		kasan_report((void *)a.addr, a.size, a.write, regs->epc);
++		if (!mtag_emulate(regs, &a))
++			((unsigned long *)regs)[a.rs1] |= 0xFUL << 60;
++		irqentry_exit(regs, state);
++#endif
+ 	} else {
+ 		irqentry_state_t state = irqentry_nmi_enter(regs);
+ 
+diff -ruN a/arch/riscv/mm/Makefile b/arch/riscv/mm/Makefile
+--- a/arch/riscv/mm/Makefile	2026-12-04 23:16:26
++++ b/arch/riscv/mm/Makefile	2026-12-04 23:14:48
+@@ -20,7 +20,8 @@
+ 
+ obj-$(CONFIG_HUGETLB_PAGE) += hugetlbpage.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+-obj-$(CONFIG_KASAN)   += kasan_init.o
++obj-$(CONFIG_KASAN_GENERIC)   += kasan_init.o
++obj-$(CONFIG_KASAN_HW_TAGS)   += kasan_hw_tags.o
+ 
+ ifdef CONFIG_KASAN
+ KASAN_SANITIZE_kasan_init.o := n
+diff -ruN a/arch/riscv/mm/init.c b/arch/riscv/mm/init.c
+--- a/arch/riscv/mm/init.c	2026-12-04 23:16:26
++++ b/arch/riscv/mm/init.c	2026-12-04 23:14:48
+@@ -158,7 +158,7 @@
+ 	print_ml("lowmem", (unsigned long)PAGE_OFFSET,
+ 		(unsigned long)high_memory);
+ 	if (IS_ENABLED(CONFIG_64BIT)) {
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 		print_ml("kasan", KASAN_SHADOW_START, KASAN_SHADOW_END);
+ #endif
+ 
+@@ -1312,8 +1312,17 @@
+ 		map_size = fixed_map_size ? fixed_map_size :
+ 					    best_map_size(pa, va, end - pa);
+ 
+-		create_pgd_mapping(swapper_pg_dir, va, pa, map_size,
+-				   pgprot ? *pgprot : pgprot_from_va(va));
++		pgprot_t prot = pgprot ? *pgprot : pgprot_from_va(va);
++
++		/*
++		 * Hardware tag-based KASAN: the linear map is tagged-data
++		 * memory (Zimt's MTAG), checked whenever the firmware has
++		 * S-mode tagging on. Its native pointers' tag, 0xF, matches
++		 * any memory tag (mtagcfg.STCMA).
++		 */
++		if (IS_ENABLED(CONFIG_KASAN_HW_TAGS) && !(pgprot_val(prot) & _PAGE_EXEC))
++			prot = __pgprot(pgprot_val(prot) | _PAGE_MTAG);
++		create_pgd_mapping(swapper_pg_dir, va, pa, map_size, prot);
+ 	}
+ }
+ 
+@@ -1397,7 +1406,7 @@
+ 	if (IS_ENABLED(CONFIG_64BIT))
+ 		create_kernel_page_table(swapper_pg_dir, false);
+ 
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	kasan_swapper_init();
+ #endif
+ 
+@@ -1567,7 +1576,7 @@
+ 	if (IS_ENABLED(CONFIG_MEMORY_HOTPLUG)) {
+ 		preallocate_pgd_pages_range(VMEMMAP_START, VMEMMAP_END, "vmemmap");
+ 		preallocate_pgd_pages_range(PAGE_OFFSET, PAGE_END, "direct map");
+-		if (IS_ENABLED(CONFIG_KASAN))
++		if (IS_ENABLED(CONFIG_KASAN_GENERIC))
+ 			preallocate_pgd_pages_range(KASAN_SHADOW_START, KASAN_SHADOW_END, "kasan");
+ 	}
+ }
+diff -ruN a/arch/riscv/mm/kasan_hw_tags.c b/arch/riscv/mm/kasan_hw_tags.c
+--- a/arch/riscv/mm/kasan_hw_tags.c	1969-12-31 19:00:00
++++ b/arch/riscv/mm/kasan_hw_tags.c	2026-12-04 23:26:26
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware tag-based KASAN on Zimt with Svatag (riscvalhalla's draft
++ * memory tagging): S-mode's tag table, and the tag hooks mm/kasan calls.
++ *
++ * The firmware turns S-mode tagging on -- menvcfg.MT_MODE for 4-bit tags,
++ * menvcfg.PMM for PMLEN 7 -- and sets riscvalhalla's mtagcfg.STCMA, under
++ * which a pointer tag of 0xF, every native kernel pointer's, matches any
++ * memory tag. Only the linear map is tagged-data memory (_PAGE_MTAG, set
++ * in create_linear_mapping_range()), so only its tags need backing: RAM/32
++ * bytes. Svatag finds S's tags at svitts + (va >> 5), and under Sv39 S's
++ * table spans the tags of the upper half, 8 GiB, which this puts where
++ * generic KASAN's shadow would go (KASAN_SHADOW_START). Regular accesses
++ * to that span fault, so the kernel reads tags through the backing's
++ * linear-map alias instead. Sv39 only.
++ */
++#include <linux/init.h>
++#include <linux/jump_label.h>
++#include <linux/kasan.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/pgtable.h>
++#include <linux/printk.h>
++#include <linux/string.h>
++#include <asm/cpufeature.h>
++#include <asm/csr.h>
++#include <asm/mte-kasan.h>
++#include <asm/tlbflush.h>
++
++bool riscv_kasan_hw_tags __ro_after_init;
++
++/* mm/kasan's (mm/kasan/kasan.h): whether vmalloc'd memory is tagged. */
++DECLARE_STATIC_KEY_TRUE(kasan_flag_vmalloc);
++
++/* The linear map's tagged range, and its tags' linear-map alias. */
++static unsigned long tagged_start __ro_after_init, tagged_end __ro_after_init;
++static unsigned long alias_offset __ro_after_init;
++
++/* The lowest upper-half address under Sv39, whose tag is the span's first. */
++#define UPPER_HALF	(~0UL << 38)
++
++static unsigned long svitts_value(void)
++{
++	return KASAN_SHADOW_START - (UPPER_HALF >> 5);
++}
++
++static unsigned long tag_address(unsigned long va)
++{
++	return svitts_value() + (va >> 5);
++}
++
++/* addtag t, zero, #1: 1 << 60 with tagging on, a plain move with it off. */
++static bool __init s_tagging_on(void)
++{
++	unsigned long t;
++
++	asm volatile(".insn r 0x73, 4, 0x43, %0, x0, x1" : "=r"(t));
++	return t == 1UL << 60;
++}
++
++static void __init map_pmd(unsigned long va, phys_addr_t pa)
++{
++	pgd_t *pgdp = pgd_offset_k(va);
++	p4d_t *p4dp = p4d_offset(pgdp, va);
++	pud_t *pudp = pud_offset(p4dp, va);
++
++	if (pud_none(pudp_get(pudp))) {
++		void *table = memblock_alloc(PAGE_SIZE, PAGE_SIZE);
++
++		if (!table)
++			panic("KASAN hw tags: no page for a page table\n");
++		set_pud(pudp, pfn_pud(PFN_DOWN(__pa(table)), PAGE_TABLE));
++	}
++	set_pmd(pmd_offset(pudp, va), pfn_pmd(PFN_DOWN(pa), PAGE_KERNEL));
++}
++
++void __init kasan_hw_tags_setup(void)
++{
++	unsigned long tstart, tend, va;
++	phys_addr_t table;
++
++	/* Before the boot alternatives: the plain bitmap, not riscv_has_extension_*(). */
++	if (!riscv_isa_extension_available(NULL, ZIMT))
++		return;
++	if (pgtable_l4_enabled || !s_tagging_on()) {
++		pr_info("KASAN hw tags: S-mode tagging is off (the firmware's menvcfg), or not Sv39\n");
++		return;
++	}
++	tagged_start = (unsigned long)__va(memblock_start_of_DRAM());
++	tagged_end = (unsigned long)__va(memblock_end_of_DRAM() - 1) + 1;
++	tstart = ALIGN_DOWN(tag_address(tagged_start), PMD_SIZE);
++	tend = ALIGN(tag_address(tagged_end - 1) + 1, PMD_SIZE);
++	table = memblock_phys_alloc(tend - tstart, PMD_SIZE);
++	if (!table) {
++		pr_warn("KASAN hw tags: no room for the tag table (%lu bytes)\n", tend - tstart);
++		return;
++	}
++	/* Every chunk starts with the native tag, 0xF. */
++	memset(__va(table), 0xff, tend - tstart);
++	for (va = tstart; va < tend; va += PMD_SIZE)
++		map_pmd(va, table + (va - tstart));
++	local_flush_tlb_all();
++	alias_offset = (unsigned long)__va(table) - tstart;
++	csr_write(CSR_SVITTS, svitts_value());
++	riscv_kasan_hw_tags = true;
++	pr_info("KASAN hw tags: S-mode tag table at %lx, %lu KiB, svitts %lx\n",
++		tstart, (tend - tstart) >> 10, svitts_value());
++
++	/*
++	 * Only the linear map is tagged-data memory, so tags on vmalloc'd
++	 * memory would never be checked: leave its pointers native.
++	 */
++	static_branch_disable(&kasan_flag_vmalloc);
++	kasan_init_hw_tags_cpu();
++	kasan_init_hw_tags();
++}
++
++static bool tagged(unsigned long va)
++{
++	return va >= tagged_start && va < tagged_end;
++}
++
++/* Zimt has no instruction that reads a tag; read the table's alias. */
++u8 mte_get_mem_tag(void *addr)
++{
++	unsigned long va = (unsigned long)__tag_reset(addr);
++	u8 byte;
++
++	if (!tagged(va))
++		return 0xFF;
++	byte = *(u8 *)(tag_address(va) + alias_offset);
++	return 0xF0 | ((va >> 4) & 1 ? byte >> 4 : byte & 15);
++}
++
++/*
++ * settag over [addr, addr + size), 16 chunks (256 bytes) at a time where it
++ * can, then zero it through the tagged pointer if asked. Memory outside
++ * the linear map has no tags to set.
++ */
++void mte_set_mem_tag_range(void *addr, size_t size, u8 tag, bool init)
++{
++	u64 start = (u64)__tag_set(addr, tag), p = start, end = start + size;
++
++	if (tagged((unsigned long)__tag_reset(addr))) {
++		for (; end - p >= 256; p += 256)
++			asm volatile(".insn r 0x73, 4, 0x41, x0, %0, x15" : : "r"(p) : "memory");
++		for (; p < end; p += 16)
++			asm volatile(".insn r 0x73, 4, 0x41, x0, %0, x0" : : "r"(p) : "memory");
++	}
++	if (init)
++		memset((void *)start, 0, size);
++}
+diff -ruN a/arch/riscv/mm/ptdump.c b/arch/riscv/mm/ptdump.c
+--- a/arch/riscv/mm/ptdump.c	2026-12-04 23:16:26
++++ b/arch/riscv/mm/ptdump.c	2026-12-04 23:14:48
+@@ -69,7 +69,7 @@
+ 	VMALLOC_START_NR,
+ 	VMALLOC_END_NR,
+ 	PAGE_OFFSET_NR,
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	KASAN_SHADOW_START_NR,
+ 	KASAN_SHADOW_END_NR,
+ #endif
+@@ -92,7 +92,7 @@
+ 	{0, "vmalloc() area"},
+ 	{0, "vmalloc() end"},
+ 	{0, "Linear mapping"},
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	{0, "Kasan shadow start"},
+ 	{0, "Kasan shadow end"},
+ #endif
+@@ -434,7 +434,7 @@
+ 	address_markers[VMALLOC_START_NR].start_address = VMALLOC_START;
+ 	address_markers[VMALLOC_END_NR].start_address = VMALLOC_END;
+ 	address_markers[PAGE_OFFSET_NR].start_address = PAGE_OFFSET;
+-#ifdef CONFIG_KASAN
++#ifdef CONFIG_KASAN_GENERIC
+ 	address_markers[KASAN_SHADOW_START_NR].start_address = KASAN_SHADOW_START;
+ 	address_markers[KASAN_SHADOW_END_NR].start_address = KASAN_SHADOW_END;
+ #endif

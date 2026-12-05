@@ -34,7 +34,7 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RECORD_FLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo
+.PHONY: all check tests clean lint sim sail saildiff dtb boot boot-zimt boot-kasan release pgo
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
@@ -233,6 +233,8 @@ dtb: obj_dir/riscvalhalla.dtb
 # the PGO build (after make pgo) and MACHINE=obj_dir/machine the debug one.
 FW ?= boot/fw_jump.bin
 ZIMT_FW ?= boot/fw_jump-zimt.bin
+KASAN_FW ?= boot/fw_jump-kasan.bin
+KASAN_KERNEL ?= boot/Image-kasan
 KERNEL ?=
 MACHINE_ARGS ?=
 MACHINE ?= obj_dir/release/machine
@@ -242,6 +244,11 @@ boot: $(MACHINE) obj_dir/riscvalhalla.dtb
 # OpenSBI build that opens its CSRs to the kernel (linux/build-opensbi.sh).
 boot-zimt: $(MACHINE) obj_dir/riscvalhalla-zimt.dtb
 	./$(MACHINE) --zimt --dtb obj_dir/riscvalhalla-zimt.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(ZIMT_FW)
+# The kernel's own memory tagged: hardware tag-based KASAN, whose KUnit
+# tests run at boot (KASAN=1 linux/build.sh), on the OpenSBI build that
+# also turns on S-mode tagging (KASAN=1 linux/build-opensbi.sh).
+boot-kasan: $(MACHINE) obj_dir/riscvalhalla-zimt.dtb
+	./$(MACHINE) --zimt --dtb obj_dir/riscvalhalla-zimt.dtb --kernel $(KASAN_KERNEL) $(MACHINE_ARGS) $(KASAN_FW)
 
 clean:
 	rm -rf obj_dir

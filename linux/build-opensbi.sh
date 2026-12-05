@@ -5,6 +5,8 @@
 # and S-mode needs it for the Zimt CSRs.
 #
 #   linux/build-opensbi.sh
+#   KASAN=1 linux/build-opensbi.sh   # boot/fw_jump-kasan.bin, for make boot-kasan:
+#                                    # also S-mode tagging on (linux/opensbi/kasan)
 #
 # Like build.sh, it runs itself in the riscvalhalla-linux-build container on
 # macOS (run build.sh once first to make the image), with its work in the
@@ -27,7 +29,7 @@ if [ "$(uname -s)" = Darwin ]; then
         exit 1
     }
     exec docker run --rm -v riscvalhalla-linux:/work -v "$repo":/repo \
-        -e WORK=/work -e OPENSBI_VERSION -e JOBS -e CROSS_COMPILE \
+        -e WORK=/work -e OPENSBI_VERSION -e JOBS -e KASAN -e CROSS_COMPILE \
         "$image" bash /repo/linux/build-opensbi.sh
 fi
 
@@ -43,11 +45,17 @@ rm -rf "${src:?}"
 echo ">> fetching opensbi-$version"
 curl -fsL "https://github.com/riscv-software-src/opensbi/archive/refs/tags/v$version.tar.gz" \
     | tar -xz -C "$work"
-for p in "$here"/opensbi/*.patch; do
+# KASAN=1 adds linux/opensbi/kasan/*.patch: S-mode tagging on, for
+# boot/Image-kasan, as boot/fw_jump-kasan.bin.
+patches=("$here"/opensbi/*.patch)
+if [ -n "${KASAN:-}" ]; then patches+=("$here"/opensbi/kasan/*.patch); fi
+for p in "${patches[@]}"; do
     echo ">> applying $(basename "$p")"
     patch -s -p1 -d "$src" < "$p"
 done
 echo ">> building fw_jump"
 make -s -C "$src" -j"$jobs" PLATFORM=generic CROSS_COMPILE="$cross" FW_JUMP=y
-cp "$src/build/platform/generic/firmware/fw_jump.bin" "$repo/boot/fw_jump-zimt.bin"
-echo ">> boot/fw_jump-zimt.bin. Boot it with: make boot-zimt"
+name=${KASAN:+kasan}
+name=${name:-zimt}
+cp "$src/build/platform/generic/firmware/fw_jump.bin" "$repo/boot/fw_jump-$name.bin"
+echo ">> boot/fw_jump-$name.bin. Boot it with: make boot-$name"

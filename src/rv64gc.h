@@ -747,9 +747,11 @@ constexpr unsigned SVITTS = 0x5c3;
 constexpr unsigned MENVMTAGEXCLUDE0 = 0x7c0;
 constexpr unsigned MENVMTAGEXCLUDE1 = 0x7c1;
 // Not the draft's: mtagcfg, riscvalhalla's own M-mode control. Its bit 0,
-// STCMA, makes pointer tag 0xF match any memory tag on S-mode's checked
-// accesses -- Arm MTE's TCR_EL1.TCMA1, which Linux's hardware-tag KASAN
-// relies on for its untagged (0xF...) kernel pointers. Reset clears it.
+// STCMA, makes an untagged pointer -- tag bits equal to what masking
+// extends the address with: 0xF for a kernel address under Sv39, 0 under
+// Bare -- match any memory tag on S-mode's checked accesses: Arm MTE's
+// TCR_EL1.TCMA1 and TCMA0, which Linux's hardware-tag KASAN relies on for
+// its native kernel pointers. Reset clears it.
 constexpr unsigned MTAGCFG = 0x7c2;
 constexpr u64 MTAGCFG_STCMA = 1;
 // Debug/Trace Registers

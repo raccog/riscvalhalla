@@ -90,6 +90,14 @@ at the prompt:
     linux/build-opensbi.sh         # boot/fw_jump-zimt.bin
     make boot-zimt KERNEL=boot/Image
 
+The kernel can tag its own memory too, for hardware tag-based KASAN, on a
+firmware build that turns on S-mode tagging. KASAN's KUnit tests run at
+boot and print their results before the prompt:
+
+    KASAN=1 linux/build.sh         # boot/Image-kasan
+    KASAN=1 linux/build-opensbi.sh # boot/fw_jump-kasan.bin
+    make boot-kasan
+
 ## Testing
 
 `make tests` runs both ISA suites through the simulator:

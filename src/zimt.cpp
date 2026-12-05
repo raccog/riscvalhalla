@@ -101,9 +101,11 @@ void Hart::storeTag(u64 vaddr, u8 tag) {
 }
 
 void Hart::compareTags(u64 vaddr, u64 len, u64 tag) {
-    // mtagcfg.STCMA (riscvalhalla's, not the draft's): S-mode's tag 0xF
-    // matches every memory tag.
-    if (tagS && tag == 0xf && (csrs.regs[MTAGCFG] & MTAGCFG_STCMA)) return;
+    // mtagcfg.STCMA (riscvalhalla's, not the draft's): an S-mode pointer
+    // whose tag bits are what masking extends the address with -- 0xF for
+    // a kernel address under Sv39, 0 for any under Bare -- is untagged, and
+    // matches every memory tag, as under Arm's TCMA0 and TCMA1.
+    if (tagS && tag == (vaddr >> 60) && (csrs.regs[MTAGCFG] & MTAGCFG_STCMA)) return;
     for (u64 chunk = vaddr & ~15ull; chunk - vaddr < len || chunk < vaddr; chunk += 16)
         if (loadTag(chunk) != tag) {
             ++tagStats.mismatches;

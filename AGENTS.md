@@ -30,6 +30,9 @@ make pmm-tests             # pointer masking: unit tests and the bare-metal Smnp
 make cosim-pmm-tests       # the bare-metal test against Spike
 linux/build-opensbi.sh     # boot/fw_jump-zimt.bin: OpenSBI with mstateen0.C (Zimt)
 make boot-zimt KERNEL=boot/Image  # --zimt, its device tree and that firmware; `mtag` at the prompt
+KASAN=1 linux/build.sh     # boot/Image-kasan: hardware tag-based KASAN, its KUnit tests at boot
+KASAN=1 linux/build-opensbi.sh    # boot/fw_jump-kasan.bin: also S-mode tagging on
+make boot-kasan            # those two, --zimt; the KUnit results print before the prompt
 ```
 
 Both `tests` and `cosim-tests` run the full ISA suite last: it exits non-zero
@@ -385,7 +388,9 @@ An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
   Ryan moved it from 6.8.12 on 2026-12-05 for user pointer masking, new in
   6.13), with `linux/patches/*.patch` applied in order: the tree keeps a
   copy of what it was given and swaps a changed set in by reverting the
-  old. Tested with Ubuntu 24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
+  old, last patch first (they touch the same files). `KASAN=1` builds in
+  its own directory (`build-kasan` in the volume) with `linux/kasan.config`
+  added, to `boot/Image-kasan`. Tested with Ubuntu 24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
   20-40M steps, and `poweroff` ends the run with status 0. With F, D and
   `CONFIG_FPU`, a full lp64d userland (BusyBox on a distribution libc) can
   run; what is missing is only a way to get one into the initramfs.
@@ -737,9 +742,12 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
 - The draft has no match-all tag, and Linux's hardware tag-based KASAN
   needs one (a native kernel pointer, its top bits all ones, carries tag
   0xF). `mtagcfg` (0x7c2, custom M-mode, riscvalhalla's alone) bit 0
-  STCMA makes S-mode's pointer tag 0xF match every memory tag, as Arm's
-  TCMA1; it is off at reset and checked first in `compareTags`, so
-  dropping it is one line there and the CSR.
+  STCMA makes an untagged S-mode pointer match every memory tag, as Arm's
+  TCMA1 and TCMA0: one whose tag bits are what masking extends the
+  address with, 0xF for a kernel address under Sv39 and 0 under Bare
+  (where the kernel starts, and where every access is checked). It is off
+  at reset and checked first in `compareTags`, so dropping it is one line
+  there and the CSR.
 - A pointer's tag is bits 63:60. Each 16-byte chunk has a 4-bit tag in
   U-mode's virtually indexed tag table, two to a byte (the even chunk in
   the low nibble), at `svittu + (va >> 5)`, read through U-mode's own
@@ -791,7 +799,9 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
   `Hart::tagStats` (checked accesses, tag loads and stores, mismatches).
 - Cosim: Spike has no Zimt, so `resyncable()` takes the four MOPs, a
   tag-check fault (whose access Spike makes; a store it made is undone
-  from the hart's memory), and CSR instructions naming Zimt's CSRs; a
+  from the hart's memory, read as the trapping step's privilege
+  translated it, since stock OpenSBI does not delegate cause 18 and the
+  hart is in M by then), and CSR instructions naming Zimt's CSRs; a
   settag's table bytes are copied into Spike. A U-mode load or store
   page or access fault whose tval is in the tag table (the tag of an
   access Spike makes without one; Linux fills the table's pages in that
@@ -833,6 +843,37 @@ four of those, and later S-mode for the kernel's own memory (with Smnpm).
   wrong-tag faults with their si_code and si_addr, a tagged buffer passed
   to write(), tags across fork, plain memory unchecked until
   mprotect(PROT_MTE), use after free, and a 3000-allocation churn.
+- The kernel's own memory (`linux/patches/0002-riscv-zimt-kasan-hw-tags.patch`,
+  `CONFIG_KASAN_HW_TAGS`, `KASAN=1 linux/build.sh`): hardware tag-based
+  KASAN, arm64 MTE's port redone for Zimt. A kernel pointer's tag is bits
+  63:60 and KASAN's tag byte 0xF0 | it, so native pointers carry 0xFF
+  (`__tag_set`/`__tag_reset`/`__tag_get` in page.h; `__pa`,
+  `virt_addr_valid` and `page_to_virt` know tags). S-mode tagging is the
+  firmware's to turn on (menvcfg is M's): `linux/opensbi/kasan/*.patch`,
+  built by `KASAN=1 linux/build-opensbi.sh`, probes MT_MODE and sets it
+  with PMM = PMLEN 7, mtagcfg.STCMA and menvmtagexclude0 = 0xC000 (KASAN
+  reserves 0xE and 0xF; `mte_get_random_tag` retries past them anyway).
+  The linear map is the only tagged-data memory (MTAG in
+  `create_linear_mapping_range`, from the start, harmless with tagging
+  off: native pointers match all). `arch/riscv/mm/kasan_hw_tags.c` probes
+  S-mode tagging with addtag, backs the linear map's tags (RAM/32,
+  4 MiB at 128 MiB) and maps them with 2 MiB pages where generic KASAN's
+  shadow would be (S's 8 GiB span starts at KASAN_SHADOW_START), sets
+  svitts, and reads tags back through the backing's linear-map alias,
+  since Svatag faults regular accesses to the span and Zimt has no
+  load-tag instruction. Sv39 only. vmalloc tagging is turned off
+  (vmalloc pages are not MTAG, so it would check nothing), though 6.18
+  needs `CONFIG_KASAN_VMALLOC` to build HW_TAGS at all; slabs align to
+  16 (`ARCH_SLAB_MINALIGN`). A tag mismatch in the kernel is a
+  `kasan_report`, then, since S can't turn its own checks off as arm64
+  does, the faulting access is emulated through the untagged pointer
+  (integer loads, stores, AMOs, checktag) or else its base register made
+  native (LR, whose reservation cannot survive the trap, FP, vector).
+  `make boot-kasan` runs KASAN's KUnit suite at boot: 59 pass, 16 skip
+  (generic-mode, stack, Clang or SLUB_RCU_DEBUG tests) and kasan_atomics
+  fails, because after its first cmpxchg (an LR/SC loop) the pointer's
+  register is native and the later atomics go unchecked. The same, to the
+  prompt, in lockstep with Spike: 0 mismatches (about 45 minutes).
 
 Zcb leans on three other extensions -- C.MUL is MUL (M or Zmmul), C.SEXT.B,
 C.SEXT.H and C.ZEXT.H are Zbb's, and C.ZEXT.W is Zba's ADD.UW -- which is why

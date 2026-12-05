@@ -553,7 +553,10 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
                 // A tag fault's pointer is tagged: its address is the
                 // bits below PMLEN 7's.
                 const u64 at = isTagFault(c) || tableFault ? untag(vaddr) : vaddr;
-                if (len <= 8 && dut.readMemory(at, bytes, len, paddr))
+                // As the trapping step's privilege translated it: the
+                // trap may have gone to M (a firmware that does not
+                // delegate it).
+                if (len <= 8 && dut.readMemory(at, bytes, len, paddr, c.priv))
                     ref.writeMemory(paddr, bytes, len);
             }
         }

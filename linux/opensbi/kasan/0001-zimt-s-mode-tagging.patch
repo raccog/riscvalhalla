@@ -1,0 +1,34 @@
+Turn on Zimt memory tagging for S-mode, for Linux's hardware tag-based
+KASAN (linux/patches/0002-*), where the hart implements it.
+
+menvcfg.MT_MODE = 0b10 (4-bit tags) with menvcfg.PMM = PMLEN 7 turns it
+on; riscvalhalla's custom mtagcfg.STCMA (0x7c2, bit 0) makes the native
+kernel pointers' tag, 0xF, match every memory tag, which KASAN needs;
+menvmtagexclude0 (0x7c0) keeps gentag off 0xE and 0xF, which KASAN
+reserves. MT_MODE is WARL and reads back 0 without Zimt (machine
+--zimt), so this probes it first and writes the custom CSRs only then.
+
+--- a/lib/sbi/sbi_hart.c
++++ b/lib/sbi/sbi_hart.c
+@@ -154,6 +154,21 @@
+ 		csr_write(CSR_MENVCFGH, menvcfg_val >> 32);
+ #endif
+ 
++#if __riscv_xlen > 32
++		/* Zimt for S-mode: MT_MODE (35:34) 0b10, PMM (33:32) PMLEN 7. */
++		csr_set(CSR_MENVCFG, 2UL << 34);
++		if (((csr_read(CSR_MENVCFG) >> 34) & 3) == 2) {
++			csr_set(CSR_MENVCFG, 2UL << 32);
++			if (((csr_read(CSR_MENVCFG) >> 32) & 3) == 2) {
++				csr_write(0x7c0, 0xc000);	/* menvmtagexclude0 */
++				csr_write(0x7c2, 1);		/* mtagcfg.STCMA */
++			} else {
++				csr_clear(CSR_MENVCFG, 3UL << 32);
++				csr_clear(CSR_MENVCFG, 3UL << 34);
++			}
++		}
++#endif
++
+ 		/* Enable S-mode access to seed CSR */
+ 		if (sbi_hart_has_extension(scratch, SBI_HART_EXT_ZKR)) {
+ 			csr_set(CSR_MSECCFG, MSECCFG_SSEED);

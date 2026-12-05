@@ -5,6 +5,9 @@
 #   linux/build.sh                          # fetch linux-$LINUX_VERSION from kernel.org
 #   KERNEL_SRC=~/src/linux linux/build.sh   # or build a tree you already have
 #   DEBUG_INFO=1 linux/build.sh             # DWARF in vmlinux, for gdb
+#   KASAN=1 linux/build.sh                  # hardware tag-based KASAN on Zimt,
+#                                           # with its KUnit tests run at boot:
+#                                           # boot/Image-kasan (make boot-kasan)
 #   make boot KERNEL=boot/Image
 #
 # It also leaves the kernel's ELF beside the Image, as boot/vmlinux, for a
@@ -55,7 +58,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         ca-certificates python3 rsync patch && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     exec docker run --rm -v riscvalhalla-linux:/work -v "$repo":/repo \
-        -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e CROSS_COMPILE \
+        -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e KASAN -e CROSS_COMPILE \
         "$image" bash /repo/linux/build.sh
 fi
 
@@ -81,21 +84,25 @@ fi
 src=$(cd "$src" && pwd)
 
 # linux/patches/*.patch, applied in order (Zimt memory tagging). The tree
-# remembers what it was given, and a changed set is swapped in by
-# reverting the old one first, so editing a patch needs no fresh tree.
-patches=$(cat "$here"/patches/*.patch 2> /dev/null || true)
-stamp=$src/.riscvalhalla-patches
-if [ "$patches" != "$(cat "$stamp" 2> /dev/null || true)" ]; then
-    if [ -s "$stamp" ]; then
+# keeps a copy of what it was given, and a changed set is swapped in by
+# reverting the old one first, last patch first (they touch the same
+# files), so editing a patch needs no fresh tree.
+applied=$src/.riscvalhalla-patches.d
+if ! diff -rq "$here/patches" "$applied" > /dev/null 2>&1; then
+    if [ -d "$applied" ]; then
         echo ">> reverting the previous patches"
-        patch -s -R -p1 -d "$src" < "$stamp"
+        for p in $(ls -r "$applied"/*.patch 2> /dev/null); do
+            patch -s -R -p1 -d "$src" < "$p"
+        done
     fi
-    rm -f "$stamp"
-    if [ -n "$patches" ]; then
-        echo ">> applying linux/patches"
-        printf '%s\n' "$patches" | patch -s -p1 -d "$src"
-        printf '%s\n' "$patches" > "$stamp"
-    fi
+    rm -rf "${applied:?}"
+    mkdir -p "$applied"
+    for p in "$here"/patches/*.patch; do
+        [ -e "$p" ] || continue
+        echo ">> applying linux/patches/$(basename "$p")"
+        patch -s -p1 -d "$src" < "$p"
+        cp "$p" "$applied/"
+    done
 fi
 
 # gen_init_cpio's file list, with absolute paths so the build directory does
@@ -111,27 +118,34 @@ EOF
 # The configuration: allnoconfig plus linux/riscvalhalla.config, then the
 # initramfs path, which has to be absolute and so is set here.
 echo ">> configuring"
+# A KASAN kernel builds in its own directory, so switching costs nothing.
+build=$work/build${KASAN:+-kasan}
+suffix=${KASAN:+-kasan}
 kmake() {
-    make -C "$src" O="$work/build" ARCH=riscv CROSS_COMPILE="$cross" "$@"
+    make -C "$src" O="$build" ARCH=riscv CROSS_COMPILE="$cross" "$@"
 }
-mkdir -p "$work/build"
+mkdir -p "$build"
 allconfig=$here/riscvalhalla.config
-if [ -n "${DEBUG_INFO:-}" ]; then
-    # DWARF goes only into vmlinux: the Image is stripped either way.
-    allconfig=$work/riscvalhalla-debug.config
+if [ -n "${DEBUG_INFO:-}" ] || [ -n "${KASAN:-}" ]; then
+    allconfig=$work/riscvalhalla$suffix-extra.config
     { cat "$here/riscvalhalla.config"
-      echo "CONFIG_DEBUG_KERNEL=y"
-      echo "CONFIG_DEBUG_INFO_DWARF5=y"; } > "$allconfig"
+      # DWARF goes only into vmlinux: the Image is stripped either way.
+      if [ -n "${DEBUG_INFO:-}" ]; then
+          echo "CONFIG_DEBUG_KERNEL=y"
+          echo "CONFIG_DEBUG_INFO_DWARF5=y"
+      fi
+      if [ -n "${KASAN:-}" ]; then cat "$here/kasan.config"; fi; } > "$allconfig"
 fi
 kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
-"$src/scripts/config" --file "$work/build/.config" \
+"$src/scripts/config" --file "$build/.config" \
     --set-str INITRAMFS_SOURCE "$work/initramfs.list"
 kmake -s olddefconfig
 required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
           "CONFIG_BLK_DEV_INITRD=y" "CONFIG_RISCV_ISA_SUPM=y" "CONFIG_RISCV_ISA_ZIMT=y")
 if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
+if [ -n "${KASAN:-}" ]; then required+=("CONFIG_KASAN_HW_TAGS=y" "CONFIG_KASAN_KUNIT_TEST=y"); fi
 for option in "${required[@]}"; do
-    grep -qx "$option" "$work/build/.config" || {
+    grep -qx "$option" "$build/.config" || {
         echo "build.sh: $option did not survive configuration" >&2
         exit 1
     }
@@ -155,7 +169,7 @@ kmake -s headers_install INSTALL_HDR_PATH="$work/uapi"
 echo ">> building the kernel"
 kmake -j"$jobs" Image
 
-image=$work/build/arch/riscv/boot/Image
+image=$build/arch/riscv/boot/Image
 size=$(wc -c < "$image")
 # OpenSBI's fw_jump copies the device tree to 0x82200000 before entering the
 # kernel at 0x80200000, so a larger Image would be overwritten by it.
@@ -163,6 +177,10 @@ if [ "$size" -ge $((0x2000000)) ]; then
     echo "build.sh: Image is $size bytes; it must stay under 32 MiB" >&2
     exit 1
 fi
-cp "$image" "$repo/boot/Image"
-cp "$work/build/vmlinux" "$repo/boot/vmlinux"
-echo ">> boot/Image ($size bytes) and boot/vmlinux. Boot it with: make boot KERNEL=boot/Image"
+cp "$image" "$repo/boot/Image$suffix"
+cp "$build/vmlinux" "$repo/boot/vmlinux$suffix"
+if [ -n "${KASAN:-}" ]; then
+    echo ">> boot/Image-kasan ($size bytes) and boot/vmlinux-kasan. Boot it with: make boot-kasan"
+else
+    echo ">> boot/Image ($size bytes) and boot/vmlinux. Boot it with: make boot KERNEL=boot/Image"
+fi

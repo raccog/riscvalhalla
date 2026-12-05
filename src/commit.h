@@ -115,10 +115,12 @@ struct ArchState {
     // As an M-mode read returns it, or nullopt for a CSR the hart lacks.
     virtual std::optional<u64> csr(unsigned addr) = 0;
     virtual std::vector<u16> csrs() = 0;    // every CSR the hart has
-    // RAM at a virtual address as the current mode translates it, with no
-    // side effects; false where that is not RAM. Returns the physical
-    // address in `paddr`.
-    virtual bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) = 0;
+    // RAM at a virtual address as the current mode translates it (or
+    // privilege `as`, for an access made before a trap changed the mode),
+    // with no side effects; false where that is not RAM. Returns the
+    // physical address in `paddr`.
+    virtual bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr,
+                            std::optional<u64> as = std::nullopt) = 0;
 };
 
 struct HartState : ArchState {
@@ -133,11 +135,15 @@ struct HartState : ArchState {
         std::memcpy(out, hart.vregs + reg * VLEN_BYTES, VLEN_BYTES);
     }
     std::optional<u64> csr(unsigned addr) override { return hart.csrs.debugRead(addr); }
-    bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) override {
+    bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr,
+                    std::optional<u64> as = std::nullopt) override {
+        const u64 priv = hart.csrs.privilege;
+        if (as) hart.csrs.privilege = *as;
         const auto p = hart.debugTranslate(vaddr);
-        if (!p) return false;
-        paddr = *p;
-        return hart.debugRead(vaddr, out, len);
+        const bool ok = p && hart.debugRead(vaddr, out, len);
+        hart.csrs.privilege = priv;
+        if (ok) paddr = *p;
+        return ok;
     }
     std::vector<u16> csrs() override {
         std::vector<u16> out;
