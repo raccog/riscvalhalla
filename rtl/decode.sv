@@ -1,7 +1,7 @@
 // Combinational decoder: one 32-bit instruction in, a decoded_t out. It
-// claims RV64I, Zicsr, Zifencei and the M-mode SYSTEM instructions (MRET,
-// WFI); anything else is `legal == 0`, which the core turns into an
-// illegal-instruction trap. Spike, the lockstep reference, is configured
+// claims RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei and the M-mode
+// SYSTEM instructions (MRET, WFI); anything else is `legal == 0`, which the
+// core turns into an illegal-instruction trap. Spike, the lockstep reference, is configured
 // with the same set, so an encoding this calls legal and Spike does not (or
 // the other way round) shows up as a divergence.
 
@@ -89,39 +89,119 @@ module decode
                 OP_IMM: begin
                     d.use_imm = 1'b1;
                     d.imm     = imm_i;
-                    // Shifts by up to 63: shamt is insn[25:20], and the
-                    // bits above it (31:26) pick SRAI or must be zero.
+                    d.legal   = 1'b1;
+                    // Shifts and the Zbs bit operations take a 6-bit amount
+                    // in insn[25:20], under a 6-bit selector in insn[31:26];
+                    // Zbb's unary operations use all of insn[31:20].
                     case (funct3)
-                        3'b001:  d.legal = insn[31:26] == 6'b000000;
-                        3'b101:  d.legal = insn[31:26] == 6'b000000 || insn[31:26] == 6'b010000;
-                        default: d.legal = 1'b1;
+                        3'b001: casez (insn[31:20])
+                            12'b000000??????: d.alu_op = ALU_SLL;
+                            12'b001010??????: d.alu_op = ALU_BSET;
+                            12'b010010??????: d.alu_op = ALU_BCLR;
+                            12'b011010??????: d.alu_op = ALU_BINV;
+                            12'h600:          d.alu_op = ALU_CLZ;
+                            12'h601:          d.alu_op = ALU_CTZ;
+                            12'h602:          d.alu_op = ALU_CPOP;
+                            12'h604:          d.alu_op = ALU_SEXTB;
+                            12'h605:          d.alu_op = ALU_SEXTH;
+                            default:          d.legal  = 1'b0;
+                        endcase
+                        3'b101: casez (insn[31:20])
+                            12'b000000??????: d.alu_op = ALU_SRL;
+                            12'b010000??????: d.alu_op = ALU_SRA;
+                            12'b010010??????: d.alu_op = ALU_BEXT;
+                            12'b011000??????: d.alu_op = ALU_ROR;
+                            12'h287:          d.alu_op = ALU_ORCB;
+                            12'h6b8:          d.alu_op = ALU_REV8;
+                            default:          d.legal  = 1'b0;
+                        endcase
+                        default: d.alu_op = alu_from_funct3(funct3, 1'b0);
                     endcase
-                    d.alu_op = alu_from_funct3(funct3, funct3 == 3'b101 && insn[30]);
                 end
                 OP_IMM_32: begin
                     d.use_imm = 1'b1;
                     d.word    = 1'b1;
                     d.imm     = imm_i;
+                    d.legal   = 1'b1;
                     case (funct3)
-                        3'b000:  d.legal = 1'b1;
-                        3'b001:  d.legal = funct7 == 7'b0000000;
-                        3'b101:  d.legal = funct7 == 7'b0000000 || funct7 == 7'b0100000;
+                        3'b000: d.alu_op = ALU_ADD;
+                        3'b001: casez (insn[31:20])
+                            12'b0000000?????: d.alu_op = ALU_SLL;
+                            // SLLI.UW: a 64-bit result, so not a W form.
+                            12'b000010??????: begin d.alu_op = ALU_SLL; d.word = 1'b0; d.uw = 1'b1; end
+                            12'h600:          d.alu_op = ALU_CLZ;
+                            12'h601:          d.alu_op = ALU_CTZ;
+                            12'h602:          d.alu_op = ALU_CPOP;
+                            default:          d.legal  = 1'b0;
+                        endcase
+                        3'b101: case (funct7)
+                            7'b0000000: d.alu_op = ALU_SRL;
+                            7'b0100000: d.alu_op = ALU_SRA;
+                            7'b0110000: d.alu_op = ALU_ROR;
+                            default:    d.legal  = 1'b0;
+                        endcase
                         default: d.legal = 1'b0;
                     endcase
-                    d.alu_op = alu_from_funct3(funct3, funct3 == 3'b101 && insn[30]);
                 end
                 OP_OP: begin
-                    // funct7 0100000 is only SUB and SRA; 0000001 (M) is not here yet.
-                    d.legal  = funct7 == 7'b0000000
-                            || (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101));
-                    d.alu_op = alu_from_funct3(funct3, insn[30]);
+                    d.legal = 1'b1;
+                    if (funct7 == 7'b0000000) begin
+                        d.alu_op = alu_from_funct3(funct3, 1'b0);
+                    end else if (funct7 == 7'b0000001) begin
+                        d.kind = K_MULDIV;
+                    end else begin
+                        case ({funct7, funct3})
+                            {7'b0100000, 3'b000}: d.alu_op = ALU_SUB;
+                            {7'b0100000, 3'b101}: d.alu_op = ALU_SRA;
+                            {7'b0100000, 3'b111}: d.alu_op = ALU_ANDN;
+                            {7'b0100000, 3'b110}: d.alu_op = ALU_ORN;
+                            {7'b0100000, 3'b100}: d.alu_op = ALU_XNOR;
+                            {7'b0010000, 3'b010}: d.alu_op = ALU_SH1ADD;
+                            {7'b0010000, 3'b100}: d.alu_op = ALU_SH2ADD;
+                            {7'b0010000, 3'b110}: d.alu_op = ALU_SH3ADD;
+                            {7'b0000101, 3'b100}: d.alu_op = ALU_MIN;
+                            {7'b0000101, 3'b101}: d.alu_op = ALU_MINU;
+                            {7'b0000101, 3'b110}: d.alu_op = ALU_MAX;
+                            {7'b0000101, 3'b111}: d.alu_op = ALU_MAXU;
+                            {7'b0110000, 3'b001}: d.alu_op = ALU_ROL;
+                            {7'b0110000, 3'b101}: d.alu_op = ALU_ROR;
+                            {7'b0100100, 3'b001}: d.alu_op = ALU_BCLR;
+                            {7'b0100100, 3'b101}: d.alu_op = ALU_BEXT;
+                            {7'b0110100, 3'b001}: d.alu_op = ALU_BINV;
+                            {7'b0010100, 3'b001}: d.alu_op = ALU_BSET;
+                            {7'b0000111, 3'b101}: d.alu_op = ALU_CZEQZ;
+                            {7'b0000111, 3'b111}: d.alu_op = ALU_CZNEZ;
+                            default:              d.legal  = 1'b0;
+                        endcase
+                    end
                 end
                 OP_OP_32: begin
-                    d.word   = 1'b1;
-                    d.legal  = (funct7 == 7'b0000000
-                                && (funct3 == 3'b000 || funct3 == 3'b001 || funct3 == 3'b101))
-                            || (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101));
-                    d.alu_op = alu_from_funct3(funct3, insn[30]);
+                    d.word  = 1'b1;
+                    d.legal = 1'b1;
+                    case ({funct7, funct3})
+                        {7'b0000000, 3'b000}: d.alu_op = ALU_ADD;
+                        {7'b0000000, 3'b001}: d.alu_op = ALU_SLL;
+                        {7'b0000000, 3'b101}: d.alu_op = ALU_SRL;
+                        {7'b0100000, 3'b000}: d.alu_op = ALU_SUB;
+                        {7'b0100000, 3'b101}: d.alu_op = ALU_SRA;
+                        {7'b0110000, 3'b001}: d.alu_op = ALU_ROL;
+                        {7'b0110000, 3'b101}: d.alu_op = ALU_ROR;
+                        // MULW, DIVW, DIVUW, REMW, REMUW
+                        {7'b0000001, 3'b000}, {7'b0000001, 3'b100}, {7'b0000001, 3'b101},
+                        {7'b0000001, 3'b110}, {7'b0000001, 3'b111}:
+                            d.kind = K_MULDIV;
+                        // Zba's .UW forms and ZEXT.H give a 64-bit result.
+                        {7'b0000100, 3'b000}: begin d.alu_op = ALU_ADD;    d.word = 1'b0; d.uw = 1'b1; end
+                        {7'b0010000, 3'b010}: begin d.alu_op = ALU_SH1ADD; d.word = 1'b0; d.uw = 1'b1; end
+                        {7'b0010000, 3'b100}: begin d.alu_op = ALU_SH2ADD; d.word = 1'b0; d.uw = 1'b1; end
+                        {7'b0010000, 3'b110}: begin d.alu_op = ALU_SH3ADD; d.word = 1'b0; d.uw = 1'b1; end
+                        {7'b0000100, 3'b100}: begin
+                            d.alu_op = ALU_ZEXTH;
+                            d.word   = 1'b0;
+                            d.legal  = insn[24:20] == 5'd0;
+                        end
+                        default: d.legal = 1'b0;
+                    endcase
                 end
                 OP_MISC_MEM: begin
                     // FENCE (funct3 0) and FENCE.I (1); their other fields

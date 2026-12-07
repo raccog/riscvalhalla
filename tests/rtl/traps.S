@@ -20,10 +20,10 @@ _start:
     la    t0, handler
     csrw  mtvec, t0
 
-    # Illegal instructions: all zeros (a 16-bit encoding, without C), M's
-    # MUL (not here yet), all ones, an unknown SYSTEM word, and SRET (no S).
+    # Illegal instructions: all zeros (a 16-bit encoding, without C), an
+    # undefined OP encoding, all ones, an unknown SYSTEM word, and SRET (no S).
     .word 0x00000000
-    .word 0x02000033
+    .word 0x06000033            # OP, funct7 0000011: nothing here defines it
     .word 0xffffffff
     .word 0x00200073
     .word 0x10200073

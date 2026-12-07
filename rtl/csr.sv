@@ -62,7 +62,9 @@ module csr
 
     localparam logic [63:0] MISA = (64'd2 << 62)   // MXL = 64
                                  | (64'd1 << 20)   // U
-                                 | (64'd1 << 8);   // I
+                                 | (64'd1 << 12)   // M
+                                 | (64'd1 << 8)    // I
+                                 | (64'd1 << 1);   // B: Zba, Zbb and Zbs
 
     function automatic logic [63:0] mstatus_value(logic mie_, logic mpie_, logic [1:0] mpp_,
                                                   logic mprv_, logic tw_);

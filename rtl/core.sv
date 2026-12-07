@@ -1,7 +1,7 @@
-// The hart: RV64I, Zicsr and Zifencei, with M and U modes, on a multicycle
-// datapath (see the state machine below). Its parts are rtl/decode.sv,
-// rtl/alu.sv, rtl/regfile.sv and rtl/csr.sv, with the shared encodings in
-// rtl/core_pkg.sv.
+// The hart: RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei, with M
+// and U modes, on a multicycle datapath (see the state machine below). Its
+// parts are rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and
+// rtl/csr.sv, with the shared encodings in rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -156,6 +156,8 @@ module core
     //               retires (or traps) at the end of this cycle
     //   MEM         request the load or store
     //   MEM_WAIT    wait for it; it retires (or faults) when the response comes
+    //   MULDIV      wait for the multiplier/divider (65 cycles, always), then
+    //               retire with its result
     //   WFI         after a WFI retires, wait for an enabled interrupt before
     //               fetching on, as Spike and the interpreter do (nothing
     //               raises one yet, so a WFI with none pending waits forever)
@@ -165,7 +167,9 @@ module core
     // high in the cycle after (the next FETCH) with the state already
     // committed, as the testbench's contract asks.
     // ------------------------------------------------------------------
-    typedef enum logic [2:0] { S_FETCH, S_FETCH_WAIT, S_EXEC, S_MEM, S_MEM_WAIT, S_WFI } state_t;
+    typedef enum logic [2:0] {
+        S_FETCH, S_FETCH_WAIT, S_EXEC, S_MEM, S_MEM_WAIT, S_MULDIV, S_WFI
+    } state_t;
     state_t state;
 
     logic [63:0] pc;
@@ -188,7 +192,17 @@ module core
     );
 
     logic [63:0] alu_y;
-    alu u_alu (.op(d.alu_op), .word(d.word), .a(rs1v), .b(d.use_imm ? d.imm : rs2v), .y(alu_y));
+    alu u_alu (
+        .op(d.alu_op), .word(d.word), .uw(d.uw), .a(rs1v), .b(d.use_imm ? d.imm : rs2v), .y(alu_y)
+    );
+
+    // M: started from EXEC, which then waits in S_MULDIV for `md_done`.
+    logic        md_start, md_done;
+    logic [63:0] md_result;
+    muldiv u_muldiv (
+        .clk, .rst, .start(md_start), .op(md_op_t'(d.funct3)), .word(d.word),
+        .a(rs1v), .b(rs2v), .done(md_done), .result(md_result)
+    );
 
     // CSR file and privilege.
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, mtvec_base, mepc;
@@ -302,6 +316,7 @@ module core
     logic        retire;
     logic [63:0] next_pc;
     logic        is_mem;
+    assign md_start = state == S_EXEC && !exc && d.kind == K_MULDIV;
     always_comb begin
         retire     = 1'b0;
         trap       = 1'b0;
@@ -326,7 +341,7 @@ module core
                 if (exc) begin
                     retire = 1'b1;
                     trap   = 1'b1;
-                end else if (!is_mem) begin
+                end else if (!is_mem && d.kind != K_MULDIV) begin
                     retire = 1'b1;
                     if (jumps) next_pc = target;
                     case (d.kind)
@@ -339,6 +354,12 @@ module core
                         K_MRET:  begin mret = 1'b1; next_pc = mepc; end
                         default: ;  // BRANCH, FENCE, WFI (which waits in S_WFI)
                     endcase
+                end
+            S_MULDIV:
+                if (md_done) begin
+                    retire   = 1'b1;
+                    rf_we    = 1'b1;
+                    rf_wdata = md_result;
                 end
             S_MEM_WAIT:
                 if (dmem_rsp_valid) begin
@@ -389,6 +410,8 @@ module core
                     mem_addr  <= rs1v + d.imm;
                     mem_wdata <= rs2v & size_mask;
                     state     <= S_MEM;
+                end else if (!exc && d.kind == K_MULDIV) begin
+                    state <= S_MULDIV;
                 end else if (!exc && d.kind == K_WFI && !wake) begin
                     state <= S_WFI;
                 end else begin
@@ -397,6 +420,7 @@ module core
                 S_WFI: if (wake) state <= S_FETCH;
                 S_MEM: if (dmem_req_ready) state <= S_MEM_WAIT;
                 S_MEM_WAIT: if (dmem_rsp_valid) state <= S_FETCH;
+                S_MULDIV: if (md_done) state <= S_FETCH;
                 default: state <= S_FETCH;
             endcase
 

@@ -48,12 +48,33 @@ package core_pkg;
     localparam logic [11:0] CSR_MHARTID    = 12'hF14;
     localparam logic [11:0] CSR_MCONFIGPTR = 12'hF15;
 
-    // What the ALU computes. The W forms (ADDW and friends) are the same
-    // operations with a 32-bit result sign-extended, selected by `word`.
-    typedef enum logic [3:0] {
+    // What the ALU computes: RV64I's operations, then Zbb's, Zba's, Zbs's
+    // and Zicond's. The W forms (ADDW, CLZW, RORW and the rest) are the same
+    // operations on the low word with the 32-bit result sign-extended,
+    // selected by `word`; the .UW forms of Zba zero-extend rs1's low word
+    // first, selected by `uw`.
+    typedef enum logic [5:0] {
         ALU_ADD, ALU_SUB, ALU_SLL, ALU_SLT, ALU_SLTU,
-        ALU_XOR, ALU_SRL, ALU_SRA, ALU_OR, ALU_AND
+        ALU_XOR, ALU_SRL, ALU_SRA, ALU_OR, ALU_AND,
+        // Zbb
+        ALU_ANDN, ALU_ORN, ALU_XNOR,
+        ALU_CLZ, ALU_CTZ, ALU_CPOP,
+        ALU_MAX, ALU_MAXU, ALU_MIN, ALU_MINU,
+        ALU_SEXTB, ALU_SEXTH, ALU_ZEXTH,
+        ALU_ROL, ALU_ROR, ALU_ORCB, ALU_REV8,
+        // Zba: rs1 shifted left by 1, 2 or 3, plus rs2
+        ALU_SH1ADD, ALU_SH2ADD, ALU_SH3ADD,
+        // Zbs: on the bit of rs1 that rs2 (or the immediate) names
+        ALU_BCLR, ALU_BEXT, ALU_BINV, ALU_BSET,
+        // Zicond: rs1, or zero when rs2 is (EQZ) or is not (NEZ) zero
+        ALU_CZEQZ, ALU_CZNEZ
     } alu_op_t;
+
+    // The M extension's operations, in funct3 order: the multiplier and
+    // divider take funct3 as it stands.
+    typedef enum logic [2:0] {
+        MD_MUL, MD_MULH, MD_MULHSU, MD_MULHU, MD_DIV, MD_DIVU, MD_REM, MD_REMU
+    } md_op_t;
 
     // What an instruction does, beyond its ALU operation.
     typedef enum logic [3:0] {
@@ -70,16 +91,18 @@ package core_pkg;
         K_ECALL,
         K_EBREAK,
         K_MRET,
-        K_WFI       // a NOP until there are interrupts to wait for
+        K_WFI,      // retires, then waits for an enabled interrupt
+        K_MULDIV    // M: in the multicycle unit, rd = its result
     } kind_t;
 
     typedef enum logic [1:0] { CSR_RW, CSR_RS, CSR_RC } csr_op_t;
 
     typedef struct packed {
-        logic        legal;     // a defined RV64I/Zicsr/Zifencei encoding
+        logic        legal;     // a defined encoding of an extension the core has
         kind_t       kind;
         alu_op_t     alu_op;
         logic        word;      // a W instruction: 32-bit result, sign-extended
+        logic        uw;        // Zba's .UW: rs1's low word, zero-extended
         logic        use_imm;   // the ALU's second operand is imm, not rs2
         logic [4:0]  rd;
         logic [4:0]  rs1;

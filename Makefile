@@ -220,7 +220,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 # extensions land, until it reaches the hart's full ISA.
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
-RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/regfile.sv rtl/csr.sv rtl/core.sv
+RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/regfile.sv rtl/csr.sv rtl/core.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 VLINT_FLAGS := -Wall -Irtl
 VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
@@ -231,7 +231,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64i_zicsr_zifencei_zicclsm
+RTL_COSIM_ISA ?= rv64imb_zicond_zicsr_zifencei_zicclsm
 RTL_COSIM_PRIV ?= MU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -246,7 +246,10 @@ RTL_LIBS :=
 RTL_COSIM :=
 endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
-RTL_TESTS ?= $(filter-out %.dump,$(wildcard riscv-tests/isa/rv64ui-p-*)) obj_dir/rtl/traps.elf
+RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/randops-$(RTL_RAND_SEED).elf
+RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
+	rv64ui-p-* rv64um-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-*))) \
+	$(RTL_DIRECTED)
 RTL_SIM_ARGS ?=
 
 # One testbench per model: core is the real one; smoke and smoke-bug are
@@ -270,11 +273,22 @@ $(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
 -include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d
 
 # Directed tests of the RTL (tests/rtl), bare-metal and reporting through
-# tohost as a riscv-test does.
+# tohost as a riscv-test does, and the random test tests/rtl/randops.py
+# writes: RTL_RAND_SEED picks the program, RTL_RAND_COUNT its length.
+RTL_RAND_SEED ?= 1
+RTL_RAND_COUNT ?= 3000
+RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64im_zba_zbb_zbs_zicond_zicsr_zifencei -mabi=lp64 \
+	-nostdlib -nostartfiles -Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld
 obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)
-	$(RISCV_PREFIX)gcc -march=rv64i_zicsr_zifencei -mabi=lp64 -nostdlib -nostartfiles \
-		-Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld -o $@ $<
+	$(RTL_TEST_CC) -o $@ $<
+obj_dir/rtl/randops-%.S: tests/rtl/randops.py
+	@mkdir -p $(dir $@)
+	python3 tests/rtl/randops.py --seed $* --count $(RTL_RAND_COUNT) > $@
+# Kept, to read beside a divergence's report.
+.PRECIOUS: obj_dir/rtl/randops-%.S
+obj_dir/rtl/randops-%.elf: obj_dir/rtl/randops-%.S riscv-tests/env/p/link.ld
+	$(RTL_TEST_CC) -o $@ $<
 
 .PHONY: rtl rtl-sim rtl-tests rtl-selftest
 rtl: obj_dir/rtl/core/sim
@@ -282,7 +296,7 @@ rtl: obj_dir/rtl/core/sim
 rtl-sim: obj_dir/rtl/core/sim
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
 
-rtl-tests: obj_dir/rtl/core/sim riscv-tests obj_dir/rtl/traps.elf
+rtl-tests: obj_dir/rtl/core/sim riscv-tests $(RTL_DIRECTED)
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_TESTS)
 
 # The stand-in core runs the smoke test, then again over a slow, stalling
