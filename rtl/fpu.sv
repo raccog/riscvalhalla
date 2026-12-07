@@ -8,6 +8,8 @@
 // One operation at a time: `start` (one cycle) latches the operation and
 // its operands, and `done` rises for one cycle when `result` and `flags`
 // (fflags' NV DZ OF UF NX) are ready. They hold until the next start.
+// `kill` abandons the operation in flight (the core's pipeline flushed the
+// instruction that started it) and leaves the unit idle at once.
 //
 //   PREP   unpack the operands; finish everything that needs no rounding
 //          (sign injection, min/max, compares, classify, moves, float to
@@ -34,6 +36,7 @@ module fpu
     input  logic        clk,
     input  logic        rst,
     input  logic        start,
+    input  logic        kill,
     input  fpu_op_t     op,
     input  logic [1:0]  fmt,        // FMT_S, FMT_D or FMT_H (for F2F: the destination)
     input  logic [1:0]  sfmt,       // F2F's source format
@@ -572,7 +575,7 @@ module fpu
     wire signed [13:0] sq_exp  = sq_even >>> 1;
 
     always_ff @(posedge clk) begin
-        if (rst) begin
+        if (rst || kill) begin
             state <= F_IDLE;
         end else begin
             case (state)

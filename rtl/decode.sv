@@ -370,8 +370,9 @@ module decode
                             // Zawrs: with one hart, waiting has nothing to wait for.
                             32'h00d00073: begin d.legal = 1'b1; d.kind = K_WRS;    end
                             32'h01d00073: begin d.legal = 1'b1; d.kind = K_FENCE;  end
-                            // Svinval's fences around SINVAL.VMA: with no
-                            // TLB there is nothing to order.
+                            // Svinval's fences around SINVAL.VMA: with one
+                            // hart and SINVAL.VMA emptying the TLBs at
+                            // once, there is nothing to order.
                             32'h18000073, 32'h18100073:
                                           begin d.legal = 1'b1; d.kind = K_SFENCE_INVAL; end
                             default:

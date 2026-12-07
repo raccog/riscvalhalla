@@ -333,8 +333,8 @@ void Testbench::tick() {
     top->irq_sei = shadow.csrs.seipLine;
     // mtime ticks every 2 steps, as the interpreter's CLINT does in the
     // front ends (sail's instructions_per_tick). Counting steps rather than
-    // cycles keeps it still between a step's EXEC and its RVFI record, so the
-    // time a CSR read sees is the one the commit hands Spike.
+    // cycles keeps it still between a step's interrupt decision and its RVFI
+    // record, so the time a CSR read sees is the one the commit hands Spike.
     top->mtime = clint->mtime();
 
     top->clk = 0;
@@ -606,7 +606,7 @@ Result Testbench::run(const std::string &path) {
         top->eval();
         if (wave) wave->dump(2 * cycle + 1);
         // The step this edge retired, if any, taken at once: the devices
-        // then tick before the next step's FETCH decides on interrupts, so
+        // then tick before the next step's MEM decides on interrupts, so
         // that it decides on the time (and lines) that step's commit hands
         // Spike, which works out Sstc's STIP from that time itself.
         const bool retired = top->rvfi_valid;

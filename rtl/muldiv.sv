@@ -5,7 +5,9 @@
 // though Zkt does not ask it).
 //
 // `start` (for one cycle, while idle) latches the operands; `done` is high
-// for one cycle when `result` is ready, 65 cycles later. Both work on
+// for one cycle when `result` is ready, 65 cycles later. `kill` abandons
+// the operation in flight (the pipeline flushed the instruction that
+// started it), leaving the unit idle at once. Both work on
 // magnitudes: signed operands are made positive first and the sign put
 // back on the result.
 //
@@ -20,6 +22,7 @@ module muldiv
     input  logic        clk,
     input  logic        rst,
     input  logic        start,
+    input  logic        kill,
     input  md_op_t      op,
     input  logic        word,
     input  logic [63:0] a,
@@ -58,7 +61,7 @@ module muldiv
 
     always_ff @(posedge clk) begin
         done <= 1'b0;
-        if (rst) begin
+        if (rst || kill) begin
             busy <= 1'b0;
         end else if (start && !busy) begin
             busy      <= 1'b1;

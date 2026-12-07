@@ -124,14 +124,14 @@ package core_pkg;
         K_BRANCH,   // pc = cond ? pc + imm : pc + 4
         K_LOAD,
         K_STORE,
-        K_FENCE,    // FENCE and FENCE.I: nothing to order, with no caches
+        K_FENCE,    // FENCE (nothing to order, with no caches) and FENCE.I (flushes the pipeline)
         K_CSR,
         K_ECALL,
         K_EBREAK,
         K_MRET,
         K_SRET,
-        K_SFENCE_VMA,   // SFENCE.VMA, SINVAL.VMA: no TLB, so only the privilege checks
-        K_SFENCE_INVAL, // SFENCE.W.INVAL, SFENCE.INVAL.IR (Svinval)
+        K_SFENCE_VMA,   // SFENCE.VMA, SINVAL.VMA: empty the TLBs
+        K_SFENCE_INVAL, // SFENCE.W.INVAL, SFENCE.INVAL.IR (Svinval): only the privilege checks
         K_WFI,      // retires, then waits for an enabled interrupt
         K_MULDIV,   // M: in the multicycle unit, rd = its result
         K_LR,       // A: rd = the load, and take a reservation

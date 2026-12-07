@@ -934,25 +934,65 @@ is RV64I, M, A, F, D, C (with Zcb, Zcd and Zcmop), B (Zba, Zbb, Zbs),
 Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
 Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
 (with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
-Ssstateen, Ssnpm, PMP and interrupts on a multicycle
-datapath (FETCH, FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, DCHK, MEM,
-MEM_WAIT, AMO_ST, AMO_ST_WAIT, MULDIV, FPU, WALK, WALK_WAIT, plus WFI),
-one instruction at a time, CPI about 3 to 4 outside M and paging (about 13 when every fetch and
-access walks).
+Ssstateen, Ssnpm, PMP and interrupts on a five-stage in-order pipeline:
+IF (request the next aligned word, through the ITLB and PMP), IA (align
+16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
+read the registers, guess JALs and backward branches taken), EX (ALU,
+branches, addresses, and the multiplier/divider and FPU, which hold the
+stage) and MEM, the commit stage (interrupts, every exception, CSRs,
+loads, stores and atomics through the DTLB). CPI over `RTL_TESTS` is
+about 1.6 on the fast bus (from 10 on the multicycle core it replaced),
+1.36 on straight-line integer code, and about 2 for the Linux boot.
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/fpu.sv`,
-`rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers) and `rtl/csr.sv`
+`rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers), `rtl/tlb.sv` and `rtl/csr.sv`
 (the M and S trap CSRs, delegation, satp, misa, fcsr, the ID
 CSRs, mie/mip, menvcfg and senvcfg, stimecmp, the xstateenN, the trigger
 stubs and the privilege),
 which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
 events, mcounteren, scounteren, mcountinhibit, scountovf, and the user
 counters) and
-`rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. OpenSBI and
+`rtl/pmp.sv`. The page-table walker is in `rtl/core.sv`. OpenSBI and
 Linux boot on it (`make rtl-boot`, below). The build order planned from
-here: pipelining, then H and V (the rest of RVA23).
+here: H and V (the rest of RVA23).
+
+How the pipeline keeps lockstep, which is what to preserve when changing it:
+
+- MEM holds the oldest instruction not yet retired, and only MEM does
+  what cannot be undone: a store, any device access (device reads have
+  effects, and each goes into the step's `Commit`), a CSR write. Steps
+  retire there in order, at most one per edge, writing the register files,
+  CSRs and the RVFI registers at that edge; back-to-back retirements are
+  fine, since the testbench reads the debug ports after every edge.
+- A trap, and every instruction that changes what younger ones were
+  fetched or decided under (any CSR instruction, MRET, SRET, FENCE.I,
+  SFENCE.VMA, WFI), flushes everything behind it and refetches from its
+  pc_wdata. So anything EX or ID decides from CSR state (pointer masking,
+  frm for the FPU) is always decided on the state the instruction will
+  retire under, and CSRs are read and written in MEM alone, where
+  everything older has retired. FENCE.I's flush is what makes code
+  stores visible to the fetch; there is no other self-modifying-code
+  check, so code written without FENCE.I may run stale (the spec allows
+  it, but Spike would not, and lockstep would report it).
+- Interrupts are decided in MEM, in an instruction's first cycle there,
+  before it does anything; one that is due is taken in its place, with
+  its pc as epc. The testbench moves the lines and time only at a
+  retirement (or while `sleeping`), so they hold still from that decision
+  to the instruction's retirement however long its access takes, and
+  Sstc's STIP (from `mtime`) agrees with the time the commit hands Spike.
+- Fetches run ahead speculatively, which is safe because a fetch only
+  ever reads RAM (the testbench answers anything else with err). Page
+  walks are not: a wrong-path walk could read a device as a PTE. So a data
+  walk runs from MEM, and a fetch that misses the ITLB waits to walk until
+  nothing older is left (ID, EX and MEM empty, nothing the aligner could
+  deliver, no fetch in flight).
+- EX gets results from MEM by forwarding, and ID reads the register file
+  with the retiring value bypassed in. A result MEM itself produces (a
+  load's, an atomic's, a CSR read) exists only in the cycle it retires, so
+  EX waits for it then. muldiv and fpu take `kill`, so a flush abandons
+  their operation.
 
 Choices in the core worth knowing:
 
@@ -966,10 +1006,18 @@ Choices in the core worth knowing:
   delegated ones below S or in S with SIE, never in M. With S, WFI is
   illegal in U whatever TW says, and in S when TW is set. TSR makes SRET
   and TVM satp, SFENCE.VMA and SINVAL.VMA illegal in S.
-- Sv39 has no TLB (Ryan's choice, until pipelining): every fetch, and
-  every piece of a load or store, walks from satp in WALK/WALK_WAIT, a PTE
-  read per level on the data bus. So SFENCE.VMA and Svinval's
-  instructions only check privilege. A PTE read is checked by PMP as an
+- Sv39 goes through an ITLB and a DTLB (`rtl/tlb.sv`, 16 entries each,
+  fully associative, round robin), filled by one walker that reads a PTE
+  per level on the data bus. They hold only leaves that passed, never a
+  fault, with the PTE's D, A, U, X, W and R: a hit is checked again for
+  the access in hand (privilege, SUM, MXR), and one those bits refuse
+  walks again rather than faulting, so a fault is always what the table in
+  memory says and a PTE software has just fixed needs no SFENCE.VMA. A
+  Svnapot leaf is held as the 4 KiB page walked, as Spike does (vm.S gives
+  pages inside a napot range PTEs of their own). No ASIDs, no G: SFENCE.VMA
+  and SINVAL.VMA, whatever their operands, and any write to satp empty both
+  TLBs, as Spike empties its own; SFENCE.W.INVAL and SFENCE.INVAL.IR only
+  check privilege. A PTE read is checked by PMP as an
   S-mode load; one PMP refuses, or that the bus errors on, is an access
   fault of the original access's kind, with mtval the virtual address.
   The PTE checks are Spike's: reserved bits 60:54, PBMT 3 or PBMT without
@@ -979,10 +1027,11 @@ Choices in the core worth knowing:
   64 KiB size at level 0, and with Svade a clear A, or a clear D on a
   store, faults rather than being set. PBMT NC and IO change nothing (one
   hart, no caches). Translation applies to fetches below M and to loads
-  and stores below M after MPRV. The fetch walk returns to FETCH, which
-  decides interrupts again; a 32-bit instruction straddling onto another
-  page walks again in FETCH2, and faults with mtval = pc + 2.
-- A load or store that crosses a 4 KiB page is two pieces (DCHK, MEM):
+  and stores below M after MPRV. A 32-bit instruction straddling onto
+  another page translates the second word on its own, and faults with
+  mtval = pc + 2.
+- A load or store that crosses a 4 KiB page is two pieces (MEM's DCHK,
+  then two bus accesses):
   each translated and checked by PMP on its own, in order, a fault naming
   the failing piece's virtual address as Spike does, and then each its
   own bus access (so the bus takes sizes 1 to 8, not only powers of two),
@@ -994,7 +1043,7 @@ Choices in the core worth knowing:
   bus takes any alignment within a page. With C, IALIGN is 16, so no jump can be
   misaligned (JALR clears bit 0, and the rest have even offsets).
 - A: an AMO is a read, the operation in the core, then a write, all on
-  the data bus (MEM, MEM_WAIT, AMO_ST, AMO_ST_WAIT); the bus has no atomic
+  the data bus (MEM's WAIT, AMO_ST, AMO_ST_WAIT); the bus has no atomic
   operations, which is fine with one hart and no DMA. The reservation is
   one physical doubleword and a size: LR sets it, an SC succeeds only on the same
   size and doubleword, and every SC that retires clears it, as does
@@ -1011,29 +1060,32 @@ Choices in the core worth knowing:
   so they add no datapath: the core decodes the 32-bit equivalent and
   keeps the 16 bits for mtval and RVFI. Zcd's C.FLD, C.FSD, C.FLDSP and
   C.FSDSP expand to FLD and FSD. HINTs run as the instruction they name.
-- Every fetch is of the aligned word holding the parcel wanted, so a
-  fault (bus or PMP) belongs to the parcel that needed it. A 32-bit
-  instruction at 2 mod 4 straddles two words and takes a second fetch
-  (FETCH2); a fault there has mtval = pc + 2, as in Spike. A compressed
+- Every fetch is of an aligned word, and a fault (bus, PMP or walk) is
+  queued with the word it belongs to, so it belongs to the parcel that
+  needed it: the aligner faults only when the instruction at its pc needs
+  a faulted word. A 32-bit instruction at 2 mod 4 straddles two words; a
+  fault on the second has mtval = pc + 2, as in Spike. A compressed
   instruction in the last halfword of memory runs.
 - mtvec and stvec keep MODE 0 or 1 (bit 1 is dropped, as in Spike); mepc
   and sepc drop bit 0 on a write. misa (with C) is read-only, and the checker resyncs
   Spike after a write to it, as it does for the interpreter.
-- Interrupts are taken at the step boundary, in FETCH, before anything is
-  fetched (by the rules in the S-mode entry above). The decision is on the live lines, which FETCH samples into mip in the same
-  cycle, but only until the fetch request is out (a request must be held),
-  so mip in a step is what the step was decided on. The interrupt retires
-  in FETCH_WAIT as a step of its own (`rvfi_intr`), with xtval 0, to
+- Interrupts are taken at the step boundary, in MEM, by the rules in the
+  S-mode entry above (see the pipeline notes for when). The decision is on
+  the live lines, which that cycle samples into mip (`csr.sv` shows the
+  live lines in a sampling cycle, since the step may read mip and retire
+  in that same cycle), so mip in a step is what the step was decided on.
+  The interrupt is a step of its own (`rvfi_intr`), with xtval 0, to
   xtvec's base plus 4 * cause when MODE is 1 (vectored).
 - `rvfi_irq` reports the lines each step sampled (and LCOFIP), and the
   testbench hands those to Spike, so lines may move at any cycle without
   a false divergence. The debug port shows mip as the last step sampled it (a
   register copied at each step's end), since the next step samples before
   the testbench reads.
-- A WFI that is allowed retires, then waits in `S_WFI` until mie and the
-  live lines share a bit, as Spike and the interpreter wait; the next
-  FETCH takes the interrupt, or (when it is not enabled where the hart
-  is) goes on to the instruction after. `sleeping` is high while it waits.
+- A WFI that is allowed retires (flushing what is behind it), then MEM
+  waits until mie and the live lines share a bit, as Spike and the
+  interpreter wait; the next instruction to reach MEM takes the interrupt,
+  or (when it is not enabled where the hart is) runs. `sleeping` is high
+  while it waits.
 - The ID CSRs read zero; the checker copies their reads from the core.
 - Counters: mcycle counts every cycle and minstret every retired
   instruction (not a trap), each unless mcountinhibit says not; a CSR
@@ -1089,9 +1141,8 @@ Choices in the core worth knowing:
   entry and the address below a locked TOR, and the lowest entry touching
   an access decides and must cover it all, M passing unmatched and
   unlocked. The checks are combinational. A fetch checks its grain in
-  FETCH and, if refused, skips the bus and faults in FETCH_WAIT (a fault
-  taken in FETCH would commit while the last step's RVFI record is still
-  out). A load or store is checked in DCHK, after translation, at its
+  IF and, if refused, skips the bus and queues the fault behind the words
+  already requested. A load or store is checked in DCHK, after translation, at its
   privilege with MPRV applied, a piece at a time, before it reaches the
   bus.
 - F and D: `rtl/fpu.sv` is our own multicycle FPU (Ryan's choice over
@@ -1234,8 +1285,8 @@ the cycles the core has spent `sleeping`, as the interpreter counts a
 WFI's idle steps, at 2 per mtime tick; the devices tick when it moves, so
 time and the lines change only between steps or during a wait. A step is
 taken (and the devices ticked) right after the edge that retires it, so
-the next step's FETCH decides on the time its commit hands Spike, which
-works out Sstc's STIP from that time itself. UART output
+the next step's interrupt decision in MEM is on the time its commit hands
+Spike, which works out Sstc's STIP from that time itself. UART output
 goes to the console line of the result. Every device access a step makes
 (`Memory::ioLog`) goes into its `Commit` for Spike. The S-mode PLIC context
 drives `irq_sei`, which the core ignores until it has S. `--wave FILE.fst` writes a waveform.
@@ -1276,9 +1327,8 @@ and reads the keyboard (stdin in raw mode, Ctrl-C still kills the run);
 and there is no cycle limit. The device tree is
 `dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
 H and the extensions that need them: keep the two in step otherwise. On
-the sandbox, with Linux 6.18 from `linux/build.sh`, OpenSBI's banner
-comes in about a minute and the shell in five to eight (about 21M
-instructions to a poweroff, CPI about 12 with every access walking).
+this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in about
+30 seconds (about 21M instructions to a poweroff, CPI about 2).
 `--cosim` works in boot mode too, for chasing a divergence: the boot has
 run in lockstep with Spike through OpenSBI and into Linux.
 

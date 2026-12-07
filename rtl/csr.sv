@@ -56,7 +56,9 @@ module csr
 
     // Interrupt lines. mip shows them as `sample` last caught them: the
     // core samples once per step, as it decides whether to take one, so a
-    // step reads in mip the lines it was decided on.
+    // step reads in mip the lines it was decided on. In a cycle that
+    // samples, reads (and mip_out) already show the live lines, since the
+    // step may read mip and retire in that same cycle.
     input  logic        irq_mei,
     input  logic        irq_mti,
     input  logic        irq_msi,
@@ -293,8 +295,13 @@ module csr
         endcase
     endfunction
 
+    // The lines as this cycle's step sees them: live while it samples.
+    wire [3:0]  lines_live = {irq_mei, irq_sei, irq_mti, irq_msi};
+    wire [3:0]  lines_now  = sample ? lines_live : lines_q;
+    wire        lcof_now   = sample ? lcofip : lcof_q;
+
     logic [64:0] own, own_dbg;
-    assign own     = read_csr(addr, lines_q, lcofip);
+    assign own     = read_csr(addr, lines_now, lcofip);
     // The next step samples before the testbench reads the last one's
     // state, so the debug port shows mip as the last step saw it.
     assign own_dbg = read_csr(dbg_addr, lines_ret, lcof_ret);
@@ -338,9 +345,9 @@ module csr
             CSR_MIDELEG:  wresult = wdata & 64'h2222;
             CSR_MIE:      wresult = int_bits(mie_new);
             CSR_SIE:      wresult = int_bits(mie_new) & mideleg_bits;
-            CSR_MIP:      wresult = ip_bits(lines_q, ssip_new, menvcfg_stce ? stip_cmp : stip_new,
+            CSR_MIP:      wresult = ip_bits(lines_now, ssip_new, menvcfg_stce ? stip_cmp : stip_new,
                                             seip_new, lcof_new);
-            CSR_SIP:      wresult = ip_bits(lines_q, ssip_new, menvcfg_stce ? stip_cmp : stip_new,
+            CSR_SIP:      wresult = ip_bits(lines_now, ssip_new, menvcfg_stce ? stip_cmp : stip_new,
                                             seip_new, lcof_new) & mideleg_bits;
             CSR_MTVEC, CSR_STVEC:
                           wresult = wdata & ~64'd2;     // MODE 0 or 1; bit 1 is reserved
@@ -507,18 +514,18 @@ module csr
             lcof_ret  <= 1'b0;
         end else begin
             if (sample) begin
-                lines_q <= {irq_mei, irq_sei, irq_mti, irq_msi};
+                lines_q <= lines_live;
                 lcof_q  <= lcofip;
             end
             if (step) begin
-                lines_ret <= lines_q;
+                lines_ret <= lines_now;
                 lcof_ret  <= lcof_step;
             end
         end
 
     // The lines a step sampled, and LCOFIP as it stood then (Spike is
     // handed it: its counters do not count).
-    assign mip_out   = int_bits({lcof_q, lines_q[3], lines_q[2], lines_q[1], 1'b0, lines_q[0], 1'b0});
+    assign mip_out   = int_bits({lcof_now, lines_now[3], lines_now[2], lines_now[1], 1'b0, lines_now[0], 1'b0});
     assign mepc_out  = mepc;
     assign sepc_out  = sepc;
     assign tw        = st_tw;

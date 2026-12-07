@@ -415,6 +415,7 @@ int main(int argc, char **argv) {
     };
     top.rst = 1;
     top.start = 0;
+    top.kill = 0;
     clock();
     clock();
     top.rst = 0;
