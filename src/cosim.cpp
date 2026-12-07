@@ -364,7 +364,8 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
             if (ref.f(i) != dut.f(i))
                 diff << "  f" << i << ": hart " << hex(dut.f(i)) << ", reference " << hex(ref.f(i)) << "\n";
         for (unsigned i = 0; i < NUM_REGS; ++i) {
-            u8 d[VLEN_BYTES], r[VLEN_BYTES];
+            // Zeroed: a reference without V copies nothing into r.
+            u8 d[VLEN_BYTES]{}, r[VLEN_BYTES]{};
             dut.v(i, d);
             ref.v(i, r);
             if (std::memcmp(d, r, VLEN_BYTES))

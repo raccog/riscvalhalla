@@ -12,7 +12,11 @@ make tests                 # build everything, run the unit tests, both ISA suit
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make clean                 # rm -rf obj_dir
-make lint                  # no RTL yet, prints a placeholder
+make lint                  # verilator --lint-only -Wall over rtl/
+make rtl                   # obj_dir/rtl/core/sim: the RTL hart under its testbench
+make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is installed
+make rtl-tests             # RTL_TESTS (rv64ui-p-* for now) on the RTL
+make rtl-selftest          # the harness's own check, on a stand-in core
 make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
@@ -94,7 +98,8 @@ Submodules must be initialized first: `git submodule update --init --recursive`.
 
 ## Architecture
 
-An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
+An RV64 interpreting simulator in C++20, and the start of a SystemVerilog
+implementation of the same hart (see "RTL" below).
 
 - `src/rv64gc.{h,cpp}` — the whole hart. `Hart::step()` is the single entry
   point: it takes a pending interrupt if there is one, otherwise calls
@@ -447,10 +452,10 @@ of line). `Hart::lastMip` keeps mip as the step's interrupt selection saw
 it. A commit also carries the device-driven mip lines (`irq`: MEIP, MSIP,
 MTIP, the PLIC's SEIP line, LCOFIP) and `time`. A step that only waited in
 WFI makes no commit. `writeCommitLog` prints Spike's `--log-commits` format
-(traps on a line of their own), which is what `--commit-log` writes. An RTL
-testbench is meant to fill the same `Commit` from its RVFI port and
-implement `ArchState` (whole register files, CSRs, memory reads) over its
-own state, and so reuse both the log and the checker unchanged.
+(traps on a line of their own), which is what `--commit-log` writes. The
+RTL testbench (`rtl/tb/tb.cpp`) fills the same `Commit` from the core's
+RVFI port and implements `ArchState` over its debug ports, and so reuses
+both the log and the checker unchanged.
 
 `src/cosim.{h,cpp}` is the checker, `Cosim::step(commit, state)`, over
 `src/spikeref.{h,cpp}`, which wraps one Spike `processor_t` behind an
@@ -919,6 +924,57 @@ way, and are gone. The deliberate exception:
   `rv64si-p-dirty`'s check), so it is left reported.
 
 riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
+
+## RTL
+
+`rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. So
+far it is only its port list, every output tied off; the build order
+planned for it is RV64I with a minimal M-mode on a multicycle core first,
+then M/B/Zicond, Zicsr and M-mode privilege, interrupts, C, A, S/U with
+Sv39 and PMP, F/D, the small RVA23 extensions, then pipelining, H and V.
+
+The top of `rtl/core.sv` is the contract the testbench holds the core to:
+two valid/ready buses (fetch; data with right-aligned data and a byte
+size), the interrupt lines and mtime, an RVFI-style retirement port (one
+`rvfi_valid` cycle per step, an interrupt being a step of its own, as in
+`Commit`), and combinational debug reads of x registers, CSRs and the
+privilege. The testbench reads those ports, never the model's internals,
+so any microarchitecture behind them is checked the same way.
+
+`rtl/tb/tb.cpp` is the testbench, linked against the model Verilator
+builds into `obj_dir/rtl/<model>/` (as `Vcore`, whatever the top module).
+It loads the ELF into the interpreter's `Memory`, serves both buses from
+it (`--mem-latency N`, and `--mem-stall P` to drop ready at random), and
+turns each RVFI record into a `Commit` for `Cosim::step` and
+`writeCommitLog`. Results come from tohost as in `simulate`, judged when a
+retired store reaches its upper half; a store the bus saw there that no
+RVFI record reports within 1000 cycles is an error of its own, as is an
+RVFI `order` out of sequence. `--wave FILE.fst` writes a waveform.
+Verilator's FST writer needs lz4 and zlib; on macOS the Makefile finds
+Homebrew's lz4 with `brew --prefix lz4`, since Apple clang does not search
+there. `tb.cpp` defines `sc_time_stamp()` because Apple's linker will not
+leave libverilated's weak reference to it undefined.
+
+When Spike is installed under `SPIKE`, the testbench is built over the
+cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
+`--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
+turn extensions off, so while the core implements part of the ISA, Spike
+is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
+(default `rv64i_zicsr`) as each extension lands. `Cosim::start` already
+drops from Spike every CSR the core's debug port says it lacks. Without
+Spike the testbench builds without `--cosim` and judges by tohost alone.
+
+`make rtl-selftest` checks the harness rather than the core: it runs
+`tests/rtl/smoke.S` on `rtl/tb/smoke_core.sv`, a stand-in with just LUI,
+AUIPC, ADDI, SW, SD and JAL, over a fast bus and a slow, stalling one, and
+then (with Spike) a build of it with `SMOKE_BUG`, whose wrong ADDI the
+check must report as `DIVERGED`. `make tests` runs it when Verilator is
+on the PATH.
+
+New RTL files go in `RTL_SRC` in the Makefile, packages first. The
+f and v registers read as zero through `RtlState` until the core has F and
+V and debug ports for them; `readMemory` is physical-only until the core
+translates addresses.
 
 ## Git
 

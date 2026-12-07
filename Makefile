@@ -35,7 +35,6 @@ obj_dir/tests/%.o: tests/%.cpp
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
-# going to add RTL testbenches here
 tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
@@ -60,6 +59,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/plic obj_dir/tlb obj_d
 	./obj_dir/pmp
 	./obj_dir/hypervisor
 	./obj_dir/gdbstub
+	$(if $(shell command -v $(VERILATOR)),$(MAKE) rtl-selftest)
 	for t in $(H_TESTS); do ./obj_dir/simulate $$t || exit 1; done
 	$(if $(HYP_HAVE),$(MAKE) hyp-tests)
 	# Last: it exits non-zero over the 40 known failures (see AGENTS.md).
@@ -199,6 +199,100 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	$(if $(HYP_HAVE),$(MAKE) cosim-hyp-tests)
 	./obj_dir/cosim/simulate --cosim $(SIM_ARGS)
 
+# The RTL hart (rtl/core.sv) under a Verilator testbench (rtl/tb/tb.cpp)
+# that turns its RVFI records into Commits, so they go through the same
+# Spike check and commit log as the interpreter's. The core's port contract
+# is at the top of rtl/core.sv.
+#
+#   make lint                     verilator --lint-only -Wall over the RTL
+#   make rtl                      obj_dir/rtl/core/sim
+#   make rtl-sim <elf>            one ELF, checked against Spike when it is there
+#   make rtl-tests                RTL_TESTS (rv64ui-p-* to begin with), all of them
+#   make rtl-selftest             the harness's own check, on a stand-in core
+#
+# Options go through RTL_SIM_ARGS, as SIM_ARGS does for simulate:
+#   make rtl-sim RTL_SIM_ARGS="--wave obj_dir/rtl/add.fst" riscv-tests/isa/rv64ui-p-add
+#
+# RTL_SRC lists the core's files, packages first; add each new one here.
+# When Spike is installed the testbench is built with --cosim (over the
+# cosim objects); otherwise without it, and runs judge by tohost alone.
+# RTL_COSIM_ISA narrows Spike to what the core has so far: widen it as
+# extensions land, until it reaches the hart's full ISA.
+VERILATOR ?= verilator
+VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
+RTL_SRC := rtl/core.sv
+RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
+VLINT_FLAGS := -Wall -Irtl
+VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
+# Verilator's FST writer needs lz4 (and zlib). Homebrew's prefix is not on
+# Apple clang's default search path, so name it when brew has lz4.
+LZ4_PREFIX ?= $(shell brew --prefix lz4 2>/dev/null)
+ifneq ($(LZ4_PREFIX),)
+VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
+RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
+endif
+RTL_COSIM_ISA ?= rv64i_zicsr
+HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
+ifneq ($(HAVE_SPIKE),)
+RTL_LIB_OBJS := $(COSIM_OBJS)
+RTL_FLAGS := $(COSIM_FLAGS)
+RTL_LIBS := $(COSIM_LIBS)
+RTL_COSIM := --cosim --cosim-isa $(RTL_COSIM_ISA)
+else
+RTL_LIB_OBJS := $(LIB_OBJS)
+RTL_FLAGS := $(RECORD_FLAGS)
+RTL_LIBS :=
+RTL_COSIM :=
+endif
+RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
+RTL_TESTS ?= $(filter-out %.dump,$(wildcard riscv-tests/isa/rv64ui-p-*))
+RTL_SIM_ARGS ?=
+
+# One testbench per model: core is the real one; smoke and smoke-bug are
+# rtl/tb/smoke_core.sv, the second built with SMOKE_BUG. Verilator builds
+# each model into a library in its own directory, which the testbench links.
+# $(1) name, $(2) top module, $(3) sources, $(4) extra Verilator flags.
+define rtl_model
+obj_dir/rtl/$(1)/Vcore__ALL.a: $(3) $(RTL_DEPS)
+	@mkdir -p obj_dir/rtl/$(1)
+	$$(VERILATOR) $$(VERILATE_FLAGS) $(4) -Mdir obj_dir/rtl/$(1) --top-module $(2) $(3)
+
+obj_dir/rtl/$(1)/tb.o: rtl/tb/tb.cpp obj_dir/rtl/$(1)/Vcore__ALL.a
+	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) -Iobj_dir/rtl/$(1) $$(RTL_TB_FLAGS) -c -o $$@ $$<
+
+obj_dir/rtl/$(1)/sim: obj_dir/rtl/$(1)/tb.o $$(RTL_LIB_OBJS) obj_dir/rtl/$(1)/Vcore__ALL.a
+	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) $$^ obj_dir/rtl/$(1)/libverilated.a $$(RTL_LIBS) $$(RTL_LZ4_LIBS) -llz4 -lz -pthread -o $$@
+endef
+$(eval $(call rtl_model,core,core,$(RTL_SRC),))
+$(eval $(call rtl_model,smoke,smoke_core,rtl/tb/smoke_core.sv,))
+$(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
+-include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d
+
+obj_dir/rtl/smoke.elf: tests/rtl/smoke.S riscv-tests/env/p/link.ld
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc -march=rv64i -mabi=lp64 -nostdlib -nostartfiles \
+		-Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld -o $@ $<
+
+.PHONY: rtl rtl-sim rtl-tests rtl-selftest
+rtl: obj_dir/rtl/core/sim
+
+rtl-sim: obj_dir/rtl/core/sim
+	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+
+rtl-tests: obj_dir/rtl/core/sim riscv-tests
+	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_TESTS)
+
+# The stand-in core runs the smoke test, then again over a slow, stalling
+# bus; with Spike, the broken build of it must be caught diverging.
+rtl-selftest: obj_dir/rtl/smoke/sim obj_dir/rtl/smoke-bug/sim obj_dir/rtl/smoke.elf
+	./obj_dir/rtl/smoke/sim $(RTL_COSIM) obj_dir/rtl/smoke.elf
+	./obj_dir/rtl/smoke/sim $(RTL_COSIM) --mem-latency 4 --mem-stall 40 obj_dir/rtl/smoke.elf
+	./obj_dir/rtl/smoke-bug/sim obj_dir/rtl/smoke.elf
+ifneq ($(HAVE_SPIKE),)
+	./obj_dir/rtl/smoke-bug/sim $(RTL_COSIM) obj_dir/rtl/smoke.elf | grep -q DIVERGED
+	@echo "rtl-selftest: the broken stand-in core was caught diverging, as it should be"
+endif
+
 # The platform's device tree (dts/riscvalhalla.dts).
 obj_dir/riscvalhalla.dtb: dts/riscvalhalla.dts
 	@mkdir -p obj_dir
@@ -226,7 +320,8 @@ clean:
 	rm -rf obj_dir
 
 lint:
-	@echo "No RTL yet - nothing to lint."
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module core $(RTL_SRC)
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module smoke_core rtl/tb/smoke_core.sv
 
 # Directed tests of the H extension (tests/h), which neither suite has:
 # bare-metal programs that report through tohost as a riscv-test does.
