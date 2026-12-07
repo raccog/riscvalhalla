@@ -935,14 +935,16 @@ Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
 Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
 (with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
 Ssstateen, Ssnpm, PMP and interrupts on a five-stage in-order pipeline:
-IF (request the next aligned word, through the ITLB and PMP), IA (align
+IF (request the next aligned word, through a translation and PMP answer
+held for the page), IA (align
 16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
 read the registers, guess JALs and backward branches taken), EX (ALU,
 branches, addresses, and the multiplier/divider and FPU, which hold the
 stage) and MEM, the commit stage (interrupts, every exception, CSRs,
 loads, stores and atomics through the DTLB). CPI over `RTL_TESTS` is
-about 1.6 on the fast bus (from 10 on the multicycle core it replaced),
-1.36 on straight-line integer code, and about 2 for the Linux boot.
+about 2.5 on the fast bus, and about 2.5 for the Linux boot (it was 1.6
+and 2 before the core was cut up for clock speed, below, and 10 on the
+multicycle core before that).
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
@@ -988,11 +990,19 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
   walk runs from MEM, and a fetch that misses the ITLB waits to walk until
   nothing older is left (ID, EX and MEM empty, nothing the aligner could
   deliver, no fetch in flight).
-- EX gets results from MEM by forwarding, and ID reads the register file
-  with the retiring value bypassed in. A result MEM itself produces (a
-  load's, an atomic's, a CSR read) exists only in the cycle it retires, so
-  EX waits for it then. muldiv and fpu take `kill`, so a flush abandons
-  their operation.
+- EX gets results from MEM by forwarding, only from the register MEM
+  received from EX (`m_result`), and ID reads the register file with the
+  retiring value bypassed in. A result MEM itself produces (a load's, an
+  atomic's, a CSR read) is never forwarded: EX waits until it is in the
+  register file. muldiv and fpu take `kill`, so a flush abandons their
+  operation.
+- A CSR instruction takes two cycles in MEM: the first reads (and is the
+  one interrupts are decided in), the second writes and retires. Since
+  every CSR instruction flushes, values the core derives from CSRs alone
+  can lag a cycle without any instruction seeing it: PMP's region masks,
+  the data privilege (MPRV applied) and Sstc's compare are registered so.
+  The one place a lag would show, the refetch right behind the CSR
+  instruction, waits a cycle (`f_settle`).
 
 Choices in the core worth knowing:
 
@@ -1030,8 +1040,8 @@ Choices in the core worth knowing:
   and stores below M after MPRV. A 32-bit instruction straddling onto
   another page translates the second word on its own, and faults with
   mtval = pc + 2.
-- A load or store that crosses a 4 KiB page is two pieces (MEM's DCHK,
-  then two bus accesses):
+- A load or store that crosses a 4 KiB page is two pieces (MEM's XL and
+  CHK for each, then two bus accesses):
   each translated and checked by PMP on its own, in order, a fault naming
   the failing piece's virtual address as Spike does, and then each its
   own bus access (so the bus takes sizes 1 to 8, not only powers of two),
@@ -1111,8 +1121,10 @@ Choices in the core worth knowing:
   breakpoint test reads them.
 - Sstc: stimecmp (all ones out of reset) is S's below M only with STCE
   and mcounteren.TM. With STCE, STIP is the comparison `mtime >=
-  stimecmp`, combinational, and software cannot write it; clearing STCE
-  leaves STIP as it last was, as in Spike.
+  stimecmp`, and software cannot write it; clearing STCE leaves STIP as
+  it last was, as in Spike. Reads see the comparison at once; the
+  interrupt decision sees it a cycle late (time only rises, and the rest
+  changes only by CSR instructions, which flush).
 - Smstateen and Ssstateen: mstateen0 holds SE0 and ENVCFG (Spike's other
   bits are tolerated), mstateen1-3 and sstateen0-3 read zero. Below M,
   senvcfg needs mstateen0.ENVCFG and sstateenN needs mstateenN.SE, which
@@ -1140,11 +1152,15 @@ Choices in the core worth knowing:
   bits 6:5 read zero and R=0 W=1 becomes no permission, locks freeze an
   entry and the address below a locked TOR, and the lowest entry touching
   an access decides and must cover it all, M passing unmatched and
-  unlocked. The checks are combinational. A fetch checks its grain in
-  IF and, if refused, skips the bus and queues the fault behind the words
-  already requested. A load or store is checked in DCHK, after translation, at its
-  privilege with MPRV applied, a piece at a time, before it reaches the
-  bus.
+  unlocked. A fetch checks a whole page, in the cycle after its address
+  is known, and keeps the answer beside the page's translation; a page
+  that PMP does not treat all alike is checked a word at a time, a cycle
+  ahead of each request. A refused fetch skips the bus and queues the
+  fault behind the words already requested. A load or store is checked
+  in CHK, after translation, at its privilege with MPRV applied, a piece
+  at a time, and goes to the bus from registers in the next cycle (REQ);
+  a PTE read likewise (the walker's PMP, then REQ). Compares are trees,
+  not carry chains (see "Timing").
 - F and D: `rtl/fpu.sv` is our own multicycle FPU (Ryan's choice over
   vendoring FPnew or calling softfloat through DPI). It unpacks every
   format into one form (single and half precision are the top 24 or 11
@@ -1158,11 +1174,12 @@ Choices in the core worth knowing:
   FCVTMOD.W.D (Spike's algorithm, a modular 32-bit result) and the quiet
   FLEQ and FLTQ. Zfa's H forms, and FMVH/FMVP (RV32 only), are illegal. Add, subtract
   and multiply are the FMA with one operand 1.0 or no addend; the product
-  is a 53x53 multiply in one cycle, then the addend is aligned and added
-  in a 110-bit frame. Divide and square root are restoring loops, a bit
-  per cycle (57). Latency from the FPU's start: 5 cycles for the FMA
-  family, 3 for a rounding conversion, 2 for the rest, 60 for divide and
-  square root. It makes softfloat's (RISC-V's) choices: canonical NaNs,
+  is twelve 24x17 multiplies, one DSP48 each, summed over four cycles,
+  then the addend is aligned and added in a 110-bit frame, a step a
+  cycle. Divide and square root are restoring loops, a bit per cycle
+  (57). From the FPU's start to `done`: 13 cycles for the FMA family, 6
+  for an integer-to-float conversion, 4 for float-to-integer, 7 for
+  FROUND, 3 for the rest, about 62 for divide and square root. It makes softfloat's (RISC-V's) choices: canonical NaNs,
   tininess after rounding, NV for 0 * inf + qNaN, the integer
   conversions' saturation values (NaN converts to the largest positive),
   FCVT.W[U] sign-extended. Single-precision operands that are not
@@ -1185,7 +1202,9 @@ Choices in the core worth knowing:
   zero. RVFI reports an f register write in `rvfi_frd_*`, and `dbg_f_*`
   reads them for the checker.
 - `rtl/muldiv.sv` is one shift-add/restoring loop, a bit per cycle, so
-  every M instruction takes 65 cycles in MULDIV whatever its operands:
+  every M instruction takes 68 cycles in MULDIV whatever its operands
+  (the 64 steps, a cycle to make the operands magnitudes, two to put the
+  signs back, one to select):
   multiplication is constant-time as Zkt requires (keep it so if it is
   ever given an early out or a faster algorithm: Zkt lists MUL, MULH,
   MULHSU, MULHU and MULW). It works on magnitudes and puts the sign back;
@@ -1328,9 +1347,44 @@ and there is no cycle limit. The device tree is
 `dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
 H and the extensions that need them: keep the two in step otherwise. On
 this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in about
-30 seconds (about 21M instructions to a poweroff, CPI about 2).
+40 seconds (about 21M instructions to a poweroff, CPI about 2.5).
 `--cosim` works in boot mode too, for chasing a divergence: the boot has
 run in lockstep with Spike through OpenSBI and into Linux.
+
+### Timing
+
+The FPGA target is the Artix-7 A100T (xc7a100tcsg324-1), and the goal is
+at least 50 MHz. `rtl/fpga/place.sh` synthesizes the core (Yosys with
+slang, `synth_xilinx`) under `rtl/fpga/fpga_top.sv`, a harness that feeds
+every input from a shift chain and folds the outputs into one pin, and
+places it with openXC7's nextpnr; see the script for what it needs. Its
+router does not converge on this part, so the number is nextpnr's
+estimate after placement: 59.1 MHz at seed 1, 50.1 and 50.5 MHz at
+seeds 7 and 3 (it was 9.5 MHz before). Placement varies with the seed by
+several MHz, so check more than one (the script's second argument) and
+look at the slack histogram in `pnr.log`, where a few failing endpoints
+stand out from the rest. The paths nearest the limit are the FPU's
+110-bit add in ADD and MEM's result mux. About 45k LUTs (71%), 12.6k
+flip-flops and 11 DSP48s.
+
+What keeps it there, to preserve when changing the core:
+
+- The buses are driven from registers: a fetch from fpc with the page's
+  held translation and PMP answer, a data access from REQ. A redirect
+  lands in fpc and is requested the next cycle, so what decides a trap
+  or a branch never reaches the ITLB, PMP or a bus in the same cycle.
+- Exceptions are decided in EX (fetch faults, illegal instructions and
+  CSRs, ECALL, EBREAK, misaligned atomics) and travel to MEM in
+  registers; MEM's own checks (translation, PMP, the walk) end in
+  registers too, and FIN retires what they decided a cycle later.
+- No wide carry chains on a path that matters: this nextpnr places a
+  chain's CARRY4s apart and joins them through general routing, so a
+  64-bit add costs about 10 ns. Wide compares are trees (`lt` in
+  `rtl/pmp.sv`), masks are shifts rather than decrements, a trap
+  vector's add is 8 bits wide, and long sums are split over cycles (the
+  FPU's product, MULDIV's sign fix-ups).
+- Values derived from CSRs alone are registered, a cycle behind (see the
+  CSR note under the pipeline above).
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first. The
 v registers read as zero through `RtlState` until the core has V and a

@@ -108,26 +108,38 @@ module fpu
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
 
-    // Leading zeros (the width when all zero).
+    // Leading zeros (the width when all zero), as a tree seven levels deep
+    // (see clz64 in rtl/alu.sv): neighbouring blocks of w bits join into
+    // one whose count is the upper's, or w plus the lower's.
+    function automatic logic [7:0] lzc128(logic [127:0] v);
+        logic [6:0] n [128];
+        logic       z [128];
+        for (int i = 0; i < 128; i++) begin
+            z[i] = !v[127 - i];
+            n[i] = '0;
+        end
+        for (int w = 1; w < 128; w = w * 2)
+            for (int i = 0; i < 128; i = i + 2 * w) begin
+                n[i] = z[i] ? n[i + w] | 7'(w) : n[i];
+                z[i] = z[i] && z[i + w];
+            end
+        return z[0] ? 8'd128 : {1'b0, n[0]};
+    endfunction
     function automatic logic [6:0] lzc64(logic [63:0] v);
-        logic [6:0] n = 7'd64;
-        for (int i = 0; i < 64; i++) if (v[i]) n = 7'(63 - i);
-        return n;
+        return 7'(lzc128({v, 64'hFFFF_FFFF_FFFF_FFFF}));
     endfunction
     function automatic logic [6:0] lzc110(logic [109:0] v);
-        logic [6:0] n = 7'd110;
-        for (int i = 0; i < 110; i++) if (v[i]) n = 7'(109 - i);
-        return n;
+        return 7'(lzc128({v, 18'h3FFFF}));
     endfunction
 
     // Shift right, ORing whatever falls off into bit 0 (a sticky bit).
     function automatic logic [109:0] shr_jam110(logic [109:0] v, logic [13:0] n);
         if (n >= 14'd110) return {109'b0, |v};
-        return (v >> n) | {109'b0, |(v & ((110'd1 << n) - 110'd1))};
+        return (v >> n) | {109'b0, |(v & ~({110{1'b1}} << n))};
     endfunction
     function automatic logic [63:0] shr_jam64(logic [63:0] v, logic [13:0] n);
         if (n >= 14'd64) return {63'b0, |v};
-        return (v >> n) | {63'b0, |(v & ((64'd1 << n) - 64'd1))};
+        return (v >> n) | {63'b0, |(v & ~({64{1'b1}} << n))};
     endfunction
 
     // Whether to round the magnitude up, given its last kept bit (lsb), the
@@ -197,25 +209,21 @@ module fpu
         return u;
     endfunction
 
-    // Rounds sign * mant * 2^(exp - 63) (mant's leading one at bit 63, any
-    // lower bits ORed into bit 0) to the format, and packs it. Returns
-    // {flags, value}.
-    function automatic logic [68:0] round_pack(logic [1:0] fm, logic [2:0] r, logic s,
-                                               logic signed [13:0] exp, logic [63:0] mant);
-        logic signed [13:0] emin, emax, bias, e;
+    // Rounding sign * mant * 2^(exp - 63) (mant's leading one at bit 63, any
+    // lower bits ORed into bit 0) to the format takes two steps, a cycle
+    // each. The first shifts a value below the normal range down to emin's
+    // scale, and decides tininess on the value as it came. Returns {tiny,
+    // below emin, the exponent, the shifted significand}.
+    function automatic logic [79:0] denorm(logic [1:0] fm, logic [2:0] r, logic s,
+                                           logic signed [13:0] exp, logic [63:0] mant);
+        logic signed [13:0] emin, e;
         logic [63:0] m;
-        logic [53:0] kept, sum;
-        logic        g, st, inc, carry, normal, inexact, tiny, ovf, maxmag;
-        logic        lsb_n, g_n, st_n, all_ones_n;
-        logic [10:0] biased;
-        logic [63:0] bits;
-        logic [4:0]  fl;
+        logic        lsb_n, g_n, st_n, all_ones_n, tiny;
         case (fm)
-            FMT_D:   begin emin = -14'sd1022; emax = 14'sd1023; bias = 14'sd1023; end
-            FMT_S:   begin emin = -14'sd126;  emax = 14'sd127;  bias = 14'sd127;  end
-            default: begin emin = -14'sd14;   emax = 14'sd15;   bias = 14'sd15;   end
+            FMT_D:   emin = -14'sd1022;
+            FMT_S:   emin = -14'sd126;
+            default: emin = -14'sd14;
         endcase
-        // Below the normal range: shift down to emin's scale.
         if (exp < emin) begin
             m = shr_jam64(mant, 14'(emin - exp));
             e = emin;
@@ -225,31 +233,63 @@ module fpu
         end
         case (fm)
             FMT_D: begin
-                kept   = {1'b0, m[63:11]};
-                g      = m[10];
-                st     = m[9:0] != '0;
                 lsb_n  = mant[11];
                 g_n    = mant[10];
                 st_n   = mant[9:0] != '0;
                 all_ones_n = mant[63:11] == '1;
             end
             FMT_S: begin
-                kept   = {30'b0, m[63:40]};
-                g      = m[39];
-                st     = m[38:0] != '0;
                 lsb_n  = mant[40];
                 g_n    = mant[39];
                 st_n   = mant[38:0] != '0;
                 all_ones_n = mant[63:40] == '1;
             end
             default: begin
-                kept   = {43'b0, m[63:53]};
-                g      = m[52];
-                st     = m[51:0] != '0;
                 lsb_n  = mant[53];
                 g_n    = mant[52];
                 st_n   = mant[51:0] != '0;
                 all_ones_n = mant[63:53] == '1;
+            end
+        endcase
+        // Tiny after rounding: below 2^emin even when rounded to the full
+        // precision with an unbounded exponent (softfloat's
+        // softfloat_tininess_afterRounding, RISC-V's choice).
+        tiny = exp < emin - 14'sd1
+            || (exp == emin - 14'sd1 && !(all_ones_n && round_up(r, s, lsb_n, g_n, st_n)));
+        return {tiny, exp < emin, e, m};
+    endfunction
+
+    // The second rounds what denorm gave and packs it. Returns {flags, value}.
+    function automatic logic [68:0] round_pack(logic [1:0] fm, logic [2:0] r, logic s,
+                                               logic tiny, logic below,
+                                               logic signed [13:0] e_in, logic [63:0] m);
+        logic signed [13:0] emax, bias, e;
+        logic [53:0] kept, sum;
+        logic        g, st, inc, carry, normal, inexact, ovf, maxmag;
+        logic [10:0] biased;
+        logic [63:0] bits;
+        logic [4:0]  fl;
+        case (fm)
+            FMT_D:   begin emax = 14'sd1023; bias = 14'sd1023; end
+            FMT_S:   begin emax = 14'sd127;  bias = 14'sd127;  end
+            default: begin emax = 14'sd15;   bias = 14'sd15;   end
+        endcase
+        e = e_in;
+        case (fm)
+            FMT_D: begin
+                kept   = {1'b0, m[63:11]};
+                g      = m[10];
+                st     = m[9:0] != '0;
+            end
+            FMT_S: begin
+                kept   = {30'b0, m[63:40]};
+                g      = m[39];
+                st     = m[38:0] != '0;
+            end
+            default: begin
+                kept   = {43'b0, m[63:53]};
+                g      = m[52];
+                st     = m[51:0] != '0;
             end
         endcase
         inexact = g || st;
@@ -263,11 +303,6 @@ module fpu
         normal = fm == FMT_D ? sum[52] : fm == FMT_S ? sum[23] : sum[10];
         biased = normal ? 11'(e + bias) : 11'd0;
         ovf    = e > emax;
-        // Tiny after rounding: below 2^emin even when rounded to the full
-        // precision with an unbounded exponent (softfloat's
-        // softfloat_tininess_afterRounding, RISC-V's choice).
-        tiny = exp < emin - 14'sd1
-            || (exp == emin - 14'sd1 && !(all_ones_n && round_up(r, s, lsb_n, g_n, st_n)));
         fl = '0;
         if (ovf) begin
             fl     = OF | NX;
@@ -279,7 +314,7 @@ module fpu
             endcase
         end else begin
             if (inexact) fl = fl | NX;
-            if (exp < emin && tiny && inexact) fl = fl | UF;
+            if (below && tiny && inexact) fl = fl | UF;
             case (fm)
                 FMT_D:   bits = {s, biased, sum[51:0]};
                 FMT_S:   bits = {32'b0, s, biased[7:0], sum[22:0]};
@@ -292,7 +327,10 @@ module fpu
     // ------------------------------------------------------------------
     // State
     // ------------------------------------------------------------------
-    typedef enum logic [2:0] { F_IDLE, F_PREP, F_MUL, F_ADD, F_ITER, F_ROUND, F_DONE } fstate_t;
+    typedef enum logic [4:0] {
+        F_IDLE, F_UNPACK, F_PREP, F_CVT, F_NORM, F_MUL, F_MUL2, F_MUL3, F_MUL4, F_MUL5, F_ALIGN, F_ADD, F_ADDNORM,
+        F_ITER, F_DENORM, F_ROUND, F_DONE
+    } fstate_t;
     fstate_t state;
 
     fpu_op_t     op_q;
@@ -303,8 +341,25 @@ module fpu
     logic [1:0]  neg_q, ity_q;
     logic [63:0] a_q, b_q, c_q;
 
-    // FMA: the product's operands, then the product; the addend.
+    // FMA: the product's operands, then the product; the addend. The
+    // product is twelve, of 24-bit slices of ma by 17-bit slices of mb,
+    // each one DSP48's unsigned A by B with no adder in the fabric (as a
+    // wider multiply would get); then they are summed two at a time, one
+    // adder deep each cycle.
     logic [52:0]  ma, mb;
+    logic [40:0]  pq [3][4];        // ma slice i times mb slice j
+    logic [58:0]  pt0 [3];          // slices 0 and 1 of mb, for each slice of ma
+    logic [43:0]  pt1 [3];          // ... and slices 2 and 3
+    logic [78:0]  pr [3];           // all of mb, for each slice of ma
+    logic [103:0] pp01;
+    wire [71:0] ma_pad = {19'b0, ma};
+    wire [67:0] mb_pad = {15'b0, mb};
+    function automatic logic [23:0] ma_slice(int i);
+        return ma_pad[24 * i +: 24];
+    endfunction
+    function automatic logic [16:0] mb_slice(int j);
+        return mb_pad[17 * j +: 17];
+    endfunction
     logic [105:0] prod;
     logic signed [13:0] pexp;       // the exponent of the product's bit 105
     logic         psign;
@@ -312,11 +367,25 @@ module fpu
     logic signed [13:0] cexp;
     logic         csign, cnone;     // no addend (a multiply, or a zero addend)
 
-    // What ROUND rounds.
+    // ADD's steps: the operands aligned, then their sum (its magnitude).
+    logic [109:0] al_larger, al_lesser, sum_r;
+    logic signed [13:0] al_exp;
+    logic         al_sign, al_sub;
+
+    // Float to integer and FROUND: the value shifted to 64 fraction bits.
+    logic [63:0]  cv_int;           // its integer part
+    logic         cv_g, cv_st, cv_big;
+
+    // What DENORM and ROUND round: NORM first normalizes r_mant when it
+    // may have leading zeros (an integer's magnitude); DENORM leaves the
+    // result of its step in dn_*.
     logic         r_sign;
     logic signed [13:0] r_exp;
     logic [63:0]  r_mant;
     logic [4:0]   r_fl;             // flags raised before ROUND (FROUNDNX's NX)
+    logic         dn_tiny, dn_below;
+    logic signed [13:0] dn_exp;
+    logic [63:0]  dn_mant;
 
     // Divide and square root.
     logic [5:0]   it_cnt;
@@ -332,17 +401,20 @@ module fpu
     assign done = state == F_DONE;
 
     // ------------------------------------------------------------------
-    // PREP: unpack, and everything that finishes here
+    // UNPACK, then PREP: everything that finishes there
     // ------------------------------------------------------------------
     fval_t ua, ub, uc;
     logic [63:0] ra, rb;
     // Only FCLASS asks whether a value is subnormal, and only of rs1.
     /* verilator lint_off UNUSEDSIGNAL */
-    fval_t src;
-    assign ua  = unpack(fmt_q, a_q);
-    assign ub  = unpack(fmt_q, b_q);
-    assign uc  = unpack(fmt_q, c_q);
-    assign src = unpack(sfmt_q, a_q);   // F2F's source
+    fval_t src;                         // F2F's source
+    always_ff @(posedge clk)
+        if (state == F_UNPACK) begin
+            ua  <= unpack(fmt_q, a_q);
+            ub  <= unpack(fmt_q, b_q);
+            uc  <= unpack(fmt_q, c_q);
+            src <= unpack(sfmt_q, a_q);
+        end
     assign ra  = unbox(fmt_q, a_q);
     assign rb  = unbox(fmt_q, b_q);
     wire [63:0] rz = op_q == FP_ADD ? rb : unbox(fmt_q, c_q);     // FMA's addend's bits
@@ -382,28 +454,30 @@ module fpu
     wire fm_pzero = fx.zero || fy.zero;
 
     // Float to integer: the value as a fixed-point number with 64 fraction
-    // bits (bit 64 is the units), rounded, then range-checked.
+    // bits (bit 64 is the units), in PREP; rounded, then range-checked, in CVT.
+    logic [127:0] cv_y;
+    logic         cv_big_c;
+    always_comb begin
+        logic [13:0] sh;
+        cv_y     = '0;
+        cv_big_c = !ua.zero && $signed(ua.exp) > 14'sd63;
+        sh       = 14'(14'sd63 - $signed(ua.exp));
+        if (!ua.zero && !cv_big_c) begin
+            if (sh >= 14'd128) cv_y = {127'b0, 1'b1};
+            else               cv_y = ({ua.mant, 75'b0} >> sh)
+                                    | {127'b0, |({ua.mant, 75'b0} & ~({128{1'b1}} << sh))};
+        end
+    end
     logic [63:0]  ci_res;
     logic [4:0]   ci_fl;
     logic [64:0]  mag;              // |value|, rounded to an integer (FROUND's too)
     logic         inexact;
     always_comb begin
-        logic [127:0] y;
-        logic         g, st, ok, big;
+        logic         ok, big;
         logic [63:0]  sat_pos, sat_neg, val;
-        y   = '0;
-        big = !ua.zero && $signed(ua.exp) > 14'sd63;
-        if (!ua.zero && !big) begin
-            logic [13:0] sh;
-            sh = 14'(14'sd63 - $signed(ua.exp));
-            if (sh >= 14'd128) y = {127'b0, 1'b1};
-            else               y = ({ua.mant, 75'b0} >> sh)
-                                 | {127'b0, |({ua.mant, 75'b0} & ((128'd1 << sh) - 128'd1))};
-        end
-        g       = y[63];
-        st      = y[62:0] != '0;
-        inexact = g || st;
-        mag     = {1'b0, y[127:64]} + {64'b0, round_up(rm_q, ua.sign, y[64], g, st)};
+        big     = cv_big;
+        inexact = cv_g || cv_st;
+        mag     = {1'b0, cv_int} + {64'b0, round_up(rm_q, ua.sign, cv_int[0], cv_g, cv_st)};
         case (ity_q)
             2'd0: ok = ua.sign ? mag <= 65'h8000_0000 : mag <= 65'h7FFF_FFFF;
             2'd1: ok = ua.sign ? mag == '0 : mag <= 65'hFFFF_FFFF;
@@ -441,11 +515,10 @@ module fpu
         ic_sign = !ity_q[0] && v[63];
         ic_mag  = ic_sign ? -v : v;
     end
-    wire [6:0] ic_lz = lzc64(ic_mag);
+    wire [6:0] r_lz = lzc64(r_mant);    // NORM's
 
     // FROUND and FROUNDNX: a value at or above 2^(p-1) is already an integer.
     wire rnd_int = $signed(ua.exp) >= (fmt_q == FMT_D ? 14'sd52 : 14'sd23);
-    wire [6:0] rnd_lz = lzc64(mag[63:0]);
 
     // FCVTMOD.W.D: truncate to an integer, modulo 2^32 (as Spike does it).
     logic [63:0] cm_res;
@@ -532,37 +605,40 @@ module fpu
     // below its last for the smaller one's shifted bits, and a sticky bit
     // for any further down.
     // ------------------------------------------------------------------
-    logic [109:0] add_r;
-    logic         add_sign, add_zero;
-    logic signed [13:0] add_exp;
+    // A step a cycle: ALIGN, ADD (the sum's magnitude), ADDNORM.
+    logic [109:0] align_larger, align_lesser;
+    logic signed [13:0] align_exp;
+    logic         align_sign;
+    // The exponents' difference is known before the product is, so MUL
+    // works out which operand is the larger and by how much (al_pbig,
+    // al_n), and ALIGN only shifts.
+    logic         al_pbig;
+    logic [13:0]  al_n;
     always_comb begin
-        logic [109:0] pf, cf, larger, lesser, rr;
-        logic signed [14:0] diff;
-        logic signed [13:0] tf;
-        logic bsign, sub;
+        logic [109:0] pf, cf;
         pf   = {1'b0, prod, 3'b0};
         cf   = {1'b0, cm, 53'b0, 3'b0};
-        diff = $signed({pexp[13], pexp}) - $signed({cexp[13], cexp});
-        sub  = !cnone && psign != csign;
         if (cnone) begin
-            larger = pf; lesser = '0; tf = pexp; bsign = psign;
-        end else if (diff >= 0) begin
-            larger = pf; lesser = shr_jam110(cf, 14'(diff)); tf = pexp; bsign = psign;
+            align_larger = pf; align_lesser = '0; align_exp = pexp; align_sign = psign;
+        end else if (al_pbig) begin
+            align_larger = pf; align_lesser = shr_jam110(cf, al_n); align_exp = pexp; align_sign = psign;
         end else begin
-            larger = cf; lesser = shr_jam110(pf, 14'(-diff)); tf = cexp; bsign = csign;
+            align_larger = cf; align_lesser = shr_jam110(pf, al_n); align_exp = cexp; align_sign = csign;
         end
-        rr = sub ? larger - lesser : larger + lesser;
-        // Negative only when the two were close enough to be exact.
-        if (sub && rr[109]) begin
-            rr       = -rr;
-            add_sign = !bsign;
-        end else begin
-            add_sign = bsign;
-        end
-        add_zero = rr == '0;
-        add_r    = rr << lzc110(rr);
-        add_exp  = tf + 14'sd1 - $signed({7'b0, lzc110(rr)});
     end
+    logic [109:0] add_rr;
+    logic         add_sign;
+    always_comb begin
+        add_rr = al_sub ? al_larger - al_lesser : al_larger + al_lesser;
+        // Negative only when the two were close enough to be exact.
+        if (al_sub && add_rr[109]) begin
+            add_rr   = -add_rr;
+            add_sign = !al_sign;
+        end else begin
+            add_sign = al_sign;
+        end
+    end
+    wire [6:0] sum_lz = lzc110(sum_r);
 
     // One step of divide or square root.
     wire [54:0] div_diff  = div_rem - {2'b0, div_d};
@@ -592,11 +668,16 @@ module fpu
                     a_q   <= a;
                     b_q   <= b;
                     c_q   <= c;
-                    state <= F_PREP;
+                    state <= F_UNPACK;
                 end
+                F_UNPACK: state <= F_PREP;      // ua, ub, uc and src load
                 F_PREP: begin
-                    flags <= '0;
-                    state <= F_DONE;
+                    flags  <= '0;
+                    state  <= F_DONE;
+                    cv_int <= cv_y[127:64];
+                    cv_g   <= cv_y[63];
+                    cv_st  <= cv_y[62:0] != '0;
+                    cv_big <= cv_big_c;
                     case (op_q)
                         FP_SGNJ: begin
                             logic s;
@@ -640,29 +721,16 @@ module fpu
                         end else if (ua.inf || ua.zero || rnd_int) begin
                             result <= box(fmt_q, ra);
                         end else begin
-                            // NX only for FROUNDNX (ity bit 0).
-                            flags <= ity_q[0] && inexact ? NX : 5'b0;
-                            if (mag == '0) begin
-                                result <= zero_of(fmt_q, ua.sign);
-                            end else begin
-                                r_fl   <= ity_q[0] && inexact ? NX : 5'b0;
-                                r_sign <= ua.sign;
-                                r_exp  <= 14'sd63 - $signed({7'b0, rnd_lz});
-                                r_mant <= mag[63:0] << rnd_lz;
-                                state  <= F_ROUND;
-                            end
+                            state <= F_CVT;
                         end
-                        FP_F2I: begin
-                            result <= ci_res;
-                            flags  <= ci_fl;
-                        end
+                        FP_F2I: state <= F_CVT;
                         FP_I2F: if (ic_mag == '0) begin
                             result <= zero_of(fmt_q, 1'b0);
                         end else begin
                             r_sign <= ic_sign;
-                            r_exp  <= 14'sd63 - $signed({7'b0, ic_lz});
-                            r_mant <= ic_mag << ic_lz;
-                            state  <= F_ROUND;
+                            r_exp  <= 14'sd63;
+                            r_mant <= ic_mag;
+                            state  <= F_NORM;
                         end
                         FP_F2F: if (src.nan) begin
                             result <= canon_nan(fmt_q);
@@ -675,7 +743,7 @@ module fpu
                             r_sign <= src.sign;
                             r_exp  <= src.exp;
                             r_mant <= {src.mant, 11'b0};
-                            state  <= F_ROUND;
+                            state  <= F_DENORM;
                         end
                         FP_DIV: if (any_nan || (ua.inf && ub.inf) || (ua.zero && ub.zero)) begin
                             result <= canon_nan(fmt_q);
@@ -753,20 +821,85 @@ module fpu
                         end
                     endcase
                 end
-                F_MUL: begin
-                    prod  <= ma * mb;
-                    state <= F_ADD;
+                // F2I's and FROUND's rounding and range check.
+                F_CVT: begin
+                    state <= F_DONE;
+                    if (op_q == FP_F2I) begin
+                        result <= ci_res;
+                        flags  <= ci_fl;
+                    end else begin
+                        // NX only for FROUNDNX (ity bit 0).
+                        flags <= ity_q[0] && inexact ? NX : 5'b0;
+                        if (mag == '0) begin
+                            result <= zero_of(fmt_q, ua.sign);
+                        end else begin
+                            r_fl   <= ity_q[0] && inexact ? NX : 5'b0;
+                            r_sign <= ua.sign;
+                            r_exp  <= 14'sd63;
+                            r_mant <= mag[63:0];
+                            state  <= F_NORM;
+                        end
+                    end
                 end
-                F_ADD: if (add_zero) begin
+                F_NORM: begin
+                    r_exp  <= r_exp - $signed({7'b0, r_lz});
+                    r_mant <= r_mant << r_lz;
+                    state  <= F_DENORM;
+                end
+                // The product: its twelve pieces, then their sums. Each sum
+                // adds only where its terms overlap.
+                F_MUL: begin
+                    al_pbig <= $signed(pexp) >= $signed(cexp);
+                    al_n    <= $signed(pexp) >= $signed(cexp) ? 14'(pexp - cexp) : 14'(cexp - pexp);
+                    for (int i = 0; i < 3; i++)
+                        for (int j = 0; j < 4; j++)
+                            pq[i][j] <= 41'(ma_slice(i) * mb_slice(j));
+                    state   <= F_MUL2;
+                end
+                F_MUL2: begin
+                    for (int i = 0; i < 3; i++) begin
+                        pt0[i] <= {42'(pq[i][1]) + 42'(pq[i][0][40:17]), pq[i][0][16:0]};
+                        pt1[i] <= {27'(pq[i][3]) + 27'(pq[i][2][40:17]), pq[i][2][16:0]};
+                    end
+                    state <= F_MUL3;
+                end
+                F_MUL3: begin
+                    for (int i = 0; i < 3; i++)
+                        pr[i] <= {45'(pt1[i]) + 45'(pt0[i][58:34]), pt0[i][33:0]};
+                    state <= F_MUL4;
+                end
+                F_MUL4: begin
+                    pp01  <= {80'(pr[1]) + 80'(pr[0][78:24]), pr[0][23:0]};
+                    state <= F_MUL5;
+                end
+                F_MUL5: begin
+                    prod  <= {58'(pp01[103:48]) + 58'(pr[2]), pp01[47:0]};
+                    state <= F_ALIGN;
+                end
+                F_ALIGN: begin
+                    al_larger <= align_larger;
+                    al_lesser <= align_lesser;
+                    al_exp    <= align_exp;
+                    al_sign   <= align_sign;
+                    al_sub    <= !cnone && psign != csign;
+                    state     <= F_ADD;
+                end
+                F_ADD: begin
+                    sum_r  <= add_rr;
+                    r_sign <= add_sign;
+                    state  <= F_ADDNORM;
+                end
+                F_ADDNORM: if (sum_r == '0) begin
                     // Exact cancellation: +0, or -0 rounding down.
                     result <= zero_of(fmt_q, rm_q == RDN);
                     flags  <= '0;
                     state  <= F_DONE;
                 end else begin
-                    r_sign <= add_sign;
-                    r_exp  <= add_exp;
-                    r_mant <= {add_r[109:47], add_r[46:0] != '0};
-                    state  <= F_ROUND;
+                    logic [109:0] n;
+                    n       = sum_r << sum_lz;
+                    r_exp  <= al_exp + 14'sd1 - $signed({7'b0, sum_lz});
+                    r_mant <= {n[109:47], n[46:0] != '0};
+                    state  <= F_DENORM;
                 end
                 F_ITER: if (it_cnt != '0) begin
                     it_cnt <= it_cnt - 6'd1;
@@ -789,10 +922,15 @@ module fpu
                         r_exp  <= it_exp - 14'sd1;
                         r_mant <= {quo[55:0], 7'b0, div_rem != '0};
                     end
+                    state <= F_DENORM;
+                end
+                F_DENORM: begin
+                    {dn_tiny, dn_below, dn_exp, dn_mant} <= denorm(fmt_q, rm_q, r_sign, r_exp, r_mant);
                     state <= F_ROUND;
                 end
                 F_ROUND: begin
-                    {flags, result} <= round_pack(fmt_q, rm_q, r_sign, r_exp, r_mant) | {r_fl, 64'b0};
+                    {flags, result} <= round_pack(fmt_q, rm_q, r_sign, dn_tiny, dn_below, dn_exp, dn_mant)
+                                     | {r_fl, 64'b0};
                     state <= F_DONE;
                 end
                 default: state <= F_IDLE;   // F_DONE

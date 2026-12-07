@@ -27,8 +27,12 @@ module counters
     input  logic [11:0] addr,
     output logic [63:0] rdata,
     output logic        exists,
-    output logic        denied,     // a user-level counter that mcounteren (or, in U, scounteren) hides
     input  logic [1:0]  priv,
+    // Whether x_addr exists, and is a user-level counter that mcounteren
+    // (or, in U, scounteren) hides: asked for the instruction in EX.
+    input  logic [11:0] x_addr,
+    output logic        x_exists,
+    output logic        x_denied,
     input  logic        we,         // a CSR instruction writes `addr`
     input  logic [63:0] wdata,
     output logic [63:0] wresult,
@@ -103,9 +107,13 @@ module counters
     assign mcounteren_tm = mcounteren[1];
     assign {exists, rdata}        = read_csr(addr);
     assign {dbg_exists, dbg_data} = read_csr(dbg_addr);
-    assign denied = addr >= CSR_CYCLE && addr <= CSR_HPMCOUNTER31
-                 && ((priv != PRIV_M && !mcounteren[addr[4:0]])
-                     || (priv == PRIV_U && !scounteren[addr[4:0]]));
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [63:0] x_unused;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign {x_exists, x_unused}   = read_csr(x_addr);
+    assign x_denied = x_addr >= CSR_CYCLE && x_addr <= CSR_HPMCOUNTER31
+                   && ((priv != PRIV_M && !mcounteren[x_addr[4:0]])
+                       || (priv == PRIV_U && !scounteren[x_addr[4:0]]));
 
     always_comb begin
         if (addr == CSR_MCOUNTINHIBIT)                         wresult = wdata & {32'b0, INHIBIT_WRITABLE};

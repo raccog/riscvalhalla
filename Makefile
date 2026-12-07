@@ -224,6 +224,10 @@ VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
 RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl/regfile.sv rtl/fregfile.sv \
 	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/core.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
+# For rtl/fpga/place.sh.
+.PHONY: print-rtl-src
+print-rtl-src:
+	@echo $(RTL_SRC)
 VLINT_FLAGS := -Wall -Irtl
 VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
 # Verilator's FST writer needs lz4 (and zlib). Homebrew's prefix is not on

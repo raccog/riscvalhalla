@@ -5,11 +5,12 @@
 // though Zkt does not ask it).
 //
 // `start` (for one cycle, while idle) latches the operands; `done` is high
-// for one cycle when `result` is ready, 65 cycles later. `kill` abandons
+// for one cycle when `result` is ready, 68 cycles later. `kill` abandons
 // the operation in flight (the pipeline flushed the instruction that
 // started it), leaving the unit idle at once. Both work on
 // magnitudes: signed operands are made positive first and the sign put
-// back on the result.
+// back on the result, each in a cycle of its own (a 64- or 128-bit
+// negation is a long carry), around the 64 steps and a cycle to select.
 //
 // W forms take the low words, sign- or zero-extended to 64 bits, run the
 // 64-bit operation, and sign-extend the low word of the answer. That gives
@@ -41,10 +42,10 @@ module muldiv
     wire [63:0] bx = !word ? b : b_signed ? {{32{b[31]}}, b[31:0]} : {32'b0, b[31:0]};
     wire a_neg = a_signed && ax[63];
     wire b_neg = b_signed && bx[63];
-    wire [63:0] a_mag = a_neg ? -ax : ax;
-    wire [63:0] b_mag = b_neg ? -bx : bx;
 
-    logic         busy;
+    logic         busy, prep;   // prep: the operands are not yet magnitudes
+    logic         lo_neg, d_neg;
+    logic         lo_zero;      // the low half was zero: its negation carries
     logic [6:0]   count;
     md_op_t       op_q;
     logic         word_q, div_q, neg_q, rem_neg_q, by_zero_q;
@@ -65,6 +66,7 @@ module muldiv
             busy <= 1'b0;
         end else if (start && !busy) begin
             busy      <= 1'b1;
+            prep      <= 1'b1;
             count     <= '0;
             op_q      <= op;
             word_q    <= word;
@@ -76,12 +78,32 @@ module muldiv
             neg_q     <= a_neg ^ b_neg;
             rem_neg_q <= a_neg;
             hi        <= '0;
-            lo        <= is_div ? a_mag : b_mag;
-            d_q       <= is_div ? b_mag : a_mag;
+            lo        <= is_div ? ax : bx;
+            d_q       <= is_div ? bx : ax;
+            lo_neg    <= is_div ? a_neg : b_neg;
+            d_neg     <= is_div ? b_neg : a_neg;
         end else if (busy) begin
-            if (count == 7'd64) begin
-                busy <= 1'b0;
-                done <= 1'b1;
+            if (prep) begin
+                prep <= 1'b0;
+                if (lo_neg) lo  <= -lo;
+                if (d_neg)  d_q <= -d_q;
+            end else if (count == 7'd66) begin
+                busy   <= 1'b0;
+                done   <= 1'b1;
+                result <= answer;
+            end else if (count == 7'd65) begin
+                // The signs go back on, in place: a product's high half
+                // takes the low half's borrow.
+                count <= 7'd66;
+                if (!div_q) begin
+                    if (neg_q) hi <= ~hi + {63'b0, lo_zero};
+                end else if (rem_neg_q && !by_zero_q) begin
+                    hi <= -hi;
+                end
+            end else if (count == 7'd64) begin
+                count   <= 7'd65;
+                lo_zero <= lo == '0;
+                if (neg_q && !by_zero_q) lo <= -lo;
             end else begin
                 count <= count + 7'd1;
                 if (!div_q) begin
@@ -99,10 +121,10 @@ module muldiv
         end
     end
 
-    // The answer, once the loop is done.
-    wire [127:0] prod     = neg_q ? -{hi, lo} : {hi, lo};
-    wire [63:0]  quot     = by_zero_q ? '1 : neg_q ? -lo : lo;
-    wire [63:0]  rem      = by_zero_q ? a_q : rem_neg_q ? -hi : hi;
+    // The answer, once the signs are back on, registered for `result`.
+    wire [127:0] prod     = {hi, lo};
+    wire [63:0]  quot     = by_zero_q ? '1 : lo;
+    wire [63:0]  rem      = by_zero_q ? a_q : hi;
     logic [63:0] full;
     always_comb
         case (op_q)
@@ -111,6 +133,6 @@ module muldiv
             MD_DIV, MD_DIVU:            full = quot;
             default:                    full = rem;
         endcase
-    assign result = word_q ? {{32{full[31]}}, full[31:0]} : full;
+    wire [63:0] answer = word_q ? {{32{full[31]}}, full[31:0]} : full;
 
 endmodule

@@ -28,11 +28,16 @@ module csr
     // CSRRW/S/C computed from what was read -- at the edge.
     input  logic [11:0] addr,
     output logic [63:0] rdata,
-    output logic        exists,
     input  logic        we,
     input  logic [63:0] wdata,
     output logic [63:0] wresult,    // what a read will return after the write
-    output logic        denied,     // exists, but not to this privilege (counteren, TVM)
+
+    // Whether a CSR instruction may access x_addr: the core asks while the
+    // instruction is in EX. x_denied: it exists, but not to this privilege
+    // (counteren, TVM, FS, the stateen and envcfg gates).
+    input  logic [11:0] x_addr,
+    output logic        x_exists,
+    output logic        x_denied,
 
     // Counting: a step retired an instruction; the platform's timer.
     input  logic        retired,
@@ -47,6 +52,7 @@ module csr
     input  logic [63:0] trap_epc,
     output logic [63:0] trap_base,  // the handler's xtvec base ...
     output logic        trap_vec,   // ... plus 4 * cause for an interrupt, in MODE 1
+    output logic [56:0] trap_base_hi1,  // trap_base[63:7] + 1, for that sum's carry
 
     // MRET (to mstatus.MPP, at mepc) and SRET (to sstatus.SPP, at sepc).
     input  logic        mret,
@@ -106,6 +112,9 @@ module csr
     // store or page-table read at the privilege the core gives.
     input  logic [63:0] i_addr,
     output logic        i_ok,
+    input  logic [51:0] ip_page,
+    output logic        ip_ok,
+    output logic        ip_part,
     input  logic [63:0] d_addr,
     input  logic [3:0]  d_size,
     input  logic        d_store,
@@ -161,28 +170,29 @@ module csr
     localparam logic [63:0] SSTATUS_MASK = 64'h8000_0003_000C_6122;
 
     logic [63:0] cnt_rdata, cnt_wresult, cnt_dbg_data;
-    logic        cnt_exists, cnt_dbg_exists, cnt_denied, mcounteren_tm, overflow;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic        cnt_exists;    // the read mux falls through to the counters
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic        cnt_dbg_exists, cnt_x_exists, cnt_x_denied, mcounteren_tm, overflow;
     counters u_counters (
         .clk, .rst,
-        .addr, .rdata(cnt_rdata), .exists(cnt_exists), .denied(cnt_denied), .priv,
-        .we(we && !trap && !mret && !sret), .wdata, .wresult(cnt_wresult),
+        .addr, .rdata(cnt_rdata), .exists(cnt_exists), .priv,
+        .x_addr, .x_exists(cnt_x_exists), .x_denied(cnt_x_denied),
+        .we, .wdata, .wresult(cnt_wresult),
         .retired, .mtime, .mcounteren_tm, .overflow,
         .dbg_addr, .dbg_data(cnt_dbg_data), .dbg_exists(cnt_dbg_exists)
     );
 
     logic [63:0] pmp_rdata, pmp_wresult, pmp_dbg_data;
-    logic        pmp_exists, pmp_dbg_exists;
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [63:0] pmp_d_tval;    // the core names the failing piece itself
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic        pmp_exists, pmp_dbg_exists, pmp_x_exists;
     pmp u_pmp (
         .clk, .rst,
-        .addr, .rdata(pmp_rdata), .exists(pmp_exists),
-        .we(we && !trap && !mret && !sret), .wdata, .wresult(pmp_wresult),
+        .addr, .rdata(pmp_rdata), .exists(pmp_exists), .x_addr, .x_exists(pmp_x_exists),
+        .we, .wdata, .wresult(pmp_wresult),
         .dbg_addr, .dbg_data(pmp_dbg_data), .dbg_exists(pmp_dbg_exists),
-        .i_addr, .i_priv(priv), .i_ok,
+        .i_addr, .i_priv(priv), .i_ok, .ip_page, .ip_ok, .ip_part,
         .d_addr, .d_size, .d_store, .d_priv(d_check_priv),
-        .d_ok, .d_tval(pmp_d_tval)
+        .d_ok
     );
 
     localparam logic [63:0] MISA = (64'd2 << 62)   // MXL = 64
@@ -301,24 +311,28 @@ module csr
     wire        lcof_now   = sample ? lcofip : lcof_q;
 
     logic [64:0] own, own_dbg;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [64:0] own_x;     // only its exists bit
+    /* verilator lint_on UNUSEDSIGNAL */
     assign own     = read_csr(addr, lines_now, lcofip);
+    assign own_x   = read_csr(x_addr, lines_now, lcofip);
     // The next step samples before the testbench reads the last one's
     // state, so the debug port shows mip as the last step saw it.
     assign own_dbg = read_csr(dbg_addr, lines_ret, lcof_ret);
-    assign exists     = own[64] || cnt_exists || pmp_exists;
+    assign x_exists   = own_x[64] || cnt_x_exists || pmp_x_exists;
     assign rdata      = own[64] ? own[63:0] : pmp_exists ? pmp_rdata : cnt_rdata;
     assign dbg_exists = own_dbg[64] || cnt_dbg_exists || pmp_dbg_exists;
     assign dbg_data   = own_dbg[64] ? own_dbg[63:0] : pmp_dbg_exists ? pmp_dbg_data : cnt_dbg_data;
     // satp is M's alone while TVM is set; fcsr is no one's while FS is Off.
     // Below M, stimecmp needs STCE and mcounteren.TM, senvcfg needs
     // mstateen0.ENVCFG, and sstateenN mstateenN.SE (which only mstateen0 has).
-    wire   fp_csr     = addr == CSR_FFLAGS || addr == CSR_FRM || addr == CSR_FCSR;
-    assign denied     = cnt_denied || (addr == CSR_SATP && priv == PRIV_S && st_tvm)
+    wire   fp_csr     = x_addr == CSR_FFLAGS || x_addr == CSR_FRM || x_addr == CSR_FCSR;
+    assign x_denied   = cnt_x_denied || (x_addr == CSR_SATP && priv == PRIV_S && st_tvm)
                      || (fp_csr && st_fs == 2'b00)
-                     || (priv != PRIV_M && addr == CSR_STIMECMP && !(menvcfg_stce && mcounteren_tm))
-                     || (priv != PRIV_M && addr == CSR_SENVCFG && !mstateen0_envcfg)
-                     || (priv != PRIV_M && addr >= CSR_SSTATEEN0 && addr <= CSR_SSTATEEN3
-                         && !(addr == CSR_SSTATEEN0 && mstateen0_se));
+                     || (priv != PRIV_M && x_addr == CSR_STIMECMP && !(menvcfg_stce && mcounteren_tm))
+                     || (priv != PRIV_M && x_addr == CSR_SENVCFG && !mstateen0_envcfg)
+                     || (priv != PRIV_M && x_addr >= CSR_SSTATEEN0 && x_addr <= CSR_SSTATEEN3
+                         && !(x_addr == CSR_SSTATEEN0 && mstateen0_se));
 
     // mie and the software bits of mip after a write; sie and sip reach
     // only what mideleg hands to S, and of sip only SSIP and LCOFIP are
@@ -334,7 +348,7 @@ module csr
     wire [1:0] cbie_new = wdata[5:4] == 2'd2 ? 2'd0 : wdata[5:4];
     wire [1:0] pmm_new  = wdata[33:32] == 2'd1 ? 2'd0 : wdata[33:32];
     // LCOFIP as this step leaves it, before any overflow lands.
-    wire       lcof_step = we && !trap && !mret && !sret && (addr == CSR_MIP || addr == CSR_SIP)
+    wire       lcof_step = we && (addr == CSR_MIP || addr == CSR_SIP)
                          ? lcof_new : lcofip;
 
     always_comb begin
@@ -375,6 +389,11 @@ module csr
              && (trap_cause[63] ? mideleg_bits[trap_code] : medeleg[trap_code]);
     assign trap_base = to_s ? {stvec[63:2], 2'b00} : {mtvec[63:2], 2'b00};
     assign trap_vec  = to_s ? stvec[0] : mtvec[0];
+    // Both increments come from registers alone; only the choice waits
+    // for the cause.
+    wire [56:0] stvec_hi1 = stvec[63:7] + 57'd1;
+    wire [56:0] mtvec_hi1 = mtvec[63:7] + 57'd1;
+    assign trap_base_hi1 = to_s ? stvec_hi1 : mtvec_hi1;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -404,89 +423,95 @@ module csr
             tdata2   <= '0;
             fflags   <= '0;
             frm      <= '0;
-        end else if (trap && to_s) begin
-            sepc    <= trap_epc;
-            scause  <= trap_cause;
-            stval   <= trap_tval;
-            st_spie <= st_sie;
-            st_sie  <= 1'b0;
-            st_spp  <= priv[0];
-            priv    <= PRIV_S;
-        end else if (trap) begin
-            mepc    <= trap_epc;
-            mcause  <= trap_cause;
-            mtval   <= trap_tval;
-            st_mpie <= st_mie;
-            st_mie  <= 1'b0;
-            st_mpp  <= priv;
-            priv    <= PRIV_M;
-        end else if (mret) begin
-            priv    <= st_mpp;
-            st_mie  <= st_mpie;
-            st_mpie <= 1'b1;
-            st_mpp  <= PRIV_U;
-            // Leaving M clears MPRV (priv spec 1.12 on).
-            if (st_mpp != PRIV_M) st_mprv <= 1'b0;
-        end else if (sret) begin
-            priv    <= {1'b0, st_spp};
-            st_sie  <= st_spie;
-            st_spie <= 1'b1;
-            st_spp  <= 1'b0;
-            st_mprv <= 1'b0;    // SPP is never M
-        end else if (we) begin
-            case (addr)
-                CSR_MSTATUS, CSR_SSTATUS: begin
-                    st_sie  <= mstatus_new[1];  st_mie  <= mstatus_new[3];
-                    st_spie <= mstatus_new[5];  st_mpie <= mstatus_new[7];
-                    st_spp  <= mstatus_new[8];  st_mpp  <= mstatus_new[12:11];
-                    st_fs   <= mstatus_new[14:13];
-                    st_mprv <= mstatus_new[17]; st_sum  <= mstatus_new[18];
-                    st_mxr  <= mstatus_new[19]; st_tvm  <= mstatus_new[20];
-                    st_tw   <= mstatus_new[21]; st_tsr  <= mstatus_new[22];
-                end
-                CSR_MEDELEG:  medeleg  <= wdata & MEDELEG_WRITABLE;
-                CSR_MIDELEG:  mideleg  <= {wdata[13], wdata[9], wdata[5], wdata[1]};
-                CSR_MIE, CSR_SIE:
-                              mie      <= mie_new;
-                CSR_MIP, CSR_SIP: begin
-                    ssip   <= ssip_new;
-                    stip   <= stip_new;
-                    seip   <= seip_new;
-                    lcofip <= lcof_new;
-                end
-                CSR_MTVEC:    mtvec    <= wdata & ~64'd2;
-                CSR_MSCRATCH: mscratch <= wdata;
-                CSR_MEPC:     mepc     <= wdata & ~64'd1;
-                CSR_MCAUSE:   mcause   <= wdata;
-                CSR_MTVAL:    mtval    <= wdata;
-                CSR_STVEC:    stvec    <= wdata & ~64'd2;
-                CSR_SSCRATCH: sscratch <= wdata;
-                CSR_SEPC:     sepc     <= wdata & ~64'd1;
-                CSR_SCAUSE:   scause   <= wdata;
-                CSR_STVAL:    stval    <= wdata;
-                CSR_SATP:     satp     <= satp_new;
-                CSR_MENVCFG:  begin
-                    menvcfg_fiom  <= wdata[0];   menvcfg_cbie <= cbie_new;
-                    menvcfg_cbcfe <= wdata[6];   menvcfg_cbze <= wdata[7];
-                    menvcfg_pbmte <= wdata[62];  menvcfg_stce <= wdata[63];
-                end
-                CSR_SENVCFG:  begin
-                    senvcfg_fiom  <= wdata[0];   senvcfg_cbie <= cbie_new;
-                    senvcfg_cbcfe <= wdata[6];   senvcfg_cbze <= wdata[7];
-                    senvcfg_pmm   <= pmm_new;
-                end
-                CSR_STIMECMP: stimecmp <= wdata;
-                CSR_MSTATEEN0: begin mstateen0_se <= wdata[63]; mstateen0_envcfg <= wdata[62]; end
-                CSR_TDATA2:   tdata2   <= wdata;
-                // A write to any of fcsr's views marks the FP state Dirty.
-                CSR_FFLAGS:   begin fflags <= wdata[4:0]; st_fs <= 2'b11; end
-                CSR_FRM:      begin frm    <= wdata[2:0]; st_fs <= 2'b11; end
-                CSR_FCSR:     begin {frm, fflags} <= wdata[7:0]; st_fs <= 2'b11; end
-                default: ;
-            endcase
-        end else if (fp_dirty) begin
-            st_fs  <= 2'b11;
-            fflags <= fflags | fp_flags;
+        end else begin
+            // A CSR instruction's write never shares a step with a trap,
+            // MRET or SRET (rtl/core.sv writes in a cycle of its own), so
+            // the two need no priority between them.
+            if (we) begin
+                case (addr)
+                    CSR_MSTATUS, CSR_SSTATUS: begin
+                        st_sie  <= mstatus_new[1];  st_mie  <= mstatus_new[3];
+                        st_spie <= mstatus_new[5];  st_mpie <= mstatus_new[7];
+                        st_spp  <= mstatus_new[8];  st_mpp  <= mstatus_new[12:11];
+                        st_fs   <= mstatus_new[14:13];
+                        st_mprv <= mstatus_new[17]; st_sum  <= mstatus_new[18];
+                        st_mxr  <= mstatus_new[19]; st_tvm  <= mstatus_new[20];
+                        st_tw   <= mstatus_new[21]; st_tsr  <= mstatus_new[22];
+                    end
+                    CSR_MEDELEG:  medeleg  <= wdata & MEDELEG_WRITABLE;
+                    CSR_MIDELEG:  mideleg  <= {wdata[13], wdata[9], wdata[5], wdata[1]};
+                    CSR_MIE, CSR_SIE:
+                                  mie      <= mie_new;
+                    CSR_MIP, CSR_SIP: begin
+                        ssip   <= ssip_new;
+                        stip   <= stip_new;
+                        seip   <= seip_new;
+                        lcofip <= lcof_new;
+                    end
+                    CSR_MTVEC:    mtvec    <= wdata & ~64'd2;
+                    CSR_MSCRATCH: mscratch <= wdata;
+                    CSR_MEPC:     mepc     <= wdata & ~64'd1;
+                    CSR_MCAUSE:   mcause   <= wdata;
+                    CSR_MTVAL:    mtval    <= wdata;
+                    CSR_STVEC:    stvec    <= wdata & ~64'd2;
+                    CSR_SSCRATCH: sscratch <= wdata;
+                    CSR_SEPC:     sepc     <= wdata & ~64'd1;
+                    CSR_SCAUSE:   scause   <= wdata;
+                    CSR_STVAL:    stval    <= wdata;
+                    CSR_SATP:     satp     <= satp_new;
+                    CSR_MENVCFG:  begin
+                        menvcfg_fiom  <= wdata[0];   menvcfg_cbie <= cbie_new;
+                        menvcfg_cbcfe <= wdata[6];   menvcfg_cbze <= wdata[7];
+                        menvcfg_pbmte <= wdata[62];  menvcfg_stce <= wdata[63];
+                    end
+                    CSR_SENVCFG:  begin
+                        senvcfg_fiom  <= wdata[0];   senvcfg_cbie <= cbie_new;
+                        senvcfg_cbcfe <= wdata[6];   senvcfg_cbze <= wdata[7];
+                        senvcfg_pmm   <= pmm_new;
+                    end
+                    CSR_STIMECMP: stimecmp <= wdata;
+                    CSR_MSTATEEN0: begin mstateen0_se <= wdata[63]; mstateen0_envcfg <= wdata[62]; end
+                    CSR_TDATA2:   tdata2   <= wdata;
+                    // A write to any of fcsr's views marks the FP state Dirty.
+                    CSR_FFLAGS:   begin fflags <= wdata[4:0]; st_fs <= 2'b11; end
+                    CSR_FRM:      begin frm    <= wdata[2:0]; st_fs <= 2'b11; end
+                    CSR_FCSR:     begin {frm, fflags} <= wdata[7:0]; st_fs <= 2'b11; end
+                    default: ;
+                endcase
+            end else if (fp_dirty) begin
+                st_fs  <= 2'b11;
+                fflags <= fflags | fp_flags;
+            end
+            if (trap && to_s) begin
+                sepc    <= trap_epc;
+                scause  <= trap_cause;
+                stval   <= trap_tval;
+                st_spie <= st_sie;
+                st_sie  <= 1'b0;
+                st_spp  <= priv[0];
+                priv    <= PRIV_S;
+            end else if (trap) begin
+                mepc    <= trap_epc;
+                mcause  <= trap_cause;
+                mtval   <= trap_tval;
+                st_mpie <= st_mie;
+                st_mie  <= 1'b0;
+                st_mpp  <= priv;
+                priv    <= PRIV_M;
+            end else if (mret) begin
+                priv    <= st_mpp;
+                st_mie  <= st_mpie;
+                st_mpie <= 1'b1;
+                st_mpp  <= PRIV_U;
+                // Leaving M clears MPRV (priv spec 1.12 on).
+                if (st_mpp != PRIV_M) st_mprv <= 1'b0;
+            end else if (sret) begin
+                priv    <= {1'b0, st_spp};
+                st_sie  <= st_spie;
+                st_spie <= 1'b1;
+                st_spp  <= 1'b0;
+                st_mprv <= 1'b0;    // SPP is never M
+            end
         end
         if (!rst) begin
             // Under STCE, STIP tracks the comparison, so that clearing STCE
@@ -547,7 +572,14 @@ module csr
     // (not delegated) when below M or with MIE, else S's (delegated) when
     // below S or in S with SIE. WFI ends on any of them, whatever the
     // global enables say.
-    wire [6:0] live    = {lcofip, irq_mei, irq_sei | seip, irq_mti, stip_eff, irq_msi, ssip};
+    // Sstc's compare reaches the decision a cycle late, so that a 64-bit
+    // carry chain does not lead into MEM's trap logic: time only rises,
+    // and stimecmp and menvcfg change by CSR instructions, which flush, so
+    // no instruction meets the stale value.
+    logic stip_cmp_q;
+    always_ff @(posedge clk) stip_cmp_q <= stip_cmp;
+    wire       stip_irq = menvcfg_stce ? stip_cmp_q : stip;
+    wire [6:0] live    = {lcofip, irq_mei, irq_sei | seip, irq_mti, stip_irq, irq_msi, ssip};
     wire [6:0] pending = live & mie;
     wire [6:0] m_ints  = pending & ~deleg & {7{priv != PRIV_M || st_mie}};
     wire [6:0] s_ints  = pending & deleg & {7{priv == PRIV_U || (priv == PRIV_S && st_sie)}};

@@ -17,20 +17,37 @@ module alu
 
     // Counts over 64 bits. The W forms pass the low word padded with ones
     // on the side the count must not run past, so 32 comes out for zero.
+    // Each is a tree, six levels deep: a loop that scans bit by bit
+    // synthesizes as a chain 64 deep.
     function automatic logic [63:0] clz64(logic [63:0] v);
-        for (int i = 63; i >= 0; i--)
-            if (v[i]) return {57'b0, 7'(63 - i)};
-        return 64'd64;
+        logic [5:0] c [64];
+        logic       z [64];     // the block starting here is all zero
+        for (int i = 0; i < 64; i++) begin
+            z[i] = !v[63 - i];
+            c[i] = '0;
+        end
+        // Join neighbouring blocks of w bits: the count is the upper one's,
+        // or, when that is all zero, w plus the lower one's (which is below
+        // w, so OR adds it).
+        for (int w = 1; w < 64; w = w * 2)
+            for (int i = 0; i < 64; i = i + 2 * w) begin
+                c[i] = z[i] ? c[i + w] | 6'(w) : c[i];
+                z[i] = z[i] && z[i + w];
+            end
+        return z[0] ? 64'd64 : {58'b0, c[0]};
     endfunction
     function automatic logic [63:0] ctz64(logic [63:0] v);
-        for (int i = 0; i < 64; i++)
-            if (v[i]) return {57'b0, 7'(i)};
-        return 64'd64;
+        logic [63:0] r;
+        for (int i = 0; i < 64; i++) r[i] = v[63 - i];
+        return clz64(r);
     endfunction
     function automatic logic [63:0] cpop64(logic [63:0] v);
-        logic [63:0] n = '0;
-        for (int i = 0; i < 64; i++) n += {63'b0, v[i]};
-        return n;
+        logic [6:0] n [64];
+        for (int i = 0; i < 64; i++) n[i] = {6'b0, v[i]};
+        for (int w = 1; w < 64; w = w * 2)
+            for (int i = 0; i < 64; i = i + 2 * w)
+                n[i] = n[i] + n[i + w];
+        return {57'b0, n[0]};
     endfunction
 
     wire [63:0] ax     = uw ? {32'b0, a[31:0]} : a;
