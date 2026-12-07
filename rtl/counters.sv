@@ -23,7 +23,7 @@ module counters
     input  logic [11:0] addr,
     output logic [63:0] rdata,
     output logic        exists,
-    output logic        denied,     // a user-level counter that mcounteren hides from this privilege
+    output logic        denied,     // a user-level counter that mcounteren (or, in U, scounteren) hides
     input  logic [1:0]  priv,
     input  logic        we,         // a CSR instruction writes `addr`
     input  logic [63:0] wdata,
@@ -55,7 +55,7 @@ module counters
     logic [63:0] mcycle, minstret;
     logic [63:0] hpm   [3:31];
     logic [63:0] event_[3:31];
-    logic [31:0] mcounteren, mcountinhibit;
+    logic [31:0] mcounteren, scounteren, mcountinhibit;
 
     // The counter behind a CSR address: 0 mcycle, 2 minstret, 3-31 hpm.
     function automatic logic [63:0] counter(logic [4:0] n);
@@ -69,6 +69,7 @@ module counters
 
     function automatic logic [64:0] read_csr(logic [11:0] a);   // {exists, value}
         if (a == CSR_MCOUNTEREN)    return {1'b1, 32'b0, mcounteren};
+        if (a == CSR_SCOUNTEREN)   return {1'b1, 32'b0, scounteren};
         if (a == CSR_MCOUNTINHIBIT) return {1'b1, 32'b0, mcountinhibit};
         if (a >= CSR_MHPMEVENT3 && a <= CSR_MHPMEVENT31)
             return {1'b1, event_[a[4:0]]};
@@ -84,11 +85,12 @@ module counters
     assign {exists, rdata}        = read_csr(addr);
     assign {dbg_exists, dbg_data} = read_csr(dbg_addr);
     assign denied = addr >= CSR_CYCLE && addr <= CSR_HPMCOUNTER31
-                 && priv != PRIV_M && !mcounteren[addr[4:0]];
+                 && ((priv != PRIV_M && !mcounteren[addr[4:0]])
+                     || (priv == PRIV_U && !scounteren[addr[4:0]]));
 
     always_comb begin
         if (addr == CSR_MCOUNTINHIBIT)                         wresult = wdata & {32'b0, INHIBIT_WRITABLE};
-        else if (addr == CSR_MCOUNTEREN)                       wresult = {32'b0, wdata[31:0]};
+        else if (addr == CSR_MCOUNTEREN || addr == CSR_SCOUNTEREN) wresult = {32'b0, wdata[31:0]};
         else if (addr >= CSR_MHPMEVENT3 && addr <= CSR_MHPMEVENT31) wresult = wdata & EVENT_WRITABLE;
         else if (addr >= CSR_MCYCLE && addr <= CSR_MHPMCOUNTER31)   wresult = wdata;
         else                                                   wresult = rdata;
@@ -105,6 +107,7 @@ module counters
             mcycle        <= '0;
             minstret      <= '0;
             mcounteren    <= '0;
+            scounteren    <= '0;
             mcountinhibit <= '0;
             for (int i = 3; i <= 31; i++) begin
                 hpm[i]    <= '0;
@@ -126,6 +129,7 @@ module counters
             end
 
             if (we && addr == CSR_MCOUNTEREN)    mcounteren    <= wdata[31:0];
+            if (we && addr == CSR_SCOUNTEREN)   scounteren    <= wdata[31:0];
             if (we && addr == CSR_MCOUNTINHIBIT) mcountinhibit <= wdata[31:0] & INHIBIT_WRITABLE;
             if (we && addr >= CSR_MHPMEVENT3 && addr <= CSR_MHPMEVENT31)
                 event_[addr[4:0]] <= wdata & EVENT_WRITABLE;

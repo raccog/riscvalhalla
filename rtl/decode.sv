@@ -231,8 +231,22 @@ module decode
                             32'h00000073: begin d.legal = 1'b1; d.kind = K_ECALL;  end
                             32'h00100073: begin d.legal = 1'b1; d.kind = K_EBREAK; end
                             32'h30200073: begin d.legal = 1'b1; d.kind = K_MRET;   end
+                            32'h10200073: begin d.legal = 1'b1; d.kind = K_SRET;   end
                             32'h10500073: begin d.legal = 1'b1; d.kind = K_WFI;    end
-                            default:      d.legal = 1'b0;
+                            // Svinval's fences around SINVAL.VMA: with no
+                            // TLB there is nothing to order.
+                            32'h18000073, 32'h18100073:
+                                          begin d.legal = 1'b1; d.kind = K_SFENCE_INVAL; end
+                            default:
+                                // SFENCE.VMA and Svinval's SINVAL.VMA: any
+                                // rs1 and rs2, rd zero.
+                                if ((insn[31:25] == 7'b0001001 || insn[31:25] == 7'b0001011)
+                                    && insn[11:7] == 5'd0) begin
+                                    d.legal = 1'b1;
+                                    d.kind  = K_SFENCE_VMA;
+                                end else begin
+                                    d.legal = 1'b0;
+                                end
                         endcase
                     end else if (funct3 != 3'b100) begin
                         d.legal   = 1'b1;

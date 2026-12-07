@@ -26,6 +26,7 @@ package core_pkg;
 
     // Privilege levels.
     localparam logic [1:0] PRIV_U = 2'd0;
+    localparam logic [1:0] PRIV_S = 2'd1;
     localparam logic [1:0] PRIV_M = 2'd3;
 
     // Exception causes (mcause with the interrupt bit clear).
@@ -38,7 +39,11 @@ package core_pkg;
     localparam logic [63:0] CAUSE_STORE_MISALIGNED = 64'd6;     // SC and the AMOs only
     localparam logic [63:0] CAUSE_STORE_ACCESS     = 64'd7;
     localparam logic [63:0] CAUSE_ECALL_U          = 64'd8;
+    localparam logic [63:0] CAUSE_ECALL_S          = 64'd9;
     localparam logic [63:0] CAUSE_ECALL_M          = 64'd11;
+    localparam logic [63:0] CAUSE_FETCH_PAGE       = 64'd12;
+    localparam logic [63:0] CAUSE_LOAD_PAGE        = 64'd13;
+    localparam logic [63:0] CAUSE_STORE_PAGE       = 64'd15;
 
     // CSR addresses.
     localparam logic [11:0] CSR_MSTATUS    = 12'h300;
@@ -50,6 +55,20 @@ package core_pkg;
     localparam logic [11:0] CSR_MCAUSE     = 12'h342;
     localparam logic [11:0] CSR_MTVAL      = 12'h343;
     localparam logic [11:0] CSR_MIP        = 12'h344;
+    localparam logic [11:0] CSR_MEDELEG    = 12'h302;
+    localparam logic [11:0] CSR_MIDELEG    = 12'h303;
+    localparam logic [11:0] CSR_MENVCFG    = 12'h30A;
+    localparam logic [11:0] CSR_SSTATUS    = 12'h100;
+    localparam logic [11:0] CSR_SIE        = 12'h104;
+    localparam logic [11:0] CSR_STVEC      = 12'h105;
+    localparam logic [11:0] CSR_SCOUNTEREN = 12'h106;
+    localparam logic [11:0] CSR_SENVCFG    = 12'h10A;
+    localparam logic [11:0] CSR_SSCRATCH   = 12'h140;
+    localparam logic [11:0] CSR_SEPC       = 12'h141;
+    localparam logic [11:0] CSR_SCAUSE     = 12'h142;
+    localparam logic [11:0] CSR_STVAL      = 12'h143;
+    localparam logic [11:0] CSR_SIP        = 12'h144;
+    localparam logic [11:0] CSR_SATP       = 12'h180;
     localparam logic [11:0] CSR_MVENDORID  = 12'hF11;
     localparam logic [11:0] CSR_MARCHID    = 12'hF12;
     localparam logic [11:0] CSR_MIMPID     = 12'hF13;
@@ -99,6 +118,9 @@ package core_pkg;
         K_ECALL,
         K_EBREAK,
         K_MRET,
+        K_SRET,
+        K_SFENCE_VMA,   // SFENCE.VMA, SINVAL.VMA: no TLB, so only the privilege checks
+        K_SFENCE_INVAL, // SFENCE.W.INVAL, SFENCE.INVAL.IR (Svinval)
         K_WFI,      // retires, then waits for an enabled interrupt
         K_MULDIV,   // M: in the multicycle unit, rd = its result
         K_LR,       // A: rd = the load, and take a reservation

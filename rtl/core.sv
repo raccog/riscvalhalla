@@ -1,5 +1,6 @@
-// The hart: RV64I, M, C, Zcb, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei,
-// with M and U modes, PMP and M-mode interrupts, on a multicycle datapath
+// The hart: RV64I, M, A, C, Zcb, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei,
+// with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval),
+// PMP and interrupts, on a multicycle datapath
 // (see the state machine below). Its parts are rtl/rvc_expand.sv,
 // rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and rtl/csr.sv
 // (with rtl/counters.sv and rtl/pmp.sv), with the shared encodings in
@@ -23,17 +24,22 @@
 //   the cycle it is valid. While valid is high and ready low, hold the
 //   request steady.
 //
+//   Both buses carry physical addresses: the core translates first.
+//
 //   imem: addr is any 2-byte-aligned address; the response is the 32 bits
 //   there, little-endian, so a compressed instruction is in rdata[15:0]. err
 //   says the address is not memory (an instruction access fault); rdata is
 //   then meaningless.
 //
-//   dmem: addr is any byte address and size the access width in bytes (1, 2,
-//   4 or 8). wdata and rdata are right-aligned: a byte is in [7:0]. A load's
+//   dmem: addr is any byte address and size the access width in bytes, 1 to
+//   8 (a piece of an access that crosses a page can be 3, 5, 6 or 7 bytes;
+//   devices take only 1, 2, 4 and 8). It also carries the page-table walk's
+//   reads. wdata and rdata are right-aligned: a byte is in [7:0]. A load's
 //   response carries the bytes unextended; sign-extend in the core. A store
 //   gets a response too, with only err meaningful. The bus model accepts any
 //   alignment -- Zicclsm puts misaligned accesses in hardware, and a cache
-//   that cannot cross a line will make the core split them, but not yet.
+//   that cannot cross a line will make the core split them at lines, as it
+//   now splits them at pages.
 //
 // Interrupts and time
 //   irq_* are the platform's interrupt lines, level-sensitive, in mip's
@@ -63,11 +69,13 @@
 //   mode        privilege the step ran in (3 M, 1 S, 0 U)
 //   pc_rdata    where the step began; pc_wdata where the next one begins
 //   rd_addr     the x register written, 0 for none; rd_wdata its new value
-//   mem_*       the data access, if any: addr and size as on dmem, load
+//   mem_*       the data access, if any: addr (virtual) and size, load
 //               and/or store (an AMO is both), rdata the bytes loaded and
 //               wdata the bytes stored, right-aligned like the bus.
+//               mem_paddr is where the access's first byte is in memory
+//               (the testbench watches tohost by it).
 //   irq         the interrupt lines as the step sampled them, in mip's bit
-//               positions (MEIP, MTIP, MSIP): what decided whether it took
+//               positions (MEIP, SEIP, MTIP, MSIP): what decided whether it took
 //               an interrupt and what a read of mip in it returns. The
 //               checker hands these to the reference, so the lines may
 //               change at any time without the two disagreeing.
@@ -134,6 +142,7 @@ module core
     output logic [4:0]  rvfi_rd_addr,
     output logic [63:0] rvfi_rd_wdata,
     output logic [63:0] rvfi_mem_addr,
+    output logic [63:0] rvfi_mem_paddr,
     output logic [3:0]  rvfi_mem_size,
     output logic        rvfi_mem_load,
     output logic        rvfi_mem_store,
@@ -153,64 +162,82 @@ module core
     output logic [1:0]  dbg_priv
 );
 
-    // Supervisor interrupts come with S-mode.
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic unused;
-    assign unused = irq_sei;
-    /* verilator lint_on UNUSEDSIGNAL */
-
     // ------------------------------------------------------------------
     // One instruction at a time:
     //
-    //   FETCH       the step boundary: take an interrupt if one is due, else
-    //               request the instruction at pc, unless PMP refuses it
+    //   FETCH       the step boundary: take an interrupt if one is due; else,
+    //               under translation, walk for pc's page first (WALK); then
+    //               request the instruction, unless PMP refuses it
     //   FETCH_WAIT  wait for it; a bus error, or PMP's refusal, is an
     //               instruction access fault. An interrupt retires here.
     //   FETCH2      a 32-bit instruction at pc 2 mod 4 straddles two
-    //   FETCH2_WAIT words: fetch its upper half from the next one, where a
-    //               bus error or PMP's refusal faults with mtval = pc + 2
+    //   FETCH2_WAIT words: fetch its upper half from the next one (walking
+    //               first if that is on the next page), where a fault has
+    //               mtval = pc + 2
     //
     // Every fetch is of the aligned word holding the parcel wanted, so a
     // fault always belongs to the parcel that needed it: a compressed
     // instruction at the end of memory, or of what PMP allows, does not
     // fault for the word past it.
-    //   EXEC        decode and execute; everything but a load or store
+    //   EXEC        decode and execute; everything but a memory access
     //               retires (or traps) at the end of this cycle
-    //   MEM         request the load or store
-    //   MEM_WAIT    wait for it; it retires (or faults) when the response comes
+    //   DCHK        a load, store or atomic, once translated (by WALK, or
+    //               not at all in Bare or M): PMP and the PMAs for each of
+    //               its pieces (two when it crosses a page, each translated
+    //               on its own); an SC without its reservation retires here
+    //   MEM         request the access (a piece at a time)
+    //   MEM_WAIT    wait for it; it retires (or faults) when the last
+    //               piece's response comes
     //   AMO_ST      an AMO's store, of what it computed from the value MEM
     //   AMO_ST_WAIT loaded: it retires (or faults) when the response comes
     //   MULDIV      wait for the multiplier/divider (65 cycles, always), then
     //               retire with its result
     //   WFI         after a WFI retires, wait until an interrupt is pending
     //               and enabled in mie, as Spike and the interpreter do; the
-    //               next FETCH then takes it, or (with mstatus.MIE clear in
-    //               M) fetches the instruction after the WFI
+    //               next FETCH then takes it, or fetches the instruction
+    //               after the WFI
+    //   WALK        the Sv39 walk, a level per PTE read on the data bus:
+    //   WALK_WAIT   WALK checks the PTE's address with PMP (as an S-mode
+    //               load) and requests it; WALK_WAIT reads it and goes down
+    //               a level, faults, or returns the page to whoever asked
+    //
+    // There is no TLB: every fetch and every access walks (the walk is the
+    // spec's, so there is nothing for SFENCE.VMA to flush).
     //
     // A step retires at one clock edge, where the register file, CSRs, pc
     // and the RVFI registers are all written together, so rvfi_valid is
     // high in the cycle after (the next FETCH) with the state already
-    // committed, as the testbench's contract asks.
+    // committed, as the testbench's contract asks. Nothing retires at the
+    // edge after that one: the testbench reads the debug ports there.
     // ------------------------------------------------------------------
     typedef enum logic [3:0] {
-        S_FETCH, S_FETCH_WAIT, S_FETCH2, S_FETCH2_WAIT, S_EXEC, S_MEM, S_MEM_WAIT,
-        S_AMO_ST, S_AMO_ST_WAIT, S_MULDIV, S_WFI
+        S_FETCH, S_FETCH_WAIT, S_FETCH2, S_FETCH2_WAIT, S_EXEC, S_DCHK, S_MEM, S_MEM_WAIT,
+        S_AMO_ST, S_AMO_ST_WAIT, S_MULDIV, S_WFI, S_WALK, S_WALK_WAIT
     } state_t;
     state_t state;
+
+    // Who a walk is for, and so where it returns.
+    typedef enum logic [1:0] { W_FETCH, W_FETCH2, W_DATA } walk_for_t;
 
     logic [63:0] pc;
     logic [63:0] fetch_addr;
     logic [31:0] insn;
     logic [63:0] order;
-    // The data access, latched in EXEC for MEM and MEM_WAIT.
-    logic [63:0] mem_addr;
+    // The data access, latched in EXEC: its virtual address, the bytes to
+    // store, and (under translation) the physical page of each piece.
+    logic [63:0] mem_va;
     logic [63:0] mem_wdata;
+    logic [43:0] dpage0, dpage1;
+    logic        piece;         // DCHK: the piece being checked
+    logic        bp;            // MEM: the piece on the bus
+    logic [63:0] lo_bytes;      // the first piece's bytes, of a load that crosses a page
     logic [63:0] amo_old;       // an AMO's loaded value, extended: its rd
     logic [63:0] amo_raw;       // ... and the bytes as the bus gave them, for RVFI
-    // A: the reservation an LR takes and the next SC uses up. It covers the
-    // LR's own bytes (the interpreter's choice, as sail's; Spike's is the
-    // 64-byte block, and the checker resyncs after an SC whose outcome the
-    // two decide differently). An SC matches it by size and doubleword.
+    // A: the reservation an LR takes and the next SC uses up, on the
+    // physical address. It covers the LR's own bytes (the interpreter's
+    // choice, as sail's; Spike's is the 64-byte block, and the checker
+    // resyncs after an SC whose outcome the two decide differently). An SC
+    // matches it by size and doubleword.
     logic        res_valid;
     logic        res_d;         // an LR.D's (8 bytes), else an LR.W's
     logic [63:3] res_dw;
@@ -218,6 +245,13 @@ module core
     logic        irq_pend;      // FETCH took an interrupt: FETCH_WAIT retires it
     logic [4:0]  irq_cause;     // ... with this cause
     logic        fetch_held;    // FETCH's request is out, waiting for ready
+    logic [43:0] ipage;         // the physical page of the word being fetched ...
+    logic        fx_ok;         // ... walked for this fetch (FETCH or FETCH2)
+    // The walk.
+    logic [63:0] wk_va;
+    logic [1:0]  wk_lvl;
+    logic [43:0] wk_ppn;        // the table being read
+    walk_for_t   wk_for;
 
     // C: a 16-bit instruction (low bits not 11) is expanded to the 32-bit
     // one it stands for; `insn` keeps what was fetched, for mtval and RVFI.
@@ -252,39 +286,129 @@ module core
     );
 
     wire [3:0]  mem_size = 4'd1 << d.funct3[1:0];   // a load's or store's width
-    // What PMP checks as a store: stores, SCs and AMOs (which need W, and W
-    // implies R), so an AMO's faults are all store/AMO faults.
+    // What PMP and the walk check as a store: stores, SCs and AMOs (which
+    // need W, and W implies R), so an AMO's faults are all store/AMO faults.
     wire        writes_mem = d.kind == K_STORE || d.kind == K_SC || d.kind == K_AMO;
     wire        is_atomic  = d.kind == K_LR || d.kind == K_SC || d.kind == K_AMO;
+    wire        is_mem     = d.kind == K_LOAD || d.kind == K_STORE || is_atomic;
     wire [63:0] mem_ea     = rs1v + d.imm;          // a load's or store's address
 
     // CSR file, privilege and PMP.
-    logic [63:0] csr_rdata, csr_wdata, csr_wresult, mtvec_base, mepc;
-    logic        csr_exists, csr_denied, csr_we, tw, wake, trap, mret;
+    logic [63:0] csr_rdata, csr_wdata, csr_wresult, trap_base, mepc, sepc;
+    logic        csr_exists, csr_denied, csr_we, tw, tsr, tvm, wake, trap, mret, sret;
     logic        retire;     // this edge ends a step (see Retirement below)
     logic [63:0] trap_cause, trap_tval;
-    logic [1:0]  priv;
-    logic        mtvec_vec, irq_take, irq_sample;
+    logic [1:0]  priv, d_priv;
+    logic        trap_vec, irq_take, irq_sample;
     logic [4:0]  irq_code;
     logic [63:0] mip_lines;
+    logic        satp_sv39, sum, mxr, pbmte;
+    logic [43:0] satp_ppn;
     logic        pmp_i_ok, pmp_d_ok;
-    logic [63:0] pmp_d_tval;
+    logic [63:0] i_pa, chk_addr;
+    logic [3:0]  chk_size;
+    logic        chk_store;
+    logic [1:0]  chk_priv;
     csr u_csr (
         .clk, .rst,
         .addr(d.csr_addr), .rdata(csr_rdata), .exists(csr_exists),
         .we(csr_we), .wdata(csr_wdata), .wresult(csr_wresult), .denied(csr_denied),
         .retired(retire && !trap), .mtime,
-        .trap, .trap_cause, .trap_tval, .trap_epc(pc),
-        .mret,
-        .irq_mei, .irq_mti, .irq_msi, .sample(irq_sample), .step(retire), .mip_out(mip_lines),
-        .priv, .mtvec_base, .mtvec_vec, .mepc_out(mepc), .tw, .wake, .irq_take, .irq_code,
-        .i_addr(fetch_addr), .i_ok(pmp_i_ok),
-        .d_addr(mem_ea), .d_size(mem_size), .d_store(writes_mem),
-        .d_ok(pmp_d_ok), .d_tval(pmp_d_tval),
+        .trap, .trap_cause, .trap_tval, .trap_epc(pc), .trap_base, .trap_vec,
+        .mret, .sret, .mepc_out(mepc), .sepc_out(sepc),
+        .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire),
+        .mip_out(mip_lines),
+        .priv, .tw, .tsr, .tvm, .d_priv, .satp_sv39, .satp_ppn, .sum, .mxr, .pbmte,
+        .wake, .irq_take, .irq_code,
+        .i_addr(i_pa), .i_ok(pmp_i_ok),
+        .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_check_priv(chk_priv),
+        .d_ok(pmp_d_ok),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
     );
     assign dbg_priv = priv;
     assign sleeping = state == S_WFI;
+
+    // Translation is on for fetches below M, and for loads and stores whose
+    // privilege (MPRV applied) is below M, when satp's MODE is Sv39.
+    wire xl_i = satp_sv39 && priv != PRIV_M;
+    wire xl_d = satp_sv39 && d_priv != PRIV_M;
+
+    // ------------------------------------------------------------------
+    // The data access's pieces: one, or two when it crosses a 4 KiB page
+    // (Zicclsm), each translated and checked on its own and each its own
+    // bus access, with the bytes joined again. (Atomics are aligned, so
+    // never cross.)
+    // ------------------------------------------------------------------
+    wire [12:0] end_off  = {1'b0, mem_va[11:0]} + {9'b0, mem_size};
+    wire        crossing = end_off > 13'h1000;
+    wire [3:0]  len0     = crossing ? 4'(13'h1000 - {1'b0, mem_va[11:0]}) : mem_size;
+    wire [3:0]  len1     = mem_size - len0;
+    wire [63:0] va1      = {mem_va[63:12] + 52'd1, 12'b0};
+    wire [63:0] pa0      = xl_d ? {8'b0, dpage0, mem_va[11:0]} : mem_va;
+    wire [63:0] pa1      = xl_d ? {8'b0, dpage1, 12'b0} : va1;
+    wire [63:0] len0_mask = (64'd1 << {len0, 3'b000}) - 64'd1;
+
+    // ------------------------------------------------------------------
+    // The walk (Sv39, with Svade, Svpbmt and Svnapot)
+    // ------------------------------------------------------------------
+    wire        wk_fetch = wk_for != W_DATA;
+    wire        wk_store = !wk_fetch && writes_mem;
+    wire [1:0]  wk_priv  = wk_fetch ? priv : d_priv;
+    wire [8:0]  wk_vpn   = wk_lvl == 2'd2 ? wk_va[38:30] : wk_lvl == 2'd1 ? wk_va[29:21] : wk_va[20:12];
+    wire [63:0] pte_addr = {8'b0, wk_ppn, wk_vpn, 3'b000};
+    // Bits 63:39 must all equal bit 38.
+    wire        canonical = wk_va[63:38] == '0 || wk_va[63:38] == '1;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [63:0] pte   = dmem_rsp_rdata;     // G (5) and the software bits (9:8) unused
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [43:0] pte_ppn = pte[53:10];
+    wire        pte_v = pte[0], pte_r = pte[1], pte_w = pte[2], pte_x = pte[3];
+    wire        pte_u = pte[4], pte_a = pte[6], pte_d = pte[7], pte_n = pte[63];
+    wire [1:0]  pte_pbmt = pte[62:61];
+    // Reserved bits (60:54), and a PBMT that is reserved or not enabled,
+    // fault anywhere.
+    wire        pte_bad = pte[60:54] != '0 || (pte_pbmt != 2'd0 && !pbmte) || pte_pbmt == 2'd3;
+    wire        pte_table = pte_v && !pte_r && !pte_w && !pte_x;
+    // A pointer to the next level: D, A, U, N and PBMT are reserved in one,
+    // and there is no level below 0.
+    wire        table_bad = pte_d || pte_a || pte_u || pte_n || pte_pbmt != 2'd0 || wk_lvl == 2'd0;
+    wire        s_mode    = wk_priv == PRIV_S;
+    wire        leaf_bad  =
+        // U pages are U's, and S's (with SUM) to load and store but never
+        // to execute; other pages are S's alone.
+        (pte_u ? s_mode && (wk_fetch || !sum) : !s_mode)
+        || !pte_v || (!pte_r && pte_w)
+        // Svnapot: only a 64 KiB page at level 0 (PPN[3:0] = 1000).
+        || (pte_n && (wk_lvl != 2'd0 || pte_ppn[3:0] != 4'b1000))
+        // A superpage's PPN must be aligned to its size.
+        || (wk_lvl == 2'd2 && pte_ppn[17:0] != '0) || (wk_lvl == 2'd1 && pte_ppn[8:0] != '0)
+        || (wk_fetch ? !pte_x : wk_store ? !pte_w : !(pte_r || (mxr && pte_x)))
+        // Svade: A clear, or D clear on a store, faults for software to set.
+        || !pte_a || (wk_store && !pte_d);
+    wire [43:0] leaf_ppn = wk_lvl == 2'd2 ? {pte_ppn[43:18], wk_va[29:12]}
+                         : wk_lvl == 2'd1 ? {pte_ppn[43:9], wk_va[20:12]}
+                         : pte_n          ? {pte_ppn[43:4], wk_va[15:12]} : pte_ppn;
+    wire [63:0] wk_tval  = wk_for == W_FETCH ? pc : wk_for == W_FETCH2 ? pc + 64'd2 : wk_va;
+    wire [63:0] wk_page_cause  = wk_fetch ? CAUSE_FETCH_PAGE : wk_store ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE;
+    wire [63:0] wk_access_cause = wk_fetch ? CAUSE_FETCH_ACCESS
+                                : wk_store ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+
+    // PMP's data port: a PTE read in WALK (an S-mode load, as the spec has
+    // it), else the piece DCHK checks.
+    always_comb begin
+        if (state == S_WALK) begin
+            chk_addr  = pte_addr;
+            chk_size  = 4'd8;
+            chk_store = 1'b0;
+            chk_priv  = PRIV_S;
+        end else begin
+            chk_addr  = piece ? pa1 : pa0;
+            chk_size  = piece ? len1 : len0;
+            chk_store = writes_mem;
+            chk_priv  = d_priv;
+        end
+    end
 
     // ------------------------------------------------------------------
     // Execute (combinational, from insn and the registers)
@@ -327,12 +451,12 @@ module core
         endcase
     wire csr_illegal = !csr_exists
                     || priv < d.csr_addr[9:8]                       // too privileged
-                    || csr_denied                                   // a counter mcounteren hides
+                    || csr_denied                                   // counteren, TVM
                     || (csr_writes && d.csr_addr[11:10] == 2'b11);  // read-only
 
     // The exception, if any, this instruction raises in EXEC. Misaligned
     // loads and stores are not exceptions here: Zicclsm, and the bus takes
-    // them.
+    // them. Translation and PMP come later (WALK, DCHK).
     logic        exc;
     logic [63:0] exc_cause, exc_tval;
     always_comb begin
@@ -342,11 +466,15 @@ module core
         if (!d.legal || (compressed && !c_legal)
             || (d.kind == K_CSR && csr_illegal)
             || (d.kind == K_MRET && priv != PRIV_M)
-            || (d.kind == K_WFI && priv != PRIV_M && tw)) begin
+            || (d.kind == K_SRET && (priv == PRIV_U || (priv == PRIV_S && tsr)))
+            || (d.kind == K_SFENCE_VMA && (priv == PRIV_U || (priv == PRIV_S && tvm)))
+            || (d.kind == K_SFENCE_INVAL && priv == PRIV_U)
+            // With S, WFI is always illegal in U; TW makes it so in S too.
+            || (d.kind == K_WFI && (priv == PRIV_U || (priv == PRIV_S && tw)))) begin
             exc = 1'b1;
         end else if (d.kind == K_ECALL) begin
             exc       = 1'b1;
-            exc_cause = priv == PRIV_M ? CAUSE_ECALL_M : CAUSE_ECALL_U;
+            exc_cause = priv == PRIV_M ? CAUSE_ECALL_M : priv == PRIV_S ? CAUSE_ECALL_S : CAUSE_ECALL_U;
             exc_tval  = '0;
         end else if (d.kind == K_EBREAK) begin
             exc       = 1'b1;
@@ -354,41 +482,31 @@ module core
             exc_tval  = pc;
         end else if (is_atomic && (d.funct3[0] ? mem_ea[2:0] != 3'd0 : mem_ea[1:0] != 2'd0)) begin
             // Zicclsm does not cover A: a misaligned LR, SC or AMO traps,
-            // before PMP is asked, as on the interpreter. (Spike raises an
-            // access fault instead, which the spec also allows; the checker
-            // resyncs after one.)
+            // before translation or PMP, as on the interpreter. (Spike
+            // raises an access fault instead, which the spec also allows;
+            // the checker resyncs after one.)
             exc       = 1'b1;
             exc_cause = d.kind == K_LR ? CAUSE_LOAD_MISALIGNED : CAUSE_STORE_MISALIGNED;
-            exc_tval  = mem_ea;
-        end else if ((d.kind == K_LOAD || d.kind == K_STORE || is_atomic) && !pmp_d_ok) begin
-            // PMP refuses the access before it reaches the bus. An SC is
-            // checked as its store even when its reservation has gone.
-            exc       = 1'b1;
-            exc_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
-            exc_tval  = pmp_d_tval;
-        end else if ((d.kind == K_LR || d.kind == K_SC) && mem_ea < MEM_BASE) begin
-            // LR and SC need memory that can be reserved, as in Spike: on a
-            // device they fault without touching it (an SC even when it
-            // would have failed anyway).
-            exc       = 1'b1;
-            exc_cause = d.kind == K_LR ? CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS;
             exc_tval  = mem_ea;
         end
     end
 
-    wire        sc_ok      = res_valid && res_d == d.funct3[0] && res_dw == mem_ea[63:3];
+    wire sc_ok = res_valid && res_d == d.funct3[0] && res_dw == pa0[63:3];
 
-    // Loads: the bus returns the bytes right-aligned and unextended.
+    // Loads: the bus returns the bytes right-aligned and unextended; a load
+    // that crossed a page has its first piece's bytes in lo_bytes.
+    wire [63:0] ld_bytes = bp ? (lo_bytes & len0_mask) | (dmem_rsp_rdata << {len0, 3'b000})
+                              : dmem_rsp_rdata;
     logic [63:0] load_value;
     always_comb
         case (d.funct3)
-            3'b000:  load_value = {{56{dmem_rsp_rdata[7]}},  dmem_rsp_rdata[7:0]};    // LB
-            3'b001:  load_value = {{48{dmem_rsp_rdata[15]}}, dmem_rsp_rdata[15:0]};   // LH
-            3'b010:  load_value = {{32{dmem_rsp_rdata[31]}}, dmem_rsp_rdata[31:0]};   // LW
-            3'b100:  load_value = {56'b0, dmem_rsp_rdata[7:0]};                       // LBU
-            3'b101:  load_value = {48'b0, dmem_rsp_rdata[15:0]};                      // LHU
-            3'b110:  load_value = {32'b0, dmem_rsp_rdata[31:0]};                      // LWU
-            default: load_value = dmem_rsp_rdata;                                     // LD
+            3'b000:  load_value = {{56{ld_bytes[7]}},  ld_bytes[7:0]};     // LB
+            3'b001:  load_value = {{48{ld_bytes[15]}}, ld_bytes[15:0]};    // LH
+            3'b010:  load_value = {{32{ld_bytes[31]}}, ld_bytes[31:0]};    // LW
+            3'b100:  load_value = {56'b0, ld_bytes[7:0]};                  // LBU
+            3'b101:  load_value = {48'b0, ld_bytes[15:0]};                 // LHU
+            3'b110:  load_value = {32'b0, ld_bytes[31:0]};                 // LWU
+            default: load_value = ld_bytes;                                // LD
         endcase
 
     wire [63:0] size_mask = d.funct3[1:0] == 2'd3 ? '1 : (64'd1 << (8 * mem_size)) - 64'd1;
@@ -415,16 +533,20 @@ module core
     // Interrupts: decided at the step boundary, in FETCH, before anything
     // is fetched -- but only until the fetch request is out, since a request
     // must then be held. The lines are sampled into mip in the same cycles,
-    // so the last sample is the one the decision was made on.
+    // so the last sample is the one the decision was made on. (A walk for
+    // the fetch comes back to FETCH, which decides again.)
     // ------------------------------------------------------------------
     wire take_irq = state == S_FETCH && !fetch_held && irq_take;
     assign irq_sample = state == S_FETCH && !fetch_held;
+
+    // Fetches that need a walk first.
+    wire f1_walk = xl_i && !fx_ok;
+    wire f2_walk = xl_i && !fx_ok && pc[11:2] == 10'h3FF;   // the next word is on the next page
 
     // ------------------------------------------------------------------
     // Retirement: what this cycle's edge commits, if anything
     // ------------------------------------------------------------------
     logic [63:0] next_pc;
-    logic        is_mem;        // EXEC goes on to MEM
     // The step retiring now made a data access (RVFI's mem_* fields).
     wire mem_step = state == S_MEM_WAIT || state == S_AMO_ST_WAIT;
     assign md_start = state == S_EXEC && !exc && d.kind == K_MULDIV;
@@ -434,12 +556,11 @@ module core
         trap_cause = exc_cause;
         trap_tval  = exc_tval;
         mret       = 1'b0;
+        sret       = 1'b0;
         csr_we     = 1'b0;
         rf_we      = 1'b0;
         rf_wdata   = alu_y;
         next_pc    = pc_next;
-        is_mem     = d.kind == K_LOAD || d.kind == K_STORE || d.kind == K_LR
-                  || d.kind == K_AMO || (d.kind == K_SC && sc_ok);
 
         case (state)
             S_FETCH2_WAIT:
@@ -461,6 +582,30 @@ module core
                     trap_cause = CAUSE_FETCH_ACCESS;
                     trap_tval  = pc;
                 end
+            S_WALK:
+                if (!canonical) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = wk_page_cause;
+                    trap_tval  = wk_tval;
+                end else if (!pmp_d_ok) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = wk_access_cause;
+                    trap_tval  = wk_tval;
+                end
+            S_WALK_WAIT:
+                if (dmem_rsp_valid && dmem_rsp_err) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = wk_access_cause;
+                    trap_tval  = wk_tval;
+                end else if (dmem_rsp_valid && (pte_bad || (pte_table ? table_bad : leaf_bad))) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = wk_page_cause;
+                    trap_tval  = wk_tval;
+                end
             S_EXEC:
                 if (exc) begin
                     retire = 1'b1;
@@ -476,9 +621,32 @@ module core
                                  begin rf_we = 1'b1; rf_wdata = pc_next; end
                         K_CSR:   begin rf_we = 1'b1; rf_wdata = csr_rdata; csr_we = csr_writes; end
                         K_MRET:  begin mret = 1'b1; next_pc = mepc; end
-                        K_SC:    begin rf_we = 1'b1; rf_wdata = 64'd1; end  // no reservation: fails
-                        default: ;  // BRANCH, FENCE, WFI (which waits in S_WFI)
+                        K_SRET:  begin sret = 1'b1; next_pc = sepc; end
+                        // BRANCH, FENCE, the SFENCEs (no TLB), WFI (which
+                        // waits in S_WFI)
+                        default: ;
                     endcase
+                end
+            S_DCHK:
+                if (!pmp_d_ok) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                    trap_tval  = piece ? va1 : mem_va;
+                end else if ((d.kind == K_LR || d.kind == K_SC) && pa0 < MEM_BASE) begin
+                    // LR and SC need memory that can be reserved, as in
+                    // Spike: on a device they fault without touching it (an
+                    // SC even when it would have failed anyway).
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = d.kind == K_LR ? CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS;
+                    trap_tval  = mem_va;
+                end else if (d.kind == K_SC && !sc_ok) begin
+                    // No reservation: the SC fails, having been translated
+                    // and checked as its store, as in Spike.
+                    retire   = 1'b1;
+                    rf_we    = 1'b1;
+                    rf_wdata = 64'd1;
                 end
             S_MULDIV:
                 if (md_done) begin
@@ -487,13 +655,14 @@ module core
                     rf_wdata = md_result;
                 end
             S_MEM_WAIT:
-                // An AMO's load goes on to its store, unless it faulted.
-                if (dmem_rsp_valid && (d.kind != K_AMO || dmem_rsp_err)) begin
+                // An AMO's load goes on to its store, and a crossing
+                // access's first piece to its second, unless it faulted.
+                if (dmem_rsp_valid && (dmem_rsp_err || (d.kind != K_AMO && (bp || !crossing)))) begin
                     retire = 1'b1;
                     if (dmem_rsp_err) begin
                         trap       = 1'b1;
                         trap_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
-                        trap_tval  = mem_addr;
+                        trap_tval  = bp ? va1 : mem_va;
                     end else if (d.kind == K_LOAD || d.kind == K_LR) begin
                         rf_we    = 1'b1;
                         rf_wdata = load_value;
@@ -508,7 +677,7 @@ module core
                     if (dmem_rsp_err) begin
                         trap       = 1'b1;
                         trap_cause = CAUSE_STORE_ACCESS;
-                        trap_tval  = mem_addr;
+                        trap_tval  = mem_va;
                     end else begin
                         rf_we    = 1'b1;
                         rf_wdata = amo_old;
@@ -516,26 +685,40 @@ module core
                 end
             default: ;
         endcase
-        if (trap) next_pc = mtvec_base + (irq_pend && mtvec_vec ? {57'b0, irq_cause, 2'b00} : 64'd0);
+        if (trap) next_pc = trap_base + (irq_pend && trap_vec ? {57'b0, irq_cause, 2'b00} : 64'd0);
     end
 
     // ------------------------------------------------------------------
     // Buses
     // ------------------------------------------------------------------
-    // The aligned word holding pc's parcel, or (FETCH2) the one after.
+    // The aligned word holding pc's parcel, or (FETCH2) the one after, and
+    // where it is.
     assign fetch_addr     = {pc[63:2] + {61'b0, state == S_FETCH2}, 2'b00};
-    assign imem_req_valid = ((state == S_FETCH && !take_irq) || state == S_FETCH2) && pmp_i_ok;
-    assign imem_req_addr  = fetch_addr;
+    assign i_pa           = xl_i ? {8'b0, ipage, fetch_addr[11:0]} : fetch_addr;
+    assign imem_req_valid = ((state == S_FETCH && !take_irq && !f1_walk)
+                             || (state == S_FETCH2 && !f2_walk)) && pmp_i_ok;
+    assign imem_req_addr  = i_pa;
 
-    assign dmem_req_valid = state == S_MEM || state == S_AMO_ST;
-    assign dmem_req_addr  = mem_addr;
-    assign dmem_req_size  = mem_size;
-    assign dmem_req_we    = state == S_AMO_ST || d.kind == K_STORE || d.kind == K_SC;
-    assign dmem_req_wdata = mem_wdata;
+    wire walk_req = state == S_WALK && canonical && pmp_d_ok;
+    assign dmem_req_valid = state == S_MEM || state == S_AMO_ST || walk_req;
+    assign dmem_req_addr  = state == S_WALK ? pte_addr : bp ? pa1 : pa0;
+    assign dmem_req_size  = state == S_WALK ? 4'd8 : bp ? len1 : len0;
+    assign dmem_req_we    = state == S_AMO_ST
+                         || (state == S_MEM && (d.kind == K_STORE || d.kind == K_SC));
+    assign dmem_req_wdata = bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
 
     // ------------------------------------------------------------------
     // State
     // ------------------------------------------------------------------
+    // Starting a walk: the address and who it is for.
+    task automatic start_walk(input logic [63:0] va, input walk_for_t who);
+        wk_va  <= va;
+        wk_lvl <= 2'd2;
+        wk_ppn <= satp_ppn;
+        wk_for <= who;
+        state  <= S_WALK;
+    endtask
+
     always_ff @(posedge clk) begin
         rvfi_valid <= 1'b0;
         if (rst) begin
@@ -545,6 +728,9 @@ module core
             fetch_held   <= 1'b0;
             irq_pend     <= 1'b0;
             res_valid    <= 1'b0;
+            fx_ok        <= 1'b0;
+            piece        <= 1'b0;
+            bp           <= 1'b0;
             order <= '0;
         end else begin
             case (state)
@@ -554,10 +740,14 @@ module core
                 S_FETCH: if (take_irq) begin
                     irq_pend   <= 1'b1;
                     irq_cause  <= irq_code;
+                    fx_ok      <= 1'b0;
                     state      <= S_FETCH_WAIT;
+                end else if (f1_walk) begin
+                    start_walk(fetch_addr, W_FETCH);
                 end else if (!pmp_i_ok || imem_req_ready) begin
                     fetch_denied <= !pmp_i_ok;
                     fetch_held   <= 1'b0;
+                    fx_ok        <= 1'b0;
                     state        <= S_FETCH_WAIT;
                 end else begin
                     fetch_held   <= 1'b1;
@@ -582,8 +772,11 @@ module core
                         state <= S_FETCH2;
                     end
                 end
-                S_FETCH2: if (!pmp_i_ok || imem_req_ready) begin
+                S_FETCH2: if (f2_walk) begin
+                    start_walk(fetch_addr, W_FETCH2);
+                end else if (!pmp_i_ok || imem_req_ready) begin
                     fetch_denied <= !pmp_i_ok;
+                    fx_ok        <= 1'b0;
                     state        <= S_FETCH2_WAIT;
                 end
                 S_FETCH2_WAIT: if (fetch_denied) begin
@@ -594,9 +787,12 @@ module core
                     state       <= imem_rsp_err ? S_FETCH : S_EXEC;
                 end
                 S_EXEC: if (!exc && is_mem) begin
-                    mem_addr  <= mem_ea;
+                    mem_va    <= mem_ea;
                     mem_wdata <= rs2v & size_mask;
-                    state     <= S_MEM;
+                    piece     <= 1'b0;
+                    bp        <= 1'b0;
+                    if (xl_d) start_walk(mem_ea, W_DATA);
+                    else      state <= S_DCHK;
                 end else if (!exc && d.kind == K_MULDIV) begin
                     state <= S_MULDIV;
                 end else if (!exc && d.kind == K_WFI && !wake) begin
@@ -604,10 +800,48 @@ module core
                 end else begin
                     state <= S_FETCH;
                 end
+                S_DCHK: if (retire) begin
+                    state <= S_FETCH;
+                end else if (!piece && crossing) begin
+                    piece <= 1'b1;
+                    if (xl_d) start_walk(va1, W_DATA);
+                end else begin
+                    state <= S_MEM;
+                end
+                S_WALK: if (retire) begin
+                    state <= S_FETCH;
+                end else if (dmem_req_ready) begin
+                    state <= S_WALK_WAIT;
+                end
+                S_WALK_WAIT: if (dmem_rsp_valid) begin
+                    if (retire) begin
+                        state <= S_FETCH;
+                    end else if (pte_table) begin
+                        wk_ppn <= pte_ppn;
+                        wk_lvl <= wk_lvl - 2'd1;
+                        state  <= S_WALK;
+                    end else begin
+                        case (wk_for)
+                            W_FETCH:  begin ipage <= leaf_ppn; fx_ok <= 1'b1; state <= S_FETCH;  end
+                            W_FETCH2: begin ipage <= leaf_ppn; fx_ok <= 1'b1; state <= S_FETCH2; end
+                            default: begin
+                                if (piece) dpage1 <= leaf_ppn;
+                                else       dpage0 <= leaf_ppn;
+                                state <= S_DCHK;
+                            end
+                        endcase
+                    end
+                end
                 S_WFI: if (wake) state <= S_FETCH;
                 S_MEM: if (dmem_req_ready) state <= S_MEM_WAIT;
                 S_MEM_WAIT: if (dmem_rsp_valid) begin
-                    if (d.kind == K_AMO && !dmem_rsp_err) begin
+                    if (dmem_rsp_err) begin
+                        state <= S_FETCH;
+                    end else if (!bp && crossing) begin
+                        lo_bytes <= dmem_rsp_rdata;
+                        bp       <= 1'b1;
+                        state    <= S_MEM;
+                    end else if (d.kind == K_AMO) begin
                         amo_old   <= load_value;
                         amo_raw   <= dmem_rsp_rdata & size_mask;
                         mem_wdata <= amo_new & size_mask;
@@ -627,19 +861,22 @@ module core
             if (retire && !trap && d.kind == K_LR && state == S_MEM_WAIT) begin
                 res_valid <= 1'b1;
                 res_d     <= d.funct3[0];
-                res_dw    <= mem_addr[63:3];
+                res_dw    <= pa0[63:3];
             end else if (retire && !trap && d.kind == K_SC
-                         && (state == S_MEM_WAIT || state == S_EXEC)) begin
+                         && (state == S_MEM_WAIT || state == S_DCHK)) begin
                 res_valid <= 1'b0;
             end
 
             if (retire) begin
                 pc    <= next_pc;
                 order <= order + 64'd1;
+                fx_ok <= 1'b0;
 
                 rvfi_valid     <= 1'b1;
                 rvfi_order     <= order;
-                rvfi_insn      <= state == S_FETCH_WAIT || state == S_FETCH2_WAIT ? 32'd0 : insn;
+                rvfi_insn      <= state == S_FETCH_WAIT || state == S_FETCH2_WAIT
+                                  || ((state == S_WALK || state == S_WALK_WAIT) && wk_fetch)
+                                  ? 32'd0 : insn;
                 rvfi_trap      <= trap;
                 rvfi_intr      <= irq_pend;
                 rvfi_irq       <= mip_lines;
@@ -650,13 +887,14 @@ module core
                 rvfi_pc_wdata  <= next_pc;
                 rvfi_rd_addr   <= rf_we ? d.rd : '0;
                 rvfi_rd_wdata  <= rf_we && d.rd != 5'd0 ? rf_wdata : '0;
-                rvfi_mem_addr  <= mem_step ? mem_addr : '0;
+                rvfi_mem_addr  <= mem_step ? mem_va : '0;
+                rvfi_mem_paddr <= mem_step ? pa0 : '0;
                 rvfi_mem_size  <= mem_step ? mem_size : '0;
                 rvfi_mem_load  <= mem_step && !trap && (d.kind == K_LOAD || d.kind == K_LR
                                                         || d.kind == K_AMO);
                 rvfi_mem_store <= mem_step && !trap && writes_mem;
                 rvfi_mem_rdata <= state == S_AMO_ST_WAIT ? amo_raw
-                                : state == S_MEM_WAIT ? dmem_rsp_rdata & size_mask : '0;
+                                : state == S_MEM_WAIT ? ld_bytes & size_mask : '0;
                 rvfi_mem_wdata <= mem_step ? mem_wdata : '0;
                 rvfi_csr_we    <= csr_we;
                 rvfi_csr_addr  <= d.csr_addr;

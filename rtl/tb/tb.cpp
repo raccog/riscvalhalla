@@ -78,8 +78,8 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb";
-    std::string cosimPriv = "MU";
+    std::string cosimIsa = "rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt";
+    std::string cosimPriv = "MSU";
     std::string cosimLog;
     std::string commitLog;
     std::string wave;
@@ -149,10 +149,35 @@ struct RtlState : ArchState {
     }
     // Physical addresses only, until the core translates: then this needs
     // the core's view of satp (a debug read of the walk, or a walk here).
+    // Translated as the core's loads and stores are (MPRV applied), by an
+    // Sv39 walk that only follows the tables: whether the access would be
+    // allowed is not this function's question.
     bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) override {
+        const auto mstatus = csr(MSTATUS), satp = csr(SATP);
+        u64 mode = priv();
+        if (mode == 3 && mstatus && (*mstatus >> 17) & 1) mode = (*mstatus >> 11) & 3;
         paddr = vaddr;
-        if (!memory.inRam(vaddr, len)) return false;
-        for (u64 i = 0; i < len; ++i) out[i] = static_cast<u8>(memory.read(vaddr + i, 1, Access::Load));
+        if (mode != 3 && satp && (*satp >> 60) == 8) {
+            u64 table = (*satp & ((1ull << 44) - 1)) << 12;
+            bool found = false;
+            for (int level = 2; level >= 0; --level) {
+                const u64 at = table + ((vaddr >> (12 + 9 * level)) & 0x1ff) * 8;
+                if (!memory.inRam(at, 8)) return false;
+                const u64 pte = memory.read(at, 8, Access::Load);
+                if (!(pte & 1)) return false;
+                const u64 ppn = (pte >> 10) & ((1ull << 44) - 1);
+                if (pte & 0xe) {
+                    const u64 keep = level ? (1ull << (9 * level)) - 1 : (pte >> 63) ? 0xf : 0;
+                    paddr = (((ppn & ~keep) | ((vaddr >> 12) & keep)) << 12) | (vaddr & 0xfff);
+                    found = true;
+                    break;
+                }
+                table = ppn << 12;
+            }
+            if (!found) return false;
+        }
+        if (!memory.inRam(paddr, len)) return false;
+        for (u64 i = 0; i < len; ++i) out[i] = static_cast<u8>(memory.read(paddr + i, 1, Access::Load));
         return true;
     }
 };
@@ -214,6 +239,7 @@ private:
     void serveRequests();
     bool stall() { return opt.memStall && std::uniform_int_distribution<unsigned>(0, 99)(rng) < opt.memStall; }
     Commit commitFromRvfi();
+    u64 storePaddr = 0;             // where the last RVFI record's store went
     std::optional<Result> checkTohost(const Commit &c);
     void hostWrite(u64 addr, u64 value);
 };
@@ -274,7 +300,7 @@ void Testbench::serveRequests() {
         const u64 addr = top->dmem_req_addr;
         const u64 size = top->dmem_req_size;
         Bus::Response r{cycle + opt.memLatency, 0, false};
-        if (size != 1 && size != 2 && size != 4 && size != 8) {
+        if (size < 1 || size > 8) {
             r.err = true;
         } else {
             try {
@@ -320,6 +346,7 @@ Commit Testbench::commitFromRvfi() {
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_rdata, false});
     if (top->rvfi_mem_store)
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_wdata, true});
+    storePaddr = top->rvfi_mem_store ? top->rvfi_mem_paddr : 0;
     c.irq = top->rvfi_irq & COMMIT_IRQ_MASK;
     c.time = top->mtime;
     c.io = std::move(io);
@@ -337,9 +364,11 @@ void Testbench::hostWrite(u64 addr, u64 value) {
 
 // Judges tohost once a retired store has written its upper half.
 std::optional<Result> Testbench::checkTohost(const Commit &c) {
+    // By physical address: code under translation stores to tohost through
+    // a virtual one.
     bool upper = false;
     for (const MemAccess &a : c.mem)
-        if (a.store && a.vaddr < tohost + 8 && a.vaddr + a.len > tohost + 4) upper = true;
+        if (a.store && storePaddr < tohost + 8 && storePaddr + a.len > tohost + 4) upper = true;
     if (!upper) return std::nullopt;
     busTohostCycle = 0;
     const u64 value = memory.read(tohost, 8, Access::Load);

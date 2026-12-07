@@ -92,7 +92,8 @@ _start:
     lw    t1, 32(a1)
 
     # Illegal instructions: all zeros (twice: a 16-bit encoding), an
-    # undefined OP encoding, all ones, an unknown SYSTEM word, SRET (no S),
+    # undefined OP encoding, all ones, an unknown SYSTEM word, DRET (only in
+    # debug mode),
     # and the reserved and absent compressed ones: C.ADDI4SPN with a zero
     # immediate, C.FLD (no D), C.ADDIW to x0, C.LUI with zero, C.JR x0,
     # C.LWSP to x0, Zcb's reserved C.SH form and an unused unary one.
@@ -100,7 +101,7 @@ _start:
     .word 0x06000033            # OP, funct7 0000011: nothing here defines it
     .word 0xffffffff
     .word 0x00200073
-    .word 0x10200073
+    .word 0x7b200073
     .half 0x0004                # C.ADDI4SPN x9, 0
     .half 0x2000                # C.FLD
     .half 0x2001                # C.ADDIW x0
@@ -126,11 +127,11 @@ _start:
     csrrsi t1, mhartid, 0       # legal: uimm = 0 does not write
     csrrsi t1, mhartid, 1       # illegal
     csrr  t1, 0x7c0             # illegal: no such CSR
-    csrr  t1, satp              # illegal: no S-mode
+    csrr  t1, 0x5c0             # illegal: no such CSR (a custom S one)
 
     # WARL legalization.
     li    t0, -1
-    csrw  mie, t0               # only MEIE, MTIE, MSIE stick
+    csrw  mie, t0               # only the M and S enables stick
     csrr  t1, mie
     csrw  mie, zero
     csrrw t1, mscratch, t0
@@ -148,7 +149,7 @@ _start:
     li    t0, 0x1000            # MPP = 2 (reserved) becomes U
     csrw  mstatus, t0
     csrr  t1, mstatus
-    li    t0, 0x0800            # MPP = 1 (S, absent) becomes U
+    li    t0, 0x0800            # MPP = 1 (S) sticks
     csrw  mstatus, t0
     csrr  t1, mstatus
     li    t0, -1
@@ -283,7 +284,9 @@ _start:
     csrw  time, zero            # illegal
     csrr  t1, 0xb01             # illegal: there is no mtime CSR
     li    t0, -1
-    csrw  menvcfg, t0           # nothing writable without S and its kin
+    csrw  menvcfg, t0           # FIOM and PBMTE stick
+    csrr  t1, menvcfg
+    csrw  menvcfg, zero
     csrr  t1, menvcfg
     csrw  tselect, t0           # no triggers: reads back 0
     csrr  t1, tselect
@@ -294,8 +297,10 @@ _start:
     csrr  t1, mcounteren
     csrw  mcounteren, zero
 
-    # In U, mcounteren decides which counters can be read: none first,
-    # then cycle, instret and hpmcounter3 but not time.
+    # In U, mcounteren and scounteren decide which counters can be read:
+    # none first; then mcounteren allows cycle, instret and hpmcounter3
+    # but not time, and scounteren none of them; then scounteren allows
+    # cycle and instret.
     la    s1, 6f
     la    t0, umode_cnt
     csrw  mepc, t0
@@ -308,7 +313,15 @@ _start:
     csrw  mepc, t0
     csrw  mstatus, zero
     mret
-7:  csrw  mcounteren, zero
+7:  li    t0, 0b0101
+    csrw  scounteren, t0
+    la    s1, 9f
+    la    t0, umode_cnt
+    csrw  mepc, t0
+    csrw  mstatus, zero
+    mret
+9:  csrw  mcounteren, zero
+    csrw  scounteren, zero
 
     # U-mode: privileged things trap.
     la    s1, 3f
@@ -316,7 +329,8 @@ _start:
     csrw  mepc, t0
     csrw  mstatus, zero         # MPP = U
     mret
-3:  # Back in M (the handler set MPP = M). With TW set, WFI traps in U.
+3:  # Back in M (the handler set MPP = M). With S, WFI traps in U whatever
+    # TW says; here TW is set too.
     # (irq.S runs the WFIs that wait.)
     li    t0, 1 << 21
     csrw  mstatus, t0
@@ -360,6 +374,10 @@ umode:
     csrr  t1, mstatus           # illegal from U
     csrr  t1, mscratch          # illegal from U
     mret                        # illegal from U
+    sret                        # illegal from U
+    sfence.vma                  # illegal from U
+    .word 0x18000073            # SFENCE.W.INVAL (Svinval): illegal from U
+    csrr  t1, sstatus           # illegal from U
     ecall                       # back to M, at s1
 umode_cnt:
     rdcycle   t1
@@ -395,7 +413,7 @@ umode_nox:
     nop
     ret
 umode_wfi:
-    wfi                         # illegal: TW is set
+    wfi                         # illegal: U, and TW is set
     ecall
 
     .align 2

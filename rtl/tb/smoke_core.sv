@@ -51,6 +51,7 @@ module smoke_core (
     output logic [4:0]  rvfi_rd_addr,
     output logic [63:0] rvfi_rd_wdata,
     output logic [63:0] rvfi_mem_addr,
+    output logic [63:0] rvfi_mem_paddr,     // = rvfi_mem_addr: no translation
     output logic [3:0]  rvfi_mem_size,
     output logic        rvfi_mem_load,
     output logic        rvfi_mem_store,
@@ -142,6 +143,7 @@ module smoke_core (
                     rvfi_rd_addr   <= '0;
                     rvfi_rd_wdata  <= '0;
                     rvfi_mem_addr  <= '0;
+                    rvfi_mem_paddr <= '0;
                     rvfi_mem_size  <= '0;
                     rvfi_mem_load  <= 1'b0;
                     rvfi_mem_store <= 1'b0;
@@ -180,6 +182,7 @@ module smoke_core (
                 end
                 DREQ: if (dmem_req_ready) begin
                     rvfi_mem_addr  <= dmem_req_addr;
+                    rvfi_mem_paddr <= dmem_req_addr;
                     rvfi_mem_size  <= dmem_req_size;
                     rvfi_mem_store <= 1'b1;
                     rvfi_mem_wdata <= dmem_req_wdata;

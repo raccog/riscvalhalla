@@ -929,35 +929,72 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
 is RV64I, M, A, C (with Zcb), B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei,
-Zicntr and Zihpm with M and U modes, PMP and M-mode interrupts on a
-multicycle datapath (FETCH, FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, MEM,
-MEM_WAIT, AMO_ST, AMO_ST_WAIT, MULDIV, plus WFI), one instruction at a time, CPI about 3 to 4
-outside M.
+Zicntr and Zihpm with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot
+and Svinval), PMP and interrupts on a multicycle datapath (FETCH,
+FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, DCHK, MEM, MEM_WAIT, AMO_ST,
+AMO_ST_WAIT, MULDIV, WALK, WALK_WAIT, plus WFI), one instruction at a
+time, CPI about 3 to 4 outside M and paging (about 13 when every fetch and
+access walks).
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/regfile.sv`
-and `rtl/csr.sv` (the M-mode trap CSRs, misa, the ID CSRs, mie/mip,
-menvcfg, the trigger stubs and the privilege), which holds
-`rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their events,
-mcounteren, mcountinhibit, and the user counters) and `rtl/pmp.sv`. The
-build order planned from here: S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
+and `rtl/csr.sv` (the M and S trap CSRs, delegation, satp, misa, the ID
+CSRs, mie/mip, menvcfg and senvcfg, the trigger stubs and the privilege),
+which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
+events, mcounteren, scounteren, mcountinhibit, and the user counters) and
+`rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. The build order
+planned from here: F/D, the small RVA23 extensions (Sstc, Sscofpmf,
+Ssstateen, Ssnpm and the rest), then pipelining, H and V.
 
 Choices in the core worth knowing:
 
-- No S-mode yet, so no medeleg/mideleg/satp: an access traps, as in Spike
-  run with `--cosim-priv MU`. mstatus.MPP holds M or U only; S and the
-  reserved 2 become U on a write, as Spike's `legalize_privilege` does.
+- S-mode follows Spike's choices where the spec leaves one: medeleg holds
+  bits 1-9, 12, 13, 15 and 19 (not 0, which cannot happen with C, nor 11);
+  mideleg SSI, STI and SEI; mstatus.MPP's reserved 2 becomes U; FS is
+  writable without F (SD follows it); a satp write with a MODE other than
+  Bare or Sv39 changes nothing. ASIDs are 16 bits. mip.SEIP reads as the
+  PLIC's line ORed with a software bit, and the S-mode software and timer
+  bits are writable (no Sstc yet). Interrupts M keeps come first (MEI,
+  MSI, MTI, SEI, SSI, STI among each), taken below M or with MIE; the
+  delegated ones below S or in S with SIE, never in M. With S, WFI is
+  illegal in U whatever TW says, and in S when TW is set. TSR makes SRET
+  and TVM satp, SFENCE.VMA and SINVAL.VMA illegal in S.
+- Sv39 has no TLB (Ryan's choice, until pipelining): every fetch, and
+  every piece of a load or store, walks from satp in WALK/WALK_WAIT, a PTE
+  read per level on the data bus. So SFENCE.VMA and Svinval's
+  instructions only check privilege. A PTE read is checked by PMP as an
+  S-mode load; one PMP refuses, or that the bus errors on, is an access
+  fault of the original access's kind, with mtval the virtual address.
+  The PTE checks are Spike's: reserved bits 60:54, PBMT 3 or PBMT without
+  menvcfg.PBMTE, and D, A, U, N or PBMT on a pointer are faults; U pages
+  are U's (S may load and store them with SUM, never fetch), MXR lets
+  loads read X pages, superpages must be aligned, Svnapot is only the
+  64 KiB size at level 0, and with Svade a clear A, or a clear D on a
+  store, faults rather than being set. PBMT NC and IO change nothing (one
+  hart, no caches). Translation applies to fetches below M and to loads
+  and stores below M after MPRV. The fetch walk returns to FETCH, which
+  decides interrupts again; a 32-bit instruction straddling onto another
+  page walks again in FETCH2, and faults with mtval = pc + 2.
+- A load or store that crosses a 4 KiB page is two pieces (DCHK, MEM):
+  each translated and checked by PMP on its own, in order, a fault naming
+  the failing piece's virtual address as Spike does, and then each its
+  own bus access (so the bus takes sizes 1 to 8, not only powers of two),
+  joined again for the register. As before, a store writes nothing unless
+  both pieces pass, unlike Spike, which writes the first. RVFI's mem_addr
+  is the virtual address; mem_paddr, the first byte's physical one, is
+  what the testbench watches tohost by.
 - Misaligned loads and stores are done, not trapped (Zicclsm): the data
-  bus takes any alignment. With C, IALIGN is 16, so no jump can be
+  bus takes any alignment within a page. With C, IALIGN is 16, so no jump can be
   misaligned (JALR clears bit 0, and the rest have even offsets).
 - A: an AMO is a read, the operation in the core, then a write, all on
   the data bus (MEM, MEM_WAIT, AMO_ST, AMO_ST_WAIT); the bus has no atomic
   operations, which is fine with one hart and no DMA. The reservation is
-  one doubleword and a size: LR sets it, an SC succeeds only on the same
+  one physical doubleword and a size: LR sets it, an SC succeeds only on the same
   size and doubleword, and every SC that retires clears it, as does
-  nothing else (no other agent writes memory). An SC that fails never
-  reaches the bus. Misaligned LR, SC and AMOs trap (cause 4 for LR, 6 for
+  nothing else (no other agent writes memory). An SC is translated and
+  checked as a store (page faults, PMP, the device check) even when it
+  will fail, as in Spike; one that fails never reaches the bus. Misaligned LR, SC and AMOs trap (cause 4 for LR, 6 for
   the rest) before PMP is checked; Zicclsm covers only plain loads and
   stores. PMP checks SC and AMOs as stores (W). LR and SC below
   0x80000000 (the devices) are access faults, as in Spike, which only
@@ -973,17 +1010,15 @@ Choices in the core worth knowing:
   instruction at 2 mod 4 straddles two words and takes a second fetch
   (FETCH2); a fault there has mtval = pc + 2, as in Spike. A compressed
   instruction in the last halfword of memory runs.
-- mtvec keeps MODE 0 or 1 (bit 1 is dropped, as in Spike); mepc drops
-  bit 0 on a write. misa (with C) is read-only, and the checker resyncs
+- mtvec and stvec keep MODE 0 or 1 (bit 1 is dropped, as in Spike); mepc
+  and sepc drop bit 0 on a write. misa (with C) is read-only, and the checker resyncs
   Spike after a write to it, as it does for the interpreter.
-- Interrupts (MEI, MSI, MTI) are taken at the step boundary, in FETCH,
-  before anything is fetched, by the spec's priority (MEI, MSI, MTI), when
-  pending, enabled in mie, and either below M or with mstatus.MIE set. The
-  decision is on the live lines, which FETCH samples into mip in the same
+- Interrupts are taken at the step boundary, in FETCH, before anything is
+  fetched (by the rules in the S-mode entry above). The decision is on the live lines, which FETCH samples into mip in the same
   cycle, but only until the fetch request is out (a request must be held),
   so mip in a step is what the step was decided on. The interrupt retires
-  in FETCH_WAIT as a step of its own (`rvfi_intr`), with mtval 0, to
-  mtvec's base plus 4 * cause when MODE is 1 (vectored).
+  in FETCH_WAIT as a step of its own (`rvfi_intr`), with xtval 0, to
+  xtvec's base plus 4 * cause when MODE is 1 (vectored).
 - `rvfi_irq` reports the lines each step sampled, and the testbench hands
   those to Spike, so lines may move at any cycle without a false
   divergence. The debug port shows mip as the last step sampled it (a
@@ -991,9 +1026,8 @@ Choices in the core worth knowing:
   the testbench reads.
 - A WFI that is allowed retires, then waits in `S_WFI` until mie and the
   live lines share a bit, as Spike and the interpreter wait; the next
-  FETCH takes the interrupt, or with mstatus.MIE clear in M goes on to the
-  instruction after. `sleeping` is high while it waits. TW makes WFI
-  illegal in U.
+  FETCH takes the interrupt, or (when it is not enabled where the hart
+  is) goes on to the instruction after. `sleeping` is high while it waits.
 - The ID CSRs read zero; the checker copies their reads from the core.
 - Counters: mcycle counts every cycle and minstret every retired
   instruction (not a trap), each unless mcountinhibit says not; a CSR
@@ -1001,11 +1035,12 @@ Choices in the core worth knowing:
   mcountinhibit governs the instruction making it. mhpmevent3-31 keep a
   32-bit event (1 counts cycles, 2 instructions, the rest nothing; the
   checker tolerates Spike's other bits). cycle, time, instret and
-  hpmcounterN are illegal below M unless mcounteren's bit allows them;
+  hpmcounterN are illegal below M unless mcounteren's bit allows them,
+  and in U unless scounteren's does too;
   time is the `mtime` port, which the testbench drives from its CLINT.
   Lockstep skips the cycle and hpm counters but compares minstret exactly.
-- menvcfg reads zero (no field exists without S, Zicbo*, Svpbmt or Sstc),
-  tselect and tdata1 read zero and tdata2 is plain storage, as on the
+- menvcfg holds FIOM and PBMTE, senvcfg FIOM (Spike's masks); tselect
+  and tdata1 read zero and tdata2 is plain storage, as on the
   interpreter, because riscv-tests' breakpoint test reads them.
 - PMP (`rtl/pmp.sv`) follows the interpreter's rules (see "PMP" under
   Architecture): 16 entries at a 4-byte grain, reset clears A and L, cfg
@@ -1015,10 +1050,9 @@ Choices in the core worth knowing:
   unlocked. The checks are combinational. A fetch checks its grain in
   FETCH and, if refused, skips the bus and faults in FETCH_WAIT (a fault
   taken in FETCH would commit while the last step's RVFI record is still
-  out). A load or store is checked in EXEC with MPRV applied, before it
-  reaches the bus; one that crosses a 4 KiB page is checked as two pieces
-  with the failing piece's address in mtval, as Spike does, though unlike
-  Spike a store writes nothing unless both pieces pass.
+  out). A load or store is checked in DCHK, after translation, at its
+  privilege with MPRV applied, a piece at a time, before it reaches the
+  bus.
 - `rtl/muldiv.sv` is one shift-add/restoring loop, a bit per cycle, so
   every M instruction takes 65 cycles in MULDIV whatever its operands:
   multiplication is constant-time as Zkt requires (keep it so if it is
@@ -1034,10 +1068,16 @@ third of them in shapes C and Zcb compress (including loads and stores off
 sp and s0, which point into a buffer and are never written by them; the
 atomics, about one in twenty, go through gp to aligned words and
 doublewords of that buffer, with LR/SC pairs that sometimes differ in
-address or size); lockstep
+address or size, and a few loads and stores off sp are misaligned,
+half of them across the buffer's middle); lockstep
 compares every register after every step, so the program checks nothing
-itself. `RTL_TESTS` runs the seed `RTL_RAND_SEED` (default 1); try other
-seeds after changing the ALU or the multiplier.
+itself. With `--vm` (`make obj_dir/rtl/randvm-<seed>.elf`) the same kind
+of program runs in S or U under Sv39: code through an identity gigapage,
+the buffer through two 4 KiB pages at 0x4000_0000 mapped to physical
+pages in the other order, with its middle on the boundary, so the
+crossing accesses split onto pages that are not adjacent. `RTL_TESTS`
+runs the seed `RTL_RAND_SEED` (default 1) of each; try other seeds after
+changing the ALU, the multiplier or the walk.
 
 `tests/rtl/traps.S` is a directed test of what the riscv-tests do not
 reach: every exception the core raises (illegal encodings, ECALL from M
@@ -1051,12 +1091,23 @@ It only has to reach its end: lockstep with Spike does the checking.
 `tests/rtl/irq.S` does the same for interrupts: the timer, msip, the
 UART's THRE interrupt through the PLIC, priority, masking by mie and MIE,
 interrupts from U, the three kinds of WFI, vectored mtvec and mip reads.
+`tests/rtl/vm.S` does it for S-mode and Sv39: the S CSRs' WARL rules,
+MPRV through the table, a list of S-mode accesses and fetches that fault
+or not (U pages and SUM, MXR, A and D, PBMT with and without PBMTE,
+Svnapot, superpages, reserved bits, a PTE PMP refuses or that is not
+memory, non-canonical addresses, accesses across non-adjacent pages) run
+once with nothing delegated and once delegated to S, TVM and TSR, U-mode
+under translation with a fetch straddling onto an unmapped page, and the
+S interrupts, delegated and not. Its faulting instructions are all 32
+bits (norvc), so its handlers step over 4 bytes.
 The test programs are assembled with C and Zcb, so the assembler
 compresses what it can. `RTL_TESTS` is the riscv-tests rv64ui, rv64um,
 rv64ua, rv64uc, rv64uzba, rv64uzbb,
-rv64uzbs, rv64uzicond and rv64mi `-p` tests (the rv64mi ones come from
-`make riscv-tests`), traps.elf, irq.elf and one random program, and all of
-them pass against Spike, also under `--mem-latency 5 --mem-stall 60`.
+rv64uzbs, rv64uzicond, rv64mi, rv64si and rv64ssvnapot `-p` tests and the
+`-v` forms of the user ones (which run in U under Sv39, with S paging on
+demand; these come from `make riscv-tests`), traps.elf, irq.elf, vm.elf
+and one random program of each kind, and all of them pass against Spike,
+also under `--mem-latency 5 --mem-stall 60`.
 
 The top of `rtl/core.sv` is the contract the testbench holds the core to:
 two valid/ready buses (fetch; data with right-aligned data and a byte
@@ -1098,10 +1149,10 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb`) as
-each extension lands, and
-`RTL_COSIM_PRIV` (now `MU`, Spike's privilege-mode string, passed through
-`Cosim`'s `priv` argument) to `MSU` with S-mode. `Cosim::start` already
+(now `rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt`;
+Spike has Svade unless told Svadu) as each extension lands.
+`RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
+`Cosim`'s `priv` argument). `Cosim::start` already
 drops from Spike every CSR the core's debug port says it lacks. Without
 Spike the testbench builds without `--cosim` and judges by tohost alone.
 
@@ -1114,8 +1165,9 @@ on the PATH.
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first. The
 f and v registers read as zero through `RtlState` until the core has F and
-V and debug ports for them; `readMemory` is physical-only until the core
-translates addresses.
+V and debug ports for them. `readMemory` (used to resync memory after an
+SC) translates by walking the Sv39 table itself, from satp and the
+privilege the debug port gives (MPRV applied), without permission checks.
 
 ## Git
 
