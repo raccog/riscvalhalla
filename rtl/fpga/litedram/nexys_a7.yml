@@ -1,0 +1,27 @@
+# LiteDRAM for the Nexys A7's DDR2 (Micron MT47H64M16HR-25E, 128 MiB, x16),
+# as litex-boards' digilent_nexys4ddr target sets it up: the 7-series PHY at
+# 1:2, a 75 MHz controller clock (DDR2-300), from the board's 100 MHz.
+# The VexRiscv inside runs LiteX's BIOS once to initialize and calibrate the
+# DRAM (its UART is the board's until init_done; see rtl/fpga/nexys_a7.sv);
+# the system then uses the native user port.
+#
+#   rtl/fpga/litedram/gen.sh       # regenerates rtl/fpga/litedram/build
+{
+    "cpu":             "vexriscv",
+    "speedgrade":      -1,
+    "memtype":         "DDR2",
+    "sdram_module":    "MT47H64M16",
+    "sdram_module_nb": 2,
+    "sdram_rank_nb":   1,
+    "sdram_phy":       "A7DDRPHY",
+    "input_clk_freq":   100e6,
+    "sys_clk_freq":     75e6,
+    "iodelay_clk_freq": 200e6,
+    "cmd_latency":      0,
+    "user_ports": {
+        "native_0": {
+            "type":       "native",
+            "data_width": 64,
+        },
+    },
+}

@@ -43,8 +43,9 @@
 // the interpreter's CLINT counts, so it stands still between a step's
 // interrupt decision and its retirement. The core reports in rvfi_irq which
 // lines each step sampled, and Spike is handed those, the time, and every
-// device access the step made (from the SoC's io_* record, and the test
-// finisher's, which is still the interpreter's).
+// device access the step made (from the SoC's io_* record). The test
+// finisher is the SoC's too, mapped in tests as in a boot; a boot ends on
+// its requests.
 
 #include "Vcore.h"
 #include "verilated.h"
@@ -142,6 +143,7 @@ struct Options {
     std::string boot;       // firmware: boot mode
     std::string kernel;
     std::string dtb;
+    std::string rom;        // the system model's boot ROM image
     u64 progress = 0;
     std::vector<std::string> elfs;
 };
@@ -277,14 +279,23 @@ private:
     // A hart that never runs, for its memory: the one both buses read.
     Hart shadow;
     Memory &memory = shadow.memory;
-    std::shared_ptr<TestFinisher> finisher = std::make_shared<TestFinisher>();
+    // The SoC's finisher's last request (boot mode ends the run on it).
+    TestFinisher::Request finisherRequest = TestFinisher::Request::None;
+    u16 failCode = 0;
     std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
     u64 idle = 0;                   // cycles a WFI has waited, which count as steps
     u64 ticks = 0;                  // mtime_tick pulses given
     bool tickNow = false;           // mtime_tick for the coming cycle
     u64 mtimeNow = 0;               // mtime in the cycle before the edge
     bool boot = false;
-    std::optional<u8> rxByte;       // keyboard input waiting for room in the UART
+    std::deque<u8> rx;              // input waiting for room in the UART: the
+                                    // boot ROM's commands, then the keyboard
+    std::deque<u8> loaderReply;     // what the boot ROM must answer, unprinted
+    bool loaderBad = false;
+    // The boot ROM sets the UART up (clearing its FIFOs) before its banner:
+    // like the host script, send nothing until the banner is out.
+    bool rxHeld = false;
+    std::string recent;
     std::unique_ptr<RtlState> state;
 #ifdef RVH_COSIM
     std::unique_ptr<Cosim> cosim;
@@ -312,6 +323,17 @@ void Testbench::tick() {
     top->rst = rst;
     // In reset nothing is accepted, so no response can be left over for a
     // request the core never saw taken.
+#ifdef RTL_SYSTEM
+    // The memory port: the cache's doublewords, a response for each request.
+    dmem.ready = !rst && !stall();
+    top->m_req_ready = dmem.ready;
+    top->m_rsp_valid = 0;
+    if (!dmem.queue.empty() && dmem.queue.front().due <= cycle) {
+        top->m_rsp_valid = 1;
+        top->m_rsp_rdata = dmem.queue.front().rdata;
+        dmem.queue.pop_front();
+    }
+#else
     imem.ready = !rst && !stall();
     dmem.ready = !rst && !stall();
     top->imem_req_ready = imem.ready;
@@ -330,6 +352,7 @@ void Testbench::tick() {
         top->dmem_rsp_err = dmem.queue.front().err;
         dmem.queue.pop_front();
     }
+#endif
     // mtime ticks every 2 steps, as the interpreter's CLINT does in the
     // front ends (sail's instructions_per_tick). Counting steps rather than
     // cycles keeps it still between a step's interrupt decision and its RVFI
@@ -340,11 +363,12 @@ void Testbench::tick() {
     top->uart_tx_ready = !rst;
     top->uart_tx_busy = 0;
     top->uart_rx_valid = 0;
-    if (boot && !rst && cycle % 1024 == 0 && !rxByte) rxByte = readStdinByte();
-    if (rxByte && !top->uart_rx_full && !rst) {
+    if (boot && !rst && cycle % 1024 == 0 && rx.empty())
+        if (const auto b = readStdinByte()) rx.push_back(*b);
+    if (!rx.empty() && !top->uart_rx_full && !rst && !rxHeld) {
         top->uart_rx_valid = 1;
-        top->uart_rx_data = *rxByte;
-        rxByte.reset();
+        top->uart_rx_data = rx.front();
+        rx.pop_front();
     }
 
     top->clk = 0;
@@ -352,6 +376,13 @@ void Testbench::tick() {
     if (wave) wave->dump(2 * cycle);
     mtimeNow = top->mtime;
     if (!rst && top->uart_tx_valid) transmit(static_cast<u8>(top->uart_tx_data));
+    if (top->finisher_valid) {
+        const u32 v = top->finisher_value;
+        failCode = static_cast<u16>(v >> 16);
+        finisherRequest = (v & 0xffff) == FINISHER_PASS ? TestFinisher::Request::Pass
+               : (v & 0xffff) == FINISHER_FAIL ? TestFinisher::Request::Fail
+                                                 : TestFinisher::Request::Reset;
+    }
     if (top->io_valid) {
         const u64 len = top->io_size;
         const u64 mask = len >= 8 ? ~0ull : (1ull << (8 * len)) - 1;
@@ -363,6 +394,14 @@ void Testbench::tick() {
 // A boot prints as it goes, flushed at every byte so that a prompt with no
 // newline shows; a test's output goes to the console line of its result.
 void Testbench::transmit(u8 ch) {
+    if (rxHeld) {
+        recent = (recent + static_cast<char>(ch)).substr(recent.size() >= 15 ? 1 : 0);
+        if (recent.find("boot rom\r\n") != std::string::npos) rxHeld = false;
+    } else if (!loaderReply.empty()) {
+        if (ch != loaderReply.front()) loaderBad = true;
+        loaderReply.pop_front();
+        return;
+    }
     if (boot) {
         std::cout.put(static_cast<char>(ch));
         std::cout.flush();
@@ -373,6 +412,26 @@ void Testbench::transmit(u8 ch) {
 
 // The requests taken at the coming edge: valid from the core, ready from us.
 void Testbench::serveRequests() {
+#ifdef RTL_SYSTEM
+    // RAM a doubleword at a time, by byte mask. Past the RAM the testbench
+    // has, a read gives zero and a write is dropped: the cache fills whole
+    // lines, and an ELF's RAM need not end on one.
+    if (top->m_req_valid && dmem.ready) {
+        const u64 addr = DRAM_BASE + (static_cast<u64>(top->m_req_addr) << 3);
+        Bus::Response r{cycle + opt.memLatency, 0, false};
+        if (top->m_req_we) {
+            const u64 data = top->m_req_wdata;
+            for (unsigned b = 0; b < 8; ++b)
+                if ((top->m_req_mask >> b) & 1 && memory.inRam(addr + b, 1))
+                    memory.write(addr + b, 1, data >> (8 * b), Access::Store);
+            if (top->m_req_mask && addr < tohost + 8 && addr + 8 > tohost + 4) busTohostCycle = cycle;
+        } else {
+            for (unsigned b = 0; b < 8; ++b)
+                if (memory.inRam(addr + b, 1)) r.rdata |= memory.read(addr + b, 1, Access::Load) << (8 * b);
+        }
+        dmem.queue.push_back(r);
+    }
+#else
     if (top->imem_req_valid && imem.ready) {
         const u64 addr = top->imem_req_addr;
         Bus::Response r{cycle + opt.memLatency, 0, false};
@@ -403,6 +462,7 @@ void Testbench::serveRequests() {
         }
         dmem.queue.push_back(r);
     }
+#endif
 }
 
 Commit Testbench::commitFromRvfi() {
@@ -496,8 +556,12 @@ bool isElfFile(const std::vector<u8> &bytes) {
 }
 
 // Lays out boot mode's memory (see the top of the file) and returns where
-// the core starts: the reset stub.
-u64 setUpBoot(const Options &opt, Memory &memory) {
+// the core starts: the reset stub. The system model has the boot ROM in its
+// place, and the testbench hands it the device tree and the jump over the
+// UART (see Testbench::run); for that, `loaderDtb` gets the device tree's
+// address and bytes instead of their being loaded.
+u64 setUpBoot(const Options &opt, Memory &memory, u64 &entryOut,
+              std::pair<u64, std::vector<u8>> *loaderDtb) {
     const u64 ramSize = opt.ramMiB * 0x100000;
     memory.addRegion(DRAM_BASE, ramSize);
     const std::vector<u8> fw = readFile(opt.boot);
@@ -519,8 +583,11 @@ u64 setUpBoot(const Options &opt, Memory &memory) {
     if (!opt.dtb.empty()) {
         const std::vector<u8> dtb = readFile(opt.dtb);
         dtbAddr = (DRAM_BASE + ramSize - dtb.size()) & ~(PLATFORM_DTB_ALIGN - 1);
-        loadBytes(memory, dtbAddr, dtb);
+        if (loaderDtb) *loaderDtb = {dtbAddr, dtb};
+        else loadBytes(memory, dtbAddr, dtb);
     }
+    entryOut = entry;
+    if (loaderDtb) return 0x1000;
     // The reset stub: auipc t0, 0; csrr a0, mhartid; ld a1, 32(t0);
     // ld t0, 24(t0); jr t0; then the entry and the device tree's address.
     constexpr u64 STUB = 0x1000;
@@ -536,14 +603,20 @@ Result Testbench::run(const std::string &path) {
     Result result;
     Elf elf;
     boot = !opt.boot.empty();
+    u64 jumpTo = 0;
+    std::pair<u64, std::vector<u8>> loaderDtb{0, {}};
+#ifdef RTL_SYSTEM
+    std::pair<u64, std::vector<u8>> *viaLoader = &loaderDtb;
+#else
+    std::pair<u64, std::vector<u8>> *viaLoader = nullptr;
+#endif
     if (boot) {
         try {
-            elf.header.entry = setUpBoot(opt, memory);
+            elf.header.entry = setUpBoot(opt, memory, jumpTo, viaLoader);
         } catch (const std::exception &e) {
             result.detail = std::string("could not set up the boot: ") + e.what();
             return result;
         }
-        memory.addDevice(PLATFORM_TEST_BASE, PLATFORM_TEST_SIZE, finisher);
     } else {
         try {
             elf = loadElf(path.c_str());
@@ -566,7 +639,49 @@ Result Testbench::run(const std::string &path) {
         u64 end = DRAM_BASE;
         for (const auto &[base, region] : memory.regions) end = std::max(end, region.base + region.size);
         if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
+        jumpTo = elf.header.entry;
     }
+#ifdef RTL_SYSTEM
+    // The system model starts in its boot ROM (rtl/fpga/bootrom.S), which
+    // Spike must have too, and which is told over the UART what the host
+    // script would tell it on the board: the device tree as a block ('L',
+    // answered with 'K' and the bytes' sum, which is checked), then where
+    // to jump. The images are already in RAM: through a byte-wide UART
+    // they would take most of an hour.
+    if (opt.rom.empty()) {
+        result.detail = "the system model needs --rom (obj_dir/rtl/bootrom.bin)";
+        return result;
+    }
+    try {
+        memory.addRegion(0x1000, 0x1000);
+        loadBytes(memory, 0x1000, readFile(opt.rom));
+    } catch (const std::exception &e) {
+        result.detail = std::string("could not load the boot ROM: ") + e.what();
+        return result;
+    }
+    const auto put = [&](u64 v, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) rx.push_back(static_cast<u8>(v >> (8 * i)));
+    };
+    if (!loaderDtb.second.empty()) {
+        rx.push_back('L');
+        put(loaderDtb.first, 8);
+        put(loaderDtb.second.size(), 4);
+        u32 sum = 0;
+        for (u8 b : loaderDtb.second) {
+            rx.push_back(b);
+            sum += b;
+        }
+        loaderReply.push_back('K');
+        for (unsigned i = 0; i < 4; ++i) loaderReply.push_back(static_cast<u8>(sum >> (8 * i)));
+    }
+    rxHeld = true;
+    rx.push_back('J');
+    put(jumpTo, 8);
+    put(loaderDtb.first, 8);
+    elf.header.entry = 0x1000;
+#else
+    (void)jumpTo;
+#endif
 
     // A boot reads the keyboard: the guest's shell is usable, slowly. stdin
     // is put in raw mode when it is a terminal.
@@ -581,7 +696,9 @@ Result Testbench::run(const std::string &path) {
         wave->open(opt.wave.c_str());
     }
     if (!opt.commitLog.empty()) commitLog.open(opt.commitLog);
+#ifndef RTL_SYSTEM
     top->boot_addr = elf.header.entry;
+#endif
     state = std::make_unique<RtlState>(*top, memory);
     state->nextPc = elf.header.entry;
 
@@ -603,6 +720,10 @@ Result Testbench::run(const std::string &path) {
 #endif
 
     auto finish = [&](Result r) {
+        if (loaderBad) {
+            r.status = Status::Error;
+            r.detail += (r.detail.empty() ? "" : "\n") + std::string("the boot ROM answered a block with the wrong sum");
+        }
         if (!console.empty()) r.detail = "console: " + console + (r.detail.empty() ? "" : "\n" + r.detail);
         r.cycles = cycle;
         r.steps = result.steps;
@@ -664,12 +785,12 @@ Result Testbench::run(const std::string &path) {
                 std::cerr << "[sim] " << result.steps << " steps, " << cycle << " cycles, pc "
                           << hex(c.pc) << ", mode " << unsigned(c.priv) << "\n";
             }
-            if (finisher->request != TestFinisher::Request::None) {
+            if (finisherRequest != TestFinisher::Request::None) {
                 Result r;
-                r.status = finisher->request == TestFinisher::Request::Fail ? Status::Fail : Status::Pass;
-                r.detail = finisher->request == TestFinisher::Request::Pass ? "powered off"
-                         : finisher->request == TestFinisher::Request::Reset ? "reset requested"
-                         : "failed with code " + std::to_string(finisher->failCode);
+                r.status = finisherRequest == TestFinisher::Request::Fail ? Status::Fail : Status::Pass;
+                r.detail = finisherRequest == TestFinisher::Request::Pass ? "powered off"
+                         : finisherRequest == TestFinisher::Request::Reset ? "reset requested"
+                         : "failed with code " + std::to_string(failCode);
                 std::cout.flush();
                 return finish(r);
             }
@@ -717,6 +838,7 @@ Options parse(int argc, char **argv) {
         else if (a == "--boot") o.boot = value();
         else if (a == "--kernel") o.kernel = value();
         else if (a == "--dtb") o.dtb = value();
+        else if (a == "--rom") o.rom = value();
         else if (a == "--progress") o.progress = std::stoull(value());
         else if (a == "-v") o.verbose = true;
         else if (a == "-h" || a == "--help") usage();

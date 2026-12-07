@@ -1,6 +1,7 @@
 // The hart with its platform devices: rtl/core.sv, and the CLINT, PLIC and
 // 16550 UART (rtl/clint.sv, rtl/plic.sv, rtl/uart.sv) at the addresses of
-// src/platform.h (QEMU's virt board), the UART on PLIC source 10. The
+// src/platform.h (QEMU's virt board), the UART on PLIC source 10, and the
+// SiFive test finisher, which only reports what was written to it. The
 // devices sit on the core's data bus; everything else on it, and the whole
 // instruction bus, goes out on imem_* and dmem_* to memory -- the
 // testbench's, or the board's (rtl/fpga). Those keep the contract at the top
@@ -12,6 +13,10 @@
 //               why the testbench drives it from steps and the board from
 //               a divided clock)
 //   uart_*      the UART's bytes (rtl/uart.sv)
+//   finisher_*  a pulse for each finisher request: a write of at least 4
+//               bytes at its offset 0 whose low half is 0x3333 (fail, code
+//               in the upper half), 0x5555 (pass, poweroff) or 0x7777
+//               (reset). The testbench ends the run; a board halts or resets.
 //   io_*        a record of each device access as it is answered: what the
 //               testbench hands Spike for the step, since Spike has no
 //               devices of its own. A board leaves it open.
@@ -55,6 +60,9 @@ module soc (
     input  logic [7:0]  uart_rx_data,
     output logic        uart_rx_full,
     output logic [15:0] uart_divisor,
+
+    output logic        finisher_valid,
+    output logic [31:0] finisher_value,
 
     output logic        io_valid,
     output logic [63:0] io_addr,
@@ -130,7 +138,8 @@ module soc (
     wire hit_clint = c_req_addr[63:16] == 48'h0200;
     wire hit_plic  = c_req_addr[63:26] == 38'h3;
     wire hit_uart  = c_req_addr[63:8]  == 56'h10_0000;
-    wire hit_dev   = hit_clint || hit_plic || hit_uart;
+    wire hit_fin   = c_req_addr[63:12] == 52'h100;
+    wire hit_dev   = hit_clint || hit_plic || hit_uart || hit_fin;
 
     // Responses come back in request order: a device answers in the next
     // cycle, memory whenever it likes. So a device request waits until no
@@ -186,8 +195,20 @@ module soc (
         .rx_full(uart_rx_full), .divisor(uart_divisor), .irq(uart_irq)
     );
 
-    wire dev_rv = clint_rv || plic_rv || uart_rv;
-    wire [63:0] dev_rd = clint_rv ? clint_rd : plic_rv ? plic_rd : uart_rd;
+    // The finisher reads zero and takes any write, as QEMU's sifive_test
+    // and the interpreter's do; only the codes above at offset 0 count.
+    logic fin_rv;
+    wire  [15:0] fin_code = c_req_wdata[15:0];
+    always_ff @(posedge clk) begin
+        fin_rv <= dev_take && hit_fin && !rst;
+        finisher_valid <= dev_take && hit_fin && c_req_we && !rst && c_req_addr[11:0] == '0
+                       && c_req_size >= 4'd4
+                       && (fin_code == 16'h3333 || fin_code == 16'h5555 || fin_code == 16'h7777);
+        finisher_value <= c_req_wdata[31:0];
+    end
+
+    wire dev_rv = clint_rv || plic_rv || uart_rv || fin_rv;
+    wire [63:0] dev_rd = clint_rv ? clint_rd : plic_rv ? plic_rd : uart_rv ? uart_rd : '0;
     wire dev_err = (plic_rv && plic_err) || (uart_rv && uart_err);
     assign c_rsp_valid = dmem_rsp_valid || dev_rv;
     assign c_rsp_rdata = dev_rv ? dev_rd : dmem_rsp_rdata;

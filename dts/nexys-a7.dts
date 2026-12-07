@@ -1,0 +1,27 @@
+// The device tree for the RTL core on the Nexys A7-100T (rtl/fpga/nexys_a7.sv):
+// the RTL core's tree, dts/riscvalhalla-rtl.dts, with the board's clocks.
+// The core runs at 48 MHz and mtime counts every fourth cycle, so the
+// timebase is 12 MHz; the UART's clock is the core's, so OpenSBI and Linux
+// work out its divisor for 115200 baud from 48 MHz (26, 0.2% fast). RAM is
+// the board's 128 MiB of DDR2, as the tree it includes already says.
+//
+//   make obj_dir/nexys-a7.dtb
+
+/include/ "riscvalhalla-rtl.dts"
+
+/ {
+    model = "riscvalhalla on Nexys A7-100T";
+
+    chosen {
+        bootargs = "earlycon=sbi console=ttyS0,115200";
+    };
+
+    cpus {
+        timebase-frequency = <12000000>;
+    };
+};
+
+&uart0 {
+    clock-frequency = <48000000>;
+    current-speed = <115200>;
+};

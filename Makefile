@@ -227,6 +227,9 @@ RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl
 # of the testbench's model.
 RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/soc.sv
 RTL_SRC += $(RTL_DEV_SRC)
+# The board's memory system (the cache, the boot ROM) and the system that puts
+# it under the SoC: the model of the board that rtl-system-* simulate.
+RTL_MEM_SRC := rtl/mem/dsplit.sv rtl/mem/cache.sv rtl/mem/memsys.sv rtl/mem/system.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 # For rtl/fpga/place.sh.
 .PHONY: print-rtl-src
@@ -272,12 +275,12 @@ RTL_SIM_ARGS ?=
 # each model into a library in its own directory, which the testbench links.
 # $(1) name, $(2) top module, $(3) sources, $(4) extra Verilator flags.
 define rtl_model
-obj_dir/rtl/$(1)/Vcore__ALL.a: $(3) $(RTL_DEPS)
+obj_dir/rtl/$(1)/Vcore__ALL.a: $(3) $(RTL_DEPS) $(6)
 	@mkdir -p obj_dir/rtl/$(1)
 	$$(VERILATOR) $$(VERILATE_FLAGS) $(4) -Mdir obj_dir/rtl/$(1) --top-module $(2) $(3)
 
 obj_dir/rtl/$(1)/tb.o: rtl/tb/tb.cpp obj_dir/rtl/$(1)/Vcore__ALL.a
-	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) -Iobj_dir/rtl/$(1) $$(RTL_TB_FLAGS) -c -o $$@ $$<
+	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) $(5) -Iobj_dir/rtl/$(1) $$(RTL_TB_FLAGS) -c -o $$@ $$<
 
 obj_dir/rtl/$(1)/sim: obj_dir/rtl/$(1)/tb.o $$(RTL_LIB_OBJS) obj_dir/rtl/$(1)/Vcore__ALL.a
 	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) $$^ obj_dir/rtl/$(1)/libverilated.a $$(RTL_LIBS) $$(RTL_LZ4_LIBS) -llz4 -lz -pthread -o $$@
@@ -285,7 +288,20 @@ endef
 $(eval $(call rtl_model,core,soc,$(RTL_SRC),))
 $(eval $(call rtl_model,smoke,soc,rtl/tb/smoke_core.sv $(RTL_DEV_SRC),-DCORE_MODULE=smoke_core))
 $(eval $(call rtl_model,smoke-bug,soc,rtl/tb/smoke_core.sv $(RTL_DEV_SRC),-DCORE_MODULE=smoke_core -DSMOKE_BUG))
--include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d
+RTL_ROM_HEX := -GROM_HEX='"obj_dir/rtl/bootrom.hex"'
+$(eval $(call rtl_model,system,system,$(RTL_SRC) $(RTL_MEM_SRC),$(RTL_ROM_HEX),-DRTL_SYSTEM,obj_dir/rtl/bootrom.hex))
+-include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d obj_dir/rtl/system/tb.d
+
+# The board's boot ROM (rtl/fpga/bootrom.S at 0x1000): a raw image for the
+# testbench to give Spike, and the same as readmemh words for the RTL.
+obj_dir/rtl/bootrom.elf: rtl/fpga/bootrom.S
+	@mkdir -p obj_dir/rtl
+	$(RISCV_PREFIX)gcc -march=rv64i_zicsr_zifencei -mabi=lp64 -nostdlib -nostartfiles -Ttext=0x1000 -o $@ $<
+obj_dir/rtl/bootrom.bin: obj_dir/rtl/bootrom.elf
+	$(RISCV_PREFIX)objcopy -O binary $< $@
+obj_dir/rtl/bootrom.hex: obj_dir/rtl/bootrom.bin rtl/fpga/romhex.py
+	python3 rtl/fpga/romhex.py $< 512 > $@
+
 
 # Directed tests of the RTL (tests/rtl), bare-metal and reporting through
 # tohost as a riscv-test does, and the random test tests/rtl/randops.py
@@ -385,11 +401,60 @@ RTL_BOOT_ARGS ?=
 rtl-boot: obj_dir/rtl/core/sim obj_dir/riscvalhalla-rtl.dtb
 	./obj_dir/rtl/core/sim --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(RTL_BOOT_ARGS)
 
+# The system model (rtl/mem/system.sv): the SoC over the board's memory
+# system, started in the boot ROM, the testbench serving the cache's memory
+# port. rtl-system-tests runs RTL_TESTS on it; rtl-system-boot boots as
+# rtl-boot does, the device tree going through the boot ROM's loader.
+RTL_SYSTEM_ARGS = --rom obj_dir/rtl/bootrom.bin
+
+# The board's parts the system model does not reach: the DRAM bridge across
+# two clocks against a model of LiteDRAM's native port, and the UART
+# serializer looped back (rtl/tb/fpga_parts_tb.sv, self-checking).
+FPGA_PARTS_SRC := rtl/mem/afifo.sv rtl/fpga/dram_bridge.sv rtl/fpga/uart_phy.sv rtl/tb/fpga_parts_tb.sv
+obj_dir/rtl/fpga_parts/Vfpga_parts_tb: $(FPGA_PARTS_SRC)
+	$(VERILATOR) --binary --timing -j 0 -Wno-fatal -Wno-WIDTH -Irtl -Mdir obj_dir/rtl/fpga_parts \
+		--top-module fpga_parts_tb $(FPGA_PARTS_SRC)
+.PHONY: rtl-fpga-parts-test
+rtl-fpga-parts-test: obj_dir/rtl/fpga_parts/Vfpga_parts_tb
+	./obj_dir/rtl/fpga_parts/Vfpga_parts_tb
+
+# The Nexys A7 build (rtl/fpga/nexys_a7.sv), staged for Vivado: every source,
+# the boot ROM and LiteDRAM's BIOS image in one directory with
+# rtl/fpga/vivado/build.tcl, which a machine with Vivado runs there. The
+# board's device tree is dts/nexys-a7.dts; tools/fpga-load.py loads it,
+# OpenSBI and Linux through the boot ROM.
+FPGA_NEXYS_DIR := obj_dir/fpga/nexys_a7
+FPGA_NEXYS_SRC := $(RTL_SRC) $(RTL_MEM_SRC) rtl/mem/afifo.sv rtl/fpga/dram_bridge.sv rtl/fpga/uart_phy.sv \
+	rtl/fpga/nexys_a7.sv rtl/fpga/litedram/litedram_core.v rtl/fpga/litedram/VexRiscv.v
+.PHONY: fpga-nexys
+fpga-nexys: obj_dir/rtl/bootrom.hex obj_dir/nexys-a7.dtb
+	rm -rf $(FPGA_NEXYS_DIR)/src && mkdir -p $(FPGA_NEXYS_DIR)/src
+	cp $(FPGA_NEXYS_SRC) $(FPGA_NEXYS_DIR)/src/
+	printf '%s\n' $(addprefix src/,$(notdir $(FPGA_NEXYS_SRC))) > $(FPGA_NEXYS_DIR)/files.f
+	cp obj_dir/rtl/bootrom.hex rtl/fpga/litedram/litedram_core_rom.init rtl/fpga/litedram/litedram_core_sram.init \
+		rtl/fpga/nexys_a7.xdc rtl/fpga/vivado/build.tcl obj_dir/nexys-a7.dtb $(FPGA_NEXYS_DIR)/
+	@echo "staged in $(FPGA_NEXYS_DIR): cd there and run vivado -mode batch -source build.tcl"
+obj_dir/nexys-a7.dtb: dts/nexys-a7.dts dts/riscvalhalla-rtl.dts
+	@mkdir -p obj_dir
+	dtc -I dts -O dtb -o $@ $<
+# traps.S expects nothing at 0x1000 (the boot ROM here) and RAM to end at
+# 4 MiB (the cache serves all 128 MiB): it tests the bare testbench's map.
+RTL_SYSTEM_TESTS = $(filter-out obj_dir/rtl/traps.elf,$(RTL_TESTS))
+.PHONY: rtl-system rtl-system-tests rtl-system-boot
+rtl-system: obj_dir/rtl/system/sim obj_dir/rtl/bootrom.bin
+rtl-system-tests: rtl-system riscv-tests $(RTL_DIRECTED)
+	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_SYSTEM_TESTS)
+rtl-system-boot: rtl-system obj_dir/riscvalhalla-rtl.dtb
+	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(RTL_BOOT_ARGS)
+
 clean:
 	rm -rf obj_dir
 
 lint:
 	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module soc $(RTL_SRC)
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module system $(RTL_SRC) $(RTL_MEM_SRC)
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module dram_bridge rtl/mem/afifo.sv rtl/fpga/dram_bridge.sv
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module uart_phy rtl/fpga/uart_phy.sv
 	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module smoke_core rtl/tb/smoke_core.sv
 
 # Directed tests of the H extension (tests/h), which neither suite has:
