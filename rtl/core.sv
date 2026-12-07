@@ -1,8 +1,8 @@
 // The hart: RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei, with M
-// and U modes and PMP, on a multicycle datapath (see the state machine below). Its
-// parts are rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and
-// rtl/csr.sv (with rtl/counters.sv and rtl/pmp.sv), with the shared
-// encodings in rtl/core_pkg.sv.
+// and U modes, PMP and M-mode interrupts, on a multicycle datapath (see
+// the state machine below). Its parts are rtl/decode.sv, rtl/alu.sv,
+// rtl/muldiv.sv, rtl/regfile.sv and rtl/csr.sv (with rtl/counters.sv and
+// rtl/pmp.sv), with the shared encodings in rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -38,7 +38,10 @@
 //   irq_* are the platform's interrupt lines, level-sensitive, in mip's
 //   terms: MEIP, MTIP, MSIP, and the interrupt controller's SEIP. mtime is
 //   the CLINT's timer, for the time CSR (Zicntr) and, later, Sstc. The
-//   testbench ties the lines low for now.
+//   testbench drives them from the interpreter's CLINT and PLIC.
+//   sleeping is high in the cycles a WFI waits for an interrupt: steps move
+//   the testbench's time on, and a wait has no steps, so it counts these
+//   cycles instead, as the interpreter counts the idle steps of a WFI.
 //
 // RVFI (rvfi_*): one record per step
 //   A step is an instruction retired, or an exception or interrupt taken in
@@ -62,6 +65,11 @@
 //   mem_*       the data access, if any: addr and size as on dmem, load
 //               and/or store (an AMO is both), rdata the bytes loaded and
 //               wdata the bytes stored, right-aligned like the bus.
+//   irq         the interrupt lines as the step sampled them, in mip's bit
+//               positions (MEIP, MTIP, MSIP): what decided whether it took
+//               an interrupt and what a read of mip in it returns. The
+//               checker hands these to the reference, so the lines may
+//               change at any time without the two disagreeing.
 //   csr_*       a CSR an instruction wrote (csrrw and friends), at the value
 //               an M-mode read would now return. A trap's own CSR writes
 //               need not be reported here: the checker compares mstatus,
@@ -109,6 +117,7 @@ module core
     input  logic        irq_msi,
     input  logic        irq_sei,
     input  logic [63:0] mtime,
+    output logic        sleeping,
 
     // Retirement
     output logic        rvfi_valid,
@@ -129,6 +138,7 @@ module core
     output logic        rvfi_mem_store,
     output logic [63:0] rvfi_mem_rdata,
     output logic [63:0] rvfi_mem_wdata,
+    output logic [63:0] rvfi_irq,
     output logic        rvfi_csr_we,
     output logic [11:0] rvfi_csr_addr,
     output logic [63:0] rvfi_csr_wdata,
@@ -151,18 +161,20 @@ module core
     // ------------------------------------------------------------------
     // One instruction at a time:
     //
-    //   FETCH       request the instruction at pc, unless PMP refuses it
+    //   FETCH       the step boundary: take an interrupt if one is due, else
+    //               request the instruction at pc, unless PMP refuses it
     //   FETCH_WAIT  wait for it; a bus error, or PMP's refusal, is an
-    //               instruction access fault
+    //               instruction access fault. An interrupt retires here.
     //   EXEC        decode and execute; everything but a load or store
     //               retires (or traps) at the end of this cycle
     //   MEM         request the load or store
     //   MEM_WAIT    wait for it; it retires (or faults) when the response comes
     //   MULDIV      wait for the multiplier/divider (65 cycles, always), then
     //               retire with its result
-    //   WFI         after a WFI retires, wait for an enabled interrupt before
-    //               fetching on, as Spike and the interpreter do (nothing
-    //               raises one yet, so a WFI with none pending waits forever)
+    //   WFI         after a WFI retires, wait until an interrupt is pending
+    //               and enabled in mie, as Spike and the interpreter do; the
+    //               next FETCH then takes it, or (with mstatus.MIE clear in
+    //               M) fetches the instruction after the WFI
     //
     // A step retires at one clock edge, where the register file, CSRs, pc
     // and the RVFI registers are all written together, so rvfi_valid is
@@ -181,6 +193,9 @@ module core
     logic [63:0] mem_addr;
     logic [63:0] mem_wdata;
     logic        fetch_denied;  // PMP refused this fetch: FETCH_WAIT faults
+    logic        irq_pend;      // FETCH took an interrupt: FETCH_WAIT retires it
+    logic [4:0]  irq_cause;     // ... with this cause
+    logic        fetch_held;    // FETCH's request is out, waiting for ready
 
     decoded_t d;
     decode u_decode (.insn(insn), .d(d));
@@ -215,6 +230,9 @@ module core
     logic        retire;     // this edge ends a step (see Retirement below)
     logic [63:0] trap_cause, trap_tval;
     logic [1:0]  priv;
+    logic        mtvec_vec, irq_take, irq_sample;
+    logic [4:0]  irq_code;
+    logic [63:0] mip_lines;
     logic        pmp_i_ok, pmp_d_ok;
     logic [63:0] pmp_d_tval;
     csr u_csr (
@@ -224,14 +242,15 @@ module core
         .retired(retire && !trap), .mtime,
         .trap, .trap_cause, .trap_tval, .trap_epc(pc),
         .mret,
-        .irq_mei, .irq_mti, .irq_msi,
-        .priv, .mtvec_base, .mepc_out(mepc), .tw, .wake,
+        .irq_mei, .irq_mti, .irq_msi, .sample(irq_sample), .step(retire), .mip_out(mip_lines),
+        .priv, .mtvec_base, .mtvec_vec, .mepc_out(mepc), .tw, .wake, .irq_take, .irq_code,
         .i_addr(pc), .i_ok(pmp_i_ok),
         .d_addr(rs1v + d.imm), .d_size(mem_size), .d_store(d.kind == K_STORE),
         .d_ok(pmp_d_ok), .d_tval(pmp_d_tval),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
     );
     assign dbg_priv = priv;
+    assign sleeping = state == S_WFI;
 
     // ------------------------------------------------------------------
     // Execute (combinational, from insn and the registers)
@@ -328,6 +347,15 @@ module core
     wire [63:0] size_mask = d.funct3[1:0] == 2'd3 ? '1 : (64'd1 << (8 * mem_size)) - 64'd1;
 
     // ------------------------------------------------------------------
+    // Interrupts: decided at the step boundary, in FETCH, before anything
+    // is fetched -- but only until the fetch request is out, since a request
+    // must then be held. The lines are sampled into mip in the same cycles,
+    // so the last sample is the one the decision was made on.
+    // ------------------------------------------------------------------
+    wire take_irq = state == S_FETCH && !fetch_held && irq_take;
+    assign irq_sample = state == S_FETCH && !fetch_held;
+
+    // ------------------------------------------------------------------
     // Retirement: what this cycle's edge commits, if anything
     // ------------------------------------------------------------------
     logic [63:0] next_pc;
@@ -347,7 +375,12 @@ module core
 
         case (state)
             S_FETCH_WAIT:
-                if (fetch_denied || (imem_rsp_valid && imem_rsp_err)) begin
+                if (irq_pend) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = {1'b1, 58'b0, irq_cause};
+                    trap_tval  = '0;
+                end else if (fetch_denied || (imem_rsp_valid && imem_rsp_err)) begin
                     retire     = 1'b1;
                     trap       = 1'b1;
                     trap_cause = CAUSE_FETCH_ACCESS;
@@ -391,13 +424,13 @@ module core
                 end
             default: ;
         endcase
-        if (trap) next_pc = mtvec_base;
+        if (trap) next_pc = mtvec_base + (irq_pend && mtvec_vec ? {57'b0, irq_cause, 2'b00} : 64'd0);
     end
 
     // ------------------------------------------------------------------
     // Buses
     // ------------------------------------------------------------------
-    assign imem_req_valid = state == S_FETCH && pmp_i_ok;
+    assign imem_req_valid = state == S_FETCH && !take_irq && pmp_i_ok;
     assign imem_req_addr  = pc;
 
     assign dmem_req_valid = state == S_MEM;
@@ -415,16 +448,28 @@ module core
             state <= S_FETCH;
             pc    <= boot_addr;
             fetch_denied <= 1'b0;
+            fetch_held   <= 1'b0;
+            irq_pend     <= 1'b0;
             order <= '0;
         end else begin
             case (state)
                 // A fetch PMP refuses skips the bus and faults in FETCH_WAIT
                 // (not here, where the last step's RVFI record is still out).
-                S_FETCH: if (!pmp_i_ok || imem_req_ready) begin
+                // An interrupt, or a fetch PMP refuses, skips the bus and
+                // retires in FETCH_WAIT.
+                S_FETCH: if (take_irq) begin
+                    irq_pend   <= 1'b1;
+                    irq_cause  <= irq_code;
+                    state      <= S_FETCH_WAIT;
+                end else if (!pmp_i_ok || imem_req_ready) begin
                     fetch_denied <= !pmp_i_ok;
+                    fetch_held   <= 1'b0;
                     state        <= S_FETCH_WAIT;
+                end else begin
+                    fetch_held   <= 1'b1;
                 end
-                S_FETCH_WAIT: if (fetch_denied) begin
+                S_FETCH_WAIT: if (irq_pend || fetch_denied) begin
+                    irq_pend     <= 1'b0;
                     fetch_denied <= 1'b0;
                     state        <= S_FETCH;
                 end else if (imem_rsp_valid) begin
@@ -457,7 +502,8 @@ module core
                 rvfi_order     <= order;
                 rvfi_insn      <= state == S_FETCH_WAIT ? 32'd0 : insn;
                 rvfi_trap      <= trap;
-                rvfi_intr      <= 1'b0;
+                rvfi_intr      <= irq_pend;
+                rvfi_irq       <= mip_lines;
                 rvfi_cause     <= trap ? trap_cause : '0;
                 rvfi_tval      <= trap ? trap_tval : '0;
                 rvfi_mode      <= priv;

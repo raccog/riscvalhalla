@@ -25,6 +25,14 @@
 // bits), and a console write (tag 0x0101) prints a character. The write is
 // judged when a retired store reaches tohost's upper half, which the
 // environment writes last. Exit status 0 when every ELF passed, 1 otherwise.
+//
+// The devices are the interpreter's own, at the platform's addresses: a
+// CLINT, a PLIC and a 16550 UART on PLIC source 10, whose output goes to the
+// console. They sit on the data bus beside RAM, and the interrupt lines they
+// raise drive irq_*, as they drive mip in the interpreter. They tick, and
+// mtime moves, only when a step retires, as they would between the
+// interpreter's steps; the core reports in rvfi_irq which lines each step
+// sampled, and Spike is handed those and every device access the step made.
 
 #include "Vcore.h"
 #include "verilated.h"
@@ -32,6 +40,7 @@
 
 #include "commit.h"
 #include "elf.h"
+#include "platform.h"
 #include "rv64gc.h"
 #ifdef RVH_COSIM
 #include "cosim.h"
@@ -181,7 +190,15 @@ private:
 
     std::unique_ptr<Vcore> top;
     std::unique_ptr<VerilatedFstC> wave;
-    Memory memory;
+    // A hart that never runs: the devices drive its mip and count time by its
+    // stepCount, and its memory is the one both buses read.
+    Hart shadow;
+    Memory &memory = shadow.memory;
+    std::shared_ptr<Clint> clint = std::make_shared<Clint>();
+    std::shared_ptr<Plic> plic = std::make_shared<Plic>();
+    std::shared_ptr<Uart16550> uart = std::make_shared<Uart16550>();
+    std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
+    u64 idle = 0;                   // cycles a WFI has waited, which count as steps
     std::unique_ptr<RtlState> state;
 #ifdef RVH_COSIM
     std::unique_ptr<Cosim> cosim;
@@ -189,7 +206,6 @@ private:
     std::ofstream commitLog;
     Bus imem, dmem;
     u64 cycle = 0;
-    u64 steps = 0;              // retired so far, which is what moves mtime
     u64 tohost = 0;
     u64 busTohostCycle = 0;     // when the bus last saw tohost's upper half stored, or 0
     std::string console;
@@ -226,15 +242,16 @@ void Testbench::tick() {
         top->dmem_rsp_err = dmem.queue.front().err;
         dmem.queue.pop_front();
     }
-    top->irq_mei = 0;
-    top->irq_mti = 0;
-    top->irq_msi = 0;
-    top->irq_sei = 0;
-    // mtime ticks every 2 steps, as the interpreter's CLINT does (sail's
-    // instructions_per_tick). Counting steps rather than cycles keeps it
-    // still between a step's EXEC and its RVFI record, so the time a CSR
-    // read sees is the one the commit hands Spike.
-    top->mtime = steps / 2;
+    const u64 mip = shadow.csrs.regs[MIP];
+    top->irq_mei = (mip & MIP_MEIP) != 0;
+    top->irq_mti = (mip & MIP_MTIP) != 0;
+    top->irq_msi = (mip & MIP_MSIP) != 0;
+    top->irq_sei = shadow.csrs.seipLine;
+    // mtime ticks every 2 steps, as the interpreter's CLINT does in the
+    // front ends (sail's instructions_per_tick). Counting steps rather than
+    // cycles keeps it still between a step's EXEC and its RVFI record, so the
+    // time a CSR read sees is the one the commit hands Spike.
+    top->mtime = clint->mtime();
 
     top->clk = 0;
     top->eval();
@@ -303,9 +320,10 @@ Commit Testbench::commitFromRvfi() {
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_rdata, false});
     if (top->rvfi_mem_store)
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_wdata, true});
-    c.irq = (top->irq_mei ? MIP_MEIP : 0) | (top->irq_mti ? MIP_MTIP : 0)
-          | (top->irq_msi ? MIP_MSIP : 0) | (top->irq_sei ? MIP_SEIP : 0);
+    c.irq = top->rvfi_irq & COMMIT_IRQ_MASK;
     c.time = top->mtime;
+    c.io = std::move(io);
+    io.clear();
     return c;
 }
 
@@ -370,6 +388,15 @@ Result Testbench::run(const std::string &path) {
     for (const auto &[base, region] : memory.regions) end = std::max(end, region.base + region.size);
     if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
 
+    memory.addDevice(PLATFORM_CLINT_BASE, CLINT_SIZE, clint);
+    memory.addDevice(PLATFORM_PLIC_BASE, PLIC_SIZE, plic);
+    memory.addDevice(PLATFORM_UART_BASE, PLATFORM_UART_SIZE, uart);
+    uart->onInterruptChange = [plic = plic](bool high) { plic->setLevel(PLATFORM_UART_IRQ, high); };
+    uart->onTransmit = [this](u8 ch) { console += static_cast<char>(ch); };
+    clint->setStepsPerTick(2);
+    memory.ioLog = &io;
+    memory.tickDevices(shadow, 0);
+
     top = std::make_unique<Vcore>(&ctx);
     if (!opt.wave.empty()) {
         ctx.traceEverOn(true);
@@ -415,9 +442,15 @@ Result Testbench::run(const std::string &path) {
         const bool retired = top->rvfi_valid;
         Commit c;
         if (retired) c = commitFromRvfi();
+        const bool sleeping = top->sleeping;
         top->clk = 1;
         top->eval();
         if (wave) wave->dump(2 * cycle + 1);
+        if (sleeping) {
+            ++idle;
+            shadow.stepCount = result.steps + idle;
+            memory.tickDevices(shadow, shadow.stepCount);
+        }
 
         if (busTohostCycle && cycle - busTohostCycle > TOHOST_RETIRE_WINDOW) {
             Result r;
@@ -434,7 +467,8 @@ Result Testbench::run(const std::string &path) {
             return finish(r);
         }
         ++result.steps;
-        steps = result.steps;
+        shadow.stepCount = result.steps + idle;
+        memory.tickDevices(shadow, shadow.stepCount);
         c.nextPriv = static_cast<u8>(top->dbg_priv);
         state->nextPc = c.nextPc;
         if (commitLog.is_open()) writeCommitLog(commitLog, c);

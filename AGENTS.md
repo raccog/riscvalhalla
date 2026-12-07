@@ -929,7 +929,7 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
 is RV64I, M, B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei, Zicntr and
-Zihpm with M and U modes and PMP on a multicycle datapath (FETCH, FETCH_WAIT, EXEC, MEM, MEM_WAIT,
+Zihpm with M and U modes, PMP and M-mode interrupts on a multicycle datapath (FETCH, FETCH_WAIT, EXEC, MEM, MEM_WAIT,
 MULDIV, plus WFI), one instruction at a time, CPI about 3 outside M.
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/alu.sv` (RV64I, Zba,
@@ -938,7 +938,7 @@ and `rtl/csr.sv` (the M-mode trap CSRs, misa, the ID CSRs, mie/mip,
 menvcfg, the trigger stubs and the privilege), which holds
 `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their events,
 mcounteren, mcountinhibit, and the user counters) and `rtl/pmp.sv`. The
-build order planned from here: interrupts, C, A, S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
+build order planned from here: C, A, S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
 
 Choices in the core worth knowing:
 
@@ -950,9 +950,24 @@ Choices in the core worth knowing:
   1 set traps on the jump (IALIGN 32 until C).
 - mtvec keeps MODE 0 or 1 (bit 1 is dropped, as in Spike); mepc drops
   bit 0 on a write and reads bit 1 as zero without C. misa is read-only.
-- A WFI that is allowed retires, then waits in `S_WFI` until mie and mip
-  share a bit, as Spike and the interpreter wait; nothing drives an
-  interrupt line yet, so such a WFI never ends. TW makes it illegal in U.
+- Interrupts (MEI, MSI, MTI) are taken at the step boundary, in FETCH,
+  before anything is fetched, by the spec's priority (MEI, MSI, MTI), when
+  pending, enabled in mie, and either below M or with mstatus.MIE set. The
+  decision is on the live lines, which FETCH samples into mip in the same
+  cycle, but only until the fetch request is out (a request must be held),
+  so mip in a step is what the step was decided on. The interrupt retires
+  in FETCH_WAIT as a step of its own (`rvfi_intr`), with mtval 0, to
+  mtvec's base plus 4 * cause when MODE is 1 (vectored).
+- `rvfi_irq` reports the lines each step sampled, and the testbench hands
+  those to Spike, so lines may move at any cycle without a false
+  divergence. The debug port shows mip as the last step sampled it (a
+  register copied at each step's end), since the next step samples before
+  the testbench reads.
+- A WFI that is allowed retires, then waits in `S_WFI` until mie and the
+  live lines share a bit, as Spike and the interpreter wait; the next
+  FETCH takes the interrupt, or with mstatus.MIE clear in M goes on to the
+  instruction after. `sleeping` is high while it waits. TW makes WFI
+  illegal in U.
 - The ID CSRs read zero; the checker copies their reads from the core.
 - Counters: mcycle counts every cycle and minstret every retired
   instruction (not a trap), each unless mcountinhibit says not; a CSR
@@ -961,7 +976,7 @@ Choices in the core worth knowing:
   32-bit event (1 counts cycles, 2 instructions, the rest nothing; the
   checker tolerates Spike's other bits). cycle, time, instret and
   hpmcounterN are illegal below M unless mcounteren's bit allows them;
-  time is the `mtime` port, which the testbench drives as steps / 2.
+  time is the `mtime` port, which the testbench drives from its CLINT.
   Lockstep skips the cycle and hpm counters but compares minstret exactly.
 - menvcfg reads zero (no field exists without S, Zicbo*, Svpbmt or Sstc),
   tselect and tdata1 read zero and tdata2 is plain storage, as on the
@@ -1000,11 +1015,13 @@ read-only rules, WARL legalization, U-mode, misaligned data, the
 counters under mcounteren and mcountinhibit, and PMP (each mode, a
 partial match, a page-crossing load, a refused fetch, MPRV and locks).
 It only has to reach its end: lockstep with Spike does the checking.
+`tests/rtl/irq.S` does the same for interrupts: the timer, msip, the
+UART's THRE interrupt through the PLIC, priority, masking by mie and MIE,
+interrupts from U, the three kinds of WFI, vectored mtvec and mip reads.
 `RTL_TESTS` is the riscv-tests rv64ui, rv64um, rv64uzba, rv64uzbb,
 rv64uzbs, rv64uzicond and rv64mi `-p` tests (the rv64mi ones come from
-`make riscv-tests`), traps.elf and one random program, and all of them
-pass against Spike, also under `--mem-latency 2 --mem-stall 25` and
-`--mem-stall 40`.
+`make riscv-tests`), traps.elf, irq.elf and one random program, and all of
+them pass against Spike, also under `--mem-latency 5 --mem-stall 60`.
 
 The top of `rtl/core.sv` is the contract the testbench holds the core to:
 two valid/ready buses (fetch; data with right-aligned data and a byte
@@ -1022,7 +1039,19 @@ turns each RVFI record into a `Commit` for `Cosim::step` and
 `writeCommitLog`. Results come from tohost as in `simulate`, judged when a
 retired store reaches its upper half; a store the bus saw there that no
 RVFI record reports within 1000 cycles is an error of its own, as is an
-RVFI `order` out of sequence. `--wave FILE.fst` writes a waveform.
+RVFI `order` out of sequence.
+
+The devices are the interpreter's (`src/clint.h`, `src/plic.h`,
+`src/uart.h`) at the platform's addresses (`src/platform.h`), mapped into
+the testbench's `Memory`, which belongs to a `Hart` that never runs: the
+devices drive its mip, which the testbench copies onto `irq_*`, and the
+CLINT counts time by its `stepCount`. That count is the steps retired plus
+the cycles the core has spent `sleeping`, as the interpreter counts a
+WFI's idle steps, at 2 per mtime tick; the devices tick when it moves, so
+time and the lines change only between steps or during a wait. UART output
+goes to the console line of the result. Every device access a step makes
+(`Memory::ioLog`) goes into its `Commit` for Spike. The S-mode PLIC context
+drives `irq_sei`, which the core ignores until it has S. `--wave FILE.fst` writes a waveform.
 
 Verilator's FST writer needs lz4 and zlib; on macOS the Makefile finds
 Homebrew's lz4 with `brew --prefix lz4`, since Apple clang does not search

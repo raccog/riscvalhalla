@@ -15,8 +15,7 @@
 # match, a page-crossing load whose second page is refused, and locks).
 # Entry 15 grants everything else, since with no entry U has no memory.
 #
-# WFI is the exception: one that is allowed waits for an interrupt, and
-# there are none yet, so only the one that TW makes illegal runs.
+# WFI is left to irq.S: here only the one that TW makes illegal runs.
 #
 # The trap handler steps over the instruction that trapped, except where
 # that cannot work: a fetch fault returns to ra, and an ECALL from U-mode
@@ -246,8 +245,7 @@ _start:
     csrw  mstatus, zero         # MPP = U
     mret
 3:  # Back in M (the handler set MPP = M). With TW set, WFI traps in U.
-    # (A WFI that is allowed waits for an interrupt, and nothing raises
-    # one yet, so none runs here.)
+    # (irq.S runs the WFIs that wait.)
     li    t0, 1 << 21
     csrw  mstatus, t0
     la    s1, 4f

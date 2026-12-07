@@ -1,7 +1,7 @@
 // The CSR file and privilege state for a hart with M and U modes (no S
 // yet): the machine trap CSRs, the read-only ID CSRs, menvcfg, the trigger
-// stubs, the counters (rtl/counters.sv), PMP (rtl/pmp.sv) and the current
-// privilege. Besides
+// stubs, the counters (rtl/counters.sv), PMP (rtl/pmp.sv), the current
+// privilege, and which interrupt (if any) the core should take. Besides
 // counting, it does three things at a clock edge, at most one per step: a
 // CSR instruction's write, a trap's entry, or MRET's return.
 //
@@ -44,16 +44,28 @@ module csr
     // MRET: back to mstatus.MPP, at mepc.
     input  logic        mret,
 
-    // Interrupt lines, for mip. Nothing takes an interrupt yet.
+    // Interrupt lines. mip shows them as `sample` last caught them: the
+    // core samples once per step, as it decides whether to take one, so a
+    // step reads in mip the lines it was decided on.
     input  logic        irq_mei,
     input  logic        irq_mti,
     input  logic        irq_msi,
+    input  logic        sample,
+    input  logic        step,       // a step ends at this edge (retired or trapped)
+    output logic [63:0] mip_out,    // the sampled lines, in mip's bit positions
 
     output logic [1:0]  priv,
-    output logic [63:0] mtvec_base, // where a trap goes (no interrupts, so no vectoring yet)
+    output logic [63:0] mtvec_base, // where a trap goes ...
+    output logic        mtvec_vec,  // ... plus 4 * cause for an interrupt, in MODE 1
     output logic [63:0] mepc_out,   // where MRET goes
     output logic        tw,         // mstatus.TW: WFI is illegal below M
     output logic        wake,       // an enabled interrupt is pending: WFI is over
+    // On the live lines: an interrupt is pending, enabled in mie and not
+    // masked by mstatus.MIE (which only masks M's own), so the core takes
+    // it at this step boundary; irq_code is its cause, by the spec's
+    // priority, MEI then MSI then MTI.
+    output logic        irq_take,
+    output logic [4:0]  irq_code,
 
     // PMP checks (rtl/pmp.sv): a fetch at the current privilege, and a
     // load or store at the effective one (MPRV).
@@ -76,6 +88,8 @@ module csr
     logic [1:0]  mstatus_mpp;
     logic [63:0] mtvec, mscratch, mepc, mcause, mtval;
     logic [2:0]  mie;                   // MEIE, MTIE, MSIE, packed
+    logic [2:0]  mip_q;                 // MEIP, MTIP, MSIP as sampled, packed
+    logic [2:0]  mip_ret;               // ... as the last step to end sampled them
     logic [63:0] tdata2;
 
     localparam logic [11:0] CSR_MENVCFG = 12'h30A;
@@ -131,7 +145,7 @@ module csr
                                                         mstatus_mprv, mstatus_tw)};
             CSR_MISA:       return {1'b1, MISA};
             CSR_MIE:        return {1'b1, 52'b0, mie[2], 3'b0, mie[1], 3'b0, mie[0], 3'b0};
-            CSR_MIP:        return {1'b1, 52'b0, irq_mei, 3'b0, irq_mti, 3'b0, irq_msi, 3'b0};
+            CSR_MIP:        return {1'b1, 52'b0, mip_q[2], 3'b0, mip_q[1], 3'b0, mip_q[0], 3'b0};
             CSR_MTVEC:      return {1'b1, mtvec};
             CSR_MSCRATCH:   return {1'b1, mscratch};
             // Bit 1 reads as zero while IALIGN is 32 (no C).
@@ -158,7 +172,9 @@ module csr
     assign exists     = own[64] || cnt_exists || pmp_exists;
     assign rdata      = own[64] ? own[63:0] : pmp_exists ? pmp_rdata : cnt_rdata;
     assign dbg_exists = own_dbg[64] || cnt_dbg_exists || pmp_dbg_exists;
-    assign dbg_data   = own_dbg[64] ? own_dbg[63:0]
+    assign dbg_data   = dbg_addr == CSR_MIP
+                        ? {52'b0, mip_ret[2], 3'b0, mip_ret[1], 3'b0, mip_ret[0], 3'b0}
+                      : own_dbg[64] ? own_dbg[63:0]
                       : pmp_dbg_exists ? pmp_dbg_data : cnt_dbg_data;
 
     // What each register holds after writing `wdata`, as a read returns it.
@@ -227,10 +243,25 @@ module csr
         end
     end
 
+    // The next step samples before the testbench reads the last one's state,
+    // so the debug port shows mip as the last step saw it.
+    always_ff @(posedge clk)
+        if (rst) begin
+            mip_q   <= '0;
+            mip_ret <= '0;
+        end else begin
+            if (sample) mip_q   <= {irq_mei, irq_mti, irq_msi};
+            if (step)   mip_ret <= mip_q;
+        end
+
+    assign mip_out    = {52'b0, mip_q[2], 3'b0, mip_q[1], 3'b0, mip_q[0], 3'b0};
     assign mtvec_base = {mtvec[63:2], 2'b00};
+    assign mtvec_vec  = mtvec[0];
     assign mepc_out   = mepc & ~64'd3;
     assign tw         = mstatus_tw;
     // WFI ends on any interrupt mie enables, whatever mstatus.MIE says.
     assign wake       = (irq_mei && mie[2]) || (irq_mti && mie[1]) || (irq_msi && mie[0]);
+    assign irq_take   = wake && (priv != PRIV_M || mstatus_mie);
+    assign irq_code   = irq_mei && mie[2] ? 5'd11 : irq_msi && mie[0] ? 5'd3 : 5'd7;
 
 endmodule

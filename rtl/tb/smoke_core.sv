@@ -36,6 +36,7 @@ module smoke_core (
     input  logic        irq_msi,
     input  logic        irq_sei,
     input  logic [63:0] mtime,
+    output logic        sleeping,
 
     output logic        rvfi_valid,
     output logic [63:0] rvfi_order,
@@ -55,6 +56,7 @@ module smoke_core (
     output logic        rvfi_mem_store,
     output logic [63:0] rvfi_mem_rdata,
     output logic [63:0] rvfi_mem_wdata,
+    output logic [63:0] rvfi_irq,
     output logic        rvfi_csr_we,
     output logic [11:0] rvfi_csr_addr,
     output logic [63:0] rvfi_csr_wdata,
@@ -146,6 +148,7 @@ module smoke_core (
                     rvfi_mem_rdata <= '0;
                     rvfi_mem_wdata <= '0;
                     rvfi_csr_we    <= 1'b0;
+                    rvfi_irq       <= '0;
                     rvfi_csr_addr  <= '0;
                     rvfi_csr_wdata <= '0;
                     if (is_lui || is_auipc || is_addi || is_jal) begin
@@ -200,5 +203,6 @@ module smoke_core (
     assign dbg_csr_data   = '0;
     assign dbg_csr_exists = 1'b0;
     assign dbg_priv       = 2'd3;
+    assign sleeping       = 1'b0;
 
 endmodule

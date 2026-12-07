@@ -247,7 +247,7 @@ RTL_LIBS :=
 RTL_COSIM :=
 endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
-RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/randops-$(RTL_RAND_SEED).elf
+RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/randops-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
 	rv64ui-p-* rv64um-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
 	rv64mi-p-*))) \
