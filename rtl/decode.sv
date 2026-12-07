@@ -1,6 +1,6 @@
 // Combinational decoder: one 32-bit instruction in, a decoded_t out. It
-// claims RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei and the M-mode
-// SYSTEM instructions (MRET, WFI); anything else is `legal == 0`, which the
+// claims RV64I, M, A, F, D, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei and the
+// privileged SYSTEM instructions (MRET, SRET, WFI, the SFENCEs); anything else is `legal == 0`, which the
 // core turns into an illegal-instruction trap. Spike, the lockstep reference, is configured
 // with the same set, so an encoding this calls legal and Spike does not (or
 // the other way round) shows up as a divergence.
@@ -46,6 +46,9 @@ module decode
         d.rs2      = insn[24:20];
         d.funct3   = funct3;
         d.csr_addr = insn[31:20];
+        d.rs3      = insn[31:27];
+        d.fp_op    = FP_FMA;
+        d.fp_dbl   = insn[25];
 
         // Without C, a 16-bit encoding (bits 1:0 not 11) is illegal, and so
         // is every longer one (bits 4:2 = 111).
@@ -214,6 +217,101 @@ module decode
                             d.alu_op = ALU_ZEXTH;
                             d.word   = 1'b0;
                             d.legal  = insn[24:20] == 5'd0;
+                        end
+                        default: d.legal = 1'b0;
+                    endcase
+                end
+                // F and D. fmt (insn[26:25]) is S or D; H and Q are not
+                // claimed. Whether mstatus.FS allows them, and whether the
+                // rounding mode is valid, the core decides.
+                OP_LOAD_FP: begin
+                    d.legal    = funct3 == 3'b010 || funct3 == 3'b011;     // FLW, FLD
+                    d.kind     = K_LOAD;
+                    d.imm      = imm_i;
+                    d.fp       = 1'b1;
+                    d.fp_wf    = 1'b1;
+                    d.fp_dirty = 1'b1;
+                end
+                OP_STORE_FP: begin
+                    d.legal = funct3 == 3'b010 || funct3 == 3'b011;        // FSW, FSD
+                    d.kind  = K_STORE;
+                    d.imm   = imm_s;
+                    d.fp    = 1'b1;
+                end
+                OP_MADD, OP_MSUB, OP_NMSUB, OP_NMADD: begin
+                    d.legal     = !insn[26];
+                    d.kind      = K_FPU;
+                    d.fp        = 1'b1;
+                    d.fp_op     = FP_FMA;
+                    // FMSUB negates the addend, FNMSUB the product, FNMADD both.
+                    d.fp_neg    = {insn[3], insn[2]};
+                    d.fp_use_rm = 1'b1;
+                    d.fp_wf     = 1'b1;
+                    d.fp_dirty  = 1'b1;
+                end
+                OP_FP: begin
+                    d.kind      = K_FPU;
+                    d.fp        = 1'b1;
+                    d.fp_wf     = 1'b1;
+                    d.fp_dirty  = 1'b1;
+                    d.fp_int    = insn[21:20];
+                    d.legal     = !insn[26];
+                    case (insn[31:27])
+                        5'b00000, 5'b00001: begin
+                            d.fp_op     = FP_ADD;
+                            d.fp_neg    = {1'b0, insn[27]};     // FSUB
+                            d.fp_use_rm = 1'b1;
+                        end
+                        5'b00010: begin d.fp_op = FP_MUL; d.fp_use_rm = 1'b1; end
+                        5'b00011: begin d.fp_op = FP_DIV; d.fp_use_rm = 1'b1; end
+                        5'b01011: begin
+                            d.fp_op     = FP_SQRT;
+                            d.fp_use_rm = 1'b1;
+                            if (insn[24:20] != 5'd0) d.legal = 1'b0;
+                        end
+                        5'b00100: begin
+                            d.fp_op = FP_SGNJ;
+                            if (funct3 > 3'b010) d.legal = 1'b0;
+                        end
+                        5'b00101: begin
+                            d.fp_op = FP_MINMAX;
+                            if (funct3 > 3'b001) d.legal = 1'b0;
+                        end
+                        5'b01000: begin
+                            // FCVT.S.D (fmt S, from D: rs2 1), FCVT.D.S (fmt D, rs2 0)
+                            d.fp_op     = FP_F2F;
+                            d.fp_use_rm = 1'b1;
+                            if (insn[24:20] != {4'b0, !insn[25]}) d.legal = 1'b0;
+                        end
+                        5'b10100: begin
+                            d.fp_op = FP_CMP;
+                            d.fp_wf = 1'b0;
+                            if (funct3 > 3'b010) d.legal = 1'b0;
+                        end
+                        5'b11000: begin
+                            d.fp_op     = FP_F2I;
+                            d.fp_wf     = 1'b0;
+                            d.fp_use_rm = 1'b1;
+                            if (insn[24:22] != 3'b0) d.legal = 1'b0;
+                        end
+                        5'b11010: begin
+                            d.fp_op     = FP_I2F;
+                            d.fp_xs1    = 1'b1;
+                            d.fp_use_rm = 1'b1;
+                            if (insn[24:22] != 3'b0) d.legal = 1'b0;
+                        end
+                        5'b11100: begin
+                            // FMV.X.W/D and FCLASS: neither writes an f
+                            // register or fflags, so FS stays as it is.
+                            d.fp_op    = funct3[0] ? FP_CLASS : FP_MV_XF;
+                            d.fp_wf    = 1'b0;
+                            d.fp_dirty = 1'b0;
+                            if (insn[24:20] != 5'd0 || funct3 > 3'b001) d.legal = 1'b0;
+                        end
+                        5'b11110: begin
+                            d.fp_op  = FP_MV_FX;
+                            d.fp_xs1 = 1'b1;
+                            if (insn[24:20] != 5'd0 || funct3 != 3'b000) d.legal = 1'b0;
                         end
                         default: d.legal = 1'b0;
                     endcase

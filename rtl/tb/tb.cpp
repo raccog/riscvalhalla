@@ -78,7 +78,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt";
+    std::string cosimIsa = "rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt";
     std::string cosimPriv = "MSU";
     std::string cosimLog;
     std::string commitLog;
@@ -132,8 +132,12 @@ struct RtlState : ArchState {
         top.eval();
         return top.dbg_x_data;
     }
-    // No F or V yet: add dbg_f/dbg_v ports with them.
-    u64 f(unsigned) override { return 0; }
+    u64 f(unsigned reg) override {
+        top.dbg_f_addr = reg;
+        top.eval();
+        return top.dbg_f_data;
+    }
+    // No V yet: add a dbg_v port with it.
     void v(unsigned, u8 *out) override { std::memset(out, 0, VLEN_BYTES); }
     std::optional<u64> csr(unsigned addr) override {
         top.dbg_csr_addr = addr;
@@ -340,6 +344,7 @@ Commit Testbench::commitFromRvfi() {
         c.insnLen = 2;
     }
     if (top->rvfi_rd_addr) c.xWrites.push_back({static_cast<u8>(top->rvfi_rd_addr), top->rvfi_rd_wdata});
+    if (top->rvfi_frd_we) c.fWrites.push_back({static_cast<u8>(top->rvfi_frd_addr), top->rvfi_frd_wdata});
     if (top->rvfi_csr_we) c.csrWrites.push_back({static_cast<u16>(top->rvfi_csr_addr), top->rvfi_csr_wdata});
     // An AMO reads, then writes: the load first, as the interpreter logs it.
     if (top->rvfi_mem_load)

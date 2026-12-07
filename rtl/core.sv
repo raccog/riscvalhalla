@@ -1,10 +1,10 @@
-// The hart: RV64I, M, A, C, Zcb, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei,
-// with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval),
-// PMP and interrupts, on a multicycle datapath
+// The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zba, Zbb, Zbs, Zicond, Zicsr and
+// Zifencei, with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot and
+// Svinval), PMP and interrupts, on a multicycle datapath
 // (see the state machine below). Its parts are rtl/rvc_expand.sv,
-// rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and rtl/csr.sv
-// (with rtl/counters.sv and rtl/pmp.sv), with the shared encodings in
-// rtl/core_pkg.sv.
+// rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/fpu.sv, rtl/regfile.sv,
+// rtl/fregfile.sv and rtl/csr.sv (with rtl/counters.sv and rtl/pmp.sv),
+// with the shared encodings in rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -69,6 +69,8 @@
 //   mode        privilege the step ran in (3 M, 1 S, 0 U)
 //   pc_rdata    where the step began; pc_wdata where the next one begins
 //   rd_addr     the x register written, 0 for none; rd_wdata its new value
+//   frd_*       the f register written, if frd_we: frd_addr and its new
+//               value, frd_wdata (f0 is a register like the rest)
 //   mem_*       the data access, if any: addr (virtual) and size, load
 //               and/or store (an AMO is both), rdata the bytes loaded and
 //               wdata the bytes stored, right-aligned like the bus.
@@ -90,7 +92,8 @@
 //   edge, so these must be pure combinational reads of committed state.
 //   dbg_csr_exists is low for a CSR the core lacks; the checker then
 //   expects the reference to trap on it too.
-//   dbg_priv is the current privilege (after the last step).
+//   dbg_priv is the current privilege (after the last step). dbg_f_* reads
+//   the f registers as dbg_x_* reads the x registers.
 //
 // Lint with `make lint`; run with `make rtl-sim <elf>` or `make rtl-tests`.
 
@@ -141,6 +144,9 @@ module core
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
     output logic [63:0] rvfi_rd_wdata,
+    output logic        rvfi_frd_we,
+    output logic [4:0]  rvfi_frd_addr,
+    output logic [63:0] rvfi_frd_wdata,
     output logic [63:0] rvfi_mem_addr,
     output logic [63:0] rvfi_mem_paddr,
     output logic [3:0]  rvfi_mem_size,
@@ -156,6 +162,8 @@ module core
     // Debug reads of architectural state
     input  logic [4:0]  dbg_x_addr,
     output logic [63:0] dbg_x_data,
+    input  logic [4:0]  dbg_f_addr,
+    output logic [63:0] dbg_f_data,
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
@@ -192,6 +200,8 @@ module core
     //   AMO_ST_WAIT loaded: it retires (or faults) when the response comes
     //   MULDIV      wait for the multiplier/divider (65 cycles, always), then
     //               retire with its result
+    //   FPU         wait for the FPU (rtl/fpu.sv: 2 to 60 cycles), then
+    //               retire with its result, to an f or an x register
     //   WFI         after a WFI retires, wait until an interrupt is pending
     //               and enabled in mie, as Spike and the interpreter do; the
     //               next FETCH then takes it, or fetches the instruction
@@ -212,7 +222,7 @@ module core
     // ------------------------------------------------------------------
     typedef enum logic [3:0] {
         S_FETCH, S_FETCH_WAIT, S_FETCH2, S_FETCH2_WAIT, S_EXEC, S_DCHK, S_MEM, S_MEM_WAIT,
-        S_AMO_ST, S_AMO_ST_WAIT, S_MULDIV, S_WFI, S_WALK, S_WALK_WAIT
+        S_AMO_ST, S_AMO_ST_WAIT, S_MULDIV, S_WFI, S_WALK, S_WALK_WAIT, S_FPU
     } state_t;
     state_t state;
 
@@ -272,6 +282,34 @@ module core
         .dbg_addr(dbg_x_addr), .dbg_data(dbg_x_data)
     );
 
+    // F and D: the f registers and the FPU, started from EXEC, which then
+    // waits in S_FPU for `fpu_done`.
+    logic [63:0] frs1v, frs2v, frs3v;
+    logic        frf_we;
+    logic [63:0] frf_wdata;
+    fregfile u_fregfile (
+        .clk, .rst, .rs1(d.rs1), .rs2(d.rs2), .rs3(d.rs3),
+        .rs1_data(frs1v), .rs2_data(frs2v), .rs3_data(frs3v),
+        .we(frf_we), .rd(d.rd), .rd_data(frf_wdata),
+        .dbg_addr(dbg_f_addr), .dbg_data(dbg_f_data)
+    );
+
+    logic        fpu_start, fpu_done, fs_off;
+    logic [2:0]  frm;
+    logic [63:0] fpu_result;
+    logic [4:0]  fpu_flags;
+    // The rounding mode: the instruction's, or frm for 7 (dynamic). 5 and
+    // 6 are reserved, and so is a dynamic one when frm holds 5 to 7: an
+    // instruction that rounds is then illegal, as in Spike.
+    wire [2:0]  fp_rm  = d.funct3 == 3'd7 ? frm : d.funct3;
+    wire        rm_bad = fp_rm > 3'd4;
+    fpu u_fpu (
+        .clk, .rst, .start(fpu_start), .op(d.fp_op), .dbl(d.fp_dbl), .rm(fp_rm),
+        .funct3(d.funct3), .neg(d.fp_neg), .ity(d.fp_int),
+        .a(d.fp_xs1 ? rs1v : frs1v), .b(frs2v), .c(frs3v),
+        .done(fpu_done), .result(fpu_result), .flags(fpu_flags)
+    );
+
     logic [63:0] alu_y;
     alu u_alu (
         .op(d.alu_op), .word(d.word), .uw(d.uw), .a(rs1v), .b(d.use_imm ? d.imm : rs2v), .y(alu_y)
@@ -297,6 +335,8 @@ module core
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, trap_base, mepc, sepc;
     logic        csr_exists, csr_denied, csr_we, tw, tsr, tvm, wake, trap, mret, sret;
     logic        retire;     // this edge ends a step (see Retirement below)
+    logic        fp_dirty;   // ... and retires an FP instruction that marks FS Dirty
+    logic [4:0]  fp_flags;   // ... with these exceptions for fflags
     logic [63:0] trap_cause, trap_tval;
     logic [1:0]  priv, d_priv;
     logic        trap_vec, irq_take, irq_sample;
@@ -320,6 +360,7 @@ module core
         .mip_out(mip_lines),
         .priv, .tw, .tsr, .tvm, .d_priv, .satp_sv39, .satp_ppn, .sum, .mxr, .pbmte,
         .wake, .irq_take, .irq_code,
+        .fs_off, .frm, .fp_dirty, .fp_flags,
         .i_addr(i_pa), .i_ok(pmp_i_ok),
         .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_check_priv(chk_priv),
         .d_ok(pmp_d_ok),
@@ -469,6 +510,8 @@ module core
             || (d.kind == K_SRET && (priv == PRIV_U || (priv == PRIV_S && tsr)))
             || (d.kind == K_SFENCE_VMA && (priv == PRIV_U || (priv == PRIV_S && tvm)))
             || (d.kind == K_SFENCE_INVAL && priv == PRIV_U)
+            // F and D need FS on, and a valid rounding mode where they round.
+            || (d.fp && (fs_off || (d.fp_use_rm && rm_bad)))
             // With S, WFI is always illegal in U; TW makes it so in S too.
             || (d.kind == K_WFI && (priv == PRIV_U || (priv == PRIV_S && tw)))) begin
             exc = 1'b1;
@@ -549,7 +592,12 @@ module core
     logic [63:0] next_pc;
     // The step retiring now made a data access (RVFI's mem_* fields).
     wire mem_step = state == S_MEM_WAIT || state == S_AMO_ST_WAIT;
-    assign md_start = state == S_EXEC && !exc && d.kind == K_MULDIV;
+    assign md_start  = state == S_EXEC && !exc && d.kind == K_MULDIV;
+    assign fpu_start = state == S_EXEC && !exc && d.kind == K_FPU;
+    // FS Dirty and fflags, for an FP instruction that retires (not traps):
+    // from the FPU, or a load into an f register.
+    assign fp_dirty = retire && !trap && d.fp_dirty && (state == S_FPU || state == S_MEM_WAIT);
+    assign fp_flags = state == S_FPU ? fpu_flags : 5'b0;
     always_comb begin
         retire     = 1'b0;
         trap       = 1'b0;
@@ -560,6 +608,8 @@ module core
         csr_we     = 1'b0;
         rf_we      = 1'b0;
         rf_wdata   = alu_y;
+        frf_we     = 1'b0;
+        frf_wdata  = fpu_result;
         next_pc    = pc_next;
 
         case (state)
@@ -610,7 +660,7 @@ module core
                 if (exc) begin
                     retire = 1'b1;
                     trap   = 1'b1;
-                end else if (!is_mem && d.kind != K_MULDIV) begin
+                end else if (!is_mem && d.kind != K_MULDIV && d.kind != K_FPU) begin
                     retire = 1'b1;
                     if (jumps) next_pc = target;
                     case (d.kind)
@@ -654,6 +704,13 @@ module core
                     rf_we    = 1'b1;
                     rf_wdata = md_result;
                 end
+            S_FPU:
+                if (fpu_done) begin
+                    retire   = 1'b1;
+                    frf_we   = d.fp_wf;
+                    rf_we    = !d.fp_wf;
+                    rf_wdata = fpu_result;
+                end
             S_MEM_WAIT:
                 // An AMO's load goes on to its store, and a crossing
                 // access's first piece to its second, unless it faulted.
@@ -663,6 +720,10 @@ module core
                         trap       = 1'b1;
                         trap_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
                         trap_tval  = bp ? va1 : mem_va;
+                    end else if (d.kind == K_LOAD && d.fp) begin
+                        // FLW NaN-boxes its word.
+                        frf_we    = 1'b1;
+                        frf_wdata = d.funct3[0] ? ld_bytes : {32'hFFFF_FFFF, ld_bytes[31:0]};
                     end else if (d.kind == K_LOAD || d.kind == K_LR) begin
                         rf_we    = 1'b1;
                         rf_wdata = load_value;
@@ -788,13 +849,15 @@ module core
                 end
                 S_EXEC: if (!exc && is_mem) begin
                     mem_va    <= mem_ea;
-                    mem_wdata <= rs2v & size_mask;
+                    mem_wdata <= (d.fp ? frs2v : rs2v) & size_mask;
                     piece     <= 1'b0;
                     bp        <= 1'b0;
                     if (xl_d) start_walk(mem_ea, W_DATA);
                     else      state <= S_DCHK;
                 end else if (!exc && d.kind == K_MULDIV) begin
                     state <= S_MULDIV;
+                end else if (!exc && d.kind == K_FPU) begin
+                    state <= S_FPU;
                 end else if (!exc && d.kind == K_WFI && !wake) begin
                     state <= S_WFI;
                 end else begin
@@ -853,6 +916,7 @@ module core
                 S_AMO_ST: if (dmem_req_ready) state <= S_AMO_ST_WAIT;
                 S_AMO_ST_WAIT: if (dmem_rsp_valid) state <= S_FETCH;
                 S_MULDIV: if (md_done) state <= S_FETCH;
+                S_FPU: if (fpu_done) state <= S_FETCH;
                 default: state <= S_FETCH;
             endcase
 
@@ -887,6 +951,9 @@ module core
                 rvfi_pc_wdata  <= next_pc;
                 rvfi_rd_addr   <= rf_we ? d.rd : '0;
                 rvfi_rd_wdata  <= rf_we && d.rd != 5'd0 ? rf_wdata : '0;
+                rvfi_frd_we    <= frf_we;
+                rvfi_frd_addr  <= frf_we ? d.rd : '0;
+                rvfi_frd_wdata <= frf_we ? frf_wdata : '0;
                 rvfi_mem_addr  <= mem_step ? mem_va : '0;
                 rvfi_mem_paddr <= mem_step ? pa0 : '0;
                 rvfi_mem_size  <= mem_step ? mem_size : '0;

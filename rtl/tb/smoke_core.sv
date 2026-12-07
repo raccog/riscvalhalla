@@ -50,6 +50,9 @@ module smoke_core (
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
     output logic [63:0] rvfi_rd_wdata,
+    output logic        rvfi_frd_we,        // no F: never
+    output logic [4:0]  rvfi_frd_addr,
+    output logic [63:0] rvfi_frd_wdata,
     output logic [63:0] rvfi_mem_addr,
     output logic [63:0] rvfi_mem_paddr,     // = rvfi_mem_addr: no translation
     output logic [3:0]  rvfi_mem_size,
@@ -64,6 +67,8 @@ module smoke_core (
 
     input  logic [4:0]  dbg_x_addr,
     output logic [63:0] dbg_x_data,
+    input  logic [4:0]  dbg_f_addr,
+    output logic [63:0] dbg_f_data,
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
@@ -73,7 +78,7 @@ module smoke_core (
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused;
     assign unused = ^{imem_rsp_err, dmem_rsp_rdata, dmem_rsp_err, irq_mei, irq_mti, irq_msi,
-                      irq_sei, mtime, dbg_csr_addr};
+                      irq_sei, mtime, dbg_csr_addr, dbg_f_addr};
     /* verilator lint_on UNUSEDSIGNAL */
 
     typedef enum logic [2:0] { FETCH, IWAIT, EXEC, DREQ, DWAIT, RETIRE } state_t;
@@ -203,6 +208,10 @@ module smoke_core (
     end
 
     assign dbg_x_data     = regs[dbg_x_addr];
+    assign dbg_f_data     = '0;
+    assign rvfi_frd_we    = 1'b0;
+    assign rvfi_frd_addr  = '0;
+    assign rvfi_frd_wdata = '0;
     assign dbg_csr_data   = '0;
     assign dbg_csr_exists = 1'b0;
     assign dbg_priv       = 2'd3;

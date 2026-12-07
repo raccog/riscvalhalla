@@ -209,6 +209,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 #   make rtl-sim <elf>            one ELF, checked against Spike when it is there
 #   make rtl-tests                RTL_TESTS: the -p tests the core runs, and the directed ones
 #   make rtl-selftest             the harness's own check, on a stand-in core
+#   make rtl-fpu-test             rtl/fpu.sv alone against Spike's softfloat (random cases)
 #
 # Options go through RTL_SIM_ARGS, as SIM_ARGS does for simulate:
 #   make rtl-sim RTL_SIM_ARGS="--wave obj_dir/rtl/add.fst" riscv-tests/isa/rv64ui-p-add
@@ -220,8 +221,8 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 # extensions land, until it reaches the hart's full ISA.
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
-RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/regfile.sv rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv \
-	rtl/csr.sv rtl/core.sv
+RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl/regfile.sv rtl/fregfile.sv \
+	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/core.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 VLINT_FLAGS := -Wall -Irtl
 VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
@@ -232,7 +233,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt
+RTL_COSIM_ISA ?= rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt
 RTL_COSIM_PRIV ?= MSU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -247,12 +248,13 @@ RTL_LIBS :=
 RTL_COSIM :=
 endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
-RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf \
+RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf obj_dir/rtl/fp.elf \
 	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
 	rv64ui-p-* rv64um-p-* rv64ua-p-* rv64uc-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
-	rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
-	rv64ui-v-* rv64um-v-* rv64ua-v-* rv64uc-v-* rv64uzba-v-* rv64uzbb-v-* rv64uzbs-v-* rv64uzicond-v-*))) \
+	rv64uf-p-* rv64ud-p-* rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
+	rv64ui-v-* rv64um-v-* rv64ua-v-* rv64uc-v-* rv64uf-v-* rv64ud-v-* \
+	rv64uzba-v-* rv64uzbb-v-* rv64uzbs-v-* rv64uzicond-v-*))) \
 	$(RTL_DIRECTED)
 RTL_SIM_ARGS ?=
 
@@ -282,7 +284,7 @@ $(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
 # randvm-N is the same program generator's --vm form: S or U under Sv39.
 RTL_RAND_SEED ?= 1
 RTL_RAND_COUNT ?= 3000
-RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imac_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb -mabi=lp64 \
+RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imafdc_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb -mabi=lp64 \
 	-nostdlib -nostartfiles -Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld
 obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)
@@ -301,7 +303,23 @@ obj_dir/rtl/randvm-%.S: tests/rtl/randops.py
 obj_dir/rtl/randvm-%.elf: obj_dir/rtl/randvm-%.S riscv-tests/env/p/link.ld
 	$(RTL_TEST_CC) -o $@ $<
 
-.PHONY: rtl rtl-sim rtl-tests rtl-selftest
+# The FPU on its own: rtl/tb/fpu_tb.cpp drives rtl/fpu.sv with random
+# operands (weighted to zeros, infinities, NaNs, subnormals and the range's
+# edges) and compares every result and flag with Spike's softfloat.
+# RTL_FPU_ARGS: --count N, --seed N, --op NAME.
+RTL_FPU_ARGS ?= --count 1000000
+obj_dir/rtl/fpu/Vfpu__ALL.a: rtl/core_pkg.sv rtl/fpu.sv
+	@mkdir -p obj_dir/rtl/fpu
+	$(VERILATOR) --cc --build -j 0 -Wall -Wno-UNUSEDPARAM -Irtl --prefix Vfpu -O3 -Mdir obj_dir/rtl/fpu --top-module fpu \
+		rtl/core_pkg.sv rtl/fpu.sv
+obj_dir/rtl/fpu/fpu_test: rtl/tb/fpu_tb.cpp obj_dir/rtl/fpu/Vfpu__ALL.a
+	$(CXX) $(CXXFLAGS) -O2 -Iobj_dir/rtl/fpu $(RTL_TB_FLAGS) -I$(SPIKE)/include/softfloat $< \
+		obj_dir/rtl/fpu/Vfpu__ALL.a obj_dir/rtl/fpu/libverilated.a \
+		-L$(SPIKE)/lib -Wl,-rpath,$(SPIKE)/lib -lsoftfloat -pthread -o $@
+rtl-fpu-test: obj_dir/rtl/fpu/fpu_test
+	./obj_dir/rtl/fpu/fpu_test $(RTL_FPU_ARGS)
+
+.PHONY: rtl rtl-sim rtl-tests rtl-selftest rtl-fpu-test
 rtl: obj_dir/rtl/core/sim
 
 rtl-sim: obj_dir/rtl/core/sim

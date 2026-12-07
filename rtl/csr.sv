@@ -1,5 +1,6 @@
 // The CSR file and privilege state for a hart with M, S and U modes: the
-// machine and supervisor trap CSRs, delegation, satp, the envcfg CSRs, the
+// machine and supervisor trap CSRs, delegation, satp, the envcfg CSRs,
+// fcsr (F and D's fflags and frm) with mstatus.FS, the
 // read-only ID CSRs, the trigger stubs, the counters (rtl/counters.sv), PMP
 // (rtl/pmp.sv), the current privilege, and which interrupt (if any) the core
 // should take. Besides counting, it does one thing at a clock edge, at most
@@ -75,6 +76,14 @@ module csr
     output logic        mxr,
     output logic        pbmte,
     output logic        wake,       // an enabled interrupt is pending: WFI is over
+    // F and D: FS Off makes their instructions and fcsr illegal; frm is
+    // the dynamic rounding mode. A step that retires an FP instruction
+    // ORs its exceptions into fflags and, if it is one that does in Spike,
+    // marks FS Dirty.
+    output logic        fs_off,
+    output logic [2:0]  frm,
+    input  logic        fp_dirty,
+    input  logic [4:0]  fp_flags,
     // On the live lines: an interrupt is pending, enabled in mie, and
     // enabled at this privilege for where it would go; irq_code is its
     // cause, by the spec's priority (MEI, MSI, MTI, SEI, SSI, STI), M's
@@ -98,8 +107,7 @@ module csr
 );
 
     // mstatus. Stored: SIE, MIE, SPIE, MPIE, SPP, MPP, FS, MPRV, SUM, MXR,
-    // TVM, TW, TSR. UXL and SXL read 2 (64-bit); SD is FS == Dirty. FS is
-    // writable without F, as Spike has it with S.
+    // TVM, TW, TSR. UXL and SXL read 2 (64-bit); SD is FS == Dirty.
     logic        st_sie, st_mie, st_spie, st_mpie, st_spp;
     logic [1:0]  st_mpp, st_fs;
     logic        st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr;
@@ -114,6 +122,7 @@ module csr
     logic [2:0]  mideleg;               // SEI, STI, SSI
     logic        menvcfg_fiom, menvcfg_pbmte, senvcfg_fiom;
     logic [63:0] tdata2;
+    logic [4:0]  fflags;                // NV DZ OF UF NX
 
     localparam logic [11:0] CSR_TSELECT = 12'h7A0;
     localparam logic [11:0] CSR_TDATA1  = 12'h7A1;
@@ -155,6 +164,8 @@ module csr
                                  | (64'd1 << 20)   // U
                                  | (64'd1 << 18)   // S
                                  | (64'd1 << 12)   // M
+                                 | (64'd1 << 5)    // F
+                                 | (64'd1 << 3)    // D
                                  | (64'd1 << 8)    // I
                                  | (64'd1 << 2)    // C (Zca, and Zcb with it)
                                  | (64'd1 << 0)    // A (Zalrsc and Zaamo)
@@ -242,6 +253,9 @@ module csr
             CSR_TSELECT, CSR_TDATA1:
                             return {1'b1, 64'd0};
             CSR_TDATA2:     return {1'b1, tdata2};
+            CSR_FFLAGS:     return {1'b1, 59'b0, fflags};
+            CSR_FRM:        return {1'b1, 61'b0, frm};
+            CSR_FCSR:       return {1'b1, 56'b0, frm, fflags};
             default:        return {1'b0, 64'd0};
         endcase
     endfunction
@@ -255,8 +269,10 @@ module csr
     assign rdata      = own[64] ? own[63:0] : pmp_exists ? pmp_rdata : cnt_rdata;
     assign dbg_exists = own_dbg[64] || cnt_dbg_exists || pmp_dbg_exists;
     assign dbg_data   = own_dbg[64] ? own_dbg[63:0] : pmp_dbg_exists ? pmp_dbg_data : cnt_dbg_data;
-    // satp is M's alone while TVM is set.
-    assign denied     = cnt_denied || (addr == CSR_SATP && priv == PRIV_S && st_tvm);
+    // satp is M's alone while TVM is set; fcsr is no one's while FS is Off.
+    wire   fp_csr     = addr == CSR_FFLAGS || addr == CSR_FRM || addr == CSR_FCSR;
+    assign denied     = cnt_denied || (addr == CSR_SATP && priv == PRIV_S && st_tvm)
+                     || (fp_csr && st_fs == 2'b00);
 
     // mie and the software bits of mip after a write; sie and sip reach
     // only what mideleg hands to S, and of sip only SSIP is writable.
@@ -283,6 +299,9 @@ module csr
             CSR_MENVCFG:  wresult = wdata & 64'h4000_0000_0000_0001;
             CSR_SENVCFG:  wresult = wdata & 64'd1;
             CSR_SATP:     wresult = satp_new;
+            CSR_FFLAGS:   wresult = wdata & 64'h1F;
+            CSR_FRM:      wresult = wdata & 64'h7;
+            CSR_FCSR:     wresult = wdata & 64'hFF;
             CSR_MSCRATCH, CSR_MCAUSE, CSR_MTVAL, CSR_TDATA2,
             CSR_SSCRATCH, CSR_SCAUSE, CSR_STVAL:
                           wresult = wdata;
@@ -316,6 +335,8 @@ module csr
             menvcfg_pbmte <= 1'b0;
             senvcfg_fiom  <= 1'b0;
             tdata2   <= '0;
+            fflags   <= '0;
+            frm      <= '0;
         end else if (trap && to_s) begin
             sepc    <= trap_epc;
             scause  <= trap_cause;
@@ -379,8 +400,15 @@ module csr
                 CSR_MENVCFG:  begin menvcfg_fiom <= wdata[0]; menvcfg_pbmte <= wdata[62]; end
                 CSR_SENVCFG:  senvcfg_fiom <= wdata[0];
                 CSR_TDATA2:   tdata2   <= wdata;
+                // A write to any of fcsr's views marks the FP state Dirty.
+                CSR_FFLAGS:   begin fflags <= wdata[4:0]; st_fs <= 2'b11; end
+                CSR_FRM:      begin frm    <= wdata[2:0]; st_fs <= 2'b11; end
+                CSR_FCSR:     begin {frm, fflags} <= wdata[7:0]; st_fs <= 2'b11; end
                 default: ;
             endcase
+        end else if (fp_dirty) begin
+            st_fs  <= 2'b11;
+            fflags <= fflags | fp_flags;
         end
     end
 
@@ -397,6 +425,7 @@ module csr
     assign mepc_out  = mepc;
     assign sepc_out  = sepc;
     assign tw        = st_tw;
+    assign fs_off    = st_fs == 2'b00;
     assign tsr       = st_tsr;
     assign tvm       = st_tvm;
     assign d_priv    = priv == PRIV_M && st_mprv ? st_mpp : priv;

@@ -18,6 +18,14 @@ package core_pkg;
     localparam logic [6:0] OP_JALR     = 7'b1100111;
     localparam logic [6:0] OP_JAL      = 7'b1101111;
     localparam logic [6:0] OP_SYSTEM   = 7'b1110011;
+    // F and D
+    localparam logic [6:0] OP_LOAD_FP  = 7'b0000111;
+    localparam logic [6:0] OP_STORE_FP = 7'b0100111;
+    localparam logic [6:0] OP_MADD     = 7'b1000011;
+    localparam logic [6:0] OP_MSUB     = 7'b1000111;
+    localparam logic [6:0] OP_NMSUB    = 7'b1001011;
+    localparam logic [6:0] OP_NMADD    = 7'b1001111;
+    localparam logic [6:0] OP_FP       = 7'b1010011;
 
     // Physical memory attributes: the platform's map (src/platform.h, as
     // QEMU's virt board) puts RAM from here up and devices below, so this
@@ -46,6 +54,9 @@ package core_pkg;
     localparam logic [63:0] CAUSE_STORE_PAGE       = 64'd15;
 
     // CSR addresses.
+    localparam logic [11:0] CSR_FFLAGS     = 12'h001;
+    localparam logic [11:0] CSR_FRM        = 12'h002;
+    localparam logic [11:0] CSR_FCSR       = 12'h003;
     localparam logic [11:0] CSR_MSTATUS    = 12'h300;
     localparam logic [11:0] CSR_MISA       = 12'h301;
     localparam logic [11:0] CSR_MIE        = 12'h304;
@@ -125,8 +136,18 @@ package core_pkg;
         K_MULDIV,   // M: in the multicycle unit, rd = its result
         K_LR,       // A: rd = the load, and take a reservation
         K_SC,       // A: store if the reservation holds; rd = 0 if it did, 1 if not
-        K_AMO       // A: rd = the load, then store amo_op(it, rs2)
+        K_AMO,      // A: rd = the load, then store amo_op(it, rs2)
+        K_FPU       // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
     } kind_t;
+
+    // What the FPU does. FMA covers FMADD, FMSUB, FNMSUB and FNMADD (with
+    // `fp_neg`); ADD covers FSUB too. F2I and I2F are the FCVTs between
+    // float and integer, F2F those between S and D; MV_XF is FMV.X.W/D,
+    // MV_FX FMV.W/D.X.
+    typedef enum logic [3:0] {
+        FP_FMA, FP_ADD, FP_MUL, FP_DIV, FP_SQRT, FP_SGNJ, FP_MINMAX, FP_CMP,
+        FP_F2I, FP_I2F, FP_F2F, FP_MV_XF, FP_MV_FX, FP_CLASS
+    } fpu_op_t;
 
     // The AMOs, by funct5 (insn[31:27]).
     typedef enum logic [4:0] {
@@ -153,6 +174,17 @@ package core_pkg;
         csr_op_t     csr_op;
         logic        csr_imm;   // CSRR*I: the operand is the rs1 field, zero-extended
         logic [11:0] csr_addr;
+        // F and D
+        logic        fp;        // an F or D instruction: illegal while mstatus.FS is Off
+        fpu_op_t     fp_op;
+        logic        fp_dbl;    // fmt D (else S); for F2F, the destination's
+        logic        fp_use_rm; // rounds: the rm field (or frm) must be valid
+        logic [1:0]  fp_neg;    // FMA: negate {the product, the addend}; ADD: {0, FSUB}
+        logic [1:0]  fp_int;    // FCVT's integer: 0 W, 1 WU, 2 L, 3 LU
+        logic        fp_wf;     // the result goes to f[rd] (else x[rd])
+        logic        fp_xs1;    // the operand is x[rs1] (I2F, MV_FX), else f[rs1]
+        logic        fp_dirty;  // retiring marks mstatus.FS Dirty, as Spike does
+        logic [4:0]  rs3;
     } decoded_t;
 
 endpackage

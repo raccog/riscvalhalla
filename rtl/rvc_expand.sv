@@ -1,8 +1,8 @@
 // The C extension (Zca) and Zcb, as an expander: each 16-bit encoding
 // becomes the 32-bit instruction it stands for, which rtl/decode.sv then
-// decodes like any other, so C adds no datapath of its own. Without F and D
-// the floating-point loads and stores (C.FLD, C.FSD, C.FLDSP, C.FSDSP) are
-// illegal, and so is every reserved encoding; HINTs (C.NOP with an
+// decodes like any other, so C adds no datapath of its own. With D come
+// its loads and stores (Zcd: C.FLD, C.FSD, C.FLDSP, C.FSDSP; RV64 has no
+// C.FLW). Every reserved encoding is illegal; HINTs (C.NOP with an
 // immediate, C.LI, C.LUI, C.MV, C.ADD, C.SLLI and the shifts with rd or the
 // shift amount zero) expand to the harmless instruction they name, as the
 // spec allows.
@@ -23,8 +23,8 @@ module rvc_expand
         return {imm, rs1, f3, rd, op};
     endfunction
     function automatic logic [31:0] s_type(logic [11:0] imm, logic [4:0] rs2, logic [4:0] rs1,
-                                           logic [2:0] f3);
-        return {imm[11:5], rs2, rs1, f3, imm[4:0], OP_STORE};
+                                           logic [2:0] f3, logic [6:0] op = OP_STORE);
+        return {imm[11:5], rs2, rs1, f3, imm[4:0], op};
     endfunction
     function automatic logic [31:0] r_type(logic [6:0] f7, logic [4:0] rs2, logic [4:0] rs1,
                                            logic [2:0] f3, logic [4:0] rd, logic [6:0] op);
@@ -69,6 +69,7 @@ module rvc_expand
                 if (addi4spn == '0) legal = 1'b0;
                 else out = i_type(addi4spn, 5'd2, 3'b000, rdp, OP_IMM);
             5'b00_010: out = i_type(lw_off, rs1p, 3'b010, rdp, OP_LOAD);   // C.LW
+            5'b00_001: out = i_type(ld_off, rs1p, 3'b011, rdp, OP_LOAD_FP); // C.FLD
             5'b00_011: out = i_type(ld_off, rs1p, 3'b011, rdp, OP_LOAD);   // C.LD
             5'b00_100:  // Zcb loads and stores
                 case (in[12:10])
@@ -80,6 +81,7 @@ module rvc_expand
                     default: legal = 1'b0;
                 endcase
             5'b00_110: out = s_type(lw_off, rdp, rs1p, 3'b010);    // C.SW
+            5'b00_101: out = s_type(ld_off, rdp, rs1p, 3'b011, OP_STORE_FP);   // C.FSD
             5'b00_111: out = s_type(ld_off, rdp, rs1p, 3'b011);    // C.SD
 
             // ---- quadrant 1 ----
@@ -148,9 +150,11 @@ module rvc_expand
                 end
             5'b10_110: out = s_type(swsp_off, rs2, 5'd2, 3'b010);  // C.SWSP
             5'b10_111: out = s_type(sdsp_off, rs2, 5'd2, 3'b011);  // C.SDSP
+            // f0 is a register like any other: C.FLDSP may load it.
+            5'b10_001: out = i_type(ldsp_off, 5'd2, 3'b011, rd, OP_LOAD_FP);      // C.FLDSP
+            5'b10_101: out = s_type(sdsp_off, rs2, 5'd2, 3'b011, OP_STORE_FP);    // C.FSDSP
 
-            // C.FLD, C.FSD, C.FLDSP, C.FSDSP (no D), and quadrant 3, which
-            // is not a 16-bit encoding at all.
+            // Quadrant 3, which is not a 16-bit encoding at all.
             default: legal = 1'b0;
         endcase
         if (!legal) out = '0;

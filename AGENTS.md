@@ -17,6 +17,7 @@ make rtl                   # obj_dir/rtl/core/sim: the RTL hart under its testbe
 make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is installed
 make rtl-tests             # RTL_TESTS (riscv-tests and directed tests) on the RTL
 make rtl-selftest          # the harness's own check, on a stand-in core
+make rtl-fpu-test          # rtl/fpu.sv alone, against Spike's softfloat
 make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
@@ -928,31 +929,31 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 ## RTL
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
-is RV64I, M, A, C (with Zcb), B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei,
-Zicntr and Zihpm with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot
-and Svinval), PMP and interrupts on a multicycle datapath (FETCH,
-FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, DCHK, MEM, MEM_WAIT, AMO_ST,
-AMO_ST_WAIT, MULDIV, WALK, WALK_WAIT, plus WFI), one instruction at a
-time, CPI about 3 to 4 outside M and paging (about 13 when every fetch and
+is RV64I, M, A, F, D, C (with Zcb and Zcd), B (Zba, Zbb, Zbs), Zicond,
+Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39 (with
+Svade, Svpbmt, Svnapot and Svinval), PMP and interrupts on a multicycle
+datapath (FETCH, FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, DCHK, MEM,
+MEM_WAIT, AMO_ST, AMO_ST_WAIT, MULDIV, FPU, WALK, WALK_WAIT, plus WFI),
+one instruction at a time, CPI about 3 to 4 outside M and paging (about 13 when every fetch and
 access walks).
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
-Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/regfile.sv`
-and `rtl/csr.sv` (the M and S trap CSRs, delegation, satp, misa, the ID
+Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/fpu.sv`,
+`rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers) and `rtl/csr.sv`
+(the M and S trap CSRs, delegation, satp, misa, fcsr, the ID
 CSRs, mie/mip, menvcfg and senvcfg, the trigger stubs and the privilege),
 which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
 events, mcounteren, scounteren, mcountinhibit, and the user counters) and
 `rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. The build order
-planned from here: F/D, the small RVA23 extensions (Sstc, Sscofpmf,
-Ssstateen, Ssnpm and the rest), then pipelining, H and V.
+planned from here: the small RVA23 extensions (Zfa, Zfhmin, Sstc,
+Sscofpmf, Ssstateen, Ssnpm and the rest), then pipelining, H and V.
 
 Choices in the core worth knowing:
 
 - S-mode follows Spike's choices where the spec leaves one: medeleg holds
   bits 1-9, 12, 13, 15 and 19 (not 0, which cannot happen with C, nor 11);
-  mideleg SSI, STI and SEI; mstatus.MPP's reserved 2 becomes U; FS is
-  writable without F (SD follows it); a satp write with a MODE other than
+  mideleg SSI, STI and SEI; mstatus.MPP's reserved 2 becomes U; a satp write with a MODE other than
   Bare or Sv39 changes nothing. ASIDs are 16 bits. mip.SEIP reads as the
   PLIC's line ORed with a software bit, and the S-mode software and timer
   bits are writable (no Sstc yet). Interrupts M keeps come first (MEI,
@@ -1003,8 +1004,8 @@ Choices in the core worth knowing:
   success) and after a misaligned atomic (Spike raises an access fault).
 - C and Zcb are an expander in front of the decoder (`rtl/rvc_expand.sv`),
   so they add no datapath: the core decodes the 32-bit equivalent and
-  keeps the 16 bits for mtval and RVFI. C.FLD, C.FSD, C.FLDSP and
-  C.FSDSP are illegal until D. HINTs run as the instruction they name.
+  keeps the 16 bits for mtval and RVFI. Zcd's C.FLD, C.FSD, C.FLDSP and
+  C.FSDSP expand to FLD and FSD. HINTs run as the instruction they name.
 - Every fetch is of the aligned word holding the parcel wanted, so a
   fault (bus or PMP) belongs to the parcel that needed it. A 32-bit
   instruction at 2 mod 4 straddles two words and takes a second fetch
@@ -1053,6 +1054,39 @@ Choices in the core worth knowing:
   out). A load or store is checked in DCHK, after translation, at its
   privilege with MPRV applied, a piece at a time, before it reaches the
   bus.
+- F and D: `rtl/fpu.sv` is our own multicycle FPU (Ryan's choice over
+  vendoring FPnew or calling softfloat through DPI). It unpacks both
+  formats into one form (single precision is the top 24 bits of a 53-bit
+  significand), does everything exactly but for a sticky bit, and rounds
+  once, in a single round-and-pack path, to the destination's precision
+  and exponent range: so S needs no datapath of its own. Add, subtract
+  and multiply are the FMA with one operand 1.0 or no addend; the product
+  is a 53x53 multiply in one cycle, then the addend is aligned and added
+  in a 110-bit frame. Divide and square root are restoring loops, a bit
+  per cycle (57). Latency from the FPU's start: 5 cycles for the FMA
+  family, 3 for a rounding conversion, 2 for the rest, 60 for divide and
+  square root. It makes softfloat's (RISC-V's) choices: canonical NaNs,
+  tininess after rounding, NV for 0 * inf + qNaN, the integer
+  conversions' saturation values (NaN converts to the largest positive),
+  FCVT.W[U] sign-extended. Single-precision operands that are not
+  NaN-boxed read as the canonical NaN, except to FMV.X.W and FSW, and
+  every single-precision result is boxed. `make rtl-fpu-test` drives it
+  alone with a million random cases weighted to the hard ones (zeros,
+  infinities, NaNs, subnormals, results at the underflow and overflow
+  thresholds, near-cancelling sums and FMAs, conversions at the integer
+  limits) and compares results and flags with Spike's softfloat bit for
+  bit; run it after any change to the FPU, since lockstep on programs
+  rarely reaches the rounding corner cases.
+- mstatus.FS Off makes every F and D instruction illegal, and fflags,
+  frm and fcsr too. FS goes Dirty exactly where Spike's does: on a write
+  to an f register (FP loads, moves to f, every arithmetic result), on
+  any instruction that sets fflags, even to nothing (compares, FCVT to
+  integer), and on a write to fcsr's views; not on FMV.X.*, FCLASS or FP
+  stores. The rounding mode is checked where an instruction rounds (all
+  arithmetic and every FCVT, the exact ones included, as in Spike): 5 and
+  6, or 7 while frm holds 5 to 7, are illegal. The f registers start at
+  zero. RVFI reports an f register write in `rvfi_frd_*`, and `dbg_f_*`
+  reads them for the checker.
 - `rtl/muldiv.sv` is one shift-add/restoring loop, a bit per cycle, so
   every M instruction takes 65 cycles in MULDIV whatever its operands:
   multiplication is constant-time as Zkt requires (keep it so if it is
@@ -1061,8 +1095,11 @@ Choices in the core worth knowing:
   W forms run as 64-bit operations on the extended low words, and
   division by zero is special-cased, which gives every spec edge case.
 
-`tests/rtl/randops.py` writes a random program of RV64I, M, A, Zba, Zbb,
-Zbs and Zicond operations over edge-case and random register values
+`tests/rtl/randops.py` writes a random program of RV64I, M, A, F, D, Zba,
+Zbb, Zbs and Zicond operations over edge-case and random register values
+(and f registers holding FP edge values, some single precision not
+NaN-boxed, with every rounding mode, fcsr reads and writes, and FP loads
+and stores among them)
 (`make obj_dir/rtl/randops-<seed>.elf`, `RTL_RAND_COUNT` long), about a
 third of them in shapes C and Zcb compress (including loads and stores off
 sp and s0, which point into a buffer and are never written by them; the
@@ -1077,7 +1114,7 @@ the buffer through two 4 KiB pages at 0x4000_0000 mapped to physical
 pages in the other order, with its middle on the boundary, so the
 crossing accesses split onto pages that are not adjacent. `RTL_TESTS`
 runs the seed `RTL_RAND_SEED` (default 1) of each; try other seeds after
-changing the ALU, the multiplier or the walk.
+changing the ALU, the multiplier, the FPU or the walk.
 
 `tests/rtl/traps.S` is a directed test of what the riscv-tests do not
 reach: every exception the core raises (illegal encodings, ECALL from M
@@ -1100,21 +1137,26 @@ once with nothing delegated and once delegated to S, TVM and TSR, U-mode
 under translation with a fetch straddling onto an unmapped page, and the
 S interrupts, delegated and not. Its faulting instructions are all 32
 bits (norvc), so its handlers step over 4 bytes.
-The test programs are assembled with C and Zcb, so the assembler
+`tests/rtl/fp.S` does it for F and D: FP instructions and fcsr with FS
+Off (in M and in U), which instructions mark FS Dirty, reserved and
+dynamic rounding modes, the reserved encodings next to F's and D's (H
+and Q formats, wrong selectors), NaN-boxing, and Zcd's compressed loads
+and stores.
+The test programs are assembled with F, D, C and Zcb, so the assembler
 compresses what it can. `RTL_TESTS` is the riscv-tests rv64ui, rv64um,
-rv64ua, rv64uc, rv64uzba, rv64uzbb,
+rv64ua, rv64uc, rv64uf, rv64ud, rv64uzba, rv64uzbb,
 rv64uzbs, rv64uzicond, rv64mi, rv64si and rv64ssvnapot `-p` tests and the
 `-v` forms of the user ones (which run in U under Sv39, with S paging on
-demand; these come from `make riscv-tests`), traps.elf, irq.elf, vm.elf
-and one random program of each kind, and all of them pass against Spike,
+demand; these come from `make riscv-tests`), traps.elf, irq.elf, vm.elf,
+fp.elf and one random program of each kind, and all of them pass against Spike,
 also under `--mem-latency 5 --mem-stall 60`.
 
 The top of `rtl/core.sv` is the contract the testbench holds the core to:
 two valid/ready buses (fetch; data with right-aligned data and a byte
 size), the interrupt lines and mtime, an RVFI-style retirement port (one
 `rvfi_valid` cycle per step, an interrupt being a step of its own, as in
-`Commit`), and combinational debug reads of x registers, CSRs and the
-privilege. The testbench reads those ports, never the model's internals,
+`Commit`), and combinational debug reads of x and f registers, CSRs and
+the privilege. The testbench reads those ports, never the model's internals,
 so any microarchitecture behind them is checked the same way.
 
 `rtl/tb/tb.cpp` is the testbench, linked against the model Verilator
@@ -1149,7 +1191,7 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt`;
+(now `rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt`;
 Spike has Svade unless told Svadu) as each extension lands.
 `RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument). `Cosim::start` already
@@ -1164,8 +1206,8 @@ check must report as `DIVERGED`. `make tests` runs it when Verilator is
 on the PATH.
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first. The
-f and v registers read as zero through `RtlState` until the core has F and
-V and debug ports for them. `readMemory` (used to resync memory after an
+v registers read as zero through `RtlState` until the core has V and a
+debug port for them. `readMemory` (used to resync memory after an
 SC) translates by walking the Sv39 table itself, from satp and the
 privilege the debug port gives (MPRV applied), without permission checks.
 

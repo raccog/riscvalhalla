@@ -16,6 +16,15 @@ set to an aligned address in it first; an SC sometimes names another
 address, or has no LR before it, and fails. A few loads and stores off sp
 are at any byte offset (Zicclsm).
 
+About a fifth are F's and D's: arithmetic in every rounding mode (static
+and dynamic), FMAs, conversions both ways, compares, min/max, sign
+injection, classify, moves, FP loads and stores (C.FLD/C.FSD/C.FLDSP/
+C.FSDSP among them), and reads and writes of frm, fflags and fcsr. The f
+registers start with values chosen for their edges (zeros, infinities,
+NaNs quiet and signaling, subnormals, the largest and smallest normals,
+integers at the conversion limits), sometimes single precision that is not
+NaN-boxed; mstatus.FS starts Initial, so its going Dirty is checked too.
+
 With --vm the program runs in S or U (the seed picks) under Sv39: its code
 through an identity gigapage, and the buffer through two 4 KiB pages at
 0x4000_0000 whose physical pages are in the other order, with the buffer
@@ -143,6 +152,110 @@ def misaligned(rng):
     return f"{op:9} {rng.choice(REGS)}, {off}(sp)"
 
 
+# F and D. Edge values as bit patterns, double and single precision.
+FP_D = [
+    0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
+    0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0x7ff4000000000000,
+    0xfff8000000000001, 0x0000000000000001, 0x800fffffffffffff, 0x0010000000000000,
+    0x7fefffffffffffff, 0xffefffffffffffff, 0x3fe0000000000000, 0x3ff8000000000000,
+    0x41dfffffffc00000, 0x41e0000000000000, 0xc1e0000000000000, 0x41efffffffe00000,
+    0x43e0000000000000, 0xc3e0000000000000, 0x43f0000000000000, 0x3fefffffffffffff,
+    0x4340000000000000, 0x4330000000000001, 0x0008000000000000,
+]
+FP_S = [
+    0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000,
+    0x7fc00000, 0x7fa00000, 0xffc00001, 0x00000001, 0x807fffff, 0x00800000,
+    0x7f7fffff, 0xff7fffff, 0x3f000000, 0x3fc00000, 0x4f000000, 0xcf000000,
+    0x4f800000, 0x5f000000, 0xdf000000, 0x5f800000, 0x3f7fffff, 0x4b000001,
+]
+FREGS = [f"f{i}" for i in range(32)]
+CFREGS = [f"f{i}" for i in range(8, 16)]
+RMS = ["rne", "rtz", "rdn", "rup", "rmm", "dyn", "dyn"]
+RM_BITS = {"rne": 0, "rtz": 1, "rdn": 2, "rup": 3, "rmm": 4, "dyn": 7}
+
+
+def exact_cvt(fd, src, funct7, sel, rm):
+    """A conversion that cannot round (FCVT.D.S, FCVT.D.W, FCVT.D.WU), which
+    older assemblers take no rounding mode for, though the field is still
+    checked: written out with .insn."""
+    return f".insn r 0x53, {RM_BITS[rm]}, {funct7:#x}, {fd}, {src}, x{sel}"
+
+
+def fp_value(rng):
+    """A double's bits, or a NaN-boxed single's (now and then not boxed)."""
+    r = rng.random()
+    if r < 0.35:
+        return rng.choice(FP_D)
+    if r < 0.7:
+        return 0xFFFFFFFF00000000 | rng.choice(FP_S)
+    if r < 0.8:
+        return 0xFFFFFFFF00000000 | rng.getrandbits(32)
+    if r < 0.85:
+        return rng.getrandbits(64)      # a single that is not NaN-boxed
+    e = rng.randint(1023 - 70, 1023 + 70)
+    return (rng.getrandbits(1) << 63) | (e << 52) | rng.getrandbits(52)
+
+
+def fp_op(rng):
+    """One F or D instruction, or a few lines."""
+    fmt = rng.choice("sd")
+    fd, fa, fb, fc = (rng.choice(FREGS) for _ in range(4))
+    xd, xa = rng.choice(REGS), rng.choice(REGS)
+    rm = rng.choice(RMS)
+    k = rng.randrange(16)
+    if k < 3:
+        op = rng.choice(["fadd", "fsub", "fmul", "fdiv"])
+        return [f"{op}.{fmt}   {fd}, {fa}, {fb}, {rm}"]
+    if k == 3:
+        op = rng.choice(["fmadd", "fmsub", "fnmsub", "fnmadd"])
+        return [f"{op}.{fmt} {fd}, {fa}, {fb}, {fc}, {rm}"]
+    if k == 4:
+        return [f"fsqrt.{fmt}  {fd}, {fa}, {rm}"]
+    if k == 5:
+        op = rng.choice(["fsgnj", "fsgnjn", "fsgnjx", "fmin", "fmax"])
+        return [f"{op}.{fmt} {fd}, {fa}, {fb}"]
+    if k == 6:
+        op = rng.choice(["feq", "flt", "fle"])
+        return [f"{op}.{fmt}    {xd}, {fa}, {fb}"]
+    if k == 7:
+        it = rng.choice(["w", "wu", "l", "lu"])
+        return [f"fcvt.{it}.{fmt} {xd}, {fa}, {rm}"]
+    if k == 8:
+        it = rng.choice(["w", "wu", "l", "lu"])
+        if fmt == "d" and it in ("w", "wu"):
+            return [exact_cvt(fd, xa, 0x69, ["w", "wu"].index(it), rm)]
+        return [f"fcvt.{fmt}.{it} {fd}, {xa}, {rm}"]
+    if k == 9:
+        return [rng.choice([f"fcvt.s.d   {fd}, {fa}, {rm}", exact_cvt(fd, fa, 0x21, 0, rm)])]
+    if k == 10:
+        return [rng.choice([f"fclass.{fmt}  {xd}, {fa}", f"fmv.x.{'w' if fmt == 's' else 'd'}   {xd}, {fa}",
+                            f"fmv.{'w' if fmt == 's' else 'd'}.x   {fd}, {xa}"])]
+    if k == 11:     # loads and stores off s0 and sp: C.FLD, C.FSD, C.FLDSP, C.FSDSP among them
+        r = rng.random()
+        if r < 0.3:
+            op = rng.choice(["fld", "fsd"])
+            return [f"{op}       {rng.choice(CFREGS)}, {8 * rng.randrange(32)}(s0)"]
+        if r < 0.5:
+            op = rng.choice(["fld", "fsd"])
+            return [f"{op}       {fd}, {8 * rng.randrange(64)}(sp)"]
+        op, size = rng.choice([("flw", 4), ("fsw", 4), ("fld", 8), ("fsd", 8)])
+        return [f"{op}       {fd}, {rng.randrange(BUF_BYTES - size + 1)}(sp)"]
+    if k == 12:     # fcsr: frm (valid modes only: dyn would trap), fflags, the whole
+        r = rng.random()
+        if r < 0.3:
+            return [f"fsrmi      {xd}, {rng.randrange(5)}"]
+        if r < 0.5:
+            return [f"fsflagsi   {xd}, {rng.randrange(32)}"]
+        if r < 0.7:
+            return [f"frcsr      {xd}"]
+        return [f"frflags    {xd}"]
+    if k == 13:     # a new edge value
+        return [f"li         {xa}, {fp_value(rng):#x}", f"fmv.d.x    {fd}, {xa}"]
+    # Operands close enough to cancel: b = a's neighbour
+    return [f"fmv.x.d    {xa}, {fa}", f"addi       {xa}, {xa}, {rng.randint(-2, 2)}",
+            f"fmv.d.x    {fb}, {xa}", f"fsub.{fmt}     {fd}, {fa}, {fb}, {rm}"]
+
+
 # --vm: where the buffer is seen, and the PTE bits.
 VM_BUF = 0x40000F00
 PTE_V, PTE_R, PTE_W, PTE_X, PTE_U, PTE_A, PTE_D = 1, 2, 4, 8, 16, 64, 128
@@ -167,7 +280,8 @@ def vm_prologue(user):
         "    la    t0, vm_root", "    srli  t0, t0, 12", "    li    t1, 8 << 60", "    or    t0, t0, t1",
         "    csrw  satp, t0",
         "    la    t0, 1f", "    csrw  mepc, t0",
-        f"    li    t0, {0 if user else 1 << 11:#x}", "    csrw  mstatus, t0",
+        # FS Initial: F and D on.
+        f"    li    t0, {(0 if user else 1 << 11) | 1 << 13:#x}", "    csrw  mstatus, t0",
         "    mret",
         "1:",
     ]
@@ -201,6 +315,11 @@ def main():
     ]
     if args.vm:
         out += vm_prologue(user=rng.random() < 0.5)
+    else:
+        out += ["    li    t0, 1 << 13", "    csrs  mstatus, t0"]     # FS Initial
+    for f in FREGS:
+        out += [f"    li    t0, {fp_value(rng):#x}", f"    fmv.d.x {f}, t0"]
+    out.append(f"    fsrmi {rng.randrange(5)}")
     for r in REGS:
         out.append(f"    li    {r}, {value(rng):#x}")
     if args.vm:
@@ -209,7 +328,9 @@ def main():
         out += ["    la    sp, buf", "    la    s0, buf"]
     for _ in range(args.count):
         k = rng.random()
-        if rng.random() < 0.05:
+        if rng.random() < 0.2:
+            out += [f"    {line}" for line in fp_op(rng)]
+        elif rng.random() < 0.05:
             out += [f"    {line}" for line in atomic(rng)]
         elif rng.random() < 0.03:
             out.append(f"    {misaligned(rng)}")
