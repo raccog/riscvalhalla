@@ -80,8 +80,8 @@ static void access() {
     CHECK(csrs.read(MENVCFG) & MENVCFG_STCE);
 
     // S-mode needs both.
-    for (u64 tm : {0ull, MCOUNTEREN_TM}) {
-        for (u64 stce : {0ull, MENVCFG_STCE}) {
+    for (u64 tm : {u64{0}, MCOUNTEREN_TM}) {
+        for (u64 stce : {u64{0}, MENVCFG_STCE}) {
             csrs.privilege = PRIV_M;
             csrs.write(MCOUNTEREN, tm);
             csrs.write(MENVCFG, stce);

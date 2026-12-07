@@ -106,8 +106,8 @@ static u64 run(u64 priv, u64 menvcfg, u64 senvcfg, u64 mstatus = 0) {
 
 static void followsCbze() {
     for (u64 priv : {PRIV_M, PRIV_S, PRIV_U}) {
-        for (u64 m : {0ull, ENVCFG_CBZE}) {
-            for (u64 s : {0ull, ENVCFG_CBZE}) {
+        for (u64 m : {u64{0}, ENVCFG_CBZE}) {
+            for (u64 s : {u64{0}, ENVCFG_CBZE}) {
                 const bool enabled = priv == PRIV_M || (m && (priv == PRIV_S || s));
                 CHECK(run(priv, m, s) == (enabled ? ~0ull : EXCEPTION_ILLEGAL_INSTR));
             }

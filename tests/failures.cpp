@@ -8,7 +8,7 @@ int main() {
         // catch invalid path
         elf = loadElf("invalid_path");
         return 1;
-    } catch (std::runtime_error e) {
+    } catch (const std::runtime_error &) {
     }
     // should be a known ELF executable
     elf = loadElf("riscv-tests/isa/rv64ui-p-add");

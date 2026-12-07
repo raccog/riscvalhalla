@@ -76,7 +76,7 @@ static void setUp(Hart &hart, u64 priv, u64 senvcfg, bool sv39) {
 
 static void pmmLegalization() {
     Csrs csrs;
-    for (u64 pmm : {ENVCFG_PMM_PMLEN7, ENVCFG_PMM_PMLEN16, 0ull}) {
+    for (u64 pmm : {ENVCFG_PMM_PMLEN7, ENVCFG_PMM_PMLEN16, u64{0}}) {
         csrs.write(SENVCFG, pmm << ENVCFG_PMM_SHIFT);
         CHECK(csrs.read(SENVCFG) == pmm << ENVCFG_PMM_SHIFT);
     }

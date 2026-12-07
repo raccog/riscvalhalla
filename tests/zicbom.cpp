@@ -99,8 +99,8 @@ static u64 run(u32 op, u64 priv, u64 menvcfg, u64 senvcfg, u64 mstatus = 0) {
 static void cleanAndFlushFollowCbcfe() {
     for (u32 op : {FUNCT12_CBO_CLEAN, FUNCT12_CBO_FLUSH}) {
         for (u64 priv : {PRIV_M, PRIV_S, PRIV_U}) {
-            for (u64 m : {0ull, ENVCFG_CBCFE}) {
-                for (u64 s : {0ull, ENVCFG_CBCFE}) {
+            for (u64 m : {u64{0}, ENVCFG_CBCFE}) {
+                for (u64 s : {u64{0}, ENVCFG_CBCFE}) {
                     const bool enabled = priv == PRIV_M || (m && (priv == PRIV_S || s));
                     CHECK(run(op, priv, m, s) == (enabled ? ~0ull : EXCEPTION_ILLEGAL_INSTR));
                 }
