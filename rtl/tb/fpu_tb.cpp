@@ -1,6 +1,7 @@
 // rtl/fpu.sv on its own, against Berkeley softfloat as Spike builds it
 // (RISC-V's specialization: canonical NaNs, tininess after rounding): every
-// operation, both formats, every rounding mode, on random operands weighted
+// operation, every format (half precision only for Zfhmin's conversions
+// and moves), every rounding mode, on random operands weighted
 // toward the hard cases -- zeros, infinities, NaNs, subnormals, the edges of
 // the exponent range, and operands close enough to cancel. Each result and
 // its flags must match softfloat's bit for bit. Spike's instructions wrap
@@ -16,6 +17,7 @@ extern "C" {
 #include "softfloat.h"
 }
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,13 +33,16 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 
 // As rtl/core_pkg.sv's fpu_op_t.
-enum Op { FMA, ADD, MUL, DIV, SQRT, SGNJ, MINMAX, CMP, F2I, I2F, F2F, MV_XF, MV_FX, CLASS, NUM_OPS };
+enum Op { FMA, ADD, MUL, DIV, SQRT, SGNJ, MINMAX, CMP, F2I, I2F, F2F, MV_XF, MV_FX, CLASS,
+          FLI, ROUND, CVTMOD, NUM_OPS };
 const char *OP_NAMES[] = {"fma", "add", "mul", "div", "sqrt", "sgnj", "minmax", "cmp",
-                          "f2i", "i2f", "f2f", "mv_xf", "mv_fx", "class"};
+                          "f2i", "i2f", "f2f", "mv_xf", "mv_fx", "class", "fli", "round", "cvtmod"};
+enum Fmt { S = 0, D = 1, H = 2 };
 
 struct Case {
     Op op;
     bool dbl;
+    unsigned fmt, sfmt, idx;
     unsigned rm, funct3, neg, ity;
     u64 a, b, c;
 };
@@ -55,13 +60,98 @@ constexpr u64 F64_SIGN = 0x8000000000000000ull;
 // canonical NaN when not properly boxed.
 float32_t unbox32(u64 v) { return {(v & BOX) == BOX ? static_cast<u32>(v) : 0x7fc00000u}; }
 u64 box32(float32_t f) { return BOX | f.v; }
+constexpr u64 BOX16 = 0xffffffffffff0000ull;
+float16_t unbox16(u64 v) { return {(v & BOX16) == BOX16 ? static_cast<uint16_t>(v) : static_cast<uint16_t>(0x7e00)}; }
+u64 box16(float16_t f) { return BOX16 | f.v; }
+u64 sext16(u64 v) { return static_cast<u64>(static_cast<int64_t>(static_cast<int16_t>(v))); }
 u64 sext32(u64 v) { return static_cast<u64>(static_cast<int64_t>(static_cast<int32_t>(v))); }
 
 bool isNan32(float32_t f) { return (f.v & 0x7f800000u) == 0x7f800000u && (f.v & 0x7fffffu); }
 bool isNan64(float64_t f) { return (f.v & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (f.v & 0xfffffffffffffull); }
 
+// The FLI constants, from Spike's riscv/insns/fli_s.h.
+const u32 FLI_S[32] = {
+    0xbf800000, 0x00800000, 0x37800000, 0x38000000, 0x3b800000, 0x3c000000, 0x3d800000, 0x3e000000,
+    0x3e800000, 0x3ea00000, 0x3ec00000, 0x3ee00000, 0x3f000000, 0x3f200000, 0x3f400000, 0x3f600000,
+    0x3f800000, 0x3fa00000, 0x3fc00000, 0x3fe00000, 0x40000000, 0x40200000, 0x40400000, 0x40800000,
+    0x41000000, 0x41800000, 0x43000000, 0x43800000, 0x47000000, 0x47800000, 0x7f800000, 0x7fc00000};
+
+// Spike's riscv/insns/fcvtmod_w_d.h.
+Out fcvtmod(u64 a) {
+    const u32 sign = a >> 63, exp = (a >> 52) & 0x7ff;
+    u64 frac = a & 0xfffffffffffffull;
+    bool inexact = false, invalid = false;
+    if (exp == 0) {
+        inexact = frac != 0;
+        frac = 0;
+    } else if (exp == 0x7ff) {
+        invalid = true;
+        frac = 0;
+    } else {
+        const int true_exp = static_cast<int>(exp) - 1023, shift = true_exp - 52;
+        frac |= 1ull << 52;
+        if (shift >= 64) frac = 0;
+        else if (shift >= 0) frac <<= shift;
+        else if (shift > -64) { inexact = (frac << (64 + shift)) != 0; frac >>= -shift; }
+        else { frac = 0; inexact = true; }
+        if (true_exp > 31 || frac > (sign ? 0x80000000ull : 0x7fffffffull)) { invalid = true; inexact = false; }
+        if (sign) frac = -frac;
+    }
+    return {sext32(frac), (inexact ? 1u : 0u) | (invalid ? 16u : 0u)};
+}
+
+// Zfa's and Zfhmin's operations; false when the case is not one.
+bool reference_new(const Case &k, Out &o) {
+    softfloat_roundingMode = static_cast<uint_fast8_t>(k.rm);
+    softfloat_exceptionFlags = 0;
+    u64 r = 0;
+    if (k.op == FLI) {
+        if (k.fmt == S) r = BOX | FLI_S[k.idx];
+        else if (k.idx == 1) r = 0x0010000000000000ull;
+        else if (k.idx == 31) r = 0x7ff8000000000000ull;
+        else r = f32_to_f64(float32_t{FLI_S[k.idx]}).v;
+    } else if (k.op == CVTMOD) {
+        o = fcvtmod(k.a);
+        return true;
+    } else if (k.op == ROUND) {
+        r = k.fmt == D ? f64_roundToInt(float64_t{k.a}, k.rm, k.ity & 1).v
+                       : box32(f32_roundToInt(unbox32(k.a), k.rm, k.ity & 1));
+    } else if (k.op == MINMAX && k.funct3 >= 2) {       // FMINM, FMAXM
+        if (k.fmt == D) {
+            const float64_t a{k.a}, b{k.b};
+            const bool less = k.funct3 == 2 ? f64_lt_quiet(a, b) || (f64_eq(a, b) && (a.v & F64_SIGN))
+                                            : f64_lt_quiet(b, a) || (f64_eq(b, a) && (b.v & F64_SIGN));
+            r = isNan64(a) || isNan64(b) ? 0x7ff8000000000000ull : less ? a.v : b.v;
+        } else {
+            const float32_t a = unbox32(k.a), b = unbox32(k.b);
+            const bool less = k.funct3 == 2 ? f32_lt_quiet(a, b) || (f32_eq(a, b) && (a.v & F32_SIGN))
+                                            : f32_lt_quiet(b, a) || (f32_eq(b, a) && (b.v & F32_SIGN));
+            r = box32(isNan32(a) || isNan32(b) ? float32_t{0x7fc00000u} : less ? a : b);
+        }
+    } else if (k.op == CMP && k.funct3 >= 4) {          // FLEQ, FLTQ
+        if (k.fmt == D) r = k.funct3 == 4 ? f64_le_quiet(float64_t{k.a}, float64_t{k.b})
+                                          : f64_lt_quiet(float64_t{k.a}, float64_t{k.b});
+        else r = k.funct3 == 4 ? f32_le_quiet(unbox32(k.a), unbox32(k.b))
+                               : f32_lt_quiet(unbox32(k.a), unbox32(k.b));
+    } else if (k.op == F2F && (k.fmt == H || k.sfmt == H || k.fmt == k.sfmt)) {
+        if (k.sfmt == H && k.fmt == S) r = box32(f16_to_f32(unbox16(k.a)));
+        else if (k.sfmt == H) r = f16_to_f64(unbox16(k.a)).v;
+        else if (k.sfmt == S) r = box16(f32_to_f16(unbox32(k.a)));
+        else r = box16(f64_to_f16(float64_t{k.a}));
+    } else if (k.op == MV_XF && k.fmt == H) {
+        r = sext16(k.a);
+    } else if (k.op == MV_FX && k.fmt == H) {
+        r = box16(float16_t{static_cast<uint16_t>(k.a)});
+    } else {
+        return false;
+    }
+    o = {r, softfloat_exceptionFlags};
+    return true;
+}
+
 // What Spike's instruction does with the case (riscv/insns/*.h).
 Out reference(const Case &k) {
+    if (Out o; reference_new(k, o)) return o;
     softfloat_roundingMode = static_cast<uint_fast8_t>(k.rm);
     softfloat_exceptionFlags = 0;
     u64 r = 0;
@@ -254,6 +344,31 @@ struct Gen {
         }
         softfloat_exceptionFlags = 0;
     }
+    // Half precision: every class, weighted like the others.
+    uint16_t f16() {
+        const uint16_t sign = (rng() & 1) ? 0x8000 : 0;
+        const uint16_t frac = static_cast<uint16_t>(rng() & 0x3ff);
+        switch (below(10)) {
+        case 0: return sign;
+        case 1: return sign | 0x7c00;
+        case 2: return 0x7e00 | (frac & 0x1ff);
+        case 3: return 0x7c00 | ((frac & 0x1ff) ? (frac & 0x1ff) : 1);
+        case 4: return sign | (frac >> below(10));
+        default: return static_cast<uint16_t>(rng());
+        }
+    }
+    // Wider values at half precision's edges: its subnormals, its smallest
+    // normal, its largest, and past it.
+    u32 f32near16() {
+        const u32 e = std::array<u32, 6>{127 - 25, 127 - 24, 127 - 15, 127 - 14, 127 + 15, 127 + 16}[below(6)] + below(3) - 1;
+        const u32 frac = below(2) ? 0x7fffffu - (static_cast<u32>(rng()) & 0x3fff) : static_cast<u32>(rng()) & 0x7fffffu;
+        return (static_cast<u32>(rng()) & F32_SIGN) | (e << 23) | frac;
+    }
+    u64 f64near16() {
+        const u64 e = std::array<u64, 6>{1023 - 25, 1023 - 24, 1023 - 15, 1023 - 14, 1023 + 15, 1023 + 16}[below(6)] + below(3) - 1;
+        const u64 frac = below(2) ? 0xfffffffffffffull - (rng() & 0x3fffffffffull) : rng() & 0xfffffffffffffull;
+        return (rng() & F64_SIGN) | (e << 52) | frac;
+    }
     u64 gen64sign() { return rng() & F64_SIGN; }
 
     // An FMA whose addend nearly cancels the product: c = -(a*b) give or
@@ -309,15 +424,18 @@ int main(int argc, char **argv) {
     for (u64 n = 0; n < count; ++n) {
         Case k{};
         k.op = static_cast<Op>(only >= 0 ? only : static_cast<int>(gen.below(NUM_OPS)));
-        k.dbl = gen.below(2);
+        k.dbl = gen.below(2) || k.op == CVTMOD;
+        k.fmt = k.dbl ? D : S;
+        k.sfmt = k.dbl ? S : D;
+        k.idx = gen.below(32);
         k.rm = gen.below(5);
         // The core sets neg for the FMAs, and for ADD only FSUB's bit.
         k.neg = k.op == FMA ? gen.below(4) : k.op == ADD ? gen.below(2) : 0;
         k.ity = gen.below(4);
         switch (k.op) {
         case SGNJ: k.funct3 = gen.below(3); break;
-        case MINMAX: k.funct3 = gen.below(2); break;
-        case CMP: k.funct3 = gen.below(3); break;
+        case MINMAX: k.funct3 = gen.below(4); break;
+        case CMP: k.funct3 = std::array<unsigned, 5>{0, 1, 2, 4, 5}[gen.below(5)]; break;
         default: k.funct3 = 0; break;
         }
         auto fl = [&] { return k.dbl ? gen.f64() : gen.f32(); };
@@ -340,6 +458,31 @@ int main(int argc, char **argv) {
         if (k.op == I2F || k.op == MV_FX) k.a = gen.integer();
         if (k.op == MV_XF && !k.dbl) k.a = gen.bits();
         if (k.op == F2F) k.a = k.dbl ? gen.f32() : gen.f64();      // from the other format
+        if ((k.op == F2F || k.op == MV_XF || k.op == MV_FX) && gen.below(3) == 0) {
+            // Half precision: to or from it, or (moves) in it.
+            k.fmt = H;
+            if (k.op == F2F) {
+                if (gen.below(2)) { k.sfmt = H; k.fmt = gen.below(2) ? S : D; }
+                else k.sfmt = gen.below(2) ? S : D;
+                if (k.sfmt == H) k.a = gen.below(8) ? BOX16 | gen.f16() : gen.bits();
+                else if (k.sfmt == S && gen.below(2)) k.a = BOX | gen.f32near16();
+                else if (k.sfmt == D && gen.below(2)) k.a = gen.f64near16();
+            }
+        }
+        if (k.op == ROUND && gen.below(2)) {
+            // Values with a fraction, near integers and halves.
+            const double v = (static_cast<double>(gen.below(4096)) - 2048.0) / (1 << gen.below(4))
+                           + (gen.below(2) ? 0.5 : 0.0) + (gen.below(4) == 0 ? 1e-9 : 0.0);
+            u64 bits;
+            std::memcpy(&bits, &v, 8);
+            if (k.dbl) k.a = bits;
+            else { float f = static_cast<float>(v); u32 fb; std::memcpy(&fb, &f, 4); k.a = BOX | fb; }
+        }
+        if (k.op == CVTMOD && gen.below(2)) {
+            // Exponents around the 32-bit range and the 64-bit shift limits.
+            const u64 e = 1023 + 20 + gen.below(100) - 10;
+            k.a = (gen.bits() & F64_SIGN) | ((gen.below(4) ? e : gen.below(2048)) << 52) | (gen.bits() & 0xfffffffffffffull);
+        }
         if (k.op == F2I && gen.below(3) == 0) {
             // Near the integer ranges' edges.
             const double edges[] = {2147483647.0, 2147483648.0, -2147483648.0, -2147483649.0,
@@ -358,7 +501,9 @@ int main(int argc, char **argv) {
         }
 
         top.op = k.op;
-        top.dbl = k.dbl;
+        top.fmt = k.fmt;
+        top.sfmt = k.sfmt;
+        top.idx = k.idx;
         top.rm = k.rm;
         top.funct3 = k.funct3;
         top.neg = k.neg;
@@ -384,7 +529,7 @@ int main(int argc, char **argv) {
             if (++failures <= 20)
                 std::printf("MISMATCH %s.%c rm %u f3 %u neg %u ity %u a %016llx b %016llx c %016llx: "
                             "fpu %016llx flags %02x, softfloat %016llx flags %02x\n",
-                            OP_NAMES[k.op], k.dbl ? 'd' : 's', k.rm, k.funct3, k.neg, k.ity,
+                            OP_NAMES[k.op], "sdh"[k.fmt], k.rm, k.funct3, k.neg, k.ity,
                             (unsigned long long)k.a, (unsigned long long)k.b, (unsigned long long)k.c,
                             (unsigned long long)got, gotFlags, (unsigned long long)want.value, want.flags);
         }

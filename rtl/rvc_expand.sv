@@ -2,7 +2,7 @@
 // becomes the 32-bit instruction it stands for, which rtl/decode.sv then
 // decodes like any other, so C adds no datapath of its own. With D come
 // its loads and stores (Zcd: C.FLD, C.FSD, C.FLDSP, C.FSDSP; RV64 has no
-// C.FLW). Every reserved encoding is illegal; HINTs (C.NOP with an
+// C.FLW), and Zcmop's C.MOP.n. Every reserved encoding is illegal; HINTs (C.NOP with an
 // immediate, C.LI, C.LUI, C.MV, C.ADD, C.SLLI and the shifts with rd or the
 // shift amount zero) expand to the harmless instruction they name, as the
 // spec allows.
@@ -95,8 +95,12 @@ module rvc_expand
                     if (sp16 == '0) legal = 1'b0;
                     else out = i_type(sp16, 5'd2, 3'b000, 5'd2, OP_IMM);
                 end else begin                                                      // C.LUI
-                    if (imm6 == '0) legal = 1'b0;
-                    else out = {{8{in[12]}}, imm6, rd, OP_LUI};
+                    // Zcmop's C.MOP.n is C.LUI's reserved zero immediate
+                    // with an odd rd below x16; it writes nothing.
+                    if (imm6 == '0) begin
+                        if (rd[0] && !rd[4]) out = {20'b0, 5'd0, OP_LUI};
+                        else legal = 1'b0;
+                    end else out = {{8{in[12]}}, imm6, rd, OP_LUI};
                 end
             5'b01_100:
                 case (in[11:10])

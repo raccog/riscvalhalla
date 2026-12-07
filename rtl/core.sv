@@ -1,6 +1,7 @@
-// The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zba, Zbb, Zbs, Zicond, Zicsr and
-// Zifencei, with M, S and U modes, Sv39 (with Svade, Svpbmt, Svnapot and
-// Svinval), PMP and interrupts, on a multicycle datapath
+// The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zcmop, Zba, Zbb, Zbs, Zicond,
+// Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicsr and Zifencei, with M, S
+// and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval), Sstc,
+// Sscofpmf, Smstateen, Ssnpm, PMP and interrupts, on a multicycle datapath
 // (see the state machine below). Its parts are rtl/rvc_expand.sv,
 // rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/fpu.sv, rtl/regfile.sv,
 // rtl/fregfile.sv and rtl/csr.sv (with rtl/counters.sv and rtl/pmp.sv),
@@ -241,6 +242,8 @@ module core
     logic        piece;         // DCHK: the piece being checked
     logic        bp;            // MEM: the piece on the bus
     logic [63:0] lo_bytes;      // the first piece's bytes, of a load that crosses a page
+    logic [2:0]  cz;            // CBO.ZERO: the doubleword being written
+    logic [63:0] mem_raw;       // the address before pointer masking (RVFI's, as Spike logs it)
     logic [63:0] amo_old;       // an AMO's loaded value, extended: its rd
     logic [63:0] amo_raw;       // ... and the bytes as the bus gave them, for RVFI
     // A: the reservation an LR takes and the next SC uses up, on the
@@ -304,7 +307,8 @@ module core
     wire [2:0]  fp_rm  = d.funct3 == 3'd7 ? frm : d.funct3;
     wire        rm_bad = fp_rm > 3'd4;
     fpu u_fpu (
-        .clk, .rst, .start(fpu_start), .op(d.fp_op), .dbl(d.fp_dbl), .rm(fp_rm),
+        .clk, .rst, .start(fpu_start), .op(d.fp_op), .fmt(d.fp_fmt), .sfmt(d.fp_sfmt),
+        .idx(d.rs1), .rm(fp_rm),
         .funct3(d.funct3), .neg(d.fp_neg), .ity(d.fp_int),
         .a(d.fp_xs1 ? rs1v : frs1v), .b(frs2v), .c(frs3v),
         .done(fpu_done), .result(fpu_result), .flags(fpu_flags)
@@ -323,13 +327,28 @@ module core
         .a(rs1v), .b(rs2v), .done(md_done), .result(md_result)
     );
 
-    wire [3:0]  mem_size = 4'd1 << d.funct3[1:0];   // a load's or store's width
+    // The CBOs: translated and checked as one byte at x[rs1], as Spike
+    // does. CBO.ZERO as a store, the others as a load whose faults are a
+    // store's; then CBO.ZERO writes the 64-byte block, a doubleword at a time.
+    wire        is_cbo   = d.kind == K_CBO;
+    wire        cbo_zero = is_cbo && d.rs2[2];
+    wire [3:0]  mem_size = is_cbo ? 4'd1 : 4'd1 << d.funct3[1:0];   // a load's or store's width
     // What PMP and the walk check as a store: stores, SCs and AMOs (which
     // need W, and W implies R), so an AMO's faults are all store/AMO faults.
-    wire        writes_mem = d.kind == K_STORE || d.kind == K_SC || d.kind == K_AMO;
+    wire        writes_mem = d.kind == K_STORE || d.kind == K_SC || d.kind == K_AMO || cbo_zero;
+    wire        store_fault = writes_mem || is_cbo;    // faults are a store's
     wire        is_atomic  = d.kind == K_LR || d.kind == K_SC || d.kind == K_AMO;
-    wire        is_mem     = d.kind == K_LOAD || d.kind == K_STORE || is_atomic;
-    wire [63:0] mem_ea     = rs1v + d.imm;          // a load's or store's address
+    wire        is_mem     = d.kind == K_LOAD || d.kind == K_STORE || is_atomic || is_cbo;
+    // A load's or store's address, pointer-masked (Ssnpm): in U (MPRV
+    // applied), unless MXR is set, senvcfg.PMM replaces the top 7 or 16
+    // bits with copies of the next one under translation, else zeros.
+    wire [63:0] ea_raw     = rs1v + d.imm;
+    wire        pm_on      = d_priv == PRIV_U && !mxr && pmm[1];
+    logic [63:0] mem_ea;
+    always_comb
+        if (!pm_on)     mem_ea = ea_raw;
+        else if (pmm[0]) mem_ea = satp_sv39 ? {{16{ea_raw[47]}}, ea_raw[47:0]} : {16'b0, ea_raw[47:0]};
+        else             mem_ea = satp_sv39 ? {{7{ea_raw[56]}}, ea_raw[56:0]} : {7'b0, ea_raw[56:0]};
 
     // CSR file, privilege and PMP.
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, trap_base, mepc, sepc;
@@ -342,7 +361,8 @@ module core
     logic        trap_vec, irq_take, irq_sample;
     logic [4:0]  irq_code;
     logic [63:0] mip_lines;
-    logic        satp_sv39, sum, mxr, pbmte;
+    logic        satp_sv39, sum, mxr, pbmte, cbcfe_ok, cbie_ok, cbze_ok;
+    logic [1:0]  pmm;
     logic [43:0] satp_ppn;
     logic        pmp_i_ok, pmp_d_ok;
     logic [63:0] i_pa, chk_addr;
@@ -359,6 +379,7 @@ module core
         .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire),
         .mip_out(mip_lines),
         .priv, .tw, .tsr, .tvm, .d_priv, .satp_sv39, .satp_ppn, .sum, .mxr, .pbmte,
+        .cbcfe_ok, .cbie_ok, .cbze_ok, .pmm,
         .wake, .irq_take, .irq_code,
         .fs_off, .frm, .fp_dirty, .fp_flags,
         .i_addr(i_pa), .i_ok(pmp_i_ok),
@@ -431,9 +452,9 @@ module core
                          : wk_lvl == 2'd1 ? {pte_ppn[43:9], wk_va[20:12]}
                          : pte_n          ? {pte_ppn[43:4], wk_va[15:12]} : pte_ppn;
     wire [63:0] wk_tval  = wk_for == W_FETCH ? pc : wk_for == W_FETCH2 ? pc + 64'd2 : wk_va;
-    wire [63:0] wk_page_cause  = wk_fetch ? CAUSE_FETCH_PAGE : wk_store ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE;
+    wire [63:0] wk_page_cause  = wk_fetch ? CAUSE_FETCH_PAGE : store_fault ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE;
     wire [63:0] wk_access_cause = wk_fetch ? CAUSE_FETCH_ACCESS
-                                : wk_store ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                                : store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
 
     // PMP's data port: a PTE read in WALK (an S-mode load, as the spec has
     // it), else the piece DCHK checks.
@@ -510,6 +531,10 @@ module core
             || (d.kind == K_SRET && (priv == PRIV_U || (priv == PRIV_S && tsr)))
             || (d.kind == K_SFENCE_VMA && (priv == PRIV_U || (priv == PRIV_S && tvm)))
             || (d.kind == K_SFENCE_INVAL && priv == PRIV_U)
+            // The CBOs need menvcfg's (and in U senvcfg's) enable; WRS.NTO
+            // is illegal below M under TW.
+            || (is_cbo && (d.rs2[2] ? !cbze_ok : d.rs2 == 5'd0 ? !cbie_ok : !cbcfe_ok))
+            || (d.kind == K_WRS && tw && priv != PRIV_M)
             // F and D need FS on, and a valid rounding mode where they round.
             || (d.fp && (fs_off || (d.fp_use_rm && rm_bad)))
             // With S, WFI is always illegal in U; TW makes it so in S too.
@@ -590,8 +615,9 @@ module core
     // Retirement: what this cycle's edge commits, if anything
     // ------------------------------------------------------------------
     logic [63:0] next_pc;
-    // The step retiring now made a data access (RVFI's mem_* fields).
-    wire mem_step = state == S_MEM_WAIT || state == S_AMO_ST_WAIT;
+    // The step retiring now made a data access (RVFI's mem_* fields). Not
+    // CBO.ZERO's: Spike logs none for it.
+    wire mem_step = (state == S_MEM_WAIT && !is_cbo) || state == S_AMO_ST_WAIT;
     assign md_start  = state == S_EXEC && !exc && d.kind == K_MULDIV;
     assign fpu_start = state == S_EXEC && !exc && d.kind == K_FPU;
     // FS Dirty and fflags, for an FP instruction that retires (not traps):
@@ -681,8 +707,17 @@ module core
                 if (!pmp_d_ok) begin
                     retire     = 1'b1;
                     trap       = 1'b1;
-                    trap_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                    trap_cause = store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
                     trap_tval  = piece ? va1 : mem_va;
+                end else if (is_cbo && pa0 < MEM_BASE) begin
+                    // Only memory has blocks to manage, as in Spike.
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = CAUSE_STORE_ACCESS;
+                    trap_tval  = mem_va;
+                end else if (is_cbo && !cbo_zero) begin
+                    // CLEAN, FLUSH, INVAL: with no cache, done.
+                    retire = 1'b1;
                 end else if ((d.kind == K_LR || d.kind == K_SC) && pa0 < MEM_BASE) begin
                     // LR and SC need memory that can be reserved, as in
                     // Spike: on a device they fault without touching it (an
@@ -714,16 +749,19 @@ module core
             S_MEM_WAIT:
                 // An AMO's load goes on to its store, and a crossing
                 // access's first piece to its second, unless it faulted.
-                if (dmem_rsp_valid && (dmem_rsp_err || (d.kind != K_AMO && (bp || !crossing)))) begin
+                if (dmem_rsp_valid && (dmem_rsp_err || (d.kind != K_AMO && (bp || !crossing)
+                                                        && !(cbo_zero && cz != 3'd7)))) begin
                     retire = 1'b1;
                     if (dmem_rsp_err) begin
                         trap       = 1'b1;
-                        trap_cause = writes_mem ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                        trap_cause = store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
                         trap_tval  = bp ? va1 : mem_va;
                     end else if (d.kind == K_LOAD && d.fp) begin
-                        // FLW NaN-boxes its word.
+                        // FLW and FLH NaN-box their value.
                         frf_we    = 1'b1;
-                        frf_wdata = d.funct3[0] ? ld_bytes : {32'hFFFF_FFFF, ld_bytes[31:0]};
+                        frf_wdata = d.funct3[1:0] == 2'd3 ? ld_bytes
+                                  : d.funct3[1:0] == 2'd2 ? {32'hFFFF_FFFF, ld_bytes[31:0]}
+                                                          : {48'hFFFF_FFFF_FFFF, ld_bytes[15:0]};
                     end else if (d.kind == K_LOAD || d.kind == K_LR) begin
                         rf_we    = 1'b1;
                         rf_wdata = load_value;
@@ -762,11 +800,12 @@ module core
 
     wire walk_req = state == S_WALK && canonical && pmp_d_ok;
     assign dmem_req_valid = state == S_MEM || state == S_AMO_ST || walk_req;
-    assign dmem_req_addr  = state == S_WALK ? pte_addr : bp ? pa1 : pa0;
-    assign dmem_req_size  = state == S_WALK ? 4'd8 : bp ? len1 : len0;
+    assign dmem_req_addr  = state == S_WALK ? pte_addr : cbo_zero ? {pa0[63:6], cz, 3'b000}
+                          : bp ? pa1 : pa0;
+    assign dmem_req_size  = state == S_WALK ? 4'd8 : cbo_zero ? 4'd8 : bp ? len1 : len0;
     assign dmem_req_we    = state == S_AMO_ST
-                         || (state == S_MEM && (d.kind == K_STORE || d.kind == K_SC));
-    assign dmem_req_wdata = bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
+                         || (state == S_MEM && (d.kind == K_STORE || d.kind == K_SC || cbo_zero));
+    assign dmem_req_wdata = cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
 
     // ------------------------------------------------------------------
     // State
@@ -849,9 +888,11 @@ module core
                 end
                 S_EXEC: if (!exc && is_mem) begin
                     mem_va    <= mem_ea;
+                    mem_raw   <= ea_raw;
                     mem_wdata <= (d.fp ? frs2v : rs2v) & size_mask;
                     piece     <= 1'b0;
                     bp        <= 1'b0;
+                    cz        <= '0;
                     if (xl_d) start_walk(mem_ea, W_DATA);
                     else      state <= S_DCHK;
                 end else if (!exc && d.kind == K_MULDIV) begin
@@ -904,6 +945,9 @@ module core
                         lo_bytes <= dmem_rsp_rdata;
                         bp       <= 1'b1;
                         state    <= S_MEM;
+                    end else if (cbo_zero && cz != 3'd7) begin
+                        cz    <= cz + 3'd1;
+                        state <= S_MEM;
                     end else if (d.kind == K_AMO) begin
                         amo_old   <= load_value;
                         amo_raw   <= dmem_rsp_rdata & size_mask;
@@ -954,7 +998,7 @@ module core
                 rvfi_frd_we    <= frf_we;
                 rvfi_frd_addr  <= frf_we ? d.rd : '0;
                 rvfi_frd_wdata <= frf_we ? frf_wdata : '0;
-                rvfi_mem_addr  <= mem_step ? mem_va : '0;
+                rvfi_mem_addr  <= mem_step ? mem_raw : '0;
                 rvfi_mem_paddr <= mem_step ? pa0 : '0;
                 rvfi_mem_size  <= mem_step ? mem_size : '0;
                 rvfi_mem_load  <= mem_step && !trap && (d.kind == K_LOAD || d.kind == K_LR

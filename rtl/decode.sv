@@ -1,5 +1,6 @@
 // Combinational decoder: one 32-bit instruction in, a decoded_t out. It
-// claims RV64I, M, A, F, D, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei and the
+// claims RV64I, M, A, F, D, Zfa, Zfhmin, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei,
+// Zicbom, Zicboz, Zimop, Zawrs and the
 // privileged SYSTEM instructions (MRET, SRET, WFI, the SFENCEs); anything else is `legal == 0`, which the
 // core turns into an illegal-instruction trap. Spike, the lockstep reference, is configured
 // with the same set, so an encoding this calls legal and Spike does not (or
@@ -48,7 +49,8 @@ module decode
         d.csr_addr = insn[31:20];
         d.rs3      = insn[31:27];
         d.fp_op    = FP_FMA;
-        d.fp_dbl   = insn[25];
+        d.fp_fmt   = insn[26:25];
+        d.fp_sfmt  = insn[21:20];
 
         // Without C, a 16-bit encoding (bits 1:0 not 11) is illegal, and so
         // is every longer one (bits 4:2 = 111).
@@ -221,11 +223,13 @@ module decode
                         default: d.legal = 1'b0;
                     endcase
                 end
-                // F and D. fmt (insn[26:25]) is S or D; H and Q are not
-                // claimed. Whether mstatus.FS allows them, and whether the
-                // rounding mode is valid, the core decides.
+                // F, D, Zfa and Zfhmin. fmt (insn[26:25]) is S, D or H,
+                // H (Zfhmin) only for loads, stores, moves and conversions;
+                // Q is not claimed. Whether mstatus.FS allows them, and
+                // whether the rounding mode is valid, the core decides.
                 OP_LOAD_FP: begin
-                    d.legal    = funct3 == 3'b010 || funct3 == 3'b011;     // FLW, FLD
+                    // FLH, FLW, FLD
+                    d.legal    = funct3 == 3'b001 || funct3 == 3'b010 || funct3 == 3'b011;
                     d.kind     = K_LOAD;
                     d.imm      = imm_i;
                     d.fp       = 1'b1;
@@ -233,7 +237,8 @@ module decode
                     d.fp_dirty = 1'b1;
                 end
                 OP_STORE_FP: begin
-                    d.legal = funct3 == 3'b010 || funct3 == 3'b011;        // FSW, FSD
+                    // FSH, FSW, FSD
+                    d.legal = funct3 == 3'b001 || funct3 == 3'b010 || funct3 == 3'b011;
                     d.kind  = K_STORE;
                     d.imm   = imm_s;
                     d.fp    = 1'b1;
@@ -250,12 +255,14 @@ module decode
                     d.fp_dirty  = 1'b1;
                 end
                 OP_FP: begin
+                    logic sd;       // fmt S or D (else H or Q)
+                    sd          = !insn[26];
                     d.kind      = K_FPU;
                     d.fp        = 1'b1;
                     d.fp_wf     = 1'b1;
                     d.fp_dirty  = 1'b1;
                     d.fp_int    = insn[21:20];
-                    d.legal     = !insn[26];
+                    d.legal     = sd;
                     case (insn[31:27])
                         5'b00000, 5'b00001: begin
                             d.fp_op     = FP_ADD;
@@ -274,25 +281,38 @@ module decode
                             if (funct3 > 3'b010) d.legal = 1'b0;
                         end
                         5'b00101: begin
+                            // FMIN, FMAX; Zfa's FMINM, FMAXM
                             d.fp_op = FP_MINMAX;
-                            if (funct3 > 3'b001) d.legal = 1'b0;
+                            if (funct3 > 3'b011) d.legal = 1'b0;
                         end
                         5'b01000: begin
-                            // FCVT.S.D (fmt S, from D: rs2 1), FCVT.D.S (fmt D, rs2 0)
-                            d.fp_op     = FP_F2F;
                             d.fp_use_rm = 1'b1;
-                            if (insn[24:20] != {4'b0, !insn[25]}) d.legal = 1'b0;
+                            if (insn[24:21] == 4'b0010) begin
+                                // Zfa's FROUND (rs2 4) and FROUNDNX (5)
+                                d.fp_op = FP_ROUND;
+                            end else begin
+                                // FCVT between formats: fmt the destination,
+                                // rs2 the source (Zfhmin's H either side)
+                                d.fp_op = FP_F2F;
+                                d.legal = insn[26:25] != 2'b11 && insn[24:22] == 3'b0
+                                       && insn[21:20] != 2'b11 && insn[21:20] != insn[26:25];
+                            end
                         end
                         5'b10100: begin
+                            // FLE, FLT, FEQ; Zfa's FLEQ, FLTQ
                             d.fp_op = FP_CMP;
                             d.fp_wf = 1'b0;
-                            if (funct3 > 3'b010) d.legal = 1'b0;
+                            if (funct3 == 3'b011 || funct3 > 3'b101) d.legal = 1'b0;
                         end
                         5'b11000: begin
                             d.fp_op     = FP_F2I;
                             d.fp_wf     = 1'b0;
                             d.fp_use_rm = 1'b1;
-                            if (insn[24:22] != 3'b0) d.legal = 1'b0;
+                            if (insn[24:20] == 5'b01000 && insn[26:25] == 2'b01 && funct3 == 3'b001) begin
+                                // Zfa's FCVTMOD.W.D: its rm is fixed (RTZ)
+                                d.fp_op     = FP_CVTMOD;
+                                d.fp_use_rm = 1'b0;
+                            end else if (insn[24:22] != 3'b0) d.legal = 1'b0;
                         end
                         5'b11010: begin
                             d.fp_op     = FP_I2F;
@@ -301,17 +321,25 @@ module decode
                             if (insn[24:22] != 3'b0) d.legal = 1'b0;
                         end
                         5'b11100: begin
-                            // FMV.X.W/D and FCLASS: neither writes an f
+                            // FMV.X.H/W/D and FCLASS: neither writes an f
                             // register or fflags, so FS stays as it is.
                             d.fp_op    = funct3[0] ? FP_CLASS : FP_MV_XF;
                             d.fp_wf    = 1'b0;
                             d.fp_dirty = 1'b0;
-                            if (insn[24:20] != 5'd0 || funct3 > 3'b001) d.legal = 1'b0;
+                            d.legal    = (sd || (insn[26:25] == FMT_H && funct3 == 3'b000))
+                                      && insn[24:20] == 5'd0 && funct3 <= 3'b001;
                         end
                         5'b11110: begin
-                            d.fp_op  = FP_MV_FX;
-                            d.fp_xs1 = 1'b1;
-                            if (insn[24:20] != 5'd0 || funct3 != 3'b000) d.legal = 1'b0;
+                            if (insn[24:20] == 5'd1) begin
+                                // Zfa's FLI: the constant indexed by rs1
+                                d.fp_op = FP_FLI;
+                                d.legal = sd && funct3 == 3'b000;
+                            end else begin
+                                // FMV.H/W/D.X
+                                d.fp_op  = FP_MV_FX;
+                                d.fp_xs1 = 1'b1;
+                                d.legal  = insn[26:25] != 2'b11 && insn[24:20] == 5'd0 && funct3 == 3'b000;
+                            end
                         end
                         default: d.legal = 1'b0;
                     endcase
@@ -321,6 +349,14 @@ module decode
                     // are reserved for future use and ignored, as Spike does.
                     d.legal = funct3 == 3'b000 || funct3 == 3'b001;
                     d.kind  = K_FENCE;
+                    // The CBOs (funct3 2): CBO.INVAL, CLEAN, FLUSH, ZERO
+                    // (insn[24:20] 0, 1, 2, 4) on the block holding x[rs1].
+                    if (funct3 == 3'b010) begin
+                        d.kind  = K_CBO;
+                        d.imm   = '0;
+                        d.legal = insn[31:25] == '0 && insn[11:7] == '0
+                               && (insn[24:20] <= 5'd2 || insn[24:20] == 5'd4);
+                    end
                 end
                 OP_SYSTEM: begin
                     if (funct3 == 3'b000) begin
@@ -331,6 +367,9 @@ module decode
                             32'h30200073: begin d.legal = 1'b1; d.kind = K_MRET;   end
                             32'h10200073: begin d.legal = 1'b1; d.kind = K_SRET;   end
                             32'h10500073: begin d.legal = 1'b1; d.kind = K_WFI;    end
+                            // Zawrs: with one hart, waiting has nothing to wait for.
+                            32'h00d00073: begin d.legal = 1'b1; d.kind = K_WRS;    end
+                            32'h01d00073: begin d.legal = 1'b1; d.kind = K_FENCE;  end
                             // Svinval's fences around SINVAL.VMA: with no
                             // TLB there is nothing to order.
                             32'h18000073, 32'h18100073:
@@ -346,7 +385,15 @@ module decode
                                     d.legal = 1'b0;
                                 end
                         endcase
-                    end else if (funct3 != 3'b100) begin
+                    end else if (funct3 == 3'b100) begin
+                        // Zimop's MOP.R.n (insn[25:22] 0111) and MOP.RR.n
+                        // (insn[25] 1): rd = 0.
+                        if (insn[31] && insn[29:28] == 2'b00 && (insn[25] || insn[24:22] == 3'b111)) begin
+                            d.legal = 1'b1;
+                            d.kind  = K_LUI;
+                            d.imm   = '0;
+                        end
+                    end else begin
                         d.legal   = 1'b1;
                         d.kind    = K_CSR;
                         d.csr_imm = funct3[2];

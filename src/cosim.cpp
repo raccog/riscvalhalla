@@ -50,6 +50,9 @@ bool isIdentity(unsigned addr) {
 //   entry the hart holds with none of R, W and X and Spike without R or W.
 // - mhpmevent's selector: the hart holds 32 bits of it (bits 31:0), as sail
 //   does; Spike holds bits 55:0.
+// - Sscofpmf's overflow: Spike's hpm counters do not count, so they never
+//   wrap, and it never sets mhpmevent's OF (bit 63) or the scountovf bits
+//   that mirror it. The hart's do (the hart hands Spike LCOFIP itself).
 struct KnownWarl {
     unsigned addr;
     u64 bits;
@@ -88,7 +91,8 @@ u64 tolerated(unsigned addr, u64 d, u64 r) {
         const u64 rfs = (r >> MSTATUS_FS_SHIFT) & MSTATUS_FS_MASK;
         if (rfs == MSTATUS_FS_DIRTY && dfs != MSTATUS_FS_OFF) return FS_BITS | MSTATUS_SD;
     }
-    if (addr >= MHPMEVENT3 && addr < MHPMEVENT3 + 29) return 0x00ffffff00000000ull;
+    if (addr >= MHPMEVENT3 && addr < MHPMEVENT3 + 29) return 0x80ffffff00000000ull;
+    if (addr == SCOUNTOVF) return 0xfffffff8ull;
     return 0;
 }
 

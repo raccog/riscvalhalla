@@ -78,7 +78,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt";
+    std::string cosimIsa = "rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm";
     std::string cosimPriv = "MSU";
     std::string cosimLog;
     std::string commitLog;
@@ -472,14 +472,17 @@ Result Testbench::run(const std::string &path) {
     for (; cycle < opt.maxCycles; ++cycle) {
         tick();
         serveRequests();
-        // RVFI as it stands through this cycle; the edge commits the step.
-        const bool retired = top->rvfi_valid;
-        Commit c;
-        if (retired) c = commitFromRvfi();
         const bool sleeping = top->sleeping;
         top->clk = 1;
         top->eval();
         if (wave) wave->dump(2 * cycle + 1);
+        // The step this edge retired, if any, taken at once: the devices
+        // then tick before the next step's FETCH decides on interrupts, so
+        // that it decides on the time (and lines) that step's commit hands
+        // Spike, which works out Sstc's STIP from that time itself.
+        const bool retired = top->rvfi_valid;
+        Commit c;
+        if (retired) c = commitFromRvfi();
         if (sleeping) {
             ++idle;
             shadow.stepCount = result.steps + idle;

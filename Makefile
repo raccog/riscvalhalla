@@ -233,7 +233,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt
+RTL_COSIM_ISA ?= rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm
 RTL_COSIM_PRIV ?= MSU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -249,11 +249,12 @@ RTL_COSIM :=
 endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
 RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf obj_dir/rtl/fp.elf \
+	obj_dir/rtl/ext.elf \
 	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
 	rv64ui-p-* rv64um-p-* rv64ua-p-* rv64uc-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
-	rv64uf-p-* rv64ud-p-* rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
-	rv64ui-v-* rv64um-v-* rv64ua-v-* rv64uc-v-* rv64uf-v-* rv64ud-v-* \
+	rv64uf-p-* rv64ud-p-* rv64uzfa-p-* rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
+	rv64ui-v-* rv64um-v-* rv64ua-v-* rv64uc-v-* rv64uf-v-* rv64ud-v-* rv64uzfa-v-* \
 	rv64uzba-v-* rv64uzbb-v-* rv64uzbs-v-* rv64uzicond-v-*))) \
 	$(RTL_DIRECTED)
 RTL_SIM_ARGS ?=
@@ -284,7 +285,7 @@ $(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
 # randvm-N is the same program generator's --vm form: S or U under Sv39.
 RTL_RAND_SEED ?= 1
 RTL_RAND_COUNT ?= 3000
-RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imafdc_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb -mabi=lp64 \
+RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imafdc_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb_zfa_zfhmin_zicbom_zicboz_zawrs -mabi=lp64 \
 	-nostdlib -nostartfiles -Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld
 obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)

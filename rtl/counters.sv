@@ -10,6 +10,10 @@
 // the interpreter. An hpm counter counts what its mhpmevent selects: 1 is
 // cycles, 2 is instructions retired, anything else counts nothing.
 //
+// Sscofpmf: mhpmevent's MINH, SINH and UINH stop a counter in that mode, and
+// a counter that wraps sets its OF bit and, if OF was clear, raises LCOFIP
+// (`overflow`, which rtl/csr.sv holds); scountovf shows the OF bits to S.
+//
 // Lockstep: Spike is handed whatever the core reads from mcycle and the hpm
 // counters (it cannot know the cycle count), but minstret and instret are
 // compared, so they must agree with Spike to the step.
@@ -31,6 +35,8 @@ module counters
 
     input  logic        retired,    // this edge retires an instruction (not a trap)
     input  logic [63:0] mtime,
+    output logic        mcounteren_tm,  // Sstc: stimecmp below M needs it
+    output logic        overflow,       // a counter wrapped with its OF clear
 
     input  logic [11:0] dbg_addr,
     output logic [63:0] dbg_data,
@@ -45,10 +51,12 @@ module counters
     localparam logic [11:0] CSR_MHPMCOUNTER31 = 12'hB1F;
     localparam logic [11:0] CSR_CYCLE        = 12'hC00;
     localparam logic [11:0] CSR_HPMCOUNTER31 = 12'hC1F;
+    localparam logic [11:0] CSR_SCOUNTOVF    = 12'hDA0;
 
     // mcountinhibit's TM (bit 1) does not exist: time is not this hart's.
     localparam logic [31:0] INHIBIT_WRITABLE = 32'hfffffffd;
-    localparam logic [63:0] EVENT_WRITABLE   = 64'hffffffff;
+    // OF (63), MINH, SINH, UINH (60), and a 32-bit selector.
+    localparam logic [63:0] EVENT_WRITABLE   = 64'hf000_0000_ffff_ffff;
     localparam logic [63:0] EVENT_CYCLES     = 64'd1;
     localparam logic [63:0] EVENT_INSTRET    = 64'd2;
 
@@ -71,6 +79,8 @@ module counters
         if (a == CSR_MCOUNTEREN)    return {1'b1, 32'b0, mcounteren};
         if (a == CSR_SCOUNTEREN)   return {1'b1, 32'b0, scounteren};
         if (a == CSR_MCOUNTINHIBIT) return {1'b1, 32'b0, mcountinhibit};
+        // Below M, only the counters mcounteren hands down.
+        if (a == CSR_SCOUNTOVF)     return {1'b1, 32'b0, of_bits & (priv == PRIV_M ? '1 : mcounteren)};
         if (a >= CSR_MHPMEVENT3 && a <= CSR_MHPMEVENT31)
             return {1'b1, event_[a[4:0]]};
         // mcycle, minstret, mhpmcounterN (there is no mtime CSR: 0xB01)
@@ -82,6 +92,15 @@ module counters
         return {1'b0, 64'd0};
     endfunction
 
+    logic [31:0] of_bits;
+    always_comb begin
+        of_bits = '0;
+        for (int i = 3; i <= 31; i++) of_bits[i] = event_[i][63];
+    end
+    // The inhibit bit for this privilege: MINH 62, SINH 61, UINH 60.
+    wire [5:0] inh_bit = priv == PRIV_M ? 6'd62 : priv == PRIV_S ? 6'd61 : 6'd60;
+
+    assign mcounteren_tm = mcounteren[1];
     assign {exists, rdata}        = read_csr(addr);
     assign {dbg_exists, dbg_data} = read_csr(dbg_addr);
     assign denied = addr >= CSR_CYCLE && addr <= CSR_HPMCOUNTER31
@@ -101,10 +120,22 @@ module counters
     wire [31:0] inhibit = we && addr == CSR_MCOUNTINHIBIT ? wdata[31:0] & INHIBIT_WRITABLE
                                                           : mcountinhibit;
     wire writes_counter = we && addr >= CSR_MCYCLE && addr <= CSR_MHPMCOUNTER31;
+    // Which hpm counters count at this edge.
+    logic [31:0] counts;
+    always_comb begin
+        counts = '0;
+        for (int i = 3; i <= 31; i++) begin
+            logic [31:0] sel;
+            sel = event_[i][31:0];
+            counts[i] = !inhibit[i] && !event_[i][inh_bit]
+                     && (sel == EVENT_CYCLES[31:0] || (sel == EVENT_INSTRET[31:0] && retired));
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
             mcycle        <= '0;
+            overflow      <= 1'b0;
             minstret      <= '0;
             mcounteren    <= '0;
             scounteren    <= '0;
@@ -120,12 +151,17 @@ module counters
             if (writes_counter && addr[4:0] == 5'd2) minstret <= wdata;
             else if (retired && !inhibit[2])         minstret <= minstret + 64'd1;
 
+            overflow <= 1'b0;
             for (int i = 3; i <= 31; i++) begin
                 if (writes_counter && addr[4:0] == 5'(i))
                     hpm[i] <= wdata;
-                else if (!inhibit[i] && (event_[i] == EVENT_CYCLES
-                                         || (event_[i] == EVENT_INSTRET && retired)))
+                else if (counts[i]) begin
                     hpm[i] <= hpm[i] + 64'd1;
+                    if (hpm[i] == '1) begin
+                        event_[i][63] <= 1'b1;
+                        if (!event_[i][63]) overflow <= 1'b1;
+                    end
+                end
             end
 
             if (we && addr == CSR_MCOUNTEREN)    mcounteren    <= wdata[31:0];

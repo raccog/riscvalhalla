@@ -36,6 +36,7 @@ check. The same seed always writes the same program.
 
 import argparse
 import random
+import struct
 
 EDGE = [
     0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff,
@@ -202,7 +203,7 @@ def fp_op(rng):
     fd, fa, fb, fc = (rng.choice(FREGS) for _ in range(4))
     xd, xa = rng.choice(REGS), rng.choice(REGS)
     rm = rng.choice(RMS)
-    k = rng.randrange(16)
+    k = rng.randrange(18)
     if k < 3:
         op = rng.choice(["fadd", "fsub", "fmul", "fdiv"])
         return [f"{op}.{fmt}   {fd}, {fa}, {fb}, {rm}"]
@@ -251,6 +252,39 @@ def fp_op(rng):
         return [f"frflags    {xd}"]
     if k == 13:     # a new edge value
         return [f"li         {xa}, {fp_value(rng):#x}", f"fmv.d.x    {fd}, {xa}"]
+    fb7 = 1 if fmt == "d" else 0
+    if k == 14:     # Zfa, by encoding (older assemblers lack it)
+        r = rng.randrange(6)
+        if r == 0:      # FLI
+            return [f".insn r 0x53, 0, {0x78 | fb7:#x}, {fd}, x{rng.randrange(32)}, x1"]
+        if r == 1:      # FMINM, FMAXM
+            return [f".insn r 0x53, {rng.choice([2, 3])}, {0x14 | fb7:#x}, {fd}, {fa}, {fb}"]
+        if r == 2:      # FROUND, FROUNDNX
+            return [f".insn r 0x53, {RM_BITS[rm]}, {0x20 | fb7:#x}, {fd}, {fa}, x{rng.choice([4, 5])}"]
+        if r == 3:      # FCVTMOD.W.D
+            return [f".insn r 0x53, 1, 0x61, {xd}, {fa}, x8"]
+        if r == 4:      # FLEQ, FLTQ
+            return [f".insn r 0x53, {rng.choice([4, 5])}, {0x50 | fb7:#x}, {xd}, {fa}, {fb}"]
+        # Values that round: near halves and integers, and past 2^52
+        v = rng.choice([0.5, 1.5, 2.5, -0.5, -2.5, 1e15 + 0.5, 2.0 ** 52 + 1, 4503599627370495.5,
+                        2147483647.5, -2147483648.75, 3e9, 1e-310])
+        bits = struct.unpack("<Q", struct.pack("<d", v))[0]
+        return [f"li         {xa}, {bits:#x}", f"fmv.d.x    {fd}, {xa}"]
+    if k == 15:     # Zfhmin, by encoding
+        r = rng.randrange(5)
+        if r == 0:      # FLH, FSH
+            op = rng.choice([".insn i 0x07, 1, {f}, {o}(sp)", ".insn s 0x27, 1, {f}, {o}(sp)"])
+            return [op.format(f=fd, o=rng.randrange(BUF_BYTES - 1))]
+        if r == 1:      # FMV.X.H, FMV.H.X
+            return [rng.choice([f".insn r 0x53, 0, 0x72, {xd}, {fa}, x0", f".insn r 0x53, 0, 0x7a, {fd}, {xa}, x0"])]
+        if r == 2:      # FCVT.S.H, FCVT.D.H
+            return [f".insn r 0x53, {RM_BITS[rm]}, {rng.choice([0x20, 0x21]):#x}, {fd}, {fa}, x2"]
+        if r == 3:      # FCVT.H.S, FCVT.H.D
+            return [f".insn r 0x53, {RM_BITS[rm]}, 0x22, {fd}, {fa}, x{fb7}"]
+        # A half-precision value, boxed: every class
+        h = rng.choice([0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0x7bff, 0x7c00, 0xfc00,
+                        0x7e00, 0x7d00, rng.randrange(1 << 16)])
+        return [f"li         {xa}, {0xffffffffffff0000 | h:#x}", f"fmv.d.x    {fd}, {xa}"]
     # Operands close enough to cancel: b = a's neighbour
     return [f"fmv.x.d    {xa}, {fa}", f"addi       {xa}, {xa}, {rng.randint(-2, 2)}",
             f"fmv.d.x    {fb}, {xa}", f"fsub.{fmt}     {fd}, {fa}, {fb}, {rm}"]

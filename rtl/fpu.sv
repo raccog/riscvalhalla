@@ -1,7 +1,8 @@
-// The floating-point unit for F and D: IEEE 754 binary32 and binary64, with
-// RISC-V's choices (canonical NaNs, no payload propagation, tininess
-// detected after rounding, NaN-boxed single precision in the 64-bit f
-// registers). Spike's softfloat is the reference it runs in lockstep with,
+// The floating-point unit for F, D, Zfa and Zfhmin: IEEE 754 binary32 and
+// binary64 arithmetic, and binary16 as far as Zfhmin goes (conversions and
+// moves), with RISC-V's choices (canonical NaNs, no payload propagation, tininess
+// detected after rounding, NaN-boxed single and half precision in the
+// 64-bit f registers). Spike's softfloat is the reference it runs in lockstep with,
 // so where IEEE leaves a choice this makes softfloat's.
 //
 // One operation at a time: `start` (one cycle) latches the operation and
@@ -21,9 +22,9 @@
 // So an add, multiply or FMA takes 5 cycles from start to done, a
 // conversion that rounds 3, the rest 2, and divide and square root 60.
 //
-// Single precision goes through the same datapath as double: its
-// significand is the top 24 bits of the 53, and it is rounded once, at the
-// end, to 24 bits and its own exponent range. Everything before ROUND is
+// Single and half precision go through the same datapath as double: a
+// significand is the top 24 (or 11) bits of the 53, and it is rounded
+// once, at the end, to its own precision and exponent range. Everything before ROUND is
 // exact (a sticky bit stands for whatever was shifted away), so that
 // rounding is the only one.
 
@@ -34,11 +35,13 @@ module fpu
     input  logic        rst,
     input  logic        start,
     input  fpu_op_t     op,
-    input  logic        dbl,        // D, else S (for F2F: the destination)
+    input  logic [1:0]  fmt,        // FMT_S, FMT_D or FMT_H (for F2F: the destination)
+    input  logic [1:0]  sfmt,       // F2F's source format
+    input  logic [4:0]  idx,        // FLI's constant (the rs1 field)
     input  logic [2:0]  rm,         // already resolved: 0 RNE .. 4 RMM
-    input  logic [2:0]  funct3,     // SGNJ's, MINMAX's and CMP's selector
+    input  logic [2:0]  funct3,     // SGNJ's, MINMAX's and CMP's selector (Zfa's too)
     input  logic [1:0]  neg,        // {negate the product, negate the addend}
-    input  logic [1:0]  ity,        // conversions' integer: W, WU, L, LU
+    input  logic [1:0]  ity,        // conversions' integer: W, WU, L, LU; ROUND: bit 0 is NX
     input  logic [63:0] a,          // f[rs1], or x[rs1] for I2F and MV_FX
     input  logic [63:0] b,          // f[rs2]
     input  logic [63:0] c,          // f[rs3]
@@ -66,27 +69,41 @@ module fpu
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
-    // A single-precision value must be NaN-boxed (bits 63:32 all ones);
+    // A narrower value must be NaN-boxed (the bits above it all ones);
     // anything else reads as the canonical NaN. Returns the value's own
     // bits, right-aligned.
-    function automatic logic [63:0] unbox(logic d, logic [63:0] v);
-        if (d) return v;
-        return v[63:32] == '1 ? {32'b0, v[31:0]} : 64'h7FC0_0000;
+    function automatic logic [63:0] unbox(logic [1:0] f, logic [63:0] v);
+        case (f)
+            FMT_D:   return v;
+            FMT_S:   return v[63:32] == '1 ? {32'b0, v[31:0]} : 64'h7FC0_0000;
+            default: return v[63:16] == '1 ? {48'b0, v[15:0]} : 64'h7E00;
+        endcase
     endfunction
 
-    function automatic logic [63:0] box(logic d, logic [63:0] v);
-        return d ? v : {32'hFFFF_FFFF, v[31:0]};
+    function automatic logic [63:0] box(logic [1:0] f, logic [63:0] v);
+        case (f)
+            FMT_D:   return v;
+            FMT_S:   return {32'hFFFF_FFFF, v[31:0]};
+            default: return {48'hFFFF_FFFF_FFFF, v[15:0]};
+        endcase
     endfunction
 
-    function automatic logic [63:0] canon_nan(logic d);
-        return d ? 64'h7FF8_0000_0000_0000 : 64'hFFFF_FFFF_7FC0_0000;
+    function automatic logic [63:0] canon_nan(logic [1:0] f);
+        return box(f, f == FMT_D ? 64'h7FF8_0000_0000_0000 : f == FMT_S ? 64'h7FC0_0000 : 64'h7E00);
     endfunction
-    function automatic logic [63:0] inf_of(logic d, logic s);
-        return d ? {s, 11'h7FF, 52'b0} : {32'hFFFF_FFFF, s, 8'hFF, 23'b0};
+    function automatic logic [63:0] inf_of(logic [1:0] f, logic s);
+        return box(f, f == FMT_D ? {s, 11'h7FF, 52'b0} : f == FMT_S ? {32'b0, s, 8'hFF, 23'b0}
+                                                                    : {48'b0, s, 5'h1F, 10'b0});
     endfunction
-    function automatic logic [63:0] zero_of(logic d, logic s);
-        return d ? {s, 63'b0} : {32'hFFFF_FFFF, s, 31'b0};
+    function automatic logic [63:0] zero_of(logic [1:0] f, logic s);
+        return box(f, f == FMT_D ? {s, 63'b0} : f == FMT_S ? {32'b0, s, 31'b0} : {48'b0, s, 15'b0});
     endfunction
+    // The value's sign bit replaced.
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic [63:0] with_sign(logic [1:0] f, logic [63:0] r, logic s);
+        return box(f, f == FMT_D ? {s, r[62:0]} : f == FMT_S ? {32'b0, s, r[30:0]} : {48'b0, s, r[14:0]});
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
 
     // Leading zeros (the width when all zero).
     function automatic logic [6:0] lzc64(logic [63:0] v);
@@ -123,7 +140,7 @@ module fpu
         endcase
     endfunction
 
-    function automatic fval_t unpack(logic d, logic [63:0] raw);
+    function automatic fval_t unpack(logic [1:0] fm, logic [63:0] raw);
         fval_t       u;
         logic [63:0] r;
         logic [10:0] e;
@@ -131,22 +148,34 @@ module fpu
         logic        e_max, e_zero;
         logic [6:0]  lz;
         logic signed [13:0] bias;
-        r    = unbox(d, raw);
+        r    = unbox(fm, raw);
         u    = '0;
-        bias = d ? 14'sd1023 : 14'sd127;
-        if (d) begin
-            u.sign = r[63];
-            e      = r[62:52];
-            f      = r[51:0];
-            e_max  = r[62:52] == '1;
-            e_zero = r[62:52] == '0;
-        end else begin
-            u.sign = r[31];
-            e      = {3'b0, r[30:23]};
-            f      = {r[22:0], 29'b0};
-            e_max  = r[30:23] == '1;
-            e_zero = r[30:23] == '0;
-        end
+        case (fm)
+            FMT_D: begin
+                u.sign = r[63];
+                e      = r[62:52];
+                f      = r[51:0];
+                e_max  = r[62:52] == '1;
+                e_zero = r[62:52] == '0;
+                bias   = 14'sd1023;
+            end
+            FMT_S: begin
+                u.sign = r[31];
+                e      = {3'b0, r[30:23]};
+                f      = {r[22:0], 29'b0};
+                e_max  = r[30:23] == '1;
+                e_zero = r[30:23] == '0;
+                bias   = 14'sd127;
+            end
+            default: begin
+                u.sign = r[15];
+                e      = {6'b0, r[14:10]};
+                f      = {r[9:0], 42'b0};
+                e_max  = r[14:10] == '1;
+                e_zero = r[14:10] == '0;
+                bias   = 14'sd15;
+            end
+        endcase
         if (e_max) begin
             u.inf  = f == '0;
             u.nan  = f != '0;
@@ -168,7 +197,7 @@ module fpu
     // Rounds sign * mant * 2^(exp - 63) (mant's leading one at bit 63, any
     // lower bits ORed into bit 0) to the format, and packs it. Returns
     // {flags, value}.
-    function automatic logic [68:0] round_pack(logic d, logic [2:0] r, logic s,
+    function automatic logic [68:0] round_pack(logic [1:0] fm, logic [2:0] r, logic s,
                                                logic signed [13:0] exp, logic [63:0] mant);
         logic signed [13:0] emin, emax, bias, e;
         logic [63:0] m;
@@ -178,9 +207,11 @@ module fpu
         logic [10:0] biased;
         logic [63:0] bits;
         logic [4:0]  fl;
-        emin = d ? -14'sd1022 : -14'sd126;
-        emax = d ? 14'sd1023 : 14'sd127;
-        bias = d ? 14'sd1023 : 14'sd127;
+        case (fm)
+            FMT_D:   begin emin = -14'sd1022; emax = 14'sd1023; bias = 14'sd1023; end
+            FMT_S:   begin emin = -14'sd126;  emax = 14'sd127;  bias = 14'sd127;  end
+            default: begin emin = -14'sd14;   emax = 14'sd15;   bias = 14'sd15;   end
+        endcase
         // Below the normal range: shift down to emin's scale.
         if (exp < emin) begin
             m = shr_jam64(mant, 14'(emin - exp));
@@ -189,32 +220,44 @@ module fpu
             m = mant;
             e = exp;
         end
-        if (d) begin
-            kept   = {1'b0, m[63:11]};
-            g      = m[10];
-            st     = m[9:0] != '0;
-            lsb_n  = mant[11];
-            g_n    = mant[10];
-            st_n   = mant[9:0] != '0;
-            all_ones_n = mant[63:11] == '1;
-        end else begin
-            kept   = {30'b0, m[63:40]};
-            g      = m[39];
-            st     = m[38:0] != '0;
-            lsb_n  = mant[40];
-            g_n    = mant[39];
-            st_n   = mant[38:0] != '0;
-            all_ones_n = mant[63:40] == '1;
-        end
+        case (fm)
+            FMT_D: begin
+                kept   = {1'b0, m[63:11]};
+                g      = m[10];
+                st     = m[9:0] != '0;
+                lsb_n  = mant[11];
+                g_n    = mant[10];
+                st_n   = mant[9:0] != '0;
+                all_ones_n = mant[63:11] == '1;
+            end
+            FMT_S: begin
+                kept   = {30'b0, m[63:40]};
+                g      = m[39];
+                st     = m[38:0] != '0;
+                lsb_n  = mant[40];
+                g_n    = mant[39];
+                st_n   = mant[38:0] != '0;
+                all_ones_n = mant[63:40] == '1;
+            end
+            default: begin
+                kept   = {43'b0, m[63:53]};
+                g      = m[52];
+                st     = m[51:0] != '0;
+                lsb_n  = mant[53];
+                g_n    = mant[52];
+                st_n   = mant[51:0] != '0;
+                all_ones_n = mant[63:53] == '1;
+            end
+        endcase
         inexact = g || st;
         inc     = round_up(r, s, kept[0], g, st);
         sum     = kept + {53'b0, inc};
-        carry   = d ? sum[53] : sum[24];
+        carry   = fm == FMT_D ? sum[53] : fm == FMT_S ? sum[24] : sum[11];
         if (carry) begin
             sum = sum >> 1;
             e   = e + 14'sd1;
         end
-        normal = d ? sum[52] : sum[23];
+        normal = fm == FMT_D ? sum[52] : fm == FMT_S ? sum[23] : sum[10];
         biased = normal ? 11'(e + bias) : 11'd0;
         ovf    = e > emax;
         // Tiny after rounding: below 2^emin even when rounded to the full
@@ -226,14 +269,21 @@ module fpu
         if (ovf) begin
             fl     = OF | NX;
             maxmag = r == RTZ || (r == RDN && !s) || (r == RUP && s);
-            bits   = d ? (maxmag ? {s, 11'h7FE, {52{1'b1}}} : {s, 11'h7FF, 52'b0})
-                       : (maxmag ? {32'hFFFF_FFFF, s, 8'hFE, {23{1'b1}}} : {32'hFFFF_FFFF, s, 8'hFF, 23'b0});
+            case (fm)
+                FMT_D:   bits = maxmag ? {s, 11'h7FE, {52{1'b1}}} : {s, 11'h7FF, 52'b0};
+                FMT_S:   bits = {32'b0, maxmag ? {s, 8'hFE, {23{1'b1}}} : {s, 8'hFF, 23'b0}};
+                default: bits = {48'b0, maxmag ? {s, 5'h1E, {10{1'b1}}} : {s, 5'h1F, 10'b0}};
+            endcase
         end else begin
             if (inexact) fl = fl | NX;
             if (exp < emin && tiny && inexact) fl = fl | UF;
-            bits = d ? {s, biased, sum[51:0]} : {32'hFFFF_FFFF, s, biased[7:0], sum[22:0]};
+            case (fm)
+                FMT_D:   bits = {s, biased, sum[51:0]};
+                FMT_S:   bits = {32'b0, s, biased[7:0], sum[22:0]};
+                default: bits = {48'b0, s, biased[4:0], sum[9:0]};
+            endcase
         end
-        return {fl, bits};
+        return {fl, box(fm, bits)};
     endfunction
 
     // ------------------------------------------------------------------
@@ -243,11 +293,10 @@ module fpu
     fstate_t state;
 
     fpu_op_t     op_q;
-    logic        dbl_q;
+    logic [1:0]  fmt_q, sfmt_q;
+    logic [4:0]  idx_q;
     logic [2:0]  rm_q;
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [2:0]  f3_q;          // bit 2 is never set (the selectors are 0 to 2)
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic [2:0]  f3_q;
     logic [1:0]  neg_q, ity_q;
     logic [63:0] a_q, b_q, c_q;
 
@@ -264,6 +313,7 @@ module fpu
     logic         r_sign;
     logic signed [13:0] r_exp;
     logic [63:0]  r_mant;
+    logic [4:0]   r_fl;             // flags raised before ROUND (FROUNDNX's NX)
 
     // Divide and square root.
     logic [5:0]   it_cnt;
@@ -286,18 +336,18 @@ module fpu
     // Only FCLASS asks whether a value is subnormal, and only of rs1.
     /* verilator lint_off UNUSEDSIGNAL */
     fval_t src;
-    assign ua  = unpack(dbl_q, a_q);
-    assign ub  = unpack(dbl_q, b_q);
-    assign uc  = unpack(dbl_q, c_q);
-    assign src = unpack(!dbl_q, a_q);   // F2F's source, in the other format
-    assign ra  = unbox(dbl_q, a_q);
-    assign rb  = unbox(dbl_q, b_q);
-    wire [63:0] rz = op_q == FP_ADD ? rb : unbox(dbl_q, c_q);     // FMA's addend's bits
+    assign ua  = unpack(fmt_q, a_q);
+    assign ub  = unpack(fmt_q, b_q);
+    assign uc  = unpack(fmt_q, c_q);
+    assign src = unpack(sfmt_q, a_q);   // F2F's source
+    assign ra  = unbox(fmt_q, a_q);
+    assign rb  = unbox(fmt_q, b_q);
+    wire [63:0] rz = op_q == FP_ADD ? rb : unbox(fmt_q, c_q);     // FMA's addend's bits
     /* verilator lint_on UNUSEDSIGNAL */
 
     // Ordering, on the values' own bits: magnitudes compare as integers.
-    wire [62:0] mag_a   = dbl_q ? ra[62:0] : {32'b0, ra[30:0]};
-    wire [62:0] mag_b   = dbl_q ? rb[62:0] : {32'b0, rb[30:0]};
+    wire [62:0] mag_a   = fmt_q == FMT_D ? ra[62:0] : fmt_q == FMT_S ? {32'b0, ra[30:0]} : {48'b0, ra[14:0]};
+    wire [62:0] mag_b   = fmt_q == FMT_D ? rb[62:0] : fmt_q == FMT_S ? {32'b0, rb[30:0]} : {48'b0, rb[14:0]};
     wire        any_nan = ua.nan || ub.nan;
     wire        both_z  = ua.zero && ub.zero;
     wire        eq_ab   = both_z || ra == rb;
@@ -332,10 +382,11 @@ module fpu
     // bits (bit 64 is the units), rounded, then range-checked.
     logic [63:0]  ci_res;
     logic [4:0]   ci_fl;
+    logic [64:0]  mag;              // |value|, rounded to an integer (FROUND's too)
+    logic         inexact;
     always_comb begin
         logic [127:0] y;
-        logic [64:0]  mag;
-        logic         g, st, inexact, ok, big;
+        logic         g, st, ok, big;
         logic [63:0]  sat_pos, sat_neg, val;
         y   = '0;
         big = !ua.zero && $signed(ua.exp) > 14'sd63;
@@ -388,6 +439,82 @@ module fpu
         ic_mag  = ic_sign ? -v : v;
     end
     wire [6:0] ic_lz = lzc64(ic_mag);
+
+    // FROUND and FROUNDNX: a value at or above 2^(p-1) is already an integer.
+    wire rnd_int = $signed(ua.exp) >= (fmt_q == FMT_D ? 14'sd52 : 14'sd23);
+    wire [6:0] rnd_lz = lzc64(mag[63:0]);
+
+    // FCVTMOD.W.D: truncate to an integer, modulo 2^32 (as Spike does it).
+    logic [63:0] cm_res;
+    logic [4:0]  cm_fl;
+    always_comb begin
+        logic [10:0] e;
+        logic [52:0] m;
+        logic [63:0] fr;
+        logic        nx, nv;
+        logic signed [12:0] te, sh;
+        e  = a_q[62:52];
+        m  = {1'b1, a_q[51:0]};
+        fr = '0;
+        nx = 1'b0;
+        nv = 1'b0;
+        te = $signed({2'b0, e}) - 13'sd1023;
+        sh = te - 13'sd52;
+        if (e == '0) begin
+            nx = a_q[51:0] != '0;
+        end else if (e == '1) begin
+            nv = 1'b1;
+        end else begin
+            if (sh >= 13'sd64)
+                fr = '0;
+            else if (sh >= 0)
+                fr = {11'b0, m} << sh;
+            else if (sh > -13'sd64) begin
+                fr = {11'b0, m} >> (-sh);
+                nx = ({11'b0, m} << (13'sd64 + sh)) != '0;
+            end else begin
+                fr = '0;
+                nx = 1'b1;
+            end
+            if (te > 13'sd31 || fr > (a_q[63] ? 64'h8000_0000 : 64'h7FFF_FFFF)) begin
+                nv = 1'b1;
+                nx = 1'b0;
+            end
+            if (a_q[63]) fr = -fr;
+        end
+        cm_res = {{32{fr[31]}}, fr[31:0]};
+        cm_fl  = (nv ? NV : 5'b0) | (nx ? NX : 5'b0);
+    end
+
+    // FLI: the constant, as single precision, widened for D.
+    function automatic logic [63:0] fli(logic [1:0] f, logic [4:0] i);
+        logic [31:0] t;
+        case (i)
+            5'd0:  t = 32'hbf800000;  5'd1:  t = 32'h00800000;
+            5'd2:  t = 32'h37800000;  5'd3:  t = 32'h38000000;
+            5'd4:  t = 32'h3b800000;  5'd5:  t = 32'h3c000000;
+            5'd6:  t = 32'h3d800000;  5'd7:  t = 32'h3e000000;
+            5'd8:  t = 32'h3e800000;  5'd9:  t = 32'h3ea00000;
+            5'd10: t = 32'h3ec00000;  5'd11: t = 32'h3ee00000;
+            5'd12: t = 32'h3f000000;  5'd13: t = 32'h3f200000;
+            5'd14: t = 32'h3f400000;  5'd15: t = 32'h3f600000;
+            5'd16: t = 32'h3f800000;  5'd17: t = 32'h3fa00000;
+            5'd18: t = 32'h3fc00000;  5'd19: t = 32'h3fe00000;
+            5'd20: t = 32'h40000000;  5'd21: t = 32'h40200000;
+            5'd22: t = 32'h40400000;  5'd23: t = 32'h40800000;
+            5'd24: t = 32'h41000000;  5'd25: t = 32'h41800000;
+            5'd26: t = 32'h43000000;  5'd27: t = 32'h43800000;
+            5'd28: t = 32'h47000000;  5'd29: t = 32'h47800000;
+            5'd30: t = 32'h7f800000;  default: t = 32'h7fc00000;
+        endcase
+        if (f == FMT_S) return box(FMT_S, {32'b0, t});
+        // Double: the same values, but entry 1 is double's own minimum
+        // normal, and infinity and the NaN keep their all-ones exponent.
+        if (i == 5'd1)  return 64'h0010_0000_0000_0000;
+        if (i == 5'd30) return 64'h7FF0_0000_0000_0000;
+        if (i == 5'd31) return 64'h7FF8_0000_0000_0000;
+        return {t[31], 11'({3'b0, t[30:23]} + 11'd896), t[22:0], 29'b0};
+    endfunction
 
     // FCLASS.
     wire [9:0] fclass = {ua.nan && !ua.snan, ua.snan,
@@ -451,7 +578,10 @@ module fpu
             case (state)
                 F_IDLE: if (start) begin
                     op_q  <= op;
-                    dbl_q <= dbl;
+                    fmt_q <= fmt;
+                    sfmt_q <= sfmt;
+                    idx_q <= idx;
+                    r_fl  <= '0;
                     rm_q  <= rm;
                     f3_q  <= funct3;
                     neg_q <= neg;
@@ -468,37 +598,63 @@ module fpu
                         FP_SGNJ: begin
                             logic s;
                             s = f3_q[1] ? ua.sign ^ ub.sign : f3_q[0] ? !ub.sign : ub.sign;
-                            result <= dbl_q ? {s, ra[62:0]} : box(1'b0, {32'b0, s, ra[30:0]});
+                            result <= with_sign(fmt_q, ra, s);
                         end
                         FP_MINMAX: begin
+                            // FMINM and FMAXM (f3 bit 1): any NaN gives the
+                            // canonical NaN.
                             flags <= ua.snan || ub.snan ? NV : 5'b0;
-                            if (ua.nan && ub.nan) result <= canon_nan(dbl_q);
-                            else if (ua.nan)      result <= box(dbl_q, rb);
-                            else if (ub.nan)      result <= box(dbl_q, ra);
-                            else if (f3_q[0])     result <= box(dbl_q, lt_ab_m ? rb : ra);   // FMAX
-                            else                  result <= box(dbl_q, lt_ba_m ? rb : ra);   // FMIN
+                            if ((ua.nan && ub.nan) || (f3_q[1] && any_nan)) result <= canon_nan(fmt_q);
+                            else if (ua.nan)      result <= box(fmt_q, rb);
+                            else if (ub.nan)      result <= box(fmt_q, ra);
+                            else if (f3_q[0])     result <= box(fmt_q, lt_ab_m ? rb : ra);   // FMAX
+                            else                  result <= box(fmt_q, lt_ba_m ? rb : ra);   // FMIN
                         end
                         FP_CMP: begin
-                            // FEQ is quiet: only a signaling NaN is invalid.
-                            // FLT and FLE signal on any NaN.
+                            // FEQ, FLEQ and FLTQ (f3 bit 2) are quiet: only a
+                            // signaling NaN is invalid. FLT and FLE signal on any NaN.
+                            flags <= f3_q[2] || f3_q[1] ? (ua.snan || ub.snan ? NV : 5'b0)
+                                                        : (any_nan ? NV : 5'b0);
                             case (f3_q[1:0])
-                                2'b10:   begin result <= {63'b0, !any_nan && eq_ab};
-                                               flags <= ua.snan || ub.snan ? NV : 5'b0; end
-                                2'b01:   begin result <= {63'b0, !any_nan && lt_ab};
-                                               flags <= any_nan ? NV : 5'b0; end
-                                default: begin result <= {63'b0, !any_nan && (lt_ab || eq_ab)};
-                                               flags <= any_nan ? NV : 5'b0; end
+                                2'b10:   result <= {63'b0, !any_nan && eq_ab};
+                                2'b01:   result <= {63'b0, !any_nan && lt_ab};
+                                default: result <= {63'b0, !any_nan && (lt_ab || eq_ab)};
                             endcase
                         end
                         FP_CLASS:  result <= {54'b0, fclass};
-                        FP_MV_XF:  result <= dbl_q ? a_q : {{32{a_q[31]}}, a_q[31:0]};
-                        FP_MV_FX:  result <= box(dbl_q, a_q);
+                        FP_MV_XF:  result <= fmt_q == FMT_D ? a_q
+                                           : fmt_q == FMT_S ? {{32{a_q[31]}}, a_q[31:0]}
+                                                            : {{48{a_q[15]}}, a_q[15:0]};
+                        FP_MV_FX:  result <= box(fmt_q, a_q);
+                        FP_FLI:    result <= fli(fmt_q, idx_q);
+                        FP_CVTMOD: begin
+                            result <= cm_res;
+                            flags  <= cm_fl;
+                        end
+                        FP_ROUND: if (ua.nan) begin
+                            result <= canon_nan(fmt_q);
+                            flags  <= ua.snan ? NV : 5'b0;
+                        end else if (ua.inf || ua.zero || rnd_int) begin
+                            result <= box(fmt_q, ra);
+                        end else begin
+                            // NX only for FROUNDNX (ity bit 0).
+                            flags <= ity_q[0] && inexact ? NX : 5'b0;
+                            if (mag == '0) begin
+                                result <= zero_of(fmt_q, ua.sign);
+                            end else begin
+                                r_fl   <= ity_q[0] && inexact ? NX : 5'b0;
+                                r_sign <= ua.sign;
+                                r_exp  <= 14'sd63 - $signed({7'b0, rnd_lz});
+                                r_mant <= mag[63:0] << rnd_lz;
+                                state  <= F_ROUND;
+                            end
+                        end
                         FP_F2I: begin
                             result <= ci_res;
                             flags  <= ci_fl;
                         end
                         FP_I2F: if (ic_mag == '0) begin
-                            result <= zero_of(dbl_q, 1'b0);
+                            result <= zero_of(fmt_q, 1'b0);
                         end else begin
                             r_sign <= ic_sign;
                             r_exp  <= 14'sd63 - $signed({7'b0, ic_lz});
@@ -506,12 +662,12 @@ module fpu
                             state  <= F_ROUND;
                         end
                         FP_F2F: if (src.nan) begin
-                            result <= canon_nan(dbl_q);
+                            result <= canon_nan(fmt_q);
                             flags  <= src.snan ? NV : 5'b0;
                         end else if (src.inf) begin
-                            result <= inf_of(dbl_q, src.sign);
+                            result <= inf_of(fmt_q, src.sign);
                         end else if (src.zero) begin
-                            result <= zero_of(dbl_q, src.sign);
+                            result <= zero_of(fmt_q, src.sign);
                         end else begin
                             r_sign <= src.sign;
                             r_exp  <= src.exp;
@@ -519,13 +675,13 @@ module fpu
                             state  <= F_ROUND;
                         end
                         FP_DIV: if (any_nan || (ua.inf && ub.inf) || (ua.zero && ub.zero)) begin
-                            result <= canon_nan(dbl_q);
+                            result <= canon_nan(fmt_q);
                             flags  <= ua.snan || ub.snan || !any_nan ? NV : 5'b0;
                         end else if (ua.inf || ub.zero) begin
-                            result <= inf_of(dbl_q, ua.sign ^ ub.sign);
+                            result <= inf_of(fmt_q, ua.sign ^ ub.sign);
                             flags  <= ua.inf ? 5'b0 : DZ;
                         end else if (ua.zero || ub.inf) begin
-                            result <= zero_of(dbl_q, ua.sign ^ ub.sign);
+                            result <= zero_of(fmt_q, ua.sign ^ ub.sign);
                         end else begin
                             is_sqrt <= 1'b0;
                             div_rem <= {2'b0, ua.mant};
@@ -537,15 +693,15 @@ module fpu
                             state   <= F_ITER;
                         end
                         FP_SQRT: if (ua.nan) begin
-                            result <= canon_nan(dbl_q);
+                            result <= canon_nan(fmt_q);
                             flags  <= ua.snan ? NV : 5'b0;
                         end else if (ua.zero) begin
-                            result <= zero_of(dbl_q, ua.sign);
+                            result <= zero_of(fmt_q, ua.sign);
                         end else if (ua.sign) begin
-                            result <= canon_nan(dbl_q);
+                            result <= canon_nan(fmt_q);
                             flags  <= NV;
                         end else if (ua.inf) begin
-                            result <= inf_of(dbl_q, 1'b0);
+                            result <= inf_of(fmt_q, 1'b0);
                         end else begin
                             // An even exponent: the radicand in [1, 4).
                             is_sqrt <= 1'b1;
@@ -559,28 +715,27 @@ module fpu
                         end
                         default: begin  // FP_FMA, FP_ADD, FP_MUL
                             if (fm_nan || fm_pinv) begin
-                                result <= canon_nan(dbl_q);
+                                result <= canon_nan(fmt_q);
                                 flags  <= fm_snan || fm_pinv ? NV : 5'b0;
                             end else if (fm_pinf) begin
                                 if (has_z && fz.inf && fm_zsign != fm_psign) begin
-                                    result <= canon_nan(dbl_q);
+                                    result <= canon_nan(fmt_q);
                                     flags  <= NV;
                                 end else begin
-                                    result <= inf_of(dbl_q, fm_psign);
+                                    result <= inf_of(fmt_q, fm_psign);
                                 end
                             end else if (has_z && fz.inf) begin
-                                result <= inf_of(dbl_q, fm_zsign);
+                                result <= inf_of(fmt_q, fm_zsign);
                             end else if (fm_pzero) begin
                                 // The addend as it is, or a zero: two zeros
                                 // of opposite sign sum to +0, or -0 rounding
                                 // down.
                                 if (!has_z)
-                                    result <= zero_of(dbl_q, fm_psign);
+                                    result <= zero_of(fmt_q, fm_psign);
                                 else if (!fz.zero)
-                                    result <= dbl_q ? {fm_zsign, rz[62:0]}
-                                                    : box(1'b0, {32'b0, fm_zsign, rz[30:0]});
+                                    result <= with_sign(fmt_q, rz, fm_zsign);
                                 else
-                                    result <= zero_of(dbl_q, fm_psign == fm_zsign ? fm_psign : rm_q == RDN);
+                                    result <= zero_of(fmt_q, fm_psign == fm_zsign ? fm_psign : rm_q == RDN);
                             end else begin
                                 ma    <= fx.mant;
                                 mb    <= fy.mant;
@@ -601,7 +756,7 @@ module fpu
                 end
                 F_ADD: if (add_zero) begin
                     // Exact cancellation: +0, or -0 rounding down.
-                    result <= zero_of(dbl_q, rm_q == RDN);
+                    result <= zero_of(fmt_q, rm_q == RDN);
                     flags  <= '0;
                     state  <= F_DONE;
                 end else begin
@@ -634,7 +789,7 @@ module fpu
                     state <= F_ROUND;
                 end
                 F_ROUND: begin
-                    {flags, result} <= round_pack(dbl_q, rm_q, r_sign, r_exp, r_mant);
+                    {flags, result} <= round_pack(fmt_q, rm_q, r_sign, r_exp, r_mant) | {r_fl, 64'b0};
                     state <= F_DONE;
                 end
                 default: state <= F_IDLE;   // F_DONE

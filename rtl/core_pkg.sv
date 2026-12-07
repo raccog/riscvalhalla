@@ -137,17 +137,25 @@ package core_pkg;
         K_LR,       // A: rd = the load, and take a reservation
         K_SC,       // A: store if the reservation holds; rd = 0 if it did, 1 if not
         K_AMO,      // A: rd = the load, then store amo_op(it, rs2)
-        K_FPU       // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
+        K_FPU,      // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
+        K_CBO,      // Zicbom, Zicboz: rs2 (the selector) 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
+        K_WRS       // Zawrs's WRS.NTO: a NOP, but TW traps it below M (WRS.STO is a FENCE)
     } kind_t;
 
     // What the FPU does. FMA covers FMADD, FMSUB, FNMSUB and FNMADD (with
     // `fp_neg`); ADD covers FSUB too. F2I and I2F are the FCVTs between
     // float and integer, F2F those between S and D; MV_XF is FMV.X.W/D,
-    // MV_FX FMV.W/D.X.
-    typedef enum logic [3:0] {
+    // MV_FX FMV.W/D.X. Zfa adds FLI (a constant), ROUND (FROUND and
+    // FROUNDNX) and CVTMOD (FCVTMOD.W.D); its FMINM/FMAXM and FLEQ/FLTQ
+    // are MINMAX and CMP with funct3 bit 1 or 2 set.
+    typedef enum logic [4:0] {
         FP_FMA, FP_ADD, FP_MUL, FP_DIV, FP_SQRT, FP_SGNJ, FP_MINMAX, FP_CMP,
-        FP_F2I, FP_I2F, FP_F2F, FP_MV_XF, FP_MV_FX, FP_CLASS
+        FP_F2I, FP_I2F, FP_F2F, FP_MV_XF, FP_MV_FX, FP_CLASS,
+        FP_FLI, FP_ROUND, FP_CVTMOD
     } fpu_op_t;
+
+    // Floating-point formats, as in the instructions' fmt field.
+    localparam logic [1:0] FMT_S = 2'd0, FMT_D = 2'd1, FMT_H = 2'd2;
 
     // The AMOs, by funct5 (insn[31:27]).
     typedef enum logic [4:0] {
@@ -177,7 +185,8 @@ package core_pkg;
         // F and D
         logic        fp;        // an F or D instruction: illegal while mstatus.FS is Off
         fpu_op_t     fp_op;
-        logic        fp_dbl;    // fmt D (else S); for F2F, the destination's
+        logic [1:0]  fp_fmt;    // FMT_S, FMT_D or FMT_H; for F2F, the destination's
+        logic [1:0]  fp_sfmt;   // F2F's source format
         logic        fp_use_rm; // rounds: the rm field (or frm) must be valid
         logic [1:0]  fp_neg;    // FMA: negate {the product, the addend}; ADD: {0, FSUB}
         logic [1:0]  fp_int;    // FCVT's integer: 0 W, 1 WU, 2 L, 3 LU

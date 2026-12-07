@@ -929,9 +929,11 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 ## RTL
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
-is RV64I, M, A, F, D, C (with Zcb and Zcd), B (Zba, Zbb, Zbs), Zicond,
-Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39 (with
-Svade, Svpbmt, Svnapot and Svinval), PMP and interrupts on a multicycle
+is RV64I, M, A, F, D, C (with Zcb, Zcd and Zcmop), B (Zba, Zbb, Zbs),
+Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
+Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
+(with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
+Ssstateen, Ssnpm, PMP and interrupts on a multicycle
 datapath (FETCH, FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, DCHK, MEM,
 MEM_WAIT, AMO_ST, AMO_ST_WAIT, MULDIV, FPU, WALK, WALK_WAIT, plus WFI),
 one instruction at a time, CPI about 3 to 4 outside M and paging (about 13 when every fetch and
@@ -942,22 +944,24 @@ Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/fpu.sv`,
 `rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers) and `rtl/csr.sv`
 (the M and S trap CSRs, delegation, satp, misa, fcsr, the ID
-CSRs, mie/mip, menvcfg and senvcfg, the trigger stubs and the privilege),
+CSRs, mie/mip, menvcfg and senvcfg, stimecmp, the xstateenN, the trigger
+stubs and the privilege),
 which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
-events, mcounteren, scounteren, mcountinhibit, and the user counters) and
+events, mcounteren, scounteren, mcountinhibit, scountovf, and the user
+counters) and
 `rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. The build order
-planned from here: the small RVA23 extensions (Zfa, Zfhmin, Sstc,
-Sscofpmf, Ssstateen, Ssnpm and the rest), then pipelining, H and V.
+planned from here: OpenSBI and Linux on the core, then pipelining, H and
+V (the rest of RVA23).
 
 Choices in the core worth knowing:
 
 - S-mode follows Spike's choices where the spec leaves one: medeleg holds
   bits 1-9, 12, 13, 15 and 19 (not 0, which cannot happen with C, nor 11);
-  mideleg SSI, STI and SEI; mstatus.MPP's reserved 2 becomes U; a satp write with a MODE other than
+  mideleg SSI, STI, SEI and LCOFI; mstatus.MPP's reserved 2 becomes U; a satp write with a MODE other than
   Bare or Sv39 changes nothing. ASIDs are 16 bits. mip.SEIP reads as the
-  PLIC's line ORed with a software bit, and the S-mode software and timer
-  bits are writable (no Sstc yet). Interrupts M keeps come first (MEI,
-  MSI, MTI, SEI, SSI, STI among each), taken below M or with MIE; the
+  PLIC's line ORed with a software bit; SSIP, LCOFIP and (without
+  menvcfg.STCE) STIP are writable. Interrupts M keeps come first (MEI,
+  MSI, MTI, SEI, SSI, STI, LCOFI among each), taken below M or with MIE; the
   delegated ones below S or in S with SIE, never in M. With S, WFI is
   illegal in U whatever TW says, and in S when TW is set. TSR makes SRET
   and TVM satp, SFENCE.VMA and SINVAL.VMA illegal in S.
@@ -1020,9 +1024,9 @@ Choices in the core worth knowing:
   so mip in a step is what the step was decided on. The interrupt retires
   in FETCH_WAIT as a step of its own (`rvfi_intr`), with xtval 0, to
   xtvec's base plus 4 * cause when MODE is 1 (vectored).
-- `rvfi_irq` reports the lines each step sampled, and the testbench hands
-  those to Spike, so lines may move at any cycle without a false
-  divergence. The debug port shows mip as the last step sampled it (a
+- `rvfi_irq` reports the lines each step sampled (and LCOFIP), and the
+  testbench hands those to Spike, so lines may move at any cycle without
+  a false divergence. The debug port shows mip as the last step sampled it (a
   register copied at each step's end), since the next step samples before
   the testbench reads.
 - A WFI that is allowed retires, then waits in `S_WFI` until mie and the
@@ -1035,14 +1039,49 @@ Choices in the core worth knowing:
   write to a counter replaces that cycle's increment, and a write to
   mcountinhibit governs the instruction making it. mhpmevent3-31 keep a
   32-bit event (1 counts cycles, 2 instructions, the rest nothing; the
-  checker tolerates Spike's other bits). cycle, time, instret and
+  checker tolerates Spike's other bits) and Sscofpmf's OF, MINH, SINH and
+  UINH: a counter does not count in a mode whose bit is set, and one that
+  wraps sets OF and, if OF was clear, raises LCOFIP. LCOFIP lands at the
+  end of the step the wrap came in (so the next step samples it and
+  hands it to Spike, whose counters do not count); a WFI waiting for it
+  ends at the wrap. scountovf shows the OF bits, below M only those
+  mcounteren allows; the checker tolerates OF and scountovf, which Spike
+  never sets. cycle, time, instret and
   hpmcounterN are illegal below M unless mcounteren's bit allows them,
   and in U unless scounteren's does too;
   time is the `mtime` port, which the testbench drives from its CLINT.
   Lockstep skips the cycle and hpm counters but compares minstret exactly.
-- menvcfg holds FIOM and PBMTE, senvcfg FIOM (Spike's masks); tselect
-  and tdata1 read zero and tdata2 is plain storage, as on the
-  interpreter, because riscv-tests' breakpoint test reads them.
+- menvcfg holds FIOM, CBIE, CBCFE, CBZE, PBMTE and STCE, senvcfg FIOM,
+  CBIE, CBCFE, CBZE and PMM (Spike's masks; CBIE's reserved 2 and PMM's
+  reserved 1 become 0, as in Spike). tselect and tdata1 read zero and
+  tdata2 is plain storage, as on the interpreter, because riscv-tests'
+  breakpoint test reads them.
+- Sstc: stimecmp (all ones out of reset) is S's below M only with STCE
+  and mcounteren.TM. With STCE, STIP is the comparison `mtime >=
+  stimecmp`, combinational, and software cannot write it; clearing STCE
+  leaves STIP as it last was, as in Spike.
+- Smstateen and Ssstateen: mstateen0 holds SE0 and ENVCFG (Spike's other
+  bits are tolerated), mstateen1-3 and sstateen0-3 read zero. Below M,
+  senvcfg needs mstateen0.ENVCFG and sstateenN needs mstateenN.SE, which
+  only mstateen0 can hold.
+- The CBOs (Zicbom, Zicboz): illegal below M unless menvcfg enables them,
+  and in U unless senvcfg does too (CBIE any nonzero value). As in Spike,
+  the address is translated and PMP-checked as one byte at x[rs1]: as a
+  store for CBO.ZERO, as a load for the others, whose faults become a
+  store's; a device (below 0x80000000) is a store access fault; every
+  fault's tval is x[rs1] (pointer-masked). CLEAN, FLUSH and INVAL then do
+  nothing (no cache); ZERO writes its 64-byte block as eight doubleword
+  stores on the bus, which RVFI does not report (Spike logs none).
+  Zicbop's prefetches are ORIs with rd x0, so plain HINTs.
+- Zimop's MOP.R.n and MOP.RR.n write x[rd] = 0; Zcmop's C.MOP.n (C.LUI's
+  reserved zero immediate with odd rd below x16) expands to a write of
+  x0. Zawrs's WRS.STO is a NOP, and so is WRS.NTO, except that TW makes
+  it illegal below M.
+- Ssnpm: in U (after MPRV), unless MXR is set, senvcfg.PMM 2 or 3 masks
+  the top 7 or 16 bits of a load's, store's, atomic's or CBO's address:
+  sign-extended from the bit below under Sv39, zeroed under Bare. The
+  masked address is what is translated, checked and reported in tval;
+  RVFI's mem_addr is the address before masking, as Spike logs it.
 - PMP (`rtl/pmp.sv`) follows the interpreter's rules (see "PMP" under
   Architecture): 16 entries at a 4-byte grain, reset clears A and L, cfg
   bits 6:5 read zero and R=0 W=1 becomes no permission, locks freeze an
@@ -1055,11 +1094,17 @@ Choices in the core worth knowing:
   privilege with MPRV applied, a piece at a time, before it reaches the
   bus.
 - F and D: `rtl/fpu.sv` is our own multicycle FPU (Ryan's choice over
-  vendoring FPnew or calling softfloat through DPI). It unpacks both
-  formats into one form (single precision is the top 24 bits of a 53-bit
-  significand), does everything exactly but for a sticky bit, and rounds
-  once, in a single round-and-pack path, to the destination's precision
-  and exponent range: so S needs no datapath of its own. Add, subtract
+  vendoring FPnew or calling softfloat through DPI). It unpacks every
+  format into one form (single and half precision are the top 24 or 11
+  bits of a 53-bit significand), does everything exactly but for a
+  sticky bit, and rounds once, in a single round-and-pack path, to the
+  destination's precision and exponent range: so S and H need no
+  datapath of their own. Zfhmin is FLH and FSH (FLH boxes with 48 ones),
+  FMV.X.H and FMV.H.X, and the FCVTs between H and S or D; Zfa adds FLI
+  (a table), FMINM and FMAXM (any NaN gives the canonical NaN), FROUND
+  and FROUNDNX (through the float-to-integer path, NX only for NX),
+  FCVTMOD.W.D (Spike's algorithm, a modular 32-bit result) and the quiet
+  FLEQ and FLTQ. Zfa's H forms, and FMVH/FMVP (RV32 only), are illegal. Add, subtract
   and multiply are the FMA with one operand 1.0 or no addend; the product
   is a 53x53 multiply in one cycle, then the addend is aligned and added
   in a 110-bit frame. Divide and square root are restoring loops, a bit
@@ -1095,8 +1140,9 @@ Choices in the core worth knowing:
   W forms run as 64-bit operations on the extended low words, and
   division by zero is special-cased, which gives every spec edge case.
 
-`tests/rtl/randops.py` writes a random program of RV64I, M, A, F, D, Zba,
-Zbb, Zbs and Zicond operations over edge-case and random register values
+`tests/rtl/randops.py` writes a random program of RV64I, M, A, F, D, Zfa,
+Zfhmin, Zba, Zbb, Zbs and Zicond operations over edge-case and random
+register values (Zfa and Zfhmin written with `.insn`, for older assemblers)
 (and f registers holding FP edge values, some single precision not
 NaN-boxed, with every rounding mode, fcsr reads and writes, and FP loads
 and stores among them)
@@ -1142,13 +1188,22 @@ Off (in M and in U), which instructions mark FS Dirty, reserved and
 dynamic rounding modes, the reserved encodings next to F's and D's (H
 and Q formats, wrong selectors), NaN-boxing, and Zcd's compressed loads
 and stores.
-The test programs are assembled with F, D, C and Zcb, so the assembler
+`tests/rtl/ext.S` does it for the small RVA23 extensions: the MOPs and
+C.MOPs, WRS under TW, the CBOs (bare in M, gated by menvcfg and senvcfg,
+on devices, and under Sv39 against the walk's and PMP's checks, with and
+without MXR), Ssnpm through MPRV under Sv39 and Bare and with MXR, the
+stateen gates, Sstc (STIP's rules, and the timer taken in M and delegated
+to S), Sscofpmf (a counter wrapping into LCOFI, OF, a second wrap with OF
+set, scountovf from S and U, the mode inhibits), and Zfa's and Zfhmin's
+corners. The overflow, which Spike does not model, it checks itself.
+The test programs are assembled with F, D, C, Zcb, Zfa, Zfhmin, Zicbom,
+Zicboz and Zawrs, so the assembler
 compresses what it can. `RTL_TESTS` is the riscv-tests rv64ui, rv64um,
-rv64ua, rv64uc, rv64uf, rv64ud, rv64uzba, rv64uzbb,
+rv64ua, rv64uc, rv64uf, rv64ud, rv64uzfa, rv64uzba, rv64uzbb,
 rv64uzbs, rv64uzicond, rv64mi, rv64si and rv64ssvnapot `-p` tests and the
 `-v` forms of the user ones (which run in U under Sv39, with S paging on
 demand; these come from `make riscv-tests`), traps.elf, irq.elf, vm.elf,
-fp.elf and one random program of each kind, and all of them pass against Spike,
+fp.elf, ext.elf and one random program of each kind, and all of them pass against Spike,
 also under `--mem-latency 5 --mem-stall 60`.
 
 The top of `rtl/core.sv` is the contract the testbench holds the core to:
@@ -1176,7 +1231,10 @@ devices drive its mip, which the testbench copies onto `irq_*`, and the
 CLINT counts time by its `stepCount`. That count is the steps retired plus
 the cycles the core has spent `sleeping`, as the interpreter counts a
 WFI's idle steps, at 2 per mtime tick; the devices tick when it moves, so
-time and the lines change only between steps or during a wait. UART output
+time and the lines change only between steps or during a wait. A step is
+taken (and the devices ticked) right after the edge that retires it, so
+the next step's FETCH decides on the time its commit hands Spike, which
+works out Sstc's STIP from that time itself. UART output
 goes to the console line of the result. Every device access a step makes
 (`Memory::ioLog`) goes into its `Commit` for Spike. The S-mode PLIC context
 drives `irq_sei`, which the core ignores until it has S. `--wave FILE.fst` writes a waveform.
@@ -1191,7 +1249,7 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_svinval_svnapot_svpbmt`;
+(now `rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
 Spike has Svade unless told Svadu) as each extension lands.
 `RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument). `Cosim::start` already
