@@ -18,6 +18,7 @@ make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is instal
 make rtl-tests             # RTL_TESTS (riscv-tests and directed tests) on the RTL
 make rtl-selftest          # the harness's own check, on a stand-in core
 make rtl-fpu-test          # rtl/fpu.sv alone, against Spike's softfloat
+make rtl-boot [KERNEL=Image] # boot boot/fw_jump.bin (and Linux) on the RTL core
 make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
@@ -949,9 +950,9 @@ stubs and the privilege),
 which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
 events, mcounteren, scounteren, mcountinhibit, scountovf, and the user
 counters) and
-`rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. The build order
-planned from here: OpenSBI and Linux on the core, then pipelining, H and
-V (the rest of RVA23).
+`rtl/pmp.sv`. The page-table walk is in `rtl/core.sv`. OpenSBI and
+Linux boot on it (`make rtl-boot`, below). The build order planned from
+here: pipelining, then H and V (the rest of RVA23).
 
 Choices in the core worth knowing:
 
@@ -1262,6 +1263,24 @@ AUIPC, ADDI, SW, SD and JAL, over a fast bus and a slow, stalling one, and
 then (with Spike) a build of it with `SMOKE_BUG`, whose wrong ADDI the
 check must report as `DIVERGED`. `make tests` runs it when Verilator is
 on the PATH.
+
+`make rtl-boot` runs the testbench in boot mode: `--boot FW` with no
+ELFs loads FW (a raw image at 0x80000000, or an ELF's segments), the
+kernel at +2 MiB with `--kernel`, and the device tree with `--dtb` at the
+top of RAM (128 MiB by default, 2 MiB aligned), and starts at a QEMU-style
+reset stub at 0x1000 that passes the hart ID in a0 and the DTB in a1. The
+test finisher is mapped beside the CLINT, PLIC and UART, and ends the run
+when the guest powers off or resets. The UART prints straight to stdout
+and reads the keyboard (stdin in raw mode, Ctrl-C still kills the run);
+`--progress N` prints steps, cycles, pc and mode to stderr every N steps,
+and there is no cycle limit. The device tree is
+`dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
+H and the extensions that need them: keep the two in step otherwise. On
+the sandbox, with Linux 6.18 from `linux/build.sh`, OpenSBI's banner
+comes in about a minute and the shell in five to eight (about 21M
+instructions to a poweroff, CPI about 12 with every access walking).
+`--cosim` works in boot mode too, for chasing a divergence: the boot has
+run in lockstep with Spike through OpenSBI and into Linux.
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first. The
 v registers read as zero through `RtlState` until the core has V and a

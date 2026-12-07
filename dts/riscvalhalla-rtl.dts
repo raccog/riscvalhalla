@@ -1,0 +1,176 @@
+// The device tree for booting on the RTL core (rtl/tb/tb.cpp --boot): the
+// platform's own (riscvalhalla.dts), less what the core does not have yet
+// -- V and its Zv* extensions, and H and its Sh* ones. Keep the two in step.
+//
+//   make obj_dir/riscvalhalla-rtl.dtb
+//
+// The rest is riscvalhalla.dts's: the device tree of the platform
+// tools/machine.cpp boots (src/platform.h), laid out like QEMU's virt board. It describes what the hart and platform
+// actually implement and nothing more: firmware and kernels act on what is
+// claimed here, and a claim the hardware cannot back fails far from its
+// cause. Keep it in step with src/platform.h and with the extension list in
+// AGENTS.md ("Keeping the arch-test config in step").
+//
+//   make dtb                      # obj_dir/riscvalhalla.dtb
+//   ./obj_dir/machine --dtb obj_dir/riscvalhalla.dtb --kernel Image fw_jump.bin
+
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "riscvalhalla,rv64gc";
+    model = "riscvalhalla";
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    chosen {
+        // earlycon=sbi prints through the SBI console from the kernel's first
+        // instructions, before any driver probes: the first thing to look at
+        // when a boot goes quiet. console=ttyS0 is the 8250 driver on uart0.
+        bootargs = "earlycon=sbi console=ttyS0";
+        stdout-path = "serial0";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        // The rate mtime counts at. The CLINT ticks once every
+        // --steps-per-tick steps (default 1), so guest time runs at
+        // (steps per second / steps-per-tick) / 10 MHz of real time: at
+        // 50 MIPS, --steps-per-tick 5 keeps guest and wall clock together.
+        // Nothing breaks when they disagree; timeouts and uptime just scale.
+        timebase-frequency = <10000000>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            reg = <0>;
+            status = "okay";
+            compatible = "riscv";
+            mmu-type = "riscv,sv39";
+            riscv,cbom-block-size = <64>;
+            riscv,cbop-block-size = <64>;
+            riscv,cboz-block-size = <64>;
+            // PMP, in the properties Spike's own trees carry: 16 entries at
+            // 4-byte granularity. OpenSBI finds both by probing the CSRs
+            // and Linux never looks, so these only say what is there.
+            riscv,pmpregions = <16>;
+            riscv,pmpgranularity = <4>;
+
+            // Both forms, as QEMU does: older kernels and OpenSBI read the
+            // string, newer kernels prefer the list. The string orders
+            // multi-letter extensions as the ISA spec requires -- by the
+            // category letter after z in IMAFDQLCBKJTPVH order (so Zc before
+            // Zb), then alphabetically, then the S extensions. B is given
+            // both as itself and as Zba/Zbb/Zbs: the binding requires b
+            // wherever all three appear, and older parsers know only those.
+            // RVA23's named features (Ziccif, Ziccrse, Ziccamoa, Zicclsm,
+            // Za64rs, Ssccptr, Sstvecd, Sstvala, Sscounterenw, Ssu64xl) are
+            // listed too, since the binding defines them; Supm is not, as the
+            // binding says a tree for S- or M-mode software must leave it out
+            // (Ssnpm says it already).
+            riscv,isa = "rv64imafdcb_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
+            riscv,isa-base = "rv64i";
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "b",
+                "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse", "zicntr",
+                "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
+                "zimop", "zmmul", "za64rs", "zaamo", "zalrsc", "zawrs", "zfa",
+                "zfhmin", "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
+                "smstateen", "ssccptr", "sscofpmf", "sscounterenw", "ssnpm",
+                "ssstateen", "sstc", "sstvala", "sstvecd", "ssu64xl", "svade",
+                "svinval", "svnapot", "svpbmt";
+
+            cpu0_intc: interrupt-controller {
+                #address-cells = <0>;
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+
+    // OpenSBI's map from SBI PMU events to the counters that can count
+    // them: cycles (1) on mcycle or any hpm counter, instructions (2) on
+    // minstret or any. With no riscv,event-to-mhpmevent, OpenSBI writes the
+    // event number itself into mhpmevent, which is why HPM_EVENT_CYCLES
+    // and HPM_EVENT_INSTRET in rv64gc.h are 1 and 2.
+    pmu {
+        compatible = "riscv,pmu";
+        riscv,event-to-mhpmcounters = <0x1 0x1 0xfffffff9>,
+                                      <0x2 0x2 0xfffffffc>;
+    };
+
+    // These sit at the root, not on the bus: they have no address of their
+    // own, only a register in the test finisher's syscon.
+    poweroff {
+        compatible = "syscon-poweroff";
+        regmap = <&test>;
+        offset = <0x0>;
+        value = <0x5555>;
+    };
+
+    reboot {
+        compatible = "syscon-reboot";
+        regmap = <&test>;
+        offset = <0x0>;
+        value = <0x7777>;
+    };
+
+    // Must not claim more than ./obj_dir/machine --ram gives (default 128 MiB):
+    // a kernel trusts this and will touch the top of it. OpenSBI carves its
+    // own region out of the start with a reserved-memory node of its own.
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x8000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        // A 32-bit write of 0x5555 powers off, 0x7777 resets, and 0x3333
+        // with a code in the upper half fails. OpenSBI's generic platform
+        // finds it through the poweroff and reboot nodes at the root and
+        // uses it for SBI system reset, which is where Linux's poweroff and reboot end up.
+        test: test@100000 {
+            compatible = "sifive,test1", "sifive,test0", "syscon";
+            reg = <0x0 0x100000 0x0 0x1000>;
+        };
+
+        // Machine software (msip, interrupt 3) and timer (mtimecmp, 7)
+        // interrupts for hart 0. OpenSBI owns it and blocks S-mode from the
+        // region; Linux reaches the timer and IPIs through SBI instead.
+        clint@2000000 {
+            compatible = "sifive,clint0", "riscv,clint0";
+            reg = <0x0 0x2000000 0x0 0x10000>;
+            interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+        };
+
+        // Contexts in interrupts-extended order: 0 is hart 0's M-mode
+        // (machine external interrupt, 11), 1 its S-mode (supervisor
+        // external interrupt, 9). OpenSBI leaves the M context alone and
+        // Linux takes the S one. 31 sources, priorities 0-7.
+        plic: interrupt-controller@c000000 {
+            compatible = "sifive,plic-1.0.0", "riscv,plic0";
+            reg = <0x0 0xc000000 0x0 0x4000000>;
+            #address-cells = <0>;
+            #interrupt-cells = <1>;
+            interrupt-controller;
+            interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+            riscv,ndev = <31>;
+        };
+
+        uart0: serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+            clock-frequency = <3686400>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+        };
+    };
+};

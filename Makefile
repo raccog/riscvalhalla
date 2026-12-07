@@ -320,7 +320,7 @@ obj_dir/rtl/fpu/fpu_test: rtl/tb/fpu_tb.cpp obj_dir/rtl/fpu/Vfpu__ALL.a
 rtl-fpu-test: obj_dir/rtl/fpu/fpu_test
 	./obj_dir/rtl/fpu/fpu_test $(RTL_FPU_ARGS)
 
-.PHONY: rtl rtl-sim rtl-tests rtl-selftest rtl-fpu-test
+.PHONY: rtl rtl-sim rtl-tests rtl-selftest rtl-fpu-test rtl-boot
 rtl: obj_dir/rtl/core/sim
 
 rtl-sim: obj_dir/rtl/core/sim
@@ -362,6 +362,20 @@ MACHINE_ARGS ?=
 MACHINE ?= obj_dir/release/machine
 boot: $(MACHINE) obj_dir/riscvalhalla.dtb
 	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
+
+# The same boot on the RTL core, with the RTL core's device tree
+# (dts/riscvalhalla-rtl.dts: no V or H). OpenSBI reaches its banner in about
+# a minute and Linux its shell in five to eight. RTL_BOOT_ARGS takes the
+# testbench's options, such as --progress N, --cosim or --trace FILE.
+#
+#   make rtl-boot KERNEL=boot/Image
+obj_dir/riscvalhalla-rtl.dtb: dts/riscvalhalla-rtl.dts
+	@mkdir -p obj_dir
+	dtc -I dts -O dtb -o $@ $<
+
+RTL_BOOT_ARGS ?=
+rtl-boot: obj_dir/rtl/core/sim obj_dir/riscvalhalla-rtl.dtb
+	./obj_dir/rtl/core/sim --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(RTL_BOOT_ARGS)
 
 clean:
 	rm -rf obj_dir

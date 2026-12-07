@@ -20,6 +20,16 @@
 //     --ram MIB            RAM from 0x80000000 (default 4, as riscv-tests want)
 //     -v                   more about each run: how Spike differs at reset
 //
+//   sim --boot FW [--kernel Image] [--dtb FILE.dtb] [options]
+//     boots firmware (OpenSBI's fw_jump, raw or ELF) as tools/machine.cpp
+//     does on the interpreter: RAM (default 128 MiB) at 0x80000000, the
+//     firmware at its base, the kernel at +2 MiB, the device tree at the top
+//     (2 MiB-aligned), and the test finisher beside the CLINT, PLIC and UART.
+//     A reset stub at 0x1000 (as QEMU's virt has) sets a0 = mhartid and a1 =
+//     the device tree and jumps to the firmware. The UART prints as it goes;
+//     the finisher's pass (poweroff) or fail ends the run. --max-cycles is
+//     unlimited unless given; --progress N prints a line every N steps.
+//
 // The result of each ELF comes from HTIF's tohost word, as riscv-tests
 // report it: 1 passes, any other odd value fails (test number in the upper
 // bits), and a console write (tag 0x0101) prints a character. The write is
@@ -59,6 +69,45 @@
 #include <string>
 #include <vector>
 
+#include <csignal>
+#include <termios.h>
+#include <unistd.h>
+
+// Raw mode for a boot's keyboard input, restored however the run ends.
+// Ctrl-C still kills the simulator (ISIG stays on), so the terminal is
+// restored on SIGINT as well.
+static termios savedTermios;
+static bool termiosSaved = false;
+
+static void restoreTerminal() {
+    if (termiosSaved) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &savedTermios);
+        termiosSaved = false;
+    }
+}
+
+static void onFatalSignal(int sig) {
+    restoreTerminal();
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+static void enterRawMode() {
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &savedTermios) != 0) return;
+    termiosSaved = true;
+    std::atexit(restoreTerminal);
+    for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV}) {
+        std::signal(sig, onFatalSignal);
+    }
+    termios raw = savedTermios;
+    raw.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_lflag &= ~(ECHO | ECHONL | ICANON | IEXTEN);
+    raw.c_cflag |= CS8;
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+}
+
 // Simulation time lives in the VerilatedContext (ctx.timeInc). libverilated
 // still refers to the legacy sc_time_stamp() as a weak symbol, which Apple's
 // linker will not leave undefined in a static link, so define it.
@@ -88,6 +137,10 @@ struct Options {
     unsigned seed = 1;
     u64 ramMiB = 4;
     bool verbose = false;
+    std::string boot;       // firmware: boot mode
+    std::string kernel;
+    std::string dtb;
+    u64 progress = 0;
     std::vector<std::string> elfs;
 };
 
@@ -226,6 +279,7 @@ private:
     std::shared_ptr<Clint> clint = std::make_shared<Clint>();
     std::shared_ptr<Plic> plic = std::make_shared<Plic>();
     std::shared_ptr<Uart16550> uart = std::make_shared<Uart16550>();
+    std::shared_ptr<TestFinisher> finisher = std::make_shared<TestFinisher>();
     std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
     u64 idle = 0;                   // cycles a WFI has waited, which count as steps
     std::unique_ptr<RtlState> state;
@@ -397,36 +451,111 @@ std::optional<Result> Testbench::checkTohost(const Commit &c) {
     return r;
 }
 
+// Boot mode's images: copied into RAM a doubleword at a time.
+void loadBytes(Memory &memory, u64 addr, const std::vector<u8> &bytes) {
+    for (u64 i = 0; i < bytes.size(); i += 8) {
+        u64 v = 0;
+        const u64 n = std::min<u64>(8, bytes.size() - i);
+        std::memcpy(&v, bytes.data() + i, n);
+        memory.write(addr + i, n == 8 ? 8 : 1, v, Access::Store);
+        for (u64 j = 1; j < n && n != 8; ++j) memory.write(addr + i + j, 1, v >> (8 * j), Access::Store);
+    }
+}
+
+bool isElfFile(const std::vector<u8> &bytes) {
+    return bytes.size() >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
+}
+
+// Lays out boot mode's memory (see the top of the file) and returns where
+// the core starts: the reset stub.
+u64 setUpBoot(const Options &opt, Memory &memory) {
+    const u64 ramSize = opt.ramMiB * 0x100000;
+    memory.addRegion(DRAM_BASE, ramSize);
+    const std::vector<u8> fw = readFile(opt.boot);
+    u64 entry = DRAM_BASE;
+    if (isElfFile(fw)) {
+        const Elf elf = loadElf(opt.boot.c_str());
+        for (const auto &segment : elf.segments) {
+            if (segment.header.type != PT_LOAD || segment.header.memsz == 0) continue;
+            std::vector<u8> image = segment.data;
+            image.resize(segment.header.memsz, 0);
+            loadBytes(memory, segment.header.paddr, image);
+        }
+        entry = elf.header.entry;
+    } else {
+        loadBytes(memory, DRAM_BASE, fw);
+    }
+    if (!opt.kernel.empty()) loadBytes(memory, DRAM_BASE + PLATFORM_KERNEL_OFFSET, readFile(opt.kernel));
+    u64 dtbAddr = 0;
+    if (!opt.dtb.empty()) {
+        const std::vector<u8> dtb = readFile(opt.dtb);
+        dtbAddr = (DRAM_BASE + ramSize - dtb.size()) & ~(PLATFORM_DTB_ALIGN - 1);
+        loadBytes(memory, dtbAddr, dtb);
+    }
+    // The reset stub: auipc t0, 0; csrr a0, mhartid; ld a1, 32(t0);
+    // ld t0, 24(t0); jr t0; then the entry and the device tree's address.
+    constexpr u64 STUB = 0x1000;
+    memory.addRegion(STUB, 0x1000);
+    const u32 code[] = {0x00000297, 0xf1402573, 0x0202b583, 0x0182b283, 0x00028067, 0x00000013};
+    for (unsigned i = 0; i < 6; ++i) memory.write(STUB + 4 * i, 4, code[i], Access::Store);
+    memory.write(STUB + 24, 8, entry, Access::Store);
+    memory.write(STUB + 32, 8, dtbAddr, Access::Store);
+    return STUB;
+}
+
 Result Testbench::run(const std::string &path) {
     Result result;
     Elf elf;
-    try {
-        elf = loadElf(path.c_str());
-        memory.loadElf(elf);
-    } catch (const std::exception &e) {
-        result.detail = std::string("could not load ELF: ") + e.what();
-        return result;
-    }
-    bool found = false;
-    for (const auto &section : elf.sections)
-        if (section.name == ".tohost") {
-            tohost = section.header.addr;
-            found = true;
+    const bool boot = !opt.boot.empty();
+    if (boot) {
+        try {
+            elf.header.entry = setUpBoot(opt, memory);
+        } catch (const std::exception &e) {
+            result.detail = std::string("could not set up the boot: ") + e.what();
+            return result;
         }
-    if (!found) {
-        result.detail = "ELF has no .tohost section";
-        return result;
+        memory.addDevice(PLATFORM_TEST_BASE, PLATFORM_TEST_SIZE, finisher);
+    } else {
+        try {
+            elf = loadElf(path.c_str());
+            memory.loadElf(elf);
+        } catch (const std::exception &e) {
+            result.detail = std::string("could not load ELF: ") + e.what();
+            return result;
+        }
+        bool found = false;
+        for (const auto &section : elf.sections)
+            if (section.name == ".tohost") {
+                tohost = section.header.addr;
+                found = true;
+            }
+        if (!found) {
+            result.detail = "ELF has no .tohost section";
+            return result;
+        }
+        // RAM around the ELF's segments, as far as --ram reaches.
+        u64 end = DRAM_BASE;
+        for (const auto &[base, region] : memory.regions) end = std::max(end, region.base + region.size);
+        if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
     }
-    // RAM around the ELF's segments, as far as --ram reaches.
-    u64 end = DRAM_BASE;
-    for (const auto &[base, region] : memory.regions) end = std::max(end, region.base + region.size);
-    if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
 
     memory.addDevice(PLATFORM_CLINT_BASE, CLINT_SIZE, clint);
     memory.addDevice(PLATFORM_PLIC_BASE, PLIC_SIZE, plic);
     memory.addDevice(PLATFORM_UART_BASE, PLATFORM_UART_SIZE, uart);
     uart->onInterruptChange = [plic = plic](bool high) { plic->setLevel(PLATFORM_UART_IRQ, high); };
-    uart->onTransmit = [this](u8 ch) { console += static_cast<char>(ch); };
+    if (boot) {
+        // A boot prints as it goes, flushed at every byte so that a prompt
+        // with no newline shows, and reads the keyboard: the guest's shell
+        // is usable, slowly. stdin is put in raw mode when it is a terminal.
+        uart->onTransmit = [](u8 ch) {
+            std::cout.put(static_cast<char>(ch));
+            std::cout.flush();
+        };
+        uart->rxSource = readStdinByte;
+        enterRawMode();
+    } else {
+        uart->onTransmit = [this](u8 ch) { console += static_cast<char>(ch); };
+    }
     clint->setStepsPerTick(2);
     memory.ioLog = &io;
     memory.tickDevices(shadow, 0);
@@ -519,6 +648,22 @@ Result Testbench::run(const std::string &path) {
             }
         }
 #endif
+        if (boot) {
+            if (opt.progress && result.steps % opt.progress == 0) {
+                std::cerr << "[sim] " << result.steps << " steps, " << cycle << " cycles, pc "
+                          << hex(c.pc) << ", mode " << unsigned(c.priv) << "\n";
+            }
+            if (finisher->request != TestFinisher::Request::None) {
+                Result r;
+                r.status = finisher->request == TestFinisher::Request::Fail ? Status::Fail : Status::Pass;
+                r.detail = finisher->request == TestFinisher::Request::Pass ? "powered off"
+                         : finisher->request == TestFinisher::Request::Reset ? "reset requested"
+                         : "failed with code " + std::to_string(finisher->failCode);
+                std::cout.flush();
+                return finish(r);
+            }
+            continue;
+        }
         if (auto r = checkTohost(c)) return finish(*r);
     }
     Result r;
@@ -533,19 +678,21 @@ Result Testbench::run(const std::string &path) {
     std::cerr << "usage: sim [--max-cycles N] [--cosim] [--cosim-isa ISA] [--cosim-priv MODES]\n"
                  "           [--cosim-log FILE]\n"
                  "           [--commit-log FILE] [--wave FILE.fst] [--mem-latency N]\n"
-                 "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [-v] <elf>...\n";
+                 "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [-v] <elf>...\n"
+                 "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--progress STEPS] [options]\n";
     std::exit(2);
 }
 
 Options parse(int argc, char **argv) {
     Options o;
+    bool ramGiven = false, cyclesGiven = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
             if (i + 1 >= argc) usage((a + " needs a value").c_str());
             return argv[++i];
         };
-        if (a == "--max-cycles") o.maxCycles = std::stoull(value());
+        if (a == "--max-cycles") { o.maxCycles = std::stoull(value()); cyclesGiven = true; }
         else if (a == "--cosim") o.cosim = true;
         else if (a == "--cosim-isa") o.cosimIsa = value();
         else if (a == "--cosim-log") o.cosimLog = value();
@@ -555,12 +702,22 @@ Options parse(int argc, char **argv) {
         else if (a == "--mem-latency") o.memLatency = std::stoul(value());
         else if (a == "--mem-stall") o.memStall = std::stoul(value());
         else if (a == "--seed") o.seed = std::stoul(value());
-        else if (a == "--ram") o.ramMiB = std::stoull(value());
+        else if (a == "--ram") { o.ramMiB = std::stoull(value()); ramGiven = true; }
+        else if (a == "--boot") o.boot = value();
+        else if (a == "--kernel") o.kernel = value();
+        else if (a == "--dtb") o.dtb = value();
+        else if (a == "--progress") o.progress = std::stoull(value());
         else if (a == "-v") o.verbose = true;
         else if (a == "-h" || a == "--help") usage();
         else if (!a.empty() && a[0] == '+') continue;   // Verilator's own +verilator+ args
         else if (!a.empty() && a[0] == '-') usage(("unknown option " + a).c_str());
         else o.elfs.push_back(a);
+    }
+    if (!o.boot.empty()) {
+        if (!o.elfs.empty()) usage("--boot takes no ELFs");
+        o.elfs.push_back(o.boot);
+        if (!ramGiven) o.ramMiB = 128;
+        if (!cyclesGiven) o.maxCycles = ~0ull;
     }
     if (o.elfs.empty()) usage("no ELF given");
     if (o.memLatency < 1) usage("--mem-latency must be at least 1");
