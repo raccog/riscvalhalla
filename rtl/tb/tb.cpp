@@ -9,7 +9,7 @@
 //     --max-cycles N       budget per ELF before a timeout (default 2000000)
 //     --cosim              check every step against Spike (needs make with Spike)
 //     --cosim-isa ISA      the extensions Spike is given; while the core has
-//                          only part of the ISA, narrow it (default rv64imb_zicond_zicsr_zifencei_zicclsm)
+//                          only part of the ISA, narrow it (default rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm)
 //     --cosim-priv MODES   Spike's privilege modes, MU until the core has S
 //     --cosim-log FILE     Spike's own commit log, for a side-by-side
 //     --commit-log FILE    ours, in Spike's --log-commits format
@@ -69,7 +69,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imb_zicond_zicsr_zifencei_zicclsm";
+    std::string cosimIsa = "rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm";
     std::string cosimPriv = "MU";
     std::string cosimLog;
     std::string commitLog;
@@ -189,6 +189,7 @@ private:
     std::ofstream commitLog;
     Bus imem, dmem;
     u64 cycle = 0;
+    u64 steps = 0;              // retired so far, which is what moves mtime
     u64 tohost = 0;
     u64 busTohostCycle = 0;     // when the bus last saw tohost's upper half stored, or 0
     std::string console;
@@ -229,7 +230,11 @@ void Testbench::tick() {
     top->irq_mti = 0;
     top->irq_msi = 0;
     top->irq_sei = 0;
-    top->mtime = cycle / 2;
+    // mtime ticks every 2 steps, as the interpreter's CLINT does (sail's
+    // instructions_per_tick). Counting steps rather than cycles keeps it
+    // still between a step's EXEC and its RVFI record, so the time a CSR
+    // read sees is the one the commit hands Spike.
+    top->mtime = steps / 2;
 
     top->clk = 0;
     top->eval();
@@ -429,6 +434,7 @@ Result Testbench::run(const std::string &path) {
             return finish(r);
         }
         ++result.steps;
+        steps = result.steps;
         c.nextPriv = static_cast<u8>(top->dbg_priv);
         state->nextPc = c.nextPc;
         if (commitLog.is_open()) writeCommitLog(commitLog, c);

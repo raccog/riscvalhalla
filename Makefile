@@ -207,7 +207,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 #   make lint                     verilator --lint-only -Wall over the RTL
 #   make rtl                      obj_dir/rtl/core/sim
 #   make rtl-sim <elf>            one ELF, checked against Spike when it is there
-#   make rtl-tests                RTL_TESTS (rv64ui-p-* to begin with), all of them
+#   make rtl-tests                RTL_TESTS: the -p tests the core runs, and the directed ones
 #   make rtl-selftest             the harness's own check, on a stand-in core
 #
 # Options go through RTL_SIM_ARGS, as SIM_ARGS does for simulate:
@@ -220,7 +220,8 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 # extensions land, until it reaches the hart's full ISA.
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
-RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/regfile.sv rtl/csr.sv rtl/core.sv
+RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/regfile.sv rtl/counters.sv rtl/pmp.sv \
+	rtl/csr.sv rtl/core.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 VLINT_FLAGS := -Wall -Irtl
 VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
@@ -231,7 +232,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64imb_zicond_zicsr_zifencei_zicclsm
+RTL_COSIM_ISA ?= rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm
 RTL_COSIM_PRIV ?= MU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -248,7 +249,8 @@ endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
 RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/randops-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
-	rv64ui-p-* rv64um-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-*))) \
+	rv64ui-p-* rv64um-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
+	rv64mi-p-*))) \
 	$(RTL_DIRECTED)
 RTL_SIM_ARGS ?=
 
@@ -277,7 +279,7 @@ $(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
 # writes: RTL_RAND_SEED picks the program, RTL_RAND_COUNT its length.
 RTL_RAND_SEED ?= 1
 RTL_RAND_COUNT ?= 3000
-RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64im_zba_zbb_zbs_zicond_zicsr_zifencei -mabi=lp64 \
+RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64im_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm -mabi=lp64 \
 	-nostdlib -nostartfiles -Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld
 obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)

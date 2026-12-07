@@ -1,7 +1,8 @@
 // The hart: RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei, with M
-// and U modes, on a multicycle datapath (see the state machine below). Its
+// and U modes and PMP, on a multicycle datapath (see the state machine below). Its
 // parts are rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and
-// rtl/csr.sv, with the shared encodings in rtl/core_pkg.sv.
+// rtl/csr.sv (with rtl/counters.sv and rtl/pmp.sv), with the shared
+// encodings in rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -141,17 +142,18 @@ module core
     output logic [1:0]  dbg_priv
 );
 
-    // Interrupts (milestone 4) and the time CSR (milestone 3) are not here yet.
+    // Supervisor interrupts come with S-mode.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused;
-    assign unused = ^{irq_sei, mtime};
+    assign unused = irq_sei;
     /* verilator lint_on UNUSEDSIGNAL */
 
     // ------------------------------------------------------------------
     // One instruction at a time:
     //
-    //   FETCH       request the instruction at pc
-    //   FETCH_WAIT  wait for it; a bus error is an instruction access fault
+    //   FETCH       request the instruction at pc, unless PMP refuses it
+    //   FETCH_WAIT  wait for it; a bus error, or PMP's refusal, is an
+    //               instruction access fault
     //   EXEC        decode and execute; everything but a load or store
     //               retires (or traps) at the end of this cycle
     //   MEM         request the load or store
@@ -178,6 +180,7 @@ module core
     // The data access, latched in EXEC for MEM and MEM_WAIT.
     logic [63:0] mem_addr;
     logic [63:0] mem_wdata;
+    logic        fetch_denied;  // PMP refused this fetch: FETCH_WAIT faults
 
     decoded_t d;
     decode u_decode (.insn(insn), .d(d));
@@ -204,19 +207,28 @@ module core
         .a(rs1v), .b(rs2v), .done(md_done), .result(md_result)
     );
 
-    // CSR file and privilege.
+    wire [3:0]  mem_size = 4'd1 << d.funct3[1:0];   // a load's or store's width
+
+    // CSR file, privilege and PMP.
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, mtvec_base, mepc;
-    logic        csr_exists, csr_we, tw, wake, trap, mret;
+    logic        csr_exists, csr_denied, csr_we, tw, wake, trap, mret;
+    logic        retire;     // this edge ends a step (see Retirement below)
     logic [63:0] trap_cause, trap_tval;
     logic [1:0]  priv;
+    logic        pmp_i_ok, pmp_d_ok;
+    logic [63:0] pmp_d_tval;
     csr u_csr (
         .clk, .rst,
         .addr(d.csr_addr), .rdata(csr_rdata), .exists(csr_exists),
-        .we(csr_we), .wdata(csr_wdata), .wresult(csr_wresult),
+        .we(csr_we), .wdata(csr_wdata), .wresult(csr_wresult), .denied(csr_denied),
+        .retired(retire && !trap), .mtime,
         .trap, .trap_cause, .trap_tval, .trap_epc(pc),
         .mret,
         .irq_mei, .irq_mti, .irq_msi,
         .priv, .mtvec_base, .mepc_out(mepc), .tw, .wake,
+        .i_addr(pc), .i_ok(pmp_i_ok),
+        .d_addr(rs1v + d.imm), .d_size(mem_size), .d_store(d.kind == K_STORE),
+        .d_ok(pmp_d_ok), .d_tval(pmp_d_tval),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
     );
     assign dbg_priv = priv;
@@ -262,6 +274,7 @@ module core
         endcase
     wire csr_illegal = !csr_exists
                     || priv < d.csr_addr[9:8]                       // too privileged
+                    || csr_denied                                   // a counter mcounteren hides
                     || (csr_writes && d.csr_addr[11:10] == 2'b11);  // read-only
 
     // The exception, if any, this instruction raises in EXEC. Misaligned
@@ -291,6 +304,11 @@ module core
             exc       = 1'b1;
             exc_cause = CAUSE_FETCH_MISALIGNED;
             exc_tval  = target;
+        end else if ((d.kind == K_LOAD || d.kind == K_STORE) && !pmp_d_ok) begin
+            // PMP refuses the access before it reaches the bus.
+            exc       = 1'b1;
+            exc_cause = d.kind == K_LOAD ? CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS;
+            exc_tval  = pmp_d_tval;
         end
     end
 
@@ -307,13 +325,11 @@ module core
             default: load_value = dmem_rsp_rdata;                                     // LD
         endcase
 
-    wire [3:0]  mem_size = 4'd1 << d.funct3[1:0];
     wire [63:0] size_mask = d.funct3[1:0] == 2'd3 ? '1 : (64'd1 << (8 * mem_size)) - 64'd1;
 
     // ------------------------------------------------------------------
     // Retirement: what this cycle's edge commits, if anything
     // ------------------------------------------------------------------
-    logic        retire;
     logic [63:0] next_pc;
     logic        is_mem;
     assign md_start = state == S_EXEC && !exc && d.kind == K_MULDIV;
@@ -331,7 +347,7 @@ module core
 
         case (state)
             S_FETCH_WAIT:
-                if (imem_rsp_valid && imem_rsp_err) begin
+                if (fetch_denied || (imem_rsp_valid && imem_rsp_err)) begin
                     retire     = 1'b1;
                     trap       = 1'b1;
                     trap_cause = CAUSE_FETCH_ACCESS;
@@ -381,7 +397,7 @@ module core
     // ------------------------------------------------------------------
     // Buses
     // ------------------------------------------------------------------
-    assign imem_req_valid = state == S_FETCH;
+    assign imem_req_valid = state == S_FETCH && pmp_i_ok;
     assign imem_req_addr  = pc;
 
     assign dmem_req_valid = state == S_MEM;
@@ -398,11 +414,20 @@ module core
         if (rst) begin
             state <= S_FETCH;
             pc    <= boot_addr;
+            fetch_denied <= 1'b0;
             order <= '0;
         end else begin
             case (state)
-                S_FETCH: if (imem_req_ready) state <= S_FETCH_WAIT;
-                S_FETCH_WAIT: if (imem_rsp_valid) begin
+                // A fetch PMP refuses skips the bus and faults in FETCH_WAIT
+                // (not here, where the last step's RVFI record is still out).
+                S_FETCH: if (!pmp_i_ok || imem_req_ready) begin
+                    fetch_denied <= !pmp_i_ok;
+                    state        <= S_FETCH_WAIT;
+                end
+                S_FETCH_WAIT: if (fetch_denied) begin
+                    fetch_denied <= 1'b0;
+                    state        <= S_FETCH;
+                end else if (imem_rsp_valid) begin
                     insn  <= imem_rsp_rdata;
                     state <= imem_rsp_err ? S_FETCH : S_EXEC;
                 end

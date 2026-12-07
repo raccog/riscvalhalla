@@ -1,7 +1,9 @@
 // The CSR file and privilege state for a hart with M and U modes (no S
-// yet): the machine trap CSRs, the read-only ID CSRs, and the current
-// privilege. It does three things at a clock edge, at most one per step:
-// a CSR instruction's write, a trap's entry, or MRET's return.
+// yet): the machine trap CSRs, the read-only ID CSRs, menvcfg, the trigger
+// stubs, the counters (rtl/counters.sv), PMP (rtl/pmp.sv) and the current
+// privilege. Besides
+// counting, it does three things at a clock edge, at most one per step: a
+// CSR instruction's write, a trap's entry, or MRET's return.
 //
 // Reads are combinational on two ports, one for the CSR instructions and
 // one for the testbench's debug reads. `exists` is low for an address this
@@ -27,6 +29,11 @@ module csr
     input  logic        we,
     input  logic [63:0] wdata,
     output logic [63:0] wresult,    // what a read will return after the write
+    output logic        denied,     // exists, but not to this privilege (mcounteren)
+
+    // Counting: a step retired an instruction; the platform's timer.
+    input  logic        retired,
+    input  logic [63:0] mtime,
 
     // Trap entry, into M-mode (no delegation without S).
     input  logic        trap,
@@ -48,6 +55,16 @@ module csr
     output logic        tw,         // mstatus.TW: WFI is illegal below M
     output logic        wake,       // an enabled interrupt is pending: WFI is over
 
+    // PMP checks (rtl/pmp.sv): a fetch at the current privilege, and a
+    // load or store at the effective one (MPRV).
+    input  logic [63:0] i_addr,
+    output logic        i_ok,
+    input  logic [63:0] d_addr,
+    input  logic [3:0]  d_size,
+    input  logic        d_store,
+    output logic        d_ok,
+    output logic [63:0] d_tval,
+
     input  logic [11:0] dbg_addr,
     output logic [63:0] dbg_data,
     output logic        dbg_exists
@@ -59,6 +76,36 @@ module csr
     logic [1:0]  mstatus_mpp;
     logic [63:0] mtvec, mscratch, mepc, mcause, mtval;
     logic [2:0]  mie;                   // MEIE, MTIE, MSIE, packed
+    logic [63:0] tdata2;
+
+    localparam logic [11:0] CSR_MENVCFG = 12'h30A;
+    localparam logic [11:0] CSR_TSELECT = 12'h7A0;
+    localparam logic [11:0] CSR_TDATA1  = 12'h7A1;
+    localparam logic [11:0] CSR_TDATA2  = 12'h7A2;
+
+    logic [63:0] cnt_rdata, cnt_wresult, cnt_dbg_data;
+    logic        cnt_exists, cnt_dbg_exists;
+    counters u_counters (
+        .clk, .rst,
+        .addr, .rdata(cnt_rdata), .exists(cnt_exists), .denied, .priv,
+        .we(we && !trap && !mret), .wdata, .wresult(cnt_wresult),
+        .retired, .mtime,
+        .dbg_addr, .dbg_data(cnt_dbg_data), .dbg_exists(cnt_dbg_exists)
+    );
+
+    logic [63:0] pmp_rdata, pmp_wresult, pmp_dbg_data;
+    logic        pmp_exists, pmp_dbg_exists;
+    pmp u_pmp (
+        .clk, .rst,
+        .addr, .rdata(pmp_rdata), .exists(pmp_exists),
+        .we(we && !trap && !mret), .wdata, .wresult(pmp_wresult),
+        .dbg_addr, .dbg_data(pmp_dbg_data), .dbg_exists(pmp_dbg_exists),
+        .i_addr, .i_priv(priv), .i_ok,
+        .d_addr, .d_size, .d_store,
+        // MPRV: M-mode loads and stores act at MPP's privilege.
+        .d_priv(priv == PRIV_M && mstatus_mprv ? mstatus_mpp : priv),
+        .d_ok, .d_tval
+    );
 
     localparam logic [63:0] MISA = (64'd2 << 62)   // MXL = 64
                                  | (64'd1 << 20)   // U
@@ -93,12 +140,26 @@ module csr
             CSR_MTVAL:      return {1'b1, mtval};
             CSR_MVENDORID, CSR_MARCHID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR:
                             return {1'b1, 64'd0};
+            // No field of menvcfg exists without S, Zicbo*, Svpbmt or Sstc.
+            CSR_MENVCFG:    return {1'b1, 64'd0};
+            // Sdtrig is not claimed, but riscv-tests' breakpoint test reads
+            // tselect and fails if it traps; tdata1 reads zero (no trigger),
+            // as on the interpreter.
+            CSR_TSELECT, CSR_TDATA1:
+                            return {1'b1, 64'd0};
+            CSR_TDATA2:     return {1'b1, tdata2};
             default:        return {1'b0, 64'd0};
         endcase
     endfunction
 
-    assign {exists, rdata}         = read_csr(addr);
-    assign {dbg_exists, dbg_data}  = read_csr(dbg_addr);
+    logic [64:0] own, own_dbg;
+    assign own     = read_csr(addr);
+    assign own_dbg = read_csr(dbg_addr);
+    assign exists     = own[64] || cnt_exists || pmp_exists;
+    assign rdata      = own[64] ? own[63:0] : pmp_exists ? pmp_rdata : cnt_rdata;
+    assign dbg_exists = own_dbg[64] || cnt_dbg_exists || pmp_dbg_exists;
+    assign dbg_data   = own_dbg[64] ? own_dbg[63:0]
+                      : pmp_dbg_exists ? pmp_dbg_data : cnt_dbg_data;
 
     // What each register holds after writing `wdata`, as a read returns it.
     always_comb begin
@@ -108,9 +169,10 @@ module csr
             CSR_MIE:     wresult = wdata & 64'h888;
             CSR_MTVEC:   wresult = wdata & ~64'd2;     // MODE 0 or 1; bit 1 is reserved
             CSR_MEPC:    wresult = wdata & ~64'd3;
-            CSR_MSCRATCH, CSR_MCAUSE, CSR_MTVAL:
+            CSR_MSCRATCH, CSR_MCAUSE, CSR_MTVAL, CSR_TDATA2:
                          wresult = wdata;
-            default:     wresult = rdata;              // read-only: misa, mip, the IDs
+            default:     wresult = own[64] ? rdata                  // read-only
+                                 : pmp_exists ? pmp_wresult : cnt_wresult;
         endcase
     end
 
@@ -128,6 +190,7 @@ module csr
             mepc         <= '0;
             mcause       <= '0;
             mtval        <= '0;
+            tdata2       <= '0;
         end else if (trap) begin
             mepc         <= trap_epc;
             mcause       <= trap_cause;
@@ -158,6 +221,7 @@ module csr
                 CSR_MEPC:     mepc     <= wdata & ~64'd1;
                 CSR_MCAUSE:   mcause   <= wdata;
                 CSR_MTVAL:    mtval    <= wdata;
+                CSR_TDATA2:   tdata2   <= wdata;
                 default: ;
             endcase
         end

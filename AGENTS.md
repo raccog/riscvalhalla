@@ -928,16 +928,17 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 ## RTL
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
-is RV64I, M, B (Zba, Zbb, Zbs), Zicond, Zicsr and Zifencei with M and U
-modes on a multicycle datapath (FETCH, FETCH_WAIT, EXEC, MEM, MEM_WAIT,
+is RV64I, M, B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei, Zicntr and
+Zihpm with M and U modes and PMP on a multicycle datapath (FETCH, FETCH_WAIT, EXEC, MEM, MEM_WAIT,
 MULDIV, plus WFI), one instruction at a time, CPI about 3 outside M.
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/alu.sv` (RV64I, Zba,
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/regfile.sv`
-and `rtl/csr.sv` (the M-mode trap CSRs, misa, the ID CSRs, mie/mip and the
-privilege). The build order planned from here: the rest of Zicsr and
-M-mode privilege (counters, mcounteren, menvcfg), interrupts, C, A, S with
-Sv39 and PMP, F/D, the small RVA23 extensions, then pipelining, H and V.
+and `rtl/csr.sv` (the M-mode trap CSRs, misa, the ID CSRs, mie/mip,
+menvcfg, the trigger stubs and the privilege), which holds
+`rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their events,
+mcounteren, mcountinhibit, and the user counters) and `rtl/pmp.sv`. The
+build order planned from here: interrupts, C, A, S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
 
 Choices in the core worth knowing:
 
@@ -953,6 +954,30 @@ Choices in the core worth knowing:
   share a bit, as Spike and the interpreter wait; nothing drives an
   interrupt line yet, so such a WFI never ends. TW makes it illegal in U.
 - The ID CSRs read zero; the checker copies their reads from the core.
+- Counters: mcycle counts every cycle and minstret every retired
+  instruction (not a trap), each unless mcountinhibit says not; a CSR
+  write to a counter replaces that cycle's increment, and a write to
+  mcountinhibit governs the instruction making it. mhpmevent3-31 keep a
+  32-bit event (1 counts cycles, 2 instructions, the rest nothing; the
+  checker tolerates Spike's other bits). cycle, time, instret and
+  hpmcounterN are illegal below M unless mcounteren's bit allows them;
+  time is the `mtime` port, which the testbench drives as steps / 2.
+  Lockstep skips the cycle and hpm counters but compares minstret exactly.
+- menvcfg reads zero (no field exists without S, Zicbo*, Svpbmt or Sstc),
+  tselect and tdata1 read zero and tdata2 is plain storage, as on the
+  interpreter, because riscv-tests' breakpoint test reads them.
+- PMP (`rtl/pmp.sv`) follows the interpreter's rules (see "PMP" under
+  Architecture): 16 entries at a 4-byte grain, reset clears A and L, cfg
+  bits 6:5 read zero and R=0 W=1 becomes no permission, locks freeze an
+  entry and the address below a locked TOR, and the lowest entry touching
+  an access decides and must cover it all, M passing unmatched and
+  unlocked. The checks are combinational. A fetch checks its grain in
+  FETCH and, if refused, skips the bus and faults in FETCH_WAIT (a fault
+  taken in FETCH would commit while the last step's RVFI record is still
+  out). A load or store is checked in EXEC with MPRV applied, before it
+  reaches the bus; one that crosses a 4 KiB page is checked as two pieces
+  with the failing piece's address in mtval, as Spike does, though unlike
+  Spike a store writes nothing unless both pieces pass.
 - `rtl/muldiv.sv` is one shift-add/restoring loop, a bit per cycle, so
   every M instruction takes 65 cycles in MULDIV whatever its operands:
   multiplication is constant-time as Zkt requires (keep it so if it is
@@ -968,14 +993,18 @@ compares every register after every step, so the program checks nothing
 itself. `RTL_TESTS` runs the seed `RTL_RAND_SEED` (default 1); try other
 seeds after changing the ALU or the multiplier.
 
-`tests/rtl/traps.S` is a directed test of what rv64ui does not reach:
-every exception RV64I raises (illegal encodings, ECALL from M and U,
-EBREAK, misaligned jumps, all three access faults), CSR privilege and
-read-only rules, WARL legalization, U-mode and misaligned data. It only
-has to reach its end: lockstep with Spike does the checking. `RTL_TESTS`
-is the riscv-tests rv64ui, rv64um, rv64uzba, rv64uzbb, rv64uzbs and
-rv64uzicond `-p` tests, traps.elf and one random program, and all of them
-pass against Spike, also under `--mem-latency 4 --mem-stall 60`.
+`tests/rtl/traps.S` is a directed test of what the riscv-tests do not
+reach: every exception the core raises (illegal encodings, ECALL from M
+and U, EBREAK, misaligned jumps, access faults), CSR privilege and
+read-only rules, WARL legalization, U-mode, misaligned data, the
+counters under mcounteren and mcountinhibit, and PMP (each mode, a
+partial match, a page-crossing load, a refused fetch, MPRV and locks).
+It only has to reach its end: lockstep with Spike does the checking.
+`RTL_TESTS` is the riscv-tests rv64ui, rv64um, rv64uzba, rv64uzbb,
+rv64uzbs, rv64uzicond and rv64mi `-p` tests (the rv64mi ones come from
+`make riscv-tests`), traps.elf and one random program, and all of them
+pass against Spike, also under `--mem-latency 2 --mem-stall 25` and
+`--mem-stall 40`.
 
 The top of `rtl/core.sv` is the contract the testbench holds the core to:
 two valid/ready buses (fetch; data with right-aligned data and a byte
@@ -1005,7 +1034,7 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imb_zicond_zicsr_zifencei_zicclsm`) as each extension lands, and
+(now `rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm`) as each extension lands, and
 `RTL_COSIM_PRIV` (now `MU`, Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument) to `MSU` with S-mode. `Cosim::start` already
 drops from Spike every CSR the core's debug port says it lacks. Without
