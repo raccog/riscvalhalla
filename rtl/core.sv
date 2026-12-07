@@ -1,6 +1,7 @@
-// The hart. This file is the core's port list and nothing else yet: every
-// output is tied off, so the testbench builds, lints and runs (it times out,
-// since nothing retires). Fill it in from milestone 1 on.
+// The hart: RV64I, Zicsr and Zifencei, with M and U modes, on a multicycle
+// datapath (see the state machine below). Its parts are rtl/decode.sv,
+// rtl/alu.sv, rtl/regfile.sv and rtl/csr.sv, with the shared encodings in
+// rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -75,7 +76,9 @@
 //
 // Lint with `make lint`; run with `make rtl-sim <elf>` or `make rtl-tests`.
 
-module core (
+module core
+    import core_pkg::*;
+(
     input  logic        clk,
     input  logic        rst,
     input  logic [63:0] boot_addr,
@@ -138,49 +141,292 @@ module core (
     output logic [1:0]  dbg_priv
 );
 
-    // Nothing here yet. Remove these lint waivers as the inputs get used.
+    // Interrupts (milestone 4) and the time CSR (milestone 3) are not here yet.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused;
-    assign unused = ^{clk, rst, boot_addr, imem_req_ready, imem_rsp_valid, imem_rsp_rdata,
-                      imem_rsp_err, dmem_req_ready, dmem_rsp_valid, dmem_rsp_rdata,
-                      dmem_rsp_err, irq_mei, irq_mti, irq_msi, irq_sei, mtime,
-                      dbg_x_addr, dbg_csr_addr};
+    assign unused = ^{irq_sei, mtime};
     /* verilator lint_on UNUSEDSIGNAL */
 
-    assign imem_req_valid = 1'b0;
-    assign imem_req_addr  = '0;
+    // ------------------------------------------------------------------
+    // One instruction at a time:
+    //
+    //   FETCH       request the instruction at pc
+    //   FETCH_WAIT  wait for it; a bus error is an instruction access fault
+    //   EXEC        decode and execute; everything but a load or store
+    //               retires (or traps) at the end of this cycle
+    //   MEM         request the load or store
+    //   MEM_WAIT    wait for it; it retires (or faults) when the response comes
+    //   WFI         after a WFI retires, wait for an enabled interrupt before
+    //               fetching on, as Spike and the interpreter do (nothing
+    //               raises one yet, so a WFI with none pending waits forever)
+    //
+    // A step retires at one clock edge, where the register file, CSRs, pc
+    // and the RVFI registers are all written together, so rvfi_valid is
+    // high in the cycle after (the next FETCH) with the state already
+    // committed, as the testbench's contract asks.
+    // ------------------------------------------------------------------
+    typedef enum logic [2:0] { S_FETCH, S_FETCH_WAIT, S_EXEC, S_MEM, S_MEM_WAIT, S_WFI } state_t;
+    state_t state;
 
-    assign dmem_req_valid = 1'b0;
-    assign dmem_req_addr  = '0;
-    assign dmem_req_size  = '0;
-    assign dmem_req_we    = 1'b0;
-    assign dmem_req_wdata = '0;
+    logic [63:0] pc;
+    logic [31:0] insn;
+    logic [63:0] order;
+    // The data access, latched in EXEC for MEM and MEM_WAIT.
+    logic [63:0] mem_addr;
+    logic [63:0] mem_wdata;
 
-    assign rvfi_valid     = 1'b0;
-    assign rvfi_order     = '0;
-    assign rvfi_insn      = '0;
-    assign rvfi_trap      = 1'b0;
-    assign rvfi_intr      = 1'b0;
-    assign rvfi_cause     = '0;
-    assign rvfi_tval      = '0;
-    assign rvfi_mode      = 2'd3;
-    assign rvfi_pc_rdata  = '0;
-    assign rvfi_pc_wdata  = '0;
-    assign rvfi_rd_addr   = '0;
-    assign rvfi_rd_wdata  = '0;
-    assign rvfi_mem_addr  = '0;
-    assign rvfi_mem_size  = '0;
-    assign rvfi_mem_load  = 1'b0;
-    assign rvfi_mem_store = 1'b0;
-    assign rvfi_mem_rdata = '0;
-    assign rvfi_mem_wdata = '0;
-    assign rvfi_csr_we    = 1'b0;
-    assign rvfi_csr_addr  = '0;
-    assign rvfi_csr_wdata = '0;
+    decoded_t d;
+    decode u_decode (.insn(insn), .d(d));
 
-    assign dbg_x_data     = '0;
-    assign dbg_csr_data   = '0;
-    assign dbg_csr_exists = 1'b0;
-    assign dbg_priv       = 2'd3;
+    logic [63:0] rs1v, rs2v;
+    logic        rf_we;
+    logic [63:0] rf_wdata;
+    regfile u_regfile (
+        .clk, .rs1(d.rs1), .rs2(d.rs2), .rs1_data(rs1v), .rs2_data(rs2v),
+        .we(rf_we), .rd(d.rd), .rd_data(rf_wdata),
+        .dbg_addr(dbg_x_addr), .dbg_data(dbg_x_data)
+    );
+
+    logic [63:0] alu_y;
+    alu u_alu (.op(d.alu_op), .word(d.word), .a(rs1v), .b(d.use_imm ? d.imm : rs2v), .y(alu_y));
+
+    // CSR file and privilege.
+    logic [63:0] csr_rdata, csr_wdata, csr_wresult, mtvec_base, mepc;
+    logic        csr_exists, csr_we, tw, wake, trap, mret;
+    logic [63:0] trap_cause, trap_tval;
+    logic [1:0]  priv;
+    csr u_csr (
+        .clk, .rst,
+        .addr(d.csr_addr), .rdata(csr_rdata), .exists(csr_exists),
+        .we(csr_we), .wdata(csr_wdata), .wresult(csr_wresult),
+        .trap, .trap_cause, .trap_tval, .trap_epc(pc),
+        .mret,
+        .irq_mei, .irq_mti, .irq_msi,
+        .priv, .mtvec_base, .mepc_out(mepc), .tw, .wake,
+        .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
+    );
+    assign dbg_priv = priv;
+
+    // ------------------------------------------------------------------
+    // Execute (combinational, from insn and the registers)
+    // ------------------------------------------------------------------
+    wire [63:0] pc_plus4 = pc + 64'd4;
+
+    logic taken;
+    always_comb
+        case (d.funct3)
+            3'b000:  taken = rs1v == rs2v;                      // BEQ
+            3'b001:  taken = rs1v != rs2v;                      // BNE
+            3'b100:  taken = $signed(rs1v) < $signed(rs2v);     // BLT
+            3'b101:  taken = $signed(rs1v) >= $signed(rs2v);    // BGE
+            3'b110:  taken = rs1v < rs2v;                       // BLTU
+            default: taken = rs1v >= rs2v;                      // BGEU
+        endcase
+
+    logic [63:0] target;    // where a jump or taken branch goes
+    logic        jumps;
+    always_comb begin
+        target = pc + d.imm;
+        jumps  = 1'b0;
+        case (d.kind)
+            K_JAL:    jumps = 1'b1;
+            K_JALR:   begin jumps = 1'b1; target = (rs1v + d.imm) & ~64'd1; end
+            K_BRANCH: jumps = taken;
+            default: ;
+        endcase
+    end
+
+    // CSR instructions. CSRRS/CSRRC with rs1 = x0 (or a zero immediate)
+    // only read, so they may touch a read-only CSR; CSRRW always writes.
+    wire [63:0] csr_operand = d.csr_imm ? {59'b0, d.rs1} : rs1v;
+    wire        csr_writes  = d.csr_op == CSR_RW || d.rs1 != 5'd0;
+    always_comb
+        case (d.csr_op)
+            CSR_RW:  csr_wdata = csr_operand;
+            CSR_RS:  csr_wdata = csr_rdata | csr_operand;
+            default: csr_wdata = csr_rdata & ~csr_operand;
+        endcase
+    wire csr_illegal = !csr_exists
+                    || priv < d.csr_addr[9:8]                       // too privileged
+                    || (csr_writes && d.csr_addr[11:10] == 2'b11);  // read-only
+
+    // The exception, if any, this instruction raises in EXEC. Misaligned
+    // loads and stores are not exceptions here: Zicclsm, and the bus takes
+    // them.
+    logic        exc;
+    logic [63:0] exc_cause, exc_tval;
+    always_comb begin
+        exc       = 1'b0;
+        exc_cause = CAUSE_ILLEGAL;
+        exc_tval  = {32'b0, insn};
+        if (!d.legal
+            || (d.kind == K_CSR && csr_illegal)
+            || (d.kind == K_MRET && priv != PRIV_M)
+            || (d.kind == K_WFI && priv != PRIV_M && tw)) begin
+            exc = 1'b1;
+        end else if (d.kind == K_ECALL) begin
+            exc       = 1'b1;
+            exc_cause = priv == PRIV_M ? CAUSE_ECALL_M : CAUSE_ECALL_U;
+            exc_tval  = '0;
+        end else if (d.kind == K_EBREAK) begin
+            exc       = 1'b1;
+            exc_cause = CAUSE_BREAKPOINT;
+            exc_tval  = pc;
+        end else if (jumps && target[1]) begin
+            // IALIGN is 32: the jump itself traps, and rd is left alone.
+            exc       = 1'b1;
+            exc_cause = CAUSE_FETCH_MISALIGNED;
+            exc_tval  = target;
+        end
+    end
+
+    // Loads: the bus returns the bytes right-aligned and unextended.
+    logic [63:0] load_value;
+    always_comb
+        case (d.funct3)
+            3'b000:  load_value = {{56{dmem_rsp_rdata[7]}},  dmem_rsp_rdata[7:0]};    // LB
+            3'b001:  load_value = {{48{dmem_rsp_rdata[15]}}, dmem_rsp_rdata[15:0]};   // LH
+            3'b010:  load_value = {{32{dmem_rsp_rdata[31]}}, dmem_rsp_rdata[31:0]};   // LW
+            3'b100:  load_value = {56'b0, dmem_rsp_rdata[7:0]};                       // LBU
+            3'b101:  load_value = {48'b0, dmem_rsp_rdata[15:0]};                      // LHU
+            3'b110:  load_value = {32'b0, dmem_rsp_rdata[31:0]};                      // LWU
+            default: load_value = dmem_rsp_rdata;                                     // LD
+        endcase
+
+    wire [3:0]  mem_size = 4'd1 << d.funct3[1:0];
+    wire [63:0] size_mask = d.funct3[1:0] == 2'd3 ? '1 : (64'd1 << (8 * mem_size)) - 64'd1;
+
+    // ------------------------------------------------------------------
+    // Retirement: what this cycle's edge commits, if anything
+    // ------------------------------------------------------------------
+    logic        retire;
+    logic [63:0] next_pc;
+    logic        is_mem;
+    always_comb begin
+        retire     = 1'b0;
+        trap       = 1'b0;
+        trap_cause = exc_cause;
+        trap_tval  = exc_tval;
+        mret       = 1'b0;
+        csr_we     = 1'b0;
+        rf_we      = 1'b0;
+        rf_wdata   = alu_y;
+        next_pc    = pc_plus4;
+        is_mem     = d.kind == K_LOAD || d.kind == K_STORE;
+
+        case (state)
+            S_FETCH_WAIT:
+                if (imem_rsp_valid && imem_rsp_err) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = CAUSE_FETCH_ACCESS;
+                    trap_tval  = pc;
+                end
+            S_EXEC:
+                if (exc) begin
+                    retire = 1'b1;
+                    trap   = 1'b1;
+                end else if (!is_mem) begin
+                    retire = 1'b1;
+                    if (jumps) next_pc = target;
+                    case (d.kind)
+                        K_ALU:   rf_we = 1'b1;
+                        K_LUI:   begin rf_we = 1'b1; rf_wdata = d.imm; end
+                        K_AUIPC: begin rf_we = 1'b1; rf_wdata = pc + d.imm; end
+                        K_JAL, K_JALR:
+                                 begin rf_we = 1'b1; rf_wdata = pc_plus4; end
+                        K_CSR:   begin rf_we = 1'b1; rf_wdata = csr_rdata; csr_we = csr_writes; end
+                        K_MRET:  begin mret = 1'b1; next_pc = mepc; end
+                        default: ;  // BRANCH, FENCE, WFI (which waits in S_WFI)
+                    endcase
+                end
+            S_MEM_WAIT:
+                if (dmem_rsp_valid) begin
+                    retire = 1'b1;
+                    if (dmem_rsp_err) begin
+                        trap       = 1'b1;
+                        trap_cause = d.kind == K_LOAD ? CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS;
+                        trap_tval  = mem_addr;
+                    end else if (d.kind == K_LOAD) begin
+                        rf_we    = 1'b1;
+                        rf_wdata = load_value;
+                    end
+                end
+            default: ;
+        endcase
+        if (trap) next_pc = mtvec_base;
+    end
+
+    // ------------------------------------------------------------------
+    // Buses
+    // ------------------------------------------------------------------
+    assign imem_req_valid = state == S_FETCH;
+    assign imem_req_addr  = pc;
+
+    assign dmem_req_valid = state == S_MEM;
+    assign dmem_req_addr  = mem_addr;
+    assign dmem_req_size  = mem_size;
+    assign dmem_req_we    = d.kind == K_STORE;
+    assign dmem_req_wdata = mem_wdata;
+
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        rvfi_valid <= 1'b0;
+        if (rst) begin
+            state <= S_FETCH;
+            pc    <= boot_addr;
+            order <= '0;
+        end else begin
+            case (state)
+                S_FETCH: if (imem_req_ready) state <= S_FETCH_WAIT;
+                S_FETCH_WAIT: if (imem_rsp_valid) begin
+                    insn  <= imem_rsp_rdata;
+                    state <= imem_rsp_err ? S_FETCH : S_EXEC;
+                end
+                S_EXEC: if (!exc && is_mem) begin
+                    mem_addr  <= rs1v + d.imm;
+                    mem_wdata <= rs2v & size_mask;
+                    state     <= S_MEM;
+                end else if (!exc && d.kind == K_WFI && !wake) begin
+                    state <= S_WFI;
+                end else begin
+                    state <= S_FETCH;
+                end
+                S_WFI: if (wake) state <= S_FETCH;
+                S_MEM: if (dmem_req_ready) state <= S_MEM_WAIT;
+                S_MEM_WAIT: if (dmem_rsp_valid) state <= S_FETCH;
+                default: state <= S_FETCH;
+            endcase
+
+            if (retire) begin
+                pc    <= next_pc;
+                order <= order + 64'd1;
+
+                rvfi_valid     <= 1'b1;
+                rvfi_order     <= order;
+                rvfi_insn      <= state == S_FETCH_WAIT ? 32'd0 : insn;
+                rvfi_trap      <= trap;
+                rvfi_intr      <= 1'b0;
+                rvfi_cause     <= trap ? trap_cause : '0;
+                rvfi_tval      <= trap ? trap_tval : '0;
+                rvfi_mode      <= priv;
+                rvfi_pc_rdata  <= pc;
+                rvfi_pc_wdata  <= next_pc;
+                rvfi_rd_addr   <= rf_we ? d.rd : '0;
+                rvfi_rd_wdata  <= rf_we && d.rd != 5'd0 ? rf_wdata : '0;
+                rvfi_mem_addr  <= state == S_MEM_WAIT ? mem_addr : '0;
+                rvfi_mem_size  <= state == S_MEM_WAIT ? mem_size : '0;
+                rvfi_mem_load  <= state == S_MEM_WAIT && !trap && d.kind == K_LOAD;
+                rvfi_mem_store <= state == S_MEM_WAIT && !trap && d.kind == K_STORE;
+                rvfi_mem_rdata <= state == S_MEM_WAIT ? dmem_rsp_rdata & size_mask : '0;
+                rvfi_mem_wdata <= state == S_MEM_WAIT ? mem_wdata : '0;
+                rvfi_csr_we    <= csr_we;
+                rvfi_csr_addr  <= d.csr_addr;
+                rvfi_csr_wdata <= csr_wresult;
+            end
+        end
+    end
 
 endmodule

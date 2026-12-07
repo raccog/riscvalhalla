@@ -20,7 +20,10 @@ public:
         bool store, ok;
     };
 
-    SpikeRef(const std::string &isa, const std::string &logPath, unsigned cacheBlock);
+    // `priv` is Spike's privilege-mode string: "MSU" for the hart, "MU" or
+    // "M" for an RTL core that has not reached S-mode yet.
+    SpikeRef(const std::string &isa, const std::string &logPath, unsigned cacheBlock,
+             const std::string &priv = "MSU");
     ~SpikeRef();
 
     void addRam(uint64_t base, uint64_t len);

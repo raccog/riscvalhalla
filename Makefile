@@ -220,7 +220,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 # extensions land, until it reaches the hart's full ISA.
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
-RTL_SRC := rtl/core.sv
+RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/regfile.sv rtl/csr.sv rtl/core.sv
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 VLINT_FLAGS := -Wall -Irtl
 VERILATE_FLAGS := --cc --build -j 0 -Wall -Irtl --prefix Vcore --trace-fst -O3
@@ -231,13 +231,14 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64i_zicsr
+RTL_COSIM_ISA ?= rv64i_zicsr_zifencei_zicclsm
+RTL_COSIM_PRIV ?= MU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
 RTL_LIB_OBJS := $(COSIM_OBJS)
 RTL_FLAGS := $(COSIM_FLAGS)
 RTL_LIBS := $(COSIM_LIBS)
-RTL_COSIM := --cosim --cosim-isa $(RTL_COSIM_ISA)
+RTL_COSIM := --cosim --cosim-isa $(RTL_COSIM_ISA) --cosim-priv $(RTL_COSIM_PRIV)
 else
 RTL_LIB_OBJS := $(LIB_OBJS)
 RTL_FLAGS := $(RECORD_FLAGS)
@@ -245,7 +246,7 @@ RTL_LIBS :=
 RTL_COSIM :=
 endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
-RTL_TESTS ?= $(filter-out %.dump,$(wildcard riscv-tests/isa/rv64ui-p-*))
+RTL_TESTS ?= $(filter-out %.dump,$(wildcard riscv-tests/isa/rv64ui-p-*)) obj_dir/rtl/traps.elf
 RTL_SIM_ARGS ?=
 
 # One testbench per model: core is the real one; smoke and smoke-bug are
@@ -268,9 +269,11 @@ $(eval $(call rtl_model,smoke,smoke_core,rtl/tb/smoke_core.sv,))
 $(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
 -include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d
 
-obj_dir/rtl/smoke.elf: tests/rtl/smoke.S riscv-tests/env/p/link.ld
+# Directed tests of the RTL (tests/rtl), bare-metal and reporting through
+# tohost as a riscv-test does.
+obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)
-	$(RISCV_PREFIX)gcc -march=rv64i -mabi=lp64 -nostdlib -nostartfiles \
+	$(RISCV_PREFIX)gcc -march=rv64i_zicsr_zifencei -mabi=lp64 -nostdlib -nostartfiles \
 		-Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld -o $@ $<
 
 .PHONY: rtl rtl-sim rtl-tests rtl-selftest
@@ -279,7 +282,7 @@ rtl: obj_dir/rtl/core/sim
 rtl-sim: obj_dir/rtl/core/sim
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
 
-rtl-tests: obj_dir/rtl/core/sim riscv-tests
+rtl-tests: obj_dir/rtl/core/sim riscv-tests obj_dir/rtl/traps.elf
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_TESTS)
 
 # The stand-in core runs the smoke test, then again over a slow, stalling

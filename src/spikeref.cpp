@@ -26,6 +26,7 @@ std::string hex(uint64_t value) {
 struct SpikeRef::Impl : simif_t {
     cfg_t cfg;
     std::string isa;
+    std::string priv;
     std::map<size_t, processor_t *> harts;
     std::unique_ptr<processor_t> proc;
     FILE *log = nullptr;
@@ -93,12 +94,14 @@ struct SpikeRef::Impl : simif_t {
     const char *get_symbol(uint64_t) override { return nullptr; }
 };
 
-SpikeRef::SpikeRef(const std::string &isa, const std::string &logPath, unsigned cacheBlock)
+SpikeRef::SpikeRef(const std::string &isa, const std::string &logPath, unsigned cacheBlock,
+                   const std::string &priv)
     : impl(std::make_unique<Impl>()) {
     Impl &m = *impl;
     m.isa = isa;
+    m.priv = priv;
     m.cfg.isa = m.isa.c_str();
-    m.cfg.priv = "MSU";
+    m.cfg.priv = m.priv.c_str();
     m.cfg.pmpregions = 16;
     m.cfg.pmpgranularity = 4;
     m.cfg.cache_blocksz = cacheBlock;

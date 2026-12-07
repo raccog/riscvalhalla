@@ -208,7 +208,8 @@ struct Cosim::Impl {
     u64 count = 0;
     u64 resyncs = 0;
 
-    Impl(const std::string &isa, const std::string &log) : ref(isa, log, CACHE_BLOCK_SIZE) {}
+    Impl(const std::string &isa, const std::string &log, const std::string &priv)
+        : ref(isa, log, CACHE_BLOCK_SIZE, priv) {}
 
     // The reference's account of a step, in the commit log's format.
     std::string refLine(const Commit &c, unsigned priv) const {
@@ -225,8 +226,8 @@ struct Cosim::Impl {
     }
 };
 
-Cosim::Cosim(const std::string &isa, const std::string &log)
-    : impl(std::make_unique<Impl>(isa, log)) {}
+Cosim::Cosim(const std::string &isa, const std::string &log, const std::string &priv)
+    : impl(std::make_unique<Impl>(isa, log, priv)) {}
 
 Cosim::~Cosim() = default;
 

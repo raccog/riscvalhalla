@@ -9,7 +9,8 @@
 //     --max-cycles N       budget per ELF before a timeout (default 2000000)
 //     --cosim              check every step against Spike (needs make with Spike)
 //     --cosim-isa ISA      the extensions Spike is given; while the core has
-//                          only part of the ISA, narrow it (default rv64i_zicsr)
+//                          only part of the ISA, narrow it (default rv64i_zicsr_zifencei_zicclsm)
+//     --cosim-priv MODES   Spike's privilege modes, MU until the core has S
 //     --cosim-log FILE     Spike's own commit log, for a side-by-side
 //     --commit-log FILE    ours, in Spike's --log-commits format
 //     --wave FILE.fst      a waveform (one ELF at a time)
@@ -68,7 +69,8 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64i_zicsr";
+    std::string cosimIsa = "rv64i_zicsr_zifencei_zicclsm";
+    std::string cosimPriv = "MU";
     std::string cosimLog;
     std::string commitLog;
     std::string wave;
@@ -385,7 +387,7 @@ Result Testbench::run(const std::string &path) {
     }
 #ifdef RVH_COSIM
     if (opt.cosim) {
-        cosim = std::make_unique<Cosim>(opt.cosimIsa, opt.cosimLog);
+        cosim = std::make_unique<Cosim>(opt.cosimIsa, opt.cosimLog, opt.cosimPriv);
         cosim->addHartMemory(memory);
         const std::string differs = cosim->start(*state);
         if (opt.verbose && !differs.empty()) std::cout << "how Spike differs from the core at reset:\n" << differs;
@@ -451,7 +453,8 @@ Result Testbench::run(const std::string &path) {
 
 [[noreturn]] void usage(const char *msg = nullptr) {
     if (msg) std::cerr << "sim: " << msg << "\n";
-    std::cerr << "usage: sim [--max-cycles N] [--cosim] [--cosim-isa ISA] [--cosim-log FILE]\n"
+    std::cerr << "usage: sim [--max-cycles N] [--cosim] [--cosim-isa ISA] [--cosim-priv MODES]\n"
+                 "           [--cosim-log FILE]\n"
                  "           [--commit-log FILE] [--wave FILE.fst] [--mem-latency N]\n"
                  "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [-v] <elf>...\n";
     std::exit(2);
@@ -469,6 +472,7 @@ Options parse(int argc, char **argv) {
         else if (a == "--cosim") o.cosim = true;
         else if (a == "--cosim-isa") o.cosimIsa = value();
         else if (a == "--cosim-log") o.cosimLog = value();
+        else if (a == "--cosim-priv") o.cosimPriv = value();
         else if (a == "--commit-log") o.commitLog = value();
         else if (a == "--wave") o.wave = value();
         else if (a == "--mem-latency") o.memLatency = std::stoul(value());

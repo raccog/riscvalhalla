@@ -41,8 +41,10 @@ constexpr const char *COSIM_DEFAULT_ISA =
 class Cosim {
 public:
     // `log`, if given, gets Spike's own commit log, for a side-by-side.
+    // `priv` is the privilege modes Spike has: the hart's "MSU", or fewer for
+    // an RTL core that has not reached S-mode yet.
     explicit Cosim(const std::string &isa = COSIM_DEFAULT_ISA,
-                   const std::string &log = "");
+                   const std::string &log = "", const std::string &priv = "MSU");
     ~Cosim();
 
     // Makes [paddr, paddr + len) RAM in the reference and fills it. Anything
