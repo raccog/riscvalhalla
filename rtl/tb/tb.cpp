@@ -1,5 +1,6 @@
-// The Verilator testbench for the RTL hart (rtl/core.sv, or the self-test's
-// rtl/tb/smoke_core.sv; both are built as the model Vcore). It loads an ELF
+// The Verilator testbench for the RTL hart and its devices (rtl/soc.sv,
+// around rtl/core.sv or the self-test's rtl/tb/smoke_core.sv; each is built
+// as the model Vcore). It loads an ELF
 // into the interpreter's Memory, serves the core's two buses from it, and
 // turns each RVFI record into the same Commit the interpreter makes, so the
 // existing checker (Cosim, against Spike) and commit log work unchanged. The
@@ -36,13 +37,14 @@
 // judged when a retired store reaches tohost's upper half, which the
 // environment writes last. Exit status 0 when every ELF passed, 1 otherwise.
 //
-// The devices are the interpreter's own, at the platform's addresses: a
-// CLINT, a PLIC and a 16550 UART on PLIC source 10, whose output goes to the
-// console. They sit on the data bus beside RAM, and the interrupt lines they
-// raise drive irq_*, as they drive mip in the interpreter. They tick, and
-// mtime moves, only when a step retires, as they would between the
-// interpreter's steps; the core reports in rvfi_irq which lines each step
-// sampled, and Spike is handed those and every device access the step made.
+// The devices are the SoC's own (rtl/clint.sv, rtl/plic.sv, rtl/uart.sv), at
+// the platform's addresses; the UART's output goes to the console. mtime
+// moves once every two steps (counting the cycles a WFI waits as steps), as
+// the interpreter's CLINT counts, so it stands still between a step's
+// interrupt decision and its retirement. The core reports in rvfi_irq which
+// lines each step sampled, and Spike is handed those, the time, and every
+// device access the step made (from the SoC's io_* record, and the test
+// finisher's, which is still the interpreter's).
 
 #include "Vcore.h"
 #include "verilated.h"
@@ -272,16 +274,17 @@ private:
 
     std::unique_ptr<Vcore> top;
     std::unique_ptr<VerilatedFstC> wave;
-    // A hart that never runs: the devices drive its mip and count time by its
-    // stepCount, and its memory is the one both buses read.
+    // A hart that never runs, for its memory: the one both buses read.
     Hart shadow;
     Memory &memory = shadow.memory;
-    std::shared_ptr<Clint> clint = std::make_shared<Clint>();
-    std::shared_ptr<Plic> plic = std::make_shared<Plic>();
-    std::shared_ptr<Uart16550> uart = std::make_shared<Uart16550>();
     std::shared_ptr<TestFinisher> finisher = std::make_shared<TestFinisher>();
     std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
     u64 idle = 0;                   // cycles a WFI has waited, which count as steps
+    u64 ticks = 0;                  // mtime_tick pulses given
+    bool tickNow = false;           // mtime_tick for the coming cycle
+    u64 mtimeNow = 0;               // mtime in the cycle before the edge
+    bool boot = false;
+    std::optional<u8> rxByte;       // keyboard input waiting for room in the UART
     std::unique_ptr<RtlState> state;
 #ifdef RVH_COSIM
     std::unique_ptr<Cosim> cosim;
@@ -295,6 +298,7 @@ private:
 
     void tick();
     void serveRequests();
+    void transmit(u8 ch);
     bool stall() { return opt.memStall && std::uniform_int_distribution<unsigned>(0, 99)(rng) < opt.memStall; }
     Commit commitFromRvfi();
     u64 storePaddr = 0;             // where the last RVFI record's store went
@@ -326,20 +330,45 @@ void Testbench::tick() {
         top->dmem_rsp_err = dmem.queue.front().err;
         dmem.queue.pop_front();
     }
-    const u64 mip = shadow.csrs.regs[MIP];
-    top->irq_mei = (mip & MIP_MEIP) != 0;
-    top->irq_mti = (mip & MIP_MTIP) != 0;
-    top->irq_msi = (mip & MIP_MSIP) != 0;
-    top->irq_sei = shadow.csrs.seipLine;
     // mtime ticks every 2 steps, as the interpreter's CLINT does in the
     // front ends (sail's instructions_per_tick). Counting steps rather than
     // cycles keeps it still between a step's interrupt decision and its RVFI
     // record, so the time a CSR read sees is the one the commit hands Spike.
-    top->mtime = clint->mtime();
+    top->mtime_tick = tickNow;
+    // The console takes a byte every cycle; keyboard input waits for room,
+    // and is polled only every so often, off the per-cycle path.
+    top->uart_tx_ready = !rst;
+    top->uart_tx_busy = 0;
+    top->uart_rx_valid = 0;
+    if (boot && !rst && cycle % 1024 == 0 && !rxByte) rxByte = readStdinByte();
+    if (rxByte && !top->uart_rx_full && !rst) {
+        top->uart_rx_valid = 1;
+        top->uart_rx_data = *rxByte;
+        rxByte.reset();
+    }
 
     top->clk = 0;
     top->eval();
     if (wave) wave->dump(2 * cycle);
+    mtimeNow = top->mtime;
+    if (!rst && top->uart_tx_valid) transmit(static_cast<u8>(top->uart_tx_data));
+    if (top->io_valid) {
+        const u64 len = top->io_size;
+        const u64 mask = len >= 8 ? ~0ull : (1ull << (8 * len)) - 1;
+        io.push_back({top->io_addr, len, (top->io_we ? top->io_wdata : top->io_rdata) & mask,
+                      static_cast<bool>(top->io_we), !top->io_err});
+    }
+}
+
+// A boot prints as it goes, flushed at every byte so that a prompt with no
+// newline shows; a test's output goes to the console line of its result.
+void Testbench::transmit(u8 ch) {
+    if (boot) {
+        std::cout.put(static_cast<char>(ch));
+        std::cout.flush();
+    } else {
+        console += static_cast<char>(ch);
+    }
 }
 
 // The requests taken at the coming edge: valid from the core, ready from us.
@@ -407,7 +436,7 @@ Commit Testbench::commitFromRvfi() {
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_wdata, true});
     storePaddr = top->rvfi_mem_store ? top->rvfi_mem_paddr : 0;
     c.irq = top->rvfi_irq & COMMIT_IRQ_MASK;
-    c.time = top->mtime;
+    c.time = mtimeNow;
     c.io = std::move(io);
     io.clear();
     return c;
@@ -506,7 +535,7 @@ u64 setUpBoot(const Options &opt, Memory &memory) {
 Result Testbench::run(const std::string &path) {
     Result result;
     Elf elf;
-    const bool boot = !opt.boot.empty();
+    boot = !opt.boot.empty();
     if (boot) {
         try {
             elf.header.entry = setUpBoot(opt, memory);
@@ -539,26 +568,10 @@ Result Testbench::run(const std::string &path) {
         if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
     }
 
-    memory.addDevice(PLATFORM_CLINT_BASE, CLINT_SIZE, clint);
-    memory.addDevice(PLATFORM_PLIC_BASE, PLIC_SIZE, plic);
-    memory.addDevice(PLATFORM_UART_BASE, PLATFORM_UART_SIZE, uart);
-    uart->onInterruptChange = [plic = plic](bool high) { plic->setLevel(PLATFORM_UART_IRQ, high); };
-    if (boot) {
-        // A boot prints as it goes, flushed at every byte so that a prompt
-        // with no newline shows, and reads the keyboard: the guest's shell
-        // is usable, slowly. stdin is put in raw mode when it is a terminal.
-        uart->onTransmit = [](u8 ch) {
-            std::cout.put(static_cast<char>(ch));
-            std::cout.flush();
-        };
-        uart->rxSource = readStdinByte;
-        enterRawMode();
-    } else {
-        uart->onTransmit = [this](u8 ch) { console += static_cast<char>(ch); };
-    }
-    clint->setStepsPerTick(2);
+    // A boot reads the keyboard: the guest's shell is usable, slowly. stdin
+    // is put in raw mode when it is a terminal.
+    if (boot) enterRawMode();
     memory.ioLog = &io;
-    memory.tickDevices(shadow, 0);
 
     top = std::make_unique<Vcore>(&ctx);
     if (!opt.wave.empty()) {
@@ -612,11 +625,7 @@ Result Testbench::run(const std::string &path) {
         const bool retired = top->rvfi_valid;
         Commit c;
         if (retired) c = commitFromRvfi();
-        if (sleeping) {
-            ++idle;
-            shadow.stepCount = result.steps + idle;
-            memory.tickDevices(shadow, shadow.stepCount);
-        }
+        if (sleeping) ++idle;
 
         if (busTohostCycle && cycle - busTohostCycle > TOHOST_RETIRE_WINDOW) {
             Result r;
@@ -624,6 +633,10 @@ Result Testbench::run(const std::string &path) {
                      + " but no RVFI record reports that store";
             return finish(r);
         }
+        // A tick for every two steps, the next cycle's mtime_tick showing
+        // in mtime at once (see rtl/clint.sv); at most one a cycle.
+        tickNow = (result.steps + (retired ? 1 : 0) + idle) / 2 > ticks;
+        if (tickNow) ++ticks;
         if (!retired) continue;
 
         if (c.order != result.steps) {
@@ -633,8 +646,6 @@ Result Testbench::run(const std::string &path) {
             return finish(r);
         }
         ++result.steps;
-        shadow.stepCount = result.steps + idle;
-        memory.tickDevices(shadow, shadow.stepCount);
         c.nextPriv = static_cast<u8>(top->dbg_priv);
         state->nextPc = c.nextPc;
         if (commitLog.is_open()) writeCommitLog(commitLog, c);

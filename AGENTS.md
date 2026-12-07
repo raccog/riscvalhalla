@@ -1295,20 +1295,33 @@ retired store reaches its upper half; a store the bus saw there that no
 RVFI record reports within 1000 cycles is an error of its own, as is an
 RVFI `order` out of sequence.
 
-The devices are the interpreter's (`src/clint.h`, `src/plic.h`,
-`src/uart.h`) at the platform's addresses (`src/platform.h`), mapped into
-the testbench's `Memory`, which belongs to a `Hart` that never runs: the
-devices drive its mip, which the testbench copies onto `irq_*`, and the
-CLINT counts time by its `stepCount`. That count is the steps retired plus
-the cycles the core has spent `sleeping`, as the interpreter counts a
-WFI's idle steps, at 2 per mtime tick; the devices tick when it moves, so
-time and the lines change only between steps or during a wait. A step is
-taken (and the devices ticked) right after the edge that retires it, so
-the next step's interrupt decision in MEM is on the time its commit hands
-Spike, which works out Sstc's STIP from that time itself. UART output
-goes to the console line of the result. Every device access a step makes
-(`Memory::ioLog`) goes into its `Commit` for Spike. The S-mode PLIC context
-drives `irq_sei`, which the core ignores until it has S. `--wave FILE.fst` writes a waveform.
+The model is `rtl/soc.sv`: the core with the platform's devices in RTL,
+at `src/platform.h`'s addresses on the data bus (everything else on it, and
+the whole instruction bus, goes out to the testbench's memory, as it will to
+the board's): `rtl/clint.sv`, `rtl/plic.sv` (31 sources, two contexts) and
+`rtl/uart.sv`, a 16550A with the interpreter's register behaviour and 16-byte
+FIFOs, which speaks bytes (`uart_tx_*`, `uart_rx_*`; the board serializes
+them). Each device answers a request in the next cycle; the SoC keeps
+responses in order by holding a device request while a memory one is out and
+the reverse. The interrupt lines are registered (a cycle behind the
+registers), which lockstep allows since the core reports the lines each step
+sampled. Where they differ from the interpreter's devices: THRE means the
+transmit FIFO has drained, not that a write has gone, and the CLINT serves
+any width by byte lanes within one doubleword (a misaligned access's bytes
+past it are dropped). The SoC's `io_*` record of each device access as it is
+answered is what the testbench puts in the step's `Commit` for Spike, beside
+the test finisher's, which is still the interpreter's (`TestFinisher`,
+mapped into `Memory` in boot mode). mtime moves one count per cycle
+`mtime_tick` is high, shown in `mtime` in that same cycle: the testbench
+pulses it once every two steps (the steps retired plus the cycles the core has
+spent `sleeping`, as the interpreter counts a WFI's idle steps), right after
+the edge that brings the count there, so time stands still between a step's
+interrupt decision and its retirement, and the commit hands Spike the time
+(sampled before the edge) the step decided on; Spike works out Sstc's STIP
+from it itself. A board drives the tick from a divided clock instead. UART
+output goes to the console line of the result. The self-test builds the same
+SoC around its stand-in core (`-DCORE_MODULE=smoke_core`). `--wave FILE.fst`
+writes a waveform.
 
 Verilator's FST writer needs lz4 and zlib; on macOS the Makefile finds
 Homebrew's lz4 with `brew --prefix lz4`, since Apple clang does not search
@@ -1341,7 +1354,8 @@ top of RAM (128 MiB by default, 2 MiB aligned), and starts at a QEMU-style
 reset stub at 0x1000 that passes the hart ID in a0 and the DTB in a1. The
 test finisher is mapped beside the CLINT, PLIC and UART, and ends the run
 when the guest powers off or resets. The UART prints straight to stdout
-and reads the keyboard (stdin in raw mode, Ctrl-C still kills the run);
+and reads the keyboard (stdin in raw mode, polled every 1024 cycles and
+handed over only while the receive FIFO has room; Ctrl-C still kills the run);
 `--progress N` prints steps, cycles, pc and mode to stderr every N steps,
 and there is no cycle limit. The device tree is
 `dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
@@ -1386,7 +1400,8 @@ What keeps it there, to preserve when changing the core:
 - Values derived from CSRs alone are registered, a cycle behind (see the
   CSR note under the pipeline above).
 
-New RTL files go in `RTL_SRC` in the Makefile, packages first. The
+New RTL files go in `RTL_SRC` in the Makefile, packages first (devices
+in `RTL_DEV_SRC`, which the self-test's model shares). The
 v registers read as zero through `RtlState` until the core has V and a
 debug port for them. `readMemory` (used to resync memory after an
 SC) translates by walking the Sv39 table itself, from satp and the

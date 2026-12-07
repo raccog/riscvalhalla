@@ -223,6 +223,10 @@ VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
 RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl/regfile.sv rtl/fregfile.sv \
 	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/core.sv
+# The platform devices and the SoC that puts them around the core: the top
+# of the testbench's model.
+RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/soc.sv
+RTL_SRC += $(RTL_DEV_SRC)
 RTL_DEPS := $(wildcard rtl/*.sv rtl/*.svh)
 # For rtl/fpga/place.sh.
 .PHONY: print-rtl-src
@@ -278,9 +282,9 @@ obj_dir/rtl/$(1)/tb.o: rtl/tb/tb.cpp obj_dir/rtl/$(1)/Vcore__ALL.a
 obj_dir/rtl/$(1)/sim: obj_dir/rtl/$(1)/tb.o $$(RTL_LIB_OBJS) obj_dir/rtl/$(1)/Vcore__ALL.a
 	$$(CXX) $$(CXXFLAGS) $$(RTL_FLAGS) $$^ obj_dir/rtl/$(1)/libverilated.a $$(RTL_LIBS) $$(RTL_LZ4_LIBS) -llz4 -lz -pthread -o $$@
 endef
-$(eval $(call rtl_model,core,core,$(RTL_SRC),))
-$(eval $(call rtl_model,smoke,smoke_core,rtl/tb/smoke_core.sv,))
-$(eval $(call rtl_model,smoke-bug,smoke_core,rtl/tb/smoke_core.sv,-DSMOKE_BUG))
+$(eval $(call rtl_model,core,soc,$(RTL_SRC),))
+$(eval $(call rtl_model,smoke,soc,rtl/tb/smoke_core.sv $(RTL_DEV_SRC),-DCORE_MODULE=smoke_core))
+$(eval $(call rtl_model,smoke-bug,soc,rtl/tb/smoke_core.sv $(RTL_DEV_SRC),-DCORE_MODULE=smoke_core -DSMOKE_BUG))
 -include obj_dir/rtl/core/tb.d obj_dir/rtl/smoke/tb.d obj_dir/rtl/smoke-bug/tb.d
 
 # Directed tests of the RTL (tests/rtl), bare-metal and reporting through
@@ -385,7 +389,7 @@ clean:
 	rm -rf obj_dir
 
 lint:
-	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module core $(RTL_SRC)
+	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module soc $(RTL_SRC)
 	$(VERILATOR) --lint-only $(VLINT_FLAGS) --top-module smoke_core rtl/tb/smoke_core.sv
 
 # Directed tests of the H extension (tests/h), which neither suite has:

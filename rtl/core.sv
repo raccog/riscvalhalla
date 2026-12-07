@@ -47,7 +47,7 @@
 //   irq_* are the platform's interrupt lines, level-sensitive, in mip's
 //   terms: MEIP, MTIP, MSIP, and the interrupt controller's SEIP. mtime is
 //   the CLINT's timer, for the time CSR (Zicntr) and, later, Sstc. The
-//   testbench drives them from the interpreter's CLINT and PLIC.
+//   SoC (rtl/soc.sv) drives them from its CLINT and PLIC.
 //   sleeping is high in the cycles a WFI waits for an interrupt: steps move
 //   the testbench's time on, and a wait has no steps, so it counts these
 //   cycles instead, as the interpreter counts the idle steps of a WFI.
