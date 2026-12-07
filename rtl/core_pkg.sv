@@ -10,6 +10,7 @@ package core_pkg;
     localparam logic [6:0] OP_AUIPC    = 7'b0010111;
     localparam logic [6:0] OP_IMM_32   = 7'b0011011;
     localparam logic [6:0] OP_STORE    = 7'b0100011;
+    localparam logic [6:0] OP_AMO      = 7'b0101111;
     localparam logic [6:0] OP_OP       = 7'b0110011;
     localparam logic [6:0] OP_LUI      = 7'b0110111;
     localparam logic [6:0] OP_OP_32    = 7'b0111011;
@@ -17,6 +18,11 @@ package core_pkg;
     localparam logic [6:0] OP_JALR     = 7'b1100111;
     localparam logic [6:0] OP_JAL      = 7'b1101111;
     localparam logic [6:0] OP_SYSTEM   = 7'b1110011;
+
+    // Physical memory attributes: the platform's map (src/platform.h, as
+    // QEMU's virt board) puts RAM from here up and devices below, so this
+    // is where LR and SC may reserve. (A device has no reservation to keep.)
+    localparam logic [63:0] MEM_BASE = 64'h8000_0000;
 
     // Privilege levels.
     localparam logic [1:0] PRIV_U = 2'd0;
@@ -27,7 +33,9 @@ package core_pkg;
     localparam logic [63:0] CAUSE_FETCH_ACCESS     = 64'd1;
     localparam logic [63:0] CAUSE_ILLEGAL          = 64'd2;
     localparam logic [63:0] CAUSE_BREAKPOINT       = 64'd3;
+    localparam logic [63:0] CAUSE_LOAD_MISALIGNED  = 64'd4;     // LR only (Zicclsm)
     localparam logic [63:0] CAUSE_LOAD_ACCESS      = 64'd5;
+    localparam logic [63:0] CAUSE_STORE_MISALIGNED = 64'd6;     // SC and the AMOs only
     localparam logic [63:0] CAUSE_STORE_ACCESS     = 64'd7;
     localparam logic [63:0] CAUSE_ECALL_U          = 64'd8;
     localparam logic [63:0] CAUSE_ECALL_M          = 64'd11;
@@ -77,7 +85,7 @@ package core_pkg;
     } md_op_t;
 
     // What an instruction does, beyond its ALU operation.
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         K_ALU,      // rd = alu(rs1, rs2 or imm)
         K_LUI,      // rd = imm
         K_AUIPC,    // rd = pc + imm
@@ -92,8 +100,18 @@ package core_pkg;
         K_EBREAK,
         K_MRET,
         K_WFI,      // retires, then waits for an enabled interrupt
-        K_MULDIV    // M: in the multicycle unit, rd = its result
+        K_MULDIV,   // M: in the multicycle unit, rd = its result
+        K_LR,       // A: rd = the load, and take a reservation
+        K_SC,       // A: store if the reservation holds; rd = 0 if it did, 1 if not
+        K_AMO       // A: rd = the load, then store amo_op(it, rs2)
     } kind_t;
+
+    // The AMOs, by funct5 (insn[31:27]).
+    typedef enum logic [4:0] {
+        AMO_ADD  = 5'b00000, AMO_SWAP = 5'b00001, AMO_XOR  = 5'b00100,
+        AMO_OR   = 5'b01000, AMO_AND  = 5'b01100, AMO_MIN  = 5'b10000,
+        AMO_MAX  = 5'b10100, AMO_MINU = 5'b11000, AMO_MAXU = 5'b11100
+    } amo_op_t;
 
     typedef enum logic [1:0] { CSR_RW, CSR_RS, CSR_RC } csr_op_t;
 
@@ -109,6 +127,7 @@ package core_pkg;
         logic [4:0]  rs2;
         logic [63:0] imm;
         logic [2:0]  funct3;    // branch condition, load/store width and sign
+        amo_op_t     amo_op;
         csr_op_t     csr_op;
         logic        csr_imm;   // CSRR*I: the operand is the rs1 field, zero-extended
         logic [11:0] csr_addr;

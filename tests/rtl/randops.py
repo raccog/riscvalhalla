@@ -10,7 +10,10 @@ operations, M, Zba, Zbb, Zbs and Zicond, reloading a register now and then
 so the edge values keep coming back. About a third are written in the
 shapes C and Zcb compress (rd = rs1, registers x8-x15, small immediates,
 loads and stores off sp and s0, which point into a buffer and are never
-written), so the assembler emits the 16-bit forms. It checks nothing itself: run in
+written), so the assembler emits the 16-bit forms. Some are A's: AMOs
+of every kind and LR/SC pairs on the same buffer, through gp, which is
+set to an aligned address in it first; an SC sometimes names another
+address, or has no LR before it, and fails. It checks nothing itself: run in
 lockstep with Spike, every step's registers are compared, which is the
 check. The same seed always writes the same program.
 """
@@ -49,7 +52,32 @@ U_OPS = "clz ctz cpop clzw ctzw cpopw sext.b sext.h zext.h orc.b rev8".split()
 
 # Every register but x0, sp and s0 (the buffer's base for the compressed
 # loads and stores); tohost's address is loaded into one at the end.
-REGS = [f"x{i}" for i in range(1, 32) if i not in (2, 8)]
+REGS = [f"x{i}" for i in range(1, 32) if i not in (2, 3, 8)]
+AMOS = "add swap xor and or min max minu maxu".split()
+
+
+def atomic(rng):
+    """A few lines: an AMO, or an LR then perhaps some work and an SC."""
+    w = rng.choice(["w", "d"])
+    size = 4 if w == "w" else 8
+    off = size * rng.randrange(BUF_BYTES // size)
+    out = [f"addi      gp, s0, {off}"]
+    if rng.random() < 0.6:
+        op = rng.choice(AMOS)
+        out.append(f"amo{op}.{w} {rng.choice(REGS)}, {rng.choice(REGS)}, (gp)")
+        return out
+    if rng.random() < 0.85:
+        out.append(f"lr.{w}      {rng.choice(REGS)}, (gp)")
+    for _ in range(rng.randrange(3)):
+        rd = rng.choice(REGS)
+        out.append(f"add       {rd}, {rd}, {rng.choice(REGS)}")
+    if rng.random() < 0.25:     # elsewhere: fails
+        off = size * rng.randrange(BUF_BYTES // size)
+        out.append(f"addi      gp, s0, {off}")
+    if rng.random() < 0.3 and off % 8 == 0:     # perhaps another width: fails too
+        w = rng.choice(["w", "d"])
+    out.append(f"sc.{w}      {rng.choice(REGS)}, {rng.choice(REGS)}, (gp)")
+    return out
 # The registers C's three-bit fields reach, s0 aside.
 CREGS = [f"x{i}" for i in range(9, 16)]
 BUF_BYTES = 512
@@ -124,7 +152,9 @@ def main():
     out += ["    la    sp, buf", "    la    s0, buf"]
     for _ in range(args.count):
         k = rng.random()
-        if rng.random() < 0.35:
+        if rng.random() < 0.05:
+            out += [f"    {line}" for line in atomic(rng)]
+        elif rng.random() < 0.35:
             out.append(f"    {compressible(rng)}")
         elif k < 0.05:
             out.append(f"    li    {rng.choice(REGS)}, {value(rng):#x}")

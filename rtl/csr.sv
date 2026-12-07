@@ -126,6 +126,7 @@ module csr
                                  | (64'd1 << 12)   // M
                                  | (64'd1 << 8)    // I
                                  | (64'd1 << 2)    // C (Zca, and Zcb with it)
+                                 | (64'd1 << 0)    // A (Zalrsc and Zaamo)
                                  | (64'd1 << 1);   // B: Zba, Zbb and Zbs
 
     function automatic logic [63:0] mstatus_value(logic mie_, logic mpie_, logic [1:0] mpp_,

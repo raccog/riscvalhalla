@@ -86,6 +86,21 @@ module decode
                     d.kind  = K_STORE;
                     d.imm   = imm_s;
                 end
+                OP_AMO: begin
+                    // A: W (010) and D (011); aq and rl (insn[26:25]) order
+                    // nothing with one hart and no caches. LR's rs2 must be 0.
+                    d.amo_op = amo_op_t'(insn[31:27]);
+                    d.imm    = '0;
+                    d.legal  = funct3 == 3'b010 || funct3 == 3'b011;
+                    case (insn[31:27])
+                        5'b00010: begin d.kind = K_LR; d.legal = d.legal && insn[24:20] == 5'd0; end
+                        5'b00011: d.kind = K_SC;
+                        5'b00000, 5'b00001, 5'b00100, 5'b01000, 5'b01100,
+                        5'b10000, 5'b10100, 5'b11000, 5'b11100:
+                                  d.kind = K_AMO;
+                        default:  d.legal = 1'b0;
+                    endcase
+                end
                 OP_IMM: begin
                     d.use_imm = 1'b1;
                     d.imm     = imm_i;

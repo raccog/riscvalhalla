@@ -214,6 +214,38 @@ _start:
     lhu   t2, 23(t0)
     lwu   t2, 1(t0)
 
+    # A: misaligned LR, SC and AMOs trap (Zicclsm does not cover them; the
+    # checker resyncs, since Spike raises access faults there instead), and
+    # so do LR and SC off memory, an AMO on nothing, and reserved encodings.
+    # abuf is outside every PMP test entry, so the LR/SC cases really run.
+    la    t0, abuf
+    li    t1, 0x55
+    lr.d  t2, (t0)
+    sc.d  t3, t1, (t0)          # succeeds
+    sc.d  t3, t1, (t0)          # fails: the last SC used the reservation up
+    lr.w  t2, (t0)
+    sc.d  t3, t1, (t0)          # fails: another size
+    lr.w  t2, (t0)
+    addi  t4, t0, 4
+    sc.w  t3, t1, (t4)          # succeeds: the reservation is by doubleword
+    lr.w  t2, (t0)
+    addi  t4, t0, 8
+    sc.w  t3, t1, (t4)          # fails: another doubleword
+    amoadd.d t2, t1, (t0)
+    amomaxu.w t2, t1, (t0)
+    addi  t4, t0, 4
+    amoadd.d t2, t1, (t4)       # store/AMO address misaligned
+    lr.d  t2, (t4)              # load address misaligned
+    sc.d  t3, t1, (t4)          # store/AMO address misaligned
+    amoswap.w t2, t1, (zero)    # store/AMO access fault: nothing at 0
+    lr.w  t2, (zero)            # load access fault
+    sc.w  t3, t1, (zero)        # store/AMO access fault, with no reservation
+    li    t4, 0x02004000        # the CLINT's mtimecmp: a device
+    lr.d  t2, (t4)              # load access fault: not reservable
+    amoor.d t2, zero, (t4)      # an AMO on a device is fine
+    .word 0x1002a3af            # LR.W with rs2 = 1: illegal
+    .word 0x3002a3af            # funct5 00110: illegal
+    .word 0x0002c3af            # funct3 100: illegal
     # Counters. minstret is compared with Spike's after every step, so it
     # has to count exactly; mcycle and the hpm counters are the core's own,
     # and Spike takes what the core reads from them.
@@ -337,6 +369,9 @@ umode_cnt:
     csrr  t1, hpmcounter4
     ecall
 umode_pmp:
+    lr.w  t1, (a1)              # entry 0: R, so LR may
+    sc.w  t2, t1, (a1)          # store/AMO access fault: an SC needs W
+    amoor.w t2, zero, (a1)      # store/AMO access fault: so does an AMO
     lw    t1, 0(a1)             # entry 0: R
     sw    t1, 0(a1)             # store access fault
     lw    t1, 2(a1)             # load access fault: entry 0 matches part
@@ -400,5 +435,6 @@ fromhost: .dword 0
     .align 3
     .align 7
 scratch: .fill 16, 8, 0
+abuf:    .fill 4, 8, 0
     .align 12
 pagebuf: .dword 0
