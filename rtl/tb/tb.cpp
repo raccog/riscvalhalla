@@ -9,7 +9,7 @@
 //     --max-cycles N       budget per ELF before a timeout (default 2000000)
 //     --cosim              check every step against Spike (needs make with Spike)
 //     --cosim-isa ISA      the extensions Spike is given; while the core has
-//                          only part of the ISA, narrow it (default rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm)
+//                          only part of the ISA, narrow it (default rv64imcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb)
 //     --cosim-priv MODES   Spike's privilege modes, MU until the core has S
 //     --cosim-log FILE     Spike's own commit log, for a side-by-side
 //     --commit-log FILE    ours, in Spike's --log-commits format
@@ -78,7 +78,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm";
+    std::string cosimIsa = "rv64imcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb";
     std::string cosimPriv = "MU";
     std::string cosimLog;
     std::string commitLog;

@@ -125,6 +125,7 @@ module csr
                                  | (64'd1 << 20)   // U
                                  | (64'd1 << 12)   // M
                                  | (64'd1 << 8)    // I
+                                 | (64'd1 << 2)    // C (Zca, and Zcb with it)
                                  | (64'd1 << 1);   // B: Zba, Zbb and Zbs
 
     function automatic logic [63:0] mstatus_value(logic mie_, logic mpie_, logic [1:0] mpp_,
@@ -148,8 +149,7 @@ module csr
             CSR_MIP:        return {1'b1, 52'b0, mip_q[2], 3'b0, mip_q[1], 3'b0, mip_q[0], 3'b0};
             CSR_MTVEC:      return {1'b1, mtvec};
             CSR_MSCRATCH:   return {1'b1, mscratch};
-            // Bit 1 reads as zero while IALIGN is 32 (no C).
-            CSR_MEPC:       return {1'b1, mepc & ~64'd3};
+            CSR_MEPC:       return {1'b1, mepc};
             CSR_MCAUSE:     return {1'b1, mcause};
             CSR_MTVAL:      return {1'b1, mtval};
             CSR_MVENDORID, CSR_MARCHID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR:
@@ -184,7 +184,7 @@ module csr
                                                  wdata[17], wdata[21]);
             CSR_MIE:     wresult = wdata & 64'h888;
             CSR_MTVEC:   wresult = wdata & ~64'd2;     // MODE 0 or 1; bit 1 is reserved
-            CSR_MEPC:    wresult = wdata & ~64'd3;
+            CSR_MEPC:    wresult = wdata & ~64'd1;
             CSR_MSCRATCH, CSR_MCAUSE, CSR_MTVAL, CSR_TDATA2:
                          wresult = wdata;
             default:     wresult = own[64] ? rdata                  // read-only
@@ -257,7 +257,7 @@ module csr
     assign mip_out    = {52'b0, mip_q[2], 3'b0, mip_q[1], 3'b0, mip_q[0], 3'b0};
     assign mtvec_base = {mtvec[63:2], 2'b00};
     assign mtvec_vec  = mtvec[0];
-    assign mepc_out   = mepc & ~64'd3;
+    assign mepc_out   = mepc;
     assign tw         = mstatus_tw;
     // WFI ends on any interrupt mie enables, whatever mstatus.MIE says.
     assign wake       = (irq_mei && mie[2]) || (irq_mti && mie[1]) || (irq_msi && mie[0]);

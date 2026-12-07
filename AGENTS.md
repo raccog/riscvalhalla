@@ -928,17 +928,20 @@ riscv-hyp-tests' 8 expected failures are in `tests/hyp/expected-failures`.
 ## RTL
 
 `rtl/core.sv` is the hart in SystemVerilog, simulated with Verilator. It
-is RV64I, M, B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei, Zicntr and
-Zihpm with M and U modes, PMP and M-mode interrupts on a multicycle datapath (FETCH, FETCH_WAIT, EXEC, MEM, MEM_WAIT,
-MULDIV, plus WFI), one instruction at a time, CPI about 3 outside M.
+is RV64I, M, C (with Zcb), B (Zba, Zbb, Zbs), Zicond, Zicsr, Zifencei,
+Zicntr and Zihpm with M and U modes, PMP and M-mode interrupts on a
+multicycle datapath (FETCH, FETCH_WAIT, FETCH2, FETCH2_WAIT, EXEC, MEM,
+MEM_WAIT, MULDIV, plus WFI), one instruction at a time, CPI about 3 to 4
+outside M.
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
-`rtl/decode.sv` (which also decides legality), `rtl/alu.sv` (RV64I, Zba,
+`rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
+16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/regfile.sv`
 and `rtl/csr.sv` (the M-mode trap CSRs, misa, the ID CSRs, mie/mip,
 menvcfg, the trigger stubs and the privilege), which holds
 `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their events,
 mcounteren, mcountinhibit, and the user counters) and `rtl/pmp.sv`. The
-build order planned from here: C, A, S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
+build order planned from here: A, S with Sv39, F/D, the small RVA23 extensions, then pipelining, H and V.
 
 Choices in the core worth knowing:
 
@@ -946,10 +949,20 @@ Choices in the core worth knowing:
   run with `--cosim-priv MU`. mstatus.MPP holds M or U only; S and the
   reserved 2 become U on a write, as Spike's `legalize_privilege` does.
 - Misaligned loads and stores are done, not trapped (Zicclsm): the data
-  bus takes any alignment. A jump or taken branch to an address with bit
-  1 set traps on the jump (IALIGN 32 until C).
+  bus takes any alignment. With C, IALIGN is 16, so no jump can be
+  misaligned (JALR clears bit 0, and the rest have even offsets).
+- C and Zcb are an expander in front of the decoder (`rtl/rvc_expand.sv`),
+  so they add no datapath: the core decodes the 32-bit equivalent and
+  keeps the 16 bits for mtval and RVFI. C.FLD, C.FSD, C.FLDSP and
+  C.FSDSP are illegal until D. HINTs run as the instruction they name.
+- Every fetch is of the aligned word holding the parcel wanted, so a
+  fault (bus or PMP) belongs to the parcel that needed it. A 32-bit
+  instruction at 2 mod 4 straddles two words and takes a second fetch
+  (FETCH2); a fault there has mtval = pc + 2, as in Spike. A compressed
+  instruction in the last halfword of memory runs.
 - mtvec keeps MODE 0 or 1 (bit 1 is dropped, as in Spike); mepc drops
-  bit 0 on a write and reads bit 1 as zero without C. misa is read-only.
+  bit 0 on a write. misa (with C) is read-only, and the checker resyncs
+  Spike after a write to it, as it does for the interpreter.
 - Interrupts (MEI, MSI, MTI) are taken at the step boundary, in FETCH,
   before anything is fetched, by the spec's priority (MEI, MSI, MTI), when
   pending, enabled in mie, and either below M or with mstatus.MIE set. The
@@ -1003,14 +1016,17 @@ Choices in the core worth knowing:
 
 `tests/rtl/randops.py` writes a random program of RV64I, M, Zba, Zbb,
 Zbs and Zicond operations over edge-case and random register values
-(`make obj_dir/rtl/randops-<seed>.elf`, `RTL_RAND_COUNT` long); lockstep
+(`make obj_dir/rtl/randops-<seed>.elf`, `RTL_RAND_COUNT` long), about a
+third of them in shapes C and Zcb compress (including loads and stores off
+sp and s0, which point into a buffer and are never written); lockstep
 compares every register after every step, so the program checks nothing
 itself. `RTL_TESTS` runs the seed `RTL_RAND_SEED` (default 1); try other
 seeds after changing the ALU or the multiplier.
 
 `tests/rtl/traps.S` is a directed test of what the riscv-tests do not
 reach: every exception the core raises (illegal encodings, ECALL from M
-and U, EBREAK, misaligned jumps, access faults), CSR privilege and
+and U, EBREAK, reserved and absent compressed encodings, access faults,
+fetches that straddle a word or the end of RAM), CSR privilege and
 read-only rules, WARL legalization, U-mode, misaligned data, the
 counters under mcounteren and mcountinhibit, and PMP (each mode, a
 partial match, a page-crossing load, a refused fetch, MPRV and locks).
@@ -1018,7 +1034,9 @@ It only has to reach its end: lockstep with Spike does the checking.
 `tests/rtl/irq.S` does the same for interrupts: the timer, msip, the
 UART's THRE interrupt through the PLIC, priority, masking by mie and MIE,
 interrupts from U, the three kinds of WFI, vectored mtvec and mip reads.
-`RTL_TESTS` is the riscv-tests rv64ui, rv64um, rv64uzba, rv64uzbb,
+The test programs are assembled with C and Zcb, so the assembler
+compresses what it can. `RTL_TESTS` is the riscv-tests rv64ui, rv64um,
+rv64uc, rv64uzba, rv64uzbb,
 rv64uzbs, rv64uzicond and rv64mi `-p` tests (the rv64mi ones come from
 `make riscv-tests`), traps.elf, irq.elf and one random program, and all of
 them pass against Spike, also under `--mem-latency 5 --mem-stall 60`.
@@ -1063,7 +1081,8 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm`) as each extension lands, and
+(now `rv64imcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb`) as
+each extension lands, and
 `RTL_COSIM_PRIV` (now `MU`, Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument) to `MSU` with S-mode. `Cosim::start` already
 drops from Spike every CSR the core's debug port says it lacks. Without

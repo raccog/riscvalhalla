@@ -3,6 +3,7 @@
 # with riscv-tests' env/p/link.ld, which puts .tohost where it expects.
 
     .option norelax               # la must stay auipc + addi, not use gp
+    .option norvc                 # the stand-in core has no C
     .section .text.init
     .globl _start
 _start:

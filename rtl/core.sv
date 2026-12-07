@@ -1,8 +1,9 @@
-// The hart: RV64I, M, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei, with M
-// and U modes, PMP and M-mode interrupts, on a multicycle datapath (see
-// the state machine below). Its parts are rtl/decode.sv, rtl/alu.sv,
-// rtl/muldiv.sv, rtl/regfile.sv and rtl/csr.sv (with rtl/counters.sv and
-// rtl/pmp.sv), with the shared encodings in rtl/core_pkg.sv.
+// The hart: RV64I, M, C, Zcb, Zba, Zbb, Zbs, Zicond, Zicsr and Zifencei,
+// with M and U modes, PMP and M-mode interrupts, on a multicycle datapath
+// (see the state machine below). Its parts are rtl/rvc_expand.sv,
+// rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv, rtl/regfile.sv and rtl/csr.sv
+// (with rtl/counters.sv and rtl/pmp.sv), with the shared encodings in
+// rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
 // hierarchical peeking -- so whatever microarchitecture sits behind them, the
@@ -165,6 +166,14 @@ module core
     //               request the instruction at pc, unless PMP refuses it
     //   FETCH_WAIT  wait for it; a bus error, or PMP's refusal, is an
     //               instruction access fault. An interrupt retires here.
+    //   FETCH2      a 32-bit instruction at pc 2 mod 4 straddles two
+    //   FETCH2_WAIT words: fetch its upper half from the next one, where a
+    //               bus error or PMP's refusal faults with mtval = pc + 2
+    //
+    // Every fetch is of the aligned word holding the parcel wanted, so a
+    // fault always belongs to the parcel that needed it: a compressed
+    // instruction at the end of memory, or of what PMP allows, does not
+    // fault for the word past it.
     //   EXEC        decode and execute; everything but a load or store
     //               retires (or traps) at the end of this cycle
     //   MEM         request the load or store
@@ -181,12 +190,13 @@ module core
     // high in the cycle after (the next FETCH) with the state already
     // committed, as the testbench's contract asks.
     // ------------------------------------------------------------------
-    typedef enum logic [2:0] {
-        S_FETCH, S_FETCH_WAIT, S_EXEC, S_MEM, S_MEM_WAIT, S_MULDIV, S_WFI
+    typedef enum logic [3:0] {
+        S_FETCH, S_FETCH_WAIT, S_FETCH2, S_FETCH2_WAIT, S_EXEC, S_MEM, S_MEM_WAIT, S_MULDIV, S_WFI
     } state_t;
     state_t state;
 
     logic [63:0] pc;
+    logic [63:0] fetch_addr;
     logic [31:0] insn;
     logic [63:0] order;
     // The data access, latched in EXEC for MEM and MEM_WAIT.
@@ -197,8 +207,15 @@ module core
     logic [4:0]  irq_cause;     // ... with this cause
     logic        fetch_held;    // FETCH's request is out, waiting for ready
 
+    // C: a 16-bit instruction (low bits not 11) is expanded to the 32-bit
+    // one it stands for; `insn` keeps what was fetched, for mtval and RVFI.
+    wire        compressed = insn[1:0] != 2'b11;
+    logic [31:0] c_expanded;
+    logic        c_legal;
+    rvc_expand u_rvc (.in(insn[15:0]), .out(c_expanded), .legal(c_legal));
+
     decoded_t d;
-    decode u_decode (.insn(insn), .d(d));
+    decode u_decode (.insn(compressed ? c_expanded : insn), .d(d));
 
     logic [63:0] rs1v, rs2v;
     logic        rf_we;
@@ -244,7 +261,7 @@ module core
         .mret,
         .irq_mei, .irq_mti, .irq_msi, .sample(irq_sample), .step(retire), .mip_out(mip_lines),
         .priv, .mtvec_base, .mtvec_vec, .mepc_out(mepc), .tw, .wake, .irq_take, .irq_code,
-        .i_addr(pc), .i_ok(pmp_i_ok),
+        .i_addr(fetch_addr), .i_ok(pmp_i_ok),
         .d_addr(rs1v + d.imm), .d_size(mem_size), .d_store(d.kind == K_STORE),
         .d_ok(pmp_d_ok), .d_tval(pmp_d_tval),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
@@ -255,7 +272,7 @@ module core
     // ------------------------------------------------------------------
     // Execute (combinational, from insn and the registers)
     // ------------------------------------------------------------------
-    wire [63:0] pc_plus4 = pc + 64'd4;
+    wire [63:0] pc_next = pc + (compressed ? 64'd2 : 64'd4);
 
     logic taken;
     always_comb
@@ -305,7 +322,7 @@ module core
         exc       = 1'b0;
         exc_cause = CAUSE_ILLEGAL;
         exc_tval  = {32'b0, insn};
-        if (!d.legal
+        if (!d.legal || (compressed && !c_legal)
             || (d.kind == K_CSR && csr_illegal)
             || (d.kind == K_MRET && priv != PRIV_M)
             || (d.kind == K_WFI && priv != PRIV_M && tw)) begin
@@ -318,11 +335,6 @@ module core
             exc       = 1'b1;
             exc_cause = CAUSE_BREAKPOINT;
             exc_tval  = pc;
-        end else if (jumps && target[1]) begin
-            // IALIGN is 32: the jump itself traps, and rd is left alone.
-            exc       = 1'b1;
-            exc_cause = CAUSE_FETCH_MISALIGNED;
-            exc_tval  = target;
         end else if ((d.kind == K_LOAD || d.kind == K_STORE) && !pmp_d_ok) begin
             // PMP refuses the access before it reaches the bus.
             exc       = 1'b1;
@@ -370,10 +382,17 @@ module core
         csr_we     = 1'b0;
         rf_we      = 1'b0;
         rf_wdata   = alu_y;
-        next_pc    = pc_plus4;
+        next_pc    = pc_next;
         is_mem     = d.kind == K_LOAD || d.kind == K_STORE;
 
         case (state)
+            S_FETCH2_WAIT:
+                if (fetch_denied || (imem_rsp_valid && imem_rsp_err)) begin
+                    retire     = 1'b1;
+                    trap       = 1'b1;
+                    trap_cause = CAUSE_FETCH_ACCESS;
+                    trap_tval  = pc + 64'd2;
+                end
             S_FETCH_WAIT:
                 if (irq_pend) begin
                     retire     = 1'b1;
@@ -398,7 +417,7 @@ module core
                         K_LUI:   begin rf_we = 1'b1; rf_wdata = d.imm; end
                         K_AUIPC: begin rf_we = 1'b1; rf_wdata = pc + d.imm; end
                         K_JAL, K_JALR:
-                                 begin rf_we = 1'b1; rf_wdata = pc_plus4; end
+                                 begin rf_we = 1'b1; rf_wdata = pc_next; end
                         K_CSR:   begin rf_we = 1'b1; rf_wdata = csr_rdata; csr_we = csr_writes; end
                         K_MRET:  begin mret = 1'b1; next_pc = mepc; end
                         default: ;  // BRANCH, FENCE, WFI (which waits in S_WFI)
@@ -430,8 +449,10 @@ module core
     // ------------------------------------------------------------------
     // Buses
     // ------------------------------------------------------------------
-    assign imem_req_valid = state == S_FETCH && !take_irq && pmp_i_ok;
-    assign imem_req_addr  = pc;
+    // The aligned word holding pc's parcel, or (FETCH2) the one after.
+    assign fetch_addr     = {pc[63:2] + {61'b0, state == S_FETCH2}, 2'b00};
+    assign imem_req_valid = ((state == S_FETCH && !take_irq) || state == S_FETCH2) && pmp_i_ok;
+    assign imem_req_addr  = fetch_addr;
 
     assign dmem_req_valid = state == S_MEM;
     assign dmem_req_addr  = mem_addr;
@@ -453,10 +474,9 @@ module core
             order <= '0;
         end else begin
             case (state)
-                // A fetch PMP refuses skips the bus and faults in FETCH_WAIT
-                // (not here, where the last step's RVFI record is still out).
                 // An interrupt, or a fetch PMP refuses, skips the bus and
-                // retires in FETCH_WAIT.
+                // retires in FETCH_WAIT (not here, where the last step's
+                // RVFI record is still out).
                 S_FETCH: if (take_irq) begin
                     irq_pend   <= 1'b1;
                     irq_cause  <= irq_code;
@@ -473,8 +493,31 @@ module core
                     fetch_denied <= 1'b0;
                     state        <= S_FETCH;
                 end else if (imem_rsp_valid) begin
-                    insn  <= imem_rsp_rdata;
-                    state <= imem_rsp_err ? S_FETCH : S_EXEC;
+                    if (imem_rsp_err) begin
+                        state <= S_FETCH;
+                    end else if (!pc[1]) begin
+                        // A 32-bit instruction, or a 16-bit one in the low half.
+                        insn  <= imem_rsp_rdata[1:0] == 2'b11 ? imem_rsp_rdata
+                                                              : {16'b0, imem_rsp_rdata[15:0]};
+                        state <= S_EXEC;
+                    end else if (imem_rsp_rdata[17:16] != 2'b11) begin
+                        insn  <= {16'b0, imem_rsp_rdata[31:16]};
+                        state <= S_EXEC;
+                    end else begin
+                        insn  <= {16'b0, imem_rsp_rdata[31:16]};
+                        state <= S_FETCH2;
+                    end
+                end
+                S_FETCH2: if (!pmp_i_ok || imem_req_ready) begin
+                    fetch_denied <= !pmp_i_ok;
+                    state        <= S_FETCH2_WAIT;
+                end
+                S_FETCH2_WAIT: if (fetch_denied) begin
+                    fetch_denied <= 1'b0;
+                    state        <= S_FETCH;
+                end else if (imem_rsp_valid) begin
+                    insn[31:16] <= imem_rsp_rdata[15:0];
+                    state       <= imem_rsp_err ? S_FETCH : S_EXEC;
                 end
                 S_EXEC: if (!exc && is_mem) begin
                     mem_addr  <= rs1v + d.imm;
@@ -500,7 +543,7 @@ module core
 
                 rvfi_valid     <= 1'b1;
                 rvfi_order     <= order;
-                rvfi_insn      <= state == S_FETCH_WAIT ? 32'd0 : insn;
+                rvfi_insn      <= state == S_FETCH_WAIT || state == S_FETCH2_WAIT ? 32'd0 : insn;
                 rvfi_trap      <= trap;
                 rvfi_intr      <= irq_pend;
                 rvfi_irq       <= mip_lines;

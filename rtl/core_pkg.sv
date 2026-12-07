@@ -23,7 +23,7 @@ package core_pkg;
     localparam logic [1:0] PRIV_M = 2'd3;
 
     // Exception causes (mcause with the interrupt bit clear).
-    localparam logic [63:0] CAUSE_FETCH_MISALIGNED = 64'd0;
+    // 0, instruction address misaligned, cannot happen with C (IALIGN 16).
     localparam logic [63:0] CAUSE_FETCH_ACCESS     = 64'd1;
     localparam logic [63:0] CAUSE_ILLEGAL          = 64'd2;
     localparam logic [63:0] CAUSE_BREAKPOINT       = 64'd3;

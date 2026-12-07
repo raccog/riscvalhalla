@@ -238,9 +238,14 @@ handler:
     bltz  t5, interrupt
     li    t6, 8
     beq   t5, t6, from_user
-    csrr  t5, mepc
-    addi  t5, t5, 4
-    csrw  mepc, t5
+    csrr  t5, mepc              # step over it: 2 or 4 bytes (C)
+    lhu   t6, 0(t5)
+    andi  t6, t6, 3
+    addi  t5, t5, 2
+    li    t4, 3
+    bne   t6, t4, 1f
+    addi  t5, t5, 2
+1:  csrw  mepc, t5
     mret
 from_user:
     csrw  mepc, s1

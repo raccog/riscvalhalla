@@ -91,14 +91,29 @@ _start:
     csrw  mstatus, zero
     lw    t1, 32(a1)
 
-    # Illegal instructions: all zeros (a 16-bit encoding, without C), an
-    # undefined OP encoding, all ones, an unknown SYSTEM word, and SRET (no S).
+    # Illegal instructions: all zeros (twice: a 16-bit encoding), an
+    # undefined OP encoding, all ones, an unknown SYSTEM word, SRET (no S),
+    # and the reserved and absent compressed ones: C.ADDI4SPN with a zero
+    # immediate, C.FLD (no D), C.ADDIW to x0, C.LUI with zero, C.JR x0,
+    # C.LWSP to x0, Zcb's reserved C.SH form and an unused unary one.
     .word 0x00000000
     .word 0x06000033            # OP, funct7 0000011: nothing here defines it
     .word 0xffffffff
     .word 0x00200073
     .word 0x10200073
-
+    .half 0x0004                # C.ADDI4SPN x9, 0
+    .half 0x2000                # C.FLD
+    .half 0x2001                # C.ADDIW x0
+    .half 0x6081                # C.LUI x1, 0
+    .half 0x8002                # C.JR x0
+    .half 0x4002                # C.LWSP x0
+    .half 0x8c40                # C.SH with bit 6 set
+    .half 0x9c79                # Zcb unary 110
+    .half 0x9002                # C.EBREAK
+    .option push
+    .option norvc
+    ebreak
+    .option pop
     ebreak
     ecall
 
@@ -128,7 +143,7 @@ _start:
     la    t0, handler
     csrw  mtvec, t0
     li    t0, 0x80000007
-    csrw  mepc, t0              # bit 0 dropped, bit 1 reads 0 without C
+    csrw  mepc, t0              # bit 0 dropped (IALIGN 16 with C)
     csrr  t1, mepc
     li    t0, 0x1000            # MPP = 2 (reserved) becomes U
     csrw  mstatus, t0
@@ -144,17 +159,28 @@ _start:
     csrr  t1, misa
     csrr  t1, mip
 
-    # Misaligned jumps: the jump traps, rd stays as it was.
-    li    ra, 0x55
+    # With C, jumps to 2 mod 4 are fine: JAL, a branch and JALR (whose
+    # bit 0 is cleared) each land on the second half of a word, and 32-bit
+    # instructions there straddle two words.
+    .option push
+    .option norvc
     .word 0x006000ef            # jal ra, .+6
+    .half 0x0001                # c.nop, jumped over
+    .half 0x0001                # c.nop: lands here
     .word 0x00000363            # beq x0, x0, .+6
-    .word 0x00001363            # bne x0, x0, .+6: not taken, no trap
+    .half 0x0001
+    .half 0x0001
+    .word 0x00001363            # bne x0, x0, .+6: not taken
+    .half 0x0001
+    .half 0x0001
     la    t0, 1f
-    addi  t0, t0, 2
-    jalr  ra, 0(t0)
-1:  addi  t0, t0, 1
-    jalr  ra, 0(t0)             # bit 0 is cleared: lands on the same .+2, traps
-2:
+    addi  t0, t0, 3
+    jalr  ra, 0(t0)             # to 1f + 2: bit 0 cleared
+    .balign 4
+1:  .half 0x0001
+    addi  t1, t1, 1             # straddles a word boundary
+    addi  t1, t1, 2
+    .option pop
 
     # Access faults: nothing at 0 or 0x1000.
     ld    t1, 0(zero)
@@ -162,6 +188,20 @@ _start:
     lbu   t1, 0x7ff(zero)
     li    t2, 0x1000
     jalr  ra, 0(t2)             # instruction access fault; the handler returns to ra
+    li    t2, 0x1002
+    jalr  ra, 0(t2)             # the same at 2 mod 4
+
+    # A 32-bit instruction whose upper half is past the end of RAM faults
+    # with mtval at that half; a compressed one at the very end runs.
+    li    t2, 0x803ffffe        # the last halfword of the 4 MiB of RAM
+    li    t0, 0x8082            # c.jr ra
+    sh    t0, 0(t2)
+    fence.i
+    jalr  ra, 0(t2)             # runs, and comes back
+    li    t0, 0x0513            # the low half of a 32-bit ADDI
+    sh    t0, 0(t2)
+    fence.i
+    jalr  ra, 0(t2)             # instruction access fault, mtval 0x80400000
 
     # Misaligned data, done in hardware (Zicclsm).
     la    t0, scratch
@@ -309,9 +349,14 @@ umode_pmp:
     lw    t1, -4(a2)
     ld    t1, -4(a2)            # load access fault at pagebuf (second page)
     jal   ra, umode_nox         # instruction access fault; back at ra
+    jal   ra, umode_straddle    # the same, mtval at its second half
     ecall
     .align 2
+    .half 0x0001                # c.nop, not run
+umode_straddle:                 # a 32-bit NOP whose upper half is in umode_nox
+    .half 0x0013
 umode_nox:
+    .half 0x0000
     nop
     ret
 umode_wfi:
@@ -325,9 +370,14 @@ handler:
     beq   t5, t6, fetch_fault
     li    t6, 8
     beq   t5, t6, from_user
-    csrr  t5, mepc
-    addi  t5, t5, 4
-    csrw  mepc, t5
+    csrr  t5, mepc              # step over it: 2 or 4 bytes (C)
+    lhu   t6, 0(t5)
+    andi  t6, t6, 3
+    addi  t5, t5, 2
+    li    t4, 3
+    bne   t6, t4, 1f
+    addi  t5, t5, 2
+1:  csrw  mepc, t5
     mret
 fetch_fault:
     csrw  mepc, ra

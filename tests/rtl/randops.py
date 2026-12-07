@@ -7,7 +7,10 @@ The program fills the registers with values chosen to hit edge cases (zero,
 -1, the most negative number, word boundaries) and random ones, then runs
 `count` instructions picked at random from RV64I's register and immediate
 operations, M, Zba, Zbb, Zbs and Zicond, reloading a register now and then
-so the edge values keep coming back. It checks nothing itself: run in
+so the edge values keep coming back. About a third are written in the
+shapes C and Zcb compress (rd = rs1, registers x8-x15, small immediates,
+loads and stores off sp and s0, which point into a buffer and are never
+written), so the assembler emits the 16-bit forms. It checks nothing itself: run in
 lockstep with Spike, every step's registers are compared, which is the
 check. The same seed always writes the same program.
 """
@@ -44,8 +47,53 @@ I_OPS = [
 # One register in, one out.
 U_OPS = "clz ctz cpop clzw ctzw cpopw sext.b sext.h zext.h orc.b rev8".split()
 
-# Every register but x0; tohost's address is loaded into one at the end.
-REGS = [f"x{i}" for i in range(1, 32)]
+# Every register but x0, sp and s0 (the buffer's base for the compressed
+# loads and stores); tohost's address is loaded into one at the end.
+REGS = [f"x{i}" for i in range(1, 32) if i not in (2, 8)]
+# The registers C's three-bit fields reach, s0 aside.
+CREGS = [f"x{i}" for i in range(9, 16)]
+BUF_BYTES = 512
+
+
+def compressible(rng):
+    """One instruction in a shape that C or Zcb has a 16-bit form for."""
+    r = rng.choice(CREGS)
+    k = rng.randrange(9)
+    if k == 0:
+        op = rng.choice("sub xor or and subw addw mul".split())
+        return f"{op:9} {r}, {r}, {rng.choice(CREGS)}"
+    if k == 1:
+        rd = rng.choice(REGS)
+        return rng.choice([f"add       {rd}, {rd}, {rng.choice(REGS)}",
+                           f"mv        {rd}, {rng.choice(REGS)}"])
+    if k == 2:
+        op = rng.choice(["srli", "srai", "slli"])
+        return f"{op:9} {r}, {r}, {rng.randint(1, 63)}"
+    if k == 3:
+        op = rng.choice(["andi", "addi", "addiw"])
+        imm = rng.randint(-32, 31) or 1
+        return f"{op:9} {r}, {r}, {imm}"
+    if k == 4:
+        rd = rng.choice(REGS)
+        if rng.random() < 0.5:
+            return f"li        {rd}, {rng.randint(-32, 31)}"
+        return f"lui       {rd}, {rng.choice([rng.randint(1, 31), rng.randint(0xfffe0, 0xfffff)]):#x}"
+    if k == 5:
+        op = rng.choice("zext.b sext.b zext.h sext.h zext.w not".split())
+        return f"{op:9} {r}, {r}"
+    if k == 6:     # off s0: C's and Zcb's loads
+        op, off = rng.choice([("lw", 4 * rng.randrange(32)), ("ld", 8 * rng.randrange(32)),
+                              ("lbu", rng.randrange(4)), ("lh", 2 * rng.randrange(2)),
+                              ("lhu", 2 * rng.randrange(2))])
+        return f"{op:9} {r}, {off}(s0)"
+    if k == 7:     # and stores
+        op, off = rng.choice([("sw", 4 * rng.randrange(32)), ("sd", 8 * rng.randrange(32)),
+                              ("sb", rng.randrange(4)), ("sh", 2 * rng.randrange(2))])
+        return f"{op:9} {r}, {off}(s0)"
+    rd = rng.choice(REGS)  # off sp, any register
+    op, off = rng.choice([("lw", 4 * rng.randrange(64)), ("ld", 8 * rng.randrange(64)),
+                          ("sw", 4 * rng.randrange(64)), ("sd", 8 * rng.randrange(64))])
+    return f"{op:9} {rd}, {off}(sp)"
 
 
 def value(rng):
@@ -73,9 +121,12 @@ def main():
     ]
     for r in REGS:
         out.append(f"    li    {r}, {value(rng):#x}")
+    out += ["    la    sp, buf", "    la    s0, buf"]
     for _ in range(args.count):
         k = rng.random()
-        if k < 0.05:
+        if rng.random() < 0.35:
+            out.append(f"    {compressible(rng)}")
+        elif k < 0.05:
             out.append(f"    li    {rng.choice(REGS)}, {value(rng):#x}")
         elif k < 0.6:
             op = rng.choice(R_OPS)
@@ -100,6 +151,13 @@ def main():
         "    .align 6",
         "    .globl fromhost",
         "fromhost: .dword 0",
+        "",
+        "    .data",
+        "    .align 3",
+        "buf:",
+    ]
+    out += [f"    .dword {value(rng):#x}" for _ in range(BUF_BYTES // 8)]
+    out += [
     ]
     print("\n".join(out))
 
