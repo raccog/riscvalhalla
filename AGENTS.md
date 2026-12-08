@@ -946,10 +946,12 @@ Ssstateen, Ssnpm, PMP and interrupts on a seven-stage in-order pipeline:
 IF (request the next aligned word, through a translation and PMP answer
 held for the page), IA (align
 16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
-read the registers, guess JALs and backward branches taken), EX (ALU,
+read the registers, guess JALs and backward branches taken, and returns
+from a return-address stack), EX (ALU,
 branches, addresses, and the multiplier/divider and FPU, which hold the
-stage), A1 (a plain load's or store's DTLB lookup), A2 (its PMP check; a
-load from RAM goes to the bus from here) and MEM, the commit stage
+stage), A1 (a plain load's or store's DTLB lookup; a load from RAM whose
+address needs no DTLB compare goes to the bus from here), A2 (its PMP
+check; any other such load goes to the bus from here) and MEM, the commit stage
 (interrupts, every exception, CSRs, the access of anything A1 and A2 did
 not settle, atomics). CPI over `RTL_TESTS` is about 1.6 on the fast bus,
 and about 1.6 for the Linux boot (it was 2.5 for both on the
@@ -977,17 +979,22 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
 
 - MEM holds the oldest instruction not yet retired, and only MEM does
   what cannot be undone: a store, any device access (device reads have
-  effects, and each goes into the step's `Commit`), a CSR write. A2 may
-  read RAM (at or above 0x8000_0000) ahead of it, speculatively, which
-  has no effects: a plain load, translated by A1, sent before PMP's answer
+  effects, and each goes into the step's `Commit`), a CSR write. A1 or
+  A2 may read RAM (at or above 0x8000_0000) ahead of it, speculatively,
+  which has no effects: a plain load, sent before PMP's answer in A2
   (which decides only whether MEM uses the response) and never past an
-  older store in MEM that is not yet on the bus. MEM retires it as its
+  older store in A2, or in MEM and not yet on the bus. A1 sends it when
+  its physical address needs no DTLB compare: without translation, or on
+  the page of the last access A1 found in the DTLB that a load may use
+  (`lp_*`, forgotten at every flush, and carried into A2 as the address
+  PMP checks); otherwise A2 sends it. MEM retires it as its
   response comes, or takes the slow path (NEW) if PMP refused; a flush
-  orphans it, and its response is dropped. A2 asks only when nothing
+  orphans it, and its response is dropped. A load is sent only when nothing
   else is outstanding on the data bus (or the one outstanding is answered
-  in that cycle) and neither MEM nor the walker wants the bus, and those
-  wait for its answer, so the one response outstanding always has one
-  owner.
+  in that cycle), A2 has no load of its own to send, and neither MEM nor
+  the walker wants the bus, and those wait for its answer, so the one
+  response outstanding always has one owner (A1's, A2's or MEM's, as the
+  load moves on).
 - A store that A1 and A2 settled (one piece, translated, PMP passed) to
   RAM below the core's `ram_top` input is posted: it retires as the bus
   takes it, and its response is dropped. So nothing below `ram_top` may
@@ -1032,9 +1039,12 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
 - EX gets results from A1, A2 and MEM by forwarding, the youngest first,
   only from the result each received from EX, and ID reads the register
   file with the retiring value bypassed in. A result MEM itself produces (a load's, an
-  atomic's, a CSR read) is never forwarded: EX waits until it is in the
-  register file. muldiv and fpu take `kill`, so a flush abandons their
-  operation.
+  atomic's, a CSR read) is not forwarded: EX waits until it is in the
+  register file. The exception is a load whose response came while it was
+  in A1 or A2: it enters MEM with its value, extended (or NaN-boxed),
+  registered in its result (`m_ld_fwd`), so a load-use stall is two cycles
+  on the fast bus rather than three. muldiv and fpu take `kill`, so a
+  flush abandons their operation.
 - A CSR instruction takes two cycles in MEM: the first reads (and is the
   one interrupts are decided in), the second writes and retires. Since
   every CSR instruction that could change them flushes, values the core
@@ -1242,15 +1252,30 @@ Choices in the core worth knowing:
   6, or 7 while frm holds 5 to 7, are illegal. The f registers start at
   zero. RVFI reports an f register write in `rvfi_frd_*`, and `dbg_f_*`
   reads them for the checker.
-- `rtl/muldiv.sv` multiplies with twelve 24x17 DSP48 products of the
-  magnitudes' slices (as the FPU does), summed over four cycles, so every
-  multiplication takes 10 cycles whatever its operands: constant-time as
-  Zkt requires (keep it so: Zkt lists MUL, MULH, MULHSU, MULHU and MULW).
+- `rtl/muldiv.sv` multiplies in a four-stage pipeline with no enables:
+  twelve signed 25x18 DSP48 products of the operands' slices (taken as
+  65-bit two's complement, so signed and unsigned are one case), a
+  carry-save tree that sums them to two rows with no carry chain (a
+  signed row enters with its sign bit inverted and one constant row takes
+  the difference back), two 64-bit adds (the high half's for either
+  carry), and the answer picked by the low half's carry. Every
+  multiplication holds EX for 4 cycles whatever its operands:
+  constant-time as Zkt requires (keep it so: Zkt lists MUL, MULH, MULHSU,
+  MULHU and MULW; nothing may look at the data to decide a cycle count).
   Division is a restoring loop, a bit per cycle, that first sheds the
   dividend's leading zero bytes, so it takes 5 to 69 cycles (Zkt does not
-  cover division). Both work on magnitudes and put the sign back; W forms
+  cover division); it works on magnitudes and puts the sign back. W forms
   run as 64-bit operations on the extended low words, and division by
   zero is special-cased, which gives every spec edge case.
+- Returns are predicted in ID from an 8-entry circular return-address
+  stack, told by the link registers (x1, x5) as the spec's hints say: a
+  JAL or JALR that links pushes, a JALR through a link register that does
+  not link it again pops, one linking the other link register pops and
+  pushes. It moves as an instruction leaves ID, which never happens on a
+  path a branch in EX leaves, so only a trap or flush puts it out of
+  step. Only a return with no offset is predicted, so EX checks it as
+  rs1 against the guessed target, with no add; anything wrong is EX's
+  redirect as before.
 
 `tests/rtl/randops.py` writes a random program of RV64I, M, A, F, D, Zfa,
 Zfhmin, Zba, Zbb, Zbs and Zicond operations over edge-case and random
@@ -1517,7 +1542,9 @@ What keeps it there, to preserve when changing the core:
 
 - The buses are driven from registers: a fetch from fpc with the page's
   held translation and PMP answer, a data access from REQ, or a
-  speculative load from A2 (the address A1 translated, with the PPN its
+  speculative load from A1 (its untranslated address, or the PPN of the
+  last DTLB hit kept in `lp_*`: a 52-bit compare, never the DTLB's own) or
+  from A2 (the address A1 translated, with the PPN its
   DTLB lookup registered; PMP answers in A2 but only decides whether MEM
   keeps the response, so it does not reach the bus). The 64-bit compare
   against `ram_top` for posted stores is a tree (`below()` in core.sv). A redirect

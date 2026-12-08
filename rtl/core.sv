@@ -190,13 +190,15 @@ module core
     //   IA   align: take the next instruction (16 or 32 bits, a 32-bit one
     //        perhaps straddling two words) from the queue of fetched words
     //   ID   decode and read the registers; guess JALs and backward
-    //        branches taken
+    //        branches taken, and returns from a return-address stack
     //   EX   the ALU, branches and jumps (checking ID's guess), the
     //        address of a load or store, and the multicycle units (M's
     //        multiplier/divider and the FPU), which hold the stage
-    //   A1   a plain load's or store's DTLB lookup
-    //   A2   ... and its PMP check; a load from memory goes to the bus
-    //        from here, speculatively
+    //   A1   a plain load's or store's DTLB lookup; a load from memory
+    //        whose address needs no DTLB compare goes to the bus from here,
+    //        speculatively
+    //   A2   ... and its PMP check; any other such load goes to the bus
+    //        from here
     //   MEM  the commit stage: interrupts, every exception, CSRs, MRET and
     //        SRET, and loads, stores and atomics (translated by the DTLB,
     //        or by a walk, and checked by PMP, a piece at a time, before
@@ -210,9 +212,10 @@ module core
     // ones were fetched or decided under (a CSR instruction, MRET, SRET,
     // FENCE.I, SFENCE.VMA, WFI), flush everything behind it and refetch
     // from where the next step begins (but for a CSR instruction that
-    // changes nothing they depend on: see m_serial). Prediction is static:
-    // IF runs on sequentially, ID redirects it for a JAL or a backward
-    // branch, and EX for a JALR or a branch ID guessed wrong.
+    // changes nothing they depend on: see m_serial). Prediction is static
+    // but for returns: IF runs on sequentially, ID redirects it for a JAL,
+    // a backward branch or a return (to the top of the return-address
+    // stack), and EX for any other JALR or a guess that was wrong.
     //
     // Interrupts are decided in MEM, in the first cycle an instruction is
     // there, before it does anything: if one is due it is taken in that
@@ -224,7 +227,8 @@ module core
     //
     // Results reach EX from A1, A2 and MEM by forwarding; a load's value,
     // and any result MEM itself produces (CSR reads, atomics), only as it
-    // retires, so EX waits for it then. ID reads the register file with
+    // retires, so EX waits for it then -- but for a load whose response
+    // came before it reached MEM, which carries its value there. ID reads the register file with
     // the retiring value bypassed in.
     //
     // A step retires at one clock edge, where the register files, CSRs and
@@ -602,8 +606,30 @@ module core
     // Static prediction: a JAL, and a branch backwards (a loop's), is
     // taken. ID redirects IF to its target as it passes it on; EX checks.
     wire d_good = d_flt == FLT_NONE && dd.legal && (!d_comp || d_clegal);
-    wire d_pred = d_good && (dd.kind == K_JAL || (dd.kind == K_BRANCH && dd.imm[63]));
-    assign d_target = d_pc + dd.imm;
+
+    // Returns are predicted from a return-address stack, RAS_DEPTH deep
+    // and circular (an overflow loses the oldest entry; an underflow
+    // predicts garbage, which EX corrects). Calls and returns are told by
+    // the link registers, x1 and x5, as the spec's hints have it: a JAL or
+    // JALR that links pushes its return address, a JALR through a link
+    // register that does not link it again pops, and one that links a
+    // different link register pops and pushes (a coroutine swap). The
+    // stack moves as an instruction leaves ID (d_go), which is never on a
+    // path that a branch in EX would leave, so only a trap or another
+    // flush can leave it out of step with the program, and only for a
+    // misprediction or two. Only a return with no offset is predicted, so
+    // that EX checks the guess against rs1 without an add.
+    localparam int RAS_DEPTH = 8;
+    logic [63:0] ras [RAS_DEPTH];
+    logic [2:0]  ras_ptr;           // the top entry
+    wire d_link_rd  = dd.rd == 5'd1 || dd.rd == 5'd5;
+    wire d_link_rs1 = dd.rs1 == 5'd1 || dd.rs1 == 5'd5;
+    wire d_jump     = d_good && (dd.kind == K_JAL || dd.kind == K_JALR);
+    wire d_push     = d_jump && d_link_rd;
+    wire d_pop      = d_jump && dd.kind == K_JALR && d_link_rs1 && !(d_link_rd && dd.rs1 == dd.rd);
+    wire d_ret      = d_pop && dd.imm == '0;
+    wire d_pred = d_good && (dd.kind == K_JAL || (dd.kind == K_BRANCH && dd.imm[63])) || d_ret;
+    assign d_target = d_ret ? ras[ras_ptr] : d_pc + dd.imm;
 
     // ------------------------------------------------------------------
     // EX
@@ -613,7 +639,10 @@ module core
     decoded_t    xd;
     logic        x_clegal;
     logic [1:0]  x_flt;
-    logic        x_pred;                        // ID guessed it taken
+    logic        x_pred;                        // ID guessed it taken (a return: its target)
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [63:0] x_ptarget;                     // ... a return's guessed target (bit 0 unused)
+    /* verilator lint_on UNUSEDSIGNAL */
     logic [63:0] x_r1, x_r2, x_f1, x_f2, x_f3;  // operands as ID read them, kept current
     logic        x_started, x_done;             // the multicycle unit's progress
     logic [63:0] x_res;
@@ -625,9 +654,12 @@ module core
     // exists only in the cycle it retires, which is when EX's operand
     // registers take it (below): EX waits until then, and uses it a cycle
     // later, so that nothing from the data bus reaches EX's adders and
-    // compares in the cycle it arrives.
+    // compares in the cycle it arrives. The exception is a load whose
+    // response came while it was in A1 or A2: it enters MEM with its value
+    // registered in m_result (m_ld_fwd), and is forwarded like the rest.
     logic        m_flt_none;
     logic [63:0] m_result;
+    logic        m_ld_fwd;      // MEM's load has its value in m_result already
     logic        a1_valid, a2_valid;
     stage_t      a1, a2;
     /* verilator lint_off UNUSEDSIGNAL */
@@ -651,7 +683,7 @@ module core
         f.a1   = w1 && d1.rd == r;
         f.a2   = !f.a1 && w2 && d2.rd == r;
         f.m    = !f.a1 && !f.a2 && wm && dm.rd == r;
-        f.late = (f.a1 && made_late(d1)) || (f.a2 && made_late(d2)) || (f.m && made_late(dm));
+        f.late = (f.a1 && made_late(d1)) || (f.a2 && made_late(d2)) || (f.m && made_late(dm) && !m_ld_fwd);
         return f;
     endfunction
     fwd_t fx1, fx2, ff1, ff2, ff3;
@@ -719,7 +751,8 @@ module core
     // Where ID's guess was wrong: a JALR (never guessed), a JAL not guessed
     // (one that was not good in ID cannot be good here), or a branch whose
     // outcome differs.
-    wire x_wrong = x_good && (xd.kind == K_JALR || (xd.kind == K_JAL && !x_pred)
+    wire x_wrong = x_good && ((xd.kind == K_JALR && !(x_pred && rs1v[63:1] == x_ptarget[63:1]))
+                              || (xd.kind == K_JAL && !x_pred)
                               || (xd.kind == K_BRANCH && taken != x_pred));
     assign x_redirect_pc = xd.kind == K_BRANCH && !taken ? x_pc_next : x_target;
 
@@ -913,6 +946,8 @@ module core
     logic [63:0] sp_haddr;
     logic [3:0]  sp_hsize;
     logic        a2_sd_valid, a2_sd_err, m_sd_valid, m_sd_err;
+    logic        a1_sp, a1_sd_valid, a1_sd_err;
+    logic [63:0] a1_sd_data;
     logic [63:0] a2_sd_data, m_sd_data;
     wire         rsp_sp = dmem_rsp_valid && sp_out;
     logic        bus_mine;      // MEM and the walker may ask: nothing of A2's or a posted store's is in the way
@@ -1005,14 +1040,18 @@ module core
     // a CBO) takes MEM's slow path from NEW, which decides it all again.
     //
     // A load from memory (at or above MEM_BASE, where reads have no
-    // effects) is sent to the bus from A2, speculatively: older
+    // effects) is sent to the bus from A1 when its physical address comes
+    // from registers (see lp_* below), else from A2, speculatively: older
     // instructions may yet trap or redirect, which only wastes the read.
     // MEM then retires it as its response comes (SPEC), a cycle after it
-    // arrives at the least. A2 sends one only when nothing else is
-    // outstanding on the data bus (or the one outstanding is answered in
-    // that cycle), never past an older store in MEM that has not gone to
-    // the bus, and only when neither MEM nor the walker wants the bus,
-    // so the one response outstanding always has one owner. Stores,
+    // arrives at the least; one that came while the load was in A1 or A2
+    // goes to MEM with it, already extended into m_result, from where EX
+    // may take it. A load is sent only when nothing else is outstanding
+    // on the data bus (or the one outstanding is answered in that cycle),
+    // never past an older store in A2, or in MEM that has not gone to the
+    // bus, and only when neither MEM nor the walker wants the bus, so the
+    // one response outstanding always has one owner (A1's, A2's or MEM's,
+    // as the load moves on); A2's own load goes before A1's. Stores,
     // device reads and the rest wait for MEM, which alone is not
     // speculative.
     wire [3:0]  a1_size  = a1.d.kind == K_CBO ? 4'd1 : 4'd1 << a1.d.funct3[1:0];
@@ -1023,7 +1062,7 @@ module core
     wire [3:0]  a1_len0  = a1_cross ? 4'd8 - {1'b0, a1.va[2:0]} : a1_size;
     wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc;
     wire        a1_fast  = a1_plain && !a1_cross
-                        && (!xl_d || (dtlb_hit && !perm_bad(dtlb_perm, 1'b0, a1.d.kind == K_STORE,
+                        && (!xl_d || a1_lp || (dtlb_hit && !perm_bad(dtlb_perm, 1'b0, a1.d.kind == K_STORE,
                                                             d_priv == PRIV_S, sum, mxr)));
     logic        a2_fast, a2_cross;
     logic [43:0] a2_ppn;
@@ -1034,6 +1073,24 @@ module core
     // MPRV, satp's mode) does not lead into PMP's compares; those change
     // only by trap, xRET or a CSR write, which flush A1 and A2.
     logic [63:0] a2_pa;
+    // A1 sends a plain load from memory to the bus itself, a cycle before
+    // A2 would, when its physical address comes from registers alone:
+    // without translation, or on the page of the last access A1 found in
+    // the DTLB that a load may use (lp_*), kept so that no DTLB compare
+    // leads to the bus. lp_* is forgotten at every flush, which covers
+    // everything that changes translation or the privilege it is checked
+    // at. A load A1 sends this way takes that page into A2 too, so the
+    // address PMP checks is the one on the bus.
+    logic        lp_valid;
+    logic [51:0] lp_vpn;
+    logic [43:0] lp_ppn;
+    wire        a1_lp      = lp_valid && a1.d.kind == K_LOAD && a1.va[63:12] == lp_vpn;
+    wire [43:0] a1_ppn     = a1_lp ? lp_ppn : dtlb_ppn;
+    wire [63:0] a1_pa      = xl_d ? {8'b0, lp_ppn, a1.va[11:0]} : a1.va;
+    wire        lp_take    = a1_valid && a1_plain && xl_d && !tlb_mem && dtlb_hit
+                          && !perm_bad(dtlb_perm, 1'b0, 1'b0, d_priv == PRIV_S, sum, mxr);
+    wire        a1_spec_ok = a1_valid && a1.d.kind == K_LOAD && !a1.exc && !a1_cross
+                          && (!xl_d || a1_lp) && a1_pa[63:31] != '0;
     wire        a2_dev = a2_pa[63:31] == '0;    // below MEM_BASE: a device, whose reads have effects
     wire        a2_spec_ok = a2_valid && a2_fast && a2.d.kind == K_LOAD && !a2_dev;
     // A store to RAM cannot fail on the bus (fast: it is in one page), so
@@ -1056,6 +1113,26 @@ module core
             3'b110:  load_value = {32'b0, ld_bytes[31:0]};                 // LWU
             default: load_value = ld_bytes;                                // LD
         endcase
+
+    // The value of a load whose response came before it reached MEM, for
+    // m_result: the bytes A2 kept, or that arrive as it moves on.
+    wire [63:0] a2_ld_bytes = a2_sd_valid ? a2_sd_data : dmem_rsp_rdata;
+    logic [63:0] a2_ld_value;
+    always_comb
+        if (a2.d.fp)
+            a2_ld_value = a2.d.funct3[1:0] == 2'd3 ? a2_ld_bytes
+                        : a2.d.funct3[1:0] == 2'd2 ? {32'hFFFF_FFFF, a2_ld_bytes[31:0]}
+                                                   : {48'hFFFF_FFFF_FFFF, a2_ld_bytes[15:0]};
+        else
+            case (a2.d.funct3)
+                3'b000:  a2_ld_value = {{56{a2_ld_bytes[7]}},  a2_ld_bytes[7:0]};
+                3'b001:  a2_ld_value = {{48{a2_ld_bytes[15]}}, a2_ld_bytes[15:0]};
+                3'b010:  a2_ld_value = {{32{a2_ld_bytes[31]}}, a2_ld_bytes[31:0]};
+                3'b100:  a2_ld_value = {56'b0, a2_ld_bytes[7:0]};
+                3'b101:  a2_ld_value = {48'b0, a2_ld_bytes[15:0]};
+                3'b110:  a2_ld_value = {32'b0, a2_ld_bytes[31:0]};
+                default: a2_ld_value = a2_ld_bytes;
+            endcase
 
     wire [63:0] size_mask = m_d.funct3[1:0] == 2'd3 ? '1 : ~({64{1'b1}} << (8 * mem_size));
 
@@ -1377,15 +1454,21 @@ module core
                  || (m_state == M_WAIT && m_d.kind == K_STORE && (bp || !crossing));
     wire sp_new   = a2_spec_ok && !a2_sp && !a2_sd_valid && !sp_hold && sp_order
                  && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
-    wire sp_req   = sp_hold || sp_new;
+    // A1's load may go once A2 has none of its own to send, when nothing
+    // older that writes memory is in A2 (MEM's is covered by sp_order).
+    wire a2_wants = a2_spec_ok && !a2_sp && !a2_sd_valid;
+    wire a2_writes = a2_valid && a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO};
+    wire a1_new   = a1_spec_ok && !a1_sp && !a1_sd_valid && !a2_wants && !a2_writes && !sp_hold
+                 && sp_order && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
+    wire sp_req   = sp_hold || sp_new || a1_new;
     // Requests go out from registers alone (REQ, the walker's REQ, A2's
     // registers), never in CHK's or A2's PMP cycle's logic, so that PMP's
     // compares do not lead to the bus.
     assign dmem_req_valid = wk_req || m_req || sp_req;
     assign dmem_req_addr  = sp_hold ? sp_haddr : wk_state == WK_REQ ? pte_addr
-                          : !m_req_st ? a2_pa : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
+                          : !m_req_st ? (a2_wants ? a2_pa : a1_pa) : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
     assign dmem_req_size  = sp_hold ? sp_hsize : wk_state == WK_REQ ? 4'd8
-                          : !m_req_st ? a2_len0 : cbo_zero ? 4'd8 : bp ? len1 : len0;
+                          : !m_req_st ? (a2_wants ? a2_len0 : a1_size) : cbo_zero ? 4'd8 : bp ? len1 : len0;
     assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && m_req_st
                          && (m_state == M_AMO_ST
                              || (m_state == M_REQ
@@ -1427,6 +1510,7 @@ module core
             fq_head      <= '0;
             fq_count     <= '0;
             d_valid      <= 1'b0;
+            ras_ptr      <= '0;
             x_valid      <= 1'b0;
             x_started    <= 1'b0;
             x_done       <= 1'b0;
@@ -1440,6 +1524,10 @@ module core
             d_busy       <= 1'b0;
             a2_sp        <= 1'b0;
             a2_sd_valid  <= 1'b0;
+            a1_sp        <= 1'b0;
+            a1_sd_valid  <= 1'b0;
+            lp_valid     <= 1'b0;
+            m_ld_fwd     <= 1'b0;
             m_sp         <= 1'b0;
             m_sd_valid   <= 1'b0;
             wk_state     <= WK_IDLE;
@@ -1524,6 +1612,11 @@ module core
             // do not wait on the trap and redirect decisions.
             if (redirect)    d_valid <= 1'b0;
             else if (d_free) d_valid <= al_deliver;
+            if (d_go && (d_push || d_pop)) begin
+                // Pop and push together replace the top.
+                if (d_push) ras[d_push && !d_pop ? ras_ptr + 3'd1 : ras_ptr] <= d_pc + (d_comp ? 64'd2 : 64'd4);
+                ras_ptr <= ras_ptr + 3'(d_push && !d_pop) - 3'(d_pop && !d_push);
+            end
             if (d_free) begin
                 d_pc    <= apc;
                 d_insn  <= al_insn;
@@ -1552,6 +1645,7 @@ module core
                 x_flt     <= d_flt;
                 x_ftval   <= d_ftval;
                 x_pred    <= d_pred;
+                x_ptarget <= d_target;
                 x_r1      <= d_r1;
                 x_r2      <= d_r2;
                 x_f1      <= d_f1;
@@ -1584,8 +1678,8 @@ module core
                 a2           <= a1;
                 a2_fast      <= a1_fast;
                 a2_cross     <= a1_cross;
-                a2_ppn       <= dtlb_ppn;
-                a2_pa        <= xl_d ? {8'b0, dtlb_ppn, a1.va[11:0]} : a1.va;
+                a2_ppn       <= a1_ppn;
+                a2_pa        <= xl_d ? {8'b0, a1_ppn, a1.va[11:0]} : a1.va;
                 a2_len0      <= a1_len0;
                 a2_len1      <= a1_size - a1_len0;
                 a2_va1       <= {a1.va[63:12] + 52'd1, 12'b0};
@@ -1596,11 +1690,20 @@ module core
             d_busy  <= d_acc || (d_busy && !dmem_rsp_valid);
             sp_out  <= sp_acc || ps_acc || (sp_out && !dmem_rsp_valid);
             sp_hold <= sp_req && !dmem_req_ready;
-            if (sp_new && !dmem_req_ready) begin
-                sp_haddr <= a2_pa;
-                sp_hsize <= a2_len0;
+            if ((sp_new || a1_new) && !dmem_req_ready) begin
+                sp_haddr <= sp_new ? a2_pa : a1_pa;
+                sp_hsize <= sp_new ? a2_len0 : a1_size;
+            end
+            // The last page A1 found in the DTLB for a load.
+            if (m_flush) lp_valid <= 1'b0;
+            else if (lp_take) begin
+                lp_valid <= 1'b1;
+                lp_vpn   <= a1.va[63:12];
+                lp_ppn   <= dtlb_ppn;
             end
             if (m_flush) begin
+                a1_sp       <= 1'b0;
+                a1_sd_valid <= 1'b0;
                 a2_sp       <= 1'b0;
                 a2_sd_valid <= 1'b0;
                 m_sp        <= 1'b0;
@@ -1617,9 +1720,12 @@ module core
                     m_sd_data  <= dmem_rsp_rdata;
                     m_sd_err   <= dmem_rsp_err;
                 end
+                // A1's load takes its request, or its response, on to A2.
                 if (a2_accept) begin
-                    a2_sp       <= 1'b0;
-                    a2_sd_valid <= 1'b0;
+                    a2_sp       <= a1_go && ((a1_sp && !rsp_sp) || a1_new);
+                    a2_sd_valid <= a1_go && (a1_sd_valid || (a1_sp && rsp_sp));
+                    a2_sd_data  <= a1_sd_valid ? a1_sd_data : dmem_rsp_rdata;
+                    a2_sd_err   <= a1_sd_valid ? a1_sd_err : dmem_rsp_err;
                 end else if (a2_sp && rsp_sp) begin
                     a2_sp       <= 1'b0;
                     a2_sd_valid <= 1'b1;
@@ -1628,11 +1734,23 @@ module core
                 end else if (sp_new) begin
                     a2_sp       <= 1'b1;
                 end
+                if (a1_accept) begin
+                    a1_sp       <= 1'b0;
+                    a1_sd_valid <= 1'b0;
+                end else if (a1_sp && rsp_sp) begin
+                    a1_sp       <= 1'b0;
+                    a1_sd_valid <= 1'b1;
+                    a1_sd_data  <= dmem_rsp_rdata;
+                    a1_sd_err   <= dmem_rsp_err;
+                end else if (a1_new) begin
+                    a1_sp       <= 1'b1;
+                end
             end
 
             // ---------------- MEM ----------------
             if (m_flush) begin
-                m_valid <= 1'b0;
+                m_valid  <= 1'b0;
+                m_ld_fwd <= 1'b0;
             end else if (m_accept) begin
                 m_valid <= a2_go;
                 // Fast: a load already sent (or answered) waits in SPEC,
@@ -1651,7 +1769,11 @@ module core
                 m_exc       <= a2.exc;
                 m_exc_cause <= a2.exc_cause;
                 m_exc_tval  <= a2.exc_tval;
-                m_result  <= a2.result;
+                // A load whose response is in already carries its value,
+                // which EX may then take from MEM (m_ld_fwd).
+                m_result  <= a2.d.kind == K_LOAD ? a2_ld_value : a2.result;
+                m_ld_fwd  <= a2_go && a2_pass && a2.d.kind == K_LOAD && !a2_dev
+                          && (a2_sd_valid || (a2_sp && rsp_sp));
                 m_flags   <= a2.flags;
                 m_next_pc <= a2.next_pc;
                 m_rs1     <= a2.rs1;
