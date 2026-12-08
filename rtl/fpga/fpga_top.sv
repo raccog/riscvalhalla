@@ -17,7 +17,7 @@ module fpga_top (
     logic [3:0]  dmem_req_size;
 
     core u_core (
-        .clk, .rst, .boot_addr(64'h8000_0000),
+        .clk, .rst, .boot_addr(64'h8000_0000), .ram_top(64'h8800_0000),
         .imem_req_valid, .imem_req_ready(sh[0]), .imem_req_addr,
         .imem_rsp_valid(sh[1]), .imem_rsp_rdata(sh[33:2]), .imem_rsp_err(sh[34]),
         .dmem_req_valid, .dmem_req_ready(sh[35]), .dmem_req_addr, .dmem_req_size,

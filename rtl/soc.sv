@@ -30,6 +30,7 @@ module soc (
     input  logic        clk,
     input  logic        rst,
     input  logic [63:0] boot_addr,
+    input  logic [63:0] ram_top,
 
     output logic        imem_req_valid,
     input  logic        imem_req_ready,
@@ -116,7 +117,7 @@ module soc (
     logic        irq_mei, irq_mti, irq_msi, irq_sei;
 
     `CORE_MODULE u_core (
-        .clk, .rst, .boot_addr,
+        .clk, .rst, .boot_addr, .ram_top,
         .imem_req_valid, .imem_req_ready, .imem_req_addr,
         .imem_rsp_valid, .imem_rsp_rdata, .imem_rsp_err,
         .dmem_req_valid(c_req_valid), .dmem_req_ready(c_req_ready),

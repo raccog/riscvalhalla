@@ -13,6 +13,9 @@ module smoke_core (
     input  logic        clk,
     input  logic        rst,
     input  logic [63:0] boot_addr,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic [63:0] ram_top,        // it has no posted stores
+    /* verilator lint_on UNUSEDSIGNAL */
 
     output logic        imem_req_valid,
     input  logic        imem_req_ready,

@@ -1,16 +1,23 @@
-// The M extension: a shift-add multiplier and a restoring divider sharing
-// one 64-step loop, one bit per cycle. Every operation takes the same 64
-// cycles whatever its operands, so multiplication is constant-time, as
-// Zkt asks of MUL, MULH, MULHSU, MULHU and MULW (and division is too,
-// though Zkt does not ask it).
+// The M extension: a multiplier built of DSP48 slices, and a restoring
+// divider, one quotient bit per cycle.
+//
+// A multiplication is twelve 24-by-17-bit products of the magnitudes'
+// slices (one DSP48 each, as in the FPU), summed over four cycles, one
+// adder deep in each: every multiplication takes the same 10 cycles from
+// start to done whatever its operands, so it is constant-time, as Zkt asks
+// of MUL, MULH, MULHSU, MULHU and MULW. Keep it so.
+//
+// A division skips the dividend's leading zero bytes (shifting them out in
+// a cycle of its own), then runs a step for each bit left: from 5 cycles
+// (a zero dividend) to 69. Zkt does not ask division to be constant-time.
 //
 // `start` (for one cycle, while idle) latches the operands; `done` is high
-// for one cycle when `result` is ready, 68 cycles later. `kill` abandons
-// the operation in flight (the pipeline flushed the instruction that
-// started it), leaving the unit idle at once. Both work on
-// magnitudes: signed operands are made positive first and the sign put
-// back on the result, each in a cycle of its own (a 64- or 128-bit
-// negation is a long carry), around the 64 steps and a cycle to select.
+// for one cycle when `result` is ready. `kill` abandons the operation in
+// flight (the pipeline flushed the instruction that started it), leaving
+// the unit idle at once. Both work on magnitudes: signed operands are made
+// positive first and the sign put back on the result, each in a cycle of
+// its own (a 64- or 128-bit negation is a long carry), around the steps
+// and a cycle to select.
 //
 // W forms take the low words, sign- or zero-extended to 64 bits, run the
 // 64-bit operation, and sign-extend the low word of the answer. That gives
@@ -44,6 +51,7 @@ module muldiv
     wire b_neg = b_signed && bx[63];
 
     logic         busy, prep;   // prep: the operands are not yet magnitudes
+    logic         skip;         // a division's dividend has its zero bytes to shed
     logic         lo_neg, d_neg;
     logic         lo_zero;      // the low half was zero: its negation carries
     logic [6:0]   count;
@@ -56,9 +64,28 @@ module muldiv
     // dividend shifting into it, quotient bits shifting in behind.
     logic [63:0]  hi, lo;
 
-    wire [64:0] sum  = {1'b0, hi} + {1'b0, d_q};          // multiply step
     wire [64:0] rem2 = {hi, lo[63]};                       // divide step: shift in a bit
     wire [64:0] diff = rem2 - {1'b0, d_q};
+
+    // The dividend's leading zero bytes, which change no step but the
+    // shift: the steps start that many bits on.
+    logic [3:0] zbytes;
+    always_comb begin
+        zbytes = 4'd8;
+        for (int i = 0; i < 8; i++)
+            if (lo[8 * i +: 8] != '0) zbytes = 4'(7 - i);
+    end
+
+    // The product: slices of d_q (24 bits, three) by slices of lo (17
+    // bits, four); then summed in pairs, a level each cycle (MUL2..MUL5).
+    logic [2:0]   mstep;        // which of the multiply's cycles comes next (0: none)
+    logic [40:0]  pq [3][4];
+    logic [57:0]  pt0 [3];      // slices 0 and 1 of lo, for each slice of d_q
+    logic [57:0]  pt1 [3];      // ... and slices 2 and 3
+    logic [91:0]  pr [3];       // all of lo, for each slice of d_q
+    logic [115:0] pp01;
+    wire  [71:0]  dq_pad = {8'b0, d_q};
+    wire  [67:0]  lo_pad = {4'b0, lo};
 
     always_ff @(posedge clk) begin
         done <= 1'b0;
@@ -67,6 +94,8 @@ module muldiv
         end else if (start && !busy) begin
             busy      <= 1'b1;
             prep      <= 1'b1;
+            skip      <= is_div;
+            mstep     <= is_div ? 3'd0 : 3'd1;
             count     <= '0;
             op_q      <= op;
             word_q    <= word;
@@ -87,6 +116,33 @@ module muldiv
                 prep <= 1'b0;
                 if (lo_neg) lo  <= -lo;
                 if (d_neg)  d_q <= -d_q;
+            end else if (skip) begin
+                skip  <= 1'b0;
+                lo    <= lo << {zbytes, 3'b000};
+                count <= {zbytes, 3'b000};
+            end else if (mstep != 3'd0) begin
+                // The multiply's five cycles, then on to the sign (64).
+                mstep <= mstep == 3'd5 ? 3'd0 : mstep + 3'd1;
+                case (mstep)
+                    3'd1:
+                        for (int i = 0; i < 3; i++)
+                            for (int j = 0; j < 4; j++)
+                                pq[i][j] <= 41'(dq_pad[24 * i +: 24] * lo_pad[17 * j +: 17]);
+                    3'd2:
+                        for (int i = 0; i < 3; i++) begin
+                            pt0[i] <= {41'(pq[i][1]) + 41'(pq[i][0][40:17]), pq[i][0][16:0]};
+                            pt1[i] <= {41'(pq[i][3]) + 41'(pq[i][2][40:17]), pq[i][2][16:0]};
+                        end
+                    3'd3:
+                        for (int i = 0; i < 3; i++)
+                            pr[i] <= {58'(pt1[i]) + 58'(pt0[i][57:34]), pt0[i][33:0]};
+                    3'd4:
+                        pp01 <= {92'(pr[1]) + 92'(pr[0][91:24]), pr[0][23:0]};
+                    default: begin
+                        {hi, lo} <= {80'(pp01[115:48]) + pr[2][79:0], pp01[47:0]};
+                        count    <= 7'd64;
+                    end
+                endcase
             end else if (count == 7'd66) begin
                 busy   <= 1'b0;
                 done   <= 1'b1;
@@ -106,11 +162,7 @@ module muldiv
                 if (neg_q && !by_zero_q) lo <= -lo;
             end else begin
                 count <= count + 7'd1;
-                if (!div_q) begin
-                    // Add the multiplicand in if the multiplier's low bit
-                    // is set, then shift the whole register right.
-                    {hi, lo} <= lo[0] ? {sum, lo[63:1]} : {1'b0, hi, lo[63:1]};
-                end else if (!diff[64]) begin
+                if (!diff[64]) begin
                     hi <= diff[63:0];
                     lo <= {lo[62:0], 1'b1};
                 end else begin

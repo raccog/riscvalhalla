@@ -19,6 +19,8 @@
 //     --mem-stall P        hold ready low on P percent of cycles, at random
 //     --seed N             for --mem-stall
 //     --ram MIB            RAM from 0x80000000 (default 4, as riscv-tests want)
+//     --profile            at the end, where the cycles went: each gap between
+//                          retirements charged to the step that ends it, by kind
 //     -v                   more about each run: how Spike differs at reset
 //
 //   sim --boot FW [--kernel Image] [--dtb FILE.dtb] [options]
@@ -35,7 +37,9 @@
 // report it: 1 passes, any other odd value fails (test number in the upper
 // bits), and a console write (tag 0x0101) prints a character. The write is
 // judged when a retired store reaches tohost's upper half, which the
-// environment writes last. Exit status 0 when every ELF passed, 1 otherwise.
+// environment writes last (and once memory has it: a store to RAM retires
+// as the bus takes it, and the system model's cache writes memory later).
+// Exit status 0 when every ELF passed, 1 otherwise.
 //
 // The devices are the SoC's own (rtl/clint.sv, rtl/plic.sv, rtl/uart.sv), at
 // the platform's addresses; the UART's output goes to the console. mtime
@@ -145,6 +149,7 @@ struct Options {
     std::string dtb;
     std::string rom;        // the system model's boot ROM image
     u64 progress = 0;
+    bool profile = false;
     std::vector<std::string> elfs;
 };
 
@@ -159,6 +164,86 @@ bool fetchFault(u64 cause) {
     return cause == EXCEPTION_INSTR_ACCESS || cause == EXCEPTION_INSTR_PAGE
         || cause == EXCEPTION_INSTR_GUEST_PAGE;
 }
+
+// --profile: the cycles from one retirement to the next (less a WFI's
+// sleep), charged to the step that ends the gap, by its kind. A step's own
+// stalls (a load's MEM states, a unit's wait for its result) show on its
+// row; bubbles behind a redirect show on the step after the jump, so the
+// gaps are also summed by the kind of the step before ("after").
+enum ProfKind { P_ALU, P_LOAD, P_STORE, P_BRANCH_NT, P_BRANCH_T, P_JAL, P_JALR, P_MUL, P_DIV,
+                P_FP, P_FMA, P_FDIV, P_FLOAD, P_FSTORE, P_CSR, P_AMO, P_SYSTEM, P_FENCE,
+                P_TRAP, P_INTR, P_KINDS };
+const char *const profName[P_KINDS] = {
+    "alu", "load", "store", "branch (not taken)", "branch (taken)", "jal", "jalr", "mul", "div",
+    "fp", "fp fma", "fp div/sqrt", "fp load", "fp store", "csr", "atomic", "system", "fence",
+    "trap", "interrupt"};
+
+ProfKind profKind(u32 insn, bool trap, bool intr, u64 pc, u64 npc) {
+    if (intr) return P_INTR;
+    if (trap) return P_TRAP;
+    const bool comp = (insn & 3) != 3;
+    const u64 len = comp ? 2 : 4;
+    const bool taken = npc != pc + len;
+    if (comp) {
+        const unsigned q = insn & 3, f3 = (insn >> 13) & 7;
+        if (q == 0) {
+            if (f3 == 0) return P_ALU;
+            if (f3 == 1) return P_FLOAD;
+            if (f3 == 5) return P_FSTORE;
+            if (f3 == 4) return (insn >> 11) & 1 ? P_STORE : P_LOAD;   // Zcb
+            return f3 < 4 ? P_LOAD : P_STORE;
+        }
+        if (q == 1) {
+            if (f3 == 5) return P_JAL;
+            if (f3 >= 6) return taken ? P_BRANCH_T : P_BRANCH_NT;
+            if (f3 == 4 && ((insn >> 10) & 7) == 7 && ((insn >> 5) & 3) == 2) return P_MUL;  // c.mul
+            return P_ALU;
+        }
+        if (f3 == 1) return P_FLOAD;
+        if (f3 == 5) return P_FSTORE;
+        if (f3 == 2 || f3 == 3) return P_LOAD;
+        if (f3 >= 6) return P_STORE;
+        if (f3 == 4 && ((insn >> 2) & 31) == 0 && ((insn >> 7) & 31) != 0) return P_JALR;
+        if (f3 == 4 && insn == 0x9002) return P_SYSTEM;    // c.ebreak
+        return P_ALU;
+    }
+    const unsigned op = insn & 0x7f, f3 = (insn >> 12) & 7, f7 = insn >> 25;
+    switch (op) {
+    case 0x03: return P_LOAD;
+    case 0x07: return P_FLOAD;
+    case 0x23: return P_STORE;
+    case 0x27: return P_FSTORE;
+    case 0x63: return taken ? P_BRANCH_T : P_BRANCH_NT;
+    case 0x6f: return P_JAL;
+    case 0x67: return P_JALR;
+    case 0x2f: return P_AMO;
+    case 0x0f: return P_FENCE;
+    case 0x73: return f3 && f3 != 4 ? P_CSR : P_SYSTEM;
+    case 0x33: case 0x3b: return f7 != 1 ? P_ALU : f3 < 4 ? P_MUL : P_DIV;
+    case 0x43: case 0x47: case 0x4b: case 0x4f: return P_FMA;
+    case 0x53: return (f7 >> 2) == 3 || (f7 >> 2) == 11 ? P_FDIV : P_FP;
+    default: return P_ALU;
+    }
+}
+
+struct Profile {
+    u64 count[P_KINDS] = {}, cycles[P_KINDS] = {}, after[P_KINDS] = {};
+    u64 steps = 0, total = 0;
+    void print() const {
+        std::fprintf(stderr, "%-20s %10s %7s %12s %7s %6s %12s %6s\n", "kind", "steps", "share",
+                     "cycles", "share", "CPI", "after", "CPI");
+        for (int k = 0; k < P_KINDS; ++k) {
+            if (!count[k]) continue;
+            std::fprintf(stderr, "%-20s %10" PRIu64 " %6.2f%% %12" PRIu64 " %6.2f%% %6.2f %12" PRIu64 " %6.2f\n",
+                         profName[k], count[k], 100.0 * count[k] / steps, cycles[k],
+                         100.0 * cycles[k] / total, double(cycles[k]) / count[k], after[k],
+                         double(after[k]) / count[k]);
+        }
+        std::fprintf(stderr, "%-20s %10" PRIu64 " %19" PRIu64 " %15.2f\n", "all", steps, total,
+                     steps ? double(total) / steps : 0.0);
+    }
+};
+Profile profile;
 
 // One bus: requests taken at a clock edge, each answered `latency` cycles
 // later, in order. The access itself happens when the request is taken.
@@ -284,6 +369,8 @@ private:
     u16 failCode = 0;
     std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
     u64 idle = 0;                   // cycles a WFI has waited, which count as steps
+    u64 profCycle = RESET_CYCLES - 1, profIdle = 0;  // --profile: the last retirement
+    int profPrev = P_KINDS;
     u64 ticks = 0;                  // mtime_tick pulses given
     bool tickNow = false;           // mtime_tick for the coming cycle
     u64 mtimeNow = 0;               // mtime in the cycle before the edge
@@ -314,6 +401,8 @@ private:
     Commit commitFromRvfi();
     u64 storePaddr = 0;             // where the last RVFI record's store went
     std::optional<Result> checkTohost(const Commit &c);
+    std::optional<Result> judgeTohost();
+    bool tohostRetired = false;     // a retired store reached tohost's upper half; judged once the bus has it
     void hostWrite(u64 addr, u64 value);
 };
 
@@ -518,6 +607,16 @@ std::optional<Result> Testbench::checkTohost(const Commit &c) {
     for (const MemAccess &a : c.mem)
         if (a.store && storePaddr < tohost + 8 && storePaddr + a.len > tohost + 4) upper = true;
     if (!upper) return std::nullopt;
+    tohostRetired = true;
+    return judgeTohost();
+}
+
+// The core retires a store to RAM as the bus takes it, and the board's
+// cache writes memory later still: judge the write once both the RVFI
+// record and the memory have it, in either order.
+std::optional<Result> Testbench::judgeTohost() {
+    if (!tohostRetired || !busTohostCycle) return std::nullopt;
+    tohostRetired = false;
     busTohostCycle = 0;
     const u64 value = memory.read(tohost, 8, Access::Load);
     Result r;
@@ -635,10 +734,19 @@ Result Testbench::run(const std::string &path) {
             result.detail = "ELF has no .tohost section";
             return result;
         }
-        // RAM around the ELF's segments, as far as --ram reaches.
-        u64 end = DRAM_BASE;
-        for (const auto &[base, region] : memory.regions) end = std::max(end, region.base + region.size);
-        if (end < DRAM_BASE + opt.ramMiB * 0x100000) memory.addRegion(end, DRAM_BASE + opt.ramMiB * 0x100000 - end);
+        // RAM around the ELF's segments (and between them), as far as
+        // --ram reaches: all of it from DRAM_BASE, with no holes, since the
+        // core relies on a store below ram_top not failing.
+        const u64 ramEnd = DRAM_BASE + opt.ramMiB * 0x100000;
+        std::vector<std::pair<u64, u64>> gaps;
+        u64 at = DRAM_BASE;
+        for (const auto &[base, region] : memory.regions) {
+            if (region.base + region.size <= at) continue;
+            if (region.base > at && at < ramEnd) gaps.push_back({at, std::min(region.base, ramEnd) - at});
+            at = std::max(at, region.base + region.size);
+        }
+        if (at < ramEnd) gaps.push_back({at, ramEnd - at});
+        for (const auto &[base, size] : gaps) memory.addRegion(base, size);
         jumpTo = elf.header.entry;
     }
 #ifdef RTL_SYSTEM
@@ -698,6 +806,19 @@ Result Testbench::run(const std::string &path) {
     if (!opt.commitLog.empty()) commitLog.open(opt.commitLog);
 #ifndef RTL_SYSTEM
     top->boot_addr = elf.header.entry;
+    // Where the RAM from DRAM_BASE stops being contiguous: the core
+    // retires a store below it without waiting for the response, so none
+    // there may fail.
+    u64 ramTop = DRAM_BASE;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto &[base, region] : memory.regions)
+            if (region.base <= ramTop && region.base + region.size > ramTop) {
+                ramTop = region.base + region.size;
+                grew = true;
+            }
+    }
+    top->ram_top = ramTop & ~u64(0xfff);
 #endif
     state = std::make_unique<RtlState>(*top, memory);
     state->nextPc = elf.header.entry;
@@ -748,6 +869,7 @@ Result Testbench::run(const std::string &path) {
         if (retired) c = commitFromRvfi();
         if (sleeping) ++idle;
 
+        if (auto r = judgeTohost()) return finish(*r);
         if (busTohostCycle && cycle - busTohostCycle > TOHOST_RETIRE_WINDOW) {
             Result r;
             r.detail = "the core stored to tohost at cycle " + std::to_string(busTohostCycle)
@@ -767,6 +889,19 @@ Result Testbench::run(const std::string &path) {
             return finish(r);
         }
         ++result.steps;
+        if (opt.profile) {
+            const ProfKind k = profKind(top->rvfi_insn, top->rvfi_trap, top->rvfi_trap && top->rvfi_intr,
+                                        top->rvfi_pc_rdata, top->rvfi_pc_wdata);
+            const u64 gap = cycle - profCycle - (idle - profIdle);
+            profCycle = cycle;
+            profIdle = idle;
+            ++profile.count[k];
+            profile.cycles[k] += gap;
+            if (profPrev < P_KINDS) profile.after[profPrev] += gap;
+            profPrev = k;
+            ++profile.steps;
+            profile.total += gap;
+        }
         c.nextPriv = static_cast<u8>(top->dbg_priv);
         state->nextPc = c.nextPc;
         if (commitLog.is_open()) writeCommitLog(commitLog, c);
@@ -810,7 +945,7 @@ Result Testbench::run(const std::string &path) {
     std::cerr << "usage: sim [--max-cycles N] [--cosim] [--cosim-isa ISA] [--cosim-priv MODES]\n"
                  "           [--cosim-log FILE]\n"
                  "           [--commit-log FILE] [--wave FILE.fst] [--mem-latency N]\n"
-                 "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [-v] <elf>...\n"
+                 "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [--profile] [-v] <elf>...\n"
                  "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--progress STEPS] [options]\n";
     std::exit(2);
 }
@@ -840,6 +975,7 @@ Options parse(int argc, char **argv) {
         else if (a == "--dtb") o.dtb = value();
         else if (a == "--rom") o.rom = value();
         else if (a == "--progress") o.progress = std::stoull(value());
+        else if (a == "--profile") o.profile = true;
         else if (a == "-v") o.verbose = true;
         else if (a == "-h" || a == "--help") usage();
         else if (!a.empty() && a[0] == '+') continue;   // Verilator's own +verilator+ args
@@ -883,6 +1019,7 @@ int main(int argc, char **argv) {
         std::cout << "\n";
         if (!r.detail.empty() && (r.status != Status::Pass || opt.verbose)) std::cout << r.detail << "\n";
     }
+    if (opt.profile) profile.print();
     if (opt.elfs.size() > 1) std::cout << passed << "/" << opt.elfs.size() << " passed\n";
     return passed == opt.elfs.size() ? 0 : 1;
 }

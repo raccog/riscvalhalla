@@ -942,17 +942,22 @@ is RV64I, M, A, F, D, C (with Zcb, Zcd and Zcmop), B (Zba, Zbb, Zbs),
 Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
 Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
 (with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
-Ssstateen, Ssnpm, PMP and interrupts on a five-stage in-order pipeline:
+Ssstateen, Ssnpm, PMP and interrupts on a seven-stage in-order pipeline:
 IF (request the next aligned word, through a translation and PMP answer
 held for the page), IA (align
 16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
 read the registers, guess JALs and backward branches taken), EX (ALU,
 branches, addresses, and the multiplier/divider and FPU, which hold the
-stage) and MEM, the commit stage (interrupts, every exception, CSRs,
-loads, stores and atomics through the DTLB). CPI over `RTL_TESTS` is
-about 2.5 on the fast bus, and about 2.5 for the Linux boot (it was 1.6
-and 2 before the core was cut up for clock speed, below, and 10 on the
-multicycle core before that).
+stage), A1 (a plain load's or store's DTLB lookup), A2 (its PMP check; a
+load from RAM goes to the bus from here) and MEM, the commit stage
+(interrupts, every exception, CSRs, the access of anything A1 and A2 did
+not settle, atomics). CPI over `RTL_TESTS` is about 1.6 on the fast bus,
+and about 1.6 for the Linux boot (it was 2.5 for both on the
+five-stage pipeline that first made 50 MHz, 1.6 and 2 before the core was
+cut up for clock speed, below, and 10 on the multicycle core before
+that). `--profile` on the testbench prints where the cycles went, by the
+kind of instruction (`make rtl-sim RTL_SIM_ARGS=--profile x.elf`, or
+`RTL_BOOT_ARGS=--profile` for a boot).
 Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
@@ -972,17 +977,43 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
 
 - MEM holds the oldest instruction not yet retired, and only MEM does
   what cannot be undone: a store, any device access (device reads have
-  effects, and each goes into the step's `Commit`), a CSR write. Steps
-  retire there in order, at most one per edge, writing the register files,
-  CSRs and the RVFI registers at that edge; back-to-back retirements are
-  fine, since the testbench reads the debug ports after every edge.
+  effects, and each goes into the step's `Commit`), a CSR write. A2 may
+  read RAM (at or above 0x8000_0000) ahead of it, speculatively, which
+  has no effects: a plain load, translated by A1, sent before PMP's answer
+  (which decides only whether MEM uses the response) and never past an
+  older store in MEM that is not yet on the bus. MEM retires it as its
+  response comes, or takes the slow path (NEW) if PMP refused; a flush
+  orphans it, and its response is dropped. A2 asks only when nothing
+  else is outstanding on the data bus (or the one outstanding is answered
+  in that cycle) and neither MEM nor the walker wants the bus, and those
+  wait for its answer, so the one response outstanding always has one
+  owner.
+- A store that A1 and A2 settled (one piece, translated, PMP passed) to
+  RAM below the core's `ram_top` input is posted: it retires as the bus
+  takes it, and its response is dropped. So nothing below `ram_top` may
+  fail on the bus; the testbench gives the RAM no holes (it fills the
+  gaps between an ELF's segments) and drives `ram_top` at its end, the
+  system model at the end of its 2^AW bytes. Since the system model's
+  cache writes memory after taking the store, the testbench judges a
+  tohost write once both the RVFI record and the bus have it.
+- Steps retire in MEM in order, at most one per edge, writing the
+  register files, CSRs and the RVFI registers at that edge; back-to-back
+  retirements are fine, since the testbench reads the debug ports after
+  every edge.
 - A trap, and every instruction that changes what younger ones were
-  fetched or decided under (any CSR instruction, MRET, SRET, FENCE.I,
-  SFENCE.VMA, WFI), flushes everything behind it and refetches from its
-  pc_wdata. So anything EX or ID decides from CSR state (pointer masking,
-  frm for the FPU) is always decided on the state the instruction will
-  retire under, and CSRs are read and written in MEM alone, where
-  everything older has retired. FENCE.I's flush is what makes code
+  fetched or decided under (a CSR write, MRET, SRET, FENCE.I, SFENCE.VMA,
+  WFI), flushes everything behind it and refetches from its pc_wdata. So
+  anything IF, ID, EX, A1 or A2 decides from CSR state (pointer masking,
+  frm for the FPU, translation and PMP) is always decided on the state the
+  instruction will retire under, and CSRs are read and written in MEM
+  alone, where everything older has retired. A CSR instruction that
+  cannot change any of that does not flush (`csr_quiet`): one that only
+  reads, a write to the scratch, epc, cause and tval registers or fflags,
+  and a write to mie, sie, mip, sip, or to mstatus or sstatus that changes
+  no bit but SIE, MIE, SPIE and MPIE (the kernel's interrupt masking).
+  Those only reach the interrupt decision, which the next step makes in
+  MEM on the state as it then stands. Keep anything that a stage before
+  MEM reads, or that is registered a cycle late (below), off that list. FENCE.I's flush is what makes code
   stores visible to the fetch; there is no other self-modifying-code
   check, so code written without FENCE.I may run stale (the spec allows
   it, but Spike would not, and lockstep would report it).
@@ -998,16 +1029,17 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
   walk runs from MEM, and a fetch that misses the ITLB waits to walk until
   nothing older is left (ID, EX and MEM empty, nothing the aligner could
   deliver, no fetch in flight).
-- EX gets results from MEM by forwarding, only from the register MEM
-  received from EX (`m_result`), and ID reads the register file with the
-  retiring value bypassed in. A result MEM itself produces (a load's, an
+- EX gets results from A1, A2 and MEM by forwarding, the youngest first,
+  only from the result each received from EX, and ID reads the register
+  file with the retiring value bypassed in. A result MEM itself produces (a load's, an
   atomic's, a CSR read) is never forwarded: EX waits until it is in the
   register file. muldiv and fpu take `kill`, so a flush abandons their
   operation.
 - A CSR instruction takes two cycles in MEM: the first reads (and is the
   one interrupts are decided in), the second writes and retires. Since
-  every CSR instruction flushes, values the core derives from CSRs alone
-  can lag a cycle without any instruction seeing it: PMP's region masks,
+  every CSR instruction that could change them flushes, values the core
+  derives from CSRs alone can lag a cycle without any instruction seeing
+  it: PMP's region masks,
   the data privilege (MPRV applied) and Sstc's compare are registered so.
   The one place a lag would show, the refetch right behind the CSR
   instruction, waits a cycle (`f_settle`).
@@ -1209,15 +1241,15 @@ Choices in the core worth knowing:
   6, or 7 while frm holds 5 to 7, are illegal. The f registers start at
   zero. RVFI reports an f register write in `rvfi_frd_*`, and `dbg_f_*`
   reads them for the checker.
-- `rtl/muldiv.sv` is one shift-add/restoring loop, a bit per cycle, so
-  every M instruction takes 68 cycles in MULDIV whatever its operands
-  (the 64 steps, a cycle to make the operands magnitudes, two to put the
-  signs back, one to select):
-  multiplication is constant-time as Zkt requires (keep it so if it is
-  ever given an early out or a faster algorithm: Zkt lists MUL, MULH,
-  MULHSU, MULHU and MULW). It works on magnitudes and puts the sign back;
-  W forms run as 64-bit operations on the extended low words, and
-  division by zero is special-cased, which gives every spec edge case.
+- `rtl/muldiv.sv` multiplies with twelve 24x17 DSP48 products of the
+  magnitudes' slices (as the FPU does), summed over four cycles, so every
+  multiplication takes 10 cycles whatever its operands: constant-time as
+  Zkt requires (keep it so: Zkt lists MUL, MULH, MULHSU, MULHU and MULW).
+  Division is a restoring loop, a bit per cycle, that first sheds the
+  dividend's leading zero bytes, so it takes 5 to 69 cycles (Zkt does not
+  cover division). Both work on magnitudes and put the sign back; W forms
+  run as 64-bit operations on the extended low words, and division by
+  zero is special-cased, which gives every spec edge case.
 
 `tests/rtl/randops.py` writes a random program of RV64I, M, A, F, D, Zfa,
 Zfhmin, Zba, Zbb, Zbs and Zicond operations over edge-case and random
@@ -1299,7 +1331,8 @@ It loads the ELF into the interpreter's `Memory`, serves both buses from
 it (`--mem-latency N`, and `--mem-stall P` to drop ready at random), and
 turns each RVFI record into a `Commit` for `Cosim::step` and
 `writeCommitLog`. Results come from tohost as in `simulate`, judged when a
-retired store reaches its upper half; a store the bus saw there that no
+retired store reaches its upper half and the bus has carried that write
+(a posted store, or the system model's cache, can put either first); a store the bus saw there that no
 RVFI record reports within 1000 cycles is an error of its own, as is an
 RVFI `order` out of sequence.
 
@@ -1473,12 +1506,18 @@ several MHz, so check more than one (the script's second argument) and
 look at the slack histogram in `pnr.log`, where a few failing endpoints
 stand out from the rest. The paths nearest the limit are the FPU's
 110-bit add in ADD and MEM's result mux. About 45k LUTs (71%), 12.6k
-flip-flops and 11 DSP48s.
+flip-flops and 11 DSP48s. Those numbers are for the five-stage core;
+the seven-stage one (A1, A2, forwarding from three stages, MULDIV's
+DSP48 multiplier) has not been placed yet.
 
 What keeps it there, to preserve when changing the core:
 
 - The buses are driven from registers: a fetch from fpc with the page's
-  held translation and PMP answer, a data access from REQ. A redirect
+  held translation and PMP answer, a data access from REQ, or a
+  speculative load from A2 (the address A1 translated, with the PPN its
+  DTLB lookup registered; PMP answers in A2 but only decides whether MEM
+  keeps the response, so it does not reach the bus). The 64-bit compare
+  against `ram_top` for posted stores is a tree (`below()` in core.sv). A redirect
   lands in fpc and is requested the next cycle, so what decides a trap
   or a branch never reaches the ITLB, PMP or a bus in the same cycle.
 - Exceptions are decided in EX (fetch faults, illegal instructions and

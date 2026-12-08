@@ -1,7 +1,7 @@
 // The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zcmop, Zba, Zbb, Zbs, Zicond,
 // Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicsr and Zifencei, with M, S
 // and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval), Sstc,
-// Sscofpmf, Smstateen, Ssnpm, PMP and interrupts, on a five-stage in-order
+// Sscofpmf, Smstateen, Ssnpm, PMP and interrupts, on a seven-stage in-order
 // pipeline with a TLB for fetches and one for data (see below). Its parts
 // are rtl/rvc_expand.sv, rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv,
 // rtl/fpu.sv, rtl/regfile.sv, rtl/fregfile.sv, rtl/tlb.sv and rtl/csr.sv
@@ -16,6 +16,9 @@
 //   clk rises once per cycle. rst is synchronous and active high, held for
 //   the first few cycles. boot_addr is the ELF's entry point, stable from
 //   reset on: the first instruction fetched comes from there, in M-mode.
+//   ram_top is where RAM (from 0x8000_0000) ends, 4 KiB-aligned, also
+//   stable: the core relies on a store between the two not failing (see
+//   dmem below).
 //
 // Instruction and data buses (imem_*, dmem_*)
 //   Each is a request channel with a valid/ready handshake and a response
@@ -38,7 +41,9 @@
 //   devices take only 1, 2, 4 and 8). It also carries the page-table walk's
 //   reads. wdata and rdata are right-aligned: a byte is in [7:0]. A load's
 //   response carries the bytes unextended; sign-extend in the core. A store
-//   gets a response too, with only err meaningful. The bus model accepts any
+//   gets a response too, with only err meaningful (and one to RAM, below
+//   ram_top, must not err: the core retires it as the bus takes it, and
+//   drops its response when it comes). The bus model accepts any
 //   alignment -- Zicclsm puts misaligned accesses in hardware, and a cache
 //   that cannot cross a line will make the core split them at lines, as it
 //   now splits them at pages.
@@ -105,6 +110,9 @@ module core
     input  logic        clk,
     input  logic        rst,
     input  logic [63:0] boot_addr,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic [63:0] ram_top,        // 4 KiB-aligned: bits 11:0 are not looked at
+    /* verilator lint_on UNUSEDSIGNAL */
 
     // Instruction bus
     output logic        imem_req_valid,
@@ -174,7 +182,7 @@ module core
 
 
     // ------------------------------------------------------------------
-    // Five stages, in order, one instruction in each:
+    // Seven stages, in order, one instruction in each:
     //
     //   IF   request the next aligned word of the instruction stream, its
     //        page translated by the ITLB and its grain checked by PMP; up
@@ -186,6 +194,9 @@ module core
     //   EX   the ALU, branches and jumps (checking ID's guess), the
     //        address of a load or store, and the multicycle units (M's
     //        multiplier/divider and the FPU), which hold the stage
+    //   A1   a plain load's or store's DTLB lookup
+    //   A2   ... and its PMP check; a load from memory goes to the bus
+    //        from here, speculatively
     //   MEM  the commit stage: interrupts, every exception, CSRs, MRET and
     //        SRET, and loads, stores and atomics (translated by the DTLB,
     //        or by a walk, and checked by PMP, a piece at a time, before
@@ -198,9 +209,10 @@ module core
     // speculative. A trap, and an instruction that changes what younger
     // ones were fetched or decided under (a CSR instruction, MRET, SRET,
     // FENCE.I, SFENCE.VMA, WFI), flush everything behind it and refetch
-    // from where the next step begins. Prediction is static: IF runs on
-    // sequentially, ID redirects it for a JAL or a backward branch, and EX
-    // for a JALR or a branch ID guessed wrong.
+    // from where the next step begins (but for a CSR instruction that
+    // changes nothing they depend on: see m_serial). Prediction is static:
+    // IF runs on sequentially, ID redirects it for a JAL or a backward
+    // branch, and EX for a JALR or a branch ID guessed wrong.
     //
     // Interrupts are decided in MEM, in the first cycle an instruction is
     // there, before it does anything: if one is due it is taken in that
@@ -210,10 +222,10 @@ module core
     // takes, and the lines the step reports (rvfi_irq) are the ones the
     // decision saw.
     //
-    // Results reach EX from MEM by forwarding; a load's value, and any
-    // result MEM itself produces (CSR reads, atomics), only as it retires,
-    // so EX waits for it then. ID reads the register file with the
-    // retiring value bypassed in.
+    // Results reach EX from A1, A2 and MEM by forwarding; a load's value,
+    // and any result MEM itself produces (CSR reads, atomics), only as it
+    // retires, so EX waits for it then. ID reads the register file with
+    // the retiring value bypassed in.
     //
     // A step retires at one clock edge, where the register files, CSRs and
     // the RVFI registers are all written together, so rvfi_valid is high
@@ -246,14 +258,38 @@ module core
     // do), a cycle later, so that PMP and the walker's checks never decide
     // a retirement in the cycle they are computed. CSR is a CSR
     // instruction's second cycle, when it writes and retires.
+    //
+    // That is the slow path. A plain load or store that A1 and A2 (below)
+    // have already translated and checked arrives in REQ, or, for a load
+    // from memory that A2 has already sent to the bus, in SPEC, which
+    // retires as its response comes (or has come).
     typedef enum logic [3:0] {
-        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR
+        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR, M_SPEC
     } mstate_t;
     // The walker: REQ reads a PTE, WAIT waits for it, CHK judges it.
     typedef enum logic [2:0] { WK_IDLE, WK_PMP, WK_REQ, WK_WAIT, WK_CHK } wkstate_t;
 
     // A fetch fault, as it travels with the parcel that needed it.
     localparam logic [1:0] FLT_NONE = 2'd0, FLT_ACCESS = 2'd1, FLT_PAGE = 2'd2;
+
+    // What an instruction carries from EX on, through A1 and A2 to MEM:
+    // EX's verdict (an exception, or its result and where the next step
+    // begins), the operands MEM still needs, and a data access's address
+    // (pointer-masked; raw is before masking, as RVFI reports it) and the
+    // bytes to store.
+    typedef struct packed {
+        logic [63:0] pc;
+        logic [31:0] insn;
+        decoded_t    d;
+        logic [1:0]  flt;
+        logic        exc;
+        logic [63:0] exc_cause, exc_tval;
+        logic [63:0] result;
+        logic [4:0]  flags;
+        logic [63:0] next_pc;
+        logic [63:0] rs1, rs2;
+        logic [63:0] va, raw, wdata;
+    } stage_t;
 
     // ------------------------------------------------------------------
     // State the stages share (the CSR file is instantiated further down)
@@ -300,6 +336,19 @@ module core
         return (pm[3] ? s_mode && (fetch || !sum_) : !s_mode)
             || (fetch ? !pm[2] : store ? !pm[1] : !(pm[0] || (mxr_ && pm[2])))
             || !pm[4] || (store && !pm[5]);
+    endfunction
+
+    // a < b, as a tree rather than a carry chain (see "Timing" in AGENTS.md).
+    function automatic logic below(logic [51:0] a, logic [51:0] b);
+        logic [63:0] l, e;      // over each block: a < b, a == b
+        l = {12'b0, ~a & b};
+        e = {{12{1'b1}}, ~(a ^ b)};
+        for (int w = 1; w < 64; w *= 2)
+            for (int i = 0; i + w < 64; i += 2 * w) begin
+                l[i] = l[i + w] | (e[i + w] & l[i]);
+                e[i] = e[i + w] & e[i];
+            end
+        return l[0];
     endfunction
 
     // Which register file an instruction writes, and which operands it reads.
@@ -501,8 +550,8 @@ module core
     wire al_deliver = al_valid && d_free && !f_blocked;    // (ID drops it on a redirect)
 
     // A fetch that misses the ITLB walks only when nothing older remains.
-    wire f_walk   = f_miss && f_out == 4'd0 && !d_valid && !x_valid && !m_valid && !al_valid
-                 && wk_state == WK_IDLE;
+    wire f_walk   = f_miss && f_out == 4'd0 && !d_valid && !x_valid && !a1_valid && !a2_valid
+                 && !m_valid && !al_valid && wk_state == WK_IDLE;
 
     // ------------------------------------------------------------------
     // ID: decode, and read the registers
@@ -563,34 +612,67 @@ module core
     logic [63:0] x_res;
     logic [4:0]  x_flags;
 
-    // Forwarding from MEM, of a result EX computed (m_result, a register).
-    // A result MEM computes itself (a load's, an atomic's, a CSR read)
+    // Forwarding, of a result EX computed, from the stages ahead (A1, A2
+    // and MEM, each holding it in a register), the youngest first. A
+    // result MEM computes itself (a load's, an atomic's, a CSR read)
     // exists only in the cycle it retires, which is when EX's operand
     // registers take it (below): EX waits until then, and uses it a cycle
     // later, so that nothing from the data bus reaches EX's adders and
     // compares in the cycle it arrives.
     logic        m_flt_none;
-    wire m_wx    = m_valid && m_flt_none && writes_x(m_d) && m_d.rd != 5'd0;
-    wire m_wf    = m_valid && m_flt_none && writes_f(m_d);
-    wire m_ready = !(m_d.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR});
     logic [63:0] m_result;
-    wire        m_pend_x = m_wx && !m_ready;
-    wire        m_pend_f = m_wf && !m_ready;
+    logic        a1_valid, a2_valid;
+    stage_t      a1, a2;
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic made_late(decoded_t t);     // the result is MEM's own
+        return t.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR};
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire a1_wx = a1_valid && a1.flt == FLT_NONE && writes_x(a1.d) && a1.d.rd != 5'd0;
+    wire a2_wx = a2_valid && a2.flt == FLT_NONE && writes_x(a2.d) && a2.d.rd != 5'd0;
+    wire m_wx  = m_valid && m_flt_none && writes_x(m_d) && m_d.rd != 5'd0;
+    wire a1_wf = a1_valid && a1.flt == FLT_NONE && writes_f(a1.d);
+    wire a2_wf = a2_valid && a2.flt == FLT_NONE && writes_f(a2.d);
+    wire m_wf  = m_valid && m_flt_none && writes_f(m_d);
 
-    wire [63:0] rs1v  = m_wx && m_ready && m_d.rd == xd.rs1 ? m_result : x_r1;
-    wire [63:0] rs2v  = m_wx && m_ready && m_d.rd == xd.rs2 ? m_result : x_r2;
-    wire [63:0] frs1v = m_wf && m_ready && m_d.rd == xd.rs1 ? m_result : x_f1;
-    wire [63:0] frs2v = m_wf && m_ready && m_d.rd == xd.rs2 ? m_result : x_f2;
-    wire [63:0] frs3v = m_wf && m_ready && m_d.rd == xd.rs3 ? m_result : x_f3;
+    // For one operand: which stage, if any, holds its newest value, and
+    // whether that value is not there yet.
+    typedef struct packed { logic a1, a2, m, late; } fwd_t;
+    function automatic fwd_t fwd(logic [4:0] r, logic w1, logic w2, logic wm,
+                                 decoded_t d1, decoded_t d2, decoded_t dm);
+        fwd_t f;
+        f.a1   = w1 && d1.rd == r;
+        f.a2   = !f.a1 && w2 && d2.rd == r;
+        f.m    = !f.a1 && !f.a2 && wm && dm.rd == r;
+        f.late = (f.a1 && made_late(d1)) || (f.a2 && made_late(d2)) || (f.m && made_late(dm));
+        return f;
+    endfunction
+    fwd_t fx1, fx2, ff1, ff2, ff3;
+    assign fx1 = fwd(xd.rs1, a1_wx, a2_wx, m_wx, a1.d, a2.d, m_d);
+    assign fx2 = fwd(xd.rs2, a1_wx, a2_wx, m_wx, a1.d, a2.d, m_d);
+    assign ff1 = fwd(xd.rs1, a1_wf, a2_wf, m_wf, a1.d, a2.d, m_d);
+    assign ff2 = fwd(xd.rs2, a1_wf, a2_wf, m_wf, a1.d, a2.d, m_d);
+    assign ff3 = fwd(xd.rs3, a1_wf, a2_wf, m_wf, a1.d, a2.d, m_d);
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic [63:0] pick(fwd_t f, logic [63:0] r1, logic [63:0] r2, logic [63:0] rm,
+                                         logic [63:0] held);
+        return f.a1 ? r1 : f.a2 ? r2 : f.m ? rm : held;
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [63:0] rs1v  = pick(fx1, a1.result, a2.result, m_result, x_r1);
+    wire [63:0] rs2v  = pick(fx2, a1.result, a2.result, m_result, x_r2);
+    wire [63:0] frs1v = pick(ff1, a1.result, a2.result, m_result, x_f1);
+    wire [63:0] frs2v = pick(ff2, a1.result, a2.result, m_result, x_f2);
+    wire [63:0] frs3v = pick(ff3, a1.result, a2.result, m_result, x_f3);
 
     wire x_fp_r1 = xd.kind == K_FPU && !xd.fp_xs1;
     wire x_fp_r2 = xd.kind == K_FPU || (xd.kind == K_STORE && xd.fp);
     wire x_wait_ops = x_flt == FLT_NONE && (
-           (reads_x1(xd) && m_pend_x && m_d.rd == xd.rs1)
-        || (reads_x2(xd) && m_pend_x && m_d.rd == xd.rs2)
-        || (x_fp_r1 && m_pend_f && m_d.rd == xd.rs1)
-        || (x_fp_r2 && m_pend_f && m_d.rd == xd.rs2)
-        || (xd.kind == K_FPU && m_pend_f && m_d.rd == xd.rs3));
+           (reads_x1(xd) && fx1.late)
+        || (reads_x2(xd) && fx2.late)
+        || (x_fp_r1 && ff1.late)
+        || (x_fp_r2 && ff2.late)
+        || (xd.kind == K_FPU && ff3.late));
 
     wire x_comp   = x_insn[1:0] != 2'b11;
     // An instruction EX may act on: fetched, and a legal encoding (the rest
@@ -749,14 +831,22 @@ module core
         endcase
 
     // EX moves on when its operands are in, its unit (if any) is done, and
-    // MEM is free by the edge.
-    wire m_accept = !m_valid || retire;
+    // A1 is free by the edge.
+    logic a1_accept;
     wire x_ready  = x_valid && !x_wait_ops && (!(x_md || x_fpu) || x_done || x_unit_done);
-    wire x_go     = x_ready && m_accept && !m_flush;
+    wire x_go     = x_ready && a1_accept && !m_flush;
     assign x_redirect = x_go && x_wrong;
     wire d_go     = d_valid && (!x_valid || x_go) && !redirect_xm;
     assign d_redirect = d_go && d_pred;
     assign d_free = !d_valid || d_go;
+
+    stage_t x_out;
+    assign x_out = '{
+        pc: x_pc, insn: x_insn, d: xd, flt: x_flt,
+        exc: x_exc, exc_cause: x_exc_cause, exc_tval: x_exc_tval,
+        result: x_result, flags: x_unit_fl, next_pc: x_jumps ? x_target : x_pc_next,
+        rs1: rs1v, rs2: rs2v, va: x_ea, raw: ea_raw, wdata: (xd.fp ? frs2v : rs2v) & x_size_mask
+    };
 
     // ------------------------------------------------------------------
     // MEM
@@ -796,8 +886,33 @@ module core
     logic [63:0] fin_cause, fin_tval;
 
     assign m_flt_none = m_flt == FLT_NONE;
+    logic        m_new;         // the step has had no live cycle in MEM yet
     wire m_live  = m_valid && !sleep;
-    wire m_first = m_live && m_state == M_NEW;
+    wire m_first = m_live && m_new;
+    // The data bus's speculative channel (see A1 and A2 below): A2's load
+    // request, held (sp_hold) while the bus has not taken it, as the bus
+    // asks, even if the load is flushed meanwhile; sp_out, its response is
+    // still to come, or a posted store's is (and d_busy, any response
+    // is). The load that owns it is A2's (a2_sp) or MEM's (m_sp); with
+    // neither (a posted store's, or a load a flush has orphaned), the
+    // response is dropped. A response that comes while the
+    // load is still in A2 is kept (a2_sd_*) and goes to MEM with it
+    // (m_sd_*).
+    logic        sp_hold, sp_out, d_busy, a2_sp, m_sp;
+    logic [63:0] sp_haddr;
+    logic [3:0]  sp_hsize;
+    logic        a2_sd_valid, a2_sd_err, m_sd_valid, m_sd_err;
+    logic [63:0] a2_sd_data, m_sd_data;
+    wire         rsp_sp = dmem_rsp_valid && sp_out;
+    logic        bus_mine;      // MEM and the walker may ask: nothing of A2's or a posted store's is in the way
+    logic        m_req;         // MEM asks the bus
+    logic        ps_acc;        // ... for a posted store, and the bus takes it: it retires
+    // A SPEC load's response: kept, or arriving now.
+    wire         ld_have = m_sd_valid || (m_sp && rsp_sp);
+    wire         ld_kept = m_state == M_SPEC && m_sd_valid;
+    wire [63:0]  ld_src  = ld_kept ? m_sd_data : dmem_rsp_rdata;
+    wire         ld_rsp  = m_state == M_SPEC ? ld_have : dmem_rsp_valid;
+    wire         ld_err  = ld_kept ? m_sd_err : dmem_rsp_err;
     assign irq_sample = m_first;
     assign sleeping   = sleep;
 
@@ -820,24 +935,11 @@ module core
     // bus access, with the bytes joined again. (Atomics are aligned, so
     // never cross.)
     // ------------------------------------------------------------------
-    // At most 8 bytes, so only an access in a page's last doubleword can
-    // cross: that is all the 12-bit sum would say.
-    // These depend on mem_va and the instruction alone, and nothing needs
-    // them before CHK, so they are registered: from MEM's second cycle on
-    // they are the step's own.
-    wire [3:0]  end_dw   = {1'b0, mem_va[2:0]} + mem_size;
-    wire        cross_c  = mem_va[11:3] == '1 && end_dw > 4'd8;
-    wire [3:0]  len0_c   = cross_c ? 4'd8 - {1'b0, mem_va[2:0]} : mem_size;
+    // These depend on the address and the instruction alone, so A1 works
+    // them out (below) and they travel on in registers to MEM.
     logic        crossing;
     logic [3:0]  len0, len1;
     logic [63:0] va1, len0_mask;
-    always_ff @(posedge clk) begin
-        crossing  <= cross_c;
-        len0      <= len0_c;
-        len1      <= mem_size - len0_c;
-        va1       <= {mem_va[63:12] + 52'd1, 12'b0};
-        len0_mask <= ~({64{1'b1}} << {len0_c, 3'b000});
-    end
 
     // A CSR instruction reads in its first cycle (into csr_old) and writes
     // and retires in the next (CSR), so that the read's wide mux and the
@@ -859,11 +961,14 @@ module core
     wire in_xl    = m_live && m_state == M_XL;
     wire in_chk   = m_live && m_state == M_CHK;
     wire [63:0] dchk_va = piece ? va1 : mem_va;
+    // The DTLB is MEM's on its slow path (the first piece's lookup, and
+    // XL's), and otherwise A1's: A1 waits while MEM has it.
+    wire        tlb_mem = m_valid && ((m_state == M_NEW && is_mem) || m_state == M_XL);
     logic        dtlb_hit;
     logic [43:0] dtlb_ppn;
     logic [5:0]  dtlb_perm;
     tlb #(.ENTRIES(DTLB_ENTRIES)) u_dtlb (
-        .clk, .rst, .flush(tlb_flush), .va(dchk_va),
+        .clk, .rst, .flush(tlb_flush), .va(tlb_mem ? dchk_va : a1.va),
         .hit(dtlb_hit), .ppn(dtlb_ppn), .perm(dtlb_perm),
         .fill(wk_ok && !wk_fetch), .fill_vpn(wk_va[38:12]), .fill_lvl(wk_lvl),
         .fill_ppn(fill_ppn), .fill_perm(pte_perm)
@@ -875,10 +980,55 @@ module core
 
     wire sc_ok = res_valid && res_d == m_d.funct3[0] && res_dw == pa0[63:3];
 
+    // ------------------------------------------------------------------
+    // A1 and A2: a load's or store's translation and PMP check, ahead of MEM
+    // ------------------------------------------------------------------
+    // Every instruction passes through A1 and A2 between EX and MEM; only
+    // a plain load or store does anything there. A1 looks its address up
+    // in the DTLB (from a register: EX's address add is not in front of
+    // it) and works out whether it crosses a page; A2 checks the physical
+    // address with PMP, a cycle of its own, as MEM's CHK does. One that
+    // passes both, in one piece (fast), goes to MEM's REQ, skipping NEW,
+    // XL and CHK; anything else (a miss, a refusal, a crossing, an atomic,
+    // a CBO) takes MEM's slow path from NEW, which decides it all again.
+    //
+    // A load from memory (at or above MEM_BASE, where reads have no
+    // effects) is sent to the bus from A2, speculatively: older
+    // instructions may yet trap or redirect, which only wastes the read.
+    // MEM then retires it as its response comes (SPEC), a cycle after it
+    // arrives at the least. A2 sends one only when nothing else is
+    // outstanding on the data bus (or the one outstanding is answered in
+    // that cycle), never past an older store in MEM that has not gone to
+    // the bus, and only when neither MEM nor the walker wants the bus,
+    // so the one response outstanding always has one owner. Stores,
+    // device reads and the rest wait for MEM, which alone is not
+    // speculative.
+    wire [3:0]  a1_size  = a1.d.kind == K_CBO ? 4'd1 : 4'd1 << a1.d.funct3[1:0];
+    // At most 8 bytes, so only an access in a page's last doubleword can
+    // cross: that is all the 12-bit sum would say.
+    wire [3:0]  a1_end   = {1'b0, a1.va[2:0]} + a1_size;
+    wire        a1_cross = a1.va[11:3] == '1 && a1_end > 4'd8;
+    wire [3:0]  a1_len0  = a1_cross ? 4'd8 - {1'b0, a1.va[2:0]} : a1_size;
+    wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc;
+    wire        a1_fast  = a1_plain && !a1_cross
+                        && (!xl_d || (dtlb_hit && !perm_bad(dtlb_perm, 1'b0, a1.d.kind == K_STORE,
+                                                            d_priv == PRIV_S, sum, mxr)));
+    logic        a2_fast, a2_cross;
+    logic [43:0] a2_ppn;
+    logic [3:0]  a2_len0, a2_len1;
+    logic [63:0] a2_va1, a2_len0_mask;
+    wire [63:0] a2_pa  = xl_d ? {8'b0, a2_ppn, a2.va[11:0]} : a2.va;
+    wire        a2_dev = a2_pa[63:31] == '0;    // below MEM_BASE: a device, whose reads have effects
+    wire        a2_spec_ok = a2_valid && a2_fast && a2.d.kind == K_LOAD && !a2_dev;
+    // A store to RAM cannot fail on the bus (fast: it is in one page), so
+    // MEM retires it as the bus takes it, without its response (posted).
+    wire        a2_posted  = a2.d.kind == K_STORE && !a2_dev && below(a2_pa[63:12], ram_top[63:12]);
+    logic        m_posted;
+
     // Loads: the bus returns the bytes right-aligned and unextended; a load
     // that crossed a page has its first piece's bytes in lo_bytes.
     wire [63:0] ld_bytes = bp ? (lo_bytes & len0_mask) | (dmem_rsp_rdata << {len0, 3'b000})
-                              : dmem_rsp_rdata;
+                              : ld_src;
     logic [63:0] load_value;
     always_comb
         case (m_d.funct3)
@@ -949,8 +1099,9 @@ module core
 
     wire wk_chk = wk_state == WK_CHK;
     // PMP judges the PTE's address in a cycle of its own (PMP), and the
-    // read goes out from registers in the next (REQ).
-    wire wk_req = wk_state == WK_REQ;
+    // read goes out from registers in the next (REQ), once A2's read or a
+    // posted store, if one is outstanding, is answered.
+    wire wk_req = wk_state == WK_REQ && bus_mine;
     // A PTE read PMP refuses, or that the bus errors on, is an access fault
     // of the original access's kind; anything wrong with the table itself
     // (or a non-canonical address) is a page fault.
@@ -960,17 +1111,25 @@ module core
     assign wk_ok = wk_chk && !pte_err && !pte_bad && !pte_table && !leaf_bad;
 
     // PMP's data port: a PTE read (an S-mode load, as the spec has it),
-    // else the piece CHK checks.
+    // else the piece CHK checks, else A2's access. A2 never needs it in a
+    // cycle the others have it: the walker's PMP cycle and CHK are both
+    // cycles MEM does not retire in, so A2 cannot move on then anyway.
+    wire pmp_busy = wk_state == WK_PMP || (m_valid && m_state == M_CHK);
     always_comb begin
         if (wk_state == WK_PMP) begin
             chk_addr  = pte_addr;
             chk_size  = 4'd8;
             chk_store = 1'b0;
             chk_priv  = PRIV_S;
-        end else begin
+        end else if (m_valid && m_state == M_CHK) begin
             chk_addr  = piece ? pa1 : pa0;
             chk_size  = piece ? len1 : len0;
             chk_store = writes_mem;
+            chk_priv  = d_priv;
+        end else begin
+            chk_addr  = a2_pa;
+            chk_size  = a2_len0;
+            chk_store = a2.d.kind == K_STORE;
             chk_priv  = d_priv;
         end
     end
@@ -980,7 +1139,8 @@ module core
     // ------------------------------------------------------------------
     // The step retiring now made a data access (RVFI's mem_* fields). Not
     // CBO.ZERO's: Spike logs none for it.
-    wire mem_step = (m_state == M_WAIT && !is_cbo) || m_state == M_AMO_ST_WAIT;
+    wire mem_step = (m_state == M_WAIT && !is_cbo) || m_state == M_AMO_ST_WAIT || m_state == M_SPEC
+                 || (m_state == M_REQ && m_posted);
     // FS Dirty and fflags, for an FP instruction that retires (not traps):
     // from the FPU, or a load into an f register.
     assign fp_dirty = retire && !trap && m_d.fp_dirty && (m_d.kind == K_FPU || m_d.kind == K_LOAD);
@@ -1023,6 +1183,9 @@ module core
             endcase
         end else if (m_valid) begin
             case (m_state)
+                M_REQ:
+                    // A posted store retires as the bus takes it.
+                    if (ps_acc) retire = 1'b1;
                 M_CSR: begin
                     retire   = 1'b1;
                     rf_we    = 1'b1;
@@ -1040,13 +1203,13 @@ module core
                         rf_wdata = 64'd1;
                     end
                 end
-                M_WAIT:
+                M_WAIT, M_SPEC:
                     // An AMO's load goes on to its store, and a crossing
                     // access's first piece to its second, unless it faulted.
-                    if (dmem_rsp_valid && (dmem_rsp_err || (m_d.kind != K_AMO && (bp || !crossing)
-                                                            && !(cbo_zero && cz != 3'd7)))) begin
+                    if (ld_rsp && (ld_err || (m_d.kind != K_AMO && (bp || !crossing)
+                                              && !(cbo_zero && cz != 3'd7)))) begin
                         retire = 1'b1;
-                        if (dmem_rsp_err) begin
+                        if (ld_err) begin
                             trap       = 1'b1;
                             trap_cause = store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
                             trap_tval  = bp ? va1 : mem_va;
@@ -1119,13 +1282,32 @@ module core
     end
 
     // What younger instructions were fetched or decided under changes:
-    // CSRs (privilege, translation, PMP, interrupts, frm and the rest),
-    // MRET and SRET, FENCE.I (the instructions themselves), SFENCE.VMA
-    // (their translation), and WFI, which waits.
-    wire m_serial = m_d.kind inside {K_CSR, K_MRET, K_SRET, K_SFENCE_VMA, K_WFI}
+    // CSRs (privilege, translation, PMP, frm and the rest), MRET and SRET,
+    // FENCE.I (the instructions themselves), SFENCE.VMA (their
+    // translation), and WFI, which waits.
+    //
+    // Not every CSR instruction, though. One that only reads changes
+    // nothing; nor does a write to a CSR that is plain storage to the
+    // rest of the core (the scratch, epc, cause and tval registers,
+    // fflags), or that only the interrupt decision reads (mie, sie, mip,
+    // sip, and mstatus's and sstatus's interrupt enables, which is all
+    // that the kernel's interrupt masking touches): interrupts are
+    // decided in MEM, in the next step's first cycle, on the state as it
+    // then stands. Such a CSR instruction retires without a flush.
+    localparam logic [63:0] ST_IE_BITS = 64'hAA;    // SIE, MIE, SPIE, MPIE
+    wire [63:0] csr_changed = m_d.csr_op == CSR_RW ? csr_old ^ csr_operand
+                            : m_d.csr_op == CSR_RS ? csr_operand & ~csr_old
+                                                   : csr_operand & csr_old;
+    wire csr_quiet = !csr_writes
+        || m_d.csr_addr inside {CSR_MSCRATCH, CSR_SSCRATCH, CSR_MEPC, CSR_SEPC, CSR_MCAUSE,
+                                CSR_SCAUSE, CSR_MTVAL, CSR_STVAL, CSR_FFLAGS,
+                                CSR_MIE, CSR_SIE, CSR_MIP, CSR_SIP}
+        || (m_d.csr_addr inside {CSR_MSTATUS, CSR_SSTATUS} && (csr_changed & ~ST_IE_BITS) == '0);
+    wire m_serial = m_d.kind inside {K_MRET, K_SRET, K_SFENCE_VMA, K_WFI}
+                 || (m_d.kind == K_CSR && !csr_quiet)
                  || (m_d.kind == K_FENCE && m_d.funct3[0]);
     assign m_flush   = retire && (trap || m_serial);
-    always_ff @(posedge clk) f_settle <= !rst && retire && !trap && m_d.kind == K_CSR;
+    always_ff @(posedge clk) f_settle <= !rst && retire && !trap && m_d.kind == K_CSR && !csr_quiet;
     assign tlb_flush = retire && !trap
                     && (m_d.kind == K_SFENCE_VMA || (csr_we && m_d.csr_addr == CSR_SATP));
 
@@ -1152,20 +1334,47 @@ module core
     assign dbg_priv = priv;
 
     // ------------------------------------------------------------------
-    // The data bus: the walker's PTE reads, or MEM's access
+    // The data bus: the walker's PTE reads, MEM's access, or A2's load
     // ------------------------------------------------------------------
-    wire m_req = m_valid && (m_state == M_REQ || m_state == M_AMO_ST);
-    // Requests go out from registers alone (REQ), never in CHK's cycle,
-    // so that PMP's compares do not lead to the bus.
-    assign dmem_req_valid = wk_req || m_req;
-    assign dmem_req_addr  = wk_state == WK_REQ ? pte_addr : cbo_zero ? {pa0[63:6], cz, 3'b000}
-                          : bp ? pa1 : pa0;
-    assign dmem_req_size  = wk_state == WK_REQ ? 4'd8 : cbo_zero ? 4'd8 : bp ? len1 : len0;
-    assign dmem_req_we    = wk_state != WK_REQ
+    // MEM's and the walker's requests wait for A2's to be answered. A
+    // step that arrives in REQ asks in its first cycle, unless that cycle
+    // takes an interrupt in its place.
+    wire m_req_st = m_valid && (m_state == M_REQ || m_state == M_AMO_ST);
+    assign bus_mine = !sp_hold && (!sp_out || dmem_rsp_valid);
+    assign m_req    = m_req_st && bus_mine && !(m_new && irq_take);
+    // A2's load may pass an older store only once the store is on the bus
+    // (whose responses, and accesses, are in order).
+    wire sp_order = !m_valid || !writes_mem
+                 || (m_state == M_WAIT && m_d.kind == K_STORE && (bp || !crossing));
+    wire sp_new   = a2_spec_ok && !a2_sp && !a2_sd_valid && !sp_hold && sp_order
+                 && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
+    wire sp_req   = sp_hold || sp_new;
+    // Requests go out from registers alone (REQ, the walker's REQ, A2's
+    // registers), never in CHK's or A2's PMP cycle's logic, so that PMP's
+    // compares do not lead to the bus.
+    assign dmem_req_valid = wk_req || m_req || sp_req;
+    assign dmem_req_addr  = sp_hold ? sp_haddr : wk_state == WK_REQ ? pte_addr
+                          : !m_req_st ? a2_pa : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
+    assign dmem_req_size  = sp_hold ? sp_hsize : wk_state == WK_REQ ? 4'd8
+                          : !m_req_st ? a2_len0 : cbo_zero ? 4'd8 : bp ? len1 : len0;
+    assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && m_req_st
                          && (m_state == M_AMO_ST
                              || (m_state == M_REQ
                                  && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero)));
     assign dmem_req_wdata = cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
+    wire d_acc  = dmem_req_valid && dmem_req_ready;
+    wire sp_acc = sp_req && dmem_req_ready;
+    assign ps_acc = m_req && dmem_req_ready && m_posted && m_state == M_REQ;
+
+    // A2 moves into MEM when MEM is free by the edge, and A1 into A2 when
+    // A2 is; A1 waits while MEM has the DTLB.
+    wire m_accept  = !m_valid || retire;
+    wire a2_go     = a2_valid && m_accept && !m_flush && !pmp_busy;
+    wire a2_accept = !a2_valid || a2_go;
+    wire a1_go     = a1_valid && a2_accept && !m_flush && !(tlb_mem && a1_plain);
+    assign a1_accept = !a1_valid || a1_go;
+    // What MEM takes from A2: fast (translated and checked here) or not.
+    wire a2_pass   = a2_fast && pmp_d_ok;
 
     // ------------------------------------------------------------------
     // State
@@ -1191,8 +1400,18 @@ module core
             x_valid      <= 1'b0;
             x_started    <= 1'b0;
             x_done       <= 1'b0;
+            a1_valid     <= 1'b0;
+            a2_valid     <= 1'b0;
             m_valid      <= 1'b0;
             m_state      <= M_NEW;
+            m_new        <= 1'b0;
+            sp_hold      <= 1'b0;
+            sp_out       <= 1'b0;
+            d_busy       <= 1'b0;
+            a2_sp        <= 1'b0;
+            a2_sd_valid  <= 1'b0;
+            m_sp         <= 1'b0;
+            m_sd_valid   <= 1'b0;
             wk_state     <= WK_IDLE;
             sleep        <= 1'b0;
             res_valid    <= 1'b0;
@@ -1319,31 +1538,103 @@ module core
                 end
             end
 
+            // ---------------- A1 and A2 ----------------
+            if (m_flush) begin
+                a1_valid <= 1'b0;
+            end else if (a1_accept) begin
+                a1_valid <= x_go;
+                a1       <= x_out;
+            end
+            if (m_flush) begin
+                a2_valid <= 1'b0;
+            end else if (a2_accept) begin
+                a2_valid     <= a1_go;
+                a2           <= a1;
+                a2_fast      <= a1_fast;
+                a2_cross     <= a1_cross;
+                a2_ppn       <= dtlb_ppn;
+                a2_len0      <= a1_len0;
+                a2_len1      <= a1_size - a1_len0;
+                a2_va1       <= {a1.va[63:12] + 52'd1, 12'b0};
+                a2_len0_mask <= ~({64{1'b1}} << {a1_len0, 3'b000});
+            end
+
+            // ---------------- the speculative channel ----------------
+            d_busy  <= d_acc || (d_busy && !dmem_rsp_valid);
+            sp_out  <= sp_acc || ps_acc || (sp_out && !dmem_rsp_valid);
+            sp_hold <= sp_req && !dmem_req_ready;
+            if (sp_new && !dmem_req_ready) begin
+                sp_haddr <= a2_pa;
+                sp_hsize <= a2_len0;
+            end
+            if (m_flush) begin
+                a2_sp       <= 1'b0;
+                a2_sd_valid <= 1'b0;
+                m_sp        <= 1'b0;
+                m_sd_valid  <= 1'b0;
+            end else begin
+                if (retire || !m_valid) begin
+                    m_sp       <= a2_go && a2_pass && ((a2_sp && !rsp_sp) || sp_new);
+                    m_sd_valid <= a2_go && a2_pass && (a2_sd_valid || (a2_sp && rsp_sp));
+                    m_sd_data  <= a2_sd_valid ? a2_sd_data : dmem_rsp_rdata;
+                    m_sd_err   <= a2_sd_valid ? a2_sd_err : dmem_rsp_err;
+                end else if (m_sp && rsp_sp) begin
+                    m_sp       <= 1'b0;
+                    m_sd_valid <= 1'b1;
+                    m_sd_data  <= dmem_rsp_rdata;
+                    m_sd_err   <= dmem_rsp_err;
+                end
+                if (a2_accept) begin
+                    a2_sp       <= 1'b0;
+                    a2_sd_valid <= 1'b0;
+                end else if (a2_sp && rsp_sp) begin
+                    a2_sp       <= 1'b0;
+                    a2_sd_valid <= 1'b1;
+                    a2_sd_data  <= dmem_rsp_rdata;
+                    a2_sd_err   <= dmem_rsp_err;
+                end else if (sp_new) begin
+                    a2_sp       <= 1'b1;
+                end
+            end
+
             // ---------------- MEM ----------------
             if (m_flush) begin
                 m_valid <= 1'b0;
             end else if (retire || !m_valid) begin
-                m_valid <= x_go;
-                m_state <= M_NEW;
+                m_valid <= a2_go;
+                // Fast: a load already sent (or answered) waits in SPEC,
+                // anything else asks in REQ; the rest starts over in NEW.
+                m_state <= !a2_pass ? M_NEW
+                         : a2.d.kind == K_LOAD && !a2_dev && (a2_sp || sp_new || a2_sd_valid) ? M_SPEC
+                         : M_REQ;
+                m_new   <= 1'b1;
                 piece   <= 1'b0;
                 bp      <= 1'b0;
                 cz      <= '0;
-                m_pc      <= x_pc;
-                m_insn    <= x_insn;
-                m_d       <= xd;
-                m_flt     <= x_flt;
-                m_exc       <= x_exc;
-                m_exc_cause <= x_exc_cause;
-                m_exc_tval  <= x_exc_tval;
-                m_result  <= x_result;
-                m_flags   <= x_unit_fl;
-                m_next_pc <= x_jumps ? x_target : x_pc_next;
-                m_rs1     <= rs1v;
-                m_rs2     <= rs2v;
-                mem_va    <= x_ea;
-                mem_raw   <= ea_raw;
-                mem_wdata <= (xd.fp ? frs2v : rs2v) & x_size_mask;
+                m_pc      <= a2.pc;
+                m_insn    <= a2.insn;
+                m_d       <= a2.d;
+                m_flt     <= a2.flt;
+                m_exc       <= a2.exc;
+                m_exc_cause <= a2.exc_cause;
+                m_exc_tval  <= a2.exc_tval;
+                m_result  <= a2.result;
+                m_flags   <= a2.flags;
+                m_next_pc <= a2.next_pc;
+                m_rs1     <= a2.rs1;
+                m_rs2     <= a2.rs2;
+                mem_va    <= a2.va;
+                mem_raw   <= a2.raw;
+                mem_wdata <= a2.wdata;
+                crossing  <= a2_cross;
+                len0      <= a2_len0;
+                len1      <= a2_len1;
+                va1       <= a2_va1;
+                len0_mask <= a2_len0_mask;
+                dpage0    <= a2_ppn;
+                m_posted  <= a2_pass && a2_posted;  // (only the fast path's REQ is one piece, checked)
             end else begin
+                if (m_live) m_new <= 1'b0;
                 case (m_state)
                     // The first piece's lookup, which only a hit uses: a
                     // walk waits for XL, once the step is sure to make the
@@ -1384,7 +1675,7 @@ module core
                             m_state <= M_REQ;
                         end
                     end
-                    M_REQ: if (dmem_req_ready) m_state <= M_WAIT;
+                    M_REQ: if (m_req && dmem_req_ready) m_state <= M_WAIT;
                     M_WAIT: if (dmem_rsp_valid) begin
                         if (!bp && crossing) begin
                             lo_bytes <= dmem_rsp_rdata;
@@ -1400,7 +1691,7 @@ module core
                             m_state   <= M_AMO_ST;
                         end
                     end
-                    M_AMO_ST: if (dmem_req_ready) m_state <= M_AMO_ST_WAIT;
+                    M_AMO_ST: if (m_req && dmem_req_ready) m_state <= M_AMO_ST_WAIT;
                     default: ;
                 endcase
             end
@@ -1422,7 +1713,7 @@ module core
                     wk_state <= WK_PMP;
                 end
                 WK_PMP: wk_state <= wk_fault ? WK_IDLE : WK_REQ;
-                WK_REQ: if (dmem_req_ready) wk_state <= WK_WAIT;
+                WK_REQ: if (wk_req && dmem_req_ready) wk_state <= WK_WAIT;
                 WK_WAIT: if (dmem_rsp_valid) begin
                     pte      <= dmem_rsp_rdata;
                     pte_err  <= dmem_rsp_err;
@@ -1475,7 +1766,7 @@ module core
                                                         || m_d.kind == K_AMO);
                 rvfi_mem_store <= mem_step && !trap && writes_mem;
                 rvfi_mem_rdata <= m_state == M_AMO_ST_WAIT ? amo_raw
-                                : m_state == M_WAIT ? ld_bytes & size_mask : '0;
+                                : m_state == M_WAIT || m_state == M_SPEC ? ld_bytes & size_mask : '0;
                 rvfi_mem_wdata <= mem_step ? mem_wdata : '0;
                 rvfi_csr_we    <= csr_we;
                 rvfi_csr_addr  <= m_d.csr_addr;
