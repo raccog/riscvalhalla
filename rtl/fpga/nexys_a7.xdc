@@ -22,6 +22,9 @@ set_property -dict {PACKAGE_PIN V15 IOSTANDARD LVCMOS33} [get_ports {led[12]}]
 set_property -dict {PACKAGE_PIN V14 IOSTANDARD LVCMOS33} [get_ports {led[13]}]
 set_property -dict {PACKAGE_PIN V12 IOSTANDARD LVCMOS33} [get_ports {led[14]}]
 set_property -dict {PACKAGE_PIN V11 IOSTANDARD LVCMOS33} [get_ports {led[15]}]
+# The board routes DDR2 signals (ddram_dq[7], ddram_clk_n) through bank 34's
+# VREF pins, so the bank's SSTL18 reference has to be internal: VCCO/2 = 0.9 V.
+set_property INTERNAL_VREF 0.900 [get_iobanks 34]
 set_property -dict {PACKAGE_PIN M4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[0]}]
 set_property -dict {PACKAGE_PIN P4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[1]}]
 set_property -dict {PACKAGE_PIN M6 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[2]}]
@@ -94,3 +97,8 @@ set_false_path -to [get_ports {uart_rxd_out led[*]}]
 set_false_path -quiet -through [get_nets -hierarchical -filter {mr_ff == TRUE}]
 set_false_path -quiet -to [get_pins -filter {REF_PIN_NAME == PRE} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE || ars_ff2 == TRUE}]]
 set_max_delay 2 -quiet -from [get_pins -filter {REF_PIN_NAME == C} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE}]] -to [get_pins -filter {REF_PIN_NAME == D} -of_objects [get_cells -hierarchical -filter {ars_ff2 == TRUE}]]
+# The PLL's RST comes through an eight-flop chain clocked by clk100 (FDCE ..
+# FDCE_7) from cpu_resetn and the BIOS's soft reset (the CSR logic around
+# litedramcore_reset_storage, in LiteDRAM's sys clock): everything into its
+# first flop is an asynchronous crossing.
+set_false_path -to [get_pins u_dram/FDCE/D]

@@ -97,9 +97,12 @@ can legitimately disagree with the DUT yaml.
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
 `config/riscvalhalla-rv64gc/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
 and `sail_riscv_sim`. Those live in `~/riscv/bin` and
-`~/riscv/sail/sail-riscv-Mac-arm64/bin` and are pinned into `env.PATH` in the
+`~/riscv/sail/sail-riscv-Mac-arm64/bin` (on the Linux machine,
+`~/riscv/sail/sail-riscv-Linux-x86_64/bin`, beside Vivado's
+`~/Vivado/2026.1/Vivado/bin`) and are pinned into `env.PATH` in the
 gitignored `.claude/settings.local.json`; a `compiler_exe executable not found`
-error is a PATH gap, not a missing toolchain.
+error is a PATH gap, not a missing toolchain. riscv-arch-test also needs
+mise (or uv) and `mise trust .mise.toml` inside the submodule.
 
 Submodules must be initialized first: `git submodule update --init --recursive`.
 
@@ -1418,14 +1421,25 @@ DDR2, a 100 MHz oscillator, a USB-UART). Its top is `rtl/fpga/nexys_a7.sv`:
   and calibration failed, 2 the core running.
 - Pins and timing are `rtl/fpga/nexys_a7.xdc` (the clock domains are
   asynchronous groups; LiteDRAM's reset synchronizer constraints are copied
-  from its generated xdc, whose pin lines are placeholders).
+  from its generated xdc, whose pin lines are placeholders). Bank 34 takes
+  `INTERNAL_VREF 0.900`: the board routes ddram_dq[7] and ddram_clk_n
+  through its VREF pins, and without it placement stops at DRC BIVRU-1.
+  The PLL's reset chain (`u_dram/FDCE` .. `FDCE_7`, clocked by clk100)
+  takes LiteDRAM's soft reset from its sys clock, so everything into
+  `u_dram/FDCE/D` is a false path; clk100 is in neither clock group, and
+  without it that crossing fails setup by about 1.8 ns.
 
 The bitstream is built with Vivado (Ryan's; openXC7's router has never
 finished on this design): `make fpga-nexys` stages every source,
 `bootrom.hex` and LiteDRAM's BIOS image with `rtl/fpga/vivado/build.tcl`
 in `obj_dir/fpga/nexys_a7`, and on a machine with Vivado `vivado -mode
 batch -source build.tcl` there writes `nexys_a7.bit` (and `.bin` for the
-flash) and the utilization and timing reports.
+flash) and the utilization and timing reports. With Vivado 2026.1 every
+constraint is met: WNS +0.343 ns on the core's 48 MHz clock (`clk_unbuf`),
++1.2 ns or more on LiteDRAM's, WHS +0.034 ns; about 36.2k LUTs (57%),
+16.3k flip-flops, 19 RAMB36, 9 RAMB18 and 13 DSP48s. A failing run still
+writes the bitstream, so check `timing.rpt` ("All user specified timing
+constraints are met") rather than the `.bit`.
 
 Everything but LiteDRAM and the clocking is simulated: the `system` model
 (`make rtl-system`, built with `-DRTL_SYSTEM`, whose testbench serves the
@@ -1442,8 +1456,8 @@ UART they would take most of an hour. CPI for the boot is about 3.35 on it
 system model does not: the DRAM bridge across a 48 and a 75 MHz clock
 against a model of the native port (random readiness and read delays,
 fills and masked writes checked against a copy), and the UART serializer
-looped back. What only the board can show: LiteDRAM's calibration, the
-clocking, and Vivado's timing (not yet run).
+looped back. What only the board can show: LiteDRAM's calibration and the
+clocking (Vivado's timing passes; see above).
 
 ### Timing
 
