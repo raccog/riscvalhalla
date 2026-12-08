@@ -1216,8 +1216,9 @@ Choices in the core worth knowing:
   and multiply are the FMA with one operand 1.0 or no addend; the product
   is twelve 24x17 multiplies, one DSP48 each, summed over four cycles,
   then the addend is aligned and added in a 110-bit frame, a step a
-  cycle. Divide and square root are restoring loops, a bit per cycle
-  (57). From the FPU's start to `done`: 13 cycles for the FMA family, 6
+  cycle (the sum and its magnitude in two). Divide and square root are
+  restoring loops, a bit per cycle (57). From the FPU's start to `done`:
+  14 cycles for the FMA family, 6
   for an integer-to-float conversion, 4 for float-to-integer, 7 for
   FROUND, 3 for the rest, about 62 for divide and square root. It makes softfloat's (RISC-V's) choices: canonical NaNs,
   tininess after rounding, NV for 0 * inf + qNaN, the integer
@@ -1500,15 +1501,15 @@ slang, `synth_xilinx`) under `rtl/fpga/fpga_top.sv`, a harness that feeds
 every input from a shift chain and folds the outputs into one pin, and
 places it with openXC7's nextpnr; see the script for what it needs. Its
 router does not converge on this part, so the number is nextpnr's
-estimate after placement: 59.1 MHz at seed 1, 50.1 and 50.5 MHz at
-seeds 7 and 3 (it was 9.5 MHz before). Placement varies with the seed by
+estimate after placement: for the seven-stage core, 50.4 MHz at seed 1
+and 52.1 MHz at seed 3, 49.9 MHz at seed 7 (the five-stage core placed at
+59.1, 50.5 and 50.1 MHz; 9.5 MHz before it was pipelined). Placement varies with the seed by
 several MHz, so check more than one (the script's second argument) and
 look at the slack histogram in `pnr.log`, where a few failing endpoints
 stand out from the rest. The paths nearest the limit are the FPU's
-110-bit add in ADD and MEM's result mux. About 45k LUTs (71%), 12.6k
-flip-flops and 11 DSP48s. Those numbers are for the five-stage core;
-the seven-stage one (A1, A2, forwarding from three stages, MULDIV's
-DSP48 multiplier) has not been placed yet.
+110-bit add, MULDIV's product sums, and the stage advances that run
+from MEM's retirement back through A2, A1 and EX to ID and fetch. About
+47k LUTs (74%), 15.2k flip-flops and 23 DSP48s.
 
 What keeps it there, to preserve when changing the core:
 
@@ -1531,7 +1532,16 @@ What keeps it there, to preserve when changing the core:
   vector's add is 8 bits wide, and long sums are split over cycles (the
   FPU's product, MULDIV's sign fix-ups).
 - Values derived from CSRs alone are registered, a cycle behind (see the
-  CSR note under the pipeline above).
+  CSR note under the pipeline above): among them xl_d (whether loads and
+  stores translate, which picks the address PMP compares) and xtvec + 1.
+- The interrupt decision reaches only MEM's retirement and the flush.
+  The stages' advances follow `m_done` (MEM's retirement without it),
+  and nothing a stage holds waits on a flush or redirect: only the valid
+  bits do, and a flush takes precedence over every advance. Keep it so;
+  the decision is a deep cone from priv, mie and mstatus, and the
+  advances fan back through every stage to fetch.
+- No enable on wide datapath registers that a DSP48 feeds or is fed by:
+  MULDIV's partial products run every cycle.
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first (devices
 in `RTL_DEV_SRC`, which the self-test's model shares). The

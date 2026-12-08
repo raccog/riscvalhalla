@@ -297,6 +297,7 @@ module core
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, trap_base, mepc, sepc;
     logic        x_csr_exists, x_csr_denied, csr_we, tw, tsr, tvm, wake, trap, mret, sret;
     logic        retire;     // this edge ends a step (see Retirement below)
+    logic        m_done;     // ... leaving interrupts out
     logic        fp_dirty;   // ... and retires an FP instruction that marks FS Dirty
     logic [4:0]  fp_flags;   // ... with these exceptions for fflags
     logic [63:0] trap_cause, trap_tval;
@@ -324,7 +325,13 @@ module core
     // Translation is on for fetches below M, and for loads and stores whose
     // privilege (MPRV applied) is below M, when satp's MODE is Sv39.
     wire xl_i = satp_sv39 && priv != PRIV_M;
-    wire xl_d = satp_sv39 && d_priv != PRIV_M;
+    // xl_d is registered, a cycle behind satp and the privilege, as values
+    // derived from CSRs alone are (see the CSR note in AGENTS.md): it picks
+    // between virtual and physical addresses ahead of PMP's compares. What
+    // changes it (a trap, xRET, a write to satp or mstatus's MPRV or MPP)
+    // flushes, so no load or store meets the stale value.
+    logic xl_d;
+    always_ff @(posedge clk) xl_d <= !rst && satp_sv39 && d_priv != PRIV_M;
 
     // Whether a leaf's {D, A, U, X, W, R} refuse an access, at a privilege
     // (S or not) with SUM and MXR as given: the checks a TLB hit repeats.
@@ -834,9 +841,13 @@ module core
     // A1 is free by the edge.
     logic a1_accept;
     wire x_ready  = x_valid && !x_wait_ops && (!(x_md || x_fpu) || x_done || x_unit_done);
-    wire x_go     = x_ready && a1_accept && !m_flush;
+    // None of the advances waits on m_flush: a flush takes precedence over
+    // every stage's update, and over EX's and ID's redirects, so they need
+    // not, and leaving it out keeps the trap and interrupt decisions off
+    // the paths that run back through the stages to fetch.
+    wire x_go     = x_ready && a1_accept;
     assign x_redirect = x_go && x_wrong;
-    wire d_go     = d_valid && (!x_valid || x_go) && !redirect_xm;
+    wire d_go     = d_valid && (!x_valid || x_go) && !x_redirect;
     assign d_redirect = d_go && d_pred;
     assign d_free = !d_valid || d_go;
 
@@ -907,6 +918,7 @@ module core
     logic        bus_mine;      // MEM and the walker may ask: nothing of A2's or a posted store's is in the way
     logic        m_req;         // MEM asks the bus
     logic        ps_acc;        // ... for a posted store, and the bus takes it: it retires
+    logic        ps_go;         // ... the same, leaving interrupts out (see m_done)
     // A SPEC load's response: kept, or arriving now.
     wire         ld_have = m_sd_valid || (m_sp && rsp_sp);
     wire         ld_kept = m_state == M_SPEC && m_sd_valid;
@@ -1017,7 +1029,11 @@ module core
     logic [43:0] a2_ppn;
     logic [3:0]  a2_len0, a2_len1;
     logic [63:0] a2_va1, a2_len0_mask;
-    wire [63:0] a2_pa  = xl_d ? {8'b0, a2_ppn, a2.va[11:0]} : a2.va;
+    // A2's physical address is registered from A1's translation, so that
+    // what decides whether there is translation at all (the privilege,
+    // MPRV, satp's mode) does not lead into PMP's compares; those change
+    // only by trap, xRET or a CSR write, which flush A1 and A2.
+    logic [63:0] a2_pa;
     wire        a2_dev = a2_pa[63:31] == '0;    // below MEM_BASE: a device, whose reads have effects
     wire        a2_spec_ok = a2_valid && a2_fast && a2.d.kind == K_LOAD && !a2_dev;
     // A store to RAM cannot fail on the bus (fast: it is in one page), so
@@ -1161,13 +1177,7 @@ module core
         next_pc    = m_next_pc;
         irq_now    = 1'b0;
 
-        if (m_first && irq_take) begin
-            retire     = 1'b1;
-            trap       = 1'b1;
-            irq_now    = 1'b1;
-            trap_cause = {1'b1, 58'b0, irq_code};
-            trap_tval  = '0;
-        end else if (m_first && m_exc) begin
+        if (m_first && m_exc) begin
             retire = 1'b1;
             trap   = 1'b1;
         end else if (m_first && !is_mem && m_d.kind != K_CSR) begin
@@ -1185,7 +1195,7 @@ module core
             case (m_state)
                 M_REQ:
                     // A posted store retires as the bus takes it.
-                    if (ps_acc) retire = 1'b1;
+                    if (ps_go) retire = 1'b1;
                 M_CSR: begin
                     retire   = 1'b1;
                     rf_we    = 1'b1;
@@ -1241,6 +1251,25 @@ module core
                     end
                 default: ;
             endcase
+        end
+        // An interrupt is taken in a step's first cycle, in place of
+        // whatever the step would have done. It comes last so that m_done,
+        // which says when MEM frees up and so how A2, A1, EX and ID move,
+        // does not wait on the interrupt decision: when one is taken
+        // everything behind MEM is flushed, and a flush takes precedence
+        // over every stage's advance.
+        m_done = retire;
+        if (m_first && irq_take) begin
+            retire     = 1'b1;
+            trap       = 1'b1;
+            irq_now    = 1'b1;
+            trap_cause = {1'b1, 58'b0, irq_code};
+            trap_tval  = '0;
+            mret       = 1'b0;
+            sret       = 1'b0;
+            csr_we     = 1'b0;
+            rf_we      = 1'b0;
+            frf_we     = 1'b0;
         end
         // The vector's offset is under 128, so the add is 8 bits wide and
         // the base's upper bits, plus one, are ready before any trap is.
@@ -1364,14 +1393,15 @@ module core
     assign dmem_req_wdata = cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
     wire d_acc  = dmem_req_valid && dmem_req_ready;
     wire sp_acc = sp_req && dmem_req_ready;
-    assign ps_acc = m_req && dmem_req_ready && m_posted && m_state == M_REQ;
+    assign ps_go  = m_req_st && bus_mine && dmem_req_ready && m_posted && m_state == M_REQ;
+    assign ps_acc = ps_go && !(m_new && irq_take);
 
     // A2 moves into MEM when MEM is free by the edge, and A1 into A2 when
     // A2 is; A1 waits while MEM has the DTLB.
-    wire m_accept  = !m_valid || retire;
-    wire a2_go     = a2_valid && m_accept && !m_flush && !pmp_busy;
+    wire m_accept  = !m_valid || m_done;
+    wire a2_go     = a2_valid && m_accept && !pmp_busy;
     wire a2_accept = !a2_valid || a2_go;
-    wire a1_go     = a1_valid && a2_accept && !m_flush && !(tlb_mem && a1_plain);
+    wire a1_go     = a1_valid && a2_accept && !(tlb_mem && a1_plain);
     assign a1_accept = !a1_valid || a1_go;
     // What MEM takes from A2: fast (translated and checked here) or not.
     wire a2_pass   = a2_fast && pmp_d_ok;
@@ -1488,10 +1518,13 @@ module core
             end
 
             // ---------------- ID ----------------
-            if (redirect) begin
-                d_valid <= 1'b0;
-            end else if (d_free) begin
-                d_valid <= al_deliver;
+            // Each stage's valid bit takes a flush or redirect; what it holds
+            // loads whenever the stage is free, flush or not (a flushed
+            // stage's contents are never used), so that the wide enables
+            // do not wait on the trap and redirect decisions.
+            if (redirect)    d_valid <= 1'b0;
+            else if (d_free) d_valid <= al_deliver;
+            if (d_free) begin
                 d_pc    <= apc;
                 d_insn  <= al_insn;
                 d_flt   <= al_flt;
@@ -1507,6 +1540,11 @@ module core
                 x_valid   <= d_go;
                 x_started <= 1'b0;
                 x_done    <= 1'b0;
+            end else begin
+                if (md_start || fpu_start) x_started <= 1'b1;
+                if (x_unit_done) x_done <= 1'b1;
+            end
+            if (!x_valid || x_go) begin
                 x_pc      <= d_pc;
                 x_insn    <= d_insn;
                 xd        <= dd;
@@ -1530,29 +1568,24 @@ module core
                     if (m_d.rd == xd.rs2) x_f2 <= frf_wdata;
                     if (m_d.rd == xd.rs3) x_f3 <= frf_wdata;
                 end
-                if (md_start || fpu_start) x_started <= 1'b1;
                 if (x_unit_done) begin
-                    x_done  <= 1'b1;
                     x_res   <= x_unit_res;
                     x_flags <= x_unit_fl;
                 end
             end
 
             // ---------------- A1 and A2 ----------------
-            if (m_flush) begin
-                a1_valid <= 1'b0;
-            end else if (a1_accept) begin
-                a1_valid <= x_go;
-                a1       <= x_out;
-            end
-            if (m_flush) begin
-                a2_valid <= 1'b0;
-            end else if (a2_accept) begin
-                a2_valid     <= a1_go;
+            if (m_flush)        a1_valid <= 1'b0;
+            else if (a1_accept) a1_valid <= x_go;
+            if (a1_accept) a1 <= x_out;
+            if (m_flush)        a2_valid <= 1'b0;
+            else if (a2_accept) a2_valid <= a1_go;
+            if (a2_accept) begin
                 a2           <= a1;
                 a2_fast      <= a1_fast;
                 a2_cross     <= a1_cross;
                 a2_ppn       <= dtlb_ppn;
+                a2_pa        <= xl_d ? {8'b0, dtlb_ppn, a1.va[11:0]} : a1.va;
                 a2_len0      <= a1_len0;
                 a2_len1      <= a1_size - a1_len0;
                 a2_va1       <= {a1.va[63:12] + 52'd1, 12'b0};
@@ -1573,7 +1606,7 @@ module core
                 m_sp        <= 1'b0;
                 m_sd_valid  <= 1'b0;
             end else begin
-                if (retire || !m_valid) begin
+                if (m_accept) begin
                     m_sp       <= a2_go && a2_pass && ((a2_sp && !rsp_sp) || sp_new);
                     m_sd_valid <= a2_go && a2_pass && (a2_sd_valid || (a2_sp && rsp_sp));
                     m_sd_data  <= a2_sd_valid ? a2_sd_data : dmem_rsp_rdata;
@@ -1600,7 +1633,7 @@ module core
             // ---------------- MEM ----------------
             if (m_flush) begin
                 m_valid <= 1'b0;
-            end else if (retire || !m_valid) begin
+            end else if (m_accept) begin
                 m_valid <= a2_go;
                 // Fast: a load already sent (or answered) waits in SPEC,
                 // anything else asks in REQ; the rest starts over in NEW.

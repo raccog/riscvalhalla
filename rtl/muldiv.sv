@@ -87,6 +87,22 @@ module muldiv
     wire  [71:0]  dq_pad = {8'b0, d_q};
     wire  [67:0]  lo_pad = {4'b0, lo};
 
+    // The partial products and sums run every cycle, on whatever d_q and
+    // lo hold, with no enable: an enable would bring start and kill (the
+    // pipeline's flush) to the DSP48s' inputs. d_q and lo stand still
+    // while mstep counts 1 to 4, so at mstep 5 pp01 and pr[2] hold their
+    // product.
+    always_ff @(posedge clk) begin
+        for (int i = 0; i < 3; i++) begin
+            for (int j = 0; j < 4; j++)
+                pq[i][j] <= 41'(dq_pad[24 * i +: 24] * lo_pad[17 * j +: 17]);
+            pt0[i] <= {41'(pq[i][1]) + 41'(pq[i][0][40:17]), pq[i][0][16:0]};
+            pt1[i] <= {41'(pq[i][3]) + 41'(pq[i][2][40:17]), pq[i][2][16:0]};
+            pr[i]  <= {58'(pt1[i]) + 58'(pt0[i][57:34]), pt0[i][33:0]};
+        end
+        pp01 <= {92'(pr[1]) + 92'(pr[0][91:24]), pr[0][23:0]};
+    end
+
     always_ff @(posedge clk) begin
         done <= 1'b0;
         if (rst || kill) begin
@@ -123,26 +139,10 @@ module muldiv
             end else if (mstep != 3'd0) begin
                 // The multiply's five cycles, then on to the sign (64).
                 mstep <= mstep == 3'd5 ? 3'd0 : mstep + 3'd1;
-                case (mstep)
-                    3'd1:
-                        for (int i = 0; i < 3; i++)
-                            for (int j = 0; j < 4; j++)
-                                pq[i][j] <= 41'(dq_pad[24 * i +: 24] * lo_pad[17 * j +: 17]);
-                    3'd2:
-                        for (int i = 0; i < 3; i++) begin
-                            pt0[i] <= {41'(pq[i][1]) + 41'(pq[i][0][40:17]), pq[i][0][16:0]};
-                            pt1[i] <= {41'(pq[i][3]) + 41'(pq[i][2][40:17]), pq[i][2][16:0]};
-                        end
-                    3'd3:
-                        for (int i = 0; i < 3; i++)
-                            pr[i] <= {58'(pt1[i]) + 58'(pt0[i][57:34]), pt0[i][33:0]};
-                    3'd4:
-                        pp01 <= {92'(pr[1]) + 92'(pr[0][91:24]), pr[0][23:0]};
-                    default: begin
-                        {hi, lo} <= {80'(pp01[115:48]) + pr[2][79:0], pp01[47:0]};
-                        count    <= 7'd64;
-                    end
-                endcase
+                if (mstep == 3'd5) begin
+                    {hi, lo} <= {80'(pp01[115:48]) + pr[2][79:0], pp01[47:0]};
+                    count    <= 7'd64;
+                end
             end else if (count == 7'd66) begin
                 busy   <= 1'b0;
                 done   <= 1'b1;

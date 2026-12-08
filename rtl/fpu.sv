@@ -16,7 +16,7 @@
 //          integer) and every special case (NaN, infinity, zero)
 //   MUL    the significands' product, exactly (53 x 53 bits)
 //   ADD    the addend aligned to it and added, exactly but for a sticky
-//          bit, and normalized
+//          bit (the sum, then its magnitude), and normalized
 //   ITER   divide or square root, a quotient or root bit per cycle (57)
 //   ROUND  round and pack: the one rounding path every result shares
 //   DONE
@@ -328,7 +328,7 @@ module fpu
     // State
     // ------------------------------------------------------------------
     typedef enum logic [4:0] {
-        F_IDLE, F_UNPACK, F_PREP, F_CVT, F_NORM, F_MUL, F_MUL2, F_MUL3, F_MUL4, F_MUL5, F_ALIGN, F_ADD, F_ADDNORM,
+        F_IDLE, F_UNPACK, F_PREP, F_CVT, F_NORM, F_MUL, F_MUL2, F_MUL3, F_MUL4, F_MUL5, F_ALIGN, F_ADD, F_ADDNEG, F_ADDNORM,
         F_ITER, F_DENORM, F_ROUND, F_DONE
     } fstate_t;
     fstate_t state;
@@ -626,18 +626,9 @@ module fpu
             align_larger = cf; align_lesser = shr_jam110(pf, al_n); align_exp = cexp; align_sign = csign;
         end
     end
-    logic [109:0] add_rr;
-    logic         add_sign;
-    always_comb begin
-        add_rr = al_sub ? al_larger - al_lesser : al_larger + al_lesser;
-        // Negative only when the two were close enough to be exact.
-        if (al_sub && add_rr[109]) begin
-            add_rr   = -add_rr;
-            add_sign = !al_sign;
-        end else begin
-            add_sign = al_sign;
-        end
-    end
+    // The sum in ADD and its magnitude in ADDNEG, a cycle each: together
+    // they are two 110-bit carry chains, too long for one cycle at 50 MHz.
+    wire [109:0] add_rr = al_sub ? al_larger - al_lesser : al_larger + al_lesser;
     wire [6:0] sum_lz = lzc110(sum_r);
 
     // One step of divide or square root.
@@ -886,8 +877,17 @@ module fpu
                 end
                 F_ADD: begin
                     sum_r  <= add_rr;
-                    r_sign <= add_sign;
-                    state  <= F_ADDNORM;
+                    state  <= F_ADDNEG;
+                end
+                F_ADDNEG: begin
+                    // Negative only when the two were close enough to be exact.
+                    if (al_sub && sum_r[109]) begin
+                        sum_r  <= -sum_r;
+                        r_sign <= !al_sign;
+                    end else begin
+                        r_sign <= al_sign;
+                    end
+                    state <= F_ADDNORM;
                 end
                 F_ADDNORM: if (sum_r == '0) begin
                     // Exact cancellation: +0, or -0 rounding down.

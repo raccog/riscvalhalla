@@ -390,9 +390,16 @@ module csr
     assign trap_base = to_s ? {stvec[63:2], 2'b00} : {mtvec[63:2], 2'b00};
     assign trap_vec  = to_s ? stvec[0] : mtvec[0];
     // Both increments come from registers alone; only the choice waits
-    // for the cause.
-    wire [56:0] stvec_hi1 = stvec[63:7] + 57'd1;
-    wire [56:0] mtvec_hi1 = mtvec[63:7] + 57'd1;
+    // for the cause. They are registered too, a cycle behind xtvec: as
+    // wires, Yosys shares the two adders behind the choice, which puts a
+    // 57-bit carry chain after the interrupt decision. xtvec is written
+    // only by CSR instructions, which flush, so no trap meets the stale
+    // value.
+    logic [56:0] stvec_hi1, mtvec_hi1;
+    always_ff @(posedge clk) begin
+        stvec_hi1 <= stvec[63:7] + 57'd1;
+        mtvec_hi1 <= mtvec[63:7] + 57'd1;
+    end
     assign trap_base_hi1 = to_s ? stvec_hi1 : mtvec_hi1;
 
     always_ff @(posedge clk) begin
