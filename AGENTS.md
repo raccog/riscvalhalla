@@ -108,7 +108,7 @@ Submodules must be initialized first: `git submodule update --init --recursive`.
 
 ## Architecture
 
-An RV64 interpreting simulator in C++20, and the start of a SystemVerilog
+An RV64 interpreting simulator in C++20, and a SystemVerilog
 implementation of the same hart (see "RTL" below).
 
 - `src/rv64gc.{h,cpp}` — the whole hart. `Hart::step()` is the single entry
@@ -1402,8 +1402,9 @@ handed over only while the receive FIFO has room; Ctrl-C still kills the run);
 and there is no cycle limit. The device tree is
 `dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
 H and the extensions that need them: keep the two in step otherwise. On
-this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in about
-40 seconds (about 21M instructions to a poweroff, CPI about 2.5).
+this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in under
+a minute (about 21M instructions to a poweroff, CPI about 1.6 on the
+seven-stage core; was 2.5 on the five-stage one).
 `--cosim` works in boot mode too, for chasing a divergence: the boot has
 run in lockstep with Spike through OpenSBI and into Linux.
 
@@ -1468,12 +1469,13 @@ finished on this design): `make fpga-nexys` stages every source,
 `bootrom.hex` and LiteDRAM's BIOS image with `rtl/fpga/vivado/build.tcl`
 in `obj_dir/fpga/nexys_a7`, and on a machine with Vivado `vivado -mode
 batch -source build.tcl` there writes `nexys_a7.bit` (and `.bin` for the
-flash) and the utilization and timing reports. With Vivado 2026.1 every
-constraint is met: WNS +0.343 ns on the core's 48 MHz clock (`clk_unbuf`),
-+1.2 ns or more on LiteDRAM's, WHS +0.034 ns; about 36.2k LUTs (57%),
-16.3k flip-flops, 19 RAMB36, 9 RAMB18 and 13 DSP48s. A failing run still
-writes the bitstream, so check `timing.rpt` ("All user specified timing
-constraints are met") rather than the `.bit`.
+flash) and the utilization and timing reports. On the five-stage core with
+Vivado 2026.1 every constraint was met: WNS +0.343 ns on the core's 48 MHz
+clock (`clk_unbuf`), +1.2 ns or more on LiteDRAM's, WHS +0.034 ns; about
+36.2k LUTs (57%), 16.3k flip-flops, 19 RAMB36, 9 RAMB18 and 13 DSP48s (the
+seven-stage core has been placed in nextpnr but not yet re-run through
+Vivado). A failing run still writes the bitstream, so check `timing.rpt`
+("All user specified timing constraints are met") rather than the `.bit`.
 
 Everything but LiteDRAM and the clocking is simulated: the `system` model
 (`make rtl-system`, built with `-DRTL_SYSTEM`, whose testbench serves the
@@ -1484,8 +1486,8 @@ end at 4 MiB) and boots Linux (`make rtl-system-boot`). It starts in the
 boot ROM (`--rom obj_dir/rtl/bootrom.bin`, which Spike gets too), waits for
 the banner, hands it the device tree as an `L` block (checking the `K`
 answer) and a `J`; the images are preloaded, since through the byte-wide
-UART they would take most of an hour. CPI for the boot is about 3.35 on it
-(2.5 on the bare testbench's one-cycle bus).
+UART they would take most of an hour. On the five-stage core, CPI for the
+boot was about 3.35 on it (2.5 on the bare testbench's one-cycle bus).
 `make rtl-fpga-parts-test` (`rtl/tb/fpga_parts_tb.sv`) covers what the
 system model does not: the DRAM bridge across a 48 and a 75 MHz clock
 against a model of the native port (random readiness and read delays,

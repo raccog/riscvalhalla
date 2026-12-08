@@ -10,8 +10,9 @@
 //     --max-cycles N       budget per ELF before a timeout (default 2000000)
 //     --cosim              check every step against Spike (needs make with Spike)
 //     --cosim-isa ISA      the extensions Spike is given; while the core has
-//                          only part of the ISA, narrow it (default rv64imacb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb)
-//     --cosim-priv MODES   Spike's privilege modes, MU until the core has S
+//                          only part of the ISA, narrow it (default: all the
+//                          core's extensions, matching RTL_COSIM_ISA)
+//     --cosim-priv MODES   Spike's privilege modes (default MSU)
 //     --cosim-log FILE     Spike's own commit log, for a side-by-side
 //     --commit-log FILE    ours, in Spike's --log-commits format
 //     --wave FILE.fst      a waveform (one ELF at a time)
@@ -19,6 +20,7 @@
 //     --mem-stall P        hold ready low on P percent of cycles, at random
 //     --seed N             for --mem-stall
 //     --ram MIB            RAM from 0x80000000 (default 4, as riscv-tests want)
+//     --rom FILE.bin       boot ROM image for the system model (obj_dir/rtl/bootrom.bin)
 //     --profile            at the end, where the cycles went: each gap between
 //                          retirements charged to the step that ends it, by kind
 //     -v                   more about each run: how Spike differs at reset
@@ -29,7 +31,8 @@
 //     firmware at its base, the kernel at +2 MiB, the device tree at the top
 //     (2 MiB-aligned), and the test finisher beside the CLINT, PLIC and UART.
 //     A reset stub at 0x1000 (as QEMU's virt has) sets a0 = mhartid and a1 =
-//     the device tree and jumps to the firmware. The UART prints as it goes;
+//     the device tree and jumps to the firmware (or --rom runs the board's
+//     boot ROM in the system model). The UART prints as it goes;
 //     the finisher's pass (poweroff) or fail ends the run. --max-cycles is
 //     unlimited unless given; --progress N prints a line every N steps.
 //

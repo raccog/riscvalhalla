@@ -207,9 +207,14 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 #   make lint                     verilator --lint-only -Wall over the RTL
 #   make rtl                      obj_dir/rtl/core/sim
 #   make rtl-sim <elf>            one ELF, checked against Spike when it is there
-#   make rtl-tests                RTL_TESTS: the -p tests the core runs, and the directed ones
+#   make rtl-tests                RTL_TESTS: riscv-tests (-p and -v), directed and random
 #   make rtl-selftest             the harness's own check, on a stand-in core
 #   make rtl-fpu-test             rtl/fpu.sv alone against Spike's softfloat (random cases)
+#   make rtl-boot                 boot OpenSBI (and KERNEL=Image) on the RTL core
+#   make rtl-system-tests         RTL_TESTS through the board cache and boot ROM
+#   make rtl-system-boot          boot OpenSBI (and KERNEL=Image) on the system model
+#   make rtl-fpga-parts-test      self-checking DRAM bridge and UART PHY testbench
+#   make fpga-nexys               stage the Nexys A7-100T Vivado build
 #
 # Options go through RTL_SIM_ARGS, as SIM_ARGS does for simulate:
 #   make rtl-sim RTL_SIM_ARGS="--wave obj_dir/rtl/add.fst" riscv-tests/isa/rv64ui-p-add
@@ -388,9 +393,9 @@ boot: $(MACHINE) obj_dir/riscvalhalla.dtb
 	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(MACHINE_ARGS) $(FW)
 
 # The same boot on the RTL core, with the RTL core's device tree
-# (dts/riscvalhalla-rtl.dts: no V or H). OpenSBI reaches its banner in about
-# a minute and Linux its shell in five to eight. RTL_BOOT_ARGS takes the
-# testbench's options, such as --progress N, --cosim or --trace FILE.
+# (dts/riscvalhalla-rtl.dts: no V or H). RTL_BOOT_ARGS takes the
+# testbench's options, such as --progress N, --profile, --cosim,
+# --commit-log FILE or --wave FILE.fst.
 #
 #   make rtl-boot KERNEL=boot/Image
 obj_dir/riscvalhalla-rtl.dtb: dts/riscvalhalla-rtl.dts
