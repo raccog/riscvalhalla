@@ -1528,15 +1528,19 @@ slang, `synth_xilinx`) under `rtl/fpga/fpga_top.sv`, a harness that feeds
 every input from a shift chain and folds the outputs into one pin, and
 places it with openXC7's nextpnr; see the script for what it needs. Its
 router does not converge on this part, so the number is nextpnr's
-estimate after placement: for the seven-stage core, 50.4 MHz at seed 1
-and 52.1 MHz at seed 3, 49.9 MHz at seed 7 (the five-stage core placed at
+estimate after placement: for the seven-stage core, 54.2 MHz at seed 1,
+54.4 MHz at seed 3 and 50.9 MHz at seed 7 (with the 4-cycle multiplier,
+load forwarding and the return-address stack; 50.4, 52.1 and 49.9 before
+them, and 49.9, 47.4 and 49.2 while the stack was written off EX's
+redirect; the five-stage core placed at
 59.1, 50.5 and 50.1 MHz; 9.5 MHz before it was pipelined). Placement varies with the seed by
 several MHz, so check more than one (the script's second argument) and
 look at the slack histogram in `pnr.log`, where a few failing endpoints
 stand out from the rest. The paths nearest the limit are the FPU's
 110-bit add, MULDIV's product sums, and the stage advances that run
-from MEM's retirement back through A2, A1 and EX to ID and fetch. About
-47k LUTs (74%), 15.2k flip-flops and 23 DSP48s.
+from MEM's retirement back through A2, A1 and EX to ID and fetch (keep
+anything new, such as the return stack's write, off EX's redirect). About
+48k LUTs (75%) and 23 DSP48s.
 
 What keeps it there, to preserve when changing the core:
 

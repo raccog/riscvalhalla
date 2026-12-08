@@ -614,11 +614,12 @@ module core
     // JALR that links pushes its return address, a JALR through a link
     // register that does not link it again pops, and one that links a
     // different link register pops and pushes (a coroutine swap). The
-    // stack moves as an instruction leaves ID (d_go), which is never on a
-    // path that a branch in EX would leave, so only a trap or another
-    // flush can leave it out of step with the program, and only for a
-    // misprediction or two. Only a return with no offset is predicted, so
-    // that EX checks the guess against rs1 without an add.
+    // stack moves as an instruction leaves ID (d_go; the write itself
+    // comes a cycle later, from EX), which is never on a path that a
+    // branch in EX would leave, so only a trap or another flush can leave
+    // it out of step with the program, and only for a misprediction or
+    // two. Only a return with no offset is predicted, so that EX checks the
+    // guess against rs1 without an add.
     localparam int RAS_DEPTH = 8;
     logic [63:0] ras [RAS_DEPTH];
     logic [2:0]  ras_ptr;           // the top entry
@@ -640,6 +641,7 @@ module core
     logic        x_clegal;
     logic [1:0]  x_flt;
     logic        x_pred;                        // ID guessed it taken (a return: its target)
+    logic        x_push, x_pop, x_ras;          // a call or return, for the stack, which moves now
     /* verilator lint_off UNUSEDSIGNAL */
     logic [63:0] x_ptarget;                     // ... a return's guessed target (bit 0 unused)
     /* verilator lint_on UNUSEDSIGNAL */
@@ -1511,6 +1513,7 @@ module core
             fq_count     <= '0;
             d_valid      <= 1'b0;
             ras_ptr      <= '0;
+            x_ras        <= 1'b0;
             x_valid      <= 1'b0;
             x_started    <= 1'b0;
             x_done       <= 1'b0;
@@ -1612,10 +1615,15 @@ module core
             // do not wait on the trap and redirect decisions.
             if (redirect)    d_valid <= 1'b0;
             else if (d_free) d_valid <= al_deliver;
-            if (d_go && (d_push || d_pop)) begin
+            // The stack moves a cycle after the call or return left ID, from
+            // EX's registers, so that EX's redirect (which d_go waits on)
+            // does not lead to its write enables. A return is never in ID
+            // within a cycle of the call or return before it: each
+            // redirects fetch.
+            if (x_ras) begin
                 // Pop and push together replace the top.
-                if (d_push) ras[d_push && !d_pop ? ras_ptr + 3'd1 : ras_ptr] <= d_pc + (d_comp ? 64'd2 : 64'd4);
-                ras_ptr <= ras_ptr + 3'(d_push && !d_pop) - 3'(d_pop && !d_push);
+                if (x_push) ras[!x_pop ? ras_ptr + 3'd1 : ras_ptr] <= x_pc_next;
+                ras_ptr <= ras_ptr + 3'(x_push && !x_pop) - 3'(x_pop && !x_push);
             end
             if (d_free) begin
                 d_pc    <= apc;
@@ -1625,12 +1633,14 @@ module core
             end
 
             // ---------------- EX ----------------
+            x_ras <= 1'b0;
             if (m_flush) begin
                 x_valid   <= 1'b0;
                 x_started <= 1'b0;
                 x_done    <= 1'b0;
             end else if (!x_valid || x_go) begin
                 x_valid   <= d_go;
+                x_ras     <= d_go && (d_push || d_pop);
                 x_started <= 1'b0;
                 x_done    <= 1'b0;
             end else begin
@@ -1646,6 +1656,8 @@ module core
                 x_ftval   <= d_ftval;
                 x_pred    <= d_pred;
                 x_ptarget <= d_target;
+                x_push    <= d_push;
+                x_pop     <= d_pop;
                 x_r1      <= d_r1;
                 x_r2      <= d_r2;
                 x_f1      <= d_f1;
