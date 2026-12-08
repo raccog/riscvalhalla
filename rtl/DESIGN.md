@@ -37,7 +37,8 @@ The core evolved in three distinct stages rather than starting complex:
 |---|---|---|---|
 | Milestones 1–9 | Multicycle FSM | ~10.0 | ~9.5 MHz |
 | Pipeline + timing | 5-stage in-order (`IF/IA/ID/EX/MEM`) | ~2.5 | 50–59 MHz (48 MHz routed in Vivado) |
-| Current (`core.sv`) | 7-stage in-order (`IF/IA/ID/EX/A1/A2/MEM`) | ~1.6 | 50–52 MHz |
+| 7 stages (efbaa32) | 7-stage in-order (`IF/IA/ID/EX/A1/A2/MEM`) | ~1.6 | 50–52 MHz |
+| Current (`core.sv`) | + 4-cycle multiplier, load forwarding, return-address stack | ~1.56 | 51–54 MHz |
 
 ---
 
@@ -96,7 +97,11 @@ IF ──► IA ──► ID ──► EX ──► A1 ──► A2 ──► ME
   logic; the original 16 bits are retained for `mtval` and `rvfi_insn`.
   ID reads the register files (with retiring-step bypass) and performs
   static branch prediction: JALs and backward conditional branches are
-  predicted taken, redirecting IF immediately.
+  predicted taken, redirecting IF immediately. Returns (a JALR through x1
+  or x5 with no offset) are predicted from an 8-entry return-address
+  stack, pushed and popped by the link-register hints; the stack is
+  written a cycle later from EX's registers, keeping its write enables off
+  EX's redirect path.
 - **EX (Execute)**: Runs the combinational ALU (`rtl/alu.sv`), resolves
   branches/jumps (redirecting IF on mispredicts and JALR), computes
   effective addresses (including Ssnpm pointer masking), checks CSR
@@ -104,9 +109,13 @@ IF ──► IA ──► ID ──► EX ──► A1 ──► A2 ──► ME
   units (`rtl/muldiv.sv` and `rtl/fpu.sv`). Both multicycle units accept a
   `kill` signal so an older flush in MEM abandons them immediately.
 - **A1 (Address 1 — DTLB)**: Looks up plain, non-page-crossing loads and
-  stores in the DTLB and registers the physical address.
+  stores in the DTLB and registers the physical address. A plain RAM load
+  whose physical address needs no DTLB compare (translation off, or the
+  page of the last DTLB hit, kept in `lp_*`) is issued onto `dmem_*` from
+  here, a cycle earlier than A2 would.
 - **A2 (Address 2 — PMP & Speculative Load)**: Checks PMP on the registered
-  physical address from A1. In parallel, a plain load targeting RAM
+  physical address from A1. In parallel, a plain load targeting RAM that A1
+  did not already send
   (`>= 0x8000_0000`) is issued speculatively onto `dmem_*` before PMP
   resolves, provided no older store or walker transaction is using the bus.
   PMP's verdict decides only whether MEM consumes the response or falls
@@ -147,7 +156,10 @@ path.
   dependent instruction waits in EX until the value lands in the register
   file (or bypasses through ID on the retire edge). This avoids routing the
   64-bit data-bus response and CSR read muxes back across the chip into
-  EX's ALU and branch comparators.
+  EX's ALU and branch comparators. The exception is a load whose response
+  arrived while it was still in A1 or A2: it enters MEM with its value
+  already extended into a register (`m_ld_fwd`) and is forwarded like an
+  EX result, so a load-use stall is two cycles on the fast bus, not three.
 
 ### Flushing and `csr_quiet`
 
@@ -232,23 +244,27 @@ from inferring 64-level priority chains.
 
 ### Multiplier and Divider (`rtl/muldiv.sv`)
 
-- **Constant-time DSP48 multiplier (Zkt)**: A 64×64 magnitude multiply is
-  decomposed into three 24-bit slices by four 17-bit slices—twelve 24×17
-  partial products mapped directly to 12 DSP48 blocks—summed in a
-  four-cycle adder tree. Every `MUL`/`MULH`/`MULHSU`/`MULHU`/`MULW` takes
-  exactly **10 cycles** regardless of operand values, satisfying Zkt's
-  data-independent timing requirement.
-- **No enables on DSP48 partial products**: The partial-product pipeline
-  registers run unconditionally every cycle while operands hold steady.
-  Gating them with an enable previously pulled `start` and `kill` (from
-  MEM's flush cone) directly into the DSP48 inputs and degraded placement
-  timing.
+- **Constant-time pipelined DSP48 multiplier (Zkt)**: The operands, as
+  65-bit two's complement (so signed and unsigned are one case), are cut
+  into three 25-bit by four 18-bit signed slices: twelve products, one
+  DSP48 each (cycle 0). A carry-save tree of 3:2 compressors, with no
+  carry chain, sums them to two rows (cycle 1; signed rows enter with the
+  sign bit inverted and one constant row corrects for it); two 64-bit adds
+  form the low half and the high half for either carry (cycle 2); the low
+  half's carry picks the answer (cycle 3). Every
+  `MUL`/`MULH`/`MULHSU`/`MULHU`/`MULW` holds EX for exactly **4 cycles**
+  regardless of operand values, satisfying Zkt.
+- **No enables anywhere in the multiplier**: Every stage runs each cycle
+  on what the one before holds, while EX holds the operands steady; a
+  `kill` only stops the count. Gating them with an enable previously
+  pulled `start` and `kill` (from MEM's flush cone) into the DSP48 inputs
+  and degraded placement timing.
 - **Byte-skipping restoring divider**: Division is not covered by Zkt, so
   `muldiv.sv` sheds leading zero bytes from the dividend in one cycle and
   then runs a 1-bit-per-cycle restoring loop (5 to 69 cycles total).
-- **Separate sign fix-up cycles**: Signed operands are negated before
-  computation and results negated afterward in dedicated cycles so 64-bit
-  and 128-bit two's-complement carries never stack onto multiply/divide
+- **Separate sign fix-up cycles (division)**: Signed divide operands are
+  negated before computation and results negated afterward in dedicated
+  cycles so 64-bit two's-complement carries never stack onto the divider's
   control logic.
 
 ### Floating-Point Unit (`rtl/fpu.sv`)
