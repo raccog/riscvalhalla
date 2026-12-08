@@ -186,10 +186,11 @@ out, for speed, and refuse the option.
 
 `rtl/core.sv` is the SystemVerilog hart, wrapped in `rtl/soc.sv` with RTL
 implementations of the CLINT, PLIC and 16550A UART, and driven by the
-Verilator testbench in `rtl/tb/tb.cpp`. When Spike is installed under
-`SPIKE`, the testbench automatically links against it and checks every
-retired instruction in lockstep via the core's RVFI port; without Spike, it
-judges tests by `tohost` alone.
+Verilator testbench in `rtl/tb/tb.cpp` (see [rtl/DESIGN.md](rtl/DESIGN.md)
+for the pipeline, timing, cache and FPGA design choices). When Spike is
+installed under `SPIKE`, the testbench automatically links against it and
+checks every retired instruction in lockstep via the core's RVFI port;
+without Spike, it judges tests by `tohost` alone.
 
     make lint                                         # verilator --lint-only -Wall over rtl/
     make rtl                                          # build obj_dir/rtl/core/sim
