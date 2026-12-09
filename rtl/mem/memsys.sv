@@ -136,7 +136,10 @@ module memsys #(
             d_fix <= d_fix_take;
         end
     end
-    wire [63:0] d_fix_mask = d_fix_size >= 4'd8 ? '1 : (64'd1 << {d_fix_size, 3'b000}) - 64'd1;
+    logic [63:0] d_fix_mask;
+    always_comb
+        for (int b = 0; b < 8; b++)
+            d_fix_mask[8*b +: 8] = (d_fix_size > 4'(b)) ? 8'hff : 8'h00;
     assign d_rsp_valid = cd_rsp_valid || d_fix;
     assign d_rsp_rdata = d_fix ? (rom_d >> {d_fix_lane, 3'b000}) & d_fix_mask : cd_rsp_rdata;
     assign d_rsp_err   = d_fix && d_fix_err;

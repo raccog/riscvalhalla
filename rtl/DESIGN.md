@@ -392,7 +392,7 @@ vice versa. Interrupt lines out of the CLINT and PLIC are registered (one
 cycle behind register writes), which is transparent to lockstep because
 `rvfi_irq` reports what each step actually sampled.
 
-### Memory subsystem and unified cache (`rtl/mem/`)
+### Memory subsystem and cache (`rtl/mem/`)
 
 `rtl/mem/system.sv` connects `soc.sv` to `rtl/mem/memsys.sv`, which maps:
 - `0x0000_1000`: 4 KiB read-only boot ROM (`rtl/fpga/bootrom.S`) in BRAM.
@@ -400,28 +400,41 @@ cycle behind register writes), which is transparent to lockstep because
   doubleword-crossing accesses) and `rtl/mem/cache.sv`.
 - Everything else: immediate bus error.
 
-`rtl/mem/cache.sv` is deliberately **unified (I + D), direct-mapped,
-32 KiB (1024 × 32-byte lines) in block RAM, write-through with
-no-write-allocate**:
+`rtl/mem/cache.sv` implements **split 32 KiB 2-way set-associative I$ and D$**
+(512 sets × 2 ways × 32-byte lines each, in block RAM), each fronted by a
+**512-byte (64-entry) direct-mapped LUTRAM L0 filter cache**, with
+**write-through posted write pipelining**, **critical-word-first early
+restart**, and **hardware I$ store-snoop coherence**:
 
-- **Why unified**: Code stores are immediately coherent with instruction
-  fetches with no I-cache invalidation logic; `FENCE.I` only flushes the
-  pipeline.
-- **Why write-through, no-write-allocate**: Backing memory always holds
-  every committed byte. There is no dirty state, no write-back eviction
-  machinery, no flush on reset, and in `rtl-system-*` simulations the
-  testbench's RAM (used to resync Spike after `SC`) is never stale.
-- **Pipelined hits and ordering**: BRAM read (cycle 0) → tag compare
-  (cycle 1) → registered response (cycle 2), sustaining 1 hit/cycle
-  throughput. A miss issues four sequential 64-bit reads; a store waits
-  for memory acknowledgement, naturally ordering stores ahead of later
-  misses. Data requests take priority over fetches when both arrive
-  together.
-- **Trade-off**: Waiting for each store's memory acknowledgement and
-  sharing one cache port between I and D increases boot CPI on the system
-  model (measured at ~3.35 on the 5-stage core vs. 2.5 on the bare bus).
-  Adding a small write buffer or moving to split I$/D$ is the main lever
-  for future board-level throughput.
+- **Why split I$ and D$ with hardware store-snoop**: Instruction fetches and
+  data accesses run concurrently with zero port contention and no I/D conflict
+  misses; one cache continues serving hits while the other is filling. On every
+  D-store, Port B of the I$ tag RAM snoops the store address and invalidates
+  any matching I$ line (and the matching L0 I$ slot), preserving full
+  coherence with code stores without requiring a `FENCE.I` sideband port from
+  `core.sv`.
+- **1-cycle L0 LUTRAM filter caches**: Artix-7 distributed RAM (`RAM64M`) has
+  asynchronous reads, allowing L0 hits to register their response on the first
+  clock edge (1-cycle hit latency while keeping `i_rsp_*`/`d_rsp_*` registered
+  for timing). L0 misses resolve in L1 BRAM in parallel (2-cycle hit latency)
+  and refill L0; full 8-byte stores also write-allocate into L0 D$.
+- **Why write-through with posted write pipelining**: Backing memory still
+  receives every store in order with no dirty write-back or reset flush, and
+  `d_rsp_valid` returns as soon as `m_req_valid && m_req_ready` accepts the
+  write (up to 6 writes in flight, staying safely under `dram_bridge`'s
+  8-entry response FIFO). Because `tb.cpp` commits writes to its memory on the
+  `m_req` handshake, Spike lockstep (including `SC` resync) never reads stale
+  memory. Reads and writes are never mixed in flight on `m_*` (`wr_inflight`
+  drains to 0 before any fill starts), preserving `dram_bridge.sv`'s response
+  FIFO contract.
+- **Critical-word-first + early restart**: Read misses request the missed
+  doubleword first (wrapped across the 4-beat 32-byte line) and answer
+  `i_rsp_valid`/`d_rsp_valid` on beat 0 while the remaining three beats finish
+  filling in the background.
+- **Impact**: On the first 10M cycles of Linux boot on the `system` model,
+  CPI drops from 1.74 → 1.42 at `--mem-latency 1` and from 2.48 → 1.43 at
+  `--mem-latency 15` (a 1.74× speedup, with store CPI dropping from 8.52 →
+  1.88 and load CPI from 4.42 → 1.94).
 
 ### Nexys A7-100T integration (`rtl/fpga/nexys_a7.sv`)
 
@@ -471,6 +484,8 @@ no-write-allocate**:
 - **V extension (+ Zvbb/Zvkb, Zvfhmin, Zvkt)**: Planned after H; will
   require careful area budgeting (lane serialization and sharing
   `rtl/fpu.sv`) to fit alongside LiteDRAM on the A100T.
-- **Cache throughput**: Adding a small posted-write buffer or split I$/D$
-  in `rtl/mem/cache.sv` would bring real DDR2 boot CPI closer to the bare
-  core's ~1.6.
+- **Cache write-back / write-combining**: `rtl/mem/cache.sv` now hides most
+  DDR2 latency via split 2-way I$/D$, 512 B L0 LUTRAMs, posted write
+  pipelining, and critical-word-first early restart; further gains on
+  sustained store streams would come from a write-combining buffer or
+  write-back D$.
