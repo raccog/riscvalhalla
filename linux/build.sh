@@ -19,7 +19,7 @@
 # debugger's symbols (machine --gdb).
 #
 # Kernel builds need a Linux host. On macOS the script runs itself in a
-# Docker container (OrbStack's or Docker Desktop's), in an Ubuntu 24.04 image
+# Docker container (OrbStack's or Docker Desktop's), in an Ubuntu 26.04 image
 # it builds once with what is listed below. The kernel tree and build live
 # in a Docker volume, riscvalhalla-linux, not in this checkout: macOS's
 # case-insensitive filesystem cannot hold a kernel tree, which has files
@@ -55,7 +55,7 @@ if [ "$(uname -s)" = Darwin ]; then
     image=riscvalhalla-linux-build
     echo ">> preparing the $image container image"
     docker build -q -t "$image" - > /dev/null <<'DOCKERFILE'
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         --no-install-recommends gcc-riscv64-linux-gnu gcc libc6-dev make \
         flex bison bc libssl-dev libelf-dev cpio xz-utils curl \
