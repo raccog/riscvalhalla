@@ -215,6 +215,8 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 #   make rtl-system-boot          boot OpenSBI (and KERNEL=Image) on the system model
 #   make rtl-fpga-parts-test      self-checking DRAM bridge and UART PHY testbench
 #   make fpga-nexys               stage the Nexys A7-100T Vivado build
+#   make bench                    CoreMark and Dhrystone on the RTL core and the system model
+#   make bench-board [PORT=...]   the same on the Nexys A7
 #
 # Options go through RTL_SIM_ARGS, as SIM_ARGS does for simulate:
 #   make rtl-sim RTL_SIM_ARGS="--wave obj_dir/rtl/add.fst" riscv-tests/isa/rv64ui-p-add
@@ -452,6 +454,53 @@ rtl-system-tests: rtl-system riscv-tests $(RTL_DIRECTED)
 	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_SYSTEM_TESTS)
 rtl-system-boot: rtl-system obj_dir/riscvalhalla-rtl.dtb
 	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(RTL_BOOT_ARGS)
+
+# CoreMark and Dhrystone, bare metal (bench/: EEMBC's CoreMark with our port,
+# riscv-tests' Dhrystone, a small runtime with the UART, the finisher and
+# tohost), one ELF for both the testbench and the board.
+#
+#   make bench                  on the RTL core with the ideal 1-cycle bus, and on
+#                               the system model (the board's cache) at
+#                               BENCH_MEM_LATENCY, which is about the board's DDR2
+#   make bench-board [PORT=..]  on the Nexys A7 through its boot ROM (program the
+#                               bitstream first; see AGENTS.md, "The board")
+#
+# The sim runs are short (10 CoreMark iterations, 2000 Dhrystone runs: CoreMark
+# then reports only its 10 s rule as an error); the board's last about 16 s and
+# 30 s. Each prints cycles a pass and the score per MHz; tools/bench.py is the
+# runner and says how the scores are worked out.
+BENCH_CC = $(RISCV_PREFIX)gcc
+BENCH_CFLAGS = -march=rv64gc -mabi=lp64d -mcmodel=medany -static -O2 -ffast-math \
+	-fno-common -fno-builtin-printf -fno-tree-loop-distribute-patterns -nostdlib -nostartfiles \
+	-isystem bench/rt/include -Wl,--no-warn-rwx-segments
+BENCH_RT = bench/rt/crt.S bench/rt/rt.c
+BENCH_RT_DEPS = $(BENCH_RT) bench/rt/link.ld $(wildcard bench/rt/include/*.h)
+COREMARK_SRC = $(wildcard bench/coremark/*.c)
+DHRYSTONE_SRC = bench/dhrystone/dhrystone.c bench/dhrystone/dhrystone_main.c bench/rt/dhry_glue.c
+BENCH_MEM_LATENCY ?= 20
+BENCH_SIM = obj_dir/bench/coremark-10.elf obj_dir/bench/dhrystone-2000.elf
+BENCH_BOARD = obj_dir/bench/coremark-1500.bin obj_dir/bench/dhrystone-2000000.bin
+PORT ?= /dev/ttyUSB1
+obj_dir/bench/coremark-%.elf: $(COREMARK_SRC) $(wildcard bench/coremark/*.h) $(BENCH_RT_DEPS)
+	@mkdir -p $(dir $@)
+	$(BENCH_CC) $(BENCH_CFLAGS) -Ibench/coremark -DITERATIONS=$* -DPERFORMANCE_RUN=1 \
+		'-DCOMPILER_FLAGS="-O2 -march=rv64gc"' $(COREMARK_SRC) $(BENCH_RT) -T bench/rt/link.ld -o $@
+obj_dir/bench/dhrystone-%.elf: $(DHRYSTONE_SRC) $(wildcard bench/dhrystone/*.h) $(BENCH_RT_DEPS)
+	@mkdir -p $(dir $@)
+	$(BENCH_CC) $(BENCH_CFLAGS) -std=gnu99 -Ibench/dhrystone -DNUMBER_OF_RUNS=$* \
+		-Ddebug_printf=bench_dprintf -Dprintf=bench_printf \
+		-Wno-implicit-int -Wno-implicit-function-declaration -Wno-return-type \
+		$(DHRYSTONE_SRC) $(BENCH_RT) -T bench/rt/link.ld -o $@
+obj_dir/bench/%.bin: obj_dir/bench/%.elf
+	$(RISCV_PREFIX)objcopy -O binary $< $@
+.PRECIOUS: obj_dir/bench/%.elf
+.PHONY: bench bench-board
+bench: obj_dir/rtl/core/sim rtl-system $(BENCH_SIM)
+	python3 tools/bench.py sim "sim, ideal bus" ./obj_dir/rtl/core/sim -- $(BENCH_SIM)
+	python3 tools/bench.py sim "sim, cache, $(BENCH_MEM_LATENCY)-cycle memory" ./obj_dir/rtl/system/sim \
+		$(RTL_SYSTEM_ARGS) --mem-latency $(BENCH_MEM_LATENCY) -- $(BENCH_SIM)
+bench-board: $(BENCH_BOARD)
+	python3 tools/bench.py board $(PORT) $(BENCH_BOARD)
 
 clean:
 	rm -rf obj_dir

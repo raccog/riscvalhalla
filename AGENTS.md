@@ -24,6 +24,8 @@ make rtl-system-boot [KERNEL=Image] # the same boot through the board's memory s
 make rtl-fpga-parts-test   # the DRAM bridge and UART serializer, self-checking
 make fpga-nexys            # stage the Nexys A7 build for Vivado (obj_dir/fpga/nexys_a7)
 tools/fpga-load.py PORT --kernel boot/Image # boot Linux on the board over its UART
+make bench                 # CoreMark and Dhrystone on the RTL core (ideal bus) and the system model
+make bench-board [PORT=/dev/ttyUSB1] # CoreMark and Dhrystone on the board
 make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
@@ -1571,6 +1573,33 @@ fills and masked writes checked against a copy), and the UART serializer
 looped back. What only the board can show: LiteDRAM's calibration, the
 clocking (Vivado's timing passes; see above), and Vivado's reading of the
 RTL (see above).
+
+### Benchmarks
+
+`bench/` holds CoreMark (EEMBC's sources, `bench/coremark/LICENSE.md`, with
+our `core_portme.*` and `ee_printf.c`) and Dhrystone (riscv-tests' version:
+no inlining, byte-wise `strcpy`/`strcmp`; changed only so that
+`NUMBER_OF_RUNS` comes from the command line and its checks print), on a
+small runtime (`bench/rt`: the 16550 at 115200 for 48 MHz, `mcycle` timing,
+tohost for the testbench, then the finisher's reset, which puts the board
+back in its boot ROM for the next image). It needs no libc headers. One ELF
+serves the testbench and, as a raw image, the board. `make bench` runs short
+versions on the core's ideal bus and on the system model at
+`BENCH_MEM_LATENCY` (20, about the board); `make bench-board` runs long ones
+(CoreMark valid under its 10 s rule) on the board through `tools/bench.py`,
+which also prints the scores. On a221f18 with GCC 16 at -O2, rv64gc:
+
+| | CoreMark/MHz | DMIPS/MHz |
+|---|---|---|
+| ideal 1-cycle bus | 1.99 | 0.917 |
+| system model, 1-cycle memory | 1.90 | 0.774 |
+| system model, 20-cycle memory | 1.89 | 0.771 |
+| system model, 40-cycle memory | 1.89 | 0.703 |
+| the board (48 MHz: 91.1 CoreMark, 36.4 DMIPS) | 1.90 | 0.759 |
+
+The cache's hit pipeline costs CoreMark about 5% at any memory latency;
+Dhrystone loses 16% to it and more as memory slows. The board lands between
+the 20- and 40-cycle models.
 
 ### Timing
 
