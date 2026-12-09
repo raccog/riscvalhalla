@@ -1651,6 +1651,40 @@ USB cable is plugged into (Ryan's hornet: Vivado on PATH, the UART at
    terminal at 115200; Linux reaches the shell in about two seconds.
    Ctrl-] leaves the terminal (the board keeps running).
 
+The H extension on the board (checked 2026-12-09 on df08508's bitstream,
+which meets timing with WNS +0.548 ns, 42.4k LUTs):
+
+- `make board-tests` (BOARD_PORT, default /dev/ttyUSB1) runs bare-metal
+  hypervisor tests on the board through `tools/board-test.py`, which loads
+  the bitstream in `obj_dir/fpga/nexys_a7` again before each to reset the
+  board (about five minutes in all). The tohost tests -- tests/h's directed
+  H test, riscv-tests' three hypervisor tests and rv64ui-p-add -- go through
+  `tests/board/mkimage.py`, which patches each test's tohost loop into a
+  jump to `tests/board/reporter.S`, which prints tohost on the UART. Then,
+  when it is cloned, riscv-hyp-tests, built with `tests/hyp/board` (its
+  runtime on the UART, and 128 MiB, the suite's test pages at 64 MiB) and
+  judged by `tests/hyp/check.sh` against `tests/hyp/expected-failures-rtl`.
+  The board's results are the RTL's in Verilator, check for check. A
+  freestanding memset or memcpy needs
+  `optimize("no-tree-loop-distribute-patterns")`, or GCC compiles its loop
+  into a call to itself (it did, and hung the suite in hfence_test).
+- `make kvm-image` (`KVM_IMAGE=1 linux/build.sh`) builds `boot/Image-kvm`: a
+  host kernel with KVM whose initramfs holds `/vmm` (`linux/kvm/vmm.c`, a
+  minimal VMM: one vCPU, RAM, and SBI's legacy console, which KVM hands to
+  user space), a guest kernel (`linux/kvm/guest.config`: console hvc0) and
+  its device tree (`linux/kvm/guest.dts`). Boot it as in step 3 with
+  `--kernel boot/Image-kvm`, then type `kvm` (`kvm 48` for a bigger guest;
+  the device tree still says 32 MiB). The guest reaches its own shell in
+  about three seconds; `poweroff` there returns to the host's. The guest's
+  device tree needs `riscv,isa-extensions` (allnoconfig leaves
+  RISCV_ISA_FALLBACK off, so `riscv,isa` alone gives it no extensions, F
+  and D included) and an `rng-seed`, which vmm fills from the host's
+  /dev/urandom: without one the guest, which has no device but its timer,
+  waits minutes in boot for entropy. The KVM host stays in its initramfs
+  even with a root filesystem card in the slot (its init does not switch
+  root when /guest/Image is there). KVM_IMAGE, not KVM: the kernel's own
+  makefiles use a variable named KVM, which an exported KVM=1 breaks.
+
 Vivado reads some SystemVerilog differently from Verilator, and the
 difference shows only on the board. The one found so far: `rtl/tlb.sv`'s
 lookup read the entry arrays by an index passed into a function

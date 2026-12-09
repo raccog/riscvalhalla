@@ -31,7 +31,7 @@ obj_dir/tests/%.o: tests/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RECORD_FLAGS) -c -o $@ $<
 
-.PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo rootfs
+.PHONY: all check tests clean lint sim sail saildiff dtb boot release pgo rootfs kvm-image
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
@@ -389,6 +389,9 @@ dtb: obj_dir/riscvalhalla.dtb
 
 rootfs:
 	linux/build-rootfs.sh
+# The KVM host kernel and its guest (KVM_IMAGE=1 linux/build.sh): boot/Image-kvm.
+kvm-image:
+	KVM_IMAGE=1 linux/build.sh
 
 # Boots FW (and KERNEL, if given) on the platform with the device tree:
 #
@@ -557,6 +560,44 @@ obj_dir/hyp/rvh_test.elf: $(HYP_SRCS) $(HYP_DIR)/test_register.c obj_dir/hyp/lin
 obj_dir/hyp/rvh_test-cosim.elf: $(HYP_SRCS) tests/hyp/cosim_register.c obj_dir/hyp/linker.ld
 	$(RISCV_PREFIX)gcc $(HYP_CFLAGS) -nostdlib -static -Wl,--no-warn-rwx-segments \
 		-T obj_dir/hyp/linker.ld $(HYP_SRCS) tests/hyp/cosim_register.c -lgcc -o $@
+
+# The hypervisor tests on the Nexys A7 itself (tools/board-test.py), from the
+# bitstream in $(FPGA_NEXYS_DIR), which each test loads again to reset the
+# board: the H directed test, riscv-tests' hypervisor tests and one plain
+# test, each a tohost image (tests/board/mkimage.py), then riscv-hyp-tests
+# when it is there, built for the board's UART and 128 MiB (tests/hyp/board)
+# and judged against the RTL's expected failures.
+#   make board-tests BOARD_PORT=/dev/ttyUSB1
+BOARD_PORT ?= /dev/ttyUSB1
+BOARD_IMAGES = obj_dir/board/h-hypervisor.bin $(patsubst %,obj_dir/board/isa-%.bin,rv64ui-p-add \
+	hypervisor-p-2-stage_translation hypervisor-p-2-stage_translation_implicit_load_error \
+	hypervisor-p-2-stage_translation_implicit_load_error_hs)
+BOARD_HYP_SRCS = $(filter-out %/syscalls.c %/page_tables.c,$(HYP_SRCS)) $(HYP_DIR)/test_register.c \
+	obj_dir/board/page_tables.c tests/hyp/board/board.c
+BOARD_HYP_CFLAGS := -D LOG_LEVEL=LOG_DETAIL -march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -O3 \
+	-Itests/hyp/board -I$(HYP_DIR)/inc -isystem $(HYP_LIBC_INCLUDE)
+obj_dir/board/h-%.bin: obj_dir/h/%.elf tests/board/mkimage.py tests/board/reporter.S
+	@mkdir -p $(dir $@)
+	RISCV_PREFIX=$(RISCV_PREFIX) tests/board/mkimage.py $< $@
+obj_dir/board/isa-%.bin: riscv-tests/isa/% tests/board/mkimage.py tests/board/reporter.S
+	@mkdir -p $(dir $@)
+	RISCV_PREFIX=$(RISCV_PREFIX) tests/board/mkimage.py $< $@
+# The suite insists on 256 MiB; the board has 128 (tests/hyp/board/platform.h).
+obj_dir/board/page_tables.c: $(HYP_DIR)/page_tables.c
+	@mkdir -p $(dir $@)
+	sed 's/(MEM_SIZE < (0x10000000))/(MEM_SIZE < (0x08000000))/' $< > $@
+obj_dir/board/linker.ld: $(HYP_DIR)/linker.ld tests/hyp/board/platform.h
+	@mkdir -p $(dir $@)
+	$(RISCV_PREFIX)gcc $(BOARD_HYP_CFLAGS) -E -P -x assembler-with-cpp $< > $@
+obj_dir/board/rvh_test.bin: $(BOARD_HYP_SRCS) tests/hyp/board/platform.h obj_dir/board/linker.ld
+	$(RISCV_PREFIX)gcc $(BOARD_HYP_CFLAGS) -nostdlib -static -Wl,--no-warn-rwx-segments \
+		-T obj_dir/board/linker.ld $(BOARD_HYP_SRCS) -lgcc -o obj_dir/board/rvh_test.elf
+	$(RISCV_PREFIX)objcopy -O binary obj_dir/board/rvh_test.elf $@
+board-tests: $(BOARD_IMAGES) $(if $(HYP_HAVE),obj_dir/board/rvh_test.bin) obj_dir/nexys-a7.dtb
+	tools/board-test.py $(BOARD_PORT) --program $(FPGA_NEXYS_DIR) $(BOARD_IMAGES) \
+		$(if $(HYP_HAVE),obj_dir/board/rvh_test.bin)
+	$(if $(HYP_HAVE),EXPECTED=tests/hyp/expected-failures-rtl tests/hyp/check.sh cat obj_dir/board/rvh_test.log)
+.PHONY: board-tests
 
 hyp-tests: obj_dir/simulate obj_dir/hyp/rvh_test.elf
 	tests/hyp/check.sh ./obj_dir/simulate $(HYP_SIM_ARGS) obj_dir/hyp/rvh_test.elf

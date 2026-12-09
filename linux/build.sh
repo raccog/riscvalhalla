@@ -5,7 +5,15 @@
 #   linux/build.sh                          # fetch linux-$LINUX_VERSION from kernel.org
 #   KERNEL_SRC=~/src/linux linux/build.sh   # or build a tree you already have
 #   DEBUG_INFO=1 linux/build.sh             # DWARF in vmlinux, for gdb
+#   KVM_IMAGE=1 linux/build.sh              # boot/Image-kvm instead (below)
 #   make boot KERNEL=boot/Image
+#
+# KVM_IMAGE=1 builds a KVM host instead, for the H extension: first a guest kernel
+# (linux/kvm/guest.config added: its console is SBI's, hvc0), then the host
+# (linux/kvm/host.config added: KVM), whose initramfs also holds
+# linux/kvm/vmm.c built as /vmm, the guest's Image and linux/kvm/guest.dts.
+# At the host's shell, `kvm` boots the guest. It goes to boot/Image-kvm
+# (make kvm-image).
 #
 # It also leaves the kernel's ELF beside the Image, as boot/vmlinux, for a
 # debugger's symbols (machine --gdb).
@@ -51,10 +59,10 @@ FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         --no-install-recommends gcc-riscv64-linux-gnu gcc libc6-dev make \
         flex bison bc libssl-dev libelf-dev cpio xz-utils curl \
-        ca-certificates python3 rsync && rm -rf /var/lib/apt/lists/*
+        ca-certificates python3 rsync device-tree-compiler && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     exec docker run --rm -v riscvalhalla-linux:/work -v "$repo":/repo \
-        -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e CROSS_COMPILE \
+        -e WORK=/work -e LINUX_VERSION -e JOBS -e DEBUG_INFO -e CROSS_COMPILE -e KVM_IMAGE \
         "$image" bash /repo/linux/build.sh
 fi
 
@@ -79,72 +87,101 @@ if [ -z "$src" ]; then
 fi
 src=$(cd "$src" && pwd)
 
-# gen_init_cpio's file list, with absolute paths so the build directory does
-# not matter. The kernel packs it itself: no root, no cpio tool.
-cat > "$work/initramfs.list" <<EOF
-dir /dev 0755 0 0
-nod /dev/console 0600 0 0 c 5 1
-dir /proc 0555 0 0
-dir /sys 0555 0 0
-file /init $work/init 0755 0 0
-EOF
+# build_kernel NAME OUT: one kernel, in $work/build (build-NAME but for the
+# plain one), from linux/riscvalhalla.config plus $extra_config, with an
+# initramfs of /init plus the gen_init_cpio lines in $extra_files, checking
+# $extra_required survived configuration; copied to boot/OUT, and its
+# vmlinux beside it.
+build_kernel() {
+    local name=$1 out=$2 bdir=build
+    if [ "$name" != linux ]; then bdir=build-$name; fi
+    # gen_init_cpio's file list, with absolute paths so the build directory does
+    # not matter. The kernel packs it itself: no root, no cpio tool.
+    { printf '%s\n' "dir /dev 0755 0 0" "nod /dev/console 0600 0 0 c 5 1" \
+          "dir /proc 0555 0 0" "dir /sys 0555 0 0" "file /init $work/init 0755 0 0"
+      printf '%s' "$extra_files"; } > "$work/initramfs-$name.list"
 
-# The configuration: allnoconfig plus linux/riscvalhalla.config, then the
-# initramfs path, which has to be absolute and so is set here.
-echo ">> configuring"
-kmake() {
-    make -C "$src" O="$work/build" ARCH=riscv CROSS_COMPILE="$cross" "$@"
-}
-mkdir -p "$work/build"
-allconfig=$here/riscvalhalla.config
-if [ -n "${DEBUG_INFO:-}" ]; then
-    # DWARF goes only into vmlinux: the Image is stripped either way.
-    allconfig=$work/riscvalhalla-debug.config
-    { cat "$here/riscvalhalla.config"
-      echo "CONFIG_DEBUG_KERNEL=y"
-      echo "CONFIG_DEBUG_INFO_DWARF5=y"; } > "$allconfig"
-fi
-kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
-"$src/scripts/config" --file "$work/build/.config" \
-    --set-str INITRAMFS_SOURCE "$work/initramfs.list"
-kmake -s olddefconfig
-required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
-          "CONFIG_BLK_DEV_INITRD=y" "CONFIG_EXT4_FS=y" "CONFIG_VIRTIO_BLK=y"
-          "CONFIG_SPI_SIFIVE=y" "CONFIG_MMC_SPI=y")
-if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
-for option in "${required[@]}"; do
-    grep -qx "$option" "$work/build/.config" || {
-        echo "build.sh: $option did not survive configuration" >&2
-        exit 1
+    # The configuration: allnoconfig plus linux/riscvalhalla.config, then the
+    # initramfs path, which has to be absolute and so is set here.
+    echo ">> configuring $name"
+    kmake() {
+        make -C "$src" O="$work/$bdir" ARCH=riscv CROSS_COMPILE="$cross" "$@"
     }
-done
+    mkdir -p "$work/$bdir"
+    allconfig=$work/riscvalhalla-$name.config
+    { cat "$here/riscvalhalla.config"
+      if [ -n "$extra_config" ]; then cat "$extra_config"; fi
+      if [ -n "${DEBUG_INFO:-}" ]; then
+          # DWARF goes only into vmlinux: the Image is stripped either way.
+          echo "CONFIG_DEBUG_KERNEL=y"
+          echo "CONFIG_DEBUG_INFO_DWARF5=y"
+      fi; } > "$allconfig"
+    kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
+    "$src/scripts/config" --file "$work/$bdir/.config" \
+        --set-str INITRAMFS_SOURCE "$work/initramfs-$name.list"
+    kmake -s olddefconfig
+    required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
+              "CONFIG_BLK_DEV_INITRD=y" "CONFIG_EXT4_FS=y" "CONFIG_VIRTIO_BLK=y"
+              "CONFIG_SPI_SIFIVE=y" "CONFIG_MMC_SPI=y")
+    if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
+    required+=("${extra_required[@]}")
+    for option in "${required[@]}"; do
+        grep -qx "$option" "$work/$bdir/.config" || {
+            echo "build.sh: $option did not survive configuration" >&2
+            exit 1
+        }
+    done
 
-# /init, against the kernel's header-only libc, used straight from the source
-# tree. It is built with F and D, for its fpu command, but for the lp64 ABI:
-# nolibc's startup and syscalls pass nothing in f registers, so the ABI's
-# choice of argument registers never comes up.
-# tree, and the riscv UAPI headers it includes, installed from the build
-# directory. (nolibc's own headers_standalone target would run "make
-# headers" inside the source tree, which an O= build then refuses.)
-echo ">> building /init"
-kmake -s headers_install INSTALL_HDR_PATH="$work/uapi"
-"${cross}gcc" -Os -static -nostdlib -ffreestanding -fno-builtin \
-    -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -fno-math-errno \
-    -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
-    -o "$work/init" "$here/init.c"
+    # /init, against the kernel's header-only libc, used straight from the source
+    # tree. It is built with F and D, for its fpu command, but for the lp64 ABI:
+    # nolibc's startup and syscalls pass nothing in f registers, so the ABI's
+    # choice of argument registers never comes up.
+    # tree, and the riscv UAPI headers it includes, installed from the build
+    # directory. (nolibc's own headers_standalone target would run "make
+    # headers" inside the source tree, which an O= build then refuses.)
+    echo ">> building /init"
+    kmake -s headers_install INSTALL_HDR_PATH="$work/uapi"
+    "${cross}gcc" -Os -static -nostdlib -ffreestanding -fno-builtin \
+        -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -fno-math-errno \
+        -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
+        -o "$work/init" "$here/init.c"
 
-echo ">> building the kernel"
-kmake -j"$jobs" Image
+    echo ">> building the $name kernel"
+    kmake -j"$jobs" Image
 
-image=$work/build/arch/riscv/boot/Image
-size=$(wc -c < "$image")
-# OpenSBI's fw_jump copies the device tree to 0x82200000 before entering the
-# kernel at 0x80200000, so a larger Image would be overwritten by it.
-if [ "$size" -ge $((0x2000000)) ]; then
-    echo "build.sh: Image is $size bytes; it must stay under 32 MiB" >&2
-    exit 1
+    image=$work/$bdir/arch/riscv/boot/Image
+    size=$(wc -c < "$image")
+    # OpenSBI's fw_jump copies the device tree to 0x82200000 before entering the
+    # kernel at 0x80200000, so a larger Image would be overwritten by it.
+    if [ "$size" -ge $((0x2000000)) ]; then
+        echo "build.sh: Image is $size bytes; it must stay under 32 MiB" >&2
+        exit 1
+    fi
+    cp "$image" "$repo/boot/$out"
+    cp "$work/$bdir/vmlinux" "$repo/boot/vmlinux${out#Image}"
+}
+
+extra_config= extra_files= extra_required=()
+if [ -z "${KVM_IMAGE:-}" ]; then
+    build_kernel linux Image
+    echo ">> boot/Image and boot/vmlinux. Boot it with: make boot KERNEL=boot/Image"
+else
+    extra_config=$here/kvm/guest.config extra_required=("CONFIG_HVC_RISCV_SBI=y")
+    build_kernel kvm-guest Image-kvm-guest
+    echo ">> building /vmm and the guest's device tree"
+    "${cross}gcc" -Os -static -nostdlib -ffreestanding -fno-builtin \
+        -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -march=rv64imac_zicsr -mabi=lp64 \
+        -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
+        -o "$work/vmm" "$here/kvm/vmm.c"
+    dtc -q -I dts -O dtb -o "$work/guest.dtb" "$here/kvm/guest.dts"
+    extra_config=$here/kvm/host.config extra_required=("CONFIG_KVM=y")
+    extra_files="file /vmm $work/vmm 0755 0 0
+dir /guest 0755 0 0
+file /guest/Image $repo/boot/Image-kvm-guest 0644 0 0
+file /guest/dtb $work/guest.dtb 0644 0 0
+"
+    build_kernel kvm Image-kvm
+    echo ">> boot/Image-kvm: the KVM host, with its guest; at its shell, kvm boots the guest"
 fi
-cp "$image" "$repo/boot/Image"
-cp "$work/build/vmlinux" "$repo/boot/vmlinux"
-echo ">> boot/Image ($size bytes) and boot/vmlinux. Boot it with: make boot KERNEL=boot/Image"

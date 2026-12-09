@@ -1,0 +1,47 @@
+// The device tree linux/kvm/vmm.c hands its guest: one hart, the RAM vmm
+// gives it (32 MiB unless told otherwise; vmm does not patch this, so a
+// larger guest sees only 32), and no devices: the console is SBI's (hvc0).
+// The timebase is the board's, as the guest's time is the host's. The
+// extensions are listed in riscv,isa-extensions as well as riscv,isa:
+// allnoconfig leaves RISCV_ISA_FALLBACK off, and without the list the guest
+// kernel sees no extensions at all, F and D included.
+/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "riscvalhalla,kvm-guest";
+    model = "riscvalhalla KVM guest";
+    chosen {
+        bootargs = "console=hvc0 earlycon=sbi";
+        // 64 bytes vmm overwrites from the host's /dev/urandom. A guest with
+        // no devices gathers entropy only from its timer, and without a
+        // seed its kernel (with ext4 and crc32c in the config) waits minutes
+        // during boot for the random pool.
+        rng-seed = "riscvalhalla-kvm: rng-seed placeholder, filled in by vmm.......";
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <12000000>;
+        cpu@0 {
+            device_type = "cpu";
+            reg = <0>;
+            compatible = "riscv";
+            riscv,isa = "rv64imafdc_zicsr_zifencei";
+            riscv,isa-base = "rv64i";
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicsr", "zifencei";
+            mmu-type = "riscv,sv39";
+            status = "okay";
+            interrupt-controller {
+                #address-cells = <0>;
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x2000000>;
+    };
+};

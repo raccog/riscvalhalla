@@ -1,0 +1,18 @@
+# riscv-hyp-tests checks the RTL hart fails on purpose, as
+# tests/hyp/expected-failures does for the C++ one (see there for each), for
+# make board-tests. The RTL differs from it in two ways:
+#
+# - It passes the three WFI checks (it traps at once, as Spike does).
+# - It flushes its whole TLB on every SFENCE.VMA and HFENCE, and on writes
+#   to satp, vsatp and hgatp, so the suite's three checks that a fence or a
+#   changed page table leaves another stage's stale entry in place all fail.
+#   Keeping or dropping such an entry is the implementation's choice.
+
+hfences correctly invalidate guest tlb entries
+hs sfence doest not affect guest level tlb entries
+vs sfence doest not affect hypervisor level tlb entries
+
+vs access to time casuses succsseful with mcounteren.tm and hcounteren.tm set
+sip
+mip
+hs hlvxwu on vs-level non-exec page leads to lpf

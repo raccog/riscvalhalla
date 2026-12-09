@@ -198,7 +198,9 @@ static void help(void) {
         "  interrupts     /proc/interrupts: timer, UART, IPIs\n"
         "  fpu            check user-space FP and its context switching\n"
         "  poweroff       power off through SBI and the test finisher\n"
-        "  reboot         ask for a reset (the simulator stops)\n");
+        "  reboot         ask for a reset (the simulator stops)\n"
+        "  run PROG ARGS  run a program and wait for it\n"
+        "  kvm [MiB]      boot the KVM guest (boot/Image-kvm only)\n");
 }
 
 static int split(char *line, char **argv) {
@@ -213,9 +215,28 @@ static int split(char *line, char **argv) {
     return argc;
 }
 
+// Runs a program and waits for it.
+static void spawn(char **argv) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *envp[] = { NULL };
+        execve(argv[0], argv, envp);
+        printf("%s: error %d\n", argv[0], errno);
+        exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    printf("[%s exited, status %d]\n", argv[0], status);
+}
+
 static void run(int argc, char **argv) {
     const char *cmd = argv[0];
-    if (!strcmp(cmd, "help")) {
+    if (!strcmp(cmd, "run") && argc > 1) {
+        spawn(argv + 1);
+    } else if (!strcmp(cmd, "kvm")) {
+        char *a[] = { "/vmm", "/guest/Image", "/guest/dtb", argc > 1 ? argv[1] : "32", NULL };
+        spawn(a);
+    } else if (!strcmp(cmd, "help")) {
         help();
     } else if (!strcmp(cmd, "echo")) {
         for (int i = 1; i < argc; ++i) {
@@ -281,7 +302,9 @@ int main(void) {
             rootdev = find_rootfs_dev();
         }
     }
-    if (rootdev) switch_to_disk(rootdev);
+    // The KVM host (KVM_IMAGE=1 linux/build.sh) stays in its initramfs, which
+    // holds its guest.
+    if (rootdev && stat("/guest/Image", &st) < 0) switch_to_disk(rootdev);
 
     put("\nriscvalhalla: Linux userspace is up (pid ");
     printf("%d). Type help.\n", getpid());
@@ -303,8 +326,9 @@ int main(void) {
             continue;
         }
         line[len] = '\0';
-        char *argv[MAX_ARGS];
+        char *argv[MAX_ARGS + 1];
         int argc = split(line, argv);
+        argv[argc] = NULL;
         if (argc) run(argc, argv);
     }
 }
