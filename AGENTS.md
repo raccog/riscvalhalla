@@ -16,6 +16,7 @@ make lint                  # verilator --lint-only -Wall over rtl/
 make rtl                   # obj_dir/rtl/core/sim: the RTL hart under its testbench
 make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is installed
 make rtl-tests             # RTL_TESTS (riscv-tests and directed tests) on the RTL
+make rtl-arch-tests        # the whole arch suite on the RTL, in parallel (all but the 4 known Sm pass)
 make rtl-selftest          # the harness's own check, on a stand-in core
 make rtl-fpu-test          # rtl/fpu.sv alone, against Spike's softfloat
 make rtl-boot [KERNEL=Image] [SD=rootfs.ext2] [NET=user] # boot boot/fw_jump.bin (and Linux) on the RTL core
@@ -1302,8 +1303,10 @@ Choices in the core worth knowing:
   Zicbop's prefetches are ORIs with rd x0, so plain HINTs.
 - Zimop's MOP.R.n and MOP.RR.n write x[rd] = 0; Zcmop's C.MOP.n (C.LUI's
   reserved zero immediate with odd rd below x16) expands to a write of
-  x0. Zawrs's WRS.STO is a NOP, and so is WRS.NTO, except that TW makes
-  it illegal below M.
+  x0. Zawrs's WRS.STO and WRS.NTO are NOPs in every mode, TW or VTW
+  set or not, as in the interpreter and sail (`ZAWRS_NTO_IS_NOP`): TW traps
+  only a WRS.NTO that outlasts its time limit, and this one never waits.
+  Spike traps it under TW; the cosim resyncs after it (`resyncable`).
 - Ssnpm: in U (after MPRV), unless MXR is set, senvcfg.PMM 2 or 3 masks
   the top 7 or 16 bits of a load's, store's, atomic's or CBO's address:
   sign-extended from the bit below under Sv39, zeroed under Bare. The
@@ -1509,7 +1512,15 @@ packet buffer at `0x10052000`, PLIC source 12, hardware auto-pad and IEEE
 Nexys A7's SMSC LAN8720A PHY in `rtl/fpga/nexys_a7.{sv,xdc}` (1200 MHz MMCM
 producing 48 MHz CPU, 50 MHz MAC, and 50 MHz +45° `eth_refclk` via `ODDR`)
 and to a behavioral RMII PHY (`rtl/tb/eth_rmii.h`, `--net SPEC` / `NET=`) in
-Verilator. Each device answers a request in the next cycle; the SoC keeps
+Verilator. While the testbench runs an arch test (an ELF with
+`.text.rvmodel`) it raises `arch_sig`, and sail's Simple Interrupt Generator
+then answers at `0xC000000` in place of the PLIC's first 32 bytes, as
+`tests/simulate.cpp`'s does for the interpreter: MEI and SEI levels, ORed
+into the PLIC's lines, are how `Interrupts*` raise external interrupts.
+SSI and MSI writes are taken and do nothing (the core has no input for a
+one-time mip write; the model header raises MSI through the CLINT, and no
+arch test raises SSI). The board ties `arch_sig` low, so it costs nothing
+there. Each device answers a request in the next cycle; the SoC keeps
 responses in order by holding a device request while a memory one is out and
 the reverse. The interrupt lines are registered (a cycle behind the
 registers), which lockstep allows since the core reports the lines each step

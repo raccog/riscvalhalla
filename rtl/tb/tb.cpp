@@ -433,6 +433,7 @@ private:
     EthRmiiPhy ethPhy;
     u64 cycle = 0;
     u64 tohost = 0;
+    bool archTest = false;
     u64 busTohostCycle = 0;     // when the bus last saw tohost's upper half stored, or 0
     std::string console;
 
@@ -783,11 +784,16 @@ Result Testbench::run(const std::string &path) {
             return result;
         }
         bool found = false;
-        for (const auto &section : elf.sections)
+        for (const auto &section : elf.sections) {
             if (section.name == ".tohost") {
                 tohost = section.header.addr;
                 found = true;
             }
+            // riscv-arch-test links its model support here; those tests
+            // raise external interrupts through sail's Simple Interrupt
+            // Generator (rtl/soc.sv's arch_sig), as tests/simulate.cpp's do.
+            if (section.name == ".text.rvmodel") archTest = true;
+        }
         if (!found) {
             result.detail = "ELF has no .tohost section";
             return result;
@@ -864,6 +870,7 @@ Result Testbench::run(const std::string &path) {
     if (!opt.commitLog.empty()) commitLog.open(opt.commitLog);
 #ifndef RTL_SYSTEM
     top->boot_addr = elf.header.entry;
+    top->arch_sig = archTest;
     // Where the RAM from DRAM_BASE stops being contiguous: the core
     // retires a store below it without waiting for the response, so none
     // there may fail.

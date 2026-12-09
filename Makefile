@@ -361,7 +361,7 @@ obj_dir/rtl/fpu/fpu_test: rtl/tb/fpu_tb.cpp obj_dir/rtl/fpu/Vfpu__ALL.a
 rtl-fpu-test: obj_dir/rtl/fpu/fpu_test
 	./obj_dir/rtl/fpu/fpu_test $(RTL_FPU_ARGS)
 
-.PHONY: rtl rtl-sim rtl-tests rtl-selftest rtl-fpu-test rtl-boot
+.PHONY: rtl rtl-sim rtl-tests rtl-arch-tests rtl-selftest rtl-fpu-test rtl-boot
 rtl: obj_dir/rtl/core/sim
 
 rtl-sim: obj_dir/rtl/core/sim
@@ -369,6 +369,18 @@ rtl-sim: obj_dir/rtl/core/sim
 
 rtl-tests: obj_dir/rtl/core/sim riscv-tests $(RTL_DIRECTED)
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_TESTS)
+
+# The whole arch suite (as `make riscv-arch-test` left it) on the RTL, an ELF
+# per process, all cores at once: it prints only the failures and a count.
+# It passes all but the 4 known Sm failures (see "Known failures"). Not in
+# lockstep, for speed; RTL_SIM_ARGS="$(RTL_COSIM)" adds Spike.
+RTL_ARCH_ELFS = riscv-arch-test/work/riscvalhalla-rv64gc/elfs
+rtl-arch-tests: obj_dir/rtl/core/sim
+	@find $(RTL_ARCH_ELFS) -name '*.elf' | sort | \
+		xargs -P $$(getconf _NPROCESSORS_ONLN) -I{} sh -c './obj_dir/rtl/core/sim $(RTL_SIM_ARGS) {} 2>&1 | head -1' \
+		> obj_dir/rtl/arch-tests.txt
+	@grep -v ': PASS' obj_dir/rtl/arch-tests.txt || true
+	@echo "rtl-arch-tests: $$(grep -c ': PASS' obj_dir/rtl/arch-tests.txt) of $$(wc -l < obj_dir/rtl/arch-tests.txt) passed"
 
 # The stand-in core runs the smoke test, then again over a slow, stalling
 # bus; with Spike, the broken build of it must be caught diverging.

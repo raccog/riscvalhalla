@@ -931,7 +931,9 @@ module core
 
     // The CBOs' enables, {ZERO, INVAL, CLEAN/FLUSH}, for this one.
     wire [2:0] x_cbo_sel = xd.rs2[2] ? 3'b100 : xd.rs2 == 5'd0 ? 3'b010 : 3'b001;
-    // TW makes WFI and WRS.NTO illegal below M, in V = 1 too.
+    // TW makes WFI illegal below M, in V = 1 too. WRS.NTO is not touched by
+    // it: it completes at once (ZAWRS_NTO_IS_NOP, as sail and the
+    // interpreter), so it never outlasts the time limit TW's trap needs.
     wire x_tw  = tw && priv != PRIV_M;
     wire x_ill = !xd.legal || (x_comp && !x_clegal)
             || (xd.kind == K_CSR && x_csr_illegal)
@@ -943,7 +945,6 @@ module core
             || (xd.kind == K_HFENCE && !virt && (priv == PRIV_U || (x_insn[30] && priv == PRIV_S && tvm)))
             || (xd.hyp && !virt && priv == PRIV_U && !hu)
             || (x_cbo && (cbo_ill & x_cbo_sel) != '0)
-            || (xd.kind == K_WRS && x_tw)
             // F and D need FS on, and a valid rounding mode where they round.
             || (xd.fp && (fs_off || (xd.fp_use_rm && x_rm_bad)))
             // With S, WFI is always illegal in U.
@@ -954,7 +955,6 @@ module core
             || (xd.kind == K_SFENCE_INVAL && virt && priv == PRIV_U)
             || ((xd.kind == K_HFENCE || xd.hyp) && virt)
             || (x_cbo && (cbo_vir & x_cbo_sel) != '0)
-            || (xd.kind == K_WRS && virt && vtw)
             || (xd.kind == K_WFI && virt && (priv == PRIV_U || vtw));
 
     logic        x_exc, x_exc_gva;

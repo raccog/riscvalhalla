@@ -177,7 +177,7 @@ package core_pkg;
         K_AMO,      // A: rd = the load, then store amo_op(it, rs2)
         K_FPU,      // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
         K_CBO,      // Zicbom, Zicboz: rs2 (the selector) 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
-        K_WRS,      // Zawrs's WRS.NTO: a NOP, but TW traps it below M (WRS.STO is a FENCE)
+        K_WRS,      // Zawrs's WRS.NTO: a NOP, in every mode, whatever TW (WRS.STO is a FENCE)
         K_HFENCE,   // H: HFENCE.VVMA/GVMA, HINVAL.VVMA/GVMA (funct7[5] for G): empty the TLBs
         K_VEC       // V: the vector unit (rtl/vpu.sv) runs it all in MEM, legality too
     } kind_t;

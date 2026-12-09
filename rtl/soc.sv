@@ -20,6 +20,9 @@
 //   io_*        a record of each device access as it is answered: what the
 //               testbench hands Spike for the step, since Spike has no
 //               devices of its own. A board leaves it open.
+//   arch_sig    high while running an arch test: sail's Simple Interrupt
+//               Generator then takes the PLIC's first 32 bytes (see below).
+//               A board ties it low, and the generator goes away.
 //
 // The self-test builds this around its stand-in core with CORE_MODULE.
 `ifndef CORE_MODULE
@@ -31,6 +34,7 @@ module soc (
     input  logic        rst,
     input  logic [63:0] boot_addr,
     input  logic [63:0] ram_top,
+    input  logic        arch_sig,
 
     output logic        imem_req_valid,
     input  logic        imem_req_ready,
@@ -138,6 +142,7 @@ module soc (
     logic [63:0] c_req_addr, c_req_wdata, c_rsp_rdata;
     logic [3:0]  c_req_size;
     logic        irq_mei, irq_mti, irq_msi, irq_sei;
+    logic        plic_mei, plic_sei;
 
     `CORE_MODULE u_core (
         .clk, .rst, .boot_addr, .ram_top,
@@ -161,12 +166,17 @@ module soc (
 
     // Which device, if any, the data request is for.
     wire hit_clint = c_req_addr[63:16] == 48'h0200;
-    wire hit_plic  = c_req_addr[63:26] == 38'h3;
+    // sail's Simple Interrupt Generator sits where the PLIC does, at
+    // 0xC000000 (sail.json's simple_interrupt_generator); in an arch test it
+    // answers there instead, the PLIC (with no source wired to it there)
+    // keeping the rest.
+    wire hit_sig   = arch_sig && c_req_addr[63:5] == 59'(64'hC000000 >> 5);
+    wire hit_plic  = c_req_addr[63:26] == 38'h3 && !hit_sig;
     wire hit_uart  = c_req_addr[63:8]  == 56'h10_0000;
     wire hit_spi   = c_req_addr[63:12] == 52'h1_0040;
     wire hit_eth   = c_req_addr[63:14] == 50'h4014;
     wire hit_fin   = c_req_addr[63:12] == 52'h100;
-    wire hit_dev   = hit_clint || hit_plic || hit_uart || hit_spi || hit_eth || hit_fin;
+    wire hit_dev   = hit_clint || hit_sig || hit_plic || hit_uart || hit_spi || hit_eth || hit_fin;
 
     // Responses come back in request order: a device answers in the next
     // cycle, memory whenever it likes. So a device request waits until no
@@ -211,8 +221,41 @@ module soc (
         .req_valid(dev_take && hit_plic), .req_addr(c_req_addr[25:0]), .req_size(c_req_size),
         .req_we(c_req_we), .req_wdata(c_req_wdata[31:0]),
         .rsp_valid(plic_rv), .rsp_rdata(plic_rd), .rsp_err(plic_err),
-        .irq_mei, .irq_sei
+        .irq_mei(plic_mei), .irq_sei(plic_sei)
     );
+
+    // The Simple Interrupt Generator (sail's doc/SimpleInterruptGenerator.md,
+    // v1.1), as tests/simulate.cpp has it for the interpreter: the arch tests'
+    // RVMODEL_SET/CLR_{MEXT,SEXT}_INT write its `platform` word (offset 4),
+    // bit 31 set or clear and a mask of SSI (1), MSI (3), SEI (9) and MEI
+    // (11); any other bit is an error. MEI and SEI are levels, ORed into the
+    // PLIC's lines. SSI and MSI land on mip once in the interpreter; the core
+    // has no input for that (the CLINT owns MSIP, and the model header raises
+    // MSI there), and no arch test raises SSI here, so those writes are taken
+    // and do nothing. `guest` (offset 8) names an hgeip bit, and with GEILEN 0
+    // there is none: always an error. Offset 0 reads the version. Only
+    // aligned words.
+    logic       sig_rv, sig_err, sig_mei, sig_sei;
+    logic [63:0] sig_rd;
+    wire [4:0]  sig_off = c_req_addr[4:0];
+    wire [31:0] sig_word = c_req_wdata[31:0];
+    always_ff @(posedge clk) begin
+        sig_rv <= dev_take && hit_sig && !rst;
+        if (rst || !arch_sig) begin
+            sig_mei <= 1'b0;
+            sig_sei <= 1'b0;
+        end else if (dev_take && hit_sig) begin
+            sig_err <= c_req_size != 4'd4 || sig_off >= 5'd12 || sig_off[1:0] != 2'd0
+                    || (c_req_we && (sig_off == 5'd8 || (sig_off == 5'd4 && (sig_word & ~32'h8000_0a0a) != 0)));
+            sig_rd  <= sig_off == 5'd0 ? 64'h0001_0001 : 64'd0;
+            if (c_req_we && c_req_size == 4'd4 && sig_off == 5'd4 && (sig_word & ~32'h8000_0a0a) == 0) begin
+                if (sig_word[11]) sig_mei <= sig_word[31];
+                if (sig_word[9])  sig_sei <= sig_word[31];
+            end
+        end
+    end
+    assign irq_mei = plic_mei || sig_mei;
+    assign irq_sei = plic_sei || sig_sei;
 
     uart u_uart (
         .clk, .rst,
@@ -253,10 +296,10 @@ module soc (
         finisher_value <= c_req_wdata[31:0];
     end
 
-    wire dev_rv = clint_rv || plic_rv || uart_rv || spi_rv || eth_rv || fin_rv;
-    wire [63:0] dev_rd = clint_rv ? clint_rd : plic_rv ? plic_rd : uart_rv ? uart_rd
+    wire dev_rv = clint_rv || sig_rv || plic_rv || uart_rv || spi_rv || eth_rv || fin_rv;
+    wire [63:0] dev_rd = clint_rv ? clint_rd : sig_rv ? sig_rd : plic_rv ? plic_rd : uart_rv ? uart_rd
                        : spi_rv ? spi_rd : eth_rv ? eth_rd : '0;
-    wire dev_err = (plic_rv && plic_err) || (uart_rv && uart_err) || (spi_rv && spi_err) || (eth_rv && eth_err);
+    wire dev_err = (sig_rv && sig_err) || (plic_rv && plic_err) || (uart_rv && uart_err) || (spi_rv && spi_err) || (eth_rv && eth_err);
     assign c_rsp_valid = dmem_rsp_valid || dev_rv;
     assign c_rsp_rdata = dev_rv ? dev_rd : dmem_rsp_rdata;
     assign c_rsp_err   = dev_rv ? dev_err : dmem_rsp_err;

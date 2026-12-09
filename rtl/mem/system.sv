@@ -110,7 +110,7 @@ module system #(
     logic [3:0]  dmem_req_size;
 
     soc u_soc (
-        .clk, .rst, .boot_addr(64'h1000), .ram_top(64'h8000_0000 + (64'd1 << AW)),
+        .clk, .rst, .boot_addr(64'h1000), .ram_top(64'h8000_0000 + (64'd1 << AW)), .arch_sig(1'b0),
         .imem_req_valid, .imem_req_ready, .imem_req_addr,
         .imem_rsp_valid, .imem_rsp_rdata, .imem_rsp_err,
         .dmem_req_valid, .dmem_req_ready, .dmem_req_addr, .dmem_req_size,

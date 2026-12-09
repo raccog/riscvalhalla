@@ -147,7 +147,9 @@ _start:
     .option pop
 
     # ---------------------------------------------------------------
-    # Zawrs: NOPs in M; under TW, WRS.NTO is illegal below M.
+    # Zawrs: NOPs in every mode, with or without TW (ZAWRS_NTO_IS_NOP:
+    # WRS.NTO completes at once, so TW's timeout trap never comes; Spike
+    # traps it, and the cosim resyncs after it).
     # ---------------------------------------------------------------
     wrs.nto
     wrs.sto
