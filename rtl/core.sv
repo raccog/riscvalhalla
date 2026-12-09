@@ -854,13 +854,25 @@ module core
     fpu_op_t     v_fp_op;
     logic [1:0]  v_fp_fmt, v_fp_sfmt, v_fp_neg, v_fp_ity;
     logic [2:0]  v_fp_rm, v_fp_f3;
-    wire x_md_start  = x_valid && x_md && !x_started && !x_wait_ops && !m_flush && !vec_mem;
-    wire x_fpu_start = x_valid && x_fpu && !x_started && !x_wait_ops && !m_flush && !vec_mem;
+    // Not gated by m_flush: the flush kills the unit (kill wins over
+    // start) and empties EX, and a flush is late enough in the cycle that
+    // it should reach only the units' control, not their operand loads.
+    wire x_md_start  = x_valid && x_md && !x_started && !x_wait_ops && !vec_mem;
+    wire x_fpu_start = x_valid && x_fpu && !x_started && !x_wait_ops && !vec_mem;
     assign md_start  = x_md_start || v_md_start;
     assign fpu_start = x_fpu_start || v_fp_start;
     wire units_free  = !(x_valid && x_started && !x_done);
+    // The units hear a flush a cycle late, from a flop: the flush is among
+    // the latest signals in the core, and it reaches every register of an
+    // FSM held in one block. Nothing is lost by the wait: the flush empties
+    // EX, so no new start comes the next cycle, and nothing takes the
+    // abandoned operation's result (x_started is cleared with EX, and the
+    // vector unit, killed at once, is idle).
+    logic unit_kill;
+    always_ff @(posedge clk) unit_kill <= m_flush;
+
     muldiv u_muldiv (
-        .clk, .rst, .start(md_start), .kill(m_flush),
+        .clk, .rst, .start(md_start), .kill(unit_kill),
         .op(v_md_own ? v_md_op : md_op_t'(xd.funct3)), .word(!v_md_own && xd.word),
         .a(v_md_own ? v_md_a : rs1v), .b(v_md_own ? v_md_b : rs2v), .done(md_done), .result(md_result)
     );
@@ -868,7 +880,7 @@ module core
     // it is legal is MEM's question.
     wire [2:0] x_rm = xd.funct3 == 3'd7 ? frm : xd.funct3;
     fpu u_fpu (
-        .clk, .rst, .start(fpu_start), .kill(m_flush),
+        .clk, .rst, .start(fpu_start), .kill(unit_kill),
         .op(v_fp_start ? v_fp_op : xd.fp_op), .fmt(v_fp_start ? v_fp_fmt : xd.fp_fmt),
         .sfmt(v_fp_start ? v_fp_sfmt : xd.fp_sfmt),
         .idx(xd.rs1), .rm(v_fp_start ? v_fp_rm : x_rm),
@@ -1639,6 +1651,16 @@ module core
     wire v_msoft = v_in && v_cut && ((m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
                                      || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err));
     wire rvfi_vst_now = v_mdone && v_st;
+    // The vector unit hears how its access ended a cycle later, from
+    // flops: the bus response, the walk's and PMP's verdicts are late, and
+    // it has nothing to do in that cycle but wait.
+    logic        v_mdone_q, v_msoft_q;
+    logic [63:0] v_mrdata_q;
+    always_ff @(posedge clk) begin
+        v_mdone_q  <= !rst && v_mdone;
+        v_msoft_q  <= !rst && v_msoft;
+        v_mrdata_q <= ld_bytes;
+    end
     vpu u_vpu (
         .clk, .rst, .kill(m_flush), .start(vpu_go), .insn(m_insn), .xs1(m_rs1), .xs2(m_rs2), .fs1(m_result),
         .vstart(c_vstart), .vl(c_vl), .vill(c_vill), .vtype(c_vtype), .vxrm(c_vxrm), .frm, .fs_off, .vs_off,
@@ -1646,7 +1668,7 @@ module core
         .set_vl(vpu_set_vl), .new_vl(vpu_new_vl), .set_vtype(vpu_set_vtype), .new_vill(vpu_new_vill),
         .new_vtype(vpu_new_vtype), .sat(vpu_sat), .fp_used(vpu_fp_used), .fflags(vpu_fflags),
         .mreq(vpu_mreq), .maddr(vpu_maddr), .msize(vpu_msize), .mwdata(vpu_mwdata),
-        .mdone(v_mdone), .mrdata(ld_bytes), .msoft(v_msoft), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff),
+        .mdone(v_mdone_q), .mrdata(v_mrdata_q), .msoft(v_msoft_q), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff),
         .units_free,
         .md_start(v_md_start), .md_own(v_md_own), .md_op(v_md_op), .md_a(v_md_a), .md_b(v_md_b),
         .md_done, .md_result,

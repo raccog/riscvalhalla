@@ -189,15 +189,36 @@ module muldiv
             if (lo[8 * i +: 8] != '0) zbytes = 4'(7 - i);
     end
 
+    // Two blocks: the control (busy and the step it is on), which a kill
+    // stops, and the data, which a kill need not touch -- whatever it
+    // holds is dead once busy drops -- so that the kill (MEM's flush, a
+    // late signal) reaches only a few flops, not every bit of the datapath.
+    wire d_start = start && is_div && !busy;
     always_ff @(posedge clk) begin
         d_done <= 1'b0;
         if (rst || kill) begin
             busy <= 1'b0;
-        end else if (start && is_div && !busy) begin
-            busy      <= 1'b1;
-            prep      <= 1'b1;
-            skip      <= 1'b1;
-            count     <= '0;
+        end else if (d_start) begin
+            busy  <= 1'b1;
+            prep  <= 1'b1;
+            skip  <= 1'b1;
+            count <= '0;
+        end else if (busy) begin
+            if (prep) begin
+                prep <= 1'b0;
+            end else if (skip) begin
+                skip  <= 1'b0;
+                count <= {zbytes, 3'b000};
+            end else if (count == 7'd66) begin
+                busy   <= 1'b0;
+                d_done <= 1'b1;
+            end else begin
+                count <= count + 7'd1;
+            end
+        end
+    end
+    always_ff @(posedge clk) begin
+        if (d_start) begin
             op_q      <= op;
             word_q    <= word;
             a_q       <= ax;
@@ -212,32 +233,22 @@ module muldiv
             d_neg     <= b_neg;
         end else if (busy) begin
             if (prep) begin
-                prep <= 1'b0;
                 if (lo_neg) lo  <= -lo;
                 if (d_neg)  d_q <= -d_q;
             end else if (skip) begin
-                skip  <= 1'b0;
-                lo    <= lo << {zbytes, 3'b000};
-                count <= {zbytes, 3'b000};
+                lo <= lo << {zbytes, 3'b000};
             end else if (count == 7'd66) begin
-                busy     <= 1'b0;
-                d_done   <= 1'b1;
                 d_result <= d_answer;
             end else if (count == 7'd65) begin
-                count <= 7'd66;
                 if (rem_neg_q && !by_zero_q) hi <= -hi;
             end else if (count == 7'd64) begin
-                count <= 7'd65;
                 if (neg_q && !by_zero_q) lo <= -lo;
+            end else if (!diff[64]) begin
+                hi <= diff[63:0];
+                lo <= {lo[62:0], 1'b1};
             end else begin
-                count <= count + 7'd1;
-                if (!diff[64]) begin
-                    hi <= diff[63:0];
-                    lo <= {lo[62:0], 1'b1};
-                end else begin
-                    hi <= rem2[63:0];
-                    lo <= {lo[62:0], 1'b0};
-                end
+                hi <= rem2[63:0];
+                lo <= {lo[62:0], 1'b0};
             end
         end
     end

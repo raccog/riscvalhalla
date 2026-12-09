@@ -11,6 +11,9 @@
 # configuration flash, and reports: utilization.rpt, timing.rpt (check WNS
 # is not negative) and clocks.rpt.
 set part xc7a100tcsg324-1
+# Vivado uses 8 threads unless told otherwise; placement, routing and
+# phys_opt scale (modestly) to its limit of 32. Synthesis is mostly serial.
+set_param general.maxThreads 32
 
 set f [open files.f]
 foreach src [split [string trim [read $f]] "\n"] {

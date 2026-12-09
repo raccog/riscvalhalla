@@ -990,6 +990,10 @@ module vpu
     logic [63:0] eaddr;             // unit-stride and strided: element i's address
     logic [63:0] faddr;             // the field's address
     logic [63:0] a, b, dv;          // the element's operands: vs2's, vs1's (or the scalar), vd's
+    // a and b sign-extended from SEW (and a from 2*SEW, for the narrowing
+    // shifts), made as they are loaded: SEW is fixed for the instruction,
+    // and the fixed-point paths that start from them are the longest.
+    logic [63:0] sa_q, sb_q, sa2_q;
     logic        c0;                // v0's bit for it
     logic        ma, mb;            // vs2's and vs1's mask bits for it
     logic [63:0] acc;               // a reduction's accumulator; a count
@@ -1005,10 +1009,24 @@ module vpu
     logic [63:0]  ra_data, rb_data, rc_data, w_data, w_mask;
     logic         w_en;
     logic [127:0] v0;
+    // A result is written a cycle after it is computed, from flops, so
+    // that the element's arithmetic and the register file's merge are not
+    // one path. Nothing reads it back in that cycle: every write is
+    // followed by V_NEXT, V_DONE, or (a segment load's next field, a
+    // different register) V_RD, whose operands are read the cycle after.
+    logic [5:0]   wq_addr;
+    logic [63:0]  wq_data, wq_mask;
+    logic         wq_en;
+    always_ff @(posedge clk) begin
+        wq_en   <= !rst && !kill && w_en;
+        wq_addr <= w_addr;
+        wq_data <= w_data;
+        wq_mask <= w_mask;
+    end
     vregfile u_vrf (
         .clk, .rst,
         .ra_addr, .ra_data, .rb_addr, .rb_data, .rc_addr, .rc_data,
-        .we(w_en), .waddr(w_addr), .wdata(w_data), .wmask(w_mask),
+        .we(wq_en), .waddr(wq_addr), .wdata(wq_data), .wmask(wq_mask),
         .v0, .dbg_addr, .dbg_data
     );
 
@@ -1065,26 +1083,40 @@ module vpu
     // width), or a mask bit, and whether it saturated.
     logic [63:0] ew_res;
     logic        ew_bit, ew_sat, ew_wr;
+    // The rounding fixed-point ops (vssrl, vssra, the narrowing shifts and
+    // clips, the averaging adds) take two cycles in V_EX: the add or shift
+    // and the bits it drops, registered (kq, hq, rq), then the rounding
+    // increment and saturation. In one, they were the longest path.
+    logic [65:0] fx_kept, kq;
+    logic        fx_half, fx_rest, hq, rq, fx_s2;
+    wire fx_op = cfg.kind == VK_EW && cfg.am == AM_I && !opf
+              && (opm ? f6[5:2] == 4'b0010
+                      : f6 == 6'b101010 || f6 == 6'b101011 || f6[5:2] == 4'b1011);
     always_comb begin
         logic [63:0] sa, sb, umax, smax, smin, r64, ua2, sa2;
-        logic [64:0] s65;
+        logic [64:0] s65, hi;
+        logic        over, under;
         logic [65:0] s66, kept, rs;
         logic [5:0]  sh;
         logic [6:0]  sh2;
         logic        lt, ltu, half, rest;
         logic [1:0]  wb;
 
-        sa   = sx(a, sewb);
-        sb   = sx(b, sewb);
+        sa   = sa_q;
+        sb   = sb_q;
         umax = emask(sewb);
         smax = umax >> 1;
         smin = ~smax;
+        // The bits above a signed SEW-bit range. Whether a sum in hand
+        // fits is whether those bits all match its sign: a test of bits,
+        // not a second carry chain after the one that made the sum.
+        hi   = {1'b1, smin};
         sh   = b[5:0] & (sewbits[5:0] - 6'd1);
         lt   = $signed(sa) < $signed(sb);
         ltu  = a < (b & umax);
         wb   = sewb + 2'd1;
         ua2  = a & emask(wb);
-        sa2  = sx(a, wb);
+        sa2  = sa2_q;
         sh2  = {1'b0, b[5:0]} & ({sewbits[5:0], 1'b0} - 7'd1);
         ew_res = '0;
         ew_bit = 1'b0;
@@ -1097,6 +1129,8 @@ module vpu
         r64  = '0;
         half = 1'b0;
         rest = 1'b0;
+        over  = 1'b0;
+        under = 1'b0;
 
         if (cfg.am != AM_I) begin
             // Slides and gathers: an element of vs2, or 0 past the end.
@@ -1150,7 +1184,7 @@ module vpu
                 6'b011111: ew_bit = !lt && a != (b & umax);
                 6'b100000: begin                             // vsaddu
                     s65 = {1'b0, a} + {1'b0, b & umax};
-                    ew_sat = s65 > {1'b0, umax};
+                    ew_sat = (s65 & ~{1'b0, umax}) != '0;
                     ew_res = ew_sat ? umax : s65[63:0];
                 end
                 6'b100010: begin                             // vssubu
@@ -1159,9 +1193,10 @@ module vpu
                 end
                 6'b100001, 6'b100011: begin                  // vsadd, vssub
                     s66 = f6[1] ? {{2{sa[63]}}, sa} - {{2{sb[63]}}, sb} : {{2{sa[63]}}, sa} + {{2{sb[63]}}, sb};
-                    if ($signed(s66) > $signed({2'b0, smax}))      begin ew_sat = 1'b1; ew_res = smax; end
-                    else if ($signed(s66) < $signed({2'b11, smin})) begin ew_sat = 1'b1; ew_res = smin; end
-                    else ew_res = s66[63:0];
+                    over  = !s66[65] && (s66[64:0] & hi) != '0;
+                    under = s66[65] && (~s66[64:0] & hi) != '0;
+                    ew_sat = over || under;
+                    ew_res = over ? smax : under ? smin : s66[63:0];
                 end
                 6'b100101: ew_res = a << sh;                 // vsll
                 6'b100111: ew_res = a;                       // vmv<nr>r
@@ -1172,7 +1207,7 @@ module vpu
                     kept = $signed(s66) >>> sh;
                     half = sh != '0 && s66[{1'b0, sh} - 7'd1];
                     rest = sh > 6'd1 && (s66[63:0] & ~({64{1'b1}} << (sh - 6'd1))) != '0;
-                    rs   = kept + {65'b0, rnd_inc(vxrm_q, kept[0], half, rest)};
+                    rs   = kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)};
                     ew_res = rs[63:0];
                 end
                 6'b101100, 6'b101101, 6'b101110, 6'b101111: begin
@@ -1182,13 +1217,16 @@ module vpu
                     kept = $signed(s66) >>> sh2;
                     half = sh2 != '0 && s66[sh2 - 7'd1];
                     rest = sh2 > 7'd1 && (s66[63:0] & ~({64{1'b1}} << (sh2 - 7'd1))) != '0;
-                    rs   = f6[1] ? kept + {65'b0, rnd_inc(vxrm_q, kept[0], half, rest)} : kept;
+                    rs   = f6[1] ? kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)} : kq;
                     ew_res = rs[63:0];
                     if (f6[1]) begin
                         if (f6[0]) begin
-                            if ($signed(rs) > $signed({2'b0, smax}))      begin ew_sat = 1'b1; ew_res = smax; end
-                            else if ($signed(rs) < $signed({2'b11, smin})) begin ew_sat = 1'b1; ew_res = smin; end
-                        end else if (rs > {2'b0, umax}) begin
+                            over  = !rs[65] && (rs[64:0] & hi) != '0;
+                            under = rs[65] && (~rs[64:0] & hi) != '0;
+                            ew_sat = over || under;
+                            if (over)  ew_res = smax;
+                            if (under) ew_res = smin;
+                        end else if ((rs & ~{2'b0, umax}) != '0) begin
                             ew_sat = 1'b1;
                             ew_res = umax;
                         end
@@ -1204,7 +1242,8 @@ module vpu
                     s66 = f6[0] ? (f6[1] ? {{2{sa[63]}}, sa} - {{2{sb[63]}}, sb} : {{2{sa[63]}}, sa} + {{2{sb[63]}}, sb})
                                 : (f6[1] ? {2'b0, a} - {2'b0, b & umax} : {2'b0, a} + {2'b0, b & umax});
                     kept = $signed(s66) >>> 1;
-                    rs   = kept + {65'b0, rnd_inc(vxrm_q, kept[0], s66[0], 1'b0)};
+                    half = s66[0];
+                    rs   = kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)};
                     ew_res = rs[63:0];
                 end
                 6'b010000: ew_res = b;                       // vmv.s.x
@@ -1251,6 +1290,9 @@ module vpu
                 default: ;
             endcase
         end
+        fx_kept = kept;
+        fx_half = half;
+        fx_rest = rest;
     end
 
     // ------------------------------------------------------------------
@@ -1323,7 +1365,9 @@ module vpu
                 default: begin kept = 66'($signed(p) >>> 63); half = p[62]; rest = p[61:0] != '0; end
             endcase
             rs = kept + {65'b0, rnd_inc(vxrm_q, kept[0], half, rest)};
-            if ($signed(rs) > $signed({2'b0, emask(sewb) >> 1})) begin
+            // Too big is a clear sign bit with a set bit above the range
+            // (see hi above); nothing here comes out too small.
+            if (!rs[65] && (rs[64:0] & {1'b1, ~(emask(sewb) >> 1)}) != '0) begin
                 md_sat = 1'b1;
                 md_res = emask(sewb) >> 1;
             end else begin
@@ -1564,7 +1608,7 @@ module vpu
                     w_en  = 1'b1;
                     wval  = fp_res;
                 end else if (cfg.kind == VK_EW) begin
-                    w_en = ew_wr;
+                    w_en = ew_wr && !(fx_op && !fx_s2);
                 end
             end
             V_UNIT: begin
@@ -1704,11 +1748,15 @@ module vpu
                     st    <= V_RD;
                 end
                 V_RD: begin
+                    fx_s2 <= 1'b0;
                     a     <= ra_el;
                     // A widening FP op's vs2 as step 2 takes it: already
                     // wide in the .w forms, which skip converting it.
                     t0    <= ra_el;
                     b     <= cfg.bvec ? rb_el : cfg.scalar & emask(sewb);
+                    sa_q  <= sx(ra_el, sewb);
+                    sb_q  <= sx(cfg.bvec ? rb_el : cfg.scalar, sewb);
+                    sa2_q <= sx(ra_el, sewb + 2'd1);
                     dv    <= rc_el;
                     c0    <= v0[i[6:0]];
                     ma    <= ra_bit;
@@ -1729,7 +1777,13 @@ module vpu
                 V_EX: begin
                     st <= V_NEXT;
                     case (cfg.kind)
-                        VK_EW: begin
+                        VK_EW: if (fx_op && !fx_s2) begin
+                            fx_s2 <= 1'b1;
+                            kq    <= fx_kept;
+                            hq    <= fx_half;
+                            rq    <= fx_rest;
+                            st    <= V_EX;
+                        end else begin
                             if (ew_sat) sat_q <= 1'b1;
                             i <= i + 8'd1;
                             if (cfg.wi == WI_OUT && mb) outp <= outp + 8'd1;
