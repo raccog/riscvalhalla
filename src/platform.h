@@ -5,6 +5,7 @@
 #include "rv64gc.h"
 #include "uart.h"
 #include "virtio_blk.h"
+#include "virtio_net.h"
 
 #include <functional>
 #include <memory>
@@ -22,8 +23,10 @@ constexpr u64 PLATFORM_PLIC_BASE = 0x0c000000;
 constexpr u64 PLATFORM_UART_BASE = 0x10000000;
 constexpr u64 PLATFORM_UART_SIZE = 0x100;
 constexpr u64 PLATFORM_VIRTIO_BASE = 0x10001000;
-// The UART's and VirtIO block device's PLIC sources, as on QEMU's virt board.
+constexpr u64 PLATFORM_VIRTIO_NET_BASE = 0x10002000;
+// The UART's and VirtIO devices' PLIC sources, as on QEMU's virt board.
 constexpr u32 PLATFORM_VIRTIO_IRQ = 1;
+constexpr u32 PLATFORM_VIRTIO_NET_IRQ = 2;
 constexpr u32 PLATFORM_UART_IRQ = 10;
 constexpr u64 PLATFORM_RAM_BASE = 0x80000000;
 constexpr u64 PLATFORM_DEFAULT_RAM_SIZE = 128ull << 20;
@@ -60,6 +63,7 @@ struct Platform {
     std::shared_ptr<Plic> plic;
     std::shared_ptr<Uart16550> uart;
     std::shared_ptr<VirtioBlk> blk;
+    std::shared_ptr<VirtioNet> net;
     std::shared_ptr<TestFinisher> finisher;
 
     explicit Platform(u64 ramSize = PLATFORM_DEFAULT_RAM_SIZE);

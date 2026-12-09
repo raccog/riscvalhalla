@@ -9,9 +9,10 @@
 //
 //   make rtl-fpga-parts-test
 module fpga_parts_tb;
-    logic clk = 0, dclk = 0, rst = 1, drst = 1;
+    logic clk = 0, dclk = 0, eth_clk = 0, rst = 1, drst = 1, eth_rst = 1;
     always #10.4 clk = !clk;        // 48 MHz
     always #6.67 dclk = !dclk;      // 75 MHz
+    always #10.0 eth_clk = !eth_clk; // 50 MHz RMII
 
     // ---- dram_bridge ---------------------------------------------------
     logic        m_req_valid = 0, m_req_ready, m_req_we = 0, m_rsp_valid;
@@ -136,6 +137,39 @@ module fpga_parts_tb;
         d = spi_rsp_rdata[31:0];
     endtask
 
+    // ---- eth (LiteEth RMII MAC, 48 MHz CPU <-> 50 MHz RMII loopback) ---
+    logic        eth_req_valid = 0, eth_req_we = 0, eth_rsp_valid, eth_rsp_err;
+    logic [13:0] eth_req_addr = 0;
+    logic [3:0]  eth_req_size = 4'd4;
+    logic [63:0] eth_req_wdata = 0, eth_rsp_rdata;
+    logic        eth_irq, eth_txen, eth_corrupt = 0;
+    logic [1:0]  eth_txd;
+    eth ueth (
+        .clk, .rst,
+        .req_valid(eth_req_valid), .req_addr(eth_req_addr), .req_size(eth_req_size),
+        .req_we(eth_req_we), .req_wdata(eth_req_wdata),
+        .rsp_valid(eth_rsp_valid), .rsp_rdata(eth_rsp_rdata), .rsp_err(eth_rsp_err),
+        .irq(eth_irq),
+        .eth_clk, .eth_rst,
+        .eth_crsdv(eth_txen), .eth_rxd(eth_txd ^ {1'b0, eth_corrupt}),
+        .eth_rxerr(1'b0), .eth_txen, .eth_txd
+    );
+    task automatic eth_wr(input logic [13:0] a, input logic [3:0] sz, input logic [63:0] d);
+        eth_req_valid = 1; eth_req_we = 1; eth_req_addr = a; eth_req_size = sz; eth_req_wdata = d;
+        @(negedge clk);
+        eth_req_valid = 0;
+        while (!eth_rsp_valid) @(negedge clk);
+        if (eth_rsp_err) begin $display("eth: write err at %04x size %0d", a, sz); errors++; end
+    endtask
+    task automatic eth_rd(input logic [13:0] a, input logic [3:0] sz, output logic [63:0] d);
+        eth_req_valid = 1; eth_req_we = 0; eth_req_addr = a; eth_req_size = sz; eth_req_wdata = 0;
+        @(negedge clk);
+        eth_req_valid = 0;
+        while (!eth_rsp_valid) @(negedge clk);
+        if (eth_rsp_err) begin $display("eth: read err at %04x size %0d", a, sz); errors++; end
+        d = eth_rsp_rdata;
+    endtask
+
     initial begin
         for (int i = 0; i < 256; i++) begin
             dram[i] = 64'(i) * 64'h0101_0101_0101_0101;
@@ -143,6 +177,8 @@ module fpga_parts_tb;
         end
         repeat (5) @(posedge dclk);
         drst = 0;
+        repeat (5) @(posedge eth_clk);
+        eth_rst = 0;
         repeat (5) @(posedge clk);
         rst = 0;
         @(negedge clk);
@@ -225,11 +261,91 @@ module fpga_parts_tb;
             spi_wr(12'h018, 32'd0);
         end
 
+        // Test rtl/eth.sv: async 48 MHz <-> 50 MHz RMII loopback, auto-padding
+        // of short frames (<60B), back-to-back 2-slot ping-pong, and bad-FCS drop.
+        begin
+            logic [63:0] v;
+            logic [7:0]  frame [0:127];
+            // Clear pending events & enable RX/TX IRQs (same sequence as litex_liteeth.c).
+            eth_wr(14'h0010, 4'd4, 64'd1);
+            eth_wr(14'h0030, 4'd4, 64'd1);
+            eth_wr(14'h0014, 4'd4, 64'd1);
+            eth_wr(14'h0034, 4'd4, 64'd1);
+
+            // Frame 0 (42 bytes, e.g. ARP -> hardware pads to 60 bytes + 4B FCS).
+            // Frame 1 (100 bytes, sent immediately into TX slot 1 while slot 0 transmits).
+            for (int i = 0; i < 128; i++) frame[i] = 8'(i * 7 + 8'h21);
+            for (int i = 0; i < 42; i++) eth_wr(14'h3000 + 14'(i), 4'd1, {56'd0, frame[i]});
+            eth_wr(14'h0024, 4'd4, 64'd0);   // READER_SLOT = 0
+            eth_wr(14'h0028, 4'd4, 64'd42);  // READER_LENGTH = 42
+            eth_wr(14'h0018, 4'd4, 64'd1);   // READER_START
+
+            // Slot 1 must still be ready immediately!
+            eth_rd(14'h001c, 4'd4, v);
+            if (!v[0]) begin $display("eth: READER_READY 0 with slot 1 free"); errors++; end
+            for (int i = 0; i < 100; i += 4)
+                eth_wr(14'h3800 + 14'(i), 4'd4,
+                       {32'd0, frame[i+3], frame[i+2], frame[i+1], frame[i]});
+            eth_wr(14'h0024, 4'd4, 64'd1);   // READER_SLOT = 1
+            eth_wr(14'h0028, 4'd4, 64'd100); // READER_LENGTH = 100
+            eth_wr(14'h0018, 4'd4, 64'd1);   // READER_START
+
+            // Receive both frames in order (slot 0 = 60B padded, slot 1 = 100B).
+            for (int f = 0; f < 2; f++) begin
+                int exp_len, exp_pay;
+                logic [13:0] rx_base;
+                exp_len = (f == 0) ? 60 : 100;
+                exp_pay = (f == 0) ? 42 : 100;
+                while (1) begin
+                    eth_rd(14'h0010, 4'd4, v);
+                    if (v[0]) break;
+                    @(negedge clk);
+                end
+                eth_rd(14'h0000, 4'd4, v);
+                if (v[0] != f[0]) begin $display("eth: frame %0d slot %0d", f, v[0]); errors++; end
+                rx_base = v[0] ? 14'h2800 : 14'h2000;
+                eth_rd(14'h0004, 4'd4, v);
+                if (v[11:0] != 12'(exp_len)) begin
+                    $display("eth: frame %0d len %0d, exp %0d", f, v[11:0], exp_len);
+                    errors++;
+                end
+                for (int i = 0; i < exp_len; i++) begin
+                    logic [7:0] exp_b;
+                    exp_b = (i < exp_pay) ? frame[i] : 8'h00;
+                    eth_rd(rx_base + 14'(i), 4'd1, v);
+                    if (v[7:0] != exp_b) begin
+                        $display("eth: frame %0d byte %0d got %02x, exp %02x", f, i, v[7:0], exp_b);
+                        errors++;
+                    end
+                end
+                eth_wr(14'h0010, 4'd4, 64'd1); // pop RX slot
+                eth_wr(14'h0030, 4'd4, 64'd1); // ack TX event
+            end
+
+            // Corrupted frame must be dropped and increment WRITER_ERRORS.
+            eth_corrupt = 1'b1;
+            eth_wr(14'h0024, 4'd4, 64'd0);
+            eth_wr(14'h0028, 4'd4, 64'd64);
+            eth_wr(14'h0018, 4'd4, 64'd1);
+            while (1) begin
+                eth_rd(14'h0030, 4'd4, v);
+                if (v[0]) break;
+                @(negedge clk);
+            end
+            eth_wr(14'h0030, 4'd4, 64'd1);
+            repeat (16) @(negedge clk);
+            eth_corrupt = 1'b0;
+            eth_rd(14'h0010, 4'd4, v);
+            if (v[0]) begin $display("eth: corrupted frame was accepted"); errors++; end
+            eth_rd(14'h0008, 4'd4, v);
+            if (v == 0) begin $display("eth: WRITER_ERRORS did not increment"); errors++; end
+        end
+
         if (errors) begin
             $display("fpga-parts: FAIL (%0d errors)", errors);
             $fatal(1);
         end
-        $display("fpga-parts: PASS (2000 bridge transactions, 64 UART bytes, 32 SPI loopback bytes)");
+        $display("fpga-parts: PASS (2000 bridge transactions, 64 UART bytes, 32 SPI loopback bytes, 2 RMII frames)");
         $finish;
     end
     initial begin

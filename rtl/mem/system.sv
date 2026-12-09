@@ -39,6 +39,14 @@ module system #(
     input  logic        spi_miso,
     output logic        spi_cs_n,
 
+    input  logic        eth_clk,
+    input  logic        eth_rst,
+    input  logic        eth_crsdv,
+    input  logic [1:0]  eth_rxd,
+    input  logic        eth_rxerr,
+    output logic        eth_txen,
+    output logic [1:0]  eth_txd,
+
     output logic        finisher_valid,
     output logic [31:0] finisher_value,
 
@@ -111,6 +119,7 @@ module system #(
         .uart_tx_valid, .uart_tx_data, .uart_tx_ready, .uart_tx_busy,
         .uart_rx_valid, .uart_rx_data, .uart_rx_full, .uart_divisor,
         .spi_sck, .spi_mosi, .spi_miso, .spi_cs_n,
+        .eth_clk, .eth_rst, .eth_crsdv, .eth_rxd, .eth_rxerr, .eth_txen, .eth_txd,
         .finisher_valid, .finisher_value,
         .io_valid, .io_addr, .io_size, .io_we, .io_wdata, .io_rdata, .io_err,
         .rvfi_valid, .rvfi_order, .rvfi_insn, .rvfi_trap, .rvfi_intr, .rvfi_cause, .rvfi_tval, .rvfi_mode, .rvfi_virt, .rvfi_pc_rdata, .rvfi_pc_wdata, .rvfi_rd_addr, .rvfi_rd_wdata, .rvfi_frd_we, .rvfi_frd_addr, .rvfi_frd_wdata, .rvfi_mem_addr, .rvfi_mem_paddr, .rvfi_mem_size, .rvfi_mem_load, .rvfi_mem_store, .rvfi_mem_rdata, .rvfi_mem_wdata, .rvfi_irq, .rvfi_csr_we, .rvfi_csr_addr, .rvfi_csr_wdata, .rvfi_vst_valid, .rvfi_vst_addr, .rvfi_vst_size, .rvfi_vst_wdata, .dbg_v_addr, .dbg_v_data, .dbg_x_addr, .dbg_x_data, .dbg_f_addr, .dbg_f_data, .dbg_csr_addr, .dbg_csr_data, .dbg_csr_exists, .dbg_priv, .dbg_virt

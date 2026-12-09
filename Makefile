@@ -1,5 +1,5 @@
-LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp src/virtio_blk.cpp
-TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/virtio_blk.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp tests/hypervisor.cpp
+LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/net_backend.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp src/virtio_blk.cpp src/virtio_net.cpp
+TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/virtio_blk.cpp tests/virtio_net.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp tests/hypervisor.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
 TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
@@ -35,10 +35,11 @@ obj_dir/tests/%.o: tests/%.cpp
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/virtio_blk obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/virtio_blk obj_dir/virtio_net obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/virtio_blk
+	./obj_dir/virtio_net
 	./obj_dir/plic
 	./obj_dir/tlb
 	./obj_dir/platform
@@ -233,7 +234,7 @@ RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl
 	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/vregfile.sv rtl/vpu.sv rtl/core.sv
 # The platform devices and the SoC that puts them around the core: the top
 # of the testbench's model.
-RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/spi.sv rtl/soc.sv
+RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/spi.sv rtl/eth.sv rtl/soc.sv
 RTL_SRC += $(RTL_DEV_SRC)
 # The board's memory system (the cache, the boot ROM) and the system that puts
 # it under the SoC: the model of the board that rtl-system-* simulate.
@@ -405,10 +406,11 @@ kvm-image:
 FW ?= boot/fw_jump.bin
 KERNEL ?=
 DISK ?=
+NET ?=
 MACHINE_ARGS ?=
 MACHINE ?= obj_dir/release/machine
 boot: $(MACHINE) obj_dir/riscvalhalla.dtb
-	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(DISK),--disk $(DISK)) $(MACHINE_ARGS) $(FW)
+	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(DISK),--disk $(DISK)) $(if $(NET),--net $(NET)) $(MACHINE_ARGS) $(FW)
 
 # The same boot on the RTL core, with the RTL core's device tree
 # (dts/riscvalhalla-rtl.dts, now the platform's own). RTL_BOOT_ARGS takes the
@@ -423,7 +425,7 @@ obj_dir/riscvalhalla-rtl.dtb: dts/riscvalhalla-rtl.dts
 RTL_BOOT_ARGS ?=
 SD ?=
 rtl-boot: obj_dir/rtl/core/sim obj_dir/riscvalhalla-rtl.dtb
-	./obj_dir/rtl/core/sim --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(SD),--sd $(SD)) $(RTL_BOOT_ARGS)
+	./obj_dir/rtl/core/sim --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(SD),--sd $(SD)) $(if $(NET),--net $(NET)) $(RTL_BOOT_ARGS)
 
 # The system model (rtl/mem/system.sv): the SoC over the board's memory
 # system, started in the boot ROM, the testbench serving the cache's memory
@@ -434,7 +436,7 @@ RTL_SYSTEM_ARGS = --rom obj_dir/rtl/bootrom.bin
 # The board's parts the system model does not reach: the DRAM bridge across
 # two clocks against a model of LiteDRAM's native port, and the UART
 # serializer looped back (rtl/tb/fpga_parts_tb.sv, self-checking).
-FPGA_PARTS_SRC := rtl/mem/afifo.sv rtl/fpga/dram_bridge.sv rtl/fpga/uart_phy.sv rtl/spi.sv rtl/tb/fpga_parts_tb.sv
+FPGA_PARTS_SRC := rtl/mem/afifo.sv rtl/fpga/dram_bridge.sv rtl/fpga/uart_phy.sv rtl/spi.sv rtl/eth.sv rtl/tb/fpga_parts_tb.sv
 obj_dir/rtl/fpga_parts/Vfpga_parts_tb: $(FPGA_PARTS_SRC)
 	$(VERILATOR) --binary --timing -j 0 -Wno-fatal -Wno-WIDTH -Irtl -Mdir obj_dir/rtl/fpga_parts \
 		--top-module fpga_parts_tb $(FPGA_PARTS_SRC)
@@ -470,7 +472,7 @@ rtl-system: obj_dir/rtl/system/sim obj_dir/rtl/bootrom.bin
 rtl-system-tests: rtl-system riscv-tests $(RTL_DIRECTED)
 	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_SYSTEM_TESTS)
 rtl-system-boot: rtl-system obj_dir/riscvalhalla-rtl.dtb
-	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(SD),--sd $(SD)) $(RTL_BOOT_ARGS)
+	./obj_dir/rtl/system/sim $(RTL_SYSTEM_ARGS) --boot $(FW) --dtb obj_dir/riscvalhalla-rtl.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(SD),--sd $(SD)) $(if $(NET),--net $(NET)) $(RTL_BOOT_ARGS)
 
 # CoreMark and Dhrystone, bare metal (bench/: EEMBC's CoreMark with our port,
 # riscv-tests' Dhrystone, a small runtime with the UART, the finisher and

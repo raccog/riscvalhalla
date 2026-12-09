@@ -180,5 +180,14 @@
             interrupt-parent = <&plic>;
             interrupts = <1>;
         };
+
+        // VirtIO-MMIO network slot. When no --net backend is attached,
+        // DeviceID reads 0 and Linux skips the slot.
+        virtio_mmio@10002000 {
+            compatible = "virtio,mmio";
+            reg = <0x0 0x10002000 0x0 0x1000>;
+            interrupt-parent = <&plic>;
+            interrupts = <2>;
+        };
     };
 };

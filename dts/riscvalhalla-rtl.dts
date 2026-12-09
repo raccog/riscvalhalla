@@ -209,5 +209,20 @@
                 broken-cd;
             };
         };
+
+        // LiteEth-compatible RMII 100BASE-TX MAC (rtl/eth.sv, SMSC LAN8720A on
+        // Nexys A7 or Verilator RMII model).
+        eth0: ethernet@10050000 {
+            compatible = "litex,liteeth";
+            reg = <0x0 0x10050000 0x0 0x1000>,
+                  <0x0 0x10052000 0x0 0x2000>;
+            reg-names = "mac", "buffer";
+            interrupt-parent = <&plic>;
+            interrupts = <12>;
+            local-mac-address = [02 52 56 48 00 01];
+            litex,rx-slots = <2>;
+            litex,tx-slots = <2>;
+            litex,slot-size = <0x800>;
+        };
     };
 };

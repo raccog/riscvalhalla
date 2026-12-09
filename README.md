@@ -14,15 +14,15 @@ lockstep.
   Zicsr, Zifencei, Zicntr, Zihpm, Zkt, M/S/U modes with 16-entry PMP, Sv39
   (16-bit ASIDs, Svade, Svpbmt, Svnapot, Svinval), Sstc, Sscofpmf,
   Smstateen/Ssstateen, Ssnpm/Supm, and H (+ Sha). Includes a QEMU-`virt`
-  platform (CLINT, PLIC, 16550A UART, VirtIO-MMIO block storage, test
-  finisher) and a GDB stub.
+  platform (CLINT, PLIC, 16550A UART, VirtIO-MMIO block & network devices,
+  test finisher) and a GDB stub.
 - **SystemVerilog RTL (`rtl/`)** — a seven-stage in-order pipeline
-  (`rtl/core.sv`) with our own multicycle FPU, ITLB/DTLB and hardware
-  page-table walker, implementing the same ISA except V (planned next).
+  (`rtl/core.sv`) with our own multicycle FPU, VPU, ITLB/DTLB and hardware
+  page-table walker, implementing the full RVA23U64/S64 + H + V ISA.
   Wrapped in `rtl/soc.sv` (CLINT, PLIC, 16550A UART, SiFive-compatible SPI
-  master for microSD), `rtl/mem/system.sv` (split I/D cache and boot ROM)
-  and `rtl/fpga/nexys_a7.sv` (LiteDRAM DDR2-300, USB-UART and microSD slot
-  at 48 MHz).
+  master for microSD, LiteEth-compatible RMII Ethernet MAC), `rtl/mem/system.sv`
+  (split I/D cache and boot ROM) and `rtl/fpga/nexys_a7.sv` (LiteDRAM
+  DDR2-300, USB-UART, microSD slot and LAN8720A 100BASE-TX Ethernet at 48 MHz).
 
 ## Prerequisites
 
@@ -89,7 +89,7 @@ platform laid out like QEMU's `virt` board, with the UART on your terminal:
 
     make boot                                          # OpenSBI alone, to its banner
     make boot KERNEL=boot/Image
-    make rootfs && make boot KERNEL=boot/Image DISK=boot/rootfs.ext2
+    make rootfs && make boot KERNEL=boot/Image DISK=boot/rootfs.ext2 NET=user
 
 `make boot` builds and runs `obj_dir/release/machine` (`-O3 -flto`). For
 another fifth or so of speed, `make pgo` builds `obj_dir/pgo/machine` with
@@ -208,10 +208,10 @@ without Spike, it judges tests by `tohost` alone.
     make rtl-sim riscv-tests/isa/rv64ui-p-add         # run one ELF on the RTL
     make rtl-fpu-test                                 # 1M random cases on rtl/fpu.sv vs softfloat
     make rtl-selftest                                 # verify the Verilator/cosim harness itself
-    make rtl-boot KERNEL=boot/Image [SD=boot/rootfs.ext2]        # boot OpenSBI + Linux on the RTL core
-    make rtl-system-tests                                        # RTL_TESTS through the board cache and boot ROM
-    make rtl-system-boot KERNEL=boot/Image [SD=boot/rootfs.ext2] # boot OpenSBI + Linux through the system model
-    make rtl-fpga-parts-test                                     # self-checking DRAM bridge, UART PHY and SPI testbench
+    make rtl-boot KERNEL=boot/Image [SD=boot/rootfs.ext2] [NET=user]        # boot OpenSBI + Linux on the RTL core
+    make rtl-system-tests                                                   # RTL_TESTS through the board cache and boot ROM
+    make rtl-system-boot KERNEL=boot/Image [SD=boot/rootfs.ext2] [NET=user] # boot OpenSBI + Linux through the system model
+    make rtl-fpga-parts-test                                                # self-checking DRAM bridge, UART PHY, SPI and RMII Ethernet testbench
 
 Testbench options pass through `RTL_SIM_ARGS` or `RTL_BOOT_ARGS`:
 

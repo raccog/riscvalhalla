@@ -166,10 +166,43 @@ mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 mount -o remount,rw / 2>/dev/null || true
 hostname -F /etc/hostname 2>/dev/null || true
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+    ip link set eth0 up 2>/dev/null || ifconfig eth0 up 2>/dev/null || true
+fi
 cat /etc/motd
 uname -a
 EOF
     chmod 0755 "$stage/etc/init.d/rcS"
+
+    mkdir -p "$stage/usr/share/udhcpc"
+    cat > "$stage/usr/share/udhcpc/default.script" <<'EOF'
+#!/bin/sh
+[ -z "$1" ] && exit 1
+case "$1" in
+    deconfig)
+        ifconfig "$interface" 0.0.0.0 up 2>/dev/null || true
+        ;;
+    renew|bound)
+        ifconfig "$interface" "$ip" ${subnet:+netmask "$subnet"} ${broadcast:+broadcast "$broadcast"} up
+        if [ -n "${router:-}" ]; then
+            while route del default gw 0.0.0.0 dev "$interface" 2>/dev/null; do :; done
+            for r in $router; do
+                route add default gw "$r" dev "$interface" 2>/dev/null || true
+            done
+        fi
+        if [ -n "${dns:-}" ]; then
+            : > /etc/resolv.conf
+            [ -n "${domain:-}" ] && echo "search $domain" >> /etc/resolv.conf
+            for d in $dns; do
+                echo "nameserver $d" >> /etc/resolv.conf
+            done
+        fi
+        ;;
+esac
+exit 0
+EOF
+    chmod 0755 "$stage/usr/share/udhcpc/default.script"
 
     cat > "$stage/etc/fstab" <<'EOF'
 proc            /proc           proc    defaults        0       0
@@ -432,7 +465,7 @@ if [ "$use_busybox" = "1" ] && [ "$use_tcc" = "1" ]; then
     cat > "$stage/etc/motd" <<'EOF'
 
 Welcome to riscvalhalla (BusyBox + lp64d glibc + TinyCC)!
-Try: hello_fp | tcc -o hello ~/hello.c -lm && ./hello | vi | top | df -h
+Try: hello_fp | tcc -o hello ~/hello.c -lm && ./hello | udhcpc -i eth0 | vi | top
 EOF
 elif [ "$use_busybox" = "1" ]; then
     cat > "$stage/etc/motd" <<'EOF'

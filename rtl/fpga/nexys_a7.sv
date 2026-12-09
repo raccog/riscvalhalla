@@ -43,6 +43,16 @@ module nexys_a7 #(
     output logic        sd_dat2,        // F1 (unused in SPI mode, held high)
     output logic        sd_dat3,        // D2 (CS_N)
 
+    // SMSC LAN8720A RMII Ethernet PHY (hardware-strapped for 100BASE-TX auto-neg).
+    output logic        eth_refclk,     // D5 (50 MHz +45 deg)
+    output logic        eth_rstn,       // B3 (active-low PHY reset)
+    output logic        eth_mdc,        // C9 (unused, held low)
+    input  logic        eth_crsdv,      // D9
+    input  logic        eth_rxerr,      // C10
+    input  logic [1:0]  eth_rxd,        // C11, D10
+    output logic        eth_txen,       // B9
+    output logic [1:0]  eth_txd,        // A10, A8
+
     output logic [12:0] ddram_a,
     output logic [2:0]  ddram_ba,
     output logic        ddram_ras_n,
@@ -82,19 +92,30 @@ module nexys_a7 #(
         .user_port_native_0_wdata_valid(wdata_valid), .user_port_native_0_wdata_we(wdata_we)
     );
 
-    // ---- The core's clock ----------------------------------------------
-    // VCO 100 MHz * 48 / 5 = 960 MHz, divided by 20.
-    logic clk, clk_fb, clk_unbuf, locked;
+    // ---- The core's and Ethernet PHY's clocks ---------------------------
+    // VCO 100 MHz * 12 / 1 = 1200 MHz:
+    //   CLKOUT0 / 25 = 48.0 MHz (CPU / SoC / UART / SPI)
+    //   CLKOUT1 / 24 = 50.0 MHz (internal RMII MAC clock, 0 deg)
+    //   CLKOUT2 / 24 = 50.0 MHz +45 deg (external LAN8720A ETH_REFCLK via ODDR)
+    logic clk, clk_fb, clk_unbuf, eth_clk, eth_clk_unbuf, eth_refclk_unbuf, eth_refclk_buf, locked;
     MMCME2_BASE #(
-        .CLKIN1_PERIOD(10.0), .DIVCLK_DIVIDE(5), .CLKFBOUT_MULT_F(48.0),
-        .CLKOUT0_DIVIDE_F(20.0)
+        .CLKIN1_PERIOD(10.0), .DIVCLK_DIVIDE(1), .CLKFBOUT_MULT_F(12.0),
+        .CLKOUT0_DIVIDE_F(25.0),
+        .CLKOUT1_DIVIDE(24), .CLKOUT1_PHASE(0.0),
+        .CLKOUT2_DIVIDE(24), .CLKOUT2_PHASE(45.0)
     ) u_mmcm (
-        .CLKIN1(clk100), .CLKFBIN(clk_fb), .CLKFBOUT(clk_fb), .CLKOUT0(clk_unbuf),
+        .CLKIN1(clk100), .CLKFBIN(clk_fb), .CLKFBOUT(clk_fb),
+        .CLKOUT0(clk_unbuf), .CLKOUT1(eth_clk_unbuf), .CLKOUT2(eth_refclk_unbuf),
         .LOCKED(locked), .RST(!cpu_resetn), .PWRDWN(1'b0),
-        .CLKFBOUTB(), .CLKOUT0B(), .CLKOUT1(), .CLKOUT1B(), .CLKOUT2(), .CLKOUT2B(),
+        .CLKFBOUTB(), .CLKOUT0B(), .CLKOUT1B(), .CLKOUT2B(),
         .CLKOUT3(), .CLKOUT3B(), .CLKOUT4(), .CLKOUT5(), .CLKOUT6()
     );
-    BUFG u_bufg (.I(clk_unbuf), .O(clk));
+    BUFG u_bufg     (.I(clk_unbuf),        .O(clk));
+    BUFG u_bufg_eth (.I(eth_clk_unbuf),    .O(eth_clk));
+    BUFG u_bufg_ref (.I(eth_refclk_unbuf), .O(eth_refclk_buf));
+    ODDR #(.DDR_CLK_EDGE("SAME_EDGE")) u_oddr_eth_refclk (
+        .Q(eth_refclk), .C(eth_refclk_buf), .CE(1'b1), .D1(1'b1), .D2(1'b0), .R(1'b0), .S(1'b0)
+    );
 
     // ---- Resets --------------------------------------------------------
     // rst_hard: the button, the clock, or DRAM not ready; it also resets the
@@ -132,6 +153,24 @@ module nexys_a7 #(
         rst <= rst_hard || halted_pass || halted_fail || soft_count != 0;
     end
 
+    // Synchronize system reset into eth_clk and hold LAN8720A nRST low for
+    // ~42 ms (2^21 cycles at 50 MHz) once clocks are locked so the PHY resets
+    // cleanly with REF_CLK running.
+    (* ASYNC_REG = "TRUE" *) logic [2:0] eth_rst_sync;
+    logic [20:0] eth_phy_cnt;
+    always_ff @(posedge eth_clk or negedge locked) begin
+        if (!locked) eth_rst_sync <= 3'b111;
+        else         eth_rst_sync <= {eth_rst_sync[1:0], rst};
+    end
+    wire eth_rst = eth_rst_sync[2];
+    always_ff @(posedge eth_clk or negedge locked) begin
+        if (!locked)                        eth_phy_cnt <= '0;
+        else if (!cpu_resetn)               eth_phy_cnt <= '0;
+        else if (eth_phy_cnt != 21'h1fffff) eth_phy_cnt <= eth_phy_cnt + 21'd1;
+    end
+    assign eth_rstn = (eth_phy_cnt == 21'h1fffff);
+    assign eth_mdc  = 1'b0;
+
     // ---- The system ----------------------------------------------------
     logic        m_req_valid, m_req_ready, m_req_we, m_rsp_valid;
     logic [23:0] m_req_addr;
@@ -152,6 +191,7 @@ module nexys_a7 #(
         .uart_tx_busy(tx_busy), .uart_rx_valid(rx_valid), .uart_rx_data(rx_data),
         .uart_rx_full(rx_full), .uart_divisor(divisor),
         .spi_sck(sd_sck), .spi_mosi(sd_cmd), .spi_miso(sd_dat0), .spi_cs_n(sd_dat3),
+        .eth_clk, .eth_rst, .eth_crsdv, .eth_rxd, .eth_rxerr, .eth_txen, .eth_txd,
         .finisher_valid(fin_valid), .finisher_value(fin_value),
         .io_valid(), .io_addr(), .io_size(), .io_we(), .io_wdata(), .io_rdata(), .io_err(),
         .rvfi_valid(), .rvfi_order(), .rvfi_insn(), .rvfi_trap(), .rvfi_intr(),

@@ -18,10 +18,10 @@ make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is instal
 make rtl-tests             # RTL_TESTS (riscv-tests and directed tests) on the RTL
 make rtl-selftest          # the harness's own check, on a stand-in core
 make rtl-fpu-test          # rtl/fpu.sv alone, against Spike's softfloat
-make rtl-boot [KERNEL=Image] [SD=rootfs.ext2] # boot boot/fw_jump.bin (and Linux) on the RTL core
+make rtl-boot [KERNEL=Image] [SD=rootfs.ext2] [NET=user] # boot boot/fw_jump.bin (and Linux) on the RTL core
 make rtl-system-tests      # RTL_TESTS on the board's system model (cache, boot ROM)
-make rtl-system-boot [KERNEL=Image] [SD=rootfs.ext2] # the same boot through the board's memory system
-make rtl-fpga-parts-test   # the DRAM bridge, UART serializer and SPI master, self-checking
+make rtl-system-boot [KERNEL=Image] [SD=rootfs.ext2] [NET=user] # the same boot through the board's memory system
+make rtl-fpga-parts-test   # the DRAM bridge, UART PHY, SPI master and RMII Ethernet MAC, self-checking
 make fpga-nexys            # stage the Nexys A7 build for Vivado (obj_dir/fpga/nexys_a7)
 tools/fpga-load.py PORT --kernel boot/Image # boot Linux on the board over its UART
 make bench                 # CoreMark and Dhrystone on the RTL core (ideal bus) and the system model
@@ -31,7 +31,7 @@ make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
 make rootfs                # build boot/rootfs.ext2 (32 MiB BusyBox + glibc + TinyCC rootfs)
-make boot [KERNEL=Image] [DISK=rootfs.ext2] # boot boot/fw_jump.bin (gitignored) on the release build
+make boot [KERNEL=Image] [DISK=rootfs.ext2] [NET=user] # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
 make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
@@ -349,11 +349,20 @@ implementation of the same hart (see "RTL" below).
   attached, serves synchronous scatter-gather `IN`, `OUT`, `FLUSH` and
   `GET_ID` requests directly against the host image file. `tests/virtio_blk.cpp`
   covers feature negotiation, read/write/read-only enforcement and interrupts.
+- `src/net_backend.{h,cpp}` — pluggable Ethernet frame backend shared by
+  `VirtioNet` and Verilator's `EthRmiiPhy`: `"user"` provides an unprivileged
+  built-in virtual gateway at `10.0.2.2` (DHCP assigning `10.0.2.15/24`, ARP,
+  ICMP echo, and an HTTP/1.0 server on port 80), and `"tap:IFACE"` opens a
+  Linux `/dev/net/tun` TAP device (`IFF_TAP | IFF_NO_PI`).
+- `src/virtio_net.{h,cpp}` — a VirtIO-MMIO v2 network device (`0x10002000`,
+  PLIC source 2) attached via `machine --net SPEC` (`make boot NET=user`).
+  Reports `DeviceID = 0` when unattached so Linux skips it cleanly.
+  `tests/virtio_net.cpp` covers feature negotiation, RX/TX rings, and ARP.
 - `src/platform.{h,cpp}` — `Platform`, a bootable machine: RAM at
   `0x80000000`, the test finisher (`sifive,test0`) at `0x100000`, the CLINT
   at `0x2000000`, the PLIC at `0xc000000`, the UART at `0x10000000` on
-  PLIC source 10, and VirtIO-MMIO block storage at `0x10001000` on PLIC
-  source 1, matching QEMU's virt board so
+  PLIC source 10, VirtIO-MMIO block storage at `0x10001000` on PLIC source 1,
+  and VirtIO-MMIO networking at `0x10002000` on PLIC source 2, matching QEMU's virt board so
   its device trees and OpenSBI's generic build work unchanged. Its loaders
   copy images into the one RAM region (not through `Memory::loadElf`, whose
   per-segment regions would be dropped for sharing RAM's base) and refuse
@@ -1493,7 +1502,14 @@ them), and `rtl/spi.sv`, a SiFive-compatible SPI master (`"sifive,spi0"` at
 `csmode` AUTO/HOLD/OFF, `fmt.dir` TX-only RX suppression and TXWM/RXWM IRQs)
 wired to the Nexys A7 microSD slot in `rtl/fpga/nexys_a7.{sv,xdc}` and to a
 SPI-mode SDHC v2.0 card model (`rtl/tb/sd_spi.h`, `--sd FILE` / `SD=`) in the
-Verilator testbench. Each device answers a request in the next cycle; the SoC keeps
+Verilator testbench, and `rtl/eth.sv`, a LiteEth-compatible RMII 100BASE-TX
+Ethernet MAC (`"litex,liteeth"`, CSRs at `0x10050000`, 8 KiB dual-port BRAM
+packet buffer at `0x10052000`, PLIC source 12, hardware auto-pad and IEEE
+802.3 CRC-32 FCS, async 48 MHz ↔ 50 MHz per-slot toggle CDC) wired to the
+Nexys A7's SMSC LAN8720A PHY in `rtl/fpga/nexys_a7.{sv,xdc}` (1200 MHz MMCM
+producing 48 MHz CPU, 50 MHz MAC, and 50 MHz +45° `eth_refclk` via `ODDR`)
+and to a behavioral RMII PHY (`rtl/tb/eth_rmii.h`, `--net SPEC` / `NET=`) in
+Verilator. Each device answers a request in the next cycle; the SoC keeps
 responses in order by holding a device request while a memory one is out and
 the reverse. The interrupt lines are registered (a cycle behind the
 registers), which lockstep allows since the core reports the lines each step

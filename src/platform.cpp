@@ -51,19 +51,25 @@ Platform::Platform(u64 _ramSize)
       plic{std::make_shared<Plic>()},
       uart{std::make_shared<Uart16550>()},
       blk{std::make_shared<VirtioBlk>()},
+      net{std::make_shared<VirtioNet>()},
       finisher{std::make_shared<TestFinisher>()} {
     hart.memory.addRegion(PLATFORM_RAM_BASE, ramSize);
     hart.memory.addDevice(PLATFORM_TEST_BASE, PLATFORM_TEST_SIZE, finisher);
     hart.memory.addDevice(PLATFORM_CLINT_BASE, CLINT_SIZE, clint);
     hart.memory.addDevice(PLATFORM_UART_BASE, PLATFORM_UART_SIZE, uart);
     hart.memory.addDevice(PLATFORM_VIRTIO_BASE, VIRTIO_MMIO_SIZE, blk);
+    hart.memory.addDevice(PLATFORM_VIRTIO_NET_BASE, VIRTIO_MMIO_SIZE, net);
     hart.memory.addDevice(PLATFORM_PLIC_BASE, PLIC_SIZE, plic);
     blk->memory = &hart.memory;
+    net->memory = &hart.memory;
     uart->onInterruptChange = [plic = plic](bool high) {
         plic->setLevel(PLATFORM_UART_IRQ, high);
     };
     blk->onInterruptChange = [plic = plic](bool high) {
         plic->setLevel(PLATFORM_VIRTIO_IRQ, high);
+    };
+    net->onInterruptChange = [plic = plic](bool high) {
+        plic->setLevel(PLATFORM_VIRTIO_NET_IRQ, high);
     };
 }
 

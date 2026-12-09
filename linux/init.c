@@ -14,6 +14,7 @@
 #define MAX_ARGS 16
 
 static void put(const char *s) { write(1, s, strlen(s)); }
+#include "net_cmds.h"
 
 static void cat(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -191,6 +192,10 @@ static void help(void) {
         "  mount DEV DIR  mount an ext2/ext4 block device\n"
         "  umount DIR     unmount a filesystem\n"
         "  switch [DEV]   mount disk and exec /sbin/init on it\n"
+        "  ifconfig ...   show or configure network interfaces (e.g. ifconfig eth0 IP)\n"
+        "  dhcp [IFACE]   lease IPv4 address via DHCP (default eth0)\n"
+        "  ping IP [N]    send N ICMP echo requests (default 3)\n"
+        "  httpget IP [P] fetch HTTP/1.0 from IP (default port 80, path /)\n"
         "  uname          the kernel's version banner\n"
         "  cpuinfo        /proc/cpuinfo, the ISA the kernel saw\n"
         "  uptime         seconds since boot (guest time)\n"
@@ -262,6 +267,16 @@ static void run(int argc, char **argv) {
         const char *dev = argc > 1 ? argv[1] : find_rootfs_dev();
         if (!dev) put("switch: no block device found\n");
         else switch_to_disk(dev);
+    } else if (!strcmp(cmd, "ifconfig")) {
+        cmd_ifconfig(argc, argv);
+    } else if (!strcmp(cmd, "dhcp")) {
+        cmd_dhcp(argc > 1 ? argv[1] : "eth0");
+    } else if (!strcmp(cmd, "ping")) {
+        if (argc < 2) put("usage: ping IP [COUNT]\n");
+        else cmd_ping(argv[1], argc > 2 ? atoi(argv[2]) : 3);
+    } else if (!strcmp(cmd, "httpget")) {
+        if (argc < 2) put("usage: httpget IP [PORT [PATH]]\n");
+        else cmd_httpget(argv[1], argc > 2 ? atoi(argv[2]) : 80, argc > 3 ? argv[3] : "/");
     } else if (!strcmp(cmd, "uname")) {
         cat("/proc/version");
     } else if (!strcmp(cmd, "cpuinfo")) {

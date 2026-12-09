@@ -58,6 +58,7 @@
 #include "verilated.h"
 #include "verilated_fst_c.h"
 #include "sd_spi.h"
+#include "eth_rmii.h"
 
 #include "commit.h"
 #include "elf.h"
@@ -153,6 +154,7 @@ struct Options {
     std::string dtb;
     std::string rom;        // the system model's boot ROM image
     std::string sd;         // SPI-mode SDHC card image
+    std::string net;        // RMII Ethernet backend ('user' or 'tap:IFACE')
     u64 progress = 0;
     bool profile = false;
     std::vector<std::string> elfs;
@@ -428,6 +430,7 @@ private:
     std::ofstream commitLog;
     Bus imem, dmem;
     SdSpiCard sdCard;
+    EthRmiiPhy ethPhy;
     u64 cycle = 0;
     u64 tohost = 0;
     u64 busTohostCycle = 0;     // when the bus last saw tohost's upper half stored, or 0
@@ -487,6 +490,15 @@ void Testbench::tick() {
     // record, so the time a CSR read sees is the one the commit hands Spike.
     top->mtime_tick = tickNow;
     top->spi_miso = sdCard.step(top->spi_sck, top->spi_mosi, top->spi_cs_n);
+    top->eth_rst = rst;
+    {
+        bool crsdv = false, rxerr = false;
+        uint8_t rxd = 0;
+        if (!rst) ethPhy.step(top->eth_txen, top->eth_txd, crsdv, rxd, rxerr);
+        top->eth_crsdv = crsdv;
+        top->eth_rxd = rxd;
+        top->eth_rxerr = rxerr;
+    }
     // The console takes a byte every cycle; keyboard input waits for room,
     // and is polled only every so often, off the per-cycle path.
     top->uart_tx_ready = !rst;
@@ -501,6 +513,7 @@ void Testbench::tick() {
     }
 
     top->clk = 0;
+    top->eth_clk = 0;
     top->eval();
     if (wave) wave->dump(2 * cycle);
     mtimeNow = top->mtime;
@@ -756,6 +769,7 @@ Result Testbench::run(const std::string &path) {
         try {
             elf.header.entry = setUpBoot(opt, memory, jumpTo, viaLoader);
             if (!opt.sd.empty()) sdCard.attach(opt.sd);
+            if (!opt.net.empty()) ethPhy.attach(createNetBackend(opt.net));
         } catch (const std::exception &e) {
             result.detail = std::string("could not set up the boot: ") + e.what();
             return result;
@@ -872,6 +886,7 @@ Result Testbench::run(const std::string &path) {
         tick();
         serveRequests();
         top->clk = 1;
+        top->eth_clk = 1;
         top->eval();
         if (wave) wave->dump(2 * cycle + 1);
     }
@@ -902,6 +917,7 @@ Result Testbench::run(const std::string &path) {
         serveRequests();
         const bool sleeping = top->sleeping;
         top->clk = 1;
+        top->eth_clk = 1;
         top->eval();
         if (wave) wave->dump(2 * cycle + 1);
         // The step this edge retired, if any, taken at once: the devices
@@ -1001,7 +1017,7 @@ Result Testbench::run(const std::string &path) {
                  "           [--cosim-log FILE]\n"
                  "           [--commit-log FILE] [--wave FILE.fst] [--mem-latency N]\n"
                  "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [--profile] [-v] <elf>...\n"
-                 "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--sd FILE] [--progress STEPS] [options]\n";
+                 "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--sd FILE] [--net SPEC] [--progress STEPS] [options]\n";
     std::exit(2);
 }
 
@@ -1030,6 +1046,7 @@ Options parse(int argc, char **argv) {
         else if (a == "--dtb") o.dtb = value();
         else if (a == "--rom") o.rom = value();
         else if (a == "--sd") o.sd = value();
+        else if (a == "--net") o.net = value();
         else if (a == "--progress") o.progress = std::stoull(value());
         else if (a == "--profile") o.profile = true;
         else if (a == "-v") o.verbose = true;
