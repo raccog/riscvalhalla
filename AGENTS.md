@@ -1505,13 +1505,32 @@ finished on this design): `make fpga-nexys` stages every source,
 `bootrom.hex` and LiteDRAM's BIOS image with `rtl/fpga/vivado/build.tcl`
 in `obj_dir/fpga/nexys_a7`, and on a machine with Vivado `vivado -mode
 batch -source build.tcl` there writes `nexys_a7.bit` (and `.bin` for the
-flash) and the utilization and timing reports. On the five-stage core with
-Vivado 2026.1 every constraint was met: WNS +0.343 ns on the core's 48 MHz
-clock (`clk_unbuf`), +1.2 ns or more on LiteDRAM's, WHS +0.034 ns; about
-36.2k LUTs (57%), 16.3k flip-flops, 19 RAMB36, 9 RAMB18 and 13 DSP48s (the
-seven-stage core has been placed in nextpnr but not yet re-run through
-Vivado). A failing run still writes the bitstream, so check `timing.rpt`
-("All user specified timing constraints are met") rather than the `.bit`.
+flash) and the utilization and timing reports. On the seven-stage core
+(main after 95a5bbb) with Vivado 2026.1 every constraint is met, but only
+just: WNS +0.011 ns on the core's 48 MHz clock (`clk_unbuf`), +1.2 ns on
+LiteDRAM's, WHS +0.024 ns; about 38.2k LUTs (60%), 18.7k flip-flops, 19
+RAMB36, 9 RAMB18 and 25 DSP48s. A failing run still writes the bitstream, so
+check `timing.rpt` ("All user specified timing constraints are met") rather
+than the `.bit`. Linux boots on the board to the shell (OpenSBI 1.5.1's
+fw_jump and the kernel from `linux/build.sh`, through `tools/fpga-load.py`).
+
+Vivado reads some SystemVerilog differently from Verilator, and the
+difference shows only on the board. The one found so far: `rtl/tlb.sv`'s
+lookup read the entry arrays by an index passed into a function
+(`covers(i, v)` reading `lvl[i]` and `vpn[i]`); Vivado then inferred those
+arrays as RAMs ("Trying to implement RAM 'vpn_reg' in registers", Synth
+8-4767) and the lookup never hit, so the first translated access walked the
+page table forever. Pass an array element into a function as an argument
+rather than its index, and treat Synth 8-4767 on an array that is read in
+parallel as a bug. To check a suspect module, synthesize it alone
+(`synth_design -mode out_of_context`, `write_verilog -mode funcsim`) and run
+the netlist against the RTL in xsim with a small testbench; the free license
+caps xsim at 50,000 instances (the whole core is over that) and has no ILA.
+
+On the board, a bare-metal program inherits the boot ROM's 3 Mbaud;
+`tools/fpga-load.py` listens at 115200 after the jump, as OpenSBI sets it, so
+such a program must set the divisor (26 at 48 MHz) itself or its output looks
+like 0xff bytes or nothing.
 
 Everything but LiteDRAM and the clocking is simulated: the `system` model
 (`make rtl-system`, built with `-DRTL_SYSTEM`, whose testbench serves the
@@ -1528,8 +1547,9 @@ boot was about 3.35 on it (2.5 on the bare testbench's one-cycle bus).
 system model does not: the DRAM bridge across a 48 and a 75 MHz clock
 against a model of the native port (random readiness and read delays,
 fills and masked writes checked against a copy), and the UART serializer
-looped back. What only the board can show: LiteDRAM's calibration and the
-clocking (Vivado's timing passes; see above).
+looped back. What only the board can show: LiteDRAM's calibration, the
+clocking (Vivado's timing passes; see above), and Vivado's reading of the
+RTL (see above).
 
 ### Timing
 

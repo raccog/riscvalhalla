@@ -52,16 +52,18 @@ module tlb #(
     logic [5:0]  pm    [ENTRIES];
     logic [IW-1:0] next;
 
-    // Whether entry i covers the page v: the VPN bits above its size.
-    /* verilator lint_off UNUSEDSIGNAL */
-    function automatic logic covers(int i, logic [26:0] v);
-        case (lvl[i])
-            2'd2:    return vpn[i][26:18] == v[26:18];
-            2'd1:    return vpn[i][26:9] == v[26:9];
-            default: return vpn[i] == v;
+    // Whether an entry at level l holding page e covers the page v: the VPN
+    // bits above its size. The entry's fields are arguments, not read from
+    // the arrays by index inside the function: Vivado's synthesis got the
+    // indexed form wrong (lookups missed entries that were there, so every
+    // translated access walked again forever on the board).
+    function automatic logic covers(logic [1:0] l, logic [26:0] e, logic [26:0] v);
+        case (l)
+            2'd2:    return e[26:18] == v[26:18];
+            2'd1:    return e[26:9] == v[26:9];
+            default: return e == v;
         endcase
     endfunction
-    /* verilator lint_on UNUSEDSIGNAL */
 
     wire        canonical = va[63:38] == '0 || va[63:38] == '1;
     wire [26:0] va_vpn    = va[38:12];
@@ -71,7 +73,7 @@ module tlb #(
         hit     = 1'b0;
         hit_idx = '0;
         for (int i = ENTRIES - 1; i >= 0; i--)
-            if (valid[i] && covers(i, va_vpn)) begin
+            if (valid[i] && covers(lvl[i], vpn[i], va_vpn)) begin
                 hit     = canonical;
                 hit_idx = IW'(i);
             end
@@ -95,7 +97,7 @@ module tlb #(
         fill_old     = 1'b0;
         fill_old_idx = '0;
         for (int i = ENTRIES - 1; i >= 0; i--)
-            if (valid[i] && covers(i, fill_vpn)) begin
+            if (valid[i] && covers(lvl[i], vpn[i], fill_vpn)) begin
                 fill_old     = 1'b1;
                 fill_old_idx = IW'(i);
             end
