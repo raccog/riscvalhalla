@@ -2,7 +2,8 @@
 // the machine and supervisor trap CSRs, delegation, satp, the envcfg CSRs
 // (with Zicbom's and Zicboz's enables, Sstc's STCE and Ssnpm's PMM), Sstc's
 // stimecmp, Smstateen's and Ssstateen's xstateenN, Sscofpmf's LCOFI,
-// fcsr (F and D's fflags and frm) with mstatus.FS, the
+// fcsr (F and D's fflags and frm) with mstatus.FS, V's CSRs (vstart, vxsat,
+// vxrm, vcsr, vl, vtype, vlenb) with mstatus.VS, the
 // read-only ID CSRs, the trigger stubs, the counters (rtl/counters.sv), PMP
 // (rtl/pmp.sv), the current privilege and H's V bit, the hypervisor's CSRs
 // and VS-mode's, and which interrupt (if any) the core should take. Besides
@@ -137,6 +138,32 @@ module csr
     output logic [2:0]  frm,
     input  logic        fp_dirty,
     input  logic [4:0]  fp_flags,
+    // V: VS Off (mstatus's, or in V vsstatus's) makes the vector
+    // instructions and CSRs illegal; the vector unit reads the rest. A
+    // vector instruction that retires leaves vstart 0 and VS Dirty, and
+    // may set vl and vtype (a vset; fault-only-first cuts vl), vxsat, and
+    // (an FP one) accrue fflags, FS going Dirty only if that adds a flag
+    // or f[rd] is written. One that traps at an element's access leaves
+    // vstart at that element, and VS Dirty if an element had started.
+    output logic        vs_off,
+    output logic [6:0]  vstart_o,
+    output logic [7:0]  vl_o,
+    output logic        vill_o,
+    output logic [7:0]  vtype_o,
+    output logic [1:0]  vxrm_o,
+    input  logic        vec_done,
+    input  logic        vec_trap,
+    input  logic [6:0]  vec_elem,
+    input  logic        vec_vs,
+    input  logic        vec_set_vl,
+    input  logic [7:0]  vec_vl,
+    input  logic        vec_set_vtype,
+    input  logic        vec_vill,
+    input  logic [7:0]  vec_vtype,
+    input  logic        vec_sat,
+    input  logic        vec_fp,
+    input  logic [4:0]  vec_flags,
+    input  logic        vec_fwrite,
     // On the live lines: an interrupt is pending, enabled in mie, and
     // enabled where it would go; irq_code is its cause, by the spec's
     // priority (MEI, MSI, MTI, SEI, SSI, STI, SGEI, VSEI, VSSI, VSTI, LCOFI),
@@ -163,11 +190,11 @@ module csr
     output logic        dbg_exists
 );
 
-    // mstatus. Stored: SIE, MIE, SPIE, MPIE, SPP, MPP, FS, MPRV, SUM, MXR,
-    // TVM, TW, TSR, and H's GVA and MPV. UXL and SXL read 2 (64-bit); SD is
-    // FS == Dirty.
+    // mstatus. Stored: SIE, MIE, SPIE, MPIE, SPP, MPP, FS, VS, MPRV, SUM,
+    // MXR, TVM, TW, TSR, and H's GVA and MPV. UXL and SXL read 2 (64-bit);
+    // SD is FS or VS Dirty.
     logic        st_sie, st_mie, st_spie, st_mpie, st_spp;
-    logic [1:0]  st_mpp, st_fs;
+    logic [1:0]  st_mpp, st_fs, st_vs;
     logic        st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr, st_gva, st_mpv;
     logic [63:0] mtvec, mscratch, mepc, mcause, mtval;
     logic [63:0] stvec, sscratch, sepc, scause, stval;
@@ -193,6 +220,13 @@ module csr
     logic        mstateen0_se, mstateen0_envcfg;
     logic [63:0] tdata2;
     logic [4:0]  fflags;                // NV DZ OF UF NX
+    // V's state. vl and vtype only a vset writes (vtype: vma, vta, vsew,
+    // vlmul, with vill apart); vlenb is 16.
+    logic [6:0]  vstart;
+    logic        vxsat;
+    logic [1:0]  vxrm;
+    logic [7:0]  vl, vtype;
+    logic        vill;
 
     // H. hstatus: GVA, SPV, SPVP, HU, VTVM, VTW, VTSR, HUPMM; VSXL reads 2.
     logic        hs_gva, hs_spv, hs_spvp, hs_hu, hs_vtvm, hs_vtw, hs_vtsr;
@@ -209,9 +243,9 @@ module csr
     logic        henvcfg_fiom, henvcfg_cbcfe, henvcfg_cbze, henvcfg_pbmte_q, henvcfg_stce_q;
     logic [1:0]  henvcfg_cbie, henvcfg_pmm;
     logic        hstateen0_se, hstateen0_envcfg;
-    // The VS CSRs. vsstatus: SIE, SPIE, SPP, FS, SUM, MXR; UXL reads 2.
+    // The VS CSRs. vsstatus: SIE, SPIE, SPP, FS, VS, SUM, MXR; UXL reads 2.
     logic        vs_sie, vs_spie, vs_spp, vs_sum, vs_mxr;
-    logic [1:0]  vs_fs;
+    logic [1:0]  vs_fs, vs_vs;
     logic [63:0] vstvec, vsscratch, vsepc, vscause, vstval, vsatp, vstimecmp;
 
     localparam logic [11:0] CSR_TSELECT = 12'h7A0;
@@ -223,6 +257,13 @@ module csr
     localparam logic [11:0] CSR_SSTATEEN0 = 12'h10C;
     localparam logic [11:0] CSR_SSTATEEN3 = 12'h10F;
     localparam logic [11:0] CSR_CYCLE     = 12'hC00;
+    localparam logic [11:0] CSR_VSTART    = 12'h008;
+    localparam logic [11:0] CSR_VXSAT     = 12'h009;
+    localparam logic [11:0] CSR_VXRM      = 12'h00A;
+    localparam logic [11:0] CSR_VCSR      = 12'h00F;
+    localparam logic [11:0] CSR_VL        = 12'hC20;
+    localparam logic [11:0] CSR_VTYPE     = 12'hC21;
+    localparam logic [11:0] CSR_VLENB     = 12'hC22;
     localparam logic [11:0] CSR_HPMCOUNTER31 = 12'hC1F;
 
     // What can be delegated, as Spike has it with C, an MMU, Zicntr and H:
@@ -234,8 +275,8 @@ module csr
     // fetches (which cannot happen) through U's ECALL, the page faults, and
     // the software-check and hardware-error causes 18 and 19.
     localparam logic [63:0] HEDELEG_WRITABLE = 64'hC_B1FF;
-    // sstatus's view of mstatus: SIE, SPIE, UBE (0), SPP, FS, SUM, MXR, UXL, SD.
-    localparam logic [63:0] SSTATUS_MASK = 64'h8000_0003_000C_6122;
+    // sstatus's view of mstatus: SIE, SPIE, UBE (0), SPP, VS, FS, SUM, MXR, UXL, SD.
+    localparam logic [63:0] SSTATUS_MASK = 64'h8000_0003_000C_6722;
     // H's interrupts: VSSI, VSTI, VSEI and SGEI, which mideleg hands HS for good.
     localparam logic [13:0] H_INTS  = 14'h1444;
     localparam logic [13:0] VS_INTS = 14'h0444;
@@ -268,6 +309,7 @@ module csr
     );
 
     localparam logic [63:0] MISA = (64'd2 << 62)   // MXL = 64
+                                 | (64'd1 << 21)   // V
                                  | (64'd1 << 20)   // U
                                  | (64'd1 << 18)   // S
                                  | (64'd1 << 12)   // M
@@ -281,22 +323,22 @@ module csr
 
     function automatic logic [63:0] mstatus_value(
         logic sie_, logic mie_, logic spie_, logic mpie_, logic spp_, logic [1:0] mpp_,
-        logic [1:0] fs_, logic mprv_, logic sum_, logic mxr_, logic tvm_, logic tw_, logic tsr_,
-        logic gva_, logic mpv_);
-        return ({63'b0, fs_ == 2'b11} << 63) | ({63'b0, mpv_} << 39) | ({63'b0, gva_} << 38)
+        logic [1:0] fs_, logic [1:0] vs_, logic mprv_, logic sum_, logic mxr_, logic tvm_, logic tw_,
+        logic tsr_, logic gva_, logic mpv_);
+        return ({63'b0, fs_ == 2'b11 || vs_ == 2'b11} << 63) | ({63'b0, mpv_} << 39) | ({63'b0, gva_} << 38)
              | (64'd2 << 34) | (64'd2 << 32)
              | ({63'b0, tsr_} << 22) | ({63'b0, tw_} << 21) | ({63'b0, tvm_} << 20)
              | ({63'b0, mxr_} << 19) | ({63'b0, sum_} << 18) | ({63'b0, mprv_} << 17)
-             | ({62'b0, fs_} << 13) | ({62'b0, mpp_} << 11) | ({63'b0, spp_} << 8)
+             | ({62'b0, fs_} << 13) | ({62'b0, mpp_} << 11) | ({62'b0, vs_} << 9) | ({63'b0, spp_} << 8)
              | ({63'b0, mpie_} << 7) | ({63'b0, spie_} << 5) | ({63'b0, mie_} << 3)
              | ({63'b0, sie_} << 1);
     endfunction
 
-    wire [63:0] mstatus = mstatus_value(st_sie, st_mie, st_spie, st_mpie, st_spp, st_mpp, st_fs,
+    wire [63:0] mstatus = mstatus_value(st_sie, st_mie, st_spie, st_mpie, st_spp, st_mpp, st_fs, st_vs,
                                         st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr,
                                         st_gva, st_mpv);
     // vsstatus has sstatus's fields, its own.
-    wire [63:0] vsstatus = mstatus_value(vs_sie, 1'b0, vs_spie, 1'b0, vs_spp, 2'b0, vs_fs,
+    wire [63:0] vsstatus = mstatus_value(vs_sie, 1'b0, vs_spie, 1'b0, vs_spp, 2'b0, vs_fs, vs_vs,
                                          1'b0, vs_sum, vs_mxr, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
                            & SSTATUS_MASK;
 
@@ -324,7 +366,7 @@ module csr
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic [63:0] mstatus_legal(logic [63:0] v);
         return mstatus_value(v[1], v[3], v[5], v[7], v[8], v[12:11] == 2'd2 ? PRIV_U : v[12:11],
-                             v[14:13], v[17], v[18], v[19], v[20], v[21], v[22], v[38], v[39]);
+                             v[14:13], v[10:9], v[17], v[18], v[19], v[20], v[21], v[22], v[38], v[39]);
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
     // The new mstatus for a write to mstatus or sstatus, and vsstatus for
@@ -333,7 +375,7 @@ module csr
                                             ? (mstatus & ~SSTATUS_MASK) | (wdata & SSTATUS_MASK)
                                             : wdata);
     wire [63:0] vsstatus_new = mstatus_value(wdata[1], 1'b0, wdata[5], 1'b0, wdata[8], 2'b0, wdata[14:13],
-                                             1'b0, wdata[18], wdata[19], 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
+                                             wdata[10:9], 1'b0, wdata[18], wdata[19], 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
                                & SSTATUS_MASK;
 
     // Sstc: with menvcfg.STCE, STIP is the comparison of time against
@@ -446,6 +488,13 @@ module csr
             CSR_FFLAGS:     return {1'b1, 59'b0, fflags};
             CSR_FRM:        return {1'b1, 61'b0, frm};
             CSR_FCSR:       return {1'b1, 56'b0, frm, fflags};
+            CSR_VSTART:     return {1'b1, 57'b0, vstart};
+            CSR_VXSAT:      return {1'b1, 63'b0, vxsat};
+            CSR_VXRM:       return {1'b1, 62'b0, vxrm};
+            CSR_VCSR:       return {1'b1, 61'b0, vxrm, vxsat};
+            CSR_VL:         return {1'b1, 56'b0, vl};
+            CSR_VTYPE:      return {1'b1, vill, 55'b0, vtype};
+            CSR_VLENB:      return {1'b1, 64'd16};
             default:        return {1'b0, 64'd0};
         endcase
     endfunction
@@ -518,6 +567,9 @@ module csr
         end else if (a == CSR_FFLAGS || a == CSR_FRM || a == CSR_FCSR) begin
             // FS Off makes them no one's, vsstatus's too in V = 1.
             ill = st_fs == 2'b00 || (v && vs_fs == 2'b00);
+        end else if (a inside {CSR_VSTART, CSR_VXSAT, CSR_VXRM, CSR_VCSR, CSR_VL, CSR_VTYPE, CSR_VLENB}) begin
+            // VS Off likewise for V's.
+            ill = st_vs == 2'b00 || (v && vs_vs == 2'b00);
         end
         return {ill, !ill && vir};
     endfunction
@@ -618,6 +670,10 @@ module csr
             CSR_FFLAGS:   wresult = wdata & 64'h1F;
             CSR_FRM:      wresult = wdata & 64'h7;
             CSR_FCSR:     wresult = wdata & 64'hFF;
+            CSR_VSTART:   wresult = wdata & 64'h7F;
+            CSR_VXSAT:    wresult = wdata & 64'h1;
+            CSR_VXRM:     wresult = wdata & 64'h3;
+            CSR_VCSR:     wresult = wdata & 64'h7;
             CSR_MSCRATCH, CSR_MCAUSE, CSR_MTVAL, CSR_TDATA2,
             CSR_SSCRATCH, CSR_SCAUSE, CSR_STVAL,
             CSR_VSSCRATCH, CSR_VSCAUSE, CSR_VSTVAL,
@@ -662,6 +718,10 @@ module csr
             virt     <= 1'b0;
             st_sie   <= 1'b0;  st_mie  <= 1'b0;  st_spie <= 1'b0;  st_mpie <= 1'b0;
             st_spp   <= 1'b0;  st_mpp  <= PRIV_U; st_fs  <= 2'b00;   // MPP U, as Spike resets it
+            st_vs    <= 2'b00;
+            vstart   <= '0;  vxsat <= 1'b0;  vxrm <= '0;
+            // vill until the first vset, as Spike resets it.
+            vl       <= '0;  vtype <= '0;  vill <= 1'b1;
             st_mprv  <= 1'b0;  st_sum  <= 1'b0;  st_mxr  <= 1'b0;
             st_tvm   <= 1'b0;  st_tw   <= 1'b0;  st_tsr  <= 1'b0;
             st_gva   <= 1'b0;  st_mpv  <= 1'b0;
@@ -700,6 +760,7 @@ module csr
             hstateen0_se <= 1'b0;  hstateen0_envcfg <= 1'b0;
             vs_sie   <= 1'b0;  vs_spie <= 1'b0;  vs_spp <= 1'b0;  vs_sum <= 1'b0;  vs_mxr <= 1'b0;
             vs_fs    <= 2'b00;
+            vs_vs    <= 2'b00;
             vstvec   <= '0;  vsscratch <= '0;  vsepc <= '0;  vscause <= '0;  vstval <= '0;
             vsatp    <= '0;
             vstimecmp <= '1;
@@ -714,6 +775,7 @@ module csr
                         st_spie <= mstatus_new[5];  st_mpie <= mstatus_new[7];
                         st_spp  <= mstatus_new[8];  st_mpp  <= mstatus_new[12:11];
                         st_fs   <= mstatus_new[14:13];
+                        st_vs   <= mstatus_new[10:9];
                         st_mprv <= mstatus_new[17]; st_sum  <= mstatus_new[18];
                         st_mxr  <= mstatus_new[19]; st_tvm  <= mstatus_new[20];
                         st_tw   <= mstatus_new[21]; st_tsr  <= mstatus_new[22];
@@ -722,6 +784,7 @@ module csr
                     CSR_VSSTATUS: begin
                         vs_sie  <= wdata[1];   vs_spie <= wdata[5];   vs_spp <= wdata[8];
                         vs_fs   <= wdata[14:13];
+                        vs_vs   <= wdata[10:9];
                         vs_sum  <= wdata[18];  vs_mxr  <= wdata[19];
                     end
                     CSR_MEDELEG:  medeleg  <= wdata & MEDELEG_WRITABLE;
@@ -806,12 +869,44 @@ module csr
                     CSR_FFLAGS:   begin fflags <= wdata[4:0]; st_fs <= 2'b11; if (virt) vs_fs <= 2'b11; end
                     CSR_FRM:      begin frm    <= wdata[2:0]; st_fs <= 2'b11; if (virt) vs_fs <= 2'b11; end
                     CSR_FCSR:     begin {frm, fflags} <= wdata[7:0]; st_fs <= 2'b11; if (virt) vs_fs <= 2'b11; end
+                    // So does one to vstart or vcsr (vxsat and vxrm are
+                    // vcsr's fields) for the vector state.
+                    CSR_VSTART:   begin vstart <= wdata[6:0]; st_vs <= 2'b11; if (virt) vs_vs <= 2'b11; end
+                    CSR_VXSAT:    begin vxsat  <= wdata[0];   st_vs <= 2'b11; if (virt) vs_vs <= 2'b11; end
+                    CSR_VXRM:     begin vxrm   <= wdata[1:0]; st_vs <= 2'b11; if (virt) vs_vs <= 2'b11; end
+                    CSR_VCSR:     begin {vxrm, vxsat} <= wdata[2:0]; st_vs <= 2'b11; if (virt) vs_vs <= 2'b11; end
                     default: ;
                 endcase
             end else if (fp_dirty) begin
                 st_fs  <= 2'b11;
                 if (virt) vs_fs <= 2'b11;
                 fflags <= fflags | fp_flags;
+            end
+            // A vector step never shares its edge with a CSR instruction's
+            // write, and its trap changes none of this.
+            if (vec_done) begin
+                vstart <= '0;
+                st_vs  <= 2'b11;
+                if (virt) vs_vs <= 2'b11;
+                if (vec_set_vl) vl <= vec_vl;
+                if (vec_set_vtype) begin
+                    vill  <= vec_vill;
+                    vtype <= vec_vtype;
+                end
+                if (vec_sat) vxsat <= 1'b1;
+                if (vec_fp) begin
+                    fflags <= fflags | vec_flags;
+                    if ((vec_flags & ~fflags) != '0 || vec_fwrite) begin
+                        st_fs <= 2'b11;
+                        if (virt) vs_fs <= 2'b11;
+                    end
+                end
+            end else if (vec_trap) begin
+                vstart <= vec_elem;
+                if (vec_vs) begin
+                    st_vs <= 2'b11;
+                    if (virt) vs_vs <= 2'b11;
+                end
             end
             if (trap && to_vs) begin
                 vsepc   <= trap_epc;
@@ -916,6 +1011,12 @@ module csr
     assign sepc_out  = virt ? vsepc : sepc;
     assign tw        = st_tw;
     assign fs_off    = st_fs == 2'b00 || (virt && vs_fs == 2'b00);
+    assign vs_off    = st_vs == 2'b00 || (virt && vs_vs == 2'b00);
+    assign vstart_o  = vstart;
+    assign vl_o      = vl;
+    assign vill_o    = vill;
+    assign vtype_o   = vtype;
+    assign vxrm_o    = vxrm;
     assign tsr       = st_tsr;
     assign tvm       = st_tvm;
     assign vtw       = hs_vtw;

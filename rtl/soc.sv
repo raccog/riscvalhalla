@@ -105,11 +105,17 @@ module soc (
     output logic        rvfi_csr_we,
     output logic [11:0] rvfi_csr_addr,
     output logic [63:0] rvfi_csr_wdata,
+    output logic        rvfi_vst_valid,
+    output logic [63:0] rvfi_vst_addr,
+    output logic [3:0]  rvfi_vst_size,
+    output logic [63:0] rvfi_vst_wdata,
 
     input  logic [4:0]  dbg_x_addr,
     output logic [63:0] dbg_x_data,
     input  logic [4:0]  dbg_f_addr,
     output logic [63:0] dbg_f_data,
+    input  logic [4:0]  dbg_v_addr,
+    output logic [127:0] dbg_v_data,
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
@@ -138,7 +144,8 @@ module soc (
         .rvfi_rd_wdata, .rvfi_frd_we, .rvfi_frd_addr, .rvfi_frd_wdata, .rvfi_mem_addr,
         .rvfi_mem_paddr, .rvfi_mem_size, .rvfi_mem_load, .rvfi_mem_store,
         .rvfi_mem_rdata, .rvfi_mem_wdata, .rvfi_irq, .rvfi_csr_we, .rvfi_csr_addr,
-        .rvfi_csr_wdata,
+        .rvfi_csr_wdata, .rvfi_vst_valid, .rvfi_vst_addr, .rvfi_vst_size, .rvfi_vst_wdata,
+        .dbg_v_addr, .dbg_v_data,
         .dbg_x_addr, .dbg_x_data, .dbg_f_addr, .dbg_f_data, .dbg_csr_addr,
         .dbg_csr_data, .dbg_csr_exists, .dbg_priv, .dbg_virt
     );

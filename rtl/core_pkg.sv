@@ -26,6 +26,8 @@ package core_pkg;
     localparam logic [6:0] OP_NMSUB    = 7'b1001011;
     localparam logic [6:0] OP_NMADD    = 7'b1001111;
     localparam logic [6:0] OP_FP       = 7'b1010011;
+    // V: arithmetic and vset (its loads and stores share LOAD-FP and STORE-FP)
+    localparam logic [6:0] OP_V        = 7'b1010111;
 
     // Physical memory attributes: the platform's map (src/platform.h, as
     // QEMU's virt board) puts RAM from here up and devices below, so this
@@ -176,7 +178,8 @@ package core_pkg;
         K_FPU,      // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
         K_CBO,      // Zicbom, Zicboz: rs2 (the selector) 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
         K_WRS,      // Zawrs's WRS.NTO: a NOP, but TW traps it below M (WRS.STO is a FENCE)
-        K_HFENCE    // H: HFENCE.VVMA/GVMA, HINVAL.VVMA/GVMA (funct7[5] for G): empty the TLBs
+        K_HFENCE,   // H: HFENCE.VVMA/GVMA, HINVAL.VVMA/GVMA (funct7[5] for G): empty the TLBs
+        K_VEC       // V: the vector unit (rtl/vpu.sv) runs it all in MEM, legality too
     } kind_t;
 
     // What the FPU does. FMA covers FMADD, FMSUB, FNMSUB and FNMADD (with
@@ -235,6 +238,10 @@ package core_pkg;
         // (V = 1, at hstatus.SPVP); HLVX reads with X in place of R.
         logic        hyp;
         logic        hlvx;
+        // V: which scalar registers the vector unit reads (x[rs1], x[rs2],
+        // f[rs1]) and writes (x[rd]: a vset, vmv.x.s, vcpop.m, vfirst.m;
+        // f[rd]: vfmv.f.s), and whether it stores.
+        logic        v_rx1, v_rx2, v_rf1, v_wx, v_wf, v_st;
     } decoded_t;
 
 endpackage

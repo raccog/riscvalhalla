@@ -138,7 +138,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm";
+    std::string cosimIsa = "rv64imafdcbv_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm";
     std::string cosimPriv = "MSU";
     std::string cosimLog;
     std::string commitLog;
@@ -284,8 +284,14 @@ struct RtlState : ArchState {
         top.eval();
         return top.dbg_f_data;
     }
-    // No V yet: add a dbg_v port with it.
-    void v(unsigned, u8 *out) override { std::memset(out, 0, VLEN_BYTES); }
+    void v(unsigned reg, u8 *out) override {
+        top.dbg_v_addr = reg;
+        top.eval();
+        for (unsigned w = 0; w < VLEN_BYTES / 4; ++w) {
+            const u32 word = top.dbg_v_data[w];
+            std::memcpy(out + 4 * w, &word, 4);
+        }
+    }
     std::optional<u64> csr(unsigned addr) override {
         top.dbg_csr_addr = addr;
         top.eval();
@@ -399,6 +405,7 @@ private:
     TestFinisher::Request finisherRequest = TestFinisher::Request::None;
     u16 failCode = 0;
     std::vector<DeviceAccess> io;   // device accesses since the last RVFI record
+    std::vector<MemAccess> vstores; // a vector store's elements, made before its RVFI record
     u64 idle = 0;                   // cycles a WFI has waited, which count as steps
     u64 profCycle = RESET_CYCLES - 1, profIdle = 0;  // --profile: the last retirement
     int profPrev = P_KINDS;
@@ -617,6 +624,8 @@ Commit Testbench::commitFromRvfi() {
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_rdata, false});
     if (top->rvfi_mem_store)
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_wdata, true});
+    c.mem.insert(c.mem.end(), vstores.begin(), vstores.end());
+    vstores.clear();
     storePaddr = top->rvfi_mem_store ? top->rvfi_mem_paddr : 0;
     c.irq = top->rvfi_irq & COMMIT_IRQ_MASK;
     c.time = mtimeNow;
@@ -900,6 +909,8 @@ Result Testbench::run(const std::string &path) {
         // that it decides on the time (and lines) that step's commit hands
         // Spike, which works out Sstc's STIP from that time itself.
         const bool retired = top->rvfi_valid;
+        if (top->rvfi_vst_valid)
+            vstores.push_back({top->rvfi_vst_addr, top->rvfi_vst_size, top->rvfi_vst_wdata, true});
         // mtime_tick still holds this cycle's value, which the edge has
         // already counted into the CLINT's register; left high, mtime (and
         // what the hart's state reads of it, such as mip.STIP under Sstc)

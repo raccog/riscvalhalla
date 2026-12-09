@@ -1,5 +1,6 @@
 // Combinational decoder: one 32-bit instruction in, a decoded_t out. It
-// claims RV64I, M, A, F, D, Zfa, Zfhmin, Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei,
+// claims RV64I, M, A, F, D, Zfa, Zfhmin, V (handed whole to the vector unit, which
+// decides itself which of its encodings are legal), Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei,
 // Zicbom, Zicboz, Zimop, Zawrs and the
 // privileged SYSTEM instructions (MRET, SRET, WFI, the SFENCEs); anything else is `legal == 0`, which the
 // core turns into an illegal-instruction trap. Spike, the lockstep reference, is configured
@@ -227,21 +228,48 @@ module decode
                 // H (Zfhmin) only for loads, stores, moves and conversions;
                 // Q is not claimed. Whether mstatus.FS allows them, and
                 // whether the rounding mode is valid, the core decides.
-                OP_LOAD_FP: begin
-                    // FLH, FLW, FLD
-                    d.legal    = funct3 == 3'b001 || funct3 == 3'b010 || funct3 == 3'b011;
-                    d.kind     = K_LOAD;
-                    d.imm      = imm_i;
-                    d.fp       = 1'b1;
-                    d.fp_wf    = 1'b1;
-                    d.fp_dirty = 1'b1;
-                end
-                OP_STORE_FP: begin
-                    // FSH, FSW, FSD
-                    d.legal = funct3 == 3'b001 || funct3 == 3'b010 || funct3 == 3'b011;
-                    d.kind  = K_STORE;
-                    d.imm   = imm_s;
-                    d.fp    = 1'b1;
+                OP_LOAD_FP, OP_STORE_FP:
+                    if (funct3 == 3'b001 || funct3 == 3'b010 || funct3 == 3'b011) begin
+                        // FLH, FLW, FLD; FSH, FSW, FSD
+                        d.legal = 1'b1;
+                        d.fp    = 1'b1;
+                        if (opcode == OP_LOAD_FP) begin
+                            d.kind     = K_LOAD;
+                            d.imm      = imm_i;
+                            d.fp_wf    = 1'b1;
+                            d.fp_dirty = 1'b1;
+                        end else begin
+                            d.kind = K_STORE;
+                            d.imm  = imm_s;
+                        end
+                    end else if (funct3 == 3'b000 || funct3[2]) begin
+                        // V's loads and stores (widths 8, 16, 32, 64): the
+                        // base in x[rs1], a stride in x[rs2].
+                        d.legal = 1'b1;
+                        d.kind  = K_VEC;
+                        d.v_rx1 = 1'b1;
+                        d.v_rx2 = insn[27:26] == 2'b10;
+                        d.v_st  = opcode == OP_STORE_FP;
+                    end
+                OP_V: begin
+                    // Every encoding goes to the vector unit, which decides
+                    // whether it is one. Here only what it reads and writes
+                    // of the scalar registers.
+                    d.legal = 1'b1;
+                    d.kind  = K_VEC;
+                    case (funct3)
+                        3'b111: begin                       // vsetvli, vsetivli, vsetvl
+                            d.v_wx  = 1'b1;
+                            d.v_rx1 = insn[31:30] != 2'b11;
+                            d.v_rx2 = insn[31:30] == 2'b10;
+                        end
+                        3'b100, 3'b110: d.v_rx1 = 1'b1;     // OPIVX, OPMVX
+                        3'b101: d.v_rf1 = 1'b1;             // OPFVF
+                        // vmv.x.s, vcpop.m, vfirst.m; vfmv.f.s
+                        3'b010: d.v_wx = insn[31:26] == 6'b010000;
+                        3'b001: d.v_wf = insn[31:26] == 6'b010000;
+                        default: ;
+                    endcase
                 end
                 OP_MADD, OP_MSUB, OP_NMSUB, OP_NMADD: begin
                     d.legal     = !insn[26];

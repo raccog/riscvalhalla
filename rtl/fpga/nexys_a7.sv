@@ -160,6 +160,8 @@ module nexys_a7 #(
         .rvfi_frd_wdata(), .rvfi_mem_addr(), .rvfi_mem_paddr(), .rvfi_mem_size(),
         .rvfi_mem_load(), .rvfi_mem_store(), .rvfi_mem_rdata(), .rvfi_mem_wdata(),
         .rvfi_irq(), .rvfi_csr_we(), .rvfi_csr_addr(), .rvfi_csr_wdata(),
+        .rvfi_vst_valid(), .rvfi_vst_addr(), .rvfi_vst_size(), .rvfi_vst_wdata(),
+        .dbg_v_addr(5'd0), .dbg_v_data(),
         .dbg_x_addr(5'd0), .dbg_x_data(), .dbg_f_addr(5'd0), .dbg_f_data(),
         .dbg_csr_addr(12'd0), .dbg_csr_data(), .dbg_csr_exists(), .dbg_priv(), .dbg_virt()
     );

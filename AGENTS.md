@@ -957,8 +957,9 @@ is RV64I, M, A, F, D, C (with Zcb, Zcd and Zcmop), B (Zba, Zbb, Zbs),
 Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
 Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
 (with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
-Ssstateen, Ssnpm, PMP, interrupts and H (the hypervisor extension, with
-the Sha set) on a seven-stage in-order pipeline:
+Ssstateen, Ssnpm, PMP, interrupts, H (the hypervisor extension, with
+the Sha set) and V (VLEN 128, with Zvfhmin, Zvbb, Zvkb and Zvkt) on a
+seven-stage in-order pipeline:
 IF (request the next aligned word, through a translation and PMP answer
 held for the page), IA (align
 16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
@@ -980,8 +981,9 @@ Its parts: `rtl/core_pkg.sv` (encodings and the `decoded_t` record),
 `rtl/decode.sv` (which also decides legality), `rtl/rvc_expand.sv` (each
 16-bit encoding to its 32-bit equivalent), `rtl/alu.sv` (RV64I, Zba,
 Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/fpu.sv`,
-`rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers), `rtl/tlb.sv` and `rtl/csr.sv`
-(the M and S trap CSRs, delegation, satp, misa, fcsr, the ID
+`rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers), `rtl/vpu.sv` (the
+vector unit, below) with `rtl/vregfile.sv`, `rtl/tlb.sv` and `rtl/csr.sv`
+(the M and S trap CSRs, delegation, satp, misa, fcsr, V's CSRs, the ID
 CSRs, mie/mip, menvcfg and senvcfg, stimecmp, the xstateenN, the trigger
 stubs, H's CSRs and VS-mode's, the privilege and V, and which CSR
 accesses are illegal or virtual),
@@ -989,8 +991,34 @@ which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
 events, mcounteren, scounteren, mcountinhibit, scountovf, and the user
 counters, and hcounteren) and
 `rtl/pmp.sv`. The page-table walker is in `rtl/core.sv`. OpenSBI and
-Linux boot on it (`make rtl-boot`, below). The build order planned from
-here: V (the rest of RVA23).
+Linux boot on it (`make rtl-boot`, below). With V it has all of RVA23.
+
+V is `rtl/vpu.sv`, run from MEM (state `M_VEC`) when the vector
+instruction is the oldest in the pipeline, one element at a time, in
+order. Everything it decides, legality included, it decides there from
+the CSRs as they stand, so decode only marks OP-V and the vector loads and
+stores as `K_VEC` (with the scalar registers they read and write), nothing
+younger ever depends on vector state, and a vset needs no flush. Element
+order is also what makes overlaps right: everywhere the spec lets a
+destination overlap a source (a widening destination over its source's
+top, a narrowing one over its source's bottom, a mask result over
+anything), no element reads what an earlier one wrote, so serial order
+gives what reading every source first would. Its semantics are
+`src/vector.cpp`'s, which are sail's where the spec leaves a choice (tail
+and inactive elements undisturbed, a nonzero vstart makes arithmetic
+illegal, a masked instruction reading v0 as a source is illegal, sources
+of two EEWs may not overlap). The unit borrows EX's multiplier/divider
+and FPU for an element at a time (EX starts nothing while a vector
+instruction is in MEM, and the unit waits for what EX already started),
+and hands each element's access to MEM's own XL, CHK, REQ, WAIT sequence,
+so translation, PMP, page crossing and faults are a scalar access's: a
+fault traps with vstart at the element, or, for fault-only-first past
+element 0, ends the instruction with vl cut. The registers are
+`rtl/vregfile.sv`: 64 doublewords of LUT RAM with three read ports (vs2's
+side, vs1's, vd's), written a masked doubleword at a time, with v0 also in
+flops for the mask. Its stores are reported on `rvfi_vst_*`, an element at
+a time, ahead of the step's RVFI record (see `rtl/core.sv`'s contract);
+`dbg_v_*` reads the registers.
 
 How the pipeline keeps lockstep, which is what to preserve when changing it:
 
@@ -1370,6 +1398,23 @@ crossing accesses split onto pages that are not adjacent. `RTL_TESTS`
 runs the seed `RTL_RAND_SEED` (default 1) of each; try other seeds after
 changing the ALU, the multiplier, the FPU or the walk.
 
+`tests/rtl/randvec.py` does the same for V (`make
+obj_dir/rtl/randvec-<seed>.elf`, also in `RTL_TESTS`): instruction words
+from every funct6 the unit decodes (and sometimes any), with random vm,
+registers and widths, so the legality rules come up as often as the
+operations; vtype changes through all three vset forms and reserved
+values; FP and integer edge values at every width in the v and f
+registers; frm, vxrm and vstart set at random; loads and stores of every
+kind into a buffer (indexed ones with offsets from v24-v31, reloaded from
+a table first); and at the end U-mode accesses that run into memory PMP
+denies, for faults at element 0, past it (fault-only-first cuts vl) and
+mid-instruction (vstart), then VS Off. It stays out of what sail and
+Spike decide differently (see the generator's comments), since Spike is
+the reference and the core takes sail's side. The arch suite has no vector
+FP group, so this is what covers vector FP on the core: run a hundred
+seeds or so after changing `rtl/vpu.sv`, with and without
+`--mem-stall`.
+
 `tests/rtl/traps.S` is a directed test of what the riscv-tests do not
 reach: every exception the core raises (illegal encodings, ECALL from M
 and U, EBREAK, reserved and absent compressed encodings, access faults,
@@ -1476,7 +1521,7 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imafdcbh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
+(now `rv64imafdcbvh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
 Spike has Svade unless told Svadu) as each extension lands.
 `RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument). `Cosim::start` already
@@ -1501,8 +1546,9 @@ and reads the keyboard (stdin in raw mode, polled every 1024 cycles and
 handed over only while the receive FIFO has room; Ctrl-C still kills the run);
 `--progress N` prints steps, cycles, pc and mode to stderr every N steps,
 and there is no cycle limit. The device tree is
-`dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V
-and the extensions that need it: keep the two in step otherwise. On
+`dts/riscvalhalla-rtl.dts`, `dts/riscvalhalla.dts` with the RTL SoC's
+SPI microSD slot in place of the VirtIO block slot (it lacked V until the
+core had it): keep the two in step otherwise. On
 this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in under
 a minute (about 21M instructions to a poweroff, CPI about 1.6 on the
 seven-stage core; was 2.5 on the five-stage one).

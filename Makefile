@@ -230,7 +230,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
 RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl/regfile.sv rtl/fregfile.sv \
-	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/core.sv
+	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/vregfile.sv rtl/vpu.sv rtl/core.sv
 # The platform devices and the SoC that puts them around the core: the top
 # of the testbench's model.
 RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/spi.sv rtl/soc.sv
@@ -252,7 +252,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64imafdcbh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm
+RTL_COSIM_ISA ?= rv64imafdcbvh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm
 RTL_COSIM_PRIV ?= MSU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -269,7 +269,8 @@ endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
 RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf obj_dir/rtl/fp.elf \
 	obj_dir/rtl/ext.elf \
-	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf
+	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf \
+	obj_dir/rtl/randvec-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
 	rv64ui-p-* rv64um-p-* rv64ua-p-* rv64uc-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
 	rv64uf-p-* rv64ud-p-* rv64uzfa-p-* rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
@@ -319,7 +320,7 @@ obj_dir/rtl/bootrom.hex: obj_dir/rtl/bootrom.bin rtl/fpga/romhex.py
 # randvm-N is the same program generator's --vm form: S or U under Sv39.
 RTL_RAND_SEED ?= 1
 RTL_RAND_COUNT ?= 3000
-RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imafdc_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb_zfa_zfhmin_zicbom_zicboz_zawrs -mabi=lp64 \
+RTL_TEST_CC = $(RISCV_PREFIX)gcc -march=rv64imafdcv_zba_zbb_zbs_zicond_zicsr_zifencei_zicntr_zihpm_zcb_zfa_zfhmin_zicbom_zicboz_zawrs -mabi=lp64 \
 	-nostdlib -nostartfiles -Wl,--no-warn-rwx-segments -T riscv-tests/env/p/link.ld
 obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 	@mkdir -p $(dir $@)
@@ -327,8 +328,13 @@ obj_dir/rtl/%.elf: tests/rtl/%.S riscv-tests/env/p/link.ld
 obj_dir/rtl/randops-%.S: tests/rtl/randops.py
 	@mkdir -p $(dir $@)
 	python3 tests/rtl/randops.py --seed $* --count $(RTL_RAND_COUNT) > $@
+obj_dir/rtl/randvec-%.S: tests/rtl/randvec.py
+	@mkdir -p $(dir $@)
+	python3 tests/rtl/randvec.py --seed $* --count $(RTL_RAND_COUNT) > $@
+obj_dir/rtl/randvec-%.elf: obj_dir/rtl/randvec-%.S riscv-tests/env/p/link.ld
+	$(RTL_TEST_CC) -o $@ $<
 # Kept, to read beside a divergence's report.
-.PRECIOUS: obj_dir/rtl/randops-%.S
+.PRECIOUS: obj_dir/rtl/randops-%.S obj_dir/rtl/randvec-%.S
 obj_dir/rtl/randops-%.elf: obj_dir/rtl/randops-%.S riscv-tests/env/p/link.ld
 	$(RTL_TEST_CC) -o $@ $<
 obj_dir/rtl/randvm-%.S: tests/rtl/randops.py
@@ -402,7 +408,7 @@ boot: $(MACHINE) obj_dir/riscvalhalla.dtb
 	./$(MACHINE) --dtb obj_dir/riscvalhalla.dtb $(if $(KERNEL),--kernel $(KERNEL)) $(if $(DISK),--disk $(DISK)) $(MACHINE_ARGS) $(FW)
 
 # The same boot on the RTL core, with the RTL core's device tree
-# (dts/riscvalhalla-rtl.dts: no V or H). RTL_BOOT_ARGS takes the
+# (dts/riscvalhalla-rtl.dts, now the platform's own). RTL_BOOT_ARGS takes the
 # testbench's options, such as --progress N, --profile, --cosim,
 # --commit-log FILE or --wave FILE.fst.
 #

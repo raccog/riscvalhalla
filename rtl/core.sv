@@ -1,12 +1,13 @@
 // The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zcmop, Zba, Zbb, Zbs, Zicond,
-// Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicsr and Zifencei, with M, S
+// Zfa, Zfhmin, V (with Zvfhmin, Zvbb and Zvkb), Zimop, Zawrs, Zicbom, Zicboz, Zicsr and Zifencei, with M, S
 // and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval), Sstc,
 // Sscofpmf, Smstateen, Ssnpm, PMP, interrupts and H (the hypervisor
 // extension: VS and VU modes, two-stage translation), on a seven-stage in-order
 // pipeline with a TLB for fetches and one for data (see below). Its parts
 // are rtl/rvc_expand.sv, rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv,
-// rtl/fpu.sv, rtl/regfile.sv, rtl/fregfile.sv, rtl/tlb.sv and rtl/csr.sv
-// (with rtl/counters.sv and rtl/pmp.sv), with the shared encodings in
+// rtl/fpu.sv, rtl/regfile.sv, rtl/fregfile.sv, rtl/vpu.sv (with
+// rtl/vregfile.sv), rtl/tlb.sv and rtl/csr.sv (with rtl/counters.sv and
+// rtl/pmp.sv), with the shared encodings in
 // rtl/core_pkg.sv.
 //
 // The testbench (rtl/tb/tb.cpp) drives these ports and nothing else -- no
@@ -96,6 +97,12 @@
 //               mepc, mcause, mtval and the rest after every step anyway,
 //               through the debug port.
 //
+// A vector load or store makes many accesses in one step, so those are not
+// in mem_*: each element a store writes is pulsed on rvfi_vst_* (valid for
+// one cycle, with addr, size and wdata as mem_* has them) as it is made,
+// in order, before the step's rvfi_valid, and belongs to the next step to
+// retire. (Its loads are not reported: the checker compares stores.)
+//
 // Debug reads (dbg_*): architectural state, read combinationally
 //   The testbench sets an address and evaluates the model without a clock
 //   edge, so these must be pure combinational reads of committed state.
@@ -103,7 +110,8 @@
 //   expects the reference to trap on it too.
 //   dbg_priv is the current privilege (after the last step), and dbg_virt
 //   H's V bit. dbg_f_* reads
-//   the f registers as dbg_x_* reads the x registers.
+//   the f registers as dbg_x_* reads the x registers, and dbg_v_* the
+//   vector registers (all 128 bits, element 0's byte 0 in [7:0]).
 //
 // Lint with `make lint`; run with `make rtl-sim <elf>` or `make rtl-tests`.
 
@@ -172,12 +180,18 @@ module core
     output logic        rvfi_csr_we,
     output logic [11:0] rvfi_csr_addr,
     output logic [63:0] rvfi_csr_wdata,
+    output logic        rvfi_vst_valid,
+    output logic [63:0] rvfi_vst_addr,
+    output logic [3:0]  rvfi_vst_size,
+    output logic [63:0] rvfi_vst_wdata,
 
     // Debug reads of architectural state
     input  logic [4:0]  dbg_x_addr,
     output logic [63:0] dbg_x_data,
     input  logic [4:0]  dbg_f_addr,
     output logic [63:0] dbg_f_data,
+    input  logic [4:0]  dbg_v_addr,
+    output logic [127:0] dbg_v_data,
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
@@ -266,14 +280,17 @@ module core
     // decided without the bus (a fault, a failed SC, a CBO with nothing to
     // do), a cycle later, so that PMP and the walker's checks never decide
     // a retirement in the cycle they are computed. CSR is a CSR
-    // instruction's second cycle, when it writes and retires.
+    // instruction's second cycle, when it writes and retires. VEC is a
+    // vector instruction's: the vector unit runs it, and hands MEM each
+    // element access, which goes XL, CHK, REQ, WAIT as any other access
+    // does and back to VEC (or to FIN, a fault).
     //
     // That is the slow path. A plain load or store that A1 and A2 (below)
     // have already translated and checked arrives in REQ, or, for a load
     // from memory that A2 has already sent to the bus, in SPEC, which
     // retires as its response comes (or has come).
     typedef enum logic [3:0] {
-        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR, M_SPEC
+        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR, M_SPEC, M_VEC
     } mstate_t;
     // The walker: REQ reads a PTE, WAIT waits for it, CHK judges it.
     typedef enum logic [2:0] { WK_IDLE, WK_PMP, WK_REQ, WK_WAIT, WK_CHK } wkstate_t;
@@ -411,17 +428,19 @@ module core
             K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_CSR, K_MULDIV, K_LR, K_SC, K_AMO: return 1'b1;
             K_LOAD:  return !t.fp;
             K_FPU:   return !t.fp_wf;
+            K_VEC:   return t.v_wx;
             default: return 1'b0;
         endcase
     endfunction
     function automatic logic writes_f(decoded_t t);
-        return (t.kind == K_FPU && t.fp_wf) || (t.kind == K_LOAD && t.fp);
+        return (t.kind == K_FPU && t.fp_wf) || (t.kind == K_LOAD && t.fp) || (t.kind == K_VEC && t.v_wf);
     endfunction
     function automatic logic reads_x1(decoded_t t);
         case (t.kind)
             K_ALU, K_JALR, K_BRANCH, K_LOAD, K_STORE, K_LR, K_SC, K_AMO, K_CBO, K_MULDIV: return 1'b1;
             K_CSR:   return !t.csr_imm;
             K_FPU:   return t.fp_xs1;
+            K_VEC:   return t.v_rx1;
             default: return 1'b0;
         endcase
     endfunction
@@ -430,6 +449,7 @@ module core
             K_BRANCH, K_SC, K_AMO, K_MULDIV: return 1'b1;
             K_ALU:   return !t.use_imm;
             K_STORE: return !t.fp;
+            K_VEC:   return t.v_rx2;
             default: return 1'b0;
         endcase
     endfunction
@@ -726,7 +746,7 @@ module core
     stage_t      a1, a2;
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic made_late(decoded_t t);     // the result is MEM's own
-        return t.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR};
+        return t.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR, K_VEC};
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
     wire a1_wx = a1_valid && a1.flt == FLT_NONE && writes_x(a1.d) && a1.d.rd != 5'd0;
@@ -766,7 +786,7 @@ module core
     wire [63:0] frs2v = pick(ff2, a1.result, a2.result, m_result, x_f2);
     wire [63:0] frs3v = pick(ff3, a1.result, a2.result, m_result, x_f3);
 
-    wire x_fp_r1 = xd.kind == K_FPU && !xd.fp_xs1;
+    wire x_fp_r1 = (xd.kind == K_FPU && !xd.fp_xs1) || (xd.kind == K_VEC && xd.v_rf1);
     wire x_fp_r2 = xd.kind == K_FPU || (xd.kind == K_STORE && xd.fp);
     wire x_wait_ops = x_flt == FLT_NONE && (
            (reads_x1(xd) && fx1.late)
@@ -819,25 +839,43 @@ module core
     assign x_redirect_pc = xd.kind == K_BRANCH && !taken ? x_pc_next : x_target;
 
     // M and F/D: started once the operands are in, then EX waits for done.
+    // The vector unit borrows both units from MEM, one element at a time
+    // (v_*): while a vector instruction is in MEM, EX starts nothing, and
+    // the vector unit waits for what EX already started.
     wire x_md  = x_good && xd.kind == K_MULDIV;
     wire x_fpu = x_good && xd.kind == K_FPU;
+    wire vec_mem = m_valid && m_d.kind == K_VEC;
     logic        md_start, md_done, fpu_start, fpu_done;
     logic [63:0] md_result, fpu_result;
     logic [4:0]  fpu_flags;
-    assign md_start  = x_valid && x_md && !x_started && !x_wait_ops && !m_flush;
-    assign fpu_start = x_valid && x_fpu && !x_started && !x_wait_ops && !m_flush;
+    logic        v_md_start, v_md_own, v_fp_start;
+    md_op_t      v_md_op;
+    logic [63:0] v_md_a, v_md_b, v_fp_a, v_fp_b, v_fp_c;
+    fpu_op_t     v_fp_op;
+    logic [1:0]  v_fp_fmt, v_fp_sfmt, v_fp_neg, v_fp_ity;
+    logic [2:0]  v_fp_rm, v_fp_f3;
+    wire x_md_start  = x_valid && x_md && !x_started && !x_wait_ops && !m_flush && !vec_mem;
+    wire x_fpu_start = x_valid && x_fpu && !x_started && !x_wait_ops && !m_flush && !vec_mem;
+    assign md_start  = x_md_start || v_md_start;
+    assign fpu_start = x_fpu_start || v_fp_start;
+    wire units_free  = !(x_valid && x_started && !x_done);
     muldiv u_muldiv (
-        .clk, .rst, .start(md_start), .kill(m_flush), .op(md_op_t'(xd.funct3)), .word(xd.word),
-        .a(rs1v), .b(rs2v), .done(md_done), .result(md_result)
+        .clk, .rst, .start(md_start), .kill(m_flush),
+        .op(v_md_own ? v_md_op : md_op_t'(xd.funct3)), .word(!v_md_own && xd.word),
+        .a(v_md_own ? v_md_a : rs1v), .b(v_md_own ? v_md_b : rs2v), .done(md_done), .result(md_result)
     );
     // The rounding mode: the instruction's, or frm for 7 (dynamic). Whether
     // it is legal is MEM's question.
     wire [2:0] x_rm = xd.funct3 == 3'd7 ? frm : xd.funct3;
     fpu u_fpu (
-        .clk, .rst, .start(fpu_start), .kill(m_flush), .op(xd.fp_op), .fmt(xd.fp_fmt), .sfmt(xd.fp_sfmt),
-        .idx(xd.rs1), .rm(x_rm),
-        .funct3(xd.funct3), .neg(xd.fp_neg), .ity(xd.fp_int),
-        .a(xd.fp_xs1 ? rs1v : frs1v), .b(frs2v), .c(frs3v),
+        .clk, .rst, .start(fpu_start), .kill(m_flush),
+        .op(v_fp_start ? v_fp_op : xd.fp_op), .fmt(v_fp_start ? v_fp_fmt : xd.fp_fmt),
+        .sfmt(v_fp_start ? v_fp_sfmt : xd.fp_sfmt),
+        .idx(xd.rs1), .rm(v_fp_start ? v_fp_rm : x_rm),
+        .funct3(v_fp_start ? v_fp_f3 : xd.funct3), .neg(v_fp_start ? v_fp_neg : xd.fp_neg),
+        .ity(v_fp_start ? v_fp_ity : xd.fp_int),
+        .a(v_fp_start ? v_fp_a : xd.fp_xs1 ? rs1v : frs1v), .b(v_fp_start ? v_fp_b : frs2v),
+        .c(v_fp_start ? v_fp_c : frs3v),
         .done(fpu_done), .result(fpu_result), .flags(fpu_flags)
     );
     wire        x_unit_done = x_started && (x_md ? md_done : fpu_done);
@@ -955,6 +993,7 @@ module core
             K_AUIPC:        x_result = x_pc + xd.imm;
             K_JAL, K_JALR:  x_result = x_pc_next;
             K_MULDIV, K_FPU: x_result = x_unit_res;
+            K_VEC:          x_result = frs1v;      // f[rs1], for the vector unit
             default:        x_result = alu_y;
         endcase
 
@@ -1018,6 +1057,21 @@ module core
     logic        fin_trap;
     logic [63:0] fin_cause, fin_tval, fin_tval2;
     logic        fin_tinst;
+    // V: the vector unit's step (VEC), and the element access it hands
+    // MEM: its width (v_size), and whether a fault there ends the
+    // instruction instead of trapping it (v_cut: fault-only-first).
+    logic        vpu_done, vpu_ill, vpu_wx, vpu_wf, vpu_set_vl, vpu_set_vtype, vpu_new_vill;
+    logic        vpu_sat, vpu_fp_used, vpu_ff, vpu_mreq, vpu_mcut;
+    logic [63:0] vpu_xval, vpu_fval, vpu_maddr, vpu_mwdata;
+    logic [7:0]  vpu_new_vl, vpu_new_vtype;
+    logic [4:0]  vpu_fflags;
+    logic [6:0]  vpu_elem;
+    logic [3:0]  vpu_msize, v_size;
+    logic [6:0]  c_vstart;
+    logic [7:0]  c_vl, c_vtype;
+    logic        c_vill, vs_off;
+    logic [1:0]  c_vxrm;
+    wire         v_cut = vpu_mcut;
 
     assign m_flt_none = m_flt == FLT_NONE;
     logic        m_new;         // the step has had no live cycle in MEM yet
@@ -1061,7 +1115,8 @@ module core
     wire [3:0]  mem_size = is_cbo ? 4'd1 : 4'd1 << m_d.funct3[1:0];   // a load's or store's width
     // What PMP and the walk check as a store: stores, SCs and AMOs (which
     // need W, and W implies R), so an AMO's faults are all store/AMO faults.
-    wire        writes_mem  = m_d.kind == K_STORE || m_d.kind == K_SC || m_d.kind == K_AMO || cbo_zero;
+    wire        v_st        = m_d.kind == K_VEC && m_d.v_st;
+    wire        writes_mem  = m_d.kind == K_STORE || m_d.kind == K_SC || m_d.kind == K_AMO || cbo_zero || v_st;
     wire        store_fault = writes_mem || is_cbo;    // faults are a store's
     wire        is_atomic   = m_d.kind == K_LR || m_d.kind == K_SC || m_d.kind == K_AMO;
     wire        is_mem      = m_d.kind == K_LOAD || m_d.kind == K_STORE || is_atomic || is_cbo;
@@ -1411,7 +1466,7 @@ module core
         if (m_first && m_exc) begin
             retire = 1'b1;
             trap   = 1'b1;
-        end else if (m_first && !is_mem && m_d.kind != K_CSR) begin
+        end else if (m_first && !is_mem && m_d.kind != K_CSR && m_d.kind != K_VEC) begin
             retire = 1'b1;
             case (m_d.kind)
                 K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_MULDIV:
@@ -1433,6 +1488,21 @@ module core
                     rf_wdata = csr_old;
                     csr_we   = csr_writes;
                 end
+                M_VEC:
+                    if (vpu_done) begin
+                        retire = 1'b1;
+                        if (vpu_ill) begin
+                            trap      = 1'b1;
+                            trap_cause = CAUSE_ILLEGAL;
+                            trap_tval = {32'b0, m_insn};
+                            trap_gva  = 1'b0;
+                        end else begin
+                            rf_we     = vpu_wx;
+                            rf_wdata  = vpu_xval;
+                            frf_we    = vpu_wf;
+                            frf_wdata = vpu_fval;
+                        end
+                    end
                 M_FIN: begin
                     retire = 1'b1;
                     if (fin_trap) begin
@@ -1449,8 +1519,9 @@ module core
                 M_WAIT, M_SPEC:
                     // An AMO's load goes on to its store, and a crossing
                     // access's first piece to its second, unless it faulted.
-                    if (ld_rsp && (ld_err || (m_d.kind != K_AMO && (bp || !crossing)
-                                              && !(cbo_zero && cz != 3'd7)))) begin
+                    // (A vector element goes back to VEC, or its fault to FIN.)
+                    if (ld_rsp && m_d.kind != K_VEC
+                        && (ld_err || (m_d.kind != K_AMO && (bp || !crossing) && !(cbo_zero && cz != 3'd7)))) begin
                         retire = 1'b1;
                         if (ld_err) begin
                             trap       = 1'b1;
@@ -1546,6 +1617,45 @@ module core
         end
     end
 
+    // ------------------------------------------------------------------
+    // V: the vector unit, run from MEM
+    // ------------------------------------------------------------------
+    // It starts as the instruction's first cycle in MEM finds no
+    // interrupt or exception to take instead; its element accesses are
+    // pointer-masked here, as EX masks a load's.
+    wire vpu_go = m_first && !irq_take && !m_exc && m_d.kind == K_VEC;
+    logic [63:0] v_va;
+    always_comb
+        if (!pm_d[1])    v_va = vpu_maddr;
+        else if (pm_d[0]) v_va = pm_d_sext ? {{16{vpu_maddr[47]}}, vpu_maddr[47:0]} : {16'b0, vpu_maddr[47:0]};
+        else             v_va = pm_d_sext ? {{7{vpu_maddr[56]}}, vpu_maddr[56:0]} : {7'b0, vpu_maddr[56:0]};
+    wire [3:0] v_end   = {1'b0, v_va[2:0]} + vpu_msize;
+    wire       v_cross = v_va[11:3] == '1 && v_end > 4'd8;
+    wire [3:0] v_len0  = v_cross ? 4'd8 - {1'b0, v_va[2:0]} : vpu_msize;
+    // An element's access ends: done (with a load's bytes), or a fault
+    // that fault-only-first turns into the end of the instruction.
+    wire v_in    = m_valid && m_d.kind == K_VEC;
+    wire v_mdone = v_in && m_state == M_WAIT && dmem_rsp_valid && !dmem_rsp_err && (bp || !crossing);
+    wire v_msoft = v_in && v_cut && ((m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
+                                     || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err));
+    wire rvfi_vst_now = v_mdone && v_st;
+    vpu u_vpu (
+        .clk, .rst, .kill(m_flush), .start(vpu_go), .insn(m_insn), .xs1(m_rs1), .xs2(m_rs2), .fs1(m_result),
+        .vstart(c_vstart), .vl(c_vl), .vill(c_vill), .vtype(c_vtype), .vxrm(c_vxrm), .frm, .fs_off, .vs_off,
+        .done(vpu_done), .ill(vpu_ill), .wx(vpu_wx), .xval(vpu_xval), .wf(vpu_wf), .fval(vpu_fval),
+        .set_vl(vpu_set_vl), .new_vl(vpu_new_vl), .set_vtype(vpu_set_vtype), .new_vill(vpu_new_vill),
+        .new_vtype(vpu_new_vtype), .sat(vpu_sat), .fp_used(vpu_fp_used), .fflags(vpu_fflags),
+        .mreq(vpu_mreq), .maddr(vpu_maddr), .msize(vpu_msize), .mwdata(vpu_mwdata),
+        .mdone(v_mdone), .mrdata(ld_bytes), .msoft(v_msoft), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff),
+        .units_free,
+        .md_start(v_md_start), .md_own(v_md_own), .md_op(v_md_op), .md_a(v_md_a), .md_b(v_md_b),
+        .md_done, .md_result,
+        .fp_start(v_fp_start), .fp_op(v_fp_op), .fp_fmt(v_fp_fmt), .fp_sfmt(v_fp_sfmt), .fp_rm(v_fp_rm),
+        .fp_f3(v_fp_f3), .fp_neg(v_fp_neg), .fp_ity(v_fp_ity), .fp_a(v_fp_a), .fp_b(v_fp_b), .fp_c(v_fp_c),
+        .fp_done(fpu_done), .fp_result(fpu_result), .fp_flags(fpu_flags),
+        .dbg_addr(dbg_v_addr), .dbg_data(dbg_v_data)
+    );
+
     // What younger instructions were fetched or decided under changes:
     // CSRs (privilege, translation, PMP, frm and the rest), MRET and SRET,
     // FENCE.I (the instructions themselves), SFENCE.VMA (their
@@ -1600,6 +1710,13 @@ module core
         .pm_d(pm_d_c), .pm_d_sext(pm_d_sext_c), .pm_h(pm_h_c), .pm_h_sext(pm_h_sext_c),
         .wake, .irq_take, .irq_code,
         .fs_off, .frm, .fp_dirty, .fp_flags,
+        .vs_off, .vstart_o(c_vstart), .vl_o(c_vl), .vill_o(c_vill), .vtype_o(c_vtype), .vxrm_o(c_vxrm),
+        .vec_done(retire && !trap && m_d.kind == K_VEC),
+        .vec_trap(retire && trap && !irq_now && m_d.kind == K_VEC && m_state == M_FIN),
+        .vec_elem(vpu_elem), .vec_vs(!vpu_ff),
+        .vec_set_vl(vpu_set_vl), .vec_vl(vpu_new_vl), .vec_set_vtype(vpu_set_vtype),
+        .vec_vill(vpu_new_vill), .vec_vtype(vpu_new_vtype), .vec_sat(vpu_sat),
+        .vec_fp(vpu_fp_used), .vec_flags(vpu_fflags), .vec_fwrite(vpu_wf),
         .i_addr(i_pa), .i_ok(pmp_i_ok), .ip_page(i_pa[63:12]), .ip_ok(pmp_ip_ok), .ip_part(pmp_ip_part),
         .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_exec(chk_exec), .d_check_priv(chk_priv),
         .d_ok(pmp_d_ok),
@@ -1626,7 +1743,7 @@ module core
     // A1's load may go once A2 has none of its own to send, when nothing
     // older that writes memory is in A2 (MEM's is covered by sp_order).
     wire a2_wants = a2_spec_ok && !a2_sp && !a2_sd_valid;
-    wire a2_writes = a2_valid && a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO};
+    wire a2_writes = a2_valid && (a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO} || (a2.d.kind == K_VEC && a2.d.v_st));
     wire a1_new   = a1_spec_ok && !a1_sp && !a1_sd_valid && !a2_wants && !a2_writes && !sp_hold
                  && sp_order && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     wire sp_req   = sp_hold || sp_new || a1_new;
@@ -1641,7 +1758,7 @@ module core
     assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && m_req_st
                          && (m_state == M_AMO_ST
                              || (m_state == M_REQ
-                                 && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero)));
+                                 && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero || v_st)));
     assign dmem_req_wdata = cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
     wire d_acc  = dmem_req_valid && dmem_req_ready;
     wire sp_acc = sp_req && dmem_req_ready;
@@ -1662,7 +1779,14 @@ module core
     // State
     // ------------------------------------------------------------------
     always_ff @(posedge clk) begin
-        rvfi_valid <= 1'b0;
+        rvfi_valid     <= 1'b0;
+        rvfi_vst_valid <= 1'b0;
+        if (rvfi_vst_now) begin
+            rvfi_vst_valid <= 1'b1;
+            rvfi_vst_addr  <= mem_raw;
+            rvfi_vst_size  <= v_size;
+            rvfi_vst_wdata <= mem_wdata;
+        end
         if (rst) begin
             fpc          <= {boot_addr[63:2], 2'b00};
             ft_valid     <= 1'b0;
@@ -1815,7 +1939,7 @@ module core
                 x_started <= 1'b0;
                 x_done    <= 1'b0;
             end else begin
-                if (md_start || fpu_start) x_started <= 1'b1;
+                if (x_md_start || x_fpu_start) x_started <= 1'b1;
                 if (x_unit_done) x_done <= 1'b1;
             end
             if (!x_valid || x_go) begin
@@ -1984,6 +2108,24 @@ module core
                     end else if (m_first && !irq_take && !m_exc && m_d.kind == K_CSR) begin
                         csr_old <= csr_rdata;
                         m_state <= M_CSR;
+                    end else if (vpu_go) begin
+                        m_state <= M_VEC;
+                    end
+                    // An element access: worked out as A1 works out a
+                    // load's or store's, and on through XL.
+                    M_VEC: if (vpu_mreq) begin
+                        mem_va    <= v_va;
+                        mem_raw   <= vpu_maddr;
+                        mem_wdata <= vpu_mwdata;
+                        v_size    <= vpu_msize;
+                        crossing  <= v_cross;
+                        len0      <= v_len0;
+                        len1      <= vpu_msize - v_len0;
+                        va1       <= {v_va[63:12] + 52'd1, 12'b0};
+                        len0_mask <= ~({64{1'b1}} << {v_len0, 3'b000});
+                        piece     <= 1'b0;
+                        bp        <= 1'b0;
+                        m_state   <= M_XL;
                     end
                     M_XL: if (in_xl && !dchk_walk) begin
                         if (piece) dpage1 <= dtlb_ppn;
@@ -1998,6 +2140,8 @@ module core
                         if (piece) dpage1 <= leaf_page;
                         else       dpage0 <= leaf_page;
                         m_state <= M_CHK;
+                    end else if (wk_fault && v_cut) begin
+                        m_state   <= M_VEC;
                     end else if (wk_fault) begin
                         fin_trap  <= 1'b1;
                         fin_cause <= wk_fault_page  ? (store_fault ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE)
@@ -2009,7 +2153,9 @@ module core
                         m_state   <= M_FIN;
                     end
                     M_CHK: if (in_chk) begin
-                        if (chk_fin) begin
+                        if (chk_fin && v_cut) begin
+                            m_state   <= M_VEC;
+                        end else if (chk_fin) begin
                             fin_trap  <= chk_trap;
                             fin_cause <= chk_cause;
                             fin_tval  <= chk_tval;
@@ -2025,13 +2171,22 @@ module core
                     end
                     M_REQ: if (m_req && dmem_req_ready) m_state <= M_WAIT;
                     M_WAIT: if (dmem_rsp_valid) begin
-                        if (!bp && crossing) begin
+                        if (m_d.kind == K_VEC && dmem_rsp_err) begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= v_st ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                            fin_tval  <= bp ? va1 : mem_va;
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= v_cut ? M_VEC : M_FIN;
+                        end else if (!bp && crossing) begin
                             lo_bytes <= dmem_rsp_rdata;
                             bp       <= 1'b1;
                             m_state  <= M_REQ;
                         end else if (cbo_zero && cz != 3'd7) begin
                             cz      <= cz + 3'd1;
                             m_state <= M_REQ;
+                        end else if (m_d.kind == K_VEC) begin
+                            m_state <= M_VEC;
                         end else begin    // an AMO's load
                             amo_old   <= load_value;
                             amo_raw   <= dmem_rsp_rdata & size_mask;

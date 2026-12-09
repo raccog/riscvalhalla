@@ -1,11 +1,15 @@
 // The device tree for booting on the RTL core (rtl/tb/tb.cpp --boot): the
-// platform's own (riscvalhalla.dts), less what the core does not have yet
-// -- V and its Zv* extensions. Keep the two in step.
+// platform's own (riscvalhalla.dts), whose extensions the core now has
+// every one of, V and H included. The devices differ: the RTL SoC has the
+// SiFive SPI controller with a microSD slot (spi0, and the sysclk it
+// divides) where the interpreter's platform has a VirtIO block slot.
+// Keep the two in step otherwise.
 //
 //   make obj_dir/riscvalhalla-rtl.dtb
 //
 // The rest is riscvalhalla.dts's: the device tree of the platform
-// tools/machine.cpp boots (src/platform.h), laid out like QEMU's virt board. It describes what the hart and platform
+// tools/machine.cpp boots (src/platform.h),
+// laid out like QEMU's virt board. It describes what the hart and platform
 // actually implement and nothing more: firmware and kernels act on what is
 // claimed here, and a claim the hardware cannot back fails far from its
 // cause. Keep it in step with src/platform.h and with the extension list in
@@ -72,17 +76,21 @@
             // listed too, since the binding defines them; Supm is not, as the
             // binding says a tree for S- or M-mode software must leave it out
             // (Ssnpm says it already).
-            riscv,isa = "rv64imafdcbh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
+            riscv,isa = "rv64imafdcbvh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_zvbb_zve32f_zve32x_zve64d_zve64f_zve64x_zvfhmin_zvkb_zvkt_zvl128b_zvl32b_zvl64b_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "b",
-                "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse", "zicntr",
-                "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
-                "zimop", "zmmul", "za64rs", "zaamo", "zalrsc", "zawrs", "zfa",
-                "zfhmin", "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt", "h",
-                "sha", "shcounterenw", "shgatpa", "shtvala", "shvsatpa", "shvstvala",
-                "shvstvecd", "smstateen", "ssccptr", "sscofpmf", "sscounterenw", "ssnpm",
-                "ssstateen", "sstc", "sstvala", "sstvecd", "ssu64xl", "svade",
-                "svinval", "svnapot", "svpbmt";
+                "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif",
+                "zicclsm", "ziccrse", "zicntr", "zicond",
+                "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
+                "zimop", "zmmul",
+                "za64rs", "zaamo", "zalrsc", "zawrs", "zfa", "zfhmin",
+                "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
+                "v", "zvbb", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x",
+                "zvfhmin", "zvkb", "zvkt", "zvl128b", "zvl32b", "zvl64b", "h",
+                "sha", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
+                "shvstvala", "shvstvecd", "smstateen", "ssccptr", "sscofpmf",
+                "sscounterenw", "ssnpm", "ssstateen", "sstc", "sstvala",
+                "sstvecd", "ssu64xl", "svade", "svinval", "svnapot", "svpbmt";
 
             cpu0_intc: interrupt-controller {
                 #address-cells = <0>;
