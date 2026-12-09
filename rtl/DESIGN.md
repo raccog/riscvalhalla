@@ -431,6 +431,15 @@ restart**, and **hardware I$ store-snoop coherence**:
   doubleword first (wrapped across the 4-beat 32-byte line) and answer
   `i_rsp_valid`/`d_rsp_valid` on beat 0 while the remaining three beats finish
   filling in the background.
+- **Fitting the FPGA**: every small array (L0 data and tags, LRU bits) has
+  one write port in an `always_ff` of its own with no reset, and the I$ valid
+  bits live in the I$ tag block RAM beside each tag (as D$'s do), cleared by
+  the snoop through port B. Written from several branches of the control
+  block instead, Vivado built them from flip-flops and multiplexers (Synth
+  8-4767): 38k LUTs for the cache alone, so the board's design needed 76k of
+  the A100T's 63.4k. Now the cache is about 1.9k LUTs. A snoop that clears
+  an I$ tag holds I$ lookups for that cycle, since port A must not read the
+  RAM port B writes; only stores into cached code pay it.
 - **Impact**: On the first 10M cycles of Linux boot on the `system` model,
   CPI drops from 1.74 → 1.42 at `--mem-latency 1` and from 2.48 → 1.43 at
   `--mem-latency 15` (a 1.74× speedup, with store CPI dropping from 8.52 →

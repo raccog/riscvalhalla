@@ -1506,10 +1506,12 @@ finished on this design): `make fpga-nexys` stages every source,
 in `obj_dir/fpga/nexys_a7`, and on a machine with Vivado `vivado -mode
 batch -source build.tcl` there writes `nexys_a7.bit` (and `.bin` for the
 flash) and the utilization and timing reports. On the seven-stage core
-(main after 95a5bbb) with Vivado 2026.1 every constraint is met, but only
-just: WNS +0.011 ns on the core's 48 MHz clock (`clk_unbuf`), +1.2 ns on
-LiteDRAM's, WHS +0.024 ns; about 38.2k LUTs (60%), 18.7k flip-flops, 19
-RAMB36, 9 RAMB18 and 25 DSP48s. A failing run still writes the bitstream, so
+with the split cache (main after its fit fix) and Vivado 2026.1 every
+constraint is met: WNS +0.704 ns on the core's 48 MHz clock (`clk_unbuf`),
+WHS +0.024 ns; about 39.5k LUTs (62%), 18.8k flip-flops, 27 RAMB36, 12
+RAMB18 and 25 DSP48s. Vivado's Synth 8-4767 ("Trying to implement RAM ...
+in registers") on a large array means it became flip-flops and multiplexers:
+the split cache's first version needed 76k LUTs that way and did not fit. A failing run still writes the bitstream, so
 check `timing.rpt` ("All user specified timing constraints are met") rather
 than the `.bit`. Linux boots on the board to the shell (OpenSBI 1.5.1's
 fw_jump and the kernel from `linux/build.sh`, through `tools/fpga-load.py`).

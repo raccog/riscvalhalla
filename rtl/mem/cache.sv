@@ -89,16 +89,19 @@ module cache #(
     // =========================================================================
     logic [63:0]     i_data0 [WORDS];
     logic [63:0]     i_data1 [WORDS];
-    logic [TW-1:0]   i_tag0  [SETS];
-    logic [TW-1:0]   i_tag1  [SETS];
-    logic [SETS-1:0] i_val0, i_val1;
+    (* ram_style = "block" *) logic [TW:0] i_tag0 [SETS];    // {valid, tag}, as D$'s
+    (* ram_style = "block" *) logic [TW:0] i_tag1 [SETS];
     (* ram_style = "distributed" *) logic i_lru [SETS];
 
-    initial for (int i = 0; i < SETS; i++) i_lru[i] = 1'b0;
+    initial for (int i = 0; i < SETS; i++) begin
+        i_tag0[i] = '0;
+        i_tag1[i] = '0;
+        i_lru[i]  = 1'b0;
+    end
 
     logic [63:0]     i_data0_q, i_data1_q;
-    logic [TW-1:0]   i_tag0_q,  i_tag1_q;
-    logic [TW-1:0]   sn_tag0_q, sn_tag1_q;
+    logic [TW:0]     i_tag0_q,  i_tag1_q;
+    logic [TW:0]     sn_tag0_q, sn_tag1_q;
 
     (* ram_style = "distributed" *) logic [63:0]     i_l0_data [1 << L0W];
     (* ram_style = "distributed" *) logic [L0TW-1:0] i_l0_tag  [1 << L0W];
@@ -146,13 +149,17 @@ module cache #(
     // =========================================================================
     // Both ready signals come strictly from flip-flops (no combinational loop
     // from request addresses or m_req_ready).
-    wire i_busy = i_miss_valid || (i_s1_valid && i_s1_stale);
+    // sn_inval: a store's snoop clears an I$ tag through port B this cycle;
+    // port A neither takes nor replays then, so no lookup reads the block
+    // RAM while it writes (only stores to code hit, so this costs nothing).
+    logic sn_inval;
+    wire i_busy = i_miss_valid || (i_s1_valid && i_s1_stale) || sn_inval;
     wire d_busy = d_s1_valid || d_miss_valid;
     assign i_req_ready = !i_busy;
     assign d_req_ready = !d_busy;
 
     wire i_take   = i_req_valid && i_req_ready;
-    wire i_replay = i_s1_valid && i_s1_stale && !i_miss_valid;
+    wire i_replay = i_s1_valid && i_s1_stale && !i_miss_valid && !sn_inval;
     wire d_take   = d_req_valid && d_req_ready;
 
     // Store snoop state: active from the cycle after a store is taken until its
@@ -161,8 +168,9 @@ module cache #(
     wire sn_eval     = d_st_pend && !d_st_sn_need;
     wire [IW-1:0] d_s1_set = d_s1_addr[IW+OW-1:OW];
     wire [TW-1:0] d_s1_tag = d_s1_addr[AW-1:IW+OW];
-    wire sn_hit0     = i_val0[d_s1_set] && (sn_tag0_q == d_s1_tag);
-    wire sn_hit1     = i_val1[d_s1_set] && (sn_tag1_q == d_s1_tag);
+    wire sn_hit0     = sn_tag0_q[TW] && (sn_tag0_q[TW-1:0] == d_s1_tag);
+    wire sn_hit1     = sn_tag1_q[TW] && (sn_tag1_q[TW-1:0] == d_s1_tag);
+    assign sn_inval  = sn_eval && (sn_hit0 || sn_hit1);
 
     // L0 I$ async read (1-cycle hit when I$ pipeline is empty and no concurrent
     // store targets the same L0 slot).
@@ -180,8 +188,8 @@ module cache #(
     wire [TW-1:0] i_s1_tag = i_s1_addr[AW-1:IW+OW];
     wire i_sn_match_s1 = d_st_pend && (i_s1_addr[AW-1:OW] == d_s1_addr[AW-1:OW]);
     wire i_sn_match_rq = d_st_pend && (i_req_addr[AW-1:OW] == d_s1_addr[AW-1:OW]);
-    wire i_hit0 = i_val0[i_s1_set] && (i_tag0_q == i_s1_tag);
-    wire i_hit1 = i_val1[i_s1_set] && (i_tag1_q == i_s1_tag);
+    wire i_hit0 = i_tag0_q[TW] && (i_tag0_q[TW-1:0] == i_s1_tag);
+    wire i_hit1 = i_tag1_q[TW] && (i_tag1_q[TW-1:0] == i_s1_tag);
     wire i_hit  = (i_hit0 || i_hit1) && !i_s1_fmiss && !i_sn_match_s1;
     wire [63:0] i_hit_data = i_hit0 ? i_data0_q : i_data1_q;
 
@@ -260,11 +268,21 @@ module cache #(
     // True dual-port Port B on I$ tags: writes on final fill beat, otherwise
     // reads for D-store snoops (a store waits for M_IDLE before snooping if
     // it arrived during M_IFILL, so reads and writes never conflict).
+    // A snoop that hits clears the line's tag (its valid bit) through the
+    // same port. One address and one value per port, so that Vivado keeps
+    // the tags in block RAM.
+    wire          ib0_we   = (i_tag_we && !i_miss_way) || (sn_eval && sn_hit0);
+    wire          ib1_we   = (i_tag_we &&  i_miss_way) || (sn_eval && sn_hit1);
+    wire [IW-1:0] ib0_addr = i_tag_we && !i_miss_way ? i_wr_set : ib0_we ? d_s1_set : sn_rd_set;
+    wire [IW-1:0] ib1_addr = i_tag_we &&  i_miss_way ? i_wr_set : ib1_we ? d_s1_set : sn_rd_set;
+    wire [TW:0]   ib_wdata = i_tag_we ? {1'b1, i_miss_addr[AW-1:IW+OW]} : '0;
     always_ff @(posedge clk) begin
-        if (i_tag_we && !i_miss_way) i_tag0[i_wr_set] <= i_miss_addr[AW-1:IW+OW];
-        else                         sn_tag0_q        <= i_tag0[sn_rd_set];
-        if (i_tag_we &&  i_miss_way) i_tag1[i_wr_set] <= i_miss_addr[AW-1:IW+OW];
-        else                         sn_tag1_q        <= i_tag1[sn_rd_set];
+        if (ib0_we) i_tag0[ib0_addr] <= ib_wdata;
+        else        sn_tag0_q        <= i_tag0[ib0_addr];
+    end
+    always_ff @(posedge clk) begin
+        if (ib1_we) i_tag1[ib1_addr] <= ib_wdata;
+        else        sn_tag1_q        <= i_tag1[ib1_addr];
     end
 
     wire [IW+1:0] d_rd_word = d_req_addr[IW+OW-1:3];
@@ -296,7 +314,80 @@ module cache #(
     end
 
     // =========================================================================
-    // Control, valid/LRU arrays, L0 writes, and registered responses
+    // L0 and LRU arrays: one write port each, in blocks of their own
+    // =========================================================================
+    // Each array is written from one place with no reset, so that Vivado
+    // builds it as distributed RAM. Written from several branches of the
+    // control block (with its reset), it was built from flip-flops and
+    // multiplexers instead: some 37k LUTs, more than the FPGA has. The
+    // writers of each are never active in one cycle: an evaluation in
+    // stage 1 and a fill exclude each other (a fill runs only while its
+    // cache's miss is outstanding, which keeps stage 1 empty), and a load
+    // and a store in stage 1 are one or the other. The valid bits stay in
+    // flip-flops, cleared on reset.
+    logic            i_l0_we;
+    logic [L0W-1:0]  i_l0_widx;
+    logic [63:0]     i_l0_wdata;
+    logic [L0TW-1:0] i_l0_wtag;
+    always_comb begin
+        i_l0_we    = 1'b0;
+        i_l0_widx  = i_s1_addr[L0W+2:3];
+        i_l0_wdata = i_hit_data;
+        i_l0_wtag  = i_s1_addr[AW-1:L0W+3];
+        if (i_eval && i_hit) i_l0_we = 1'b1;
+        if (i_fill_wr) begin
+            i_l0_we    = 1'b1;
+            i_l0_widx  = {i_miss_addr[L0W+2:OW], ifill_rsp_w};
+            i_l0_wdata = m_rsp_rdata;
+            i_l0_wtag  = i_miss_addr[AW-1:L0W+3];
+        end
+    end
+    always_ff @(posedge clk)
+        if (i_l0_we) begin
+            i_l0_data[i_l0_widx] <= i_l0_wdata;
+            i_l0_tag[i_l0_widx]  <= i_l0_wtag;
+        end
+
+    logic            d_l0_we;
+    logic [L0W-1:0]  d_l0_widx;
+    logic [63:0]     d_l0_wdata;
+    logic [L0TW-1:0] d_l0_wtag;
+    always_comb begin
+        d_l0_we    = 1'b0;
+        d_l0_widx  = d_s1_addr[L0W+2:3];
+        d_l0_wdata = d_l0_merged;
+        d_l0_wtag  = d_s1_addr[AW-1:L0W+3];
+        if (d_load_eval && d_hit) begin
+            d_l0_we    = 1'b1;
+            d_l0_wdata = d_hit_data;
+        end
+        if (d_st_cache && (d_l0_hit_s1 || d_s1_be == 8'hff)) d_l0_we = 1'b1;
+        if (d_fill_wr) begin
+            d_l0_we    = 1'b1;
+            d_l0_widx  = {d_miss_addr[L0W+2:OW], dfill_rsp_w};
+            d_l0_wdata = m_rsp_rdata;
+            d_l0_wtag  = d_miss_addr[AW-1:L0W+3];
+        end
+    end
+    always_ff @(posedge clk)
+        if (d_l0_we) begin
+            d_l0_data[d_l0_widx] <= d_l0_wdata;
+            d_l0_tag[d_l0_widx]  <= d_l0_wtag;
+        end
+
+    // LRU: the way to replace next in a set, the one not used last.
+    wire          i_lru_we   = (i_eval && i_hit) || (i_fill_wr && fill_rsp == 3'd3);
+    wire [IW-1:0] i_lru_widx = i_fill_wr ? i_wr_set : i_s1_set;
+    wire          i_lru_wval = i_fill_wr ? !i_miss_way : i_hit0;
+    always_ff @(posedge clk) if (!rst && i_lru_we) i_lru[i_lru_widx] <= i_lru_wval;
+    wire          d_lru_we   = (d_load_eval && d_hit) || (d_st_cache && d_hit)
+                            || (d_fill_wr && fill_rsp == 3'd3);
+    wire [IW-1:0] d_lru_widx = d_fill_wr ? d_wr_set : d_s1_set;
+    wire          d_lru_wval = d_fill_wr ? !d_miss_way : d_hit0;
+    always_ff @(posedge clk) if (!rst && d_lru_we) d_lru[d_lru_widx] <= d_lru_wval;
+
+    // =========================================================================
+    // Control, valid bits, and registered responses
     // =========================================================================
     always_ff @(posedge clk) begin
         i_rsp_valid <= 1'b0;
@@ -307,8 +398,6 @@ module cache #(
             wr_inflight      <= '0;
             fill_req         <= '0;
             fill_rsp         <= '0;
-            i_val0           <= '0;
-            i_val1           <= '0;
             i_l0_val         <= '0;
             i_s1_valid       <= 1'b0;
             i_s1_stale       <= 1'b0;
@@ -336,15 +425,12 @@ module cache #(
                 if (i_hit) begin
                     i_rsp_valid <= 1'b1;
                     i_rsp_rdata <= i_s1_addr[2] ? i_hit_data[63:32] : i_hit_data[31:0];
-                    i_lru[i_s1_set] <= i_hit0;
-                    i_l0_data[i_s1_addr[L0W+2:3]] <= i_hit_data;
-                    i_l0_tag[i_s1_addr[L0W+2:3]]  <= i_s1_addr[AW-1:L0W+3];
                     i_l0_val[i_s1_addr[L0W+2:3]]  <= 1'b1;
                 end else begin
                     i_miss_valid <= 1'b1;
                     i_miss_addr  <= i_s1_addr;
-                    i_miss_way   <= !i_val0[i_s1_set] ? 1'b0 :
-                                    !i_val1[i_s1_set] ? 1'b1 : i_lru[i_s1_set];
+                    i_miss_way   <= !i_tag0_q[TW] ? 1'b0 :
+                                    !i_tag1_q[TW] ? 1'b1 : i_lru[i_s1_set];
                 end
                 i_s1_valid <= 1'b0;
             end
@@ -366,9 +452,6 @@ module cache #(
                 if (d_hit) begin
                     d_rsp_valid <= 1'b1;
                     d_rsp_rdata <= align(d_hit_data, d_s1_lane, d_s1_size);
-                    d_lru[d_s1_set] <= d_hit0;
-                    d_l0_data[d_s1_addr[L0W+2:3]] <= d_hit_data;
-                    d_l0_tag[d_s1_addr[L0W+2:3]]  <= d_s1_addr[AW-1:L0W+3];
                     d_l0_val[d_s1_addr[L0W+2:3]]  <= 1'b1;
                 end else begin
                     d_miss_valid <= 1'b1;
@@ -382,12 +465,8 @@ module cache #(
 
             if (d_st_cache) begin
                 d_st_dcache_done <= 1'b1;
-                if (d_hit) d_lru[d_s1_set] <= d_hit0;
-                if (d_l0_hit_s1 || d_s1_be == 8'hff) begin
-                    d_l0_data[d_s1_addr[L0W+2:3]] <= d_l0_merged;
-                    d_l0_tag[d_s1_addr[L0W+2:3]]  <= d_s1_addr[AW-1:L0W+3];
+                if (d_l0_hit_s1 || d_s1_be == 8'hff)
                     d_l0_val[d_s1_addr[L0W+2:3]]  <= 1'b1;
-                end
             end
 
             // Deferred I$ snoop read if store arrived during M_IFILL.
@@ -398,8 +477,6 @@ module cache #(
             // L0 I$ refill to the same slot).
             if (sn_eval) begin
                 d_st_sn_done <= 1'b1;
-                if (sn_hit0) i_val0[d_s1_set] <= 1'b0;
-                if (sn_hit1) i_val1[d_s1_set] <= 1'b0;
                 i_l0_val[d_s1_addr[L0W+2:3]] <= 1'b0;
             end
 
@@ -443,17 +520,12 @@ module cache #(
                     if (m_req_valid && m_req_ready) fill_req <= fill_req + 3'd1;
                     if (m_rsp_valid) begin
                         fill_rsp <= fill_rsp + 3'd1;
-                        i_l0_data[{i_miss_addr[L0W+2:OW], ifill_rsp_w}] <= m_rsp_rdata;
-                        i_l0_tag[{i_miss_addr[L0W+2:OW], ifill_rsp_w}]  <= i_miss_addr[AW-1:L0W+3];
                         i_l0_val[{i_miss_addr[L0W+2:OW], ifill_rsp_w}]  <= 1'b1;
                         if (fill_rsp == 3'd0) begin
                             i_rsp_valid <= 1'b1;
                             i_rsp_rdata <= i_miss_addr[2] ? m_rsp_rdata[63:32] : m_rsp_rdata[31:0];
                         end
                         if (fill_rsp == 3'd3) begin
-                            if (!i_miss_way) i_val0[i_wr_set] <= 1'b1;
-                            else             i_val1[i_wr_set] <= 1'b1;
-                            i_lru[i_wr_set] <= !i_miss_way;
                             i_miss_valid    <= 1'b0;
                             m_state         <= M_IDLE;
                         end
@@ -463,15 +535,12 @@ module cache #(
                     if (m_req_valid && m_req_ready) fill_req <= fill_req + 3'd1;
                     if (m_rsp_valid) begin
                         fill_rsp <= fill_rsp + 3'd1;
-                        d_l0_data[{d_miss_addr[L0W+2:OW], dfill_rsp_w}] <= m_rsp_rdata;
-                        d_l0_tag[{d_miss_addr[L0W+2:OW], dfill_rsp_w}]  <= d_miss_addr[AW-1:L0W+3];
                         d_l0_val[{d_miss_addr[L0W+2:OW], dfill_rsp_w}]  <= 1'b1;
                         if (fill_rsp == 3'd0) begin
                             d_rsp_valid <= 1'b1;
                             d_rsp_rdata <= align(m_rsp_rdata, d_miss_addr[2:0], d_miss_size);
                         end
                         if (fill_rsp == 3'd3) begin
-                            d_lru[d_wr_set] <= !d_miss_way;
                             d_miss_valid    <= 1'b0;
                             m_state         <= M_IDLE;
                         end
