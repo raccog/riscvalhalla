@@ -139,7 +139,7 @@ constexpr u64 TOHOST_RETIRE_WINDOW = 1000;
 struct Options {
     u64 maxCycles = 2000000;
     bool cosim = false;
-    std::string cosimIsa = "rv64imafdcbv_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm";
+    std::string cosimIsa = "rv64imafdcbvh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm";
     std::string cosimPriv = "MSU";
     std::string cosimLog;
     std::string commitLog;
@@ -341,6 +341,10 @@ struct RtlState : ArchState {
             mode = (*mstatus >> 11) & 3;
             v = mode != 3 && ((*mstatus >> 39) & 1);
         }
+        return readMemoryIn(vaddr, static_cast<unsigned>(mode), v, out, len, paddr);
+    }
+
+    bool readMemoryIn(u64 vaddr, unsigned mode, bool v, u8 *out, u64 len, u64 &paddr) override {
         auto ram = [&](u64 at, u64 &pte) {
             if (!memory.inRam(at, 8)) return false;
             pte = memory.read(at, 8, Access::Load);

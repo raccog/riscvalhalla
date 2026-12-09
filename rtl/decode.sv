@@ -242,9 +242,10 @@ module decode
                             d.kind = K_STORE;
                             d.imm  = imm_s;
                         end
-                    end else if (funct3 == 3'b000 || funct3[2]) begin
+                    end else if (funct3 == 3'b000 || (funct3[2] && funct3 != 3'b100)) begin
                         // V's loads and stores (widths 8, 16, 32, 64): the
-                        // base in x[rs1], a stride in x[rs2].
+                        // base in x[rs1], a stride in x[rs2]. 100 is Q's
+                        // FLQ/FSQ, which this hart lacks: illegal.
                         d.legal = 1'b1;
                         d.kind  = K_VEC;
                         d.v_rx1 = 1'b1;

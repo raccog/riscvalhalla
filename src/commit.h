@@ -119,6 +119,14 @@ struct ArchState {
     // side effects; false where that is not RAM. Returns the physical
     // address in `paddr`.
     virtual bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) = 0;
+    // The same, translated as `mode` (and V) would, whatever the current
+    // mode: what a step that has since trapped addressed. A hart that cannot
+    // say reads as its current mode.
+    virtual bool readMemoryIn(u64 vaddr, unsigned mode, bool v, u8 *out, u64 len, u64 &paddr) {
+        (void)mode;
+        (void)v;
+        return readMemory(vaddr, out, len, paddr);
+    }
 };
 
 struct HartState : ArchState {

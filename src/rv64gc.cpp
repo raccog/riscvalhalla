@@ -637,11 +637,11 @@ Csrs::Csrs() {
     implement({0, HENVCFG_WRITABLE, HENVCFG_WRITABLE, HENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
     // hstateen0 holds SE and ENVCFG, opening sstateen0 and senvcfg to
-    // VS-mode; mstateenN masks it (read() and write()). hstateen1-3 have
-    // nothing to hold, as mstateen1-3 do not.
+    // VS-mode; mstateenN masks it (read() and write()). hstateen1-3 hold
+    // SE alone, which Smstateen makes always writable, opening sstateen1-3.
     implement({0, MSTATEEN0_WRITABLE, ~0ull, HSTATEEN0});
     for (unsigned addr = HSTATEEN0 + 1; addr <= HSTATEEN3; ++addr)
-        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+        implement({0, STATEEN_SE, ~0ull, static_cast<u16>(addr)});
     implement({0, ~0ull, ~0ull, HTVAL});
     implement({0, ~0ull, ~0ull, HTINST});
     implement({0, ~0ull, ~0ull, HGATP, std::nullopt, std::nullopt, legalizeHgatp});
@@ -713,8 +713,10 @@ Csrs::Csrs() {
     // Smstateen. Reset clears every writable bit, so until M-mode opts in,
     // senvcfg and sstateen0 trap below M.
     implement({0, MSTATEEN0_WRITABLE, ~0ull, MSTATEEN0});
+    // mstateen1-3 hold SE (bit 63), gating sstateen1-3 and hstateen1-3: with
+    // H it may not be read-only zero.
     for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr)
-        implement({0, 0, ~0ull, static_cast<u16>(addr)});
+        implement({0, STATEEN_SE, ~0ull, static_cast<u16>(addr)});
     // Machine Memory Protection: 16 entries, so pmpcfg0 and pmpcfg2 and
     // pmpaddr0-15; the CSRs of entries 16-63 do not exist, as in sail with
     // pmp.count 16. Reset clears every entry's A and L (the spec's one
@@ -823,11 +825,12 @@ unsigned Csrs::checkAccess(unsigned addr, bool write) const {
     const unsigned need = (addr >> 8) & 0b11;
     const unsigned have = privilege == PRIV_M ? 3 : privilege == PRIV_S ? (virt ? 1 : 2) : 0;
     if (have < need) {
-        // From VS or VU, an access HS-mode could make (TVM aside) is the
+        // From VS or VU, an access HS-mode could make (TVM aside, as the
+        // H spec says: it is HS-mode's alone) is the
         // hypervisor's to emulate or refuse: a virtual-instruction
         // exception. One HS-mode could not make either is illegal.
         if (virt && need <= 2) {
-            checkGates(addr, PRIV_S, false);
+            checkGates(addr, PRIV_S, false, false);
             virtualCsr();
         }
         illegalCsr();
@@ -835,16 +838,16 @@ unsigned Csrs::checkAccess(unsigned addr, bool write) const {
     return checkGates(addr, privilege, virt);
 }
 
-unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v) const {
+unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v, bool tvm) const {
     const auto stateen = [&](unsigned index) { return regs[MSTATEEN0 + index]; };
     switch (addr) {
     case SATP:
         // TVM traps HS-mode's satp, and VTVM VS-mode's (which is vsatp).
-        if (v ? (regs[HSTATUS] & HSTATUS_VTVM) != 0 : (priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)))
+        if (v ? (regs[HSTATUS] & HSTATUS_VTVM) != 0 : (tvm && priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)))
             v ? virtualCsr() : illegalCsr();
         break;
     case HGATP:
-        if (!v && priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)) illegalCsr();
+        if (tvm && !v && priv == PRIV_S && (regs[MSTATUS] & MSTATUS_TVM)) illegalCsr();
         break;
     case STIMECMP:
     case VSTIMECMP:

@@ -88,7 +88,9 @@ module csr
     input  logic        irq_sei,
     input  logic        sample,
     input  logic        step,       // a step ends at this edge (retired or trapped)
+    input  logic        sleeping,   // a WFI waits: no step is under way
     output logic [63:0] mip_out,    // the sampled lines, in mip's bit positions
+    output logic        seip_sw,    // mip.SEIP's software-writable bit alone
 
     output logic [1:0]  priv,
     output logic        virt,       // H's V: priv S is VS-mode, U VU-mode
@@ -218,6 +220,7 @@ module csr
     logic        menvcfg_cbcfe, menvcfg_cbze, senvcfg_cbcfe, senvcfg_cbze;
     logic [63:0] stimecmp;
     logic        mstateen0_se, mstateen0_envcfg;
+    logic [3:1]  mstateen_se;           // SE (bit 63) of mstateen1-3: with H, writable
     logic [63:0] tdata2;
     logic [4:0]  fflags;                // NV DZ OF UF NX
     // V's state. vl and vtype only a vset writes (vtype: vma, vta, vsew,
@@ -243,6 +246,7 @@ module csr
     logic        henvcfg_fiom, henvcfg_cbcfe, henvcfg_cbze, henvcfg_pbmte_q, henvcfg_stce_q;
     logic [1:0]  henvcfg_cbie, henvcfg_pmm;
     logic        hstateen0_se, hstateen0_envcfg;
+    logic [3:1]  hstateen_se;           // ... and of hstateen1-3
     // The VS CSRs. vsstatus: SIE, SPIE, SPP, FS, VS, SUM, MXR; UXL reads 2.
     logic        vs_sie, vs_spie, vs_spp, vs_sum, vs_mxr;
     logic [1:0]  vs_fs, vs_vs;
@@ -380,6 +384,7 @@ module csr
 
     // Sstc: with menvcfg.STCE, STIP is the comparison of time against
     // stimecmp (and software cannot write it); without, it is mip's own bit.
+    assign      seip_sw  = seip;
     wire        stip_cmp = mtime >= stimecmp;
     wire        stip_eff = menvcfg_stce ? stip_cmp : stip;
     // henvcfg's PBMTE and STCE read zero while menvcfg's are clear.
@@ -395,6 +400,12 @@ module csr
         return {lc, 1'b0, l[3], vse, l[2] | se, 1'b0, l[1], vst, st, 1'b0, l[0], vss, ss, 1'b0};
     endfunction
     wire        vstip_eff = hvip_vstip || (henvcfg_stce && vstip_cmp);
+    // The debug port (lockstep's view after each step) compares at once:
+    // the pipelined compare lags a write to vstimecmp or htimedelta by two
+    // cycles, which no instruction sees (CSR writes flush) but the
+    // testbench, reading straight after the write's step, would.
+    wire [63:0] gtime_dbg = mtime + htimedelta;
+    wire        vstip_dbg = hvip_vstip || (henvcfg_stce && gtime_dbg >= vstimecmp);
     wire [13:0] mideleg_s    = {mideleg[3], 3'b0, mideleg[2], 3'b0, mideleg[1], 3'b0, mideleg[0], 1'b0};
     wire [13:0] mideleg_all  = mideleg_s | H_INTS;
     wire [13:0] hideleg_bits = {3'b0, hideleg[2], 3'b0, hideleg[1], 3'b0, hideleg[0], 2'b0};
@@ -441,7 +452,9 @@ module csr
                                         menvcfg_cbie, 3'b0, menvcfg_fiom};
             CSR_STIMECMP:   return {1'b1, stimecmp};
             CSR_MSTATEEN0:  return {1'b1, mstateen0_se, mstateen0_envcfg, 62'b0};
-            12'h30D, 12'h30E, CSR_MSTATEEN3, CSR_SSTATEEN0, 12'h10D, 12'h10E, CSR_SSTATEEN3:
+            12'h30D, 12'h30E, CSR_MSTATEEN3:
+                            return {1'b1, mstateen_se[a[1:0]], 63'd0};
+            CSR_SSTATEEN0, 12'h10D, 12'h10E, CSR_SSTATEEN3:
                             return {1'b1, 64'd0};
             CSR_SSTATUS:    return {1'b1, mstatus & SSTATUS_MASK};
             CSR_SIE:        return {1'b1, ie & {50'b0, mideleg_s}};
@@ -462,8 +475,10 @@ module csr
             CSR_HIP:        return {1'b1, ip & {50'b0, H_INTS}};
             CSR_HVIP:       return {1'b1, ip & {50'b0, VS_INTS} & ~64'h40 | {57'b0, hvip_vstip, 6'b0}};
             CSR_HTIMEDELTA: return {1'b1, htimedelta};
-            CSR_HGEIE, CSR_HGEIP, 12'h60D, 12'h60E, CSR_HSTATEEN3:
+            CSR_HGEIE, CSR_HGEIP:
                             return {1'b1, 64'd0};
+            12'h60D, 12'h60E, CSR_HSTATEEN3:
+                            return {1'b1, hstateen_se[a[1:0]] && mstateen_se[a[1:0]], 63'd0};
             CSR_HENVCFG:    return {1'b1, henvcfg};
             CSR_HSTATEEN0:  return {1'b1, hstateen0};
             CSR_HTVAL:      return {1'b1, htval};
@@ -512,7 +527,7 @@ module csr
     assign own_x   = read_csr(x_addr, lines_now, lcofip, vstip_eff);
     // The next step samples before the testbench reads the last one's
     // state, so the debug port shows mip as the last step saw it.
-    assign own_dbg = read_csr(dbg_addr, lines_ret, lcof_ret, vstip_eff);
+    assign own_dbg = read_csr(dbg_addr, lines_ret, lcof_ret, vstip_dbg);
     wire   x_exists   = own_x[64] || cnt_x_exists || pmp_x_exists;
     assign rdata      = own[64] ? own[63:0] : pmp_exists ? pmp_rdata : cnt_rdata;
     assign dbg_exists = own_dbg[64] || cnt_dbg_exists || pmp_dbg_exists;
@@ -529,7 +544,12 @@ module csr
     // the mode itself: illegal for M's gates, virtual for H's.
     //
     // The gates at privilege p, V = v: {illegal, virtual}.
-    function automatic logic [1:0] gates(logic [11:0] a, logic [1:0] p, logic v);
+    wire [3:0] mse_all = {mstateen_se, mstateen0_se};
+    wire [3:0] hse_all = {hstateen_se & mstateen_se, hstateen0_se};
+    // `tvm_on` is mstatus.TVM as it counts: not at all when asking whether
+    // HS-mode could make an access a V = 1 mode may not (the H spec's
+    // "assuming mstatus.TVM=0"), which decides virtual against illegal.
+    function automatic logic [1:0] gates(logic [11:0] a, logic [1:0] p, logic v, logic tvm_on);
         logic ill, vir;
         logic [31:0] bit_;
         ill = 1'b0;
@@ -538,9 +558,9 @@ module csr
         if (a == CSR_SATP) begin
             // TVM keeps HS-mode's satp, VTVM VS-mode's (which is vsatp).
             if (v) vir = hs_vtvm;
-            else   ill = p == PRIV_S && st_tvm;
+            else   ill = p == PRIV_S && tvm_on;
         end else if (a == CSR_HGATP) begin
-            ill = !v && p == PRIV_S && st_tvm;
+            ill = !v && p == PRIV_S && tvm_on;
         end else if (a == CSR_STIMECMP || a == CSR_VSTIMECMP) begin
             // Below M, (v)stimecmp needs menvcfg.STCE and mcounteren.TM;
             // from VS-mode henvcfg.STCE and hcounteren.TM too.
@@ -552,11 +572,12 @@ module csr
         end else if (a == CSR_HENVCFG) begin
             ill = p != PRIV_M && !mstateen0_envcfg;
         end else if (a >= CSR_SSTATEEN0 && a <= CSR_SSTATEEN3) begin
-            // Only mstateen0 and hstateen0 have an SE to give.
-            ill = p != PRIV_M && !(a == CSR_SSTATEEN0 && mstateen0_se);
-            vir = v && !(a == CSR_SSTATEEN0 && hstateen0_se);
+            // mstateenN's SE gates sstateenN and hstateenN, hstateenN's
+            // sstateenN from VS.
+            ill = p != PRIV_M && !mse_all[a[1:0]];
+            vir = v && !hse_all[a[1:0]];
         end else if (a >= CSR_HSTATEEN0 && a <= CSR_HSTATEEN3) begin
-            ill = p != PRIV_M && !(a == CSR_HSTATEEN0 && mstateen0_se);
+            ill = p != PRIV_M && !mse_all[a[1:0]];
         end else if (a >= CSR_CYCLE && a <= CSR_HPMCOUNTER31) begin
             // Below M, only if mcounteren enables the counter; in VS and VU
             // only if hcounteren does too; in U and VU only if scounteren
@@ -575,9 +596,9 @@ module csr
     endfunction
     wire [1:0] have      = priv == PRIV_M ? 2'd3 : priv == PRIV_S ? (virt ? 2'd1 : 2'd2) : 2'd0;
     wire       x_low     = have < x_addr[9:8];
-    wire [1:0] x_gates   = gates(x_addr, priv, virt);
+    wire [1:0] x_gates   = gates(x_addr, priv, virt, st_tvm);
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0] x_gates_hs = gates(x_addr, PRIV_S, 1'b0);    // (HS-mode is never virtual)
+    wire [1:0] x_gates_hs = gates(x_addr, PRIV_S, 1'b0, 1'b0);  // (HS-mode is never virtual)
     /* verilator lint_on UNUSEDSIGNAL */
     always_comb begin
         x_illegal = 1'b0;
@@ -624,11 +645,13 @@ module csr
     wire       lcof_step = we && (a_eff == CSR_MIP || a_eff == CSR_SIP)
                          ? lcof_new : lcofip;
     wire [63:0] ip_new_bits = {50'b0, ip_bits(lines_now, ssip_new, menvcfg_stce ? stip_cmp : stip_new,
-                                              seip_new, lcof_new, vssip, vstip_eff, hvip_vseip)};
+                                              seip_new, lcof_new, a_eff == CSR_MIP ? wdata[2] : vssip,
+                                              vstip_eff, hvip_vseip)};
     wire [63:0] ip_vs_bits  = {50'b0, ip_bits(lines_now, ssip, stip_eff, seip, lcofip,
                                               vssip_new, vstip_eff, hvip_vseip)};
-    wire [63:0] hvip_new    = {53'b0, wdata[10], 3'b0, wdata[6] || (henvcfg_stce && vstip_cmp), 3'b0,
-                               wdata[2], 2'b0};
+    // hvip reads its own VSTIP bit alone (the Sstc compare is ORed in mip
+    // and hip, not here).
+    wire [63:0] hvip_new    = {53'b0, wdata[10], 3'b0, wdata[6], 3'b0, wdata[2], 2'b0};
     // henvcfg's PBMTE and STCE take a write only while menvcfg's are set.
     wire        hpbmte_new = menvcfg_pbmte ? wdata[62] : henvcfg_pbmte_q;
     wire        hstce_new  = menvcfg_stce ? wdata[63] : henvcfg_stce_q;
@@ -663,6 +686,10 @@ module csr
                           wresult = wdata;
             CSR_MSTATEEN0: wresult = wdata & 64'hC000_0000_0000_0000;
             CSR_HSTATEEN0: wresult = wdata & {mstateen0_se, mstateen0_envcfg, 62'b0};
+            12'h30D, 12'h30E, CSR_MSTATEEN3:
+                           wresult = wdata & 64'h8000_0000_0000_0000;
+            12'h60D, 12'h60E, CSR_HSTATEEN3:
+                           wresult = wdata & {mstateen_se[a_eff[1:0]], 63'b0};
             CSR_SATP:     wresult = satp_new;
             CSR_VSATP:    wresult = vsatp_new;
             CSR_HGATP:    wresult = {hgatp_mode_new ? 4'd8 : 4'd0, 2'b0, wdata[57:44], wdata[43:2], 2'b0};
@@ -737,7 +764,7 @@ module csr
             // No architectural reset value: all ones keeps STIP low until
             // software arms it, as on the interpreter.
             stimecmp <= '1;
-            mstateen0_se <= 1'b0;  mstateen0_envcfg <= 1'b0;
+            mstateen0_se <= 1'b0;  mstateen0_envcfg <= 1'b0;  mstateen_se <= '0;
             mtvec    <= '0;  mscratch <= '0;  mepc <= '0;  mcause <= '0;  mtval <= '0;
             stvec    <= '0;  sscratch <= '0;  sepc <= '0;  scause <= '0;  stval <= '0;
             satp     <= '0;
@@ -757,7 +784,7 @@ module csr
             henvcfg_fiom <= 1'b0;  henvcfg_cbcfe <= 1'b0;  henvcfg_cbze <= 1'b0;
             henvcfg_pbmte_q <= 1'b0;  henvcfg_stce_q <= 1'b0;
             henvcfg_cbie <= '0;  henvcfg_pmm <= '0;
-            hstateen0_se <= 1'b0;  hstateen0_envcfg <= 1'b0;
+            hstateen0_se <= 1'b0;  hstateen0_envcfg <= 1'b0;  hstateen_se <= '0;
             vs_sie   <= 1'b0;  vs_spie <= 1'b0;  vs_spp <= 1'b0;  vs_sum <= 1'b0;  vs_mxr <= 1'b0;
             vs_fs    <= 2'b00;
             vs_vs    <= 2'b00;
@@ -857,6 +884,10 @@ module csr
                         if (mstateen0_se)     hstateen0_se     <= wdata[63];
                         if (mstateen0_envcfg) hstateen0_envcfg <= wdata[62];
                     end
+                    12'h30D, 12'h30E, CSR_MSTATEEN3:
+                        mstateen_se[a_eff[1:0]] <= wdata[63];
+                    12'h60D, 12'h60E, CSR_HSTATEEN3:
+                        if (mstateen_se[a_eff[1:0]]) hstateen_se[a_eff[1:0]] <= wdata[63];
                     CSR_VSTVEC:   vstvec    <= wdata & ~64'd2;
                     CSR_VSSCRATCH: vsscratch <= wdata;
                     CSR_VSEPC:    vsepc     <= wdata & ~64'd1;
@@ -975,7 +1006,9 @@ module csr
             // An overflow's LCOFIP lands at the end of the step it came in
             // (after what the step itself wrote), so that the next step
             // samples it and Spike, which is handed it, sees it from there.
-            if (step) begin
+            // While a WFI waits there is no step: it lands at once, so the
+            // instruction after the WFI it wakes sees it.
+            if (step || sleeping) begin
                 lcofip    <= lcof_step | lcof_pend | overflow;
                 lcof_pend <= 1'b0;
             end else if (overflow) begin

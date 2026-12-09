@@ -1185,7 +1185,9 @@ private:
     unsigned checkAccess(unsigned addr, bool write) const;
     // The checks particular to one CSR (counter enables, TVM, stateen,
     // Sstc, FS and VS), made as a `priv`-mode access with V = `v`.
-    unsigned checkGates(unsigned addr, u64 priv, bool v) const;
+    // `tvm`: whether mstatus.TVM counts. It does not when deciding whether
+    // HS-mode could make an access V = 1 may not (virtual or illegal).
+    unsigned checkGates(unsigned addr, u64 priv, bool v, bool tvm = true) const;
 
 public:
     u64 regs[CSR_REGS];

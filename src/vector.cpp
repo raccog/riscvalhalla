@@ -321,8 +321,12 @@ void Hart::executeVectorMemory(const Instr &instr) {
         }
         for (unsigned j = 0; j < fields; ++j) {
             const u64 addr = base + i * segment + j * eewBytes;
+            // Fault-only-first marks VS Dirty only once a field has been
+            // loaded: a segment's first fields can load before a later one
+            // faults, even at element 0, and then the trap leaves it Dirty.
             if (!faultFirst || i == 0) {
                 access(addr, vd + j * stride, i, eewBytes);
+                if (faultFirst) markVsDirty();
                 continue;
             }
             // Fault-only-first: only element 0 may trap; a fault past it
@@ -330,6 +334,7 @@ void Hart::executeVectorMemory(const Instr &instr) {
             // The fields loaded before it stay loaded, as in sail.
             try {
                 access(addr, vd + j * stride, i, eewBytes);
+                markVsDirty();
             } catch (const Exception &) {
                 csrs.regs[VL] = i;
                 return;

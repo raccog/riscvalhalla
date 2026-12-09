@@ -32,8 +32,7 @@ bool isIdentity(unsigned addr) {
 // that the two go on from the same state:
 //
 // - Spike keeps Sdtrig's scontext gate (bit 57) and the custom-state bit 0
-//   writable in the stateen registers, and SE in mstateen1-3; the hart holds
-//   all of them at zero.
+//   writable in the stateen registers; the hart holds both at zero.
 // - The hart keeps medeleg's instruction-misaligned bit writable, which
 //   Spike ties to zero with C (the exception cannot happen), and its
 //   software-check bit (18), which Spike has only with Zicfilp or Zicfiss.
@@ -59,9 +58,6 @@ struct KnownWarl {
 };
 constexpr KnownWarl KNOWN_WARL[] = {
     {MSTATEEN0, (1ull << 57) | 1},
-    {MSTATEEN0 + 1, 1ull << 63},
-    {MSTATEEN0 + 2, 1ull << 63},
-    {MSTATEEN0 + 3, 1ull << 63},
     {SSTATEEN0, 1},
     {MEDELEG, (1ull << 18) | 1},
     {MTVEC, 1},
@@ -141,8 +137,17 @@ bool writesMcountinhibit(const Commit &c) {
     return !c.trap && c.insnLen == 4 && (c.insn & 0x7f) == 0x73 && ((c.insn >> 12) & 3) != 0
         && (c.insn >> 20) == MCOUNTINHIBIT;
 }
+// And a CBO that raised a store access fault: the hart (as sail) checks
+// PMP over the whole 64-byte block, Spike only the byte at rs1, and so
+// runs one where some of the block is denied (CBO.ZERO zeroing all of it).
+// Then the block is brought back into line too.
+bool isCboFault(const Commit &c) {
+    const u32 imm = c.insn >> 20;
+    return c.trap && !c.interrupt && c.insnLen == 4 && (c.insn & 0x7fff) == 0x200f
+        && (imm == 0 || imm == 1 || imm == 2 || imm == 4) && c.cause == EXCEPTION_STORE_ACCESS;
+}
 bool resyncable(const Commit &c) {
-    if (isMisalignedAtomic(c) || writesMcountinhibit(c)) return true;
+    if (isMisalignedAtomic(c) || writesMcountinhibit(c) || isCboFault(c)) return true;
     return !c.trap && c.insnLen == 4
         && (c.insn == 0x00d00073 || c.insn == 0x10500073 || isSc(c) || isUnorderedFpSum(c)
             || writesMisa(c));
@@ -150,7 +155,7 @@ bool resyncable(const Commit &c) {
 
 // The CSRs `tolerated` may let differ.
 constexpr unsigned ALIGNED_CSRS[] = {
-    MSTATEEN0, MSTATEEN0 + 1, MSTATEEN0 + 2, MSTATEEN0 + 3, SSTATEEN0,
+    MSTATEEN0, SSTATEEN0,
     MEDELEG, MTVEC, STVEC, MISA, TDATA2, MSTATUS, PMPCFG0, PMPCFG2,
 };
 
@@ -434,6 +439,14 @@ std::optional<std::string> Cosim::step(const Commit &c, ArchState &dut) {
                 u64 paddr = 0;
                 if (len <= 8 && dut.readMemory(vaddr, bytes, len, paddr))
                     ref.writeMemory(paddr, bytes, len);
+            }
+        }
+        if (isCboFault(c)) {
+            const u64 block = dut.x((c.insn >> 15) & 31) & ~u64{63};
+            for (u64 at = block; at < block + 64; at += 8) {
+                u8 bytes[8];
+                u64 paddr = 0;
+                if (dut.readMemoryIn(at, c.priv, c.virt, bytes, 8, paddr)) ref.writeMemory(paddr, bytes, 8);
             }
         }
         ++impl->resyncs;

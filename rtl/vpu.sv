@@ -82,6 +82,7 @@ module vpu
     output logic [6:0]   elem,
     output logic         mcut,
     output logic         ff,            // fault-only-first: an element's start does not mark VS
+    output logic         wrote,         // ... but a register written before its trap does
 
     // EX's multiplier/divider and FPU. units_free: EX has nothing in
     // flight in either, and starts nothing while a vector step is in MEM.
@@ -225,6 +226,13 @@ module vpu
         if (!aligned(r1, e1) || !aligned(r2, e2)) return 1'b0;
         if (eew1 == eew2) return 1'b1;
         return a1 <= {1'b0, r2} || b1 <= {1'b0, r1};
+    endfunction
+    // A mask result (one register) over a source group of EMUL e: only
+    // its lowest register, or none of it (Spike's VI_CHECK_MSS). Writing in
+    // place, element by element, the core would otherwise overwrite a
+    // source element before reading it.
+    function automatic logic mask_dst_ok(logic [4:0] rs, logic [4:0] rd, logic signed [3:0] e);
+        return rd == rs || rd < rs || {1'b0, rd} >= {1'b0, rs} + {2'b0, gregs(e)};
     endfunction
     // A segment of `fields` groups must fit in eight registers and end by v31.
     function automatic logic segment_ok(logic [4:0] r, logic [3:0] fields, logic signed [3:0] e);
@@ -746,7 +754,8 @@ module vpu
                     // The compares, into a mask; vmfgt and vmfge only as .vf.
                     dc.wbit = 1'b1;
                     d_ill = (vv && (f6 == 6'b011101 || f6 == 6'b011111)) || !arith || sv || !aligned(rs2, lm)
-                         || (mk && rs2 == 5'd0) || (vv && (!aligned(rs1, lm) || (mk && rs1 == 5'd0)));
+                         || (mk && rs2 == 5'd0) || (vv && (!aligned(rs1, lm) || (mk && rs1 == 5'd0)))
+                         || !mask_dst_ok(rs2, rd, lm) || (vv && !mask_dst_ok(rs1, rd, lm));
                 end
                 6'b010111: begin                            // vfmerge.vfm, vfmv.v.f
                     dc.kind = VK_EW;
@@ -848,7 +857,8 @@ module vpu
                 6'b010001, 6'b010011: begin                         // vmadc vmsbc
                     dc.act  = 1'b0;
                     dc.wbit = 1'b1;
-                    d_ill = (f6 == 6'b010011 && vi) || sv || !aligned(rs2, lm) || (vv && !aligned(rs1, lm));
+                    d_ill = (f6 == 6'b010011 && vi) || sv || !aligned(rs2, lm) || (vv && !aligned(rs1, lm))
+                         || !mask_dst_ok(rs2, rd, lm) || (vv && !mask_dst_ok(rs1, rd, lm));
                 end
                 6'b010111: begin                                    // vmerge, vmv.v.*
                     dc.act = 1'b0;
@@ -860,7 +870,8 @@ module vpu
                     dc.wbit = 1'b1;
                     d_ill = ((f6 == 6'b011010 || f6 == 6'b011011) && vi) || ((f6 == 6'b011110 || f6 == 6'b011111) && vv)
                          || sv || !aligned(rs2, lm) || (mk && rs2 == 5'd0)
-                         || (vv && (!aligned(rs1, lm) || (mk && rs1 == 5'd0)));
+                         || (vv && (!aligned(rs1, lm) || (mk && rs1 == 5'd0)))
+                         || !mask_dst_ok(rs2, rd, lm) || (vv && !mask_dst_ok(rs1, rd, lm));
                 end
                 6'b100000, 6'b100001, 6'b100010, 6'b100011:         // vsaddu vsadd vssubu vssub
                     d_ill = (f6[1] && vi) || single;
@@ -941,7 +952,7 @@ module vpu
                     else if (rs1 == 5'b10001)                       // vid.v
                         d_ill = rs2 != 5'd0 || sv || dbad || !aligned(rd, lm);
                     else if (rs1 == 5'b10000)                       // viota.m
-                        d_ill = sv || dbad || !aligned(rd, lm) || rd == rs2;
+                        d_ill = sv || dbad || !aligned(rd, lm) || !disjoint(rs2, rd, 4'sd0, lm, 4'd1);
                     else begin                                      // vmsbf vmsof vmsif
                         dc.wbit = 1'b1;
                         d_ill = !(rs1 == 5'b00001 || rs1 == 5'b00010 || rs1 == 5'b00011) || sv || dbad || rd == rs2;
@@ -1017,6 +1028,12 @@ module vpu
     logic [5:0]   wq_addr;
     logic [63:0]  wq_data, wq_mask;
     logic         wq_en;
+    // Whether this instruction has written a register: a fault-only-first
+    // segment load can write element 0's first fields before a later one
+    // faults, and the trap must then leave VS Dirty.
+    always_ff @(posedge clk)
+        if (rst || start) wrote <= 1'b0;
+        else if (w_en && !kill) wrote <= 1'b1;
     always_ff @(posedge clk) begin
         wq_en   <= !rst && !kill && w_en;
         wq_addr <= w_addr;

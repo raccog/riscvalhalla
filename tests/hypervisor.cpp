@@ -123,6 +123,18 @@ static void csrAccess() {
         r.hart.csrs.regs[HSTATUS] |= HSTATUS_VTVM;
         CHECK(r.run(VS, csrr(SATP)) == VIRTUAL);
     }
+    // mstatus.TVM is HS-mode's alone: from VS and VU, hgatp (and from VU
+    // satp) is a virtual-instruction exception whatever it says, since the
+    // H spec decides that "assuming mstatus.TVM=0".
+    {
+        Rig r;
+        r.hart.csrs.regs[MSTATUS] |= MSTATUS_TVM;
+        CHECK(r.run(HS, csrr(HGATP)) == ILLEGAL);
+        CHECK(r.run(VS, csrr(HGATP)) == VIRTUAL);
+        CHECK(r.run(VU, csrr(HGATP)) == VIRTUAL);
+        CHECK(r.run(VU, csrr(SATP)) == VIRTUAL);
+        CHECK(r.run(VS, csrr(SATP)) == RETIRED);
+    }
     // sstatus from VS reads vsstatus.
     {
         Rig r;

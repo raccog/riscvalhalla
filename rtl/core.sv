@@ -1073,7 +1073,7 @@ module core
     // MEM: its width (v_size), and whether a fault there ends the
     // instruction instead of trapping it (v_cut: fault-only-first).
     logic        vpu_done, vpu_ill, vpu_wx, vpu_wf, vpu_set_vl, vpu_set_vtype, vpu_new_vill;
-    logic        vpu_sat, vpu_fp_used, vpu_ff, vpu_mreq, vpu_mcut;
+    logic        vpu_sat, vpu_fp_used, vpu_ff, vpu_wrote, vpu_mreq, vpu_mcut;
     logic [63:0] vpu_xval, vpu_fval, vpu_maddr, vpu_mwdata;
     logic [7:0]  vpu_new_vl, vpu_new_vtype;
     logic [4:0]  vpu_fflags;
@@ -1119,9 +1119,12 @@ module core
     assign irq_sample = m_first;
     assign sleeping   = sleep;
 
-    // The CBOs: translated and checked as one byte at x[rs1], as Spike
-    // does. CBO.ZERO as a store, the others as a load whose faults are a
-    // store's; then CBO.ZERO writes the 64-byte block, a doubleword at a time.
+    // The CBOs: translated as one byte at x[rs1], as Spike does, and then
+    // checked by PMP over the whole 64-byte block (CHK takes a doubleword
+    // a cycle), as sail does: Spike checks the byte alone, which with
+    // 4-byte grains would let S zero memory PMP denies it. CBO.ZERO as a
+    // store, the others as a load whose faults are a store's; then CBO.ZERO
+    // writes the block, a doubleword at a time.
     wire        is_cbo   = m_d.kind == K_CBO;
     wire        cbo_zero = is_cbo && m_d.rs2[2];
     wire [3:0]  mem_size = is_cbo ? 4'd1 : 4'd1 << m_d.funct3[1:0];   // a load's or store's width
@@ -1160,11 +1163,16 @@ module core
     logic [63:0] csr_old;
     wire [63:0] csr_operand = m_d.csr_imm ? {59'b0, m_d.rs1} : m_rs1;
     wire        csr_writes  = m_d.csr_op == CSR_RW || m_d.rs1 != 5'd0;
+    // CSRRS and CSRRC of mip work from its software-writable SEIP bit, not
+    // from the PLIC's line ORed into what they read (and return in rd):
+    // otherwise any of them would latch the line into the bit.
+    logic        seip_sw;
+    wire [63:0] csr_rmw = m_d.csr_addr == CSR_MIP ? {csr_old[63:10], seip_sw, csr_old[8:0]} : csr_old;
     always_comb
         case (m_d.csr_op)
             CSR_RW:  csr_wdata = csr_operand;
-            CSR_RS:  csr_wdata = csr_old | csr_operand;
-            default: csr_wdata = csr_old & ~csr_operand;
+            CSR_RS:  csr_wdata = csr_rmw | csr_operand;
+            default: csr_wdata = csr_rmw & ~csr_operand;
         endcase
 
     // The piece in hand, translated by the DTLB (or, on a miss or a hit
@@ -1190,6 +1198,8 @@ module core
     wire dchk_walk = in_xl && m_xl && !dtlb_ok;
     wire [63:0] pa0      = m_xl ? {8'b0, dpage0, mem_va[11:0]} : mem_va;
     wire [63:0] pa1      = m_xl ? {8'b0, dpage1, 12'b0} : va1;
+    // RAM, where blocks and reservations are: from MEM_BASE to ram_top.
+    wire in_ram = pa0 >= MEM_BASE && below(pa0[63:12], ram_top[63:12]);
 
     wire sc_ok = res_valid && res_d == m_d.funct3[0] && res_dw == pa0[63:3];
 
@@ -1429,8 +1439,10 @@ module core
             chk_exec  = 1'b0;
             chk_priv  = PRIV_S;
         end else if (m_valid && m_state == M_CHK) begin
-            chk_addr  = piece ? pa1 : pa0;
-            chk_size  = piece ? len1 : len0;
+            // A CBO's block is checked a doubleword at a time (cz), all
+            // of it before CBO.ZERO writes any.
+            chk_addr  = piece ? pa1 : is_cbo ? {pa0[63:6], cz, 3'b000} : pa0;
+            chk_size  = piece ? len1 : is_cbo ? 4'd8 : len0;
             chk_store = writes_mem;
             chk_exec  = m_d.hlvx;       // HLVX needs X, as it does of the tables
             chk_priv  = m_priv;
@@ -1608,13 +1620,18 @@ module core
         chk_tval  = mem_va;
         if (!pmp_d_ok) begin
             chk_tval = piece ? va1 : mem_va;
-        end else if (is_cbo && pa0 < MEM_BASE) begin
-            // Only memory has blocks to manage, as in Spike.
+        end else if (is_cbo && cz != 3'd7) begin
+            // The block's next doubleword (see the CBOs above).
+            chk_fin  = 1'b0;
+            chk_trap = 1'b0;
+        end else if (is_cbo && !in_ram) begin
+            // Only memory has blocks to manage, as in Spike: below RAM or
+            // past its end, CLEAN, FLUSH and INVAL fault as ZERO does.
             chk_cause = CAUSE_STORE_ACCESS;
         end else if (is_cbo && !cbo_zero) begin
             // CLEAN, FLUSH, INVAL: with no cache, done.
             chk_trap = 1'b0;
-        end else if ((m_d.kind == K_LR || m_d.kind == K_SC) && pa0 < MEM_BASE) begin
+        end else if ((m_d.kind == K_LR || m_d.kind == K_SC) && !in_ram) begin
             // LR and SC need memory that can be reserved, as in Spike: on
             // a device they fault without touching it (an SC even when it
             // would have failed anyway).
@@ -1668,7 +1685,7 @@ module core
         .set_vl(vpu_set_vl), .new_vl(vpu_new_vl), .set_vtype(vpu_set_vtype), .new_vill(vpu_new_vill),
         .new_vtype(vpu_new_vtype), .sat(vpu_sat), .fp_used(vpu_fp_used), .fflags(vpu_fflags),
         .mreq(vpu_mreq), .maddr(vpu_maddr), .msize(vpu_msize), .mwdata(vpu_mwdata),
-        .mdone(v_mdone_q), .mrdata(v_mrdata_q), .msoft(v_msoft_q), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff),
+        .mdone(v_mdone_q), .mrdata(v_mrdata_q), .msoft(v_msoft_q), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff), .wrote(vpu_wrote),
         .units_free,
         .md_start(v_md_start), .md_own(v_md_own), .md_op(v_md_op), .md_a(v_md_a), .md_b(v_md_b),
         .md_done, .md_result,
@@ -1722,8 +1739,8 @@ module core
         .trap, .trap_cause, .trap_tval, .trap_epc(m_pc), .trap_gva, .trap_tval2, .trap_tinst,
         .trap_base, .trap_vec, .trap_base_hi1, .vec_code,
         .mret, .sret, .mepc_out(mepc), .sepc_out(sepc),
-        .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire),
-        .mip_out(mip_lines),
+        .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire), .sleeping(sleep),
+        .mip_out(mip_lines), .seip_sw,
         .priv, .virt, .tw, .tsr, .tvm, .vtw, .vtsr, .vtvm, .hu,
         .d_priv(d_priv_c), .d_virt(d_virt_c), .h_priv,
         .satp_sv39, .satp_ppn, .vsatp_sv39, .vsatp_ppn, .hgatp_on, .hgatp_ppn,
@@ -1735,7 +1752,7 @@ module core
         .vs_off, .vstart_o(c_vstart), .vl_o(c_vl), .vill_o(c_vill), .vtype_o(c_vtype), .vxrm_o(c_vxrm),
         .vec_done(retire && !trap && m_d.kind == K_VEC),
         .vec_trap(retire && trap && !irq_now && m_d.kind == K_VEC && m_state == M_FIN),
-        .vec_elem(vpu_elem), .vec_vs(!vpu_ff),
+        .vec_elem(vpu_elem), .vec_vs(!vpu_ff || vpu_wrote),
         .vec_set_vl(vpu_set_vl), .vec_vl(vpu_new_vl), .vec_set_vtype(vpu_set_vtype),
         .vec_vill(vpu_new_vill), .vec_vtype(vpu_new_vtype), .vec_sat(vpu_sat),
         .vec_fp(vpu_fp_used), .vec_flags(vpu_fflags), .vec_fwrite(vpu_wf),
@@ -1789,8 +1806,11 @@ module core
 
     // A2 moves into MEM when MEM is free by the edge, and A1 into A2 when
     // A2 is; A1 waits while MEM has the DTLB.
+    // Nothing moves into MEM while a WFI waits: what follows it (fetched
+    // again after its flush) must not make its access, or retire, before
+    // the wakeup.
     wire m_accept  = !m_valid || m_done;
-    wire a2_go     = a2_valid && m_accept && !pmp_busy;
+    wire a2_go     = a2_valid && m_accept && !pmp_busy && !sleep;
     wire a2_accept = !a2_valid || a2_go;
     wire a1_go     = a1_valid && a2_accept && !(tlb_mem && a1_plain);
     assign a1_accept = !a1_valid || a1_go;
@@ -2184,10 +2204,13 @@ module core
                             fin_tval2 <= '0;
                             fin_tinst <= 1'b0;
                             m_state   <= M_FIN;
+                        end else if (is_cbo && cz != 3'd7) begin
+                            cz      <= cz + 3'd1;
                         end else if (!piece && crossing) begin
                             piece   <= 1'b1;
                             m_state <= M_XL;
                         end else begin
+                            cz      <= '0;      // CBO.ZERO writes from the block's start
                             m_state <= M_REQ;
                         end
                     end

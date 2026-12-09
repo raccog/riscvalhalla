@@ -698,15 +698,16 @@ Smstateen and Ssstateen: `mstateen0` holds SE0 and ENVCFG and nothing
 else -- every other gate is for state the hart lacks (Zcmt's `jvt`, the
 AIA, Sdtrig's `scontext`, Ssqosid, Ssctr; FCSR matters only under Zfinx) or
 custom state, read-only zero as `sail.json`'s `C_readonly_zero` says.
-`sstateen0` therefore holds nothing either, which leaves SE1-3 nothing to
-enable: `mstateen1-3` are read-only zero, as sail's legalizers make them,
-so `sstateen1-3` trap below M whatever M-mode writes. Below M,
+`sstateen0` therefore holds nothing either, and neither do `sstateen1-3`;
+but `mstateen1-3` and `hstateen1-3` hold SE (bit 63), which Smstateen
+forbids being read-only zero once H is implemented, so that M and HS can
+choose whether S and VS reach `sstateen1-3` (all zero) at all. Below M,
 `Csrs::checkGates` refuses `sstateenN` without mstateenN.SE and
 `senvcfg` without mstateen0.ENVCFG; both reset clear, so S-mode reaches
 `senvcfg` only once M opts in (OpenSBI does, finding `mstateen0` by
 probing it, and lists `smstateen` in its banner). The gate is on the CSR
 alone: the CBO checks still read `senvcfg`'s bits. H's `hstateen0-3` hold
-what `mstateen0-3` allow (SE0 and ENVCFG in 0); `henvcfg` needs
+what `mstateen0-3` allow (SE0 and ENVCFG in 0, SE in 1-3); `henvcfg` needs
 mstateen0.ENVCFG, and from a guest `sstateenN` and `senvcfg` also need
 hstateen's bit, whose absence there is a virtual instruction. The DUT yaml needs
 `MSTATEEN_ENVCFG_TYPE: rw`. `tests/stateen.cpp` covers the masks and gates.
@@ -1251,7 +1252,10 @@ Choices in the core worth knowing:
   waits until mie and the live lines share a bit, as Spike and the
   interpreter wait; the next instruction to reach MEM takes the interrupt,
   or (when it is not enabled where the hart is) runs. `sleeping` is high
-  while it waits.
+  while it waits, and nothing moves from A2 into MEM meanwhile: the
+  instructions refetched behind the WFI would otherwise reach MEM, make
+  their accesses and retire before the wakeup (a load of mtime seeing a
+  time before mtimecmp; `tests/rtl/audit-wfi.S`).
 - The ID CSRs read zero; the checker copies their reads from the core.
 - Counters: mcycle counts every cycle and minstret every retired
   instruction (not a trap), each unless mcountinhibit says not; a CSR
@@ -1262,8 +1266,11 @@ Choices in the core worth knowing:
   UINH: a counter does not count in a mode whose bit is set, and one that
   wraps sets OF and, if OF was clear, raises LCOFIP. LCOFIP lands at the
   end of the step the wrap came in (so the next step samples it and
-  hands it to Spike, whose counters do not count); a WFI waiting for it
-  ends at the wrap. scountovf shows the OF bits, below M only those
+  hands it to Spike, whose counters do not count); during a WFI's wait,
+  when no step is under way, at once, so the WFI ends at the wrap and the
+  instruction after it sees LCOFIP. A wrap at the same edge as a write
+  to that counter's mhpmevent leaves LCOFIP set and OF as written: the
+  same as a wrap a cycle earlier, which is legal. scountovf shows the OF bits, below M only those
   mcounteren allows; the checker tolerates OF and scountovf, which Spike
   never sets. cycle, time, instret and
   hpmcounterN are illegal below M unless mcounteren's bit allows them,
@@ -1289,19 +1296,32 @@ Choices in the core worth knowing:
   testbench, for its part, drops `mtime_tick` after each edge before it
   reads the hart's state, or mtime (and mip.STIP) would read a count
   ahead of the commit's time. `tests/rtl/irq.S` catches the decision
-  taken on the old time.
+  taken on the old time. The guest's compare (VSTIP, `time + htimedelta
+  >= vstimecmp`) is a further cycle behind for the adder in front of it,
+  so instructions see it through the same scheme; the debug port, which
+  the testbench reads straight after a write to vstimecmp or htimedelta,
+  compares at once instead. When the guest's time wraps past 2^64 the
+  registered compares can hold VSTIP a cycle or two too long, but it was
+  set the cycle before, so that is no more than interrupt latency.
 - Smstateen and Ssstateen: mstateen0 holds SE0 and ENVCFG (Spike's other
-  bits are tolerated), mstateen1-3 and sstateen0-3 read zero. Below M,
-  senvcfg needs mstateen0.ENVCFG and sstateenN needs mstateenN.SE, which
-  only mstateen0 can hold.
+  bits are tolerated), mstateen1-3 and hstateen1-3 SE alone, and
+  sstateen0-3 read zero. Below M, senvcfg needs mstateen0.ENVCFG and
+  sstateenN and hstateenN need mstateenN.SE; from VS, sstateenN needs
+  hstateenN.SE too.
 - The CBOs (Zicbom, Zicboz): illegal below M unless menvcfg enables them,
   and in U unless senvcfg does too (CBIE any nonzero value). As in Spike,
-  the address is translated and PMP-checked as one byte at x[rs1]: as a
-  store for CBO.ZERO, as a load for the others, whose faults become a
-  store's; a device (below 0x80000000) is a store access fault; every
-  fault's tval is x[rs1] (pointer-masked). CLEAN, FLUSH and INVAL then do
-  nothing (no cache); ZERO writes its 64-byte block as eight doubleword
-  stores on the bus, which RVFI does not report (Spike logs none).
+  the address is translated as one byte at x[rs1] (as a store for
+  CBO.ZERO, as a load for the others, whose faults become a store's);
+  then, as in sail and unlike Spike, PMP checks the whole 64-byte block,
+  CHK taking a doubleword a cycle, before anything is written: with
+  4-byte grains a one-byte check would let S zero memory PMP denies it.
+  The checker resyncs after a CBO's store access fault, block included.
+  Anything outside RAM (below 0x80000000, or at or past ram_top) is a
+  store access fault, for CLEAN, FLUSH and INVAL too, as are LR and SC
+  there; every fault's tval is x[rs1] (pointer-masked). CLEAN, FLUSH and
+  INVAL then do nothing (no cache); ZERO writes its 64-byte block as
+  eight doubleword stores on the bus, which RVFI does not report (Spike
+  logs none).
   Zicbop's prefetches are ORIs with rd x0, so plain HINTs.
 - Zimop's MOP.R.n and MOP.RR.n write x[rd] = 0; Zcmop's C.MOP.n (C.LUI's
   reserved zero immediate with odd rd below x16) expands to a write of
@@ -1467,6 +1487,17 @@ stateen gates, Sstc (STIP's rules, and the timer taken in M and delegated
 to S), Sscofpmf (a counter wrapping into LCOFI, OF, a second wrap with OF
 set, scountovf from S and U, the mode inhibits), and Zfa's and Zfhmin's
 corners. The overflow, which Spike does not model, it checks itself.
+`tests/rtl/audit-*.S` (with `tests/rtl/audit.h`) are the directed tests
+behind the RVA23 audit of the RTL (Dec 2026), each checking itself where
+Spike shares the bug or cannot see it: `audit-cbo` the CBOs' whole-block
+PMP check and RAM's end, `audit-wfi` what follows a WFI and an overflow
+waking one, `audit-vec` mask results over a wider source's upper
+registers, viota.m's overlap, FLQ/FSQ, vmv<nr>r.v under vill (illegal:
+its EEW is SEW) and a fault-only-first segment load's VS, `audit-hyp`
+TVM in V = 1, SE in mstateen1-3/hstateen1-3, VSTIP after vstimecmp and
+htimedelta writes and the commit log's hvip and mip values, `audit-mip`
+CSRRS/CSRRC of mip with the PLIC's SEIP line high. With -DSOFT an
+`expect` that fails is recorded and the run goes on, for triage.
 The test programs are assembled with F, D, C, Zcb, Zfa, Zfhmin, Zicbom,
 Zicboz and Zawrs, so the assembler
 compresses what it can. `RTL_TESTS` is the riscv-tests rv64ui, rv64um,

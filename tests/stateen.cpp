@@ -1,8 +1,9 @@
 // Directed tests for Smstateen and Ssstateen: which mstateen bits hold, that
 // sstateen holds none, and the access gating they apply below M. The arch
 // tests (Smstateen, Ssstateen) cover the same ground against sail; this pins
-// down the choices behind it -- SE1-3 read-only zero, so sstateen1-3 trap
-// below M whatever M-mode writes -- and the reset state OpenSBI relies on.
+// down the choices behind it -- SE1-3 writable (with H, Smstateen forbids
+// them read-only zero), and nothing else in mstateen1-3 -- and the reset
+// state OpenSBI relies on.
 
 #include "rv64gc.h"
 
@@ -46,15 +47,23 @@ static void writableBits() {
     CHECK(csrs.read(MSTATEEN0) == (STATEEN_SE | MSTATEEN0_ENVCFG));
     for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr) {
         csrs.write(addr, ~0ull);
-        CHECK(csrs.read(addr) == 0);
+        CHECK(csrs.read(addr) == STATEEN_SE);
     }
     for (unsigned addr = SSTATEEN0; addr <= SSTATEEN3; ++addr) {
         csrs.write(addr, ~0ull);
         CHECK(csrs.read(addr) == 0);
     }
+    // hstateenN's SE holds only while mstateenN's is set.
+    for (unsigned i = 1; i <= 3; ++i) {
+        csrs.write(HSTATEEN0 + i, ~0ull);
+        CHECK(csrs.read(HSTATEEN0 + i) == STATEEN_SE);
+        csrs.write(MSTATEEN0 + i, 0);
+        CHECK(csrs.read(HSTATEEN0 + i) == 0);
+    }
     // Reset clears them again.
     csrs.reset();
     CHECK(csrs.read(MSTATEEN0) == 0);
+    CHECK(csrs.read(MSTATEEN0 + 1) == 0);
 }
 
 static void mstateenIsMachineOnly() {
@@ -84,13 +93,17 @@ static void seGatesSstateen() {
     CHECK(!readTraps(csrs, SSTATEEN0));
     CHECK(!writeTraps(csrs, SSTATEEN0, ~0ull));
     CHECK(csrs.read(SSTATEEN0) == 0);
-    // SE1-3 cannot be set, so sstateen1-3 stay out of reach below M.
+    // SE1-3 open sstateen1-3 (all read-only zero) the same way.
+    for (unsigned addr = SSTATEEN0 + 1; addr <= SSTATEEN3; ++addr)
+        CHECK(readTraps(csrs, addr));
     csrs.privilege = PRIV_M;
     for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr)
         csrs.write(addr, STATEEN_SE);
     csrs.privilege = PRIV_S;
-    for (unsigned addr = SSTATEEN0 + 1; addr <= SSTATEEN3; ++addr)
-        CHECK(readTraps(csrs, addr));
+    for (unsigned addr = SSTATEEN0 + 1; addr <= SSTATEEN3; ++addr) {
+        CHECK(!readTraps(csrs, addr));
+        CHECK(csrs.read(addr) == 0);
+    }
     // U-mode is refused by privilege whatever SE0 says.
     csrs.privilege = PRIV_U;
     CHECK(readTraps(csrs, SSTATEEN0));
