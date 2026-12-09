@@ -87,6 +87,16 @@ if [ -z "$src" ]; then
 fi
 src=$(cd "$src" && pwd)
 
+# Kernels before 6.15 test the compiler for V with -march=rv64iv, which GCC 15
+# and later refuse ("the 'V' implementation requires the 'M' extension"), so
+# TOOLCHAIN_HAS_V comes out false and CONFIG_RISCV_ISA_V is silently dropped.
+# Upstream's fix tests rv64imv instead; make the same one-line change here.
+if grep -q -- '-march=rv64iv)' "$src/arch/riscv/Kconfig"; then
+    echo ">> patching arch/riscv/Kconfig's V toolchain test (rv64iv -> rv64imv)"
+    sed -i -e 's/-march=rv64iv)/-march=rv64imv)/' -e 's/-march=rv32iv)/-march=rv32imv)/' \
+        "$src/arch/riscv/Kconfig"
+fi
+
 # build_kernel NAME OUT: one kernel, in $work/build (build-NAME but for the
 # plain one), from linux/riscvalhalla.config plus $extra_config, with an
 # initramfs of /init plus the gen_init_cpio lines in $extra_files, checking
@@ -98,7 +108,8 @@ build_kernel() {
     # gen_init_cpio's file list, with absolute paths so the build directory does
     # not matter. The kernel packs it itself: no root, no cpio tool.
     { printf '%s\n' "dir /dev 0755 0 0" "nod /dev/console 0600 0 0 c 5 1" \
-          "dir /proc 0555 0 0" "dir /sys 0555 0 0" "file /init $work/init 0755 0 0"
+          "dir /proc 0555 0 0" "dir /sys 0555 0 0" "file /init $work/init 0755 0 0" \
+          "file /vtest $work/vtest 0755 0 0"
       printf '%s' "$extra_files"; } > "$work/initramfs-$name.list"
 
     # The configuration: allnoconfig plus linux/riscvalhalla.config, then the
@@ -122,7 +133,8 @@ build_kernel() {
     kmake -s olddefconfig
     required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
               "CONFIG_BLK_DEV_INITRD=y" "CONFIG_EXT4_FS=y" "CONFIG_VIRTIO_BLK=y"
-              "CONFIG_SPI_SIFIVE=y" "CONFIG_MMC_SPI=y")
+              "CONFIG_SPI_SIFIVE=y" "CONFIG_MMC_SPI=y" "CONFIG_RISCV_ISA_V=y"
+              "CONFIG_RISCV_ISA_V_DEFAULT_ENABLE=y")
     if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
     required+=("${extra_required[@]}")
     for option in "${required[@]}"; do
@@ -146,6 +158,15 @@ build_kernel() {
         -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -fno-math-errno \
         -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
         -o "$work/init" "$here/init.c"
+
+    # /vtest (linux/vtest.c), the vector unit checked against scalar code; at
+    # the shell, `run /vtest`. Built the same way as /init, but for lp64d with
+    # V and its subsets, and Zbb so that GCC's bit builtins need no libgcc.
+    "${cross}gcc" -O2 -fno-tree-vectorize -ffp-contract=off -static -nostdlib -ffreestanding -fno-builtin \
+        -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -march=rv64gcv_zba_zbb_zfhmin_zvbb_zvkb_zvfhmin -mabi=lp64d \
+        -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
+        -o "$work/vtest" "$here/vtest.c"
 
     echo ">> building the $name kernel"
     kmake -j"$jobs" Image

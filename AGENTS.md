@@ -796,7 +796,9 @@ riscv-arch-test generates no vector FP arithmetic tests yet, so that part
 was checked against Spike with randomized programs (100 of 400
 instructions each, special values, every frm, masks, LMUL 1/2, 1 and 2,
 the widening and narrowing forms) under cosim. riscv-tests has no vector
-tests. Linux 6.8's config has no `RISCV_ISA_V`, so the boot never uses V.
+tests. `linux/riscvalhalla.config` turns on `RISCV_ISA_V`, and the
+initramfs's `/vtest` (`linux/vtest.c`) checks V under Linux against scalar
+code (see "The board").
 
 Zvbb (and so Zvkb, which it contains) is in `executeVectorInt` too:
 vandn, vror/vrol (vror.vi takes funct6's low bit as the immediate's sixth),
@@ -1715,6 +1717,29 @@ which meets timing with WNS +0.548 ns, 42.4k LUTs):
   even with a root filesystem card in the slot (its init does not switch
   root when /guest/Image is there). KVM_IMAGE, not KVM: the kernel's own
   makefiles use a variable named KVM, which an exported KVM=1 breaks.
+
+V under Linux on the board (checked 2026-12-09 on aefddd1's bitstream): the
+kernel from `linux/build.sh` has `CONFIG_RISCV_ISA_V` and
+`CONFIG_RISCV_ISA_V_DEFAULT_ENABLE`, and its initramfs holds `/vtest`
+(`linux/vtest.c`). At the shell, `run /vtest` (or `run /vtest N` for N
+rounds of fresh data) checks the vector unit against scalar code over random
+data and lengths: integer arithmetic at every LMUL, division's special
+cases, widening dot products and reductions, FMA, divide, square root and
+ordered sums bit for bit, conversions including Zvfhmin's, strided, indexed
+and segment accesses, masks, vcompress and vrgather, fixed point, Zvbb and
+Zvkb, GCC's own vectorized loops, vector stores and loads that fault on
+fresh pages partway through (vstart), a fault-only-first strlen up to an
+unmapped page, four processes holding patterns in all 32 registers while the
+kernel preempts them, and pipe copies the kernel does with V. It passes on
+the interpreter and on the board. Two kernel-config traps it took to get
+there: kernels before 6.15 probe the compiler with `-march=rv64iv`, which
+GCC 15 and later refuse, so `RISCV_ISA_V` silently drops out (`build.sh`
+patches the probe to `rv64imv` and now requires both options); and
+allnoconfig turns off the default-y `RISCV_ISA_V_DEFAULT_ENABLE`, without
+which AT_HWCAP has no V and a program's first vector instruction is a
+SIGILL. Linux discards the vector registers on every system call (the ABI
+clobbers them), so a test of the context switch must not make one between
+setting the registers and checking them.
 
 Vivado reads some SystemVerilog differently from Verilator, and the
 difference shows only on the board. The one found so far: `rtl/tlb.sv`'s
