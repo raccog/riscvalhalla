@@ -437,7 +437,8 @@ fpga-nexys: obj_dir/rtl/bootrom.hex obj_dir/nexys-a7.dtb
 	cp $(FPGA_NEXYS_SRC) $(FPGA_NEXYS_DIR)/src/
 	printf '%s\n' $(addprefix src/,$(notdir $(FPGA_NEXYS_SRC))) > $(FPGA_NEXYS_DIR)/files.f
 	cp obj_dir/rtl/bootrom.hex rtl/fpga/litedram/litedram_core_rom.init rtl/fpga/litedram/litedram_core_sram.init \
-		rtl/fpga/nexys_a7.xdc rtl/fpga/vivado/build.tcl obj_dir/nexys-a7.dtb $(FPGA_NEXYS_DIR)/
+		rtl/fpga/nexys_a7.xdc rtl/fpga/vivado/build.tcl rtl/fpga/vivado/program.tcl \
+		obj_dir/nexys-a7.dtb $(FPGA_NEXYS_DIR)/
 	@echo "staged in $(FPGA_NEXYS_DIR): cd there and run vivado -mode batch -source build.tcl"
 obj_dir/nexys-a7.dtb: dts/nexys-a7.dts dts/riscvalhalla-rtl.dts
 	@mkdir -p obj_dir

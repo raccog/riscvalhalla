@@ -1514,6 +1514,25 @@ check `timing.rpt` ("All user specified timing constraints are met") rather
 than the `.bit`. Linux boots on the board to the shell (OpenSBI 1.5.1's
 fw_jump and the kernel from `linux/build.sh`, through `tools/fpga-load.py`).
 
+Running Linux on the board, from the repository on the machine the board's
+USB cable is plugged into (Ryan's hornet: Vivado on PATH, the UART at
+/dev/ttyUSB1; on a Mac it is /dev/cu.usbserial-*1):
+
+1. `boot/` (gitignored) needs `fw_jump.bin` (stock OpenSBI 1.5.1, generic
+   fw_jump, from the release's opensbi-1.5.1-rv-bin.tar.xz) and `Image`
+   (`linux/build.sh`). pyserial and dtc must be installed.
+2. `make fpga-nexys`, then in `obj_dir/fpga/nexys_a7`: `vivado -mode batch
+   -source build.tcl` (about 8 minutes on hornet; check `timing.rpt`), and
+   `vivado -mode batch -nojournal -nolog -source program.tcl` to load
+   `nexys_a7.bit` over JTAG. Programming resets the board, so no button is
+   needed; it is also the way to start over without pressing CPU_RESET.
+3. Wait for LED 0 (DRAM calibrated; a few seconds), make sure nothing else
+   has the serial port open (screen, a previous loader), then from the
+   repository root: `python3 tools/fpga-load.py /dev/ttyUSB1 --kernel
+   boot/Image`. It loads at 3 Mbaud (about 12 s), jumps, and becomes a
+   terminal at 115200; Linux reaches the shell in about two seconds.
+   Ctrl-] leaves the terminal (the board keeps running).
+
 Vivado reads some SystemVerilog differently from Verilator, and the
 difference shows only on the board. The one found so far: `rtl/tlb.sv`'s
 lookup read the entry arrays by an index passed into a function
