@@ -62,6 +62,11 @@ module soc (
     output logic        uart_rx_full,
     output logic [15:0] uart_divisor,
 
+    output logic        spi_sck,
+    output logic        spi_mosi,
+    input  logic        spi_miso,
+    output logic        spi_cs_n,
+
     output logic        finisher_valid,
     output logic [31:0] finisher_value,
 
@@ -112,6 +117,7 @@ module soc (
     output logic        dbg_virt
 );
     localparam int UART_IRQ = 10;
+    localparam int SPI_IRQ  = 11;
 
     logic        c_req_valid, c_req_ready, c_req_we, c_rsp_valid, c_rsp_err;
     logic [63:0] c_req_addr, c_req_wdata, c_rsp_rdata;
@@ -141,8 +147,9 @@ module soc (
     wire hit_clint = c_req_addr[63:16] == 48'h0200;
     wire hit_plic  = c_req_addr[63:26] == 38'h3;
     wire hit_uart  = c_req_addr[63:8]  == 56'h10_0000;
+    wire hit_spi   = c_req_addr[63:12] == 52'h1_0040;
     wire hit_fin   = c_req_addr[63:12] == 52'h100;
-    wire hit_dev   = hit_clint || hit_plic || hit_uart || hit_fin;
+    wire hit_dev   = hit_clint || hit_plic || hit_uart || hit_spi || hit_fin;
 
     // Responses come back in request order: a device answers in the next
     // cycle, memory whenever it likes. So a device request waits until no
@@ -170,7 +177,8 @@ module soc (
     end
 
     logic        clint_rv, plic_rv, plic_err, uart_rv, uart_err, uart_irq;
-    logic [63:0] clint_rd, plic_rd, uart_rd;
+    logic        spi_rv, spi_err, spi_irq;
+    logic [63:0] clint_rd, plic_rd, uart_rd, spi_rd;
 
     clint u_clint (
         .clk, .rst, .tick(mtime_tick),
@@ -181,7 +189,7 @@ module soc (
     );
 
     plic #(.NSRC(32)) u_plic (
-        .clk, .rst, .src(32'(uart_irq) << UART_IRQ),
+        .clk, .rst, .src((32'(uart_irq) << UART_IRQ) | (32'(spi_irq) << SPI_IRQ)),
         .req_valid(dev_take && hit_plic), .req_addr(c_req_addr[25:0]), .req_size(c_req_size),
         .req_we(c_req_we), .req_wdata(c_req_wdata[31:0]),
         .rsp_valid(plic_rv), .rsp_rdata(plic_rd), .rsp_err(plic_err),
@@ -198,6 +206,14 @@ module soc (
         .rx_full(uart_rx_full), .divisor(uart_divisor), .irq(uart_irq)
     );
 
+    spi u_spi (
+        .clk, .rst,
+        .req_valid(dev_take && hit_spi), .req_addr(c_req_addr[11:0]), .req_size(c_req_size),
+        .req_we(c_req_we), .req_wdata(c_req_wdata[31:0]),
+        .rsp_valid(spi_rv), .rsp_rdata(spi_rd), .rsp_err(spi_err),
+        .spi_sck, .spi_mosi, .spi_miso, .spi_cs_n, .irq(spi_irq)
+    );
+
     // The finisher reads zero and takes any write, as QEMU's sifive_test
     // and the interpreter's do; only the codes above at offset 0 count.
     logic fin_rv;
@@ -210,9 +226,9 @@ module soc (
         finisher_value <= c_req_wdata[31:0];
     end
 
-    wire dev_rv = clint_rv || plic_rv || uart_rv || fin_rv;
-    wire [63:0] dev_rd = clint_rv ? clint_rd : plic_rv ? plic_rd : uart_rv ? uart_rd : '0;
-    wire dev_err = (plic_rv && plic_err) || (uart_rv && uart_err);
+    wire dev_rv = clint_rv || plic_rv || uart_rv || spi_rv || fin_rv;
+    wire [63:0] dev_rd = clint_rv ? clint_rd : plic_rv ? plic_rd : uart_rv ? uart_rd : spi_rv ? spi_rd : '0;
+    wire dev_err = (plic_rv && plic_err) || (uart_rv && uart_err) || (spi_rv && spi_err);
     assign c_rsp_valid = dmem_rsp_valid || dev_rv;
     assign c_rsp_rdata = dev_rv ? dev_rd : dmem_rsp_rdata;
     assign c_rsp_err   = dev_rv ? dev_err : dmem_rsp_err;

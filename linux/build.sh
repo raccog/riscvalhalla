@@ -109,7 +109,8 @@ kmake -s KCONFIG_ALLCONFIG="$allconfig" allnoconfig
     --set-str INITRAMFS_SOURCE "$work/initramfs.list"
 kmake -s olddefconfig
 required=("CONFIG_FPU=y" "CONFIG_SIFIVE_PLIC=y" "CONFIG_SERIAL_8250_CONSOLE=y"
-          "CONFIG_BLK_DEV_INITRD=y")
+          "CONFIG_BLK_DEV_INITRD=y" "CONFIG_EXT4_FS=y" "CONFIG_VIRTIO_BLK=y"
+          "CONFIG_SPI_SIFIVE=y" "CONFIG_MMC_SPI=y")
 if [ -n "${DEBUG_INFO:-}" ]; then required+=("CONFIG_DEBUG_INFO_DWARF5=y"); fi
 for option in "${required[@]}"; do
     grep -qx "$option" "$work/build/.config" || {

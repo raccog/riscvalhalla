@@ -106,6 +106,36 @@ module fpga_parts_tb;
             if (sent.size()) void'(sent.pop_front());
         end
 
+    // ---- spi, looped back ------------------------------------------------
+    logic        spi_req_valid = 0, spi_req_we = 0, spi_rsp_valid, spi_rsp_err;
+    logic [11:0] spi_req_addr = 0;
+    logic [3:0]  spi_req_size = 4'd4;
+    logic [31:0] spi_req_wdata = 0;
+    logic [63:0] spi_rsp_rdata;
+    logic        spi_sck, spi_mosi, spi_cs_n, spi_irq;
+    spi uspi (
+        .clk, .rst,
+        .req_valid(spi_req_valid), .req_addr(spi_req_addr), .req_size(spi_req_size),
+        .req_we(spi_req_we), .req_wdata(spi_req_wdata),
+        .rsp_valid(spi_rsp_valid), .rsp_rdata(spi_rsp_rdata), .rsp_err(spi_rsp_err),
+        .spi_sck, .spi_mosi, .spi_miso(spi_mosi), .spi_cs_n, .irq(spi_irq)
+    );
+    task automatic spi_wr(input logic [11:0] a, input logic [31:0] d);
+        spi_req_valid = 1; spi_req_we = 1; spi_req_addr = a; spi_req_size = 4'd4; spi_req_wdata = d;
+        @(negedge clk);
+        spi_req_valid = 0;
+        while (!spi_rsp_valid) @(negedge clk);
+        if (spi_rsp_err) begin $display("spi: write err at %03x", a); errors++; end
+    endtask
+    task automatic spi_rd(input logic [11:0] a, output logic [31:0] d);
+        spi_req_valid = 1; spi_req_we = 0; spi_req_addr = a; spi_req_size = 4'd4; spi_req_wdata = 0;
+        @(negedge clk);
+        spi_req_valid = 0;
+        while (!spi_rsp_valid) @(negedge clk);
+        if (spi_rsp_err) begin $display("spi: read err at %03x", a); errors++; end
+        d = spi_rsp_rdata[31:0];
+    endtask
+
     initial begin
         for (int i = 0; i < 256; i++) begin
             dram[i] = 64'(i) * 64'h0101_0101_0101_0101;
@@ -152,11 +182,54 @@ module fpga_parts_tb;
         end
         while (sent.size() != 0 && errors < 10) @(posedge clk);
 
+        // Test rtl/spi.sv: CS auto-probe, all 4 CPOL/CPHA modes, 8-byte burst
+        // loopback with RXWM watermark interrupt and TX-only fmt.dir suppression.
+        begin
+            logic [31:0] v;
+            spi_wr(12'h014, 32'hffff_ffff);
+            spi_rd(12'h014, v);
+            if (v != 32'd1) begin $display("spi: csdef probe got %08x, exp 1", v); errors++; end
+            spi_wr(12'h000, 32'd1);   // sckdiv = 1
+            spi_wr(12'h018, 32'd2);   // csmode = HOLD
+            for (int mode = 0; mode < 4; mode++) begin
+                logic [7:0] pat [8];
+                spi_wr(12'h004, 32'(mode));
+                spi_wr(12'h040, 32'h0008_0000); // 8-bit MSB-first, full duplex
+                spi_wr(12'h054, 32'd7);         // rxmark = 7 -> RXWM when 8 bytes arrive
+                spi_wr(12'h070, 32'd2);         // enable RXWM irq
+                for (int k = 0; k < 8; k++) begin
+                    pat[k] = 8'($urandom);
+                    spi_wr(12'h048, {24'd0, pat[k]});
+                end
+                while (!spi_irq) @(negedge clk);
+                spi_wr(12'h070, 32'd0);
+                for (int k = 0; k < 8; k++) begin
+                    spi_rd(12'h04c, v);
+                    if (v[31] || v[7:0] != pat[k]) begin
+                        $display("spi: mode %0d byte %0d got %08x, exp %02x", mode, k, v, pat[k]);
+                        errors++;
+                    end
+                end
+                spi_rd(12'h04c, v);
+                if (!v[31]) begin $display("spi: rx fifo not empty after drain"); errors++; end
+            end
+            // TX-only mode (fmt.dir=1) must not push into RX FIFO.
+            spi_wr(12'h004, 32'd0);
+            spi_wr(12'h040, 32'h0008_0008);
+            spi_wr(12'h050, 32'd1);
+            spi_wr(12'h070, 32'd1);
+            spi_wr(12'h048, 32'h5a);
+            while (!spi_irq) @(negedge clk);
+            spi_rd(12'h04c, v);
+            if (!v[31]) begin $display("spi: fmt.dir=1 pushed into rx fifo"); errors++; end
+            spi_wr(12'h018, 32'd0);
+        end
+
         if (errors) begin
             $display("fpga-parts: FAIL (%0d errors)", errors);
             $fatal(1);
         end
-        $display("fpga-parts: PASS (2000 bridge transactions, 64 UART bytes)");
+        $display("fpga-parts: PASS (2000 bridge transactions, 64 UART bytes, 32 SPI loopback bytes)");
         $finish;
     end
     initial begin

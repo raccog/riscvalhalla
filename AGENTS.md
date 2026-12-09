@@ -18,10 +18,10 @@ make rtl-sim <elf>         # one ELF on the RTL, against Spike when it is instal
 make rtl-tests             # RTL_TESTS (riscv-tests and directed tests) on the RTL
 make rtl-selftest          # the harness's own check, on a stand-in core
 make rtl-fpu-test          # rtl/fpu.sv alone, against Spike's softfloat
-make rtl-boot [KERNEL=Image] # boot boot/fw_jump.bin (and Linux) on the RTL core
+make rtl-boot [KERNEL=Image] [SD=rootfs.ext2] # boot boot/fw_jump.bin (and Linux) on the RTL core
 make rtl-system-tests      # RTL_TESTS on the board's system model (cache, boot ROM)
-make rtl-system-boot [KERNEL=Image] # the same boot through the board's memory system
-make rtl-fpga-parts-test   # the DRAM bridge and UART serializer, self-checking
+make rtl-system-boot [KERNEL=Image] [SD=rootfs.ext2] # the same boot through the board's memory system
+make rtl-fpga-parts-test   # the DRAM bridge, UART serializer and SPI master, self-checking
 make fpga-nexys            # stage the Nexys A7 build for Vivado (obj_dir/fpga/nexys_a7)
 tools/fpga-load.py PORT --kernel boot/Image # boot Linux on the board over its UART
 make bench                 # CoreMark and Dhrystone on the RTL core (ideal bus) and the system model
@@ -30,7 +30,8 @@ make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
-make boot [KERNEL=Image]   # boot boot/fw_jump.bin (gitignored) on the release build
+make rootfs                # build boot/rootfs.ext2 (16 MiB lp64d ext2 rootfs)
+make boot [KERNEL=Image] [DISK=rootfs.ext2] # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
 make cosim                 # obj_dir/cosim/{simulate,machine}: --cosim checks against Spike
@@ -341,10 +342,18 @@ implementation of the same hart (see "RTL" below).
   interrupt.
 - `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
   segments, sections, and the entry point.
+- `src/virtio_blk.{h,cpp}` — a VirtIO-MMIO v2 block device (`0x10001000`,
+  PLIC source 1) attached via `Platform::attachDisk` (`machine --disk FILE`,
+  `--disk-ro`, `make boot DISK=boot/rootfs.ext2`). Reports `DeviceID = 0`
+  when unattached so Linux's `virtio-mmio` driver skips it cleanly; when
+  attached, serves synchronous scatter-gather `IN`, `OUT`, `FLUSH` and
+  `GET_ID` requests directly against the host image file. `tests/virtio_blk.cpp`
+  covers feature negotiation, read/write/read-only enforcement and interrupts.
 - `src/platform.{h,cpp}` — `Platform`, a bootable machine: RAM at
   `0x80000000`, the test finisher (`sifive,test0`) at `0x100000`, the CLINT
-  at `0x2000000`, the PLIC at `0xc000000` and the UART at `0x10000000` on
-  PLIC source 10, matching QEMU's virt board so
+  at `0x2000000`, the PLIC at `0xc000000`, the UART at `0x10000000` on
+  PLIC source 10, and VirtIO-MMIO block storage at `0x10001000` on PLIC
+  source 1, matching QEMU's virt board so
   its device trees and OpenSBI's generic build work unchanged. Its loaders
   copy images into the one RAM region (not through `Memory::loadElf`, whose
   per-segment regions would be dropped for sharing RAM's base) and refuse
@@ -393,9 +402,13 @@ implementation of the same hart (see "RTL" below).
   only the two outputs land in the checkout, and source paths in vmlinux's
   DWARF are `/work/linux-<version>/...`. It was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
   24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
-  20-40M steps, and `poweroff` ends the run with status 0. With F, D and
-  `CONFIG_FPU`, a full lp64d userland (BusyBox on a distribution libc) can
-  run; what is missing is only a way to get one into the initramfs.
+  20-40M steps, and `poweroff` ends the run with status 0. `linux/build-rootfs.sh`
+  (`make rootfs`) builds a 16 MiB `lp64d` ext2 root filesystem at
+  `boot/rootfs.ext2` (using `mke2fs -d`, no root required; set `BUSYBOX=1` or
+  `BUSYBOX_SRC=` to bundle BusyBox, otherwise builds a static glibc shell and
+  `hello_fp`). `init.c` also includes `lsblk`/`mount`/`umount`/`switch` and
+  automatically mounts and switches root to `/dev/vda[1]` or `/dev/mmcblk0[p1]`
+  when attached (polling briefly for `mmc_spi`'s async card scan).
 - `tools/machine.cpp` — the command-line front end over `Platform`. Its
   `onIdle` sleeps for each skip's length in guest time (steps /
   `--steps-per-tick` at `--timebase`, 10 MHz by default), so an idle guest's
@@ -1423,10 +1436,15 @@ RVFI `order` out of sequence.
 The model is `rtl/soc.sv`: the core with the platform's devices in RTL,
 at `src/platform.h`'s addresses on the data bus (everything else on it, and
 the whole instruction bus, goes out to the testbench's memory, as it will to
-the board's): `rtl/clint.sv`, `rtl/plic.sv` (31 sources, two contexts) and
+the board's): `rtl/clint.sv`, `rtl/plic.sv` (31 sources, two contexts),
 `rtl/uart.sv`, a 16550A with the interpreter's register behaviour and 16-byte
 FIFOs, which speaks bytes (`uart_tx_*`, `uart_rx_*`; the board serializes
-them). Each device answers a request in the next cycle; the SoC keeps
+them), and `rtl/spi.sv`, a SiFive-compatible SPI master (`"sifive,spi0"` at
+`0x10040000`, PLIC source 11, 8-byte TX/RX FIFOs, all four CPOL/CPHA modes,
+`csmode` AUTO/HOLD/OFF, `fmt.dir` TX-only RX suppression and TXWM/RXWM IRQs)
+wired to the Nexys A7 microSD slot in `rtl/fpga/nexys_a7.{sv,xdc}` and to a
+SPI-mode SDHC v2.0 card model (`rtl/tb/sd_spi.h`, `--sd FILE` / `SD=`) in the
+Verilator testbench. Each device answers a request in the next cycle; the SoC keeps
 responses in order by holding a device request while a memory one is out and
 the reverse. The interrupt lines are registered (a cycle behind the
 registers), which lockstep allows since the core reports the lines each step

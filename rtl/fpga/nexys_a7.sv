@@ -33,6 +33,16 @@ module nexys_a7 #(
     output logic        uart_rxd_out,   // to the host (D4)
     output logic [15:0] led,
 
+    // microSD slot in SPI mode: sd_reset is active-low power enable (0 = on).
+    output logic        sd_reset,       // E2
+    input  logic        sd_cd,          // A1
+    output logic        sd_sck,         // B1
+    output logic        sd_cmd,         // C1 (MOSI)
+    input  logic        sd_dat0,        // C2 (MISO)
+    output logic        sd_dat1,        // E1 (unused in SPI mode, held high)
+    output logic        sd_dat2,        // F1 (unused in SPI mode, held high)
+    output logic        sd_dat3,        // D2 (CS_N)
+
     output logic [12:0] ddram_a,
     output logic [2:0]  ddram_ba,
     output logic        ddram_ras_n,
@@ -141,6 +151,7 @@ module nexys_a7 #(
         .uart_tx_valid(tx_valid), .uart_tx_data(tx_data), .uart_tx_ready(tx_ready),
         .uart_tx_busy(tx_busy), .uart_rx_valid(rx_valid), .uart_rx_data(rx_data),
         .uart_rx_full(rx_full), .uart_divisor(divisor),
+        .spi_sck(sd_sck), .spi_mosi(sd_cmd), .spi_miso(sd_dat0), .spi_cs_n(sd_dat3),
         .finisher_valid(fin_valid), .finisher_value(fin_value),
         .io_valid(), .io_addr(), .io_size(), .io_we(), .io_wdata(), .io_rdata(), .io_err(),
         .rvfi_valid(), .rvfi_order(), .rvfi_insn(), .rvfi_trap(), .rvfi_intr(),
@@ -167,9 +178,15 @@ module nexys_a7 #(
         .tx_valid, .tx_data, .tx_ready, .tx_busy, .txd(soc_txd),
         .rxd(uart_txd_in), .rx_valid, .rx_data
     );
+    // Power the microSD slot once the board leaves hard reset; unused SD data
+    // lines stay high in SPI mode.
+    assign sd_reset = rst_hard;
+    assign sd_dat1  = 1'b1;
+    assign sd_dat2  = 1'b1;
+
     // The receive FIFO's level is the 16550's to judge (an overrun); the
     // line cannot be paused.
-    wire unused = rx_full ^ ddram_reset_n ^ dram_locked ^ (^fin_value[31:24]);
+    wire unused = rx_full ^ ddram_reset_n ^ dram_locked ^ sd_cd ^ (^fin_value[31:24]);
 
     // LiteDRAM's log until the DRAM is ready, the system's after. Its UART
     // runs in its own clock: resynchronize before it leaves.

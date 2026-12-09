@@ -36,6 +36,8 @@ static void usage(const char *argv0) {
         << "  --kernel FILE         raw kernel Image, loaded at 0x80200000\n"
         << "  --dtb FILE            device tree blob, loaded at the top of RAM;\n"
         << "                        its address is passed in a1\n"
+        << "  --disk FILE           attach a VirtIO-MMIO block device image\n"
+        << "  --disk-ro             attach --disk read-only\n"
         << "  --ram MIB             RAM size in MiB (default 128)\n"
         << "  --steps-per-tick N    hart steps per mtime tick (default 1); the\n"
         << "                        device tree's timebase-frequency should be\n"
@@ -108,7 +110,8 @@ static bool parseNumber(const char *text, u64 &value) {
 }
 
 int main(int argc, char **argv) {
-    std::string firmware, kernel, dtb;
+    std::string firmware, kernel, dtb, disk;
+    bool diskRo = false;
     u64 ramMiB = PLATFORM_DEFAULT_RAM_SIZE >> 20;
     u64 stepsPerTick = 1;
     u64 maxSteps = 0;
@@ -140,6 +143,8 @@ int main(int argc, char **argv) {
         };
         if (arg == "--kernel") kernel = value();
         else if (arg == "--dtb") dtb = value();
+        else if (arg == "--disk") disk = value();
+        else if (arg == "--disk-ro") diskRo = true;
         else if (arg == "--ram") ramMiB = number();
         else if (arg == "--steps-per-tick") stepsPerTick = number();
         else if (arg == "--max-steps") maxSteps = number();
@@ -180,6 +185,7 @@ int main(int argc, char **argv) {
         entry = platform.loadFirmware(firmware);
         if (!kernel.empty()) platform.loadKernel(kernel);
         if (!dtb.empty()) dtbAddr = platform.loadDtb(dtb);
+        if (!disk.empty()) platform.blk->attachFile(disk, diskRo);
     } catch (const std::exception &e) {
         std::cerr << "machine: " << e.what() << "\n";
         return 2;

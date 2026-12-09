@@ -128,6 +128,12 @@
         reg = <0x0 0x80000000 0x0 0x8000000>;
     };
 
+    sysclk: sysclk {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <48000000>;
+    };
+
     soc {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -172,6 +178,28 @@
             clock-frequency = <3686400>;
             interrupt-parent = <&plic>;
             interrupts = <10>;
+        };
+
+        spi0: spi@10040000 {
+            compatible = "sifive,spi0";
+            reg = <0x0 0x10040000 0x0 0x1000>;
+            clocks = <&sysclk>;
+            interrupt-parent = <&plic>;
+            interrupts = <11>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            mmc@0 {
+                compatible = "mmc-spi-slot";
+                reg = <0>;
+                // 16 MHz rounds up to sckdiv=1 (12 MHz SCK on 48 MHz clk) while
+                // clearing spi-sifive's 12.8 MHz polling threshold so bulk I/O
+                // does not take an IRQ every 8 bytes.
+                spi-max-frequency = <16000000>;
+                voltage-ranges = <3200 3400>;
+                disable-wp;
+                broken-cd;
+            };
         };
     };
 };

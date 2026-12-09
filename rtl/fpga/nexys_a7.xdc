@@ -22,6 +22,15 @@ set_property -dict {PACKAGE_PIN V15 IOSTANDARD LVCMOS33} [get_ports {led[12]}]
 set_property -dict {PACKAGE_PIN V14 IOSTANDARD LVCMOS33} [get_ports {led[13]}]
 set_property -dict {PACKAGE_PIN V12 IOSTANDARD LVCMOS33} [get_ports {led[14]}]
 set_property -dict {PACKAGE_PIN V11 IOSTANDARD LVCMOS33} [get_ports {led[15]}]
+# microSD connector (SPI mode): sd_reset is active-low power enable.
+set_property -dict {PACKAGE_PIN E2 IOSTANDARD LVCMOS33} [get_ports {sd_reset}]
+set_property -dict {PACKAGE_PIN A1 IOSTANDARD LVCMOS33 PULLUP true} [get_ports {sd_cd}]
+set_property -dict {PACKAGE_PIN B1 IOSTANDARD LVCMOS33} [get_ports {sd_sck}]
+set_property -dict {PACKAGE_PIN C1 IOSTANDARD LVCMOS33} [get_ports {sd_cmd}]
+set_property -dict {PACKAGE_PIN C2 IOSTANDARD LVCMOS33 PULLUP true} [get_ports {sd_dat0}]
+set_property -dict {PACKAGE_PIN E1 IOSTANDARD LVCMOS33} [get_ports {sd_dat1}]
+set_property -dict {PACKAGE_PIN F1 IOSTANDARD LVCMOS33} [get_ports {sd_dat2}]
+set_property -dict {PACKAGE_PIN D2 IOSTANDARD LVCMOS33} [get_ports {sd_dat3}]
 # The board routes DDR2 signals (ddram_dq[7], ddram_clk_n) through bank 34's
 # VREF pins, so the bank's SSTL18 reference has to be internal: VCCO/2 = 0.9 V.
 set_property INTERNAL_VREF 0.900 [get_iobanks 34]
@@ -89,8 +98,8 @@ set_clock_groups -asynchronous \
     -group [get_clocks -of_objects [get_pins -hierarchical -filter {NAME =~ u_dram/*PLLE2_ADV*/CLKOUT*}]]
 
 # Inputs and outputs nothing times against.
-set_false_path -from [get_ports {cpu_resetn uart_txd_in}]
-set_false_path -to [get_ports {uart_rxd_out led[*]}]
+set_false_path -from [get_ports {cpu_resetn uart_txd_in sd_cd sd_dat0}]
+set_false_path -to [get_ports {uart_rxd_out led[*] sd_reset sd_sck sd_cmd sd_dat1 sd_dat2 sd_dat3}]
 
 # LiteDRAM's own (from the generator's litedram_core.xdc, whose pin lines are
 # placeholders): its reset synchronizers.

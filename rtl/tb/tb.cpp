@@ -57,6 +57,7 @@
 #include "Vcore.h"
 #include "verilated.h"
 #include "verilated_fst_c.h"
+#include "sd_spi.h"
 
 #include "commit.h"
 #include "elf.h"
@@ -151,6 +152,7 @@ struct Options {
     std::string kernel;
     std::string dtb;
     std::string rom;        // the system model's boot ROM image
+    std::string sd;         // SPI-mode SDHC card image
     u64 progress = 0;
     bool profile = false;
     std::vector<std::string> elfs;
@@ -418,6 +420,7 @@ private:
 #endif
     std::ofstream commitLog;
     Bus imem, dmem;
+    SdSpiCard sdCard;
     u64 cycle = 0;
     u64 tohost = 0;
     u64 busTohostCycle = 0;     // when the bus last saw tohost's upper half stored, or 0
@@ -476,6 +479,7 @@ void Testbench::tick() {
     // cycles keeps it still between a step's interrupt decision and its RVFI
     // record, so the time a CSR read sees is the one the commit hands Spike.
     top->mtime_tick = tickNow;
+    top->spi_miso = sdCard.step(top->spi_sck, top->spi_mosi, top->spi_cs_n);
     // The console takes a byte every cycle; keyboard input waits for room,
     // and is polled only every so often, off the per-cycle path.
     top->uart_tx_ready = !rst;
@@ -742,6 +746,7 @@ Result Testbench::run(const std::string &path) {
     if (boot) {
         try {
             elf.header.entry = setUpBoot(opt, memory, jumpTo, viaLoader);
+            if (!opt.sd.empty()) sdCard.attach(opt.sd);
         } catch (const std::exception &e) {
             result.detail = std::string("could not set up the boot: ") + e.what();
             return result;
@@ -985,7 +990,7 @@ Result Testbench::run(const std::string &path) {
                  "           [--cosim-log FILE]\n"
                  "           [--commit-log FILE] [--wave FILE.fst] [--mem-latency N]\n"
                  "           [--mem-stall PERCENT] [--seed N] [--ram MIB] [--profile] [-v] <elf>...\n"
-                 "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--progress STEPS] [options]\n";
+                 "       sim --boot FW [--kernel IMAGE] [--dtb DTB] [--sd FILE] [--progress STEPS] [options]\n";
     std::exit(2);
 }
 
@@ -1013,6 +1018,7 @@ Options parse(int argc, char **argv) {
         else if (a == "--kernel") o.kernel = value();
         else if (a == "--dtb") o.dtb = value();
         else if (a == "--rom") o.rom = value();
+        else if (a == "--sd") o.sd = value();
         else if (a == "--progress") o.progress = std::stoull(value());
         else if (a == "--profile") o.profile = true;
         else if (a == "-v") o.verbose = true;

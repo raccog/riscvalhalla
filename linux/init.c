@@ -132,12 +132,65 @@ static void fpu(void) {
            mine || theirs ? "CORRUPTED" : "ok");
 }
 
+static void lsblk(void) {
+    ls("/sys/block");
+}
+
+static int mount_disk(const char *dev, const char *dir) {
+    mkdir(dir, 0755);
+    if (mount(dev, dir, "ext4", 0, NULL) == 0) return 0;
+    if (mount(dev, dir, "ext2", 0, NULL) == 0) return 0;
+    return -1;
+}
+
+static void switch_to_disk(const char *dev) {
+    if (mount_disk(dev, "/mnt") < 0) {
+        printf("switch: mount %s failed: error %d\n", dev, errno);
+        return;
+    }
+    struct stat st;
+    if (stat("/mnt/sbin/init", &st) < 0) {
+        printf("switch: %s has no /sbin/init\n", dev);
+        umount2("/mnt", 0);
+        return;
+    }
+    printf("riscvalhalla: switching root to %s\n", dev);
+    mkdir("/mnt/proc", 0555);
+    mkdir("/mnt/sys", 0555);
+    mkdir("/mnt/dev", 0755);
+    mount("/proc", "/mnt/proc", NULL, MS_MOVE, NULL);
+    mount("/sys", "/mnt/sys", NULL, MS_MOVE, NULL);
+    mount("/dev", "/mnt/dev", NULL, MS_MOVE, NULL);
+    if (chdir("/mnt") == 0 && chroot(".") == 0) {
+        char *argv[] = { "/sbin/init", NULL };
+        char *envp[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin", "HOME=/root", "TERM=vt100", NULL };
+        execve("/sbin/init", argv, envp);
+    }
+    printf("switch: exec /sbin/init failed: error %d\n", errno);
+}
+
+static const char *find_rootfs_dev(void) {
+    static const char *const cands[] = { "/dev/vda1", "/dev/vda", "/dev/mmcblk0p1", "/dev/mmcblk0" };
+    for (unsigned i = 0; i < sizeof(cands) / sizeof(cands[0]); ++i) {
+        int fd = open(cands[i], O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            return cands[i];
+        }
+    }
+    return NULL;
+}
+
 static void help(void) {
     put("commands:\n"
         "  echo ARGS...   print the arguments\n"
         "  cat FILE       print a file\n"
         "  ls [DIR]       list a directory\n"
         "  cd DIR         change directory\n"
+        "  lsblk          list block devices\n"
+        "  mount DEV DIR  mount an ext2/ext4 block device\n"
+        "  umount DIR     unmount a filesystem\n"
+        "  switch [DEV]   mount disk and exec /sbin/init on it\n"
         "  uname          the kernel's version banner\n"
         "  cpuinfo        /proc/cpuinfo, the ISA the kernel saw\n"
         "  uptime         seconds since boot (guest time)\n"
@@ -176,6 +229,18 @@ static void run(int argc, char **argv) {
         ls(argc > 1 ? argv[1] : ".");
     } else if (!strcmp(cmd, "cd")) {
         if (chdir(argc > 1 ? argv[1] : "/") < 0) printf("cd: error %d\n", errno);
+    } else if (!strcmp(cmd, "lsblk")) {
+        lsblk();
+    } else if (!strcmp(cmd, "mount")) {
+        if (argc < 3) put("usage: mount DEV DIR\n");
+        else if (mount_disk(argv[1], argv[2]) < 0) printf("mount: error %d\n", errno);
+    } else if (!strcmp(cmd, "umount")) {
+        if (argc < 2) put("usage: umount DIR\n");
+        else if (umount2(argv[1], 0) < 0) printf("umount: error %d\n", errno);
+    } else if (!strcmp(cmd, "switch")) {
+        const char *dev = argc > 1 ? argv[1] : find_rootfs_dev();
+        if (!dev) put("switch: no block device found\n");
+        else switch_to_disk(dev);
     } else if (!strcmp(cmd, "uname")) {
         cat("/proc/version");
     } else if (!strcmp(cmd, "cpuinfo")) {
@@ -204,6 +269,19 @@ int main(void) {
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+
+    // If a block device with /sbin/init is attached (virtio-blk or SPI SD),
+    // switch into its root filesystem automatically. mmc_spi probes cards
+    // asynchronously in a workqueue, so wait briefly when an MMC host exists.
+    const char *rootdev = find_rootfs_dev();
+    struct stat st;
+    if (!rootdev && stat("/sys/class/mmc_host/mmc0", &st) == 0) {
+        for (int i = 0; i < 20 && !rootdev; ++i) {
+            msleep(20);
+            rootdev = find_rootfs_dev();
+        }
+    }
+    if (rootdev) switch_to_disk(rootdev);
 
     put("\nriscvalhalla: Linux userspace is up (pid ");
     printf("%d). Type help.\n", getpid());

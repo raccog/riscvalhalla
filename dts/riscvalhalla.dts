@@ -171,5 +171,14 @@
             interrupt-parent = <&plic>;
             interrupts = <10>;
         };
+
+        // VirtIO-MMIO block slot (matches QEMU virt). When no --disk image is
+        // attached, DeviceID reads 0 and Linux skips the slot.
+        virtio_mmio@10001000 {
+            compatible = "virtio,mmio";
+            reg = <0x0 0x10001000 0x0 0x1000>;
+            interrupt-parent = <&plic>;
+            interrupts = <1>;
+        };
     };
 };
