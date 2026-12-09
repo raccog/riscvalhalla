@@ -79,6 +79,8 @@ module counters
         endcase
     endfunction
 
+    logic [31:0] of_bits;       // overflow bits, for scountovf (set below)
+
     function automatic logic [64:0] read_csr(logic [11:0] a);   // {exists, value}
         if (a == CSR_MCOUNTEREN)    return {1'b1, 32'b0, mcounteren};
         if (a == CSR_SCOUNTEREN)   return {1'b1, 32'b0, scounteren};
@@ -96,7 +98,6 @@ module counters
         return {1'b0, 64'd0};
     endfunction
 
-    logic [31:0] of_bits;
     always_comb begin
         of_bits = '0;
         for (int i = 3; i <= 31; i++) of_bits[i] = event_[i][63];

@@ -451,6 +451,12 @@ module core
     logic [1:0]  fq_head;
     logic [2:0]  fq_count;
 
+    // Declared before their first use: Vivado takes an identifier used ahead
+    // of its declaration for an implicit one-bit net (f_va into the ITLB
+    // was one bit wide, so no fetch ever hit once paging was on).
+    wire [63:0]  f_va = fpc;
+    logic        a1_valid, a2_valid;
+    logic        a1_lp;
     logic        itlb_hit;
     logic [43:0] itlb_ppn;
     logic [5:0]  itlb_perm;
@@ -464,7 +470,6 @@ module core
     // requested in the next cycle, so that what decides a redirect (EX's
     // compare, MEM's trap) never reaches the ITLB, PMP and the bus in the
     // same cycle.
-    wire [63:0] f_va = fpc;
     wire itlb_ok = itlb_hit && !perm_bad(itlb_perm, 1'b1, 1'b0, priv == PRIV_S, sum, mxr);
     // The ITLB's answer for fpc's page is kept (ft_*), so that a request
     // goes from registers through PMP alone: a cycle with none (after a
@@ -662,7 +667,6 @@ module core
     logic        m_flt_none;
     logic [63:0] m_result;
     logic        m_ld_fwd;      // MEM's load has its value in m_result already
-    logic        a1_valid, a2_valid;
     stage_t      a1, a2;
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic made_late(decoded_t t);     // the result is MEM's own
@@ -1086,7 +1090,7 @@ module core
     logic        lp_valid;
     logic [51:0] lp_vpn;
     logic [43:0] lp_ppn;
-    wire        a1_lp      = lp_valid && a1.d.kind == K_LOAD && a1.va[63:12] == lp_vpn;
+    assign      a1_lp      = lp_valid && a1.d.kind == K_LOAD && a1.va[63:12] == lp_vpn;
     wire [43:0] a1_ppn     = a1_lp ? lp_ppn : dtlb_ppn;
     wire [63:0] a1_pa      = xl_d ? {8'b0, lp_ppn, a1.va[11:0]} : a1.va;
     wire        lp_take    = a1_valid && a1_plain && xl_d && !tlb_mem && dtlb_hit

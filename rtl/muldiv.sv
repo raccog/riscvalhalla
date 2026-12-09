@@ -169,6 +169,7 @@ module muldiv
     md_op_t       op_q;
     logic         word_q, neg_q, rem_neg_q, by_zero_q, lo_neg;
     logic [63:0]  a_q;          // the extended dividend, for division by zero
+    logic [63:0]  d_answer;     // the result, sign-extended for W (below)
     logic [63:0]  d_q;          // divisor magnitude
     // hi is the partial remainder and lo the dividend shifting into it,
     // quotient bits shifting in behind.
@@ -245,7 +246,7 @@ module muldiv
     wire [63:0] quot   = by_zero_q ? '1 : lo;
     wire [63:0] rem    = by_zero_q ? a_q : hi;
     wire [63:0] d_full = op_q inside {MD_DIV, MD_DIVU} ? quot : rem;
-    wire [63:0] d_answer = word_q ? {{32{d_full[31]}}, d_full[31:0]} : d_full;
+    assign      d_answer = word_q ? {{32{d_full[31]}}, d_full[31:0]} : d_full;
 
     assign done   = m_done || d_done;
     assign result = m_done ? m_answer : d_result;
