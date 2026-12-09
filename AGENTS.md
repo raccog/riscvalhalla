@@ -1050,7 +1050,9 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
   every CSR instruction that could change them flushes, values the core
   derives from CSRs alone can lag a cycle without any instruction seeing
   it: PMP's region masks,
-  the data privilege (MPRV applied) and Sstc's compare are registered so.
+  the data privilege (MPRV applied) and Sstc's compare against stimecmp
+  are registered so (the compare also depends on mtime, which is not a
+  CSR: see Sstc below).
   The one place a lag would show, the refetch right behind the CSR
   instruction, waits a cycle (`f_settle`).
 
@@ -1172,9 +1174,18 @@ Choices in the core worth knowing:
 - Sstc: stimecmp (all ones out of reset) is S's below M only with STCE
   and mcounteren.TM. With STCE, STIP is the comparison `mtime >=
   stimecmp`, and software cannot write it; clearing STCE leaves STIP as
-  it last was, as in Spike. Reads see the comparison at once; the
-  interrupt decision sees it a cycle late (time only rises, and the rest
-  changes only by CSR instructions, which flush).
+  it last was, as in Spike. Reads see the comparison at once. The
+  interrupt decision takes it from registers, yet on this cycle's time,
+  since mtime ticks right after a retirement and the next step may decide
+  in that very cycle (on the time its commit hands Spike): mtime moves by
+  at most one a cycle, so STIP for both time and time + 1 is registered
+  (the second as the compare or `time == stimecmp - 1`, an equality rather
+  than a second carry chain), and mtime's bit 0 having flipped picks it.
+  stimecmp and STCE change only by CSR instructions, which flush. The
+  testbench, for its part, drops `mtime_tick` after each edge before it
+  reads the hart's state, or mtime (and mip.STIP) would read a count
+  ahead of the commit's time. `tests/rtl/irq.S` catches the decision
+  taken on the old time.
 - Smstateen and Ssstateen: mstateen0 holds SE0 and ENVCFG (Spike's other
   bits are tolerated), mstateen1-3 and sstateen0-3 read zero. Below M,
   senvcfg needs mstateen0.ENVCFG and sstateenN needs mstateenN.SE, which

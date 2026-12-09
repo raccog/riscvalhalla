@@ -579,13 +579,34 @@ module csr
     // (not delegated) when below M or with MIE, else S's (delegated) when
     // below S or in S with SIE. WFI ends on any of them, whatever the
     // global enables say.
-    // Sstc's compare reaches the decision a cycle late, so that a 64-bit
-    // carry chain does not lead into MEM's trap logic: time only rises,
-    // and stimecmp and menvcfg change by CSR instructions, which flush, so
-    // no instruction meets the stale value.
-    logic stip_cmp_q;
-    always_ff @(posedge clk) stip_cmp_q <= stip_cmp;
-    wire       stip_irq = menvcfg_stce ? stip_cmp_q : stip;
+    // Sstc's compare is registered, so that a 64-bit carry chain does not
+    // lead into MEM's trap logic, yet the decision must use this cycle's
+    // time, which Spike is handed with the step: mtime ticks right after a
+    // retirement, so the next step's first cycle in MEM can be the first
+    // with the new time. mtime moves by at most one a cycle, so STIP for
+    // both is registered, for time (stip_now_q) and for time + 1, which is
+    // the same or time == stimecmp - 1 (an equality, no carry chain; with
+    // stimecmp 0 the wrap does not matter, as time >= 0 already holds),
+    // and bit 0 having flipped picks the second: with STCE and the
+    // software STIP, six inputs, one LUT before the decision as before.
+    // stimecmp and STCE change by CSR instructions, which flush, so
+    // stimecmp_m1's extra cycles reach no decision. (The software STIP
+    // is not registered: a write to mip does not flush. A store to mtime
+    // itself, which nothing here makes, would be seen a cycle late, as
+    // irq_mti is.)
+    logic [63:0] stimecmp_m1;
+    logic [31:0] m1_lo;
+    logic        m1_borrow, stip_now_q, stip_next_q, mtime0_q;
+    always_ff @(posedge clk) begin
+        // In two 32-bit halves, a cycle apart: nothing here is in a hurry.
+        {m1_borrow, m1_lo} <= {1'b0, stimecmp[31:0]} - 33'd1;
+        stimecmp_m1 <= {stimecmp[63:32] - {31'd0, m1_borrow}, m1_lo};
+        stip_now_q  <= stip_cmp;
+        stip_next_q <= stip_cmp || mtime == stimecmp_m1;
+        mtime0_q    <= mtime[0];
+    end
+    wire       stip_irq = !menvcfg_stce ? stip
+                        : mtime[0] != mtime0_q ? stip_next_q : stip_now_q;
     wire [6:0] live    = {lcofip, irq_mei, irq_sei | seip, irq_mti, stip_irq, irq_msi, ssip};
     wire [6:0] pending = live & mie;
     wire [6:0] m_ints  = pending & ~deleg & {7{priv != PRIV_M || st_mie}};

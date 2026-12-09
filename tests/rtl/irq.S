@@ -3,8 +3,9 @@
 # interrupt (MSI), and the UART's transmit interrupt through the PLIC
 # (MEI). It covers priority between pending interrupts, masking by mie and
 # mstatus.MIE, interrupts taken from U-mode (where MIE does not mask M's),
-# WFI with and without MIE, vectored mtvec, and reads of mip. Like traps.S
-# it checks nothing itself: lockstep with Spike compares every step.
+# WFI with and without MIE, vectored mtvec, reads of mip, and Sstc's STIP
+# from stimecmp. Like traps.S it checks nothing itself: lockstep with Spike
+# compares every step.
 #
 # The handler counts interrupts in s2 and silences whichever one it took:
 # mtimecmp to all ones, msip to 0, or the UART's IER to 0 and the PLIC
@@ -22,6 +23,7 @@
 #define MIE_MSIE (1 << 3)
 #define MIE_MTIE (1 << 7)
 #define MIE_MEIE (1 << 11)
+#define MIE_STIE (1 << 5)
 #define MSTATUS_MIE (1 << 3)
 
     .option norelax
@@ -165,6 +167,32 @@ _start:
     mv    s3, s2
     mret
 3:
+    # Sstc: STIP is time >= stimecmp, taken here in M (not delegated).
+    # Armed 1 to 8 ticks ahead with a run of one-cycle steps behind, so the
+    # crossing lands on a step that reaches the interrupt decision in the
+    # very cycle mtime ticks, which must decide on the new time (the one
+    # the step's commit hands Spike), not the cycle before's.
+    li    t0, 1
+    slli  t0, t0, 63
+    csrs  menvcfg, t0           # STCE
+    li    t0, MIE_STIE
+    csrw  mie, t0
+    csrsi mstatus, MSTATUS_MIE
+    li    s7, 1
+6:  mv    s3, s2
+    csrr  t1, time
+    add   t1, t1, s7
+    csrw  stimecmp, t1
+    .rept 24
+    addi  t2, t2, 1
+    .endr
+7:  beq   s2, s3, 7b
+    addi  s7, s7, 1
+    li    t0, 9
+    bne   s7, t0, 6b
+    csrci mstatus, MSTATUS_MIE
+    csrw  mie, zero
+
     # Vectored mtvec: an interrupt goes to base + 4 * cause, an exception
     # to base.
     la    t0, vectors
@@ -260,6 +288,8 @@ interrupt:
     beq   t5, t6, msi
     li    t6, 7
     beq   t5, t6, mti
+    li    t6, 5
+    beq   t5, t6, sti
     # MEI: claim, quiet the UART, complete.
     li    t6, PLIC_CLAIM_M
     lw    t5, 0(t6)
@@ -273,6 +303,10 @@ msi:
 mti:
     li    t5, -1
     sd    t5, 0(s5)
+    mret
+sti:
+    li    t5, -1
+    csrw  stimecmp, t5
     mret
 
     .section .tohost, "aw", @progbits

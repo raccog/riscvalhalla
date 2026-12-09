@@ -868,6 +868,15 @@ Result Testbench::run(const std::string &path) {
         // that it decides on the time (and lines) that step's commit hands
         // Spike, which works out Sstc's STIP from that time itself.
         const bool retired = top->rvfi_valid;
+        // mtime_tick still holds this cycle's value, which the edge has
+        // already counted into the CLINT's register; left high, mtime (and
+        // what the hart's state reads of it, such as mip.STIP under Sstc)
+        // would run one count ahead of the time the commit hands Spike.
+        // tick() drives it again for the next cycle.
+        if (top->mtime_tick) {
+            top->mtime_tick = 0;
+            top->eval();
+        }
         Commit c;
         if (retired) c = commitFromRvfi();
         if (sleeping) ++idle;
