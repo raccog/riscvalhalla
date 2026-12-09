@@ -109,7 +109,7 @@ build_kernel() {
     # not matter. The kernel packs it itself: no root, no cpio tool.
     { printf '%s\n' "dir /dev 0755 0 0" "nod /dev/console 0600 0 0 c 5 1" \
           "dir /proc 0555 0 0" "dir /sys 0555 0 0" "file /init $work/init 0755 0 0" \
-          "file /vtest $work/vtest 0755 0 0"
+          "file /vtest $work/vtest 0755 0 0" "file /vbench $work/vbench 0755 0 0"
       printf '%s' "$extra_files"; } > "$work/initramfs-$name.list"
 
     # The configuration: allnoconfig plus linux/riscvalhalla.config, then the
@@ -167,6 +167,15 @@ build_kernel() {
         -march=rv64gcv_zba_zbb_zfhmin_zvbb_zvkb_zvfhmin -mabi=lp64d \
         -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
         -o "$work/vtest" "$here/vtest.c"
+
+    # /vbench (bench/vec/vbench.c), vector against scalar kernels, timed; at
+    # the shell, `run /vbench` (or `run /vbench 4096` for one size).
+    # -fno-tree-vectorize keeps its scalar versions scalar.
+    "${cross}gcc" -O2 -fno-tree-vectorize -static -nostdlib -ffreestanding -fno-builtin \
+        -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -march=rv64gcv -mabi=lp64d \
+        -I "$src/tools/include/nolibc" -I "$work/uapi/include" -Wall \
+        -o "$work/vbench" "$repo/bench/vec/vbench.c"
 
     echo ">> building the $name kernel"
     kmake -j"$jobs" Image

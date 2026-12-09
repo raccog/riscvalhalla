@@ -536,6 +536,25 @@ bench: obj_dir/rtl/core/sim rtl-system $(BENCH_SIM)
 bench-board: $(BENCH_BOARD)
 	python3 tools/bench.py board $(PORT) $(BENCH_BOARD)
 
+# The vector unit against scalar code (bench/vec/vbench.c): memcpy, strlen,
+# strcmp, int32 saxpy and dot product, saturating u8 add, at 64 B, 4 KiB and
+# 64 KiB, each checked and timed both ways. The same source is /vbench in
+# linux/build.sh's initramfs, for Linux on the board.
+#
+#   make vbench                 on the RTL core (ideal bus) and the system model
+#   make vbench-board [PORT=..] bare metal on the Nexys A7, as bench-board
+obj_dir/bench/vbench.elf: bench/vec/vbench.c $(BENCH_RT_DEPS)
+	@mkdir -p $(dir $@)
+	$(BENCH_CC) $(subst -march=rv64gc,-march=rv64gcv,$(BENCH_CFLAGS)) -fno-tree-vectorize -Dprintf=bench_printf \
+		bench/vec/vbench.c $(BENCH_RT) -T bench/rt/link.ld -o $@
+.PHONY: vbench vbench-board
+vbench: obj_dir/rtl/core/sim rtl-system obj_dir/bench/vbench.elf
+	python3 tools/vbench.py sim "sim, ideal bus" ./obj_dir/rtl/core/sim -- obj_dir/bench/vbench.elf
+	python3 tools/vbench.py sim "sim, cache, $(BENCH_MEM_LATENCY)-cycle memory" ./obj_dir/rtl/system/sim \
+		$(RTL_SYSTEM_ARGS) --mem-latency $(BENCH_MEM_LATENCY) -- obj_dir/bench/vbench.elf
+vbench-board: obj_dir/bench/vbench.bin
+	python3 tools/vbench.py board $(PORT) obj_dir/bench/vbench.bin
+
 clean:
 	rm -rf obj_dir
 
