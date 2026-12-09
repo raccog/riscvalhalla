@@ -30,7 +30,7 @@ make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
-make rootfs                # build boot/rootfs.ext2 (16 MiB lp64d ext2 rootfs)
+make rootfs                # build boot/rootfs.ext2 (32 MiB BusyBox + glibc + TinyCC rootfs)
 make boot [KERNEL=Image] [DISK=rootfs.ext2] # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
@@ -403,10 +403,14 @@ implementation of the same hart (see "RTL" below).
   DWARF are `/work/linux-<version>/...`. It was tested with Ubuntu's linux-source-6.8.0 (6.8.0-151) and Ubuntu
   24.04's riscv64-linux-gnu-gcc 13.3. Linux reaches the shell in
   20-40M steps, and `poweroff` ends the run with status 0. `linux/build-rootfs.sh`
-  (`make rootfs`) builds a 16 MiB `lp64d` ext2 root filesystem at
-  `boot/rootfs.ext2` (using `mke2fs -d`, no root required; set `BUSYBOX=1` or
-  `BUSYBOX_SRC=` to bundle BusyBox, otherwise builds a static glibc shell and
-  `hello_fp`). `init.c` also includes `lsblk`/`mount`/`umount`/`switch` and
+  (`make rootfs`) builds a 32 MiB `lp64d` ext2 root filesystem at
+  `boot/rootfs.ext2` (using `mke2fs -d`, no root required) with dynamic
+  `lp64d` glibc (`/lib`), BusyBox 1.36.1 (`ash` on `ttyS0` with job control,
+  `vi`, `top`, `awk`, `tar`, etc.), and native TinyCC (`tcc`/`cc` + C headers
+  + `libtcc1.a`/`runmain.o`, supporting both on-target compilation and
+  `tcc -run`), falling back to a minimal static glibc shell when offline
+  without cached sources (`BUSYBOX=0 TCC=0` forces the minimal build).
+  `init.c` also includes `lsblk`/`mount`/`umount`/`switch` and
   automatically mounts and switches root to `/dev/vda[1]` or `/dev/mmcblk0[p1]`
   when attached (polling briefly for `mmc_spi`'s async card scan).
 - `tools/machine.cpp` — the command-line front end over `Platform`. Its

@@ -106,13 +106,15 @@ through `MACHINE_ARGS`.
 
 `linux/build.sh` builds a kernel with a tiny shell as `/init` and copies it
 to `boot/Image`, with its ELF beside it as `boot/vmlinux` for a debugger;
-`linux/build-rootfs.sh` (`make rootfs`) creates a 16 MiB `lp64d` ext2 root
-filesystem image (`boot/rootfs.ext2`) that works on both the simulator's
+`linux/build-rootfs.sh` (`make rootfs`) creates a 32 MiB `lp64d` ext2 root
+filesystem image (`boot/rootfs.ext2`) with dynamic `lp64d` glibc, BusyBox
+(`ash`, `vi`, `top`, `awk`, `tar`, coreutils), and native TinyCC (`tcc`/`cc`
+for compiling C directly on the guest) that works on both the simulator's
 VirtIO block device (`DISK=boot/rootfs.ext2`) and the RTL/FPGA microSD slot
 (`SD=boot/rootfs.ext2`, or written raw to a microSD card for the Nexys A7):
 
     linux/build.sh                 # DEBUG_INFO=1 adds DWARF to vmlinux
-    make rootfs                    # builds boot/rootfs.ext2 (set BUSYBOX=1 for BusyBox)
+    make rootfs                    # builds boot/rootfs.ext2 (BusyBox + glibc + TinyCC)
     make boot KERNEL=boot/Image DISK=boot/rootfs.ext2
 
 On Linux it needs a riscv64 cross compiler (the script's header lists the
