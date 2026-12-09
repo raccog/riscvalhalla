@@ -296,34 +296,60 @@ struct RtlState : ArchState {
             if (csr(a)) out.push_back(static_cast<u16>(a));
         return out;
     }
-    // Physical addresses only, until the core translates: then this needs
-    // the core's view of satp (a debug read of the walk, or a walk here).
-    // Translated as the core's loads and stores are (MPRV applied), by an
-    // Sv39 walk that only follows the tables: whether the access would be
+    // Translated as the core's loads and stores are (MPRV and MPV applied),
+    // by Sv39 walks that only follow the tables (a guest's two-staged, VS
+    // by vsatp and G by hgatp's Sv39x4): whether the access would be
     // allowed is not this function's question.
-    bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) override {
-        const auto mstatus = csr(MSTATUS), satp = csr(SATP);
-        u64 mode = priv();
-        if (mode == 3 && mstatus && (*mstatus >> 17) & 1) mode = (*mstatus >> 11) & 3;
-        paddr = vaddr;
-        if (mode != 3 && satp && (*satp >> 60) == 8) {
-            u64 table = (*satp & ((1ull << 44) - 1)) << 12;
-            bool found = false;
-            for (int level = 2; level >= 0; --level) {
-                const u64 at = table + ((vaddr >> (12 + 9 * level)) & 0x1ff) * 8;
-                if (!memory.inRam(at, 8)) return false;
-                const u64 pte = memory.read(at, 8, Access::Load);
-                if (!(pte & 1)) return false;
-                const u64 ppn = (pte >> 10) & ((1ull << 44) - 1);
-                if (pte & 0xe) {
-                    const u64 keep = level ? (1ull << (9 * level)) - 1 : (pte >> 63) ? 0xf : 0;
-                    paddr = (((ppn & ~keep) | ((vaddr >> 12) & keep)) << 12) | (vaddr & 0xfff);
-                    found = true;
-                    break;
-                }
-                table = ppn << 12;
+    bool virt() override { return top.dbg_virt; }
+
+    // One stage's walk, from a root table: Sv39, or Sv39x4 (widen) with an
+    // 11-bit root index. `fetch` reads a PTE, perhaps itself translated.
+    template <typename Fetch>
+    static bool walk(u64 root, u64 addr, bool widen, Fetch fetch, u64 &out) {
+        u64 table = root;
+        for (int level = 2; level >= 0; --level) {
+            const u64 mask = level == 2 && widen ? 0x7ff : 0x1ff;
+            u64 pte;
+            if (!fetch(table + ((addr >> (12 + 9 * level)) & mask) * 8, pte)) return false;
+            if (!(pte & 1)) return false;
+            const u64 ppn = (pte >> 10) & ((1ull << 44) - 1);
+            if (pte & 0xe) {
+                const u64 keep = level ? (1ull << (9 * level)) - 1 : (pte >> 63) ? 0xf : 0;
+                out = (((ppn & ~keep) | ((addr >> 12) & keep)) << 12) | (addr & 0xfff);
+                return true;
             }
-            if (!found) return false;
+            table = ppn << 12;
+        }
+        return false;
+    }
+
+    bool readMemory(u64 vaddr, u8 *out, u64 len, u64 &paddr) override {
+        const auto mstatus = csr(MSTATUS);
+        u64 mode = priv();
+        bool v = virt();
+        if (mode == 3 && mstatus && (*mstatus >> 17) & 1) {
+            mode = (*mstatus >> 11) & 3;
+            v = mode != 3 && ((*mstatus >> 39) & 1);
+        }
+        auto ram = [&](u64 at, u64 &pte) {
+            if (!memory.inRam(at, 8)) return false;
+            pte = memory.read(at, 8, Access::Load);
+            return true;
+        };
+        const auto root = [](u64 atp) { return (atp & ((1ull << 44) - 1)) << 12; };
+        paddr = vaddr;
+        if (v) {
+            const u64 vsatp = csr(VSATP).value_or(0), hgatp = csr(HGATP).value_or(0);
+            const bool g = (hgatp >> 60) == 8;
+            auto gpa = [&](u64 a, u64 &pa) { return g ? walk(root(hgatp), a, true, ram, pa) : (pa = a, true); };
+            u64 ga = vaddr;
+            if ((vsatp >> 60) == 8) {
+                auto vsread = [&](u64 at, u64 &pte) { u64 pa; return gpa(at, pa) && ram(pa, pte); };
+                if (!walk(root(vsatp), vaddr, false, vsread, ga)) return false;
+            }
+            if (!gpa(ga, paddr)) return false;
+        } else if (const auto satp = csr(SATP); mode != 3 && satp && (*satp >> 60) == 8) {
+            if (!walk(root(*satp), vaddr, false, ram, paddr)) return false;
         }
         if (!memory.inRam(paddr, len)) return false;
         for (u64 i = 0; i < len; ++i) out[i] = static_cast<u8>(memory.read(paddr + i, 1, Access::Load));
@@ -567,6 +593,7 @@ Commit Testbench::commitFromRvfi() {
     c.cause = top->rvfi_cause;
     c.tval = top->rvfi_tval;
     c.priv = top->rvfi_mode;
+    c.virt = top->rvfi_virt;
     const u32 insn = top->rvfi_insn;
     if (c.interrupt || (c.trap && fetchFault(c.cause))) {
         c.insn = 0;

@@ -1,6 +1,6 @@
 // The device tree for booting on the RTL core (rtl/tb/tb.cpp --boot): the
 // platform's own (riscvalhalla.dts), less what the core does not have yet
-// -- V and its Zv* extensions, and H and its Sh* ones. Keep the two in step.
+// -- V and its Zv* extensions. Keep the two in step.
 //
 //   make obj_dir/riscvalhalla-rtl.dtb
 //
@@ -72,14 +72,15 @@
             // listed too, since the binding defines them; Supm is not, as the
             // binding says a tree for S- or M-mode software must leave it out
             // (Ssnpm says it already).
-            riscv,isa = "rv64imafdcb_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
+            riscv,isa = "rv64imafdcbh_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zmmul_za64rs_zaamo_zalrsc_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zkt_sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd_smstateen_ssccptr_sscofpmf_sscounterenw_ssnpm_ssstateen_sstc_sstvala_sstvecd_ssu64xl_svade_svinval_svnapot_svpbmt";
             riscv,isa-base = "rv64i";
             riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "b",
                 "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse", "zicntr",
                 "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
                 "zimop", "zmmul", "za64rs", "zaamo", "zalrsc", "zawrs", "zfa",
-                "zfhmin", "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt",
-                "smstateen", "ssccptr", "sscofpmf", "sscounterenw", "ssnpm",
+                "zfhmin", "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs", "zkt", "h",
+                "sha", "shcounterenw", "shgatpa", "shtvala", "shvsatpa", "shvstvala",
+                "shvstvecd", "smstateen", "ssccptr", "sscofpmf", "sscounterenw", "ssnpm",
                 "ssstateen", "sstc", "sstvala", "sstvecd", "ssu64xl", "svade",
                 "svinval", "svnapot", "svpbmt";
 

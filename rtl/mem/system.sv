@@ -53,6 +53,7 @@ module system #(
     output logic [63:0] rvfi_cause,
     output logic [63:0] rvfi_tval,
     output logic [1:0]  rvfi_mode,
+    output logic        rvfi_virt,
     output logic [63:0] rvfi_pc_rdata,
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
@@ -79,7 +80,8 @@ module system #(
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
-    output logic [1:0]  dbg_priv
+    output logic [1:0]  dbg_priv,
+    output logic        dbg_virt
 );
     logic        imem_req_valid, imem_req_ready, imem_rsp_valid, imem_rsp_err;
     logic [63:0] imem_req_addr;
@@ -99,7 +101,7 @@ module system #(
         .uart_rx_valid, .uart_rx_data, .uart_rx_full, .uart_divisor,
         .finisher_valid, .finisher_value,
         .io_valid, .io_addr, .io_size, .io_we, .io_wdata, .io_rdata, .io_err,
-        .rvfi_valid, .rvfi_order, .rvfi_insn, .rvfi_trap, .rvfi_intr, .rvfi_cause, .rvfi_tval, .rvfi_mode, .rvfi_pc_rdata, .rvfi_pc_wdata, .rvfi_rd_addr, .rvfi_rd_wdata, .rvfi_frd_we, .rvfi_frd_addr, .rvfi_frd_wdata, .rvfi_mem_addr, .rvfi_mem_paddr, .rvfi_mem_size, .rvfi_mem_load, .rvfi_mem_store, .rvfi_mem_rdata, .rvfi_mem_wdata, .rvfi_irq, .rvfi_csr_we, .rvfi_csr_addr, .rvfi_csr_wdata, .dbg_x_addr, .dbg_x_data, .dbg_f_addr, .dbg_f_data, .dbg_csr_addr, .dbg_csr_data, .dbg_csr_exists, .dbg_priv
+        .rvfi_valid, .rvfi_order, .rvfi_insn, .rvfi_trap, .rvfi_intr, .rvfi_cause, .rvfi_tval, .rvfi_mode, .rvfi_virt, .rvfi_pc_rdata, .rvfi_pc_wdata, .rvfi_rd_addr, .rvfi_rd_wdata, .rvfi_frd_we, .rvfi_frd_addr, .rvfi_frd_wdata, .rvfi_mem_addr, .rvfi_mem_paddr, .rvfi_mem_size, .rvfi_mem_load, .rvfi_mem_store, .rvfi_mem_rdata, .rvfi_mem_wdata, .rvfi_irq, .rvfi_csr_we, .rvfi_csr_addr, .rvfi_csr_wdata, .dbg_x_addr, .dbg_x_data, .dbg_f_addr, .dbg_f_data, .dbg_csr_addr, .dbg_csr_data, .dbg_csr_exists, .dbg_priv, .dbg_virt
     );
 
     memsys #(.AW(AW), .ROM_HEX(ROM_HEX)) u_mem (

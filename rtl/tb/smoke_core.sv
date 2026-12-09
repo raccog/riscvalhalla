@@ -49,6 +49,7 @@ module smoke_core (
     output logic [63:0] rvfi_cause,
     output logic [63:0] rvfi_tval,
     output logic [1:0]  rvfi_mode,
+    output logic        rvfi_virt,
     output logic [63:0] rvfi_pc_rdata,
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
@@ -75,7 +76,8 @@ module smoke_core (
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
-    output logic [1:0]  dbg_priv
+    output logic [1:0]  dbg_priv,
+    output logic        dbg_virt
 );
 
     /* verilator lint_off UNUSEDSIGNAL */
@@ -146,6 +148,7 @@ module smoke_core (
                     rvfi_cause     <= '0;
                     rvfi_tval      <= '0;
                     rvfi_mode      <= 2'd3;
+                    rvfi_virt      <= 1'b0;
                     rvfi_pc_rdata  <= pc;
                     rvfi_pc_wdata  <= pc + 64'd4;
                     rvfi_rd_addr   <= '0;
@@ -218,6 +221,7 @@ module smoke_core (
     assign dbg_csr_data   = '0;
     assign dbg_csr_exists = 1'b0;
     assign dbg_priv       = 2'd3;
+    assign dbg_virt       = 1'b0;
     assign sleeping       = 1'b0;
 
 endmodule

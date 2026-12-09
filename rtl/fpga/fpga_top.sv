@@ -26,13 +26,13 @@ module fpga_top (
         .irq_mei(sh[102]), .irq_mti(sh[103]), .irq_msi(sh[104]), .irq_sei(sh[105]),
         .mtime(sh[169:106]), .sleeping,
         .rvfi_valid(), .rvfi_order(), .rvfi_insn(), .rvfi_trap(), .rvfi_intr(),
-        .rvfi_cause(), .rvfi_tval(), .rvfi_mode(), .rvfi_pc_rdata(), .rvfi_pc_wdata(),
+        .rvfi_cause(), .rvfi_tval(), .rvfi_mode(), .rvfi_virt(), .rvfi_pc_rdata(), .rvfi_pc_wdata(),
         .rvfi_rd_addr(), .rvfi_rd_wdata(), .rvfi_frd_we(), .rvfi_frd_addr(),
         .rvfi_frd_wdata(), .rvfi_mem_addr(), .rvfi_mem_paddr(), .rvfi_mem_size(),
         .rvfi_mem_load(), .rvfi_mem_store(), .rvfi_mem_rdata(), .rvfi_mem_wdata(),
         .rvfi_irq(), .rvfi_csr_we(), .rvfi_csr_addr(), .rvfi_csr_wdata(),
         .dbg_x_addr(5'd0), .dbg_x_data(), .dbg_f_addr(5'd0), .dbg_f_data(),
-        .dbg_csr_addr(12'd0), .dbg_csr_data(), .dbg_csr_exists(), .dbg_priv()
+        .dbg_csr_addr(12'd0), .dbg_csr_data(), .dbg_csr_exists(), .dbg_priv(), .dbg_virt()
     );
 
     // Register the outputs, then fold them to one pin.

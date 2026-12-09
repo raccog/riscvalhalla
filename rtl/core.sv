@@ -1,7 +1,8 @@
 // The hart: RV64I, M, A, F, D, C, Zcb, Zcd, Zcmop, Zba, Zbb, Zbs, Zicond,
 // Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicsr and Zifencei, with M, S
 // and U modes, Sv39 (with Svade, Svpbmt, Svnapot and Svinval), Sstc,
-// Sscofpmf, Smstateen, Ssnpm, PMP and interrupts, on a seven-stage in-order
+// Sscofpmf, Smstateen, Ssnpm, PMP, interrupts and H (the hypervisor
+// extension: VS and VU modes, two-stage translation), on a seven-stage in-order
 // pipeline with a TLB for fetches and one for data (see below). Its parts
 // are rtl/rvc_expand.sv, rtl/decode.sv, rtl/alu.sv, rtl/muldiv.sv,
 // rtl/fpu.sv, rtl/regfile.sv, rtl/fregfile.sv, rtl/tlb.sv and rtl/csr.sv
@@ -74,6 +75,7 @@
 //               riscv-formal's rvfi_intr, an interrupt is a step of its own.
 //   cause, tval what the trap wrote to xcause and xtval
 //   mode        privilege the step ran in (3 M, 1 S, 0 U)
+//   virt        ... and H's V, with it (S is then VS-mode, U VU-mode)
 //   pc_rdata    where the step began; pc_wdata where the next one begins
 //   rd_addr     the x register written, 0 for none; rd_wdata its new value
 //   frd_*       the f register written, if frd_we: frd_addr and its new
@@ -99,7 +101,8 @@
 //   edge, so these must be pure combinational reads of committed state.
 //   dbg_csr_exists is low for a CSR the core lacks; the checker then
 //   expects the reference to trap on it too.
-//   dbg_priv is the current privilege (after the last step). dbg_f_* reads
+//   dbg_priv is the current privilege (after the last step), and dbg_virt
+//   H's V bit. dbg_f_* reads
 //   the f registers as dbg_x_* reads the x registers.
 //
 // Lint with `make lint`; run with `make rtl-sim <elf>` or `make rtl-tests`.
@@ -150,6 +153,7 @@ module core
     output logic [63:0] rvfi_cause,
     output logic [63:0] rvfi_tval,
     output logic [1:0]  rvfi_mode,
+    output logic        rvfi_virt,
     output logic [63:0] rvfi_pc_rdata,
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
@@ -177,7 +181,8 @@ module core
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
-    output logic [1:0]  dbg_priv
+    output logic [1:0]  dbg_priv,
+    output logic        dbg_virt
 );
 
 
@@ -274,7 +279,7 @@ module core
     typedef enum logic [2:0] { WK_IDLE, WK_PMP, WK_REQ, WK_WAIT, WK_CHK } wkstate_t;
 
     // A fetch fault, as it travels with the parcel that needed it.
-    localparam logic [1:0] FLT_NONE = 2'd0, FLT_ACCESS = 2'd1, FLT_PAGE = 2'd2;
+    localparam logic [1:0] FLT_NONE = 2'd0, FLT_ACCESS = 2'd1, FLT_PAGE = 2'd2, FLT_GUEST = 2'd3;
 
     // What an instruction carries from EX on, through A1 and A2 to MEM:
     // EX's verdict (an exception, or its result and where the next step
@@ -288,6 +293,7 @@ module core
         logic [1:0]  flt;
         logic        exc;
         logic [63:0] exc_cause, exc_tval;
+        logic        exc_gva;       // ... and tval is a guest virtual address
         logic [63:0] result;
         logic [4:0]  flags;
         logic [63:0] next_pc;
@@ -299,7 +305,10 @@ module core
     // State the stages share (the CSR file is instantiated further down)
     // ------------------------------------------------------------------
     logic [63:0] csr_rdata, csr_wdata, csr_wresult, trap_base, mepc, sepc;
-    logic        x_csr_exists, x_csr_denied, csr_we, tw, tsr, tvm, wake, trap, mret, sret;
+    logic        x_csr_illegal, x_csr_virtual, csr_we, tw, tsr, tvm, wake, trap, mret, sret;
+    logic        virt, vtw, vtsr, vtvm, hu, d_virt_c, d_virt;
+    logic        trap_gva;
+    logic [63:0] trap_tval2, trap_tinst;
     logic        retire;     // this edge ends a step (see Retirement below)
     logic        m_done;     // ... leaving interrupts out
     logic        fp_dirty;   // ... and retires an FP instruction that marks FS Dirty
@@ -310,43 +319,76 @@ module core
     // instruction, a trap, MRET or SRET, which all flush: so it is used a
     // cycle late, from a register, and PMP's and translation's checks do
     // not start behind mstatus's logic.
-    always_ff @(posedge clk) d_priv <= d_priv_c;
+    // So is H's V for them (MPV applied): d_virt.
+    always_ff @(posedge clk) begin
+        d_priv <= d_priv_c;
+        d_virt <= d_virt_c;
+    end
     logic        trap_vec, irq_take, irq_sample;
     logic [56:0] trap_base_hi1;
-    logic [4:0]  irq_code;
+    logic [4:0]  irq_code, vec_code;
     logic [63:0] mip_lines;
-    logic        satp_sv39, sum, mxr, pbmte, cbcfe_ok, cbie_ok, cbze_ok;
-    logic [1:0]  pmm;
-    logic [43:0] satp_ppn;
+    logic        satp_sv39, sum, mxr, pbmte;
+    logic        vsatp_sv39, hgatp_on, vsum, vmxr, hpbmte;
+    logic [2:0]  cbo_ill, cbo_vir;
+    logic [1:0]  h_priv;
+    logic [43:0] satp_ppn, vsatp_ppn, hgatp_ppn;
+    // Ssnpm's masking for loads and stores, and for HLV and HSV (see
+    // rtl/csr.sv), registered like d_priv: what changes it flushes.
+    logic [1:0]  pm_d_c, pm_h_c, pm_d, pm_h;
+    logic        pm_d_sext_c, pm_h_sext_c, pm_d_sext, pm_h_sext;
+    always_ff @(posedge clk) begin
+        pm_d <= pm_d_c;  pm_d_sext <= pm_d_sext_c;
+        pm_h <= pm_h_c;  pm_h_sext <= pm_h_sext_c;
+    end
     logic        pmp_i_ok, pmp_d_ok, pmp_ip_ok, pmp_ip_part;
     logic [63:0] i_pa, chk_addr;
     logic [3:0]  chk_size;
     logic        chk_store;
     logic [1:0]  chk_priv;
+    logic        chk_exec;
     logic        fs_off;
     logic [2:0]  frm;
 
     // Translation is on for fetches below M, and for loads and stores whose
-    // privilege (MPRV applied) is below M, when satp's MODE is Sv39.
-    wire xl_i = satp_sv39 && priv != PRIV_M;
+    // privilege (MPRV applied) is below M, when satp's MODE is Sv39; for a
+    // guest's (V = 1), when either vsatp's or hgatp's mode is not Bare.
+    wire gxl  = vsatp_sv39 || hgatp_on;
+    wire xl_i = virt ? gxl : satp_sv39 && priv != PRIV_M;
     // xl_d is registered, a cycle behind satp and the privilege, as values
     // derived from CSRs alone are (see the CSR note in AGENTS.md): it picks
     // between virtual and physical addresses ahead of PMP's compares. What
     // changes it (a trap, xRET, a write to satp or mstatus's MPRV or MPP)
     // flushes, so no load or store meets the stale value.
     logic xl_d;
-    always_ff @(posedge clk) xl_d <= !rst && satp_sv39 && d_priv != PRIV_M;
+    always_ff @(posedge clk) xl_d <= !rst && (d_virt ? gxl : satp_sv39 && d_priv != PRIV_M);
 
     // Whether a leaf's {D, A, U, X, W, R} refuse an access, at a privilege
     // (S or not) with SUM and MXR as given: the checks a TLB hit repeats.
     // U pages are U's, and S's (with SUM) to load and store but never to
     // execute; other pages are S's alone. Svade: A clear, or D clear on a
     // store, faults for software to set.
-    function automatic logic perm_bad(logic [5:0] pm, logic fetch, logic store, logic s_mode,
+    // HLVX (xonly) reads what X allows, not R.
+    function automatic logic perm_bad(logic [5:0] pm, logic fetch, logic xonly, logic store, logic s_mode,
                                       logic sum_, logic mxr_);
         return (pm[3] ? s_mode && (fetch || !sum_) : !s_mode)
-            || (fetch ? !pm[2] : store ? !pm[1] : !(pm[0] || (mxr_ && pm[2])))
+            || (fetch || xonly ? !pm[2] : store ? !pm[1] : !(pm[0] || (mxr_ && pm[2])))
             || !pm[4] || (store && !pm[5]);
+    endfunction
+    // G-stage's: every page is U's (and must say so), a store needs R and
+    // W, and only mstatus.MXR counts.
+    function automatic logic gperm_bad(logic [5:0] pm, logic fetch, logic xonly, logic store, logic mxr_);
+        return !pm[3]
+            || (fetch || xonly ? !pm[2] : store ? !(pm[1] && pm[0]) : !(pm[0] || (mxr_ && pm[2])))
+            || !pm[4] || (store && !pm[5]);
+    endfunction
+    // A TLB hit's bits, for an access made as a guest (virt_) or not: a
+    // guest's checks each stage that is on.
+    function automatic logic tlb_bad(logic [5:0] pm, logic [5:0] gpm, logic virt_, logic fetch,
+                                     logic store, logic s_mode);
+        if (!virt_) return perm_bad(pm, fetch, 1'b0, store, s_mode, sum, mxr);
+        return (vsatp_sv39 && perm_bad(pm, fetch, 1'b0, store, s_mode, vsum, mxr || vmxr))
+            || (hgatp_on && gperm_bad(gpm, fetch, 1'b0, store, mxr));
     endfunction
 
     // a < b, as a tree rather than a carry chain (see "Timing" in AGENTS.md).
@@ -414,10 +456,18 @@ module core
     logic [43:0] wk_ppn;        // the table being read
     logic        wk_fetch;      // for IF (else for MEM's access)
     logic        wk_store;      // MEM's access writes
-    logic        wk_ok, wk_fault, wk_fault_page;
-    logic [43:0] pte_ppn, fill_ppn;
+    logic        wk_ok, wk_fault, wk_fault_page, wk_fault_guest;
+    logic        wk_virt;       // a guest's walk: VS-stage (if vsatp is not Bare), then G-stage
+    logic        wk_fill;       // the TLB keeps what it finds (not for HLV or HSV)
+    logic        wk_g, wk_gfinal, wk_direct, wk_vsbare, wk_hx;     // (see the walk below)
+    logic [1:0]  wk_priv, wk_glvl;
+    logic [63:0] wk_gpa;
+    logic [43:0] wk_gppn, wk_hpa;
+    logic [43:0] pte_ppn, fill_ppn, leaf_page;
     logic        pte_n;
-    logic [5:0]  pte_perm;
+    logic [5:0]  pte_perm, wk_vsperm;
+    logic [63:0] wk_tval2;      // a guest-page fault's htval/mtval2 ...
+    logic        wk_tinst;      // ... and whether it came reading a VS-stage PTE (htinst 0x3000)
 
     // ------------------------------------------------------------------
     // IF: request words; IA: align instructions out of them
@@ -444,6 +494,8 @@ module core
     logic        f_stop;        // a fault is queued: request nothing more
     logic        f_blocked;     // the aligner handed out a fault: hand out nothing more
     logic [1:0]  f_pfault;      // a fault for fpc's word, waiting to be queued
+    logic [63:0] f_tval2;       // ... a guest-page fault's tval2 and tinst; only one fetch
+    logic        f_tinst;       // fault is ever in the pipeline (see f_walk)
     logic        f_settle;      // a CSR instruction just retired: PMP's registered state catches up
                                 // (nothing fetches or asks PMP about the page)
     logic [31:0] fq_word [FQ_DEPTH];
@@ -459,18 +511,22 @@ module core
     logic        a1_lp;
     logic        itlb_hit;
     logic [43:0] itlb_ppn;
-    logic [5:0]  itlb_perm;
+    logic [5:0]  itlb_perm, itlb_gperm;
+    // A guest's entries are 4 KiB pages, holding both stages' bits.
+    wire [1:0]  tfill_lvl   = wk_virt ? 2'd0 : wk_lvl;
+    wire [43:0] tfill_ppn   = wk_virt ? leaf_page : fill_ppn;
+    wire [5:0]  tfill_perm  = wk_virt && wk_g ? wk_vsperm : pte_perm;
     tlb #(.ENTRIES(ITLB_ENTRIES)) u_itlb (
-        .clk, .rst, .flush(tlb_flush), .va(f_va),
-        .hit(itlb_hit), .ppn(itlb_ppn), .perm(itlb_perm),
-        .fill(wk_ok && wk_fetch), .fill_vpn(wk_va[38:12]), .fill_lvl(wk_lvl),
-        .fill_ppn(fill_ppn), .fill_perm(pte_perm)
+        .clk, .rst, .flush(tlb_flush), .va(f_va), .virt, .zext(virt && !vsatp_sv39),
+        .hit(itlb_hit), .ppn(itlb_ppn), .perm(itlb_perm), .gperm(itlb_gperm),
+        .fill(wk_ok && wk_fetch), .fill_virt(wk_virt), .fill_vpn(wk_va[40:12]), .fill_lvl(tfill_lvl),
+        .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm)
     );
     // IF requests only from fpc, a register: a redirect lands there and is
     // requested in the next cycle, so that what decides a redirect (EX's
     // compare, MEM's trap) never reaches the ITLB, PMP and the bus in the
     // same cycle.
-    wire itlb_ok = itlb_hit && !perm_bad(itlb_perm, 1'b1, 1'b0, priv == PRIV_S, sum, mxr);
+    wire itlb_ok = itlb_hit && !tlb_bad(itlb_perm, itlb_gperm, virt, 1'b1, 1'b0, priv == PRIV_S);
     // The ITLB's answer for fpc's page is kept (ft_*), so that a request
     // goes from registers through PMP alone: a cycle with none (after a
     // redirect to another page, crossing onto the next page, a fetch walk,
@@ -788,16 +844,18 @@ module core
     wire [63:0] x_unit_res  = x_done ? x_res : x_md ? md_result : fpu_result;
     wire [4:0]  x_unit_fl   = x_done ? x_flags : x_md ? 5'b0 : fpu_flags;
 
-    // A load's or store's address, pointer-masked (Ssnpm): in U (MPRV
-    // applied), unless MXR is set, senvcfg.PMM replaces the top 7 or 16
-    // bits with copies of the next one under translation, else zeros.
+    // A load's or store's address, pointer-masked (Ssnpm): where the mode
+    // it acts at has it on (see rtl/csr.sv), the top 7 or 16 bits become
+    // copies of the next one under translation, else zeros. HLVX is never
+    // masked.
     wire [63:0] ea_raw = rs1v + xd.imm;
-    wire        pm_on  = d_priv == PRIV_U && !mxr && pmm[1];
+    wire [1:0]  x_pm   = !xd.hyp ? pm_d : xd.hlvx ? 2'd0 : pm_h;
+    wire        x_sext = xd.hyp ? pm_h_sext : pm_d_sext;
     logic [63:0] x_ea;
     always_comb
-        if (!pm_on)      x_ea = ea_raw;
-        else if (pmm[0]) x_ea = satp_sv39 ? {{16{ea_raw[47]}}, ea_raw[47:0]} : {16'b0, ea_raw[47:0]};
-        else             x_ea = satp_sv39 ? {{7{ea_raw[56]}}, ea_raw[56:0]} : {7'b0, ea_raw[56:0]};
+        if (!x_pm[1])    x_ea = ea_raw;
+        else if (x_pm[0]) x_ea = x_sext ? {{16{ea_raw[47]}}, ea_raw[47:0]} : {16'b0, ea_raw[47:0]};
+        else             x_ea = x_sext ? {{7{ea_raw[56]}}, ea_raw[56:0]} : {7'b0, ea_raw[56:0]};
     wire [3:0]  x_size      = 4'd1 << xd.funct3[1:0];
 
     // The exception, if any, the instruction raises before it reaches the
@@ -807,51 +865,74 @@ module core
     // changes it (a CSR write, a trap, MRET, SRET) flushes whatever is
     // behind it. Misaligned loads and stores are not exceptions here:
     // Zicclsm, and the bus takes them. Translation and PMP come in MEM.
+    //
+    // From VS and VU (V = 1), what HS-mode could do is a virtual
+    // instruction rather than illegal, as the H spec lists them.
     wire x_cbo = xd.kind == K_CBO;
     wire x_atomic = xd.kind == K_LR || xd.kind == K_SC || xd.kind == K_AMO;
     // CSRRS/CSRRC with rs1 = x0 (or a zero immediate) only read, so they
     // may touch a read-only CSR; CSRRW always writes.
+    // Whether the access is allowed is rtl/csr.sv's to say (x_csr_*).
     wire x_csr_writes = xd.csr_op == CSR_RW || xd.rs1 != 5'd0;
-    wire x_csr_illegal = !x_csr_exists
-                      || priv < xd.csr_addr[9:8]                         // too privileged
-                      || x_csr_denied                                    // counteren, TVM
-                      || (x_csr_writes && xd.csr_addr[11:10] == 2'b11);  // read-only
     // The rounding mode: 5 and 6 are reserved, and so is a dynamic one
     // when frm holds 5 to 7: an instruction that rounds is then illegal,
     // as in Spike.
     wire x_rm_bad = x_rm > 3'd4;
 
-    logic        x_exc;
+    // The CBOs' enables, {ZERO, INVAL, CLEAN/FLUSH}, for this one.
+    wire [2:0] x_cbo_sel = xd.rs2[2] ? 3'b100 : xd.rs2 == 5'd0 ? 3'b010 : 3'b001;
+    // TW makes WFI and WRS.NTO illegal below M, in V = 1 too.
+    wire x_tw  = tw && priv != PRIV_M;
+    wire x_ill = !xd.legal || (x_comp && !x_clegal)
+            || (xd.kind == K_CSR && x_csr_illegal)
+            || (xd.kind == K_MRET && priv != PRIV_M)
+            || (xd.kind == K_SRET && !virt && (priv == PRIV_U || (priv == PRIV_S && tsr)))
+            || (xd.kind == K_SFENCE_VMA && !virt && (priv == PRIV_U || (priv == PRIV_S && tvm)))
+            || (xd.kind == K_SFENCE_INVAL && !virt && priv == PRIV_U)
+            // HFENCE.GVMA is TVM's too; HLV and HSV are U's only with HU.
+            || (xd.kind == K_HFENCE && !virt && (priv == PRIV_U || (x_insn[30] && priv == PRIV_S && tvm)))
+            || (xd.hyp && !virt && priv == PRIV_U && !hu)
+            || (x_cbo && (cbo_ill & x_cbo_sel) != '0)
+            || (xd.kind == K_WRS && x_tw)
+            // F and D need FS on, and a valid rounding mode where they round.
+            || (xd.fp && (fs_off || (xd.fp_use_rm && x_rm_bad)))
+            // With S, WFI is always illegal in U.
+            || (xd.kind == K_WFI && (x_tw || (!virt && priv == PRIV_U)));
+    wire x_vir = (xd.kind == K_CSR && x_csr_virtual)
+            || (xd.kind == K_SRET && virt && (priv == PRIV_U || vtsr))
+            || (xd.kind == K_SFENCE_VMA && virt && (priv == PRIV_U || vtvm))
+            || (xd.kind == K_SFENCE_INVAL && virt && priv == PRIV_U)
+            || ((xd.kind == K_HFENCE || xd.hyp) && virt)
+            || (x_cbo && (cbo_vir & x_cbo_sel) != '0)
+            || (xd.kind == K_WRS && virt && vtw)
+            || (xd.kind == K_WFI && virt && (priv == PRIV_U || vtw));
+
+    logic        x_exc, x_exc_gva;
     logic [63:0] x_exc_cause, x_exc_tval;
     always_comb begin
         x_exc       = 1'b0;
+        x_exc_gva   = 1'b0;
         x_exc_cause = CAUSE_ILLEGAL;
         x_exc_tval  = {32'b0, x_insn};
         if (x_flt != FLT_NONE) begin
             x_exc       = 1'b1;
-            x_exc_cause = x_flt == FLT_PAGE ? CAUSE_FETCH_PAGE : CAUSE_FETCH_ACCESS;
+            x_exc_gva   = virt;
+            x_exc_cause = x_flt == FLT_PAGE ? CAUSE_FETCH_PAGE : x_flt == FLT_GUEST ? CAUSE_FETCH_GUEST
+                        : CAUSE_FETCH_ACCESS;
             x_exc_tval  = x_ftval;
-        end else if (!xd.legal || (x_comp && !x_clegal)
-            || (xd.kind == K_CSR && x_csr_illegal)
-            || (xd.kind == K_MRET && priv != PRIV_M)
-            || (xd.kind == K_SRET && (priv == PRIV_U || (priv == PRIV_S && tsr)))
-            || (xd.kind == K_SFENCE_VMA && (priv == PRIV_U || (priv == PRIV_S && tvm)))
-            || (xd.kind == K_SFENCE_INVAL && priv == PRIV_U)
-            // The CBOs need menvcfg's (and in U senvcfg's) enable; WRS.NTO
-            // is illegal below M under TW.
-            || (x_cbo && (xd.rs2[2] ? !cbze_ok : xd.rs2 == 5'd0 ? !cbie_ok : !cbcfe_ok))
-            || (xd.kind == K_WRS && tw && priv != PRIV_M)
-            // F and D need FS on, and a valid rounding mode where they round.
-            || (xd.fp && (fs_off || (xd.fp_use_rm && x_rm_bad)))
-            // With S, WFI is always illegal in U; TW makes it so in S too.
-            || (xd.kind == K_WFI && (priv == PRIV_U || (priv == PRIV_S && tw)))) begin
+        end else if (x_ill) begin
             x_exc = 1'b1;
+        end else if (x_vir) begin
+            x_exc       = 1'b1;
+            x_exc_cause = CAUSE_VIRTUAL;
         end else if (xd.kind == K_ECALL) begin
             x_exc       = 1'b1;
-            x_exc_cause = priv == PRIV_M ? CAUSE_ECALL_M : priv == PRIV_S ? CAUSE_ECALL_S : CAUSE_ECALL_U;
+            x_exc_cause = priv == PRIV_M ? CAUSE_ECALL_M : priv == PRIV_U ? CAUSE_ECALL_U
+                        : virt ? CAUSE_ECALL_VS : CAUSE_ECALL_S;
             x_exc_tval  = '0;
         end else if (xd.kind == K_EBREAK) begin
             x_exc       = 1'b1;
+            x_exc_gva   = virt;
             x_exc_cause = CAUSE_BREAKPOINT;
             x_exc_tval  = x_pc;
         end else if (x_atomic && (xd.funct3[0] ? x_ea[2:0] != 3'd0 : x_ea[1:0] != 2'd0)) begin
@@ -860,6 +941,7 @@ module core
             // raises an access fault instead, which the spec also allows;
             // the checker resyncs after one.)
             x_exc       = 1'b1;
+            x_exc_gva   = d_virt;
             x_exc_cause = xd.kind == K_LR ? CAUSE_LOAD_MISALIGNED : CAUSE_STORE_MISALIGNED;
             x_exc_tval  = x_ea;
         end
@@ -893,7 +975,7 @@ module core
     stage_t x_out;
     assign x_out = '{
         pc: x_pc, insn: x_insn, d: xd, flt: x_flt,
-        exc: x_exc, exc_cause: x_exc_cause, exc_tval: x_exc_tval,
+        exc: x_exc, exc_cause: x_exc_cause, exc_tval: x_exc_tval, exc_gva: x_exc_gva,
         result: x_result, flags: x_unit_fl, next_pc: x_jumps ? x_target : x_pc_next,
         rs1: rs1v, rs2: rs2v, va: x_ea, raw: ea_raw, wdata: (xd.fp ? frs2v : rs2v) & x_size_mask
     };
@@ -906,6 +988,7 @@ module core
     logic [31:0] m_insn;
     logic        m_exc;         // EX's verdict: the step traps with ...
     logic [63:0] m_exc_cause, m_exc_tval;   // ... this cause and tval
+    logic        m_exc_gva;
     logic [1:0]  m_flt;
     logic [4:0]  m_flags;
     logic        sleep;         // a WFI retired and waits for an interrupt
@@ -933,7 +1016,8 @@ module core
     // What FIN retires: a trap with this cause and tval, or else a failed
     // SC (rd = 1) or a CBO that is done.
     logic        fin_trap;
-    logic [63:0] fin_cause, fin_tval;
+    logic [63:0] fin_cause, fin_tval, fin_tval2;
+    logic        fin_tinst;
 
     assign m_flt_none = m_flt == FLT_NONE;
     logic        m_new;         // the step has had no live cycle in MEM yet
@@ -981,6 +1065,14 @@ module core
     wire        store_fault = writes_mem || is_cbo;    // faults are a store's
     wire        is_atomic   = m_d.kind == K_LR || m_d.kind == K_SC || m_d.kind == K_AMO;
     wire        is_mem      = m_d.kind == K_LOAD || m_d.kind == K_STORE || is_atomic || is_cbo;
+    // HLV and HSV act as the guest, at hstatus.SPVP's privilege, and never
+    // use the DTLB: they are translated by a walk of their own, and only
+    // if vsatp or hgatp is on. Every data access's faults record whether
+    // it was a guest's (GVA).
+    wire        m_hyp   = m_d.hyp;
+    wire        m_virt  = m_hyp || d_virt;
+    wire [1:0]  m_priv  = m_hyp ? h_priv : d_priv;
+    wire        m_xl    = m_hyp ? gxl : xl_d;
 
     // ------------------------------------------------------------------
     // The data access's pieces: one, or two when it crosses a 4 KiB page
@@ -1019,17 +1111,18 @@ module core
     wire        tlb_mem = m_valid && ((m_state == M_NEW && is_mem) || m_state == M_XL);
     logic        dtlb_hit;
     logic [43:0] dtlb_ppn;
-    logic [5:0]  dtlb_perm;
+    logic [5:0]  dtlb_perm, dtlb_gperm;
     tlb #(.ENTRIES(DTLB_ENTRIES)) u_dtlb (
-        .clk, .rst, .flush(tlb_flush), .va(tlb_mem ? dchk_va : a1.va),
-        .hit(dtlb_hit), .ppn(dtlb_ppn), .perm(dtlb_perm),
-        .fill(wk_ok && !wk_fetch), .fill_vpn(wk_va[38:12]), .fill_lvl(wk_lvl),
-        .fill_ppn(fill_ppn), .fill_perm(pte_perm)
+        .clk, .rst, .flush(tlb_flush), .va(tlb_mem ? dchk_va : a1.va), .virt(d_virt), .zext(d_virt && !vsatp_sv39),
+        .hit(dtlb_hit), .ppn(dtlb_ppn), .perm(dtlb_perm), .gperm(dtlb_gperm),
+        .fill(wk_ok && !wk_fetch && wk_fill), .fill_virt(wk_virt), .fill_vpn(wk_va[40:12]),
+        .fill_lvl(tfill_lvl), .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm)
     );
-    wire dtlb_ok   = dtlb_hit && !perm_bad(dtlb_perm, 1'b0, writes_mem, d_priv == PRIV_S, sum, mxr);
-    wire dchk_walk = in_xl && xl_d && !dtlb_ok;
-    wire [63:0] pa0      = xl_d ? {8'b0, dpage0, mem_va[11:0]} : mem_va;
-    wire [63:0] pa1      = xl_d ? {8'b0, dpage1, 12'b0} : va1;
+    wire dtlb_ok   = !m_hyp && dtlb_hit
+                  && !tlb_bad(dtlb_perm, dtlb_gperm, d_virt, 1'b0, writes_mem, d_priv == PRIV_S);
+    wire dchk_walk = in_xl && m_xl && !dtlb_ok;
+    wire [63:0] pa0      = m_xl ? {8'b0, dpage0, mem_va[11:0]} : mem_va;
+    wire [63:0] pa1      = m_xl ? {8'b0, dpage1, 12'b0} : va1;
 
     wire sc_ok = res_valid && res_d == m_d.funct3[0] && res_dw == pa0[63:3];
 
@@ -1066,10 +1159,10 @@ module core
     wire [3:0]  a1_end   = {1'b0, a1.va[2:0]} + a1_size;
     wire        a1_cross = a1.va[11:3] == '1 && a1_end > 4'd8;
     wire [3:0]  a1_len0  = a1_cross ? 4'd8 - {1'b0, a1.va[2:0]} : a1_size;
-    wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc;
+    wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc && !a1.d.hyp;
     wire        a1_fast  = a1_plain && !a1_cross
-                        && (!xl_d || a1_lp || (dtlb_hit && !perm_bad(dtlb_perm, 1'b0, a1.d.kind == K_STORE,
-                                                            d_priv == PRIV_S, sum, mxr)));
+                        && (!xl_d || a1_lp || (dtlb_hit && !tlb_bad(dtlb_perm, dtlb_gperm, d_virt, 1'b0,
+                                                            a1.d.kind == K_STORE, d_priv == PRIV_S)));
     logic        a2_fast, a2_cross;
     logic [43:0] a2_ppn;
     logic [3:0]  a2_len0, a2_len1;
@@ -1094,8 +1187,8 @@ module core
     wire [43:0] a1_ppn     = a1_lp ? lp_ppn : dtlb_ppn;
     wire [63:0] a1_pa      = xl_d ? {8'b0, lp_ppn, a1.va[11:0]} : a1.va;
     wire        lp_take    = a1_valid && a1_plain && xl_d && !tlb_mem && dtlb_hit
-                          && !perm_bad(dtlb_perm, 1'b0, 1'b0, d_priv == PRIV_S, sum, mxr);
-    wire        a1_spec_ok = a1_valid && a1.d.kind == K_LOAD && !a1.exc && !a1_cross
+                          && !tlb_bad(dtlb_perm, dtlb_gperm, d_virt, 1'b0, 1'b0, d_priv == PRIV_S);
+    wire        a1_spec_ok = a1_valid && a1_plain && a1.d.kind == K_LOAD && !a1_cross
                           && (!xl_d || a1_lp) && a1_pa[63:31] != '0;
     wire        a2_dev = a2_pa[63:31] == '0;    // below MEM_BASE: a device, whose reads have effects
     wire        a2_spec_ok = a2_valid && a2_fast && a2.d.kind == K_LOAD && !a2_dev;
@@ -1163,11 +1256,36 @@ module core
     // ------------------------------------------------------------------
     // The walk (Sv39, with Svade, Svpbmt and Svnapot), for either TLB
     // ------------------------------------------------------------------
-    wire [1:0]  wk_priv  = wk_fetch ? priv : d_priv;
+    // H: a guest's walk is two-staged. Its VS-stage walks vsatp's Sv39
+    // tables (unless vsatp is Bare, when the address is already a guest
+    // physical one, a GPA), and every GPA it meets -- each VS-stage PTE's
+    // address, and the final address -- G-stage translates by hgatp's
+    // Sv39x4 tables (unless hgatp is Bare, when a GPA is the host's
+    // address). wk_g says the walker is in G-stage, translating wk_gpa;
+    // wk_gfinal that wk_gpa is the final address rather than a PTE's.
+    // When G-stage has found a VS-stage PTE's host address (wk_hpa), the
+    // walker reads it (wk_direct) and goes on with VS-stage. Any fault in
+    // G-stage is a guest-page fault (but for the bus or PMP refusing a
+    // PTE read, an access fault, as everywhere).
+    wire        wk_sum   = wk_virt ? vsum : sum;
+    wire        wk_mxr   = mxr || (wk_virt && vmxr);
+    wire [1:0]  cur_lvl  = wk_g ? wk_glvl : wk_lvl;
     wire [8:0]  wk_vpn   = wk_lvl == 2'd2 ? wk_va[38:30] : wk_lvl == 2'd1 ? wk_va[29:21] : wk_va[20:12];
-    wire [63:0] pte_addr = {8'b0, wk_ppn, wk_vpn, 3'b000};
-    // Bits 63:39 must all equal bit 38.
+    // Sv39x4's root index is 11 bits (its root table is 16 KiB, and its
+    // PPN's low two bits are zero).
+    wire [13:0] g_off    = wk_glvl == 2'd2 ? {wk_gpa[40:30], 3'b000}
+                         : {2'b00, wk_glvl == 2'd1 ? wk_gpa[29:21] : wk_gpa[20:12], 3'b000};
+    wire [63:0] pte_addr = wk_g      ? {8'b0, wk_gppn[43:2], wk_gppn[1:0] | g_off[13:12], g_off[11:0]}
+                         : wk_direct ? {8'b0, wk_hpa, wk_gpa[11:0]}
+                                     : {8'b0, wk_ppn, wk_vpn, 3'b000};
+    // A VS-stage PTE's address, as a GPA, at the level below the one in
+    // hand (for a table pointer just read).
+    wire [8:0]  wk_vpn_next = wk_lvl == 2'd2 ? wk_va[29:21] : wk_va[20:12];
+    // Bits 63:39 must all equal bit 38 (where there is an S/VS-stage); a
+    // GPA must fit in 41 bits.
     wire        canonical = wk_va[63:38] == '0 || wk_va[63:38] == '1;
+    wire        canon_bad = !(wk_virt && wk_vsbare) && !canonical;
+    wire        grange_bad = wk_g && wk_gpa[63:41] != '0;
 
     /* verilator lint_off UNUSEDSIGNAL */
     logic [63:0] pte;                       // the PTE read, judged in CHK; G (5) and RSW (9:8) unused
@@ -1181,20 +1299,34 @@ module core
     assign pte_perm = {pte_d, pte_a, pte_u, pte_x, pte_w, pte_r};
     // What the TLBs hold: a Svnapot leaf as the 4 KiB page walked (see rtl/tlb.sv).
     assign fill_ppn = pte_n ? {pte_ppn[43:4], wk_va[15:12]} : pte_ppn;
-    // Reserved bits (60:54), and a PBMT that is reserved or not enabled,
-    // fault anywhere.
-    wire        pte_bad = pte[60:54] != '0 || (pte_pbmt != 2'd0 && !pbmte) || pte_pbmt == 2'd3;
+    // The 4 KiB page a leaf maps the address in hand to (wk_va's, or in
+    // G-stage wk_gpa's).
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [63:0] cur_addr = wk_g ? wk_gpa : wk_va;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign leaf_page = cur_lvl == 2'd2 ? {pte_ppn[43:18], cur_addr[29:12]}
+                     : cur_lvl == 2'd1 ? {pte_ppn[43:9], cur_addr[20:12]}
+                     : pte_n ? {pte_ppn[43:4], cur_addr[15:12]} : pte_ppn;
+    // Reserved bits (60:54), and a PBMT that is reserved or not enabled
+    // (menvcfg's for HS-mode's tables and G-stage's, henvcfg's for
+    // VS-stage's), fault anywhere.
+    wire        pbmt_on = wk_virt && !wk_g ? hpbmte : pbmte;
+    wire        pte_bad = pte[60:54] != '0 || (pte_pbmt != 2'd0 && !pbmt_on) || pte_pbmt == 2'd3;
     wire        pte_table = pte_v && !pte_r && !pte_w && !pte_x;
     // A pointer to the next level: D, A, U, N and PBMT are reserved in one,
     // and there is no level below 0.
-    wire        table_bad = pte_d || pte_a || pte_u || pte_n || pte_pbmt != 2'd0 || wk_lvl == 2'd0;
+    wire        table_bad = pte_d || pte_a || pte_u || pte_n || pte_pbmt != 2'd0 || cur_lvl == 2'd0;
+    // G-stage judges a VS-stage PTE's address as a load's, without MXR.
+    wire        g_fetch = wk_gfinal && wk_fetch;
+    wire        g_store = wk_gfinal && wk_store;
     wire        leaf_bad  =
-        perm_bad(pte_perm, wk_fetch, wk_store, wk_priv == PRIV_S, sum, mxr)
+        (wk_g ? gperm_bad(pte_perm, g_fetch, wk_gfinal && wk_hx, g_store, wk_gfinal && mxr)
+              : perm_bad(pte_perm, wk_fetch, wk_hx, wk_store, wk_priv == PRIV_S, wk_sum, wk_mxr))
         || !pte_v || (!pte_r && pte_w)
         // Svnapot: only a 64 KiB page at level 0 (PPN[3:0] = 1000).
-        || (pte_n && (wk_lvl != 2'd0 || pte_ppn[3:0] != 4'b1000))
+        || (pte_n && (cur_lvl != 2'd0 || pte_ppn[3:0] != 4'b1000))
         // A superpage's PPN must be aligned to its size.
-        || (wk_lvl == 2'd2 && pte_ppn[17:0] != '0) || (wk_lvl == 2'd1 && pte_ppn[8:0] != '0);
+        || (cur_lvl == 2'd2 && pte_ppn[17:0] != '0) || (cur_lvl == 2'd1 && pte_ppn[8:0] != '0);
 
     wire wk_chk = wk_state == WK_CHK;
     // PMP judges the PTE's address in a cycle of its own (PMP), and the
@@ -1203,11 +1335,19 @@ module core
     wire wk_req = wk_state == WK_REQ && bus_mine;
     // A PTE read PMP refuses, or that the bus errors on, is an access fault
     // of the original access's kind; anything wrong with the table itself
-    // (or a non-canonical address) is a page fault.
-    assign wk_fault = (wk_state == WK_PMP && (!canonical || !pmp_d_ok))
+    // (or a non-canonical address) is a page fault, or in G-stage (or a
+    // GPA too wide) a guest-page fault.
+    wire wk_leaf_ok = wk_chk && !pte_err && !pte_bad && !pte_table && !leaf_bad;
+    assign wk_fault = (wk_state == WK_PMP && (canon_bad || grange_bad || !pmp_d_ok))
                    || (wk_chk && (pte_err || pte_bad || (pte_table ? table_bad : leaf_bad)));
-    assign wk_fault_page = wk_state == WK_PMP ? !canonical : !pte_err;
-    assign wk_ok = wk_chk && !pte_err && !pte_bad && !pte_table && !leaf_bad;
+    assign wk_fault_page  = wk_state == WK_PMP ? canon_bad : !pte_err && !wk_g;
+    assign wk_fault_guest = wk_state == WK_PMP ? !canon_bad && grange_bad : !pte_err && wk_g;
+    assign wk_tval2 = wk_fault_guest ? {2'b00, wk_gpa[63:2]} : '0;
+    assign wk_tinst = wk_fault_guest && !wk_gfinal;
+    // Done: the leaf of the last stage there is.
+    assign wk_ok = wk_leaf_ok && (wk_g ? wk_gfinal : !(wk_virt && hgatp_on));
+    wire [63:0] wk_start_va   = f_walk ? fpc : dchk_va;
+    wire        wk_start_virt = f_walk ? virt : m_virt;
 
     // PMP's data port: a PTE read (an S-mode load, as the spec has it),
     // else the piece CHK checks, else A2's access. A2 never needs it in a
@@ -1219,16 +1359,19 @@ module core
             chk_addr  = pte_addr;
             chk_size  = 4'd8;
             chk_store = 1'b0;
+            chk_exec  = 1'b0;
             chk_priv  = PRIV_S;
         end else if (m_valid && m_state == M_CHK) begin
             chk_addr  = piece ? pa1 : pa0;
             chk_size  = piece ? len1 : len0;
             chk_store = writes_mem;
-            chk_priv  = d_priv;
+            chk_exec  = m_d.hlvx;       // HLVX needs X, as it does of the tables
+            chk_priv  = m_priv;
         end else begin
             chk_addr  = a2_pa;
             chk_size  = a2_len0;
             chk_store = a2.d.kind == K_STORE;
+            chk_exec  = 1'b0;
             chk_priv  = d_priv;
         end
     end
@@ -1244,12 +1387,17 @@ module core
     // from the FPU, or a load into an f register.
     assign fp_dirty = retire && !trap && m_d.fp_dirty && (m_d.kind == K_FPU || m_d.kind == K_LOAD);
     assign fp_flags = m_d.kind == K_FPU ? m_flags : 5'b0;
-    wire [7:0]  vec_sum       = {1'b0, trap_base[6:0]} + {1'b0, irq_code, 2'b00};
+    wire [7:0]  vec_sum       = {1'b0, trap_base[6:0]} + {1'b0, vec_code, 2'b00};
     always_comb begin
         retire     = 1'b0;
         trap       = 1'b0;
         trap_cause = m_exc_cause;
         trap_tval  = m_exc_tval;
+        // EX's exception: a guest-page fault on the fetch brings its tval2
+        // and tinst; MEM's are the access's, a guest's or not.
+        trap_gva   = m_exc ? m_exc_gva : m_virt;
+        trap_tval2 = m_exc && m_flt == FLT_GUEST ? f_tval2 : '0;
+        trap_tinst = m_exc && m_flt == FLT_GUEST && f_tinst ? 64'h3000 : '0;
         mret       = 1'b0;
         sret       = 1'b0;
         csr_we     = 1'b0;
@@ -1291,6 +1439,8 @@ module core
                         trap       = 1'b1;
                         trap_cause = fin_cause;
                         trap_tval  = fin_tval;
+                        trap_tval2 = fin_tval2;
+                        trap_tinst = fin_tinst ? 64'h3000 : '0;
                     end else if (m_d.kind == K_SC) begin
                         rf_we    = 1'b1;
                         rf_wdata = 64'd1;
@@ -1348,6 +1498,9 @@ module core
             irq_now    = 1'b1;
             trap_cause = {1'b1, 58'b0, irq_code};
             trap_tval  = '0;
+            trap_gva   = 1'b0;
+            trap_tval2 = '0;
+            trap_tinst = '0;
             mret       = 1'b0;
             sret       = 1'b0;
             csr_we     = 1'b0;
@@ -1406,6 +1559,7 @@ module core
     // that the kernel's interrupt masking touches): interrupts are
     // decided in MEM, in the next step's first cycle, on the state as it
     // then stands. Such a CSR instruction retires without a flush.
+    // (In V = 1 the S CSRs named are VS-mode's, alike in this.)
     localparam logic [63:0] ST_IE_BITS = 64'hAA;    // SIE, MIE, SPIE, MPIE
     wire [63:0] csr_changed = m_d.csr_op == CSR_RW ? csr_old ^ csr_operand
                             : m_d.csr_op == CSR_RS ? csr_operand & ~csr_old
@@ -1413,37 +1567,46 @@ module core
     wire csr_quiet = !csr_writes
         || m_d.csr_addr inside {CSR_MSCRATCH, CSR_SSCRATCH, CSR_MEPC, CSR_SEPC, CSR_MCAUSE,
                                 CSR_SCAUSE, CSR_MTVAL, CSR_STVAL, CSR_FFLAGS,
-                                CSR_MIE, CSR_SIE, CSR_MIP, CSR_SIP}
+                                CSR_MIE, CSR_SIE, CSR_MIP, CSR_SIP,
+                                CSR_VSSCRATCH, CSR_VSEPC, CSR_VSCAUSE, CSR_VSTVAL, CSR_HTVAL, CSR_HTINST,
+                                CSR_MTVAL2, CSR_MTINST, CSR_HIE, CSR_HIP, CSR_HVIP, CSR_VSIE, CSR_VSIP}
         || (m_d.csr_addr inside {CSR_MSTATUS, CSR_SSTATUS} && (csr_changed & ~ST_IE_BITS) == '0);
-    wire m_serial = m_d.kind inside {K_MRET, K_SRET, K_SFENCE_VMA, K_WFI}
+    wire m_serial = m_d.kind inside {K_MRET, K_SRET, K_SFENCE_VMA, K_HFENCE, K_WFI}
                  || (m_d.kind == K_CSR && !csr_quiet)
                  || (m_d.kind == K_FENCE && m_d.funct3[0]);
     assign m_flush   = retire && (trap || m_serial);
     always_ff @(posedge clk) f_settle <= !rst && retire && !trap && m_d.kind == K_CSR && !csr_quiet;
     assign tlb_flush = retire && !trap
-                    && (m_d.kind == K_SFENCE_VMA || (csr_we && m_d.csr_addr == CSR_SATP));
+                    && (m_d.kind == K_SFENCE_VMA || m_d.kind == K_HFENCE
+                        || (csr_we && m_d.csr_addr inside {CSR_SATP, CSR_VSATP, CSR_HGATP}));
 
     // CSR file, privilege and PMP.
     csr u_csr (
         .clk, .rst,
         .addr(m_d.csr_addr), .rdata(csr_rdata),
         .we(csr_we), .wdata(csr_wdata), .wresult(csr_wresult),
-        .x_addr(xd.csr_addr), .x_exists(x_csr_exists), .x_denied(x_csr_denied),
+        .x_addr(xd.csr_addr), .x_writes(x_csr_writes), .x_illegal(x_csr_illegal), .x_virtual(x_csr_virtual),
         .retired(retire && !trap), .mtime,
-        .trap, .trap_cause, .trap_tval, .trap_epc(m_pc), .trap_base, .trap_vec, .trap_base_hi1,
+        .trap, .trap_cause, .trap_tval, .trap_epc(m_pc), .trap_gva, .trap_tval2, .trap_tinst,
+        .trap_base, .trap_vec, .trap_base_hi1, .vec_code,
         .mret, .sret, .mepc_out(mepc), .sepc_out(sepc),
         .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire),
         .mip_out(mip_lines),
-        .priv, .tw, .tsr, .tvm, .d_priv(d_priv_c), .satp_sv39, .satp_ppn, .sum, .mxr, .pbmte,
-        .cbcfe_ok, .cbie_ok, .cbze_ok, .pmm,
+        .priv, .virt, .tw, .tsr, .tvm, .vtw, .vtsr, .vtvm, .hu,
+        .d_priv(d_priv_c), .d_virt(d_virt_c), .h_priv,
+        .satp_sv39, .satp_ppn, .vsatp_sv39, .vsatp_ppn, .hgatp_on, .hgatp_ppn,
+        .sum, .mxr, .vsum, .vmxr, .pbmte, .hpbmte,
+        .cbo_ill, .cbo_vir,
+        .pm_d(pm_d_c), .pm_d_sext(pm_d_sext_c), .pm_h(pm_h_c), .pm_h_sext(pm_h_sext_c),
         .wake, .irq_take, .irq_code,
         .fs_off, .frm, .fp_dirty, .fp_flags,
         .i_addr(i_pa), .i_ok(pmp_i_ok), .ip_page(i_pa[63:12]), .ip_ok(pmp_ip_ok), .ip_part(pmp_ip_part),
-        .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_check_priv(chk_priv),
+        .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_exec(chk_exec), .d_check_priv(chk_priv),
         .d_ok(pmp_d_ok),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
     );
     assign dbg_priv = priv;
+    assign dbg_virt = virt;
 
     // ------------------------------------------------------------------
     // The data bus: the walker's PTE reads, MEM's access, or A2's load
@@ -1598,7 +1761,11 @@ module core
                 end
                 f_drop <= f_drop - 4'(imem_rsp_valid && f_drop != 4'd0) + 4'(f_acc && f_hold && f_hold_stale);
                 if (f_deny) f_pfault <= FLT_ACCESS;
-                if (wk_fault && wk_fetch) f_pfault <= wk_fault_page ? FLT_PAGE : FLT_ACCESS;
+                if (wk_fault && wk_fetch) begin
+                    f_pfault <= wk_fault_page ? FLT_PAGE : wk_fault_guest ? FLT_GUEST : FLT_ACCESS;
+                    f_tval2  <= wk_tval2;
+                    f_tinst  <= wk_tinst;
+                end
 
                 if (flt_push) begin
                     f_pfault <= FLT_NONE;
@@ -1785,6 +1952,7 @@ module core
                 m_exc       <= a2.exc;
                 m_exc_cause <= a2.exc_cause;
                 m_exc_tval  <= a2.exc_tval;
+                m_exc_gva   <= a2.exc_gva;
                 // A load whose response is in already carries its value,
                 // which EX may then take from MEM (m_ld_fwd).
                 m_result  <= a2.d.kind == K_LOAD ? a2_ld_value : a2.result;
@@ -1812,7 +1980,7 @@ module core
                     // access (no interrupt, no exception).
                     M_NEW: if (m_access) begin
                         dpage0  <= dtlb_ppn;
-                        m_state <= !xl_d || dtlb_ok ? M_CHK : M_XL;
+                        m_state <= !m_xl || dtlb_ok ? M_CHK : M_XL;
                     end else if (m_first && !irq_take && !m_exc && m_d.kind == K_CSR) begin
                         csr_old <= csr_rdata;
                         m_state <= M_CSR;
@@ -1824,13 +1992,20 @@ module core
                     end else if (dchk_walk) begin
                         m_state <= M_WALK;
                     end
+                    // The walk's page is used as it comes: HLV and HSV
+                    // leave the DTLB as it was.
                     M_WALK: if (wk_ok) begin
-                        m_state <= M_XL;
+                        if (piece) dpage1 <= leaf_page;
+                        else       dpage0 <= leaf_page;
+                        m_state <= M_CHK;
                     end else if (wk_fault) begin
                         fin_trap  <= 1'b1;
-                        fin_cause <= wk_fault_page ? (store_fault ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE)
-                                                   : (store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS);
+                        fin_cause <= wk_fault_page  ? (store_fault ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE)
+                                   : wk_fault_guest ? (store_fault ? CAUSE_STORE_GUEST : CAUSE_LOAD_GUEST)
+                                                    : (store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS);
                         fin_tval  <= wk_va;
+                        fin_tval2 <= wk_tval2;
+                        fin_tinst <= wk_tinst;
                         m_state   <= M_FIN;
                     end
                     M_CHK: if (in_chk) begin
@@ -1838,6 +2013,8 @@ module core
                             fin_trap  <= chk_trap;
                             fin_cause <= chk_cause;
                             fin_tval  <= chk_tval;
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
                             m_state   <= M_FIN;
                         end else if (!piece && crossing) begin
                             piece   <= 1'b1;
@@ -1876,12 +2053,25 @@ module core
             // ---------------- the walker ----------------
             case (wk_state)
                 WK_IDLE: if (f_walk || dchk_walk) begin
-                    wk_va    <= f_walk ? fpc : dchk_va;
-                    wk_lvl   <= 2'd2;
-                    wk_ppn   <= satp_ppn;
-                    wk_fetch <= f_walk;
-                    wk_store <= !f_walk && writes_mem;
-                    wk_state <= WK_PMP;
+                    wk_va     <= wk_start_va;
+                    wk_lvl    <= 2'd2;
+                    wk_ppn    <= wk_start_virt ? vsatp_ppn : satp_ppn;
+                    wk_fetch  <= f_walk;
+                    wk_store  <= !f_walk && writes_mem;
+                    wk_virt   <= wk_start_virt;
+                    wk_priv   <= f_walk ? priv : m_priv;
+                    wk_hx     <= !f_walk && m_d.hlvx;
+                    wk_fill   <= f_walk || !m_hyp;
+                    wk_vsbare <= !vsatp_sv39;
+                    wk_direct <= 1'b0;
+                    // A guest starts in G-stage: on its VS-stage root PTE's
+                    // address, or (vsatp Bare) on the address itself.
+                    wk_g      <= wk_start_virt && hgatp_on;
+                    wk_gfinal <= !vsatp_sv39;
+                    wk_gpa    <= !vsatp_sv39 ? wk_start_va : {8'b0, vsatp_ppn, wk_start_va[38:30], 3'b000};
+                    wk_glvl   <= 2'd2;
+                    wk_gppn   <= hgatp_ppn;
+                    wk_state  <= WK_PMP;
                 end
                 WK_PMP: wk_state <= wk_fault ? WK_IDLE : WK_REQ;
                 WK_REQ: if (wk_req && dmem_req_ready) wk_state <= WK_WAIT;
@@ -1891,12 +2081,38 @@ module core
                     wk_state <= WK_CHK;
                 end
                 default: begin  // WK_CHK
+                    wk_state <= WK_PMP;
                     if (wk_fault || wk_ok) begin
                         wk_state <= WK_IDLE;
+                    end else if (wk_g) begin
+                        if (pte_table) begin
+                            wk_gppn <= pte_ppn;
+                            wk_glvl <= wk_glvl - 2'd1;
+                        end else begin
+                            // A VS-stage PTE's host address: read it.
+                            wk_hpa    <= leaf_page;
+                            wk_g      <= 1'b0;
+                            wk_direct <= 1'b1;
+                        end
+                    end else if (pte_table) begin
+                        wk_ppn    <= pte_ppn;
+                        wk_lvl    <= wk_lvl - 2'd1;
+                        wk_direct <= 1'b0;
+                        // A guest's next VS-stage PTE needs G-stage first.
+                        wk_g      <= wk_virt && hgatp_on;
+                        wk_gfinal <= 1'b0;
+                        wk_gpa    <= {8'b0, pte_ppn, wk_vpn_next, 3'b000};
+                        wk_glvl   <= 2'd2;
+                        wk_gppn   <= hgatp_ppn;
                     end else begin
-                        wk_ppn   <= pte_ppn;
-                        wk_lvl   <= wk_lvl - 2'd1;
-                        wk_state <= WK_PMP;
+                        // VS-stage's leaf: G-stage translates the address.
+                        wk_vsperm <= pte_perm;
+                        wk_direct <= 1'b0;
+                        wk_g      <= 1'b1;
+                        wk_gfinal <= 1'b1;
+                        wk_gpa    <= {8'b0, leaf_page, wk_va[11:0]};
+                        wk_glvl   <= 2'd2;
+                        wk_gppn   <= hgatp_ppn;
                     end
                 end
             endcase
@@ -1923,6 +2139,7 @@ module core
                 rvfi_cause     <= trap ? trap_cause : '0;
                 rvfi_tval      <= trap ? trap_tval : '0;
                 rvfi_mode      <= priv;
+                rvfi_virt      <= virt;
                 rvfi_pc_rdata  <= m_pc;
                 rvfi_pc_wdata  <= next_pc;
                 rvfi_rd_addr   <= rf_we ? m_d.rd : '0;

@@ -58,6 +58,7 @@ module pmp
     input  logic [63:0] d_addr,
     input  logic [3:0]  d_size,
     input  logic        d_store,
+    input  logic        d_exec,     // H's HLVX: a load that needs X in place of R
     input  logic [1:0]  d_priv,
     output logic        d_ok
 );
@@ -305,7 +306,7 @@ module pmp
                 default: ;
             endcase
         end
-        d_ok = decide(any_m, all_m, d_store ? 3'b010 : 3'b001, d_priv);
+        d_ok = decide(any_m, all_m, d_store ? 3'b010 : d_exec ? 3'b100 : 3'b001, d_priv);
     end
 
 endmodule

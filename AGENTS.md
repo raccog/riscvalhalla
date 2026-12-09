@@ -944,7 +944,8 @@ is RV64I, M, A, F, D, C (with Zcb, Zcd and Zcmop), B (Zba, Zbb, Zbs),
 Zicond, Zfa, Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause,
 Zihintntl, Zicsr, Zifencei, Zicntr and Zihpm with M, S and U modes, Sv39
 (with Svade, Svpbmt, Svnapot and Svinval), Sstc, Sscofpmf, Smstateen and
-Ssstateen, Ssnpm, PMP and interrupts on a seven-stage in-order pipeline:
+Ssstateen, Ssnpm, PMP, interrupts and H (the hypervisor extension, with
+the Sha set) on a seven-stage in-order pipeline:
 IF (request the next aligned word, through a translation and PMP answer
 held for the page), IA (align
 16- and 32-bit instructions out of a four-word fetch queue), ID (decode,
@@ -969,13 +970,14 @@ Zbb, Zbs and Zicond, all in one cycle), `rtl/muldiv.sv`, `rtl/fpu.sv`,
 `rtl/regfile.sv`, `rtl/fregfile.sv` (the f registers), `rtl/tlb.sv` and `rtl/csr.sv`
 (the M and S trap CSRs, delegation, satp, misa, fcsr, the ID
 CSRs, mie/mip, menvcfg and senvcfg, stimecmp, the xstateenN, the trigger
-stubs and the privilege),
+stubs, H's CSRs and VS-mode's, the privilege and V, and which CSR
+accesses are illegal or virtual),
 which holds `rtl/counters.sv` (mcycle, minstret, mhpmcounter3-31 and their
 events, mcounteren, scounteren, mcountinhibit, scountovf, and the user
-counters) and
+counters, and hcounteren) and
 `rtl/pmp.sv`. The page-table walker is in `rtl/core.sv`. OpenSBI and
 Linux boot on it (`make rtl-boot`, below). The build order planned from
-here: H and V (the rest of RVA23).
+here: V (the rest of RVA23).
 
 How the pipeline keeps lockstep, which is what to preserve when changing it:
 
@@ -1061,7 +1063,8 @@ How the pipeline keeps lockstep, which is what to preserve when changing it:
 Choices in the core worth knowing:
 
 - S-mode follows Spike's choices where the spec leaves one: medeleg holds
-  bits 1-9, 12, 13, 15 and 19 (not 0, which cannot happen with C, nor 11);
+  bits 1-10, 12, 13, 15 and 19-23 (not 0, which cannot happen with C, nor 11;
+  10 and 20-23 are H's), hedeleg bits 0-8, 12, 13, 15, 18 and 19;
   mideleg SSI, STI, SEI and LCOFI; mstatus.MPP's reserved 2 becomes U; a satp write with a MODE other than
   Bare or Sv39 changes nothing. ASIDs are 16 bits. mip.SEIP reads as the
   PLIC's line ORed with a software bit; SSIP, LCOFIP and (without
@@ -1070,6 +1073,48 @@ Choices in the core worth knowing:
   delegated ones below S or in S with SIE, never in M. With S, WFI is
   illegal in U whatever TW says, and in S when TW is set. TSR makes SRET
   and TVM satp, SFENCE.VMA and SINVAL.VMA illegal in S.
+- H follows Spike, as the interpreter's H does (see "H" under
+  Architecture for the rules; `rtl/csr.sv` and the walk in `rtl/core.sv`
+  carry them):
+  - V is a bit beside the privilege (`rvfi_virt`, `dbg_virt`). In V the
+    S CSRs an instruction names are VS-mode's (`valias`); the debug port
+    reads as M. `csr.sv` decides each CSR access while it is in EX
+    (`x_illegal`, `x_virtual`): one the mode lacks is illegal, except that
+    from VS or VU one HS-mode could reach is a virtual instruction; then
+    each CSR's own gates (TVM, VTVM, the counteren and stateen bits,
+    STCE, FS). EX decides the other virtual instructions (SRET, WFI,
+    SFENCE.VMA and SINVAL by VTSR, VTW, VTVM; HFENCE, HLV and HSV in V;
+    the CBOs by henvcfg; WRS.NTO by VTW).
+  - Traps go to VS (from V, when medeleg and hedeleg, or hideleg for an
+    interrupt, delegate them; an interrupt's cause one below its H
+    number), else below M to HS, else M. An HS trap writes htval,
+    htinst, SPV, SPVP and GVA; an M trap mtval2, mtinst, MPV and GVA.
+    GVA is set for a fetch fault or breakpoint in V and for any data
+    fault of a guest's access (HLV, HSV, MPRV with MPV). Interrupts M's
+    first, then HS's (when in V, in U, or in S with SIE), then VS's (only
+    in V, and in VU or with vsstatus.SIE), each by the spec's order.
+    mideleg reads with VSSI, VSTI, VSEI and SGEI set. VSTIP is hvip's,
+    or (henvcfg.STCE) `time + htimedelta >= vstimecmp`, which has an add
+    in front of it and so runs a cycle further behind than STIP: the
+    compares for that time plus 0, 1 and 2 are registered and how far
+    mtime moved in the two cycles picks one.
+  - Two-stage translation: a guest's access (V, or HLV/HSV, or MPRV with
+    MPV) walks VS-stage by vsatp (unless Bare) and G-stage by hgatp's
+    Sv39x4 (unless Bare) for every GPA it meets, each VS-stage PTE's
+    address and the final one, as Spike's `walk` and `s2xlate` do. The
+    walker reads the G-stage tables (`wk_g`), then the VS-stage PTE at
+    the host address found (`wk_direct`), and so on. G-stage leaves must
+    be U, a store needs R and W, and only mstatus.MXR counts; a GPA past
+    41 bits, or anything wrong in a G-stage PTE, is a guest-page fault
+    (cause 20, 21, 23) with htval/mtval2 the GPA >> 2 and htinst/mtinst
+    0x3000 when it came reading a VS-stage PTE. A guest's TLB entries are
+    4 KiB pages (VA straight to host PA) tagged as a guest's, keeping
+    both stages' leaf bits, checked again on a hit as HS-mode's are.
+    HLV, HSV and HLVX never use or fill the DTLB: they always walk (or,
+    with both stages Bare, go untranslated), from MEM, at hstatus.SPVP's
+    privilege. HLVX needs X in both stages and from PMP. SFENCE.VMA,
+    the HFENCEs and writes to satp, vsatp and hgatp empty both TLBs.
+  - mstatus.MPP resets to U, as Spike's does.
 - Sv39 goes through an ITLB and a DTLB (`rtl/tlb.sv`, 16 entries each,
   fully associative, round robin), filled by one walker that reads a PTE
   per level on the data bus. They hold only leaves that passed, never a
@@ -1413,7 +1458,7 @@ cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
 `--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
 turn extensions off, so while the core implements part of the ISA, Spike
 is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
+(now `rv64imafdcbh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
 Spike has Svade unless told Svadu) as each extension lands.
 `RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument). `Cosim::start` already
@@ -1438,8 +1483,8 @@ and reads the keyboard (stdin in raw mode, polled every 1024 cycles and
 handed over only while the receive FIFO has room; Ctrl-C still kills the run);
 `--progress N` prints steps, cycles, pc and mode to stderr every N steps,
 and there is no cycle limit. The device tree is
-`dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V,
-H and the extensions that need them: keep the two in step otherwise. On
+`dts/riscvalhalla-rtl.dts`, a copy of `dts/riscvalhalla.dts` without V
+and the extensions that need it: keep the two in step otherwise. On
 this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in under
 a minute (about 21M instructions to a poweroff, CPI about 1.6 on the
 seven-stage core; was 2.5 on the five-stage one).
@@ -1513,7 +1558,12 @@ constraint is met: WNS +0.704 ns on the core's 48 MHz clock (`clk_unbuf`),
 WHS +0.024 ns; about 39.5k LUTs (62%), 18.8k flip-flops, 27 RAMB36, 12
 RAMB18 and 25 DSP48s. Vivado's Synth 8-4767 ("Trying to implement RAM ...
 in registers") on a large array means it became flip-flops and multiplexers:
-the split cache's first version needed 76k LUTs that way and did not fit. A failing run still writes the bitstream, so
+the split cache's first version needed 76k LUTs that way and did not fit.
+H costs about 2.6k LUTs and 1.7k flip-flops there (39,523 to 42,158 LUTs,
+66%; 18,838 to 20,492 FFs; no BRAM or DSP), nearly all of it the CSR file
+(+2.9k: H's and VS's CSRs, the access checks, the three-way trap routing)
+and the TLBs' guest tags (+0.35k); WNS falls from +0.704 to +0.199 ns. A
+failing run still writes the bitstream, so
 check `timing.rpt` ("All user specified timing constraints are met") rather
 than the `.bit`. Linux boots on the board to the shell (OpenSBI 1.5.1's
 fw_jump and the kernel from `linux/build.sh`, through `tools/fpga-load.py`).

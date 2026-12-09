@@ -251,7 +251,7 @@ ifneq ($(LZ4_PREFIX),)
 VERILATE_FLAGS += -CFLAGS -I$(LZ4_PREFIX)/include
 RTL_LZ4_LIBS := -L$(LZ4_PREFIX)/lib
 endif
-RTL_COSIM_ISA ?= rv64imafdcb_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm
+RTL_COSIM_ISA ?= rv64imafdcbh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm
 RTL_COSIM_PRIV ?= MSU
 HAVE_SPIKE := $(wildcard $(SPIKE)/include/riscv/processor.h)
 ifneq ($(HAVE_SPIKE),)
@@ -273,8 +273,10 @@ RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \
 	rv64ui-p-* rv64um-p-* rv64ua-p-* rv64uc-p-* rv64uzba-p-* rv64uzbb-p-* rv64uzbs-p-* rv64uzicond-p-* \
 	rv64uf-p-* rv64ud-p-* rv64uzfa-p-* rv64mi-p-* rv64si-p-* rv64ssvnapot-p-* \
 	rv64ui-v-* rv64um-v-* rv64ua-v-* rv64uc-v-* rv64uf-v-* rv64ud-v-* rv64uzfa-v-* \
-	rv64uzba-v-* rv64uzbb-v-* rv64uzbs-v-* rv64uzicond-v-*))) \
-	$(RTL_DIRECTED)
+	rv64uzba-v-* rv64uzbb-v-* rv64uzbs-v-* rv64uzicond-v-* \
+	hypervisor-p-2-stage_translation hypervisor-p-2-stage_translation_implicit_load_error \
+	hypervisor-p-2-stage_translation_implicit_load_error_hs))) \
+	$(H_TESTS) $(RTL_DIRECTED)
 RTL_SIM_ARGS ?=
 
 # One testbench per model: core is the real one; smoke and smoke-bug are

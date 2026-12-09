@@ -81,6 +81,7 @@ module soc (
     output logic [63:0] rvfi_cause,
     output logic [63:0] rvfi_tval,
     output logic [1:0]  rvfi_mode,
+    output logic        rvfi_virt,
     output logic [63:0] rvfi_pc_rdata,
     output logic [63:0] rvfi_pc_wdata,
     output logic [4:0]  rvfi_rd_addr,
@@ -107,7 +108,8 @@ module soc (
     input  logic [11:0] dbg_csr_addr,
     output logic [63:0] dbg_csr_data,
     output logic        dbg_csr_exists,
-    output logic [1:0]  dbg_priv
+    output logic [1:0]  dbg_priv,
+    output logic        dbg_virt
 );
     localparam int UART_IRQ = 10;
 
@@ -126,13 +128,13 @@ module soc (
         .dmem_rsp_valid(c_rsp_valid), .dmem_rsp_rdata(c_rsp_rdata), .dmem_rsp_err(c_rsp_err),
         .irq_mei, .irq_mti, .irq_msi, .irq_sei, .mtime, .sleeping,
         .rvfi_valid, .rvfi_order, .rvfi_insn, .rvfi_trap, .rvfi_intr, .rvfi_cause,
-        .rvfi_tval, .rvfi_mode, .rvfi_pc_rdata, .rvfi_pc_wdata, .rvfi_rd_addr,
+        .rvfi_tval, .rvfi_mode, .rvfi_virt, .rvfi_pc_rdata, .rvfi_pc_wdata, .rvfi_rd_addr,
         .rvfi_rd_wdata, .rvfi_frd_we, .rvfi_frd_addr, .rvfi_frd_wdata, .rvfi_mem_addr,
         .rvfi_mem_paddr, .rvfi_mem_size, .rvfi_mem_load, .rvfi_mem_store,
         .rvfi_mem_rdata, .rvfi_mem_wdata, .rvfi_irq, .rvfi_csr_we, .rvfi_csr_addr,
         .rvfi_csr_wdata,
         .dbg_x_addr, .dbg_x_data, .dbg_f_addr, .dbg_f_data, .dbg_csr_addr,
-        .dbg_csr_data, .dbg_csr_exists, .dbg_priv
+        .dbg_csr_data, .dbg_csr_exists, .dbg_priv, .dbg_virt
     );
 
     // Which device, if any, the data request is for.

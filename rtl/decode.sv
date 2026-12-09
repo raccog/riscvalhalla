@@ -382,6 +382,13 @@ module decode
                                     && insn[11:7] == 5'd0) begin
                                     d.legal = 1'b1;
                                     d.kind  = K_SFENCE_VMA;
+                                end else if ((insn[31:25] == 7'b0010001 || insn[31:25] == 7'b0010011
+                                              || insn[31:25] == 7'b0110001 || insn[31:25] == 7'b0110011)
+                                             && insn[11:7] == 5'd0) begin
+                                    // H: HFENCE.VVMA, HINVAL.VVMA, HFENCE.GVMA and
+                                    // HINVAL.GVMA (insn[30] the G-stage's).
+                                    d.legal = 1'b1;
+                                    d.kind  = K_HFENCE;
                                 end else begin
                                     d.legal = 1'b0;
                                 end
@@ -393,6 +400,25 @@ module decode
                             d.legal = 1'b1;
                             d.kind  = K_LUI;
                             d.imm   = '0;
+                        end else if (insn[31:28] == 4'b0110) begin
+                            // H's loads and stores as the guest: insn[26:25] the
+                            // size, insn[25] set for a store (HSV, rd zero,
+                            // rs2 the data); HLV's rs2 is 0 (signed), 1
+                            // (unsigned) or, for HLVX.HU and HLVX.WU, 3. No
+                            // offset. funct3 becomes the load's or store's own.
+                            d.imm = '0;
+                            d.hyp = 1'b1;
+                            if (insn[25]) begin
+                                d.legal  = insn[11:7] == 5'd0;
+                                d.kind   = K_STORE;
+                                d.funct3 = {1'b0, insn[27:26]};
+                            end else begin
+                                d.kind   = K_LOAD;
+                                d.funct3 = {insn[20], insn[27:26]};
+                                d.hlvx   = insn[21];
+                                d.legal  = insn[24:20] == 5'd0 || (insn[24:20] == 5'd1 && insn[27:26] != 2'd3)
+                                        || (insn[24:20] == 5'd3 && (insn[27:26] == 2'd1 || insn[27:26] == 2'd2));
+                            end
                         end
                     end else begin
                         d.legal   = 1'b1;

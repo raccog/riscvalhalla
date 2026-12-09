@@ -52,6 +52,13 @@ package core_pkg;
     localparam logic [63:0] CAUSE_FETCH_PAGE       = 64'd12;
     localparam logic [63:0] CAUSE_LOAD_PAGE        = 64'd13;
     localparam logic [63:0] CAUSE_STORE_PAGE       = 64'd15;
+    // H's own: VS-mode's ECALL, the guest-page faults (a G-stage refusal)
+    // and the virtual-instruction exception.
+    localparam logic [63:0] CAUSE_ECALL_VS         = 64'd10;
+    localparam logic [63:0] CAUSE_FETCH_GUEST      = 64'd20;
+    localparam logic [63:0] CAUSE_LOAD_GUEST       = 64'd21;
+    localparam logic [63:0] CAUSE_VIRTUAL          = 64'd22;
+    localparam logic [63:0] CAUSE_STORE_GUEST      = 64'd23;
 
     // CSR addresses.
     localparam logic [11:0] CSR_FFLAGS     = 12'h001;
@@ -80,6 +87,35 @@ package core_pkg;
     localparam logic [11:0] CSR_STVAL      = 12'h143;
     localparam logic [11:0] CSR_SIP        = 12'h144;
     localparam logic [11:0] CSR_SATP       = 12'h180;
+    // H: the hypervisor's CSRs, the VS-mode stand-ins and M's two additions.
+    localparam logic [11:0] CSR_HSTATUS    = 12'h600;
+    localparam logic [11:0] CSR_HEDELEG    = 12'h602;
+    localparam logic [11:0] CSR_HIDELEG    = 12'h603;
+    localparam logic [11:0] CSR_HIE        = 12'h604;
+    localparam logic [11:0] CSR_HTIMEDELTA = 12'h605;
+    localparam logic [11:0] CSR_HCOUNTEREN = 12'h606;
+    localparam logic [11:0] CSR_HGEIE      = 12'h607;
+    localparam logic [11:0] CSR_HENVCFG    = 12'h60A;
+    localparam logic [11:0] CSR_HSTATEEN0  = 12'h60C;
+    localparam logic [11:0] CSR_HSTATEEN3  = 12'h60F;
+    localparam logic [11:0] CSR_HTVAL      = 12'h643;
+    localparam logic [11:0] CSR_HIP        = 12'h644;
+    localparam logic [11:0] CSR_HVIP       = 12'h645;
+    localparam logic [11:0] CSR_HTINST     = 12'h64A;
+    localparam logic [11:0] CSR_HGATP      = 12'h680;
+    localparam logic [11:0] CSR_HGEIP      = 12'hE12;
+    localparam logic [11:0] CSR_VSSTATUS   = 12'h200;
+    localparam logic [11:0] CSR_VSIE       = 12'h204;
+    localparam logic [11:0] CSR_VSTVEC     = 12'h205;
+    localparam logic [11:0] CSR_VSSCRATCH  = 12'h240;
+    localparam logic [11:0] CSR_VSEPC      = 12'h241;
+    localparam logic [11:0] CSR_VSCAUSE    = 12'h242;
+    localparam logic [11:0] CSR_VSTVAL     = 12'h243;
+    localparam logic [11:0] CSR_VSIP       = 12'h244;
+    localparam logic [11:0] CSR_VSTIMECMP  = 12'h24D;
+    localparam logic [11:0] CSR_VSATP      = 12'h280;
+    localparam logic [11:0] CSR_MTINST     = 12'h34A;
+    localparam logic [11:0] CSR_MTVAL2     = 12'h34B;
     localparam logic [11:0] CSR_MVENDORID  = 12'hF11;
     localparam logic [11:0] CSR_MARCHID    = 12'hF12;
     localparam logic [11:0] CSR_MIMPID     = 12'hF13;
@@ -139,7 +175,8 @@ package core_pkg;
         K_AMO,      // A: rd = the load, then store amo_op(it, rs2)
         K_FPU,      // F, D: in the FPU (rtl/fpu.sv), rd (f or x) = its result
         K_CBO,      // Zicbom, Zicboz: rs2 (the selector) 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
-        K_WRS       // Zawrs's WRS.NTO: a NOP, but TW traps it below M (WRS.STO is a FENCE)
+        K_WRS,      // Zawrs's WRS.NTO: a NOP, but TW traps it below M (WRS.STO is a FENCE)
+        K_HFENCE    // H: HFENCE.VVMA/GVMA, HINVAL.VVMA/GVMA (funct7[5] for G): empty the TLBs
     } kind_t;
 
     // What the FPU does. FMA covers FMADD, FMSUB, FNMSUB and FNMADD (with
@@ -194,6 +231,10 @@ package core_pkg;
         logic        fp_xs1;    // the operand is x[rs1] (I2F, MV_FX), else f[rs1]
         logic        fp_dirty;  // retiring marks mstatus.FS Dirty, as Spike does
         logic [4:0]  rs3;
+        // H: HLV, HLVX and HSV are a K_LOAD or K_STORE made as the guest
+        // (V = 1, at hstatus.SPVP); HLVX reads with X in place of R.
+        logic        hyp;
+        logic        hlvx;
     } decoded_t;
 
 endpackage
