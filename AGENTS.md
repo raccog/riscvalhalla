@@ -24,6 +24,7 @@ make rtl-system-tests      # RTL_TESTS on the board's system model (cache, boot 
 make rtl-system-boot [KERNEL=Image] [SD=rootfs.ext2] [NET=user] # the same boot through the board's memory system
 make rtl-fpga-parts-test   # the DRAM bridge, UART PHY, SPI master and RMII Ethernet MAC, self-checking
 make fpga-nexys            # stage the Nexys A7 build for Vivado (obj_dir/fpga/nexys_a7)
+make board-tests [BOARD_PORT=/dev/ttyUSB1] # bare-metal H tests and riscv-hyp-tests on the board
 tools/fpga-load.py PORT --kernel boot/Image # boot Linux on the board over its UART
 make bench                 # CoreMark and Dhrystone on the RTL core (ideal bus) and the system model
 make bench-board [PORT=/dev/ttyUSB1] # CoreMark and Dhrystone on the board
@@ -34,6 +35,7 @@ make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
 make dtb                   # dts/riscvalhalla.dts -> obj_dir/riscvalhalla.dtb
 make rootfs                # build boot/rootfs.ext2 (32 MiB BusyBox + glibc + TinyCC rootfs)
+make kvm-image             # build boot/Image-kvm (KVM host + nested Linux guest)
 make boot [KERNEL=Image] [DISK=rootfs.ext2] [NET=user] # boot boot/fw_jump.bin (gitignored) on the release build
 linux/build.sh             # build boot/Image + boot/vmlinux (on macOS, in Docker)
 make boot KERNEL=boot/Image
@@ -408,7 +410,7 @@ implementation of the same hart (see "RTL" below).
   to `boot/vmlinux` (`DEBUG_INFO=1` adds `CONFIG_DEBUG_KERNEL` and DWARF 5,
   which change the Image little). It needs a Linux host with a riscv64
   cross compiler. On macOS it re-runs itself with `docker run` in an
-  Ubuntu 24.04 image it builds (`riscvalhalla-linux-build`), with the
+  Ubuntu 26.04 image it builds (`riscvalhalla-linux-build`), with the
   checkout at `/repo` and the work directory in the `riscvalhalla-linux`
   volume: macOS's case-insensitive filesystem cannot hold a kernel tree, so
   only the two outputs land in the checkout, and source paths in vmlinux's
@@ -1594,11 +1596,10 @@ leave libverilated's weak reference to it undefined.
 
 When Spike is installed under `SPIKE`, the testbench is built over the
 cosim objects and `rtl-sim`, `rtl-tests` and `rtl-selftest` pass
-`--cosim --cosim-isa $(RTL_COSIM_ISA)`. The interpreter has no switches to
-turn extensions off, so while the core implements part of the ISA, Spike
-is the reference, narrowed to what the core has: widen `RTL_COSIM_ISA`
-(now `rv64imafdcbvh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
-Spike has Svade unless told Svadu) as each extension lands.
+`--cosim --cosim-isa $(RTL_COSIM_ISA)`. `RTL_COSIM_ISA` now covers the
+core's full RVA23 + H + V ISA
+(`rv64imafdcbvh_zicond_zicsr_zifencei_zicntr_zihpm_zicclsm_zca_zcb_zcd_svinval_svnapot_svpbmt_zfa_zfhmin_zvbb_zvkb_zvfhmin_zvkt_zicbom_zicboz_zicbop_zimop_zcmop_zawrs_zihintpause_zihintntl_sstc_sscofpmf_smstateen_ssnpm`;
+Spike has Svade unless told Svadu).
 `RTL_COSIM_PRIV` is `MSU` (Spike's privilege-mode string, passed through
 `Cosim`'s `priv` argument). `Cosim::start` already
 drops from Spike every CSR the core's debug port says it lacks. Without
@@ -1623,8 +1624,9 @@ handed over only while the receive FIFO has room; Ctrl-C still kills the run);
 `--progress N` prints steps, cycles, pc and mode to stderr every N steps,
 and there is no cycle limit. The device tree is
 `dts/riscvalhalla-rtl.dts`, `dts/riscvalhalla.dts` with the RTL SoC's
-SPI microSD slot in place of the VirtIO block slot (it lacked V until the
-core had it): keep the two in step otherwise. On
+SPI microSD slot and LiteEth RMII Ethernet MAC in place of the VirtIO
+block and network slots (it claims the full ISA, V and H included): keep
+the two in step otherwise. On
 this Mac, with Linux 6.18 from `linux/build.sh`, the shell comes in under
 a minute (about 21M instructions to a poweroff, CPI about 1.6 on the
 seven-stage core; was 2.5 on the five-stage one).
@@ -1634,24 +1636,28 @@ run in lockstep with Spike through OpenSBI and into Linux.
 ### The board
 
 The board is Ryan's Digilent Nexys A7-100T (xc7a100tcsg324-1, 128 MiB of
-DDR2, a 100 MHz oscillator, a USB-UART). Its top is `rtl/fpga/nexys_a7.sv`:
+DDR2, a 100 MHz oscillator, a USB-UART, a microSD slot, and an SMSC
+LAN8720A 100BASE-TX RMII Ethernet PHY). Its top is `rtl/fpga/nexys_a7.sv`:
 
 - `rtl/mem/system.sv` is the SoC over `rtl/mem/memsys.sv`, the board's
   memory: a 4 KiB boot ROM at 0x1000 (where the core starts; `boot_addr`),
   RAM at 0x8000_0000 through `rtl/mem/cache.sv`, and err elsewhere. Data
   accesses crossing a doubleword are split first (`rtl/mem/dsplit.sv`).
   Each bus keeps its responses in order the way the SoC does.
-- The cache is one for fetches and data together, so code stores need no
-  flush (FENCE.I only flushes the pipeline), direct-mapped, 32-byte lines,
-  32 KiB of block RAM, write-through without write allocation: memory always
-  holds every byte, so there is no write-back, no flush on reset, and the
-  testbench's memory (from which Spike is resynced) is never stale. Hits are
-  pipelined (taken, compared, answered from a register: two cycles, one a
-  cycle); a miss fills its line with four doubleword reads; a store waits for
-  memory's acknowledgement, which also orders it before later misses. What
-  was taken behind a miss reads the RAMs again after the fill. Its memory
-  port (`m_*`) is a doubleword per request with a byte mask and a response
-  for each (data, or an acknowledgement for a write).
+- The cache (`rtl/mem/cache.sv`) is split 32 KiB 2-way set-associative I$
+  and D$ (512 sets × 2 ways × 32-byte lines in block RAM), each fronted by
+  a 512-byte (64-entry) direct-mapped LUTRAM L0 filter cache (1-cycle L0
+  hits, 2-cycle L1 hits). D$ is write-through with posted write pipelining
+  (up to 6 writes in flight, `MAX_WR = 6`, safely under `dram_bridge`'s
+  8-entry response FIFO; reads and writes are never mixed in flight):
+  backing memory receives every store in order with no dirty write-back,
+  and because `tb.cpp` commits stores on the `m_req` handshake, Spike
+  lockstep is never stale. On every D-store, Port B of the I$ tag RAM
+  snoops the address and invalidates any matching I$ line (and L0 I$ slot),
+  so code stores stay coherent without a `FENCE.I` port. Read misses fill
+  critical-word-first (4 doubleword beats) with early restart on beat 0.
+  Its memory port (`m_*`) is a doubleword per request with a byte mask and
+  a response for each (data, or an acknowledgement for a write).
 - `rtl/fpga/bootrom.S` is the ROM: it sets the UART to 3 Mbaud and loads
   blocks into RAM (`L` addr len bytes, answered `K` and the bytes' sum) and
   jumps (`J` entry dtb, with a0 = mhartid, a1 = dtb). `tools/fpga-load.py`
@@ -1665,27 +1671,33 @@ DDR2, a 100 MHz oscillator, a USB-UART). Its top is `rtl/fpga/nexys_a7.sv`:
   at 115200 until `init_done`; then the board's UART is the SoC's.
   `rtl/fpga/dram_bridge.sv` crosses from the core's clock to LiteDRAM's
   native user port through two asynchronous FIFOs (`rtl/mem/afifo.sv`).
-- Clocks: the core runs at 48 MHz (an MMCM from the oscillator), which
-  divides evenly into the UART's rates and a 12 MHz timebase (mtime counts
-  every fourth cycle). The board's device tree, `dts/nexys-a7.dts`, is the
-  RTL core's with those clocks (timebase 12 MHz, the UART at 48 MHz and
-  115200). `rtl/fpga/uart_phy.sv` serializes the UART's bytes at the
-  divisor latch's rate.
+- Clocks: an MMCM (1200 MHz VCO from the 100 MHz oscillator) drives 48 MHz
+  for the core/SoC/UART/SPI (`CLKOUT0`), 50 MHz for the internal RMII
+  Ethernet MAC (`CLKOUT1`), and 50 MHz +45° via `ODDR` to `eth_refclk`
+  (`CLKOUT2`) for the LAN8720A PHY. 48 MHz divides evenly into the UART's
+  rates and a 12 MHz timebase (mtime counts every fourth cycle). The
+  board's device tree, `dts/nexys-a7.dts`, is the RTL core's with those
+  clocks (timebase 12 MHz, the UART at 48 MHz and 115200).
+  `rtl/fpga/uart_phy.sv` serializes the UART's bytes at the divisor latch's
+  rate.
 - Reset: CPU_RESET resets everything; the core is held in reset until the
-  MMCM locks and LiteDRAM is calibrated. The finisher's poweroff or fail
-  halts the core (LEDs 3 and 4, the fail code on 15:8); its reset restarts
-  the core in the ROM, the bridge left running while the system is held for
-  1024 cycles so that an outstanding fill drains. LEDs 0 and 1 are DRAM ready
-  and calibration failed, 2 the core running.
-- Pins and timing are `rtl/fpga/nexys_a7.xdc` (the clock domains are
-  asynchronous groups; LiteDRAM's reset synchronizer constraints are copied
-  from its generated xdc, whose pin lines are placeholders). Bank 34 takes
-  `INTERNAL_VREF 0.900`: the board routes ddram_dq[7] and ddram_clk_n
-  through its VREF pins, and without it placement stops at DRC BIVRU-1.
-  The PLL's reset chain (`u_dram/FDCE` .. `FDCE_7`, clocked by clk100)
-  takes LiteDRAM's soft reset from its sys clock, so everything into
-  `u_dram/FDCE/D` is a false path; clk100 is in neither clock group, and
-  without it that crossing fails setup by about 1.8 ns.
+  MMCM locks and LiteDRAM is calibrated. `sd_reset` powers the microSD slot
+  once hard reset releases, and `eth_rstn` holds the LAN8720A PHY in reset
+  for ~42 ms (`2^21` cycles at 50 MHz) after MMCM lock. The finisher's
+  poweroff or fail halts the core (LEDs 3 and 4, the fail code on 15:8);
+  its reset restarts the core in the ROM, the bridge left running while the
+  system is held for 1024 cycles so that an outstanding fill drains. LEDs 0
+  and 1 are DRAM ready and calibration failed, 2 the core running.
+- Pins and timing are `rtl/fpga/nexys_a7.xdc` (three asynchronous clock
+  groups: 48 MHz core, 50 MHz RMII, LiteDRAM's PLL; LiteDRAM's reset
+  synchronizer constraints are copied from its generated xdc, whose pin
+  lines are placeholders). Bank 34 takes `INTERNAL_VREF 0.900`: the board
+  routes ddram_dq[7] and ddram_clk_n through its VREF pins, and without it
+  placement stops at DRC BIVRU-1. The PLL's reset chain (`u_dram/FDCE` ..
+  `FDCE_7`, clocked by clk100) takes LiteDRAM's soft reset from its sys
+  clock, so everything into `u_dram/FDCE/D` is a false path; clk100 is in
+  neither clock group, and without it that crossing fails setup by about
+  1.8 ns.
 
 The bitstream is built with Vivado (Ryan's; openXC7's router has never
 finished on this design): `make fpga-nexys` stages every source,
@@ -1816,8 +1828,10 @@ boot was about 3.35 on it (2.5 on the bare testbench's one-cycle bus).
 `make rtl-fpga-parts-test` (`rtl/tb/fpga_parts_tb.sv`) covers what the
 system model does not: the DRAM bridge across a 48 and a 75 MHz clock
 against a model of the native port (random readiness and read delays,
-fills and masked writes checked against a copy), and the UART serializer
-looped back. What only the board can show: LiteDRAM's calibration, the
+fills and masked writes checked against a copy), the UART serializer
+looped back, the SPI master looped back, and the RMII Ethernet MAC
+(auto-pad, CRC-32 FCS, corrupt-frame drop, 48/50 MHz CDC). What only the
+board can show: LiteDRAM's calibration, the
 clocking (Vivado's timing passes; see above), and Vivado's reading of the
 RTL (see above).
 
@@ -1950,11 +1964,11 @@ What keeps it there, to preserve when changing the core:
   MULDIV's partial products run every cycle.
 
 New RTL files go in `RTL_SRC` in the Makefile, packages first (devices
-in `RTL_DEV_SRC`, which the self-test's model shares). The
-v registers read as zero through `RtlState` until the core has V and a
-debug port for them. `readMemory` (used to resync memory after an
-SC) translates by walking the Sv39 table itself, from satp and the
-privilege the debug port gives (MPRV applied), without permission checks.
+in `RTL_DEV_SRC`, which the self-test's model shares). `RtlState` reads the
+v registers through `dbg_v_*` and virtualization state through `dbg_virt`.
+`readMemory` (used to resync memory after an SC) translates by walking the
+Sv39 tables (and two-stage VS/G Sv39 + Sv39x4 tables for guests, with MPRV
+and MPV applied) itself, without permission checks.
 
 ## Git
 

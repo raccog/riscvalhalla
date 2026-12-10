@@ -20,25 +20,28 @@ another:
    memory ordering are rejected up front.
 2. **Artix-7 A100T budget at ~50 MHz.** The target FPGA is the Digilent
    Nexys A7-100T (`xc7a100tcsg324-1`: 63,400 LUTs, 135 RAMB36s, 240 DSP48s).
-   The core must fit alongside a 32 KiB cache, boot ROM, peripherals, and a
-   DDR2 memory controller (LiteDRAM), while closing timing at 48 MHz on the
-   board (and placing at ≥50 MHz in openXC7's `nextpnr` during rapid
-   iteration).
-3. **Full Linux boot on an RVA23-class RV64GC core.** The RTL implements
+   The core must fit alongside split 32 KiB 2-way I/D caches (with 512 B L0
+   LUTRAM filter caches), boot ROM, peripherals (CLINT, PLIC, UART, SPI,
+   RMII Ethernet), and a DDR2 memory controller (LiteDRAM), while closing
+   timing at 48 MHz on the board (and placing at ≥50 MHz in openXC7's
+   `nextpnr` during rapid iteration).
+3. **Full RVA23U64/S64 + H + V Linux boot.** The RTL implements
    RV64IMAFDC (Zca, Zcb, Zcd, Zcmop), B (Zba, Zbb, Zbs), Zicond, Zfa,
-   Zfhmin, Zimop, Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause, Zihintntl,
-   Zicsr, Zifencei, Zicntr, Zihpm, M/S/U privilege modes, 16-entry PMP,
-   Sv39 (Svade, Svpbmt, Svnapot, Svinval), Sstc, Sscofpmf,
-   Smstateen/Ssstateen, and Ssnpm. H and V are planned next.
+   Zfhmin, V (VLEN 128, ELEN 64, with Zvbb/Zvkb, Zvfhmin, Zvkt), Zimop,
+   Zawrs, Zicbom, Zicboz, Zicbop, Zihintpause, Zihintntl, Zicsr, Zifencei,
+   Zicntr, Zihpm, Zkt, M/S/U privilege modes, 16-entry PMP, Sv39 (Svade,
+   Svpbmt, Svnapot, Svinval), Sstc, Sscofpmf, Smstateen/Ssstateen, Ssnpm,
+   and H (+ Sha).
 
-The core evolved in three distinct stages rather than starting complex:
+The core evolved in stages rather than starting complex:
 
-| Milestone | Microarchitecture | Linux boot CPI (fast bus) | A100T placed fmax (`nextpnr`) |
+| Milestone | Microarchitecture | Linux boot CPI (fast bus) | Timing / FPGA status |
 |---|---|---|---|
-| Milestones 1–9 | Multicycle FSM | ~10.0 | ~9.5 MHz |
-| Pipeline + timing | 5-stage in-order (`IF/IA/ID/EX/MEM`) | ~2.5 | 50–59 MHz (48 MHz routed in Vivado) |
-| 7 stages (efbaa32) | 7-stage in-order (`IF/IA/ID/EX/A1/A2/MEM`) | ~1.6 | 50–52 MHz |
-| Current (`core.sv`) | + 4-cycle multiplier, load forwarding, return-address stack | ~1.56 | 51–54 MHz |
+| Milestones 1–9 | Multicycle FSM | ~10.0 | ~9.5 MHz (`nextpnr`) |
+| Pipeline + timing | 5-stage in-order (`IF/IA/ID/EX/MEM`) | ~2.5 | 50–59 MHz (`nextpnr`), 48 MHz routed in Vivado |
+| 7 stages | 7-stage in-order (`IF/IA/ID/EX/A1/A2/MEM`) | ~1.6 | 50–52 MHz (`nextpnr`) |
+| Scalar tuning | + 4-cycle multiplier, load forwarding, return-address stack, split I$/D$ | ~1.56 (~1.42 on system model) | 51–54 MHz (`nextpnr`), 48 MHz in Vivado (WNS +0.704 ns, ~39.5k LUTs) |
+| Current (`core.sv`) | + H (+ Sha), V (`vpu.sv`), SPI microSD & LiteEth RMII MAC | ~1.56 | 48 MHz closed in Vivado on Nexys A7 (Linux, KVM guest, `/vtest` verified) |
 
 ---
 
@@ -52,12 +55,14 @@ peeking by the testbench (`rtl/tb/tb.cpp`):
   inside the core and exposing a simple request/response bus lets the same
   core plug into the bare Verilator memory model, the cached system model
   (`rtl/mem/system.sv`), and LiteDRAM (`rtl/fpga/nexys_a7.sv`).
-- **RVFI retirement port (`rvfi_*`)** plus **combinational debug ports
-  (`dbg_x_*`, `dbg_f_*`, `dbg_csr_*`, `dbg_priv`)**. Every step—whether a
-  retired instruction, a synchronous exception, or an asynchronous
-  interrupt—raises `rvfi_valid` for one cycle once all architectural state
-  has committed at the clock edge. Treating an interrupt as a step of its
-  own matches the C++ simulator's `Commit` record directly.
+- **RVFI retirement port (`rvfi_*`, including `rvfi_virt` and `rvfi_vst_*`)**
+  plus **combinational debug ports (`dbg_x_*`, `dbg_f_*`, `dbg_v_*`,
+  `dbg_csr_*`, `dbg_priv`, `dbg_virt`)**. Every step—whether a retired
+  instruction, a synchronous exception, or an asynchronous interrupt—raises
+  `rvfi_valid` for one cycle once all architectural state has committed at the
+  clock edge. Vector stores stream element-by-element on `rvfi_vst_*` ahead of
+  the step's RVFI record. Treating an interrupt as a step of its own matches
+  the C++ simulator's `Commit` record directly.
 - **Sampled interrupt reporting (`rvfi_irq`)** and **SoC device snooping
   (`io_*` in `rtl/soc.sv`)**. Rather than trying to keep Spike's internal
   cycle count in lockstep with pipeline stalls, the core reports the exact
@@ -105,9 +110,12 @@ IF ──► IA ──► ID ──► EX ──► A1 ──► A2 ──► ME
 - **EX (Execute)**: Runs the combinational ALU (`rtl/alu.sv`), resolves
   branches/jumps (redirecting IF on mispredicts and JALR), computes
   effective addresses (including Ssnpm pointer masking), checks CSR
-  existence/privilege legality, and runs the stall-in-place multicycle
-  units (`rtl/muldiv.sv` and `rtl/fpu.sv`). Both multicycle units accept a
-  `kill` signal so an older flush in MEM abandons them immediately.
+  existence/privilege/virtual-instruction legality (including H's `VTVM`,
+  `VTSR`, `VTW`, `henvcfg`, `hcounteren`, and `hstateen` gates), and runs the
+  stall-in-place multicycle units (`rtl/muldiv.sv` and `rtl/fpu.sv`). Both
+  multicycle units accept a `kill` signal so an older flush in MEM abandons
+  them immediately; EX also holds off starting new `muldiv`/`fpu` work while
+  MEM owns them for a vector step.
 - **A1 (Address 1 — DTLB)**: Looks up plain, non-page-crossing loads and
   stores in the DTLB and registers the physical address. A plain RAM load
   whose physical address needs no DTLB compare (translation off, or the
@@ -132,10 +140,14 @@ IF ──► IA ──► ID ──► EX ──► A1 ──► A2 ──► ME
     retire as soon as the bus accepts the request and their write response
     is dropped (valid because RAM below `ram_top` is guaranteed hole-free
     and cannot bus-error).
+  - Vector instructions (`OP-V` and vector loads/stores) run in `M_VEC`
+    through `rtl/vpu.sv`, borrowing EX's `muldiv`/`fpu` and handing each
+    element's memory access to MEM's `M_XL → M_CHK → M_REQ → M_WAIT` path.
   - Everything else—DTLB misses/page walks, page-crossing accesses,
-    devices, atomics (`LR`/`SC`/`AMO`), CBOs, and CSRs—runs through MEM's
-    non-speculative FSM (`M_NEW → M_XL → M_WALK → M_CHK → M_REQ → M_WAIT →
-    M_AMO_ST → M_AMO_ST_WAIT`, `M_CSR`, `M_FIN`).
+    devices, hypervisor loads/stores (`HLV`/`HLVX`/`HSV`), atomics
+    (`LR`/`SC`/`AMO`), CBOs, and CSRs—runs through MEM's non-speculative
+    FSM (`M_NEW → M_XL → M_WALK → M_CHK → M_REQ → M_WAIT → M_AMO_ST →
+    M_AMO_ST_WAIT`, `M_CSR`, `M_VEC`, `M_FIN`).
 
 ### Why A1 and A2 exist
 
@@ -163,11 +175,13 @@ path.
 
 ### Flushing and `csr_quiet`
 
-Any trap, `MRET`/`SRET`, `FENCE.I`, `SFENCE.VMA`, `WFI`, or CSR write that
-can alter fetch/decode/execute/translation state flushes all younger
-stages and refetches from `pc_wdata`. This invariant guarantees that
-earlier stages never evaluate an instruction under stale `priv`, `frm`,
-`pmm`, `satp`, or PMP rules.
+Any trap, `MRET`/`SRET`, `FENCE.I`, `SFENCE.VMA`, `HFENCE.*`, `HINVAL.*`,
+`WFI`, or CSR write that can alter fetch/decode/execute/translation state
+flushes all younger stages and refetches from `pc_wdata`. This invariant
+guarantees that earlier stages never evaluate an instruction under stale
+`priv`, `virt`, `frm`, `pmm`, `satp`/`vsatp`/`hgatp`, or PMP rules. Because
+all vector instructions execute and check legality in MEM, `vset*` requires
+no pipeline flush.
 
 However, flushing on *every* CSR access hurt kernel code that frequently
 toggles interrupts or reads scratch/epc registers. `core.sv` therefore
@@ -182,7 +196,7 @@ younger instructions already in the pipeline remain valid.
 
 ---
 
-## 4. Virtual Memory (Sv39) and PMP
+## 4. Virtual Memory (Sv39 / Two-Stage H) and PMP
 
 ### TLBs and hardware walker (`rtl/tlb.sv`, `rtl/core.sv`)
 
@@ -196,10 +210,24 @@ younger instructions already in the pipeline remain valid.
   rather than faulting directly from the TLB. This puts all fault logic in
   one place and ensures that a PTE updated by software (e.g., setting A/D
   under Svade) takes effect without requiring an `SFENCE.VMA`.
-- **No ASID or G-bit tagging**: `satp` stores a 16-bit ASID (for software
-  compatibility), but the RTL TLBs flush completely on any `satp` write,
-  `SFENCE.VMA`, or `SINVAL.VMA`, matching Spike's behavior and saving
-  comparator LUTs.
+- **Two-stage translation (H)**: A guest access (`V = 1`, `HLV`/`HLVX`/`HSV`,
+  or `MPRV` with `MPV = 1`) walks VS-stage via `vsatp` (Sv39) and G-stage via
+  `hgatp` (Sv39x4, 11-bit root index) for every guest physical address—both
+  each VS-stage PTE read (`wk_g → wk_direct`) and the final guest physical
+  address. G-stage leaves require `U = 1` (and `R`+`W` on stores; only
+  `mstatus.MXR` applies), and any GPA past 41 bits or invalid G-stage PTE
+  raises a guest-page fault (causes 20, 21, 23) with `htval`/`mtval2 = GPA >> 2`
+  (and `htinst`/`mtinst = 0x3000` on an implicit VS-stage PTE read fault).
+  Guest TLB entries are tagged with `virt`, always cached at 4 KiB
+  granularity mapping VA straight to host PA, and retain both VS-stage
+  (`perm`) and G-stage (`gperm`) leaf bits so hits re-check both stages live.
+  `HLV`, `HLVX`, and `HSV` bypass the DTLB and walk directly from MEM at
+  `hstatus.SPVP` (`HLVX` requiring `X` in both stages and PMP).
+- **No ASID, VMID, or G-bit tagging**: `satp`/`vsatp` store 16-bit ASIDs and
+  `hgatp` stores a 14-bit VMID for software compatibility, but the RTL TLBs
+  flush completely on any write to `satp`/`vsatp`/`hgatp` and on any
+  `SFENCE.VMA`, `SINVAL.VMA`, `HFENCE.*`, or `HINVAL.*`, matching Spike's
+  behavior and saving comparator LUTs.
 - **Svnapot as 4 KiB entries**: A 64 KiB NAPOT leaf is validated by the
   walker and cached as the walked 4 KiB page (again matching Spike so
   inconsistent PTEs within a 64 KiB block remain faithful).
@@ -208,16 +236,27 @@ younger instructions already in the pipeline remain valid.
   MEM empty, no queued instructions, no fetch in flight) before walking.
   This prevents a wrong-path speculative fetch from performing a PTE read
   that could hit a side-effecting MMIO address.
+- **Pointer masking (Ssnpm)**: Applies `senvcfg.PMM` in U/VU, `henvcfg.PMM`
+  in VS, and `hstatus.HUPMM` for hypervisor loads/stores from U (suppressed
+  by `MXR`, sign-extending under translation and zero-extending under Bare).
+- **Vivado synthesis note**: In `rtl/tlb.sv`, `covers()` receives each
+  entry's fields (`eg`, `ev`, `el`) as explicit arguments rather than indexing
+  entry arrays inside the function; indexing inside a function caused Vivado
+  to infer parallel-read arrays as RAMs (`Synth 8-4767`) and break TLB hits
+  on the board.
 
-### Misaligned and page-crossing accesses (Zicclsm)
+### Misaligned, page-crossing, and CBO accesses
 
-Plain loads and stores never raise address-misaligned traps. Any access
-within a single 4 KiB page passes directly onto `dmem_*` (with `size`
+Plain loads and stores never raise address-misaligned traps (Zicclsm). Any
+access within a single 4 KiB page passes directly onto `dmem_*` (with `size`
 1..8). An access crossing a 4 KiB page boundary is split inside MEM into
 two pieces—each translated and PMP-checked in order—and for stores both
 pieces must pass before either is written. Splitting doubleword-crossing
 accesses for the 64-bit cache BRAMs is factored out of the core into
-`rtl/mem/dsplit.sv`.
+`rtl/mem/dsplit.sv`. For Zicbom/Zicboz (`CBO.CLEAN`/`FLUSH`/`INVAL`/`ZERO`),
+MEM translates `x[rs1]` and then PMP-checks the entire 64-byte block (8
+doublewords in `CHK`) before writing anything, preventing a 4-byte PMP grain
+from being bypassed by `CBO.ZERO`.
 
 ### PMP (`rtl/pmp.sv`)
 
@@ -294,27 +333,81 @@ supporting F, D, Zfa, and Zfhmin:
   near-cancelling FMAs, integer saturation boundaries) against Spike's
   softfloat bit-for-bit.
 
+### Vector Processing Unit (`rtl/vpu.sv`, `rtl/vregfile.sv`)
+
+`rtl/vpu.sv` implements RVV 1.0 (`VLEN = 128`, `ELEN = 64`) along with
+`Zvbb`/`Zvkb`, `Zvfhmin`, and `Zvkt`, matching `src/vector.cpp` and sail's
+architectural choices (tail/inactive elements undisturbed, reserved `vtype`
+sets `vill`, nonzero `vstart` illegal on arithmetic, fault-only-first traps
+only at element 0):
+
+- **Element-serial execution in MEM (`M_VEC`)**: Decode marks `OP-V` and
+  vector loads/stores as `K_VEC` (carrying scalar operands `xs1`, `xs2`,
+  `fs1`); all vector legality checks and execution happen in MEM once the
+  instruction is oldest. Nothing younger ever depends on vector state, so
+  `vset*` needs no pipeline flush. Running elements strictly in order also
+  satisfies every spec-allowed destination/source overlap (widening over a
+  source's top, narrowing over its bottom, mask results over anything) by
+  construction without shadow register copies.
+- **Shared execution and memory datapaths**: To stay within the A100T's LUT
+  and DSP48 budget, `vpu.sv` borrows EX's `muldiv.sv` and `fpu.sv` one
+  element at a time (EX starts nothing while a vector step is in MEM) and
+  hands each element's load or store (`mreq`/`mdone`/`msoft`) to MEM's
+  ordinary `M_XL → M_CHK → M_REQ → M_WAIT` path. Translation, two-stage H
+  walks, PMP, page crossing, and faults are therefore identical to scalar
+  accesses: a fault traps with `vstart = elem`, or cuts `vl = elem` for
+  fault-only-first loads past element 0 (with `v_cut` gated to active
+  `M_VEC` steps so a stale `mcut` flag never traps a following scalar fault).
+- **LUTRAM register file (`rtl/vregfile.sv`)**: Stores the 32 128-bit
+  registers as 64 doublewords in distributed RAM with three combinational
+  read ports (`vs2`, `vs1`/index, `vd` old value) and one bit-masked
+  doubleword write port, plus a 64-bit `written` bitmap so registers reset to
+  zero without resetting the RAM itself. `v0` is mirrored in flip-flops so
+  masked operations can read mask bits alongside three operand reads.
+- **Verification**: Verified against the entire `riscv-arch-test` vector
+  suite (`Vls*`, `Vx*`, `Zvbb*`, `Zvkb*`, `Zvfhmin`, `SmV`, `SmVF` via
+  `make rtl-arch-tests`), randomized Spike-lockstep vector + FP + fault
+  programs (`tests/rtl/randvec.py`), directed audit tests
+  (`tests/rtl/audit-vec.S`, `vff-scalar.S`, `vff-page.S`), and Linux
+  userspace `/vtest` on the Nexys A7.
+
 ---
 
-## 6. CSRs, Interrupts, Counters, and Atomics
+## 6. CSRs, Interrupts, Counters, Hypervisor, and Atomics
 
 - **Two-cycle CSR instructions**: CSR reads happen in `M_NEW` (which is
   also where interrupts are sampled), and writes/retirement happen in
   `M_CSR`. This keeps CSR read-modify-write + WARL legalization + trap
   checks off a single-cycle path.
 - **Registered CSR-derived controls**: Because every CSR write that alters
-  privilege, translation, PMP, trap vectors, or Sstc comparison flushes
-  the pipeline (and IF waits one settle cycle, `f_settle`), derived values
-  such as `d_priv`, `xl_d`, PMP region masks, `xtvec + 1`, and Sstc's
-  `mtime >= stimecmp` compare are registered one cycle behind `csr.sv`.
-  No instruction can observe the lag, while `csr.sv` is isolated from A1,
-  A2, PMP, and trap-target paths.
-- **Interrupt decoupling**: Interrupts are sampled once per step on entry
-  to MEM (`irq_sample`). Crucially, the interrupt decision feeds *only*
+  privilege, virtualization, translation, PMP, trap vectors, or Sstc
+  comparison flushes the pipeline (and IF waits one settle cycle,
+  `f_settle`), derived values such as `d_priv`, `xl_d`, PMP region masks,
+  `xtvec + 1`, and Sstc's `mtime >= stimecmp` compare are registered one
+  cycle behind `csr.sv`. No instruction can observe the lag, while `csr.sv`
+  is isolated from A1, A2, PMP, and trap-target paths. For Sstc, `STIP` is
+  pre-computed for both `time` and `time + 1` (using `time == stimecmp - 1`
+  to avoid a second carry chain), selected by `mtime[0]` flipping; H's
+  `VSTIP` (`time + htimedelta >= vstimecmp`) adds an extra pipeline stage for
+  the adder and registers lookahead compares for `+0`, `+1`, and `+2`.
+- **Hypervisor (`H` + `Sha`)**: `csr.sv` holds the virtualization bit `V`
+  alongside nominal privilege (`VS`/`VU`), redirects supervisor CSR accesses
+  to their `vs*` stand-ins (`valias`) when `V = 1`, and classifies CSR
+  accesses in EX into illegal vs. virtual-instruction exceptions (`x_illegal`,
+  `x_virtual`). Traps route three ways (`VS` when delegated by both
+  `medeleg` and `hedeleg`, or `hideleg` for interrupts; else `HS`; else `M`),
+  recording `SPV`/`SPVP`/`MPV`/`GVA` and `htval`/`htinst`/`mtval2`/`mtinst`.
+  Interrupts resolve strictly in `M > HS > VS` order (`hvip`, `hideleg`,
+  `mideleg` fixed VS/SGEI bits). Adding H cost ~2.6k LUTs and ~1.7k FFs
+  (no BRAM or DSP48s), mostly in `csr.sv` and the TLBs' guest tags.
+- **Interrupt decoupling and WFI**: Interrupts are sampled once per step on
+  entry to MEM (`irq_sample`). Crucially, the interrupt decision feeds *only*
   `retire` and `flush`—not the stage-advance signals (`m_done`, `ps_go`).
   Because a flush overrides every advance, separating the deep interrupt
-  logic cone (`priv`, `mstatus`, `mie`, `mip`, `mideleg`) from the
-  pipeline-advance fanout saved several nanoseconds on the A100T.
+  logic cone (`priv`, `virt`, `mstatus`, `mie`, `mip`, `mideleg`, `hideleg`)
+  from the pipeline-advance fanout saved several nanoseconds on the A100T.
+  While `WFI` waits (`sleeping = 1`), A2 is held from entering MEM so
+  refetched instructions behind `WFI` cannot retire before wakeup.
 - **Atomics (`A`)**: With one hart and no DMA, `AMO*` instructions execute
   as a read, ALU op in MEM, and write over the ordinary `dmem_*` bus—no
   bus-level atomic protocol is needed. `LR`/`SC` maintains a single
@@ -325,15 +418,16 @@ supporting F, D, Zfa, and Zfhmin:
   `AMO`s to devices are permitted.
 - **Counters (`rtl/counters.sv`)**: Implements `mcycle`, `minstret`,
   29 programmable 64-bit `mhpmcounter3..31` (events 1 = cycles, 2 =
-  instructions), mode inhibits (`MINH`/`SINH`/`UINH`), `scountovf`, and
-  Sscofpmf overflow (`OF` + `LCOFIP`).
+  instructions), `mcounteren`/`scounteren`/`hcounteren`, mode inhibits
+  (`MINH`/`SINH`/`UINH`/`VSINH`/`VUINH`), `scountovf`, and Sscofpmf overflow
+  (`OF` + `LCOFIP`).
 
 ---
 
 ## 7. Artix-7 A100T Timing Strategy
 
 Early synthesis of the multicycle core placed at ~9.5 MHz in openXC7's
-`nextpnr`. Reaching and holding ~50 MHz on the 7-stage core rests on six
+`nextpnr`. Reaching and holding ~50 MHz on the 7-stage core rests on seven
 concrete rules that should be preserved in future edits:
 
 1. **Drive external buses from registers.** Fetch addresses come from
@@ -359,6 +453,12 @@ concrete rules that should be preserved in future edits:
 6. **Keep enables off DSP48-connected datapath registers** (`muldiv.sv`
    partial products) and split wide FPU carries (110-bit sum and magnitude
    in separate cycles).
+7. **Watch for Vivado `Synth 8-4767` RAM-inference warnings.** Writing a
+   small RAM from multiple control branches (`cache.sv`'s first version)
+   or reading parallel entry arrays by an index inside a function (`tlb.sv`)
+   can cause Vivado to explode a RAM into LUTs/FFs or mis-synthesize parallel
+   reads; give each small array a single reset-free `always_ff` write port
+   and pass parallel-read array elements explicitly as arguments.
 
 OpenXC7's router does not converge on this design, so `rtl/fpga/place.sh`
 (Yosys + slang + `nextpnr-himbaechel --no-route`, checked across seeds 1,
@@ -372,17 +472,31 @@ bitstream generation.
 
 ### SoC (`rtl/soc.sv`)
 
-`soc.sv` wraps `core.sv` with RTL implementations of the QEMU `virt`
-memory map:
+`soc.sv` wraps `core.sv` with RTL implementations of the QEMU `virt`-aligned
+memory map plus board storage and Ethernet peripherals:
 - `rtl/clint.sv` (`0x0200_0000`): `msip`, `mtimecmp`, `mtime` driven by
   an external `mtime_tick` pulse (pulsed every 2 steps/idle cycles in
   Verilator so `mtime` stays stationary during a step; pulsed every 4 core
   cycles = 12 MHz on the board).
 - `rtl/plic.sv` (`0x0c00_0000`): 31 level-triggered sources, 3-bit
-  priorities, 2 contexts (M and S).
+  priorities, 2 contexts (M and S). In `riscv-arch-test` runs (`arch_sig = 1`,
+  tied low on the FPGA), Sail's Simple Interrupt Generator overlays the first
+  32 bytes to drive MEI/SEI levels for the `Interrupts*` groups.
 - `rtl/uart.sv` (`0x1000_0000`, PLIC source 10): 16550A register model
   with 16-byte TX/RX FIFOs, speaking a byte stream to either the testbench
   or `rtl/fpga/uart_phy.sv`.
+- `rtl/spi.sv` (`0x1004_0000`, PLIC source 11): SiFive-compatible SPI master
+  (`"sifive,spi0"`) with 8-byte TX/RX FIFOs, all four CPOL/CPHA modes,
+  `csmode` AUTO/HOLD/OFF, TX-only RX suppression, and watermark IRQs, wired
+  to the Nexys A7 microSD slot or Verilator's SDHC v2.0 model
+  (`rtl/tb/sd_spi.h`).
+- `rtl/eth.sv` (`0x1005_0000` CSRs, `0x1005_2000` 8 KiB packet buffer, PLIC
+  source 12): LiteEth-compatible RMII 100BASE-TX Ethernet MAC
+  (`"litex,liteeth"`) with 2 × 2 KiB RX and 2 × 2 KiB TX slots in dual-port
+  byte-lane BRAMs, hardware auto-pad and 2-bit/cycle IEEE 802.3 CRC-32 FCS,
+  and 1-bit toggle-flag CDC between the 48 MHz SoC clock and 50 MHz RMII
+  clock, wired to the Nexys A7 LAN8720A PHY or Verilator's RMII PHY
+  (`rtl/tb/eth_rmii.h`).
 - SiFive test finisher (`0x0010_0000`): reports pass/fail/reset pulses to
   either end simulation or halt/reset the core on the FPGA.
 
@@ -448,53 +562,106 @@ restart**, and **hardware I$ store-snoop coherence**:
 ### Nexys A7-100T integration (`rtl/fpga/nexys_a7.sv`)
 
 - **Clock domains**: The board's 100 MHz oscillator feeds both an MMCM
-  generating **48 MHz** for the core/SoC/cache and LiteDRAM's PLL
-  (**75 MHz** user clock, DDR2-300 at 1:2 PHY ratio). 48 MHz was chosen
-  over 50 MHz because it divides evenly into the 3 Mbaud boot-ROM loader
-  (`16 × 3 MHz`), 115200 baud console (divisor 26, <0.2% error), and a
-  clean 12 MHz `mtime` timebase (`/ 4`).
+  (1200 MHz VCO) generating **48 MHz** for the core/SoC/cache/UART/SPI
+  (`CLKOUT0`), **50 MHz** for the internal RMII Ethernet MAC (`CLKOUT1`),
+  and **50 MHz +45°** driven via an `ODDR` primitive to `eth_refclk` for
+  the SMSC LAN8720A PHY (`CLKOUT2`), and LiteDRAM's PLL (**75 MHz** user
+  clock, DDR2-300 at 1:2 PHY ratio). 48 MHz was chosen over 50 MHz because
+  it divides evenly into the 3 Mbaud boot-ROM loader (`16 × 3 MHz`),
+  115200 baud console (divisor 26, <0.2% error), and a clean 12 MHz `mtime`
+  timebase (`/ 4`).
 - **Clock-domain crossing (`rtl/fpga/dram_bridge.sv`, `rtl/mem/afifo.sv`)**:
-  The two domains meet only across two Gray-coded async FIFOs bridging the
-  cache's 64-bit `m_*` port to LiteDRAM's native user port. Because the
-  cache has at most four fill reads or one write outstanding—never both—an
-  8-entry response FIFO can never fill, keeping `rdata_ready` tied high
-  and simplifying DRAM flow control.
+  The 48 MHz core and 75 MHz LiteDRAM domains meet only across two Gray-coded
+  async FIFOs bridging the cache's 64-bit `m_*` port to LiteDRAM's native
+  user port. Because the cache has at most four fill reads or six posted
+  writes outstanding (`MAX_WR = 6`)—never both—an 8-entry response FIFO can
+  never fill, keeping `rdata_ready` tied high and simplifying DRAM flow
+  control. The 48 MHz ↔ 50 MHz Ethernet crossing uses dual-port BRAM slots
+  and 2-FF synchronized toggle flags inside `rtl/eth.sv`.
 - **Vendored LiteDRAM**: Generated once via `rtl/fpga/litedram/gen.sh` and
   checked in (`litedram_core.v`, `VexRiscv.v`, BIOS `.init` files) so
   Vivado builds require no LiteX installation. On power-up, LiteDRAM's
   embedded VexRiscv runs its calibration BIOS while driving the board UART
   at 115200 baud; once `init_done` asserts, the core leaves reset and the
   UART switches to `rtl/uart.sv` / `rtl/fpga/uart_phy.sv`.
+- **microSD and Ethernet PHY**: `sd_reset` powers the microSD slot once hard
+  reset releases (with unused `sd_dat1`/`sd_dat2` held high in SPI mode).
+  `eth_rstn` holds the LAN8720A PHY in reset for ~42 ms (`2^21` cycles at
+  50 MHz) after MMCM lock so it initializes cleanly with `eth_refclk` running.
 - **Boot ROM loader (`rtl/fpga/bootrom.S`, `tools/fpga-load.py`)**:
   Switches the UART to 3 Mbaud and accepts checksummed 4 KiB `L`oad blocks
   followed by a `J`ump command (`a0 = mhartid`, `a1 = dtb`), loading
-  OpenSBI + Linux (~3.4 MB) in ~15 seconds before switching back to 115200
-  baud for the console. Soft reset via the test finisher holds the system
-  in reset for 1024 cycles while keeping the DRAM bridge alive so any
+  OpenSBI + Linux (~3.4 MB) in ~12–15 seconds before switching back to
+  115200 baud for the console. Soft reset via the test finisher holds the
+  system in reset for 1024 cycles while keeping the DRAM bridge alive so any
   in-flight fill drains cleanly without corrupting LiteDRAM state.
-- **Board constraints (`rtl/fpga/nexys_a7.xdc`)**: Declares the core and
-  LiteDRAM clocks as asynchronous groups, sets `INTERNAL_VREF 0.900` on
-  Bank 34 (required because Nexys A7 routes `ddram_dq[7]` and
-  `ddram_clk_n` on VREF pins), and marks the soft-reset crossing from
-  LiteDRAM's sys clock into its `clk100` PLL reset chain (`u_dram/FDCE/D`)
-  as a false path.
+- **Board constraints (`rtl/fpga/nexys_a7.xdc`)**: Declares three
+  asynchronous clock groups (48 MHz core, 50 MHz RMII MAC, and LiteDRAM's
+  PLL clocks), sets `INTERNAL_VREF 0.900` on Bank 34 (required because
+  Nexys A7 routes `ddram_dq[7]` and `ddram_clk_n` on VREF pins), and marks
+  the soft-reset crossing from LiteDRAM's sys clock into its `clk100` PLL
+  reset chain (`u_dram/FDCE/D`) as a false path.
+- **Parts testbench (`rtl/tb/fpga_parts_tb.sv`)**: `make rtl-fpga-parts-test`
+  self-checks the four components outside the core's ISA tests—`dram_bridge`
+  across 48/75 MHz clocks, `uart_phy` loopback, `spi` loopback, and `eth`
+  RMII frame TX/RX/padding/CRC-error handling across 48/50 MHz clocks.
 
 ---
 
-## 9. Planned Next Steps and Open Trade-offs
+## 9. Board Verification, Benchmarks, and Open Trade-offs
 
-- **Vivado re-closure on the 7-stage core**: The 5-stage core closed at
-  48 MHz in Vivado 2026.1 (`+0.343 ns` WNS, ~36.2k LUTs / 57%, 13 DSP48s).
-  The 7-stage core (+12 DSP48s in `muldiv.sv`, A1/A2 stages) meets ~50 MHz
-  in `nextpnr` and needs a fresh Vivado run and on-board Linux boot check.
-- **H extension (+ Sha)**: Next on the ISA roadmap. Fits well within the
-  A100T LUT budget; extends `csr.sv`, the walker/TLBs (two-stage Sv39 +
-  Sv39x4), and `core.sv` (`hfence`/`hinval`, `hlv`/`hsv`).
-- **V extension (+ Zvbb/Zvkb, Zvfhmin, Zvkt)**: Planned after H; will
-  require careful area budgeting (lane serialization and sharing
-  `rtl/fpu.sv`) to fit alongside LiteDRAM on the A100T.
-- **Cache write-back / write-combining**: `rtl/mem/cache.sv` now hides most
-  DDR2 latency via split 2-way I$/D$, 512 B L0 LUTRAMs, posted write
+### On-board verification (Nexys A7-100T)
+
+- **Timing closure & Linux boot**: Built in Vivado 2026.1 at 48 MHz with all
+  timing constraints met (the 7-stage core + split cache closed at ~39.5k
+  LUTs / 62%, WNS +0.704 ns; adding H brought it to ~42.4k LUTs / 66%, WNS
+  +0.548 ns; full RVA23 + H + V + SPI + Ethernet runs on the board).
+- **Hypervisor & KVM on hardware**: `make board-tests` runs the bare-metal H
+  directed test, `riscv-tests` hypervisor tests, and `riscv-hyp-tests` on the
+  Nexys A7, matching Verilator check for check. `boot/Image-kvm`
+  (`make kvm-image`) boots a Linux KVM host that launches a nested Linux
+  guest via `/vmm` in ~3 seconds.
+- **Vector on hardware**: Linux boots with `CONFIG_RISCV_ISA_V` enabled and
+  passes `/vtest` (random scalar-vs-vector checks across LMULs, FP, Zvfhmin,
+  Zvbb/Zvkb, strided/indexed/segment accesses, faulting `vstart`,
+  fault-only-first `strlen`, and preempted multi-process context switching)
+  as well as `/vbench`.
+
+### Benchmarks (`bench/`)
+
+Measured bare metal with GCC 16 (`-O2 -march=rv64gc` for scalar; `rv64gcv`
+for `vbench`):
+
+| Configuration | CoreMark/MHz | DMIPS/MHz |
+|---|---|---|
+| Ideal 1-cycle bus (`core/sim`) | 1.99 | 0.917 |
+| System model, 1-cycle memory | 1.90 | 0.774 |
+| System model, 20-cycle memory | 1.89 | 0.771 |
+| System model, 40-cycle memory | 1.89 | 0.703 |
+| Nexys A7-100T at 48 MHz (91.1 CoreMark, 36.4 DMIPS) | **1.90** | **0.759** |
+
+On `bench/vec/vbench.c` (`VLEN = 128`, LMUL 8), `rtl/vpu.sv` retires 30–100×
+fewer instructions than scalar code, while running slower in cycles (0.09×–
+0.64× on the board across `memcpy`, `strlen`, `strcmp`, `saxpy_i32`,
+`dot_i32`, and `addsat_u8`) because each element issues a full scalar
+`M_XL → M_CHK → M_REQ → M_WAIT` memory transaction (~9 cycles/byte for `e8`
+vs. scalar 8 bytes/cycle). Arithmetic-heavy kernels (`dot_i32`, `addsat_u8`)
+come closest to scalar.
+
+### Open trade-offs and future work
+
+- **Vector throughput**: Processing element groups (e.g., a 64-bit word of
+  `e8`/`e16`/`e32` elements per cycle) and coalescing contiguous unit-stride
+  vector loads/stores to cache doublewords would turn RVV's instruction-count
+  reduction into wall-clock speedups, at the cost of LUT budget on the A100T.
+- **Cache write-back / write-combining**: `rtl/mem/cache.sv` already hides
+  most DDR2 latency via split 2-way I$/D$, 512 B L0 LUTRAMs, posted write
   pipelining, and critical-word-first early restart; further gains on
   sustained store streams would come from a write-combining buffer or
   write-back D$.
+- **TLB ASID/VMID tagging**: Storing ASID/VMID/G tags in `rtl/tlb.sv` would
+  avoid full TLB flushes across context and VM switches, trading off
+  comparator LUTs.
+- **Optional RVA23 extensions**: Extensions left optional by RVA23 (`Zbc`,
+  `Zbkb`, `Zbkx`, full `Zfh`, `Svadu`, `AIA`, `Sdtrig`) remain unimplemented
+  in both the simulator and RTL.
