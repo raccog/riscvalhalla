@@ -270,7 +270,7 @@ endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
 RTL_AUDIT = $(patsubst tests/rtl/%.S,obj_dir/rtl/%.elf,$(wildcard tests/rtl/audit-*.S))
 RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf obj_dir/rtl/fp.elf \
-	obj_dir/rtl/ext.elf obj_dir/rtl/vff-scalar.elf $(RTL_AUDIT) \
+	obj_dir/rtl/ext.elf obj_dir/rtl/vff-scalar.elf obj_dir/rtl/vff-page.elf $(RTL_AUDIT) \
 	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf \
 	obj_dir/rtl/randvec-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \

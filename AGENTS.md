@@ -27,6 +27,8 @@ make fpga-nexys            # stage the Nexys A7 build for Vivado (obj_dir/fpga/n
 tools/fpga-load.py PORT --kernel boot/Image # boot Linux on the board over its UART
 make bench                 # CoreMark and Dhrystone on the RTL core (ideal bus) and the system model
 make bench-board [PORT=/dev/ttyUSB1] # CoreMark and Dhrystone on the board
+make vbench                # vector against scalar kernels (bench/vec) on the RTL core and the system model
+make vbench-board [PORT=/dev/ttyUSB1] # the same, bare metal on the board
 make obj_dir/machine       # the bootable platform's front end, debug build
 make release               # obj_dir/release/machine: -O3 -flto, own objects
 make pgo                   # obj_dir/pgo/machine: release + PGO trained on a Linux boot
@@ -1845,6 +1847,51 @@ which also prints the scores. On a221f18 with GCC 16 at -O2, rv64gc:
 The cache's hit pipeline costs CoreMark about 5% at any memory latency;
 Dhrystone loses 16% to it and more as memory slows. The board lands between
 the 20- and 40-cycle models.
+
+`bench/vec/vbench.c` measures the vector unit against scalar code: memcpy,
+strlen (fault-only-first), strcmp, int32 saxpy, an int32 dot product into
+64-bit sums (vwmacc) and a saturating u8 add, each at 64 B, 4 KiB and 64
+KiB, RVV intrinsics at LMUL 8 (4 for the dot product's sources) against
+scalar C built with `-fno-tree-vectorize` (memcpy and strlen a word at a
+time, strcmp and the u8 add byte loops). It checks the two results against
+each other and prints the best of three timed calls after a warm-up, in
+cycles and instructions retired. `make vbench` runs it on the core's ideal
+bus and on the system model; `make vbench-board` runs it bare metal on the
+board; `tools/vbench.py` tabulates its output, `parse` mode included for a
+console log. It is also `/vbench` in `linux/build.sh`'s initramfs (`run
+/vbench`, or `run /vbench 4096` for one size), which reads rdcycle and
+rdinstret, or rdtime scaled to 48 MHz where user space may not read cycles.
+Speedups (scalar cycles over vector cycles; below 1, vector is slower), VLEN
+128 (the sims on 4a2c7d9, the board on aefddd1's bitstream; the audit's vector fixes between them changed legality, not timing):
+
+| kernel | ideal bus 64 B / 4 KiB / 64 KiB | board, bare metal 64 B / 4 KiB / 64 KiB |
+|---|---|---|
+| memcpy | 0.07 / 0.02 / 0.02 | 0.09 / 0.05 / 0.09 |
+| strlen | 0.07 / 0.08 / 0.07 | 0.08 / 0.09 / 0.11 |
+| strcmp | 0.18 / 0.36 / 0.36 | 0.21 / 0.43 / 0.45 |
+| saxpy_i32 | 0.40 / 0.38 / 0.38 | 0.45 / 0.44 / 0.53 |
+| dot_i32 | 0.39 / 0.47 / 0.47 | 0.45 / 0.57 / 0.64 |
+| addsat_u8 | 0.50 / 0.50 / 0.50 | 0.57 / 0.57 / 0.59 |
+
+The vector unit is a correct V, not a fast one: it runs one element at a
+time (see "V is `rtl/vpu.sv`" above), and each element's access goes
+through MEM's whole XL, CHK, REQ, WAIT sequence, about 9 cycles a byte for
+an e8 load or store against the scalar core's 8 bytes a cycle or so. It
+retires 30 to 100 times fewer instructions, and that is all it wins: the
+kernels that do the most arithmetic per byte (saturating add, dot product)
+come closest to scalar. The system model at 20-cycle memory gives the
+board's scalar cycle counts exactly and its vector counts within a few
+percent (the board's bare-metal run is the table's right column). Element
+groups (a doubleword of e8 elements a cycle, say) would be where a faster
+unit starts.
+
+The board numbers under Linux were blocked by a hang: `/vbench`
+stopped the whole board in its vector strlen. The cause was the core's
+fault-only-first cut outliving its vle*ff (see the vector unit notes
+above, fixed in 9f8eaef). Since the fix, `/vbench` runs to the end under
+Linux on the board with every output matching. Under Linux the vector
+cycle counts carry the kernel's first-use and trap overheads, so take the
+speedups from the bare-metal table.
 
 ### Timing
 

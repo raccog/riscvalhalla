@@ -265,10 +265,10 @@ static unsigned failures;
 
 static void report(const char *name, size_t bytes, struct timing s, struct timing v, int ok) {
     u64 x100 = v.cycles ? s.cycles * 100 / v.cycles : 0;
-    printf("VBENCH %s %lu scalar=%lu/%lu vector=%lu/%lu speedup=%lu.%02lu %s\n",
+    printf("VBENCH %s %lu scalar=%lu/%lu vector=%lu/%lu speedup=%lu.%lu%lu %s\n",
            name, (unsigned long)bytes, (unsigned long)s.cycles, (unsigned long)s.instret,
            (unsigned long)v.cycles, (unsigned long)v.instret,
-           (unsigned long)(x100 / 100), (unsigned long)(x100 % 100), ok ? "ok" : "MISMATCH");
+           (unsigned long)(x100 / 100), (unsigned long)(x100 / 10 % 10), (unsigned long)(x100 % 10), ok ? "ok" : "MISMATCH");
     if (!ok) failures++;
 }
 
