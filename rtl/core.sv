@@ -1083,7 +1083,11 @@ module core
     logic [7:0]  c_vl, c_vtype;
     logic        c_vill, vs_off;
     logic [1:0]  c_vxrm;
-    wire         v_cut = vpu_mcut;
+    // The unit's mcut outlives its instruction (it is cfg's, until the next
+    // vector instruction starts), so it counts only while MEM holds a
+    // vector step: a scalar step's fault or failed SC after a vle8ff must
+    // go to FIN, not to VEC to wait for a unit with nothing to do.
+    wire         v_cut = vpu_mcut && m_d.kind == K_VEC;
 
     assign m_flt_none = m_flt == FLT_NONE;
     logic        m_new;         // the step has had no live cycle in MEM yet

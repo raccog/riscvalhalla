@@ -1030,7 +1030,17 @@ instruction is in MEM, and the unit waits for what EX already started),
 and hands each element's access to MEM's own XL, CHK, REQ, WAIT sequence,
 so translation, PMP, page crossing and faults are a scalar access's: a
 fault traps with vstart at the element, or, for fault-only-first past
-element 0, ends the instruction with vl cut. The registers are
+element 0, ends the instruction with vl cut. The unit's `mcut` (a fault
+here cuts vl) is its configuration's, so it outlives the instruction until
+the next vector one starts; `v_cut` therefore counts only while MEM holds a
+vector step. Before it did (through 4a2c7d9), a scalar step that ended in
+CHK or with a walk fault straight after a vle8ff -- a failing SC, a page
+fault -- went to VEC and waited forever: under Linux on the board, an
+interrupt between a vle8ff and the next vector instruction hung the core at
+the exit path's `sc.d zero, a2, (sp)`. Spike-lockstep sims never showed it,
+because the testbench moves time only between steps;
+`tests/rtl/vff-scalar.S` puts the scalar steps straight after the vle8ff.
+The registers are
 `rtl/vregfile.sv`: 64 doublewords of LUT RAM with three read ports (vs2's
 side, vs1's, vd's), written a masked doubleword at a time, with v0 also in
 flops for the mask. Its stores are reported on `rvfi_vst_*`, an element at
