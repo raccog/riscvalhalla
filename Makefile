@@ -231,7 +231,7 @@ cosim-tests: obj_dir/cosim/simulate riscv-tests riscv-arch-test $(H_TESTS)
 VERILATOR ?= verilator
 VERILATOR_ROOT ?= $(shell $(VERILATOR) --getenv VERILATOR_ROOT 2>/dev/null)
 RTL_SRC := rtl/core_pkg.sv rtl/decode.sv rtl/alu.sv rtl/muldiv.sv rtl/fpu.sv rtl/regfile.sv rtl/fregfile.sv \
-	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/vregfile.sv rtl/vpu.sv rtl/core.sv
+	rtl/rvc_expand.sv rtl/counters.sv rtl/pmp.sv rtl/csr.sv rtl/tlb.sv rtl/vregfile.sv rtl/vsimd.sv rtl/vpu.sv rtl/core.sv
 # The platform devices and the SoC that puts them around the core: the top
 # of the testbench's model.
 RTL_DEV_SRC := rtl/clint.sv rtl/plic.sv rtl/uart.sv rtl/spi.sv rtl/eth.sv rtl/soc.sv
@@ -270,7 +270,7 @@ endif
 RTL_TB_FLAGS := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd
 RTL_AUDIT = $(patsubst tests/rtl/%.S,obj_dir/rtl/%.elf,$(wildcard tests/rtl/audit-*.S))
 RTL_DIRECTED = obj_dir/rtl/traps.elf obj_dir/rtl/irq.elf obj_dir/rtl/vm.elf obj_dir/rtl/fp.elf \
-	obj_dir/rtl/ext.elf obj_dir/rtl/vff-scalar.elf obj_dir/rtl/vff-page.elf $(RTL_AUDIT) \
+	obj_dir/rtl/ext.elf obj_dir/rtl/vff-scalar.elf obj_dir/rtl/vff-page.elf obj_dir/rtl/vburst.elf $(RTL_AUDIT) \
 	obj_dir/rtl/randops-$(RTL_RAND_SEED).elf obj_dir/rtl/randvm-$(RTL_RAND_SEED).elf \
 	obj_dir/rtl/randvec-$(RTL_RAND_SEED).elf
 RTL_TESTS ?= $(filter-out %.dump,$(wildcard $(addprefix riscv-tests/isa/, \

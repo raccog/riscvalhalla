@@ -244,4 +244,16 @@ package core_pkg;
         logic        v_rx1, v_rx2, v_rf1, v_wx, v_wf, v_st;
     } decoded_t;
 
+    // The vector unit's word path (rtl/vsimd.sv): what it does to a
+    // doubleword of elements.
+    typedef enum logic [5:0] {
+        SW_NONE,
+        SW_ADD, SW_SUB, SW_RSUB, SW_MINU, SW_MIN, SW_MAXU, SW_MAX, SW_AND, SW_OR, SW_XOR, SW_MERGE,
+        SW_SEQ, SW_SNE, SW_SLTU, SW_SLT, SW_SLEU, SW_SLE, SW_SGTU, SW_SGT,
+        SW_SADDU, SW_SADD, SW_SSUBU, SW_SSUB,
+        SW_MANDN, SW_MAND, SW_MOR, SW_MXOR, SW_MORN, SW_MNAND, SW_MNOR, SW_MXNOR,
+        SW_CNT,
+        SW_MUL, SW_MULH, SW_MACC, SW_NMSAC, SW_MADD, SW_NMSUB, SW_WMUL, SW_WMACC
+    } sw_op_t;
+
 endpackage

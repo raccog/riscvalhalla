@@ -1073,7 +1073,8 @@ module core
     // MEM: its width (v_size), and whether a fault there ends the
     // instruction instead of trapping it (v_cut: fault-only-first).
     logic        vpu_done, vpu_ill, vpu_wx, vpu_wf, vpu_set_vl, vpu_set_vtype, vpu_new_vill;
-    logic        vpu_sat, vpu_fp_used, vpu_ff, vpu_wrote, vpu_mreq, vpu_mcut;
+    logic        vpu_sat, vpu_fp_used, vpu_ff, vpu_wrote, vpu_mreq, vpu_mcut, vpu_mword, vpu_msame;
+    logic        v_word_q;      // the element access in hand is a burst's doubleword ...
     logic [63:0] vpu_xval, vpu_fval, vpu_maddr, vpu_mwdata;
     logic [7:0]  vpu_new_vl, vpu_new_vtype;
     logic [4:0]  vpu_fflags;
@@ -1088,6 +1089,8 @@ module core
     // vector step: a scalar step's fault or failed SC after a vle8ff must
     // go to FIN, not to VEC to wait for a unit with nothing to do.
     wire         v_cut = vpu_mcut && m_d.kind == K_VEC;
+    // ... which, like v_cut, outlives its instruction: only a vector step reads it.
+    wire         v_word = v_word_q && m_d.kind == K_VEC;
 
     assign m_flt_none = m_flt == FLT_NONE;
     logic        m_new;         // the step has had no live cycle in MEM yet
@@ -1434,7 +1437,7 @@ module core
     // else the piece CHK checks, else A2's access. A2 never needs it in a
     // cycle the others have it: the walker's PMP cycle and CHK are both
     // cycles MEM does not retire in, so A2 cannot move on then anyway.
-    wire pmp_busy = wk_state == WK_PMP || (m_valid && m_state == M_CHK);
+    wire pmp_busy = wk_state == WK_PMP || (m_valid && m_state == M_CHK) || vb2_chk;
     always_comb begin
         if (wk_state == WK_PMP) begin
             chk_addr  = pte_addr;
@@ -1449,6 +1452,13 @@ module core
             chk_size  = piece ? len1 : is_cbo ? 4'd8 : len0;
             chk_store = writes_mem;
             chk_exec  = m_d.hlvx;       // HLVX needs X, as it does of the tables
+            chk_priv  = m_priv;
+        end else if (vb2_chk) begin
+            // A burst's doubleword (see V below).
+            chk_addr  = vb2_pa;
+            chk_size  = vb2_size;
+            chk_store = v_st;
+            chk_exec  = 1'b0;
             chk_priv  = m_priv;
         end else begin
             chk_addr  = a2_pa;
@@ -1664,23 +1674,84 @@ module core
         else             v_va = pm_d_sext ? {{7{vpu_maddr[56]}}, vpu_maddr[56:0]} : {7'b0, vpu_maddr[56:0]};
     wire [3:0] v_end   = {1'b0, v_va[2:0]} + vpu_msize;
     wire       v_cross = v_va[11:3] == '1 && v_end > 4'd8;
-    wire [3:0] v_len0  = v_cross ? 4'd8 - {1'b0, v_va[2:0]} : vpu_msize;
     // An element's access ends: done (with a load's bytes), or a fault
     // that fault-only-first turns into the end of the instruction.
     wire v_in    = m_valid && m_d.kind == K_VEC;
-    wire v_mdone = v_in && m_state == M_WAIT && dmem_rsp_valid && !dmem_rsp_err && (bp || !crossing);
-    wire v_msoft = v_in && v_cut && ((m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
-                                     || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err));
-    wire rvfi_vst_now = v_mdone && v_st;
+    wire v_mdone = v_in && ((m_state == M_WAIT && dmem_rsp_valid && !dmem_rsp_err && (bp || !crossing)) || vb_done);
+    wire v_msoft = v_in && v_cut && !v_word
+                 && ((m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
+                     || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err));
+    // Bursts (rtl/vpu.sv): a unit-stride access's doublewords, offered one
+    // a cycle. MEM takes each into VB2 (vb_take), where PMP checks it; one
+    // on the page the burst last translated (vpg_*) goes on to VB3, whose
+    // request goes out from registers, and is done when the bus takes a
+    // store or answers a load: up to one a cycle, with no NEW, XL, CHK.
+    // Anything else in VB2 -- a new page, a PMP refusal -- waits there for
+    // VB3 and the bus to empty and then goes the slow way, as one access
+    // through XL, CHK, REQ and WAIT, which translates its page for those
+    // that follow (vpg_*). One that crosses a page, faults in the walk or
+    // PMP, is not in RAM, or errs goes back to the vector unit (mretry),
+    // which runs its elements one at a time. A load from RAM below ram_top
+    // does not err, so VB3's never do.
+    //
+    // MEM takes a doubleword into a queue of three (vq_*), whose oldest is
+    // VB2, while it holds fewer than two: so what the vector unit is told
+    // (vb_take) comes from a register, not from PMP's verdict. On a retry
+    // the queue empties and the vector unit offers again from the
+    // doubleword after the one retried.
+    logic        vb3_valid, vb3_st, vb_out, vb_out_ld, vpg_valid;
+    logic [63:0] vb3_pa, vb3_raw, vb3_wdata;
+    logic [3:0]  vb3_size;
+    logic [63:0] vq_va [3], vq_raw [3], vq_wdata [3];
+    logic [3:0]  vq_size [3];
+    logic        vq_same [3], vq_cross [3];
+    logic [1:0]  vq_hd, vq_tl, vq_n;
+    wire         vb2_valid = vq_n != 2'd0;
+    wire  [63:0] vb2_va    = vq_va[vq_hd];
+    wire  [63:0] vb2_raw   = vq_raw[vq_hd];
+    wire  [63:0] vb2_wdata = vq_wdata[vq_hd];
+    wire  [3:0]  vb2_size  = vq_size[vq_hd];
+    wire         vb2_same  = vq_same[vq_hd];
+    wire         vb2_cross = vq_cross[vq_hd];
+    logic [43:0] vpg_ppn;
+    wire        vb_busy  = vb2_valid || vb3_valid || vb_out;
+    wire        vb_mvec  = m_valid && m_state == M_VEC && m_d.kind == K_VEC;
+    wire [63:0] vb2_pa   = m_xl ? {8'b0, vpg_ppn, vb2_va[11:0]} : vb2_va;
+    wire        vb2_chk  = vb_mvec && vb2_valid && vb2_same && !vb2_cross && vpg_valid;
+    wire        vb2_ok   = vb2_chk && pmp_d_ok;
+    wire        vb_req   = vb3_valid && bus_mine && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
+    wire        vb3_go   = vb_req && dmem_req_ready;
+    wire        vb2_move = vb2_ok && (!vb3_valid || vb3_go);
+    wire        vb_take  = vb_mvec && vpu_mreq && vpu_mword && !v_mretry_q && !vq_n[1];
+    // The slow way: VB2's doubleword, or an element's access, once nothing
+    // of the burst is ahead of it.
+    wire        v_slow   = vb_mvec && !vb3_valid && !vb_out
+                        && (vb2_valid ? !vb2_ok : vpu_mreq && !vpu_mword);
+    wire        vs_word  = vb2_valid;
+    wire [63:0] vs_va    = vb2_valid ? vb2_va    : v_va;
+    wire [63:0] vs_raw   = vb2_valid ? vb2_raw   : vpu_maddr;
+    wire [63:0] vs_wdata = vb2_valid ? vb2_wdata : vpu_mwdata;
+    wire [3:0]  vs_size  = vb2_valid ? vb2_size  : vpu_msize;
+    wire        vs_cross = vb2_valid ? vb2_cross : v_cross;
+    wire [3:0]  vs_len0  = vs_cross ? 4'd8 - {1'b0, vs_va[2:0]} : vs_size;
+    wire v_mretry = v_in && ((v_slow && vs_word && vs_cross)
+                             || (v_word && ((m_state == M_WALK && wk_fault)
+                                            || (m_state == M_CHK && in_chk && (chk_fin || !in_ram))
+                                            || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err))));
+    wire vb_done = vb_out && vb_out_ld && dmem_rsp_valid;   // VB3's load is answered
+    wire vb_pass = vb3_go && vb3_st;                        // VB3's store goes
+    wire rvfi_vst_now = (v_mdone && v_st) || vb_pass;
     // The vector unit hears how its access ended a cycle later, from
     // flops: the bus response, the walk's and PMP's verdicts are late, and
     // it has nothing to do in that cycle but wait.
-    logic        v_mdone_q, v_msoft_q;
+    logic        v_mdone_q, v_msoft_q, v_mretry_q, v_mpass_q;
     logic [63:0] v_mrdata_q;
     always_ff @(posedge clk) begin
         v_mdone_q  <= !rst && v_mdone;
         v_msoft_q  <= !rst && v_msoft;
-        v_mrdata_q <= ld_bytes;
+        v_mretry_q <= !rst && v_mretry;
+        v_mpass_q  <= !rst && vb_pass;
+        v_mrdata_q <= vb_done ? dmem_rsp_rdata : ld_bytes;
     end
     vpu u_vpu (
         .clk, .rst, .kill(m_flush), .start(vpu_go), .insn(m_insn), .xs1(m_rs1), .xs2(m_rs2), .fs1(m_result),
@@ -1689,7 +1760,8 @@ module core
         .set_vl(vpu_set_vl), .new_vl(vpu_new_vl), .set_vtype(vpu_set_vtype), .new_vill(vpu_new_vill),
         .new_vtype(vpu_new_vtype), .sat(vpu_sat), .fp_used(vpu_fp_used), .fflags(vpu_fflags),
         .mreq(vpu_mreq), .maddr(vpu_maddr), .msize(vpu_msize), .mwdata(vpu_mwdata),
-        .mdone(v_mdone_q), .mrdata(v_mrdata_q), .msoft(v_msoft_q), .elem(vpu_elem), .mcut(vpu_mcut), .ff(vpu_ff), .wrote(vpu_wrote),
+        .mdone(v_mdone_q), .mrdata(v_mrdata_q), .msoft(v_msoft_q), .elem(vpu_elem), .mcut(vpu_mcut), .mword(vpu_mword), .msame(vpu_msame), .mack(vb_take),
+        .mpass(v_mpass_q), .mretry(v_mretry_q), .mbusy(vb_busy), .ff(vpu_ff), .wrote(vpu_wrote),
         .units_free,
         .md_start(v_md_start), .md_own(v_md_own), .md_op(v_md_op), .md_a(v_md_a), .md_b(v_md_b),
         .md_done, .md_result,
@@ -1698,6 +1770,65 @@ module core
         .fp_done(fpu_done), .fp_result(fpu_result), .fp_flags(fpu_flags),
         .dbg_addr(dbg_v_addr), .dbg_data(dbg_v_data)
     );
+
+    // The burst's stages and the page it is on.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            vq_n      <= '0;
+            vq_hd     <= '0;
+            vq_tl     <= '0;
+            vb3_valid <= 1'b0;
+            vb_out    <= 1'b0;
+            vpg_valid <= 1'b0;
+        end else begin
+            if (vb3_go) begin
+                vb_out    <= 1'b1;
+                vb_out_ld <= !vb3_st;
+            end else if (dmem_rsp_valid) begin
+                vb_out    <= 1'b0;
+            end
+            if (m_flush) begin
+                vq_n      <= '0;
+                vq_hd     <= '0;
+                vq_tl     <= '0;
+                vb3_valid <= 1'b0;
+            end else begin
+                if (vb3_go) vb3_valid <= 1'b0;
+                if (vb2_move) begin
+                    vb3_valid <= 1'b1;
+                    vb3_pa    <= vb2_pa;
+                    vb3_raw   <= vb2_raw;
+                    vb3_wdata <= vb2_wdata;
+                    vb3_size  <= vb2_size;
+                    vb3_st    <= v_st;
+                end
+                if (v_mretry) begin
+                    vq_n  <= '0;
+                    vq_hd <= '0;
+                    vq_tl <= '0;
+                end else begin
+                    if (vb_take) begin
+                        vq_va[vq_tl]    <= v_va;
+                        vq_raw[vq_tl]   <= vpu_maddr;
+                        vq_wdata[vq_tl] <= vpu_mwdata;
+                        vq_size[vq_tl]  <= vpu_msize;
+                        vq_cross[vq_tl] <= v_cross;
+                        vq_same[vq_tl]  <= vpu_msame;
+                        vq_tl           <= vq_tl == 2'd2 ? 2'd0 : vq_tl + 2'd1;
+                    end
+                    if (vb2_move || (v_slow && vb2_valid)) vq_hd <= vq_hd == 2'd2 ? 2'd0 : vq_hd + 2'd1;
+                    vq_n <= vq_n + {1'b0, vb_take} - {1'b0, vb2_move || (v_slow && vb2_valid)};
+                end
+            end
+            // A doubleword the slow way passes CHK, in RAM: its page serves
+            // those after it on the same page.
+            if (vpu_go || v_mretry) vpg_valid <= 1'b0;
+            else if (m_valid && m_state == M_CHK && in_chk && v_word && !chk_fin && in_ram && !piece) begin
+                vpg_valid <= 1'b1;
+                vpg_ppn   <= dpage0;
+            end
+        end
+    end
 
     // What younger instructions were fetched or decided under changes:
     // CSRs (privilege, translation, PMP, frm and the rest), MRET and SRET,
@@ -1781,28 +1912,30 @@ module core
     // (whose responses, and accesses, are in order).
     wire sp_order = !m_valid || !writes_mem
                  || (m_state == M_WAIT && m_d.kind == K_STORE && (bp || !crossing));
-    wire sp_new   = a2_spec_ok && !a2_sp && !a2_sd_valid && !sp_hold && sp_order
+    // Nor while a vector step is in MEM, whose bursts keep the bus busy.
+    wire v_in_mem = m_valid && m_d.kind == K_VEC;
+    wire sp_new   = a2_spec_ok && !a2_sp && !a2_sd_valid && !sp_hold && sp_order && !v_in_mem
                  && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     // A1's load may go once A2 has none of its own to send, when nothing
     // older that writes memory is in A2 (MEM's is covered by sp_order).
     wire a2_wants = a2_spec_ok && !a2_sp && !a2_sd_valid;
     wire a2_writes = a2_valid && (a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO} || (a2.d.kind == K_VEC && a2.d.v_st));
-    wire a1_new   = a1_spec_ok && !a1_sp && !a1_sd_valid && !a2_wants && !a2_writes && !sp_hold
+    wire a1_new   = a1_spec_ok && !a1_sp && !a1_sd_valid && !a2_wants && !a2_writes && !sp_hold && !v_in_mem
                  && sp_order && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     wire sp_req   = sp_hold || sp_new || a1_new;
     // Requests go out from registers alone (REQ, the walker's REQ, A2's
     // registers), never in CHK's or A2's PMP cycle's logic, so that PMP's
     // compares do not lead to the bus.
-    assign dmem_req_valid = wk_req || m_req || sp_req;
-    assign dmem_req_addr  = sp_hold ? sp_haddr : wk_state == WK_REQ ? pte_addr
+    assign dmem_req_valid = wk_req || m_req || sp_req || vb_req;
+    assign dmem_req_addr  = sp_hold ? sp_haddr : wk_state == WK_REQ ? pte_addr : vb3_valid ? vb3_pa
                           : !m_req_st ? (a2_wants ? a2_pa : a1_pa) : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
-    assign dmem_req_size  = sp_hold ? sp_hsize : wk_state == WK_REQ ? 4'd8
+    assign dmem_req_size  = sp_hold ? sp_hsize : wk_state == WK_REQ ? 4'd8 : vb3_valid ? vb3_size
                           : !m_req_st ? (a2_wants ? a2_len0 : a1_size) : cbo_zero ? 4'd8 : bp ? len1 : len0;
-    assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && m_req_st
+    assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && (vb3_valid ? vb3_st : m_req_st
                          && (m_state == M_AMO_ST
                              || (m_state == M_REQ
-                                 && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero || v_st)));
-    assign dmem_req_wdata = cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
+                                 && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero || v_st))));
+    assign dmem_req_wdata = vb3_valid ? vb3_wdata : cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
     wire d_acc  = dmem_req_valid && dmem_req_ready;
     wire sp_acc = sp_req && dmem_req_ready;
     assign ps_go  = m_req_st && bus_mine && dmem_req_ready && m_posted && m_state == M_REQ;
@@ -1829,9 +1962,9 @@ module core
         rvfi_vst_valid <= 1'b0;
         if (rvfi_vst_now) begin
             rvfi_vst_valid <= 1'b1;
-            rvfi_vst_addr  <= mem_raw;
-            rvfi_vst_size  <= v_size;
-            rvfi_vst_wdata <= mem_wdata;
+            rvfi_vst_addr  <= vb_pass ? vb3_raw   : mem_raw;
+            rvfi_vst_size  <= vb_pass ? vb3_size  : v_size;
+            rvfi_vst_wdata <= vb_pass ? vb3_wdata : mem_wdata;
         end
         if (rst) begin
             fpc          <= {boot_addr[63:2], 2'b00};
@@ -2159,16 +2292,17 @@ module core
                     end
                     // An element access: worked out as A1 works out a
                     // load's or store's, and on through XL.
-                    M_VEC: if (vpu_mreq) begin
-                        mem_va    <= v_va;
-                        mem_raw   <= vpu_maddr;
-                        mem_wdata <= vpu_mwdata;
-                        v_size    <= vpu_msize;
-                        crossing  <= v_cross;
-                        len0      <= v_len0;
-                        len1      <= vpu_msize - v_len0;
-                        va1       <= {v_va[63:12] + 52'd1, 12'b0};
-                        len0_mask <= ~({64{1'b1}} << {v_len0, 3'b000});
+                    M_VEC: if (v_slow && !v_mretry) begin
+                        v_word_q  <= vs_word;
+                        mem_va    <= vs_va;
+                        mem_raw   <= vs_raw;
+                        mem_wdata <= vs_wdata;
+                        v_size    <= vs_size;
+                        crossing  <= vs_cross;
+                        len0      <= vs_len0;
+                        len1      <= vs_size - vs_len0;
+                        va1       <= {vs_va[63:12] + 52'd1, 12'b0};
+                        len0_mask <= ~({64{1'b1}} << {vs_len0, 3'b000});
                         piece     <= 1'b0;
                         bp        <= 1'b0;
                         m_state   <= M_XL;
@@ -2186,7 +2320,7 @@ module core
                         if (piece) dpage1 <= leaf_page;
                         else       dpage0 <= leaf_page;
                         m_state <= M_CHK;
-                    end else if (wk_fault && v_cut) begin
+                    end else if (wk_fault && (v_cut || v_word)) begin
                         m_state   <= M_VEC;
                     end else if (wk_fault) begin
                         fin_trap  <= 1'b1;
@@ -2199,7 +2333,9 @@ module core
                         m_state   <= M_FIN;
                     end
                     M_CHK: if (in_chk) begin
-                        if (chk_fin && v_cut) begin
+                        if ((chk_fin || !in_ram) && v_word) begin
+                            m_state   <= M_VEC;
+                        end else if (chk_fin && v_cut) begin
                             m_state   <= M_VEC;
                         end else if (chk_fin) begin
                             fin_trap  <= chk_trap;
@@ -2226,7 +2362,7 @@ module core
                             fin_tval  <= bp ? va1 : mem_va;
                             fin_tval2 <= '0;
                             fin_tinst <= 1'b0;
-                            m_state   <= v_cut ? M_VEC : M_FIN;
+                            m_state   <= v_cut || v_word ? M_VEC : M_FIN;
                         end else if (!bp && crossing) begin
                             lo_bytes <= dmem_rsp_rdata;
                             bp       <= 1'b1;

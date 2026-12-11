@@ -81,6 +81,18 @@ module vpu
     input  logic         msoft,
     output logic [6:0]   elem,
     output logic         mcut,
+    // A burst (below) offers its doublewords while mreq is high: MEM takes
+    // one when mack is, and answers them in order: mdone (a load's bytes;
+    // a store that went the slow way), mpass (a store that went the fast
+    // way, onto the bus), or mretry, for one it would not make as one
+    // access (a fault, a device, a page crossing). msame: on the page of
+    // the last one offered. mbusy: MEM still holds some.
+    output logic         mword,
+    output logic         msame,
+    input  logic         mack,
+    input  logic         mpass,
+    input  logic         mretry,
+    input  logic         mbusy,
     output logic         ff,            // fault-only-first: an element's start does not mark VS
     output logic         wrote,         // ... but a register written before its trap does
 
@@ -144,7 +156,7 @@ module vpu
     typedef enum logic [1:0] { WI_I, WI_OUT, WI_ZERO } wi_t;
 
     typedef enum logic [3:0] {
-        V_IDLE, V_DEC, V_INIT, V_NEXT, V_GA, V_RD, V_EX, V_UNIT, V_MREQ, V_MWAIT, V_LDW, V_END, V_DONE
+        V_IDLE, V_DEC, V_INIT, V_NEXT, V_GA, V_RD, V_EX, V_UNIT, V_MREQ, V_MWAIT, V_LDW, V_END, V_DONE, V_BURST, V_SW
     } vst_t;
 
     // ------------------------------------------------------------------
@@ -541,6 +553,9 @@ module vpu
         logic [3:0]  fregs;                 // registers from one field's group to the next
         logic [63:0] seg;                   // bytes from one element to the next (unit, strided)
         logic [3:0]  fstep;                 // bytes from one field to the next
+        logic        burst;                 // unit-stride, one field: a doubleword at a time (below)
+        sw_op_t      sw;                    // the word path's op (rtl/vsimd.sv), or SW_NONE
+        logic        ssa, ssb;              // ... a multiply's vs2 and vs1 signed
     } cfg_t;
     /* verilator lint_off UNUSEDSIGNAL */
     cfg_t        dc, cfg;
@@ -652,6 +667,7 @@ module vpu
                 dc.fields = 4'd1;
                 dc.seg    = 64'd1 << eewb;
                 dc.first  = '0;     // from 0, skipping below vstart, as the address runs
+                dc.burst  = 1'b1;
                 d_ill = mk || (nf & (nf - 4'd1)) != '0 || (dc.store && f3 != 3'b000)
                      || {1'b0, vstart_q} >= evl || (rd & 5'(nf - 4'd1)) != '0;
             end else if (mop == 3'd0 && lumop == 5'b01011) begin
@@ -664,6 +680,7 @@ module vpu
                 dc.fstep  = 4'd1;
                 dc.fregs  = 4'd1;
                 dc.first  = '0;
+                dc.burst  = 1'b1;
                 d_ill = mk || nf != 4'd1 || f3 != 3'b000 || vill_q || vstart_q >= 7'd16;
             end else if ((mop == 3'd0 && lumop != 5'b00000 && (dc.store || lumop != 5'b10000))
                          || vill_q || (mk && rd == 5'd0 && !dc.store)) begin
@@ -687,6 +704,7 @@ module vpu
                 dc.strided = mop == 3'd2;
                 dc.ffirst  = mop == 3'd0 && lumop == 5'b10000;
                 dc.first   = '0;
+                dc.burst   = !dc.strided && nf == 4'd1 && !(dc.store && mk);
                 if (dc.strided) dc.seg = x2;
                 d_ill = !emul_ok(emul) || !aligned(rd, emul) || !segment_ok(rd, nf, emul)
                      || {1'b0, vstart_q} >= vlmax || (dc.store && mk && rd == 5'd0);
@@ -988,6 +1006,71 @@ module vpu
                 default: d_ill = 1'b1;
             endcase
         end
+
+        // ----- the word path: a doubleword of elements at a time, for the
+        // common integer operations (all at vstart 0, which arithmetic
+        // needs anyway), and the multiplies below e64.
+        dc.sw  = SW_NONE;
+        dc.ssa = 1'b0;
+        dc.ssb = 1'b0;
+        if (opv && !d_ill && f3 != OPCFG && !opf && dc.am == AM_I && dc.wi == WI_I) begin
+            if (!opm) begin
+                case (f6)
+                    6'b000000: dc.sw = SW_ADD;
+                    6'b000010: dc.sw = SW_SUB;
+                    6'b000011: dc.sw = SW_RSUB;
+                    6'b000100: dc.sw = SW_MINU;
+                    6'b000101: dc.sw = SW_MIN;
+                    6'b000110: dc.sw = SW_MAXU;
+                    6'b000111: dc.sw = SW_MAX;
+                    6'b001001: dc.sw = SW_AND;
+                    6'b001010: dc.sw = SW_OR;
+                    6'b001011: dc.sw = SW_XOR;
+                    6'b010111: dc.sw = SW_MERGE;
+                    6'b011000: dc.sw = SW_SEQ;
+                    6'b011001: dc.sw = SW_SNE;
+                    6'b011010: dc.sw = SW_SLTU;
+                    6'b011011: dc.sw = SW_SLT;
+                    6'b011100: dc.sw = SW_SLEU;
+                    6'b011101: dc.sw = SW_SLE;
+                    6'b011110: dc.sw = SW_SGTU;
+                    6'b011111: dc.sw = SW_SGT;
+                    6'b100000: dc.sw = SW_SADDU;
+                    6'b100001: dc.sw = SW_SADD;
+                    6'b100010: dc.sw = SW_SSUBU;
+                    6'b100011: dc.sw = SW_SSUB;
+                    default: ;
+                endcase
+            end else begin
+                case (f6)
+                    6'b011000: dc.sw = SW_MANDN;
+                    6'b011001: dc.sw = SW_MAND;
+                    6'b011010: dc.sw = SW_MOR;
+                    6'b011011: dc.sw = SW_MXOR;
+                    6'b011100: dc.sw = SW_MORN;
+                    6'b011101: dc.sw = SW_MNAND;
+                    6'b011110: dc.sw = SW_MNOR;
+                    6'b011111: dc.sw = SW_MXNOR;
+                    6'b010000: if (dc.kind == VK_CNT) dc.sw = SW_CNT;
+                    6'b100100: if (sewb != 2'd3) dc.sw = SW_MULH;                       // vmulhu
+                    6'b100101: if (sewb != 2'd3) dc.sw = SW_MUL;
+                    6'b100110: if (sewb != 2'd3) begin dc.sw = SW_MULH; dc.ssa = 1'b1; end  // vmulhsu
+                    6'b100111: if (sewb != 2'd3) begin dc.sw = SW_MULH; dc.ssa = 1'b1; dc.ssb = 1'b1; end
+                    6'b101001: if (sewb != 2'd3) dc.sw = SW_MADD;
+                    6'b101011: if (sewb != 2'd3) dc.sw = SW_NMSUB;
+                    6'b101101: if (sewb != 2'd3) dc.sw = SW_MACC;
+                    6'b101111: if (sewb != 2'd3) dc.sw = SW_NMSAC;
+                    6'b111000: dc.sw = SW_WMUL;                                         // vwmulu
+                    6'b111010: begin dc.sw = SW_WMUL; dc.ssa = 1'b1; end                // vwmulsu
+                    6'b111011: begin dc.sw = SW_WMUL; dc.ssa = 1'b1; dc.ssb = 1'b1; end
+                    6'b111100: dc.sw = SW_WMACC;                                        // vwmaccu
+                    6'b111101: begin dc.sw = SW_WMACC; dc.ssa = 1'b1; dc.ssb = 1'b1; end
+                    6'b111110: begin dc.sw = SW_WMACC; dc.ssa = 1'b1; end               // vwmaccus
+                    6'b111111: begin dc.sw = SW_WMACC; dc.ssb = 1'b1; end               // vwmaccsu
+                    default: ;
+                endcase
+            end
+        end
     end
 
     // ------------------------------------------------------------------
@@ -1083,9 +1166,9 @@ module vpu
     wire [11:0] lmb = mloc(rs1, i);
     // C: vd's element (its old value), or a store's data.
     wire [8:0]  lc = cfg.kind == VK_MEM ? eloc(freg, i, cfg.dbp) : eloc(rd, i, cfg.dbp);
-    assign ra_addr = a_mbit ? lma[11:6] : la[8:3];
-    assign rb_addr = b_mbit ? lmb[11:6] : lb[8:3];
-    assign rc_addr = lc[8:3];
+    assign ra_addr = st == V_SW ? {rs2, 1'b0} + {1'b0, sw_src} : a_mbit ? lma[11:6] : la[8:3];
+    assign rb_addr = st == V_SW ? {rs1, 1'b0} + {1'b0, sw_src} : b_mbit ? lmb[11:6] : lb[8:3];
+    assign rc_addr = st == V_BURST ? {rd, 1'b0} + {1'b0, wd} : st == V_SW ? {rd, 1'b0} + {1'b0, sd} : lc[8:3];
     wire [63:0] ra_el = (ra_data >> {la[2:0], 3'b000}) & emask(cfg.abp);
     wire [63:0] rb_el = (rb_data >> {lb[2:0], 3'b000}) & emask(cfg.bbp);
     wire [63:0] rc_el = (rc_data >> {lc[2:0], 3'b000}) & emask(cfg.dbp);
@@ -1574,6 +1657,164 @@ module vpu
     end
 
     // ------------------------------------------------------------------
+    // Bursts: unit-stride accesses of one field, a doubleword at a time
+    // ------------------------------------------------------------------
+    // The group's bytes [b_lo, b_hi) are the ones from vstart to the end
+    // (vl, a whole register's count, a mask's bytes). Doubleword wd of the
+    // group is register word {rd, 0} + wd, and its bytes [ws, we) of that
+    // run are one access at x[rs1] + 8 wd + ws: a load writes the active
+    // elements among them (all of them, unmasked), a store writes them all
+    // (a masked store is never a burst). Reading an inactive element's
+    // bytes is harmless: MEM makes a burst's access only to RAM, where a
+    // read has no effect. Anything MEM will not do as one access (a fault
+    // of any kind, a device, a page crossing) it hands back (mretry), and
+    // that doubleword's elements run one at a time as any other access's
+    // do, which finds the faulting element exactly; then the burst goes on.
+    // An access that succeeds whole leaves every element of it as an
+    // access of the element alone would: the same page, and PMP's deciding
+    // entry for the run decides each part of it too.
+    //
+    // V_BURST offers a doubleword a cycle (q_*) and keeps those MEM has
+    // taken and not answered in a ring (bf_*, oldest at bf_hd), from which
+    // a load's answer is written. A retry is for the oldest; MEM drops the
+    // rest it holds, none of which it has made.
+    logic [4:0]  wd;            // the next doubleword to offer
+    logic [7:0]  rp_end;        // a replay ends at this element
+    logic        q_v, q_same;   // the doubleword offered
+    logic [4:0]  q_wd;
+    logic [2:0]  q_ws;
+    logic [7:0]  q_by;
+    logic [3:0]  q_size;
+    logic        have_prev, c_prev;     // a doubleword offered since the burst (re)started; its page carry
+    logic [2:0]  bf_hd, bf_tl;
+    logic [3:0]  bf_n;
+    logic [4:0]  bf_wd [8];
+    logic [2:0]  bf_ws [8];
+    logic [7:0]  bf_by [8];
+    wire  [9:0]  b_lo = {3'b0, vstart_q} << cfg.dbp;
+    wire  [9:0]  b_hi = {2'b0, cfg.last} << cfg.dbp;
+    wire  [9:0]  wb   = {2'b0, wd, 3'b000};
+    wire         w_done = wb >= b_hi;
+    wire  [3:0]  ws = b_lo <= wb ? 4'd0 : b_lo >= wb + 10'd8 ? 4'd8 : 4'(b_lo - wb);
+    wire  [3:0]  we = b_hi >= wb + 10'd8 ? 4'd8 : b_hi <= wb ? 4'd0 : 4'(b_hi - wb);
+    logic [7:0]  w_act;         // the doubleword's bytes that are active elements'
+    always_comb
+        case (cfg.dbp)
+            2'd0:    w_act = v0[{wd[3:0], 3'b000} +: 8];
+            2'd1:    for (int k = 0; k < 8; k++) w_act[k] = v0[{1'b0, wd[3:0], 2'(k >> 1)}];
+            2'd2:    for (int k = 0; k < 8; k++) w_act[k] = v0[{2'b0, wd[3:0], 1'(k >> 2)}];
+            default: w_act = {8{v0[{3'b0, wd[3:0]}]}};
+        endcase
+    logic [7:0]  w_rng;
+    always_comb
+        for (int k = 0; k < 8; k++) w_rng[k] = 4'(k) >= ws && 4'(k) < we;
+    wire  [7:0]  w_bytes = w_rng & (cfg.act ? w_act : 8'hFF);
+    // The page the doubleword is on, against x[rs1]'s: offsets are under
+    // 4 KiB, so it is x[rs1]'s page or the next.
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire  [12:0] c_sum   = {1'b0, x1[11:0]} + 13'(wb) + 13'(ws);
+    /* verilator lint_on UNUSEDSIGNAL */
+    // The oldest doubleword taken, where its answer goes.
+    wire  [5:0]  h_reg   = {rd, 1'b0} + {1'b0, bf_wd[bf_hd]};
+    logic [63:0] h_bmask;
+    always_comb
+        for (int k = 0; k < 8; k++) h_bmask[8*k +: 8] = {8{bf_by[bf_hd][k]}};
+    wire  [9:0]  h_wb    = {2'b0, bf_wd[bf_hd], 3'b000};
+    wire         bf_push = mreq && mack && st == V_BURST;
+    wire         bf_pop  = st == V_BURST && (mdone || mpass);
+
+    // ------------------------------------------------------------------
+    // The word path: a doubleword of elements a cycle (rtl/vsimd.sv)
+    // ------------------------------------------------------------------
+    // V_SW reads the operands' doubleword sd each cycle into S0 (s_*),
+    // which vsimd takes; its result comes out four cycles later with what
+    // S0 knew of it (m4_*), and is written then. Destination doubleword sd
+    // takes source doubleword sd, or half of sd / 2 (widening), or for the
+    // mask operations mask bits 64 sd up. Results land in the order the
+    // reads were made, and no overlap the spec allows has a read wanting
+    // a result written after it: a doubleword reads its own destination
+    // (if at all) before writing it, a mask result goes to mask bits no
+    // later doubleword's elements are read from, and a widening
+    // destination over its source's top half reaches that half only after
+    // reading it (this is element order's argument, a doubleword at a
+    // time).
+    wire        sw_wide = cfg.sw == SW_WMUL || cfg.sw == SW_WMACC;
+    wire        sw_mask = cfg.sw inside {SW_MANDN, SW_MAND, SW_MOR, SW_MXOR, SW_MORN, SW_MNAND,
+                                         SW_MNOR, SW_MXNOR, SW_CNT};
+    wire        sw_cmp  = cfg.sw inside {SW_SEQ, SW_SNE, SW_SLTU, SW_SLT, SW_SLEU, SW_SLE, SW_SGTU, SW_SGT};
+    wire [1:0]  sw_db   = sw_wide ? sewb + 2'd1 : sewb;     // the destination's element width
+    logic [4:0] sd;                 // the doubleword to read next
+    logic [4:0] sw_n;               // how many
+    wire        sw_rd   = st == V_SW && sd < sw_n;          // a read this cycle
+    wire  [4:0] sw_src  = sw_wide ? sd >> 1 : sd;
+    // The destination's lanes in doubleword sd that are active and below
+    // vl (for a compare, the source's lanes, whose bits it writes).
+    logic [7:0] sw_lv, sw_mb;
+    always_comb begin
+        logic [7:0] idx;
+        sw_lv = '0;
+        sw_mb = '0;
+        idx   = '0;
+        for (int k = 0; k < 8; k++)
+            if (k < (8 >> sw_db)) begin
+                idx      = ({3'b0, sd} << (3 - sw_db)) + 8'(k);
+                sw_lv[k] = idx < vl_q && (!cfg.act || v0[idx[6:0]]);
+                sw_mb[k] = v0[idx[6:0]];
+            end
+    end
+    // S0, and what each stage after it knows of its doubleword.
+    logic        s0_v;
+    logic [63:0] s0_a, s0_b, s0_c;
+    logic [7:0]  s0_mb;
+    logic        s0_half;
+    logic [4:0]  m_d [5];           // stages S0 to S4
+    logic [7:0]  m_lv [5];
+    logic [4:0]  m_v;
+    always_ff @(posedge clk) begin
+        s0_v    <= sw_rd && !kill;
+        s0_a    <= ra_data;
+        s0_b    <= cfg.bvec ? rb_data : rep(cfg.scalar, sewb);
+        s0_c    <= rc_data;
+        s0_mb   <= mk ? sw_mb : '1;     // vmv.v.* takes vs1 or the scalar everywhere
+        s0_half <= sd[0];
+        m_v     <= rst || kill ? '0 : {m_v[3:0], sw_rd};
+        m_d[0]  <= sd;
+        m_lv[0] <= sw_lv;
+        for (int k = 1; k < 5; k++) begin
+            m_d[k]  <= m_d[k - 1];
+            m_lv[k] <= m_lv[k - 1];
+        end
+    end
+    logic        sw_out;
+    logic [63:0] sw_res;
+    logic [7:0]  sw_fl;
+    vsimd u_simd (
+        .clk, .in(s0_v), .op(cfg.sw), .sewb, .sa(cfg.ssa), .sb(cfg.ssb), .half(s0_half),
+        .a(s0_a), .b(s0_b), .c(s0_c), .mb(s0_mb),
+        .out(sw_out), .res(sw_res), .fl(sw_fl)
+    );
+    wire        sw_w    = st == V_SW && sw_out && m_v[4];             // a result to write (or count)
+    wire [4:0]  w4_d    = m_d[4];
+    wire [7:0]  w4_lv   = m_lv[4];
+    // Mask bits 64 sd up that are below vl (the mask operations).
+    wire [7:0]  w4_base = {w4_d[1:0], 6'b0};
+    logic [63:0] w4_vlm;
+    always_comb
+        for (int k = 0; k < 64; k++) w4_vlm[k] = 8'(w4_base + 8'(k)) < vl_q && w4_d < 5'd2;
+    wire [63:0] w4_cnt  = sw_res & w4_vlm & (cfg.act ? v0[64 * w4_d[0] +: 64] : '1);
+    // A compare's bits: lane k of doubleword sd is element sd * n + k.
+    wire [6:0]  w4_mpos = 7'(w4_d << (3 - sewb));
+    logic [63:0] w4_lspread;
+    always_comb
+        for (int k = 0; k < 8; k++)
+            case (sw_db)
+                2'd0:    w4_lspread[8 * k +: 8] = {8{w4_lv[k]}};
+                2'd1:    w4_lspread[8 * k +: 8] = {8{w4_lv[k >> 1]}};
+                2'd2:    w4_lspread[8 * k +: 8] = {8{w4_lv[k >> 2]}};
+                default: w4_lspread[8 * k +: 8] = {8{w4_lv[0]}};
+            endcase
+
+    // ------------------------------------------------------------------
     // Sequencing
     // ------------------------------------------------------------------
     wire        act_i  = !cfg.act || v0[i[6:0]];
@@ -1592,7 +1833,26 @@ module vpu
         widx = cfg.wi == WI_OUT ? outp : cfg.wi == WI_ZERO ? 8'd0 : i;
         l    = eloc(cfg.kind == VK_MEM ? freg : rd, widx, cfg.wbp);
         m    = mloc(rd, i);
-        if (cfg.wbit) begin
+        if (st == V_SW) begin
+            if (sw_mask) begin
+                w_addr = {rd, 1'b0} + {1'b0, w4_d};
+                w_mask = w4_vlm;
+                w_data = sw_res;
+            end else if (sw_cmp) begin
+                w_addr = {rd, w4_mpos[6]};
+                w_mask = {56'b0, w4_lv} << w4_mpos[5:0];
+                w_data = {56'b0, sw_fl & w4_lv} << w4_mpos[5:0];
+            end else begin
+                w_addr = {rd, 1'b0} + {1'b0, w4_d};
+                w_mask = w4_lspread;
+                w_data = sw_res;
+            end
+        end else if (st == V_BURST) begin
+            // A burst's load: the oldest doubleword's bytes, where they go.
+            w_addr = h_reg;
+            w_mask = h_bmask;
+            w_data = mrdata << {bf_ws[bf_hd], 3'b000};
+        end else if (cfg.wbit) begin
             w_addr = m[11:6];
             w_mask = 64'd1 << m[5:0];
             w_data = {64{wbitv}};
@@ -1645,6 +1905,8 @@ module vpu
                 w_en = !cfg.store;
                 wval = ld_q;
             end
+            V_BURST: w_en = mdone && !cfg.store;
+            V_SW:    w_en = sw_w && cfg.sw != SW_CNT;
             V_END: begin
                 // A reduction's result, when there were elements.
                 w_en = (cfg.kind == VK_RED || cfg.kind == VK_FRED) && vl_q != '0;
@@ -1674,12 +1936,14 @@ module vpu
     end
 
     // Element access to MEM.
-    assign mreq   = st == V_MREQ;
+    assign mreq   = st == V_MREQ || (st == V_BURST && q_v && !bf_n[3] && !mretry);
     assign maddr  = faddr;
-    assign msize  = 4'd1 << cfg.dbp;
+    assign msize  = st == V_BURST ? q_size : 4'd1 << cfg.dbp;
+    assign mword  = st == V_BURST;
+    assign msame  = q_same;
     assign mwdata = dv;
     assign elem   = i[6:0];
-    assign mcut   = cfg.ffirst && i != 8'd0;
+    assign mcut   = cfg.ffirst && i != 8'd0 && st != V_BURST;
     assign ff     = cfg.ffirst;
 
     // The end.
@@ -1739,10 +2003,26 @@ module vpu
                     cut     <= 1'b0;
                     eaddr   <= x1;
                     freg    <= rd;
+                    wd      <= 5'(({3'b0, vstart_q} << dc.dbp) >> 3);
+                    q_v     <= 1'b0;
+                    sd      <= '0;
+                    // The word path's doublewords: of the destination, or
+                    // of the source for a compare, or of mask bits.
+                    sw_n    <= dc.sw inside {SW_MANDN, SW_MAND, SW_MOR, SW_MXOR, SW_MORN, SW_MNAND,
+                                             SW_MNOR, SW_MXNOR, SW_CNT}
+                               ? 5'((vl_q + 8'd63) >> 6)
+                               : 5'((({3'b0, vl_q} << (dc.sw == SW_WMUL || dc.sw == SW_WMACC ? sewb + 2'd1 : sewb))
+                                     + 11'd7) >> 3);
+                    have_prev <= 1'b0;
+                    bf_hd   <= '0;
+                    bf_tl   <= '0;
+                    bf_n    <= '0;
                     acc     <= '0;
                     if (d_ill || vs_off_q || dc.kind == VK_VSET) st <= V_DONE;
                     else if (dc.kind == VK_MV0) st <= V_RD;
                     else if (dc.kind == VK_RED || dc.kind == VK_FRED) st <= V_INIT;
+                    else if (dc.burst) st <= V_BURST;
+                    else if (dc.sw != SW_NONE) st <= V_SW;
                     else st <= V_NEXT;
                 end
                 V_INIT: begin
@@ -1753,6 +2033,11 @@ module vpu
                 V_NEXT:
                     if (i >= cfg.last) begin
                         st <= V_END;
+                    end else if (cfg.burst && i >= rp_end) begin
+                        // The doubleword replayed: on with the burst, from
+                        // a fresh translation.
+                        have_prev <= 1'b0;
+                        st        <= V_BURST;
                     end else if (mem_skip || !act_i) begin
                         i <= i + 8'd1;
                         if (walk) eaddr <= eaddr + cfg.seg;
@@ -1880,7 +2165,7 @@ module vpu
                     end
                 V_LDW: begin
                     // The field's done (a load writes it now): on to the
-                    // next field, or the next element.
+                    // next field, or the next element (or doubleword).
                     if (j + 4'd1 < cfg.fields) begin
                         j     <= j + 4'd1;
                         freg  <= freg + 5'(cfg.fregs);
@@ -1894,6 +2179,67 @@ module vpu
                         st   <= V_NEXT;
                     end
                 end
+                V_SW: begin
+                    if (sw_rd) sd <= sd + 5'd1;
+                    if (sw_w) begin
+                        if ((sw_fl & w4_lv) != '0 && cfg.sw inside {SW_SADDU, SW_SADD, SW_SSUBU, SW_SSUB})
+                            sat_q <= 1'b1;
+                        if (cfg.sw == SW_CNT) begin
+                            cnt <= cnt + 8'(cpop64(w4_cnt));
+                            if (!found && w4_cnt != '0) begin
+                                found <= 1'b1;
+                                acc   <= {56'b0, w4_base + 8'(clz64(rev64(w4_cnt)))};
+                            end
+                        end
+                    end
+                    if (!sw_rd && m_v == '0) st <= V_END;
+                end
+                V_BURST:
+                    if (mretry) begin
+                        // MEM would not make the oldest one: its elements,
+                        // one at a time. MEM drops those it took after it,
+                        // which are offered again after.
+                        i      <= 8'(h_wb >> cfg.dbp);
+                        eaddr  <= x1 + 64'(h_wb);
+                        rp_end <= 8'((h_wb + 10'd8) >> cfg.dbp);
+                        wd     <= bf_wd[bf_hd] + 5'd1;
+                        q_v    <= 1'b0;
+                        bf_hd  <= '0;
+                        bf_tl  <= '0;
+                        bf_n   <= '0;
+                        st     <= V_NEXT;
+                    end else begin
+                        if (bf_push) begin
+                            bf_wd[bf_tl] <= q_wd;
+                            bf_ws[bf_tl] <= q_ws;
+                            bf_by[bf_tl] <= q_by;
+                            bf_tl        <= bf_tl + 3'd1;
+                        end
+                        if (bf_pop) bf_hd <= bf_hd + 3'd1;
+                        bf_n <= bf_n + {3'b0, bf_push} - {3'b0, bf_pop};
+                        // The next doubleword to offer.
+                        if (!q_v || bf_push) begin
+                            if (w_done) begin
+                                q_v <= 1'b0;
+                            end else if (w_bytes == '0) begin
+                                q_v <= 1'b0;
+                                wd  <= wd + 5'd1;
+                            end else begin
+                                q_v       <= 1'b1;
+                                q_wd      <= wd;
+                                q_ws      <= ws[2:0];
+                                q_by      <= w_bytes;
+                                q_size    <= we - ws;
+                                q_same    <= have_prev && c_prev == c_sum[12];
+                                faddr     <= x1 + 64'(wb) + 64'(ws);
+                                dv        <= rc_data >> {ws[2:0], 3'b000};
+                                have_prev <= 1'b1;
+                                c_prev    <= c_sum[12];
+                                wd        <= wd + 5'd1;
+                            end
+                        end
+                        if (!q_v && w_done && bf_n == '0 && !mbusy) st <= V_END;
+                    end
                 V_END: begin
                     if (cfg.kind == VK_CNT) xv_q <= rs1[0] ? (found ? acc : '1) : {56'b0, cnt};
                     st <= V_DONE;

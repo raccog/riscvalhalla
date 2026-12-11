@@ -344,7 +344,11 @@ only at element 0):
 - **Element-serial execution in MEM (`M_VEC`)**: Decode marks `OP-V` and
   vector loads/stores as `K_VEC` (carrying scalar operands `xs1`, `xs2`,
   `fs1`); all vector legality checks and execution happen in MEM once the
-  instruction is oldest. Nothing younger ever depends on vector state, so
+  instruction is oldest. Two fast paths take over what they can do exactly:
+  unit-stride loads/stores stream a doubleword per access through MEM's
+  VB2/VB3 stages (`V_BURST`), and common integer ops and multiplies below
+  e64 go a doubleword of elements per cycle through `rtl/vsimd.sv`
+  (`V_SW`); see AGENTS.md. Nothing younger ever depends on vector state, so
   `vset*` needs no pipeline flush. Running elements strictly in order also
   satisfies every spec-allowed destination/source overlap (widening over a
   source's top, narrowing over its bottom, mask results over anything) by
@@ -640,20 +644,17 @@ for `vbench`):
 | System model, 40-cycle memory | 1.89 | 0.703 |
 | Nexys A7-100T at 48 MHz (91.1 CoreMark, 36.4 DMIPS) | **1.90** | **0.759** |
 
-On `bench/vec/vbench.c` (`VLEN = 128`, LMUL 8), `rtl/vpu.sv` retires 30–100×
-fewer instructions than scalar code, while running slower in cycles (0.09×–
-0.64× on the board across `memcpy`, `strlen`, `strcmp`, `saxpy_i32`,
-`dot_i32`, and `addsat_u8`) because each element issues a full scalar
-`M_XL → M_CHK → M_REQ → M_WAIT` memory transaction (~9 cycles/byte for `e8`
-vs. scalar 8 bytes/cycle). Arithmetic-heavy kernels (`dot_i32`, `addsat_u8`)
-come closest to scalar.
+On `bench/vec/vbench.c` (`VLEN = 128`, LMUL 8) at 4 KiB on the board, vector
+code runs 0.80× (`memcpy`), 1.49× (`strlen`), 7.07× (`strcmp`), 2.16×
+(`saxpy_i32`), 2.08× (`dot_i32`) and 9.71× (`addsat_u8`) the speed of scalar,
+up from 0.05×–0.57× when every element went through MEM's full
+`M_XL → M_CHK → M_REQ → M_WAIT` sequence.
 
 ### Open trade-offs and future work
 
-- **Vector throughput**: Processing element groups (e.g., a 64-bit word of
-  `e8`/`e16`/`e32` elements per cycle) and coalescing contiguous unit-stride
-  vector loads/stores to cache doublewords would turn RVV's instruction-count
-  reduction into wall-clock speedups, at the cost of LUT budget on the A100T.
+- **Vector throughput**: Shifts, fixed-point, widening adds, FP and
+  reductions are still element-serial, as are strided, indexed and segment
+  accesses; the board has about 4.8k LUTs left for more of them.
 - **Cache write-back / write-combining**: `rtl/mem/cache.sv` already hides
   most DDR2 latency via split 2-way I$/D$, 512 B L0 LUTRAMs, posted write
   pipelining, and critical-word-first early restart; further gains on

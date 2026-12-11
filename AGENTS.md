@@ -1047,9 +1047,45 @@ because the testbench moves time only between steps;
 The registers are
 `rtl/vregfile.sv`: 64 doublewords of LUT RAM with three read ports (vs2's
 side, vs1's, vd's), written a masked doubleword at a time, with v0 also in
-flops for the mask. Its stores are reported on `rvfi_vst_*`, an element at
-a time, ahead of the step's RVFI record (see `rtl/core.sv`'s contract);
-`dbg_v_*` reads the registers.
+flops for the mask. Its stores are reported on `rvfi_vst_*`, ahead of the
+step's RVFI record (see `rtl/core.sv`'s contract), an element at a time or
+a burst's doubleword at a time; the testbench splits a unit-stride store's
+report into elements of the encoding's width, which is how Spike logs
+them. `dbg_v_*` reads the registers.
+
+Two fast paths sit beside the element-serial one. Neither changes what
+an instruction does; each takes over the instructions it can do exactly
+and leaves the rest serial.
+
+- Bursts (`V_BURST`): unit-stride loads and stores of one field
+  (vle/vse, fault-only-first, masked loads but not masked stores, whole
+  registers, vlm/vsm) move a doubleword of the register group per access,
+  bytes [vstart, end) of each, offered to MEM one a cycle. MEM takes each
+  into a stage of its own (VB2), PMP checks it there, and one on the page
+  the burst last translated goes on to VB3 and the bus, with no NEW, XL or
+  CHK: about a doubleword a cycle on a hit. Anything else in VB2 (a new
+  page, a PMP refusal) waits for VB3 and the bus to drain and goes the slow
+  way, which translates its page for the doublewords after it. A
+  doubleword that crosses a page, faults in any way, is not in RAM or errs
+  goes back to the vector unit (`mretry`), which runs its elements one at
+  a time, so the faulting element, vstart and fault-only-first's cut are
+  exactly the serial path's; then the burst goes on. A masked load reads
+  inactive elements' bytes too, which is harmless because a burst only
+  reads RAM. Speculative loads from A1/A2 wait while a vector step is in
+  MEM. `tests/rtl/vburst.S` covers the shapes that leave the fast path.
+- The word path (`V_SW`, `rtl/vsimd.sv`): add, subtract, reverse
+  subtract, min/max, the logicals, merge and vmv.v, the integer compares
+  into a mask, the saturating adds and subtracts, the mask logicals,
+  vcpop/vfirst, and the multiplies below e64 (vmul, vmulh*, vmacc, vnmsac,
+  vmadd, vnmsub, and the widening vwmul*/vwmacc*) run a doubleword of
+  elements a cycle through a fixed four-stage pipeline. Adds and compares
+  are SWAR (one 64-bit carry chain, lanes kept apart at their top bits);
+  multiplies use eight 17x17 DSP products (eight e8 lanes, four e16, or two
+  e32 from four 16-bit partial products each). Results are written in the
+  order the doublewords were read, and element order's overlap argument
+  holds a doubleword at a time. Everything else (FP, reductions, slides,
+  gathers, shifts, fixed-point rounding, widening adds, e64 multiplies)
+  stays element-serial.
 
 How the pipeline keeps lockstep, which is what to preserve when changing it:
 
@@ -1876,28 +1912,28 @@ console log. It is also `/vbench` in `linux/build.sh`'s initramfs (`run
 /vbench`, or `run /vbench 4096` for one size), which reads rdcycle and
 rdinstret, or rdtime scaled to 48 MHz where user space may not read cycles.
 Speedups (scalar cycles over vector cycles; below 1, vector is slower), VLEN
-128 (the sims on 4a2c7d9, the board on aefddd1's bitstream; the audit's vector fixes between them changed legality, not timing):
+128, with the burst and word paths (see "Two fast paths" above); the
+element-serial unit before them (4a2c7d9, aefddd1) in brackets, for the
+largest size:
 
 | kernel | ideal bus 64 B / 4 KiB / 64 KiB | board, bare metal 64 B / 4 KiB / 64 KiB |
 |---|---|---|
-| memcpy | 0.07 / 0.02 / 0.02 | 0.09 / 0.05 / 0.09 |
-| strlen | 0.07 / 0.08 / 0.07 | 0.08 / 0.09 / 0.11 |
-| strcmp | 0.18 / 0.36 / 0.36 | 0.21 / 0.43 / 0.45 |
-| saxpy_i32 | 0.40 / 0.38 / 0.38 | 0.45 / 0.44 / 0.53 |
-| dot_i32 | 0.39 / 0.47 / 0.47 | 0.45 / 0.57 / 0.64 |
-| addsat_u8 | 0.50 / 0.50 / 0.50 | 0.57 / 0.57 / 0.59 |
+| memcpy | 1.25 / 0.84 / 0.82 (0.02) | 1.14 / 0.80 / 1.14 (0.09) |
+| strlen | 1.40 / 1.83 / 1.82 (0.07) | 1.25 / 1.49 / 1.28 (0.11) |
+| strcmp | 3.77 / 8.59 / 8.62 (0.36) | 3.51 / 7.07 / 5.15 (0.45) |
+| saxpy_i32 | 2.10 / 3.28 / 3.28 (0.38) | 1.79 / 2.16 / 1.89 (0.53) |
+| dot_i32 | 1.11 / 2.35 / 2.40 (0.47) | 1.12 / 2.08 / 1.77 (0.64) |
+| addsat_u8 | 9.06 / 15.1 / 15.2 (0.50) | 7.95 / 9.71 / 6.89 (0.59) |
 
-The vector unit is a correct V, not a fast one: it runs one element at a
-time (see "V is `rtl/vpu.sv`" above), and each element's access goes
-through MEM's whole XL, CHK, REQ, WAIT sequence, about 9 cycles a byte for
-an e8 load or store against the scalar core's 8 bytes a cycle or so. It
-retires 30 to 100 times fewer instructions, and that is all it wins: the
-kernels that do the most arithmetic per byte (saturating add, dot product)
-come closest to scalar. The system model at 20-cycle memory gives the
-board's scalar cycle counts exactly and its vector counts within a few
-percent (the board's bare-metal run is the table's right column). Element
-groups (a doubleword of e8 elements a cycle, say) would be where a faster
-unit starts.
+Vector loads and stores now move about a doubleword a cycle on a cache
+hit, as the scalar core's do, so memcpy is even with scalar, and the
+arithmetic kernels win by a doubleword of elements a cycle on top. At 64
+KiB the board's runs are bound by DRAM misses for both. The board design
+with both paths is 58.6k of 63.4k LUTs (the vector unit 16.4k, the word
+path about 2.5k of that, and 8 DSPs) and meets 48 MHz with WNS +0.064 ns.
+Before the VB2 queue, the burst's take signal waited on PMP's verdict
+(MEM's state, the CHK mux, PMP, back into the vector unit's enables),
+which was the critical path.
 
 The board numbers under Linux were blocked by a hang: `/vbench`
 stopped the whole board in its vector strlen. The cause was the core's

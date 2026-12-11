@@ -642,7 +642,22 @@ Commit Testbench::commitFromRvfi() {
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_rdata, false});
     if (top->rvfi_mem_store)
         c.mem.push_back({top->rvfi_mem_addr, top->rvfi_mem_size, top->rvfi_mem_wdata, true});
-    c.mem.insert(c.mem.end(), vstores.begin(), vstores.end());
+    // A unit-stride vector store writes a doubleword's worth of elements in
+    // one access (a burst, rtl/vpu.sv); the reference logs each element,
+    // at the encoding's width, so split it into those.
+    const unsigned vwidth = (insn >> 12) & 7;     // 0, 5, 6, 7: e8 to e64; the rest are FP stores
+    const bool vUnit = (insn & 0x7f) == 0x27 && ((insn >> 26) & 3) == 0 && (vwidth == 0 || vwidth >= 5);
+    const u64 veew = u64{1} << (vwidth & 3);
+    // (A burst's data past its length is whatever the register held.)
+    const auto bytes = [](u64 v, u64 n) { return n >= 8 ? v : v & ((u64{1} << (8 * n)) - 1); };
+    for (const MemAccess &a : vstores) {
+        if (!vUnit || a.len <= veew) {
+            c.mem.push_back({a.vaddr, a.len, bytes(a.data, a.len), true});
+            continue;
+        }
+        for (u64 k = 0; k < a.len; k += veew)
+            c.mem.push_back({a.vaddr + k, veew, bytes(a.data >> (8 * k), veew), true});
+    }
     vstores.clear();
     storePaddr = top->rvfi_mem_store ? top->rvfi_mem_paddr : 0;
     c.irq = top->rvfi_irq & COMMIT_IRQ_MASK;

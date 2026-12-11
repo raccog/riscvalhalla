@@ -297,7 +297,6 @@ Verilator and the Nexys A7:
 
 On the Nexys A7 at 48 MHz (GCC 16 `-O2 -march=rv64gc`), the core scores
 **1.90 CoreMark/MHz** (91.1 CoreMark) and **0.759 DMIPS/MHz** (36.4 DMIPS).
-Because `rtl/vpu.sv` executes one element at a time to fit the Artix-7 A100T
-alongside LiteDRAM and the caches, `vbench` retires 30–100× fewer instructions
-than scalar code while trading off raw cycle throughput (see
-[rtl/DESIGN.md](rtl/DESIGN.md)).
+With `rtl/vpu.sv`'s doubleword bursts and SIMD word path, `vbench`'s vector
+kernels run 0.8× (`memcpy`) to 9.7× (`addsat_u8`) the speed of scalar code on
+the board at 4 KiB (see [rtl/DESIGN.md](rtl/DESIGN.md)).
