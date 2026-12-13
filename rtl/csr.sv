@@ -173,19 +173,16 @@ module csr
     output logic        irq_take,
     output logic [4:0]  irq_code,
 
-    // PMP checks (rtl/pmp.sv): a fetch at the current privilege, and a load,
-    // store or page-table read at the privilege the core gives.
-    input  logic [63:0] i_addr,
-    output logic        i_ok,
-    input  logic [51:0] ip_page,
-    output logic        ip_ok,
-    output logic        ip_part,
-    input  logic [63:0] d_addr,
-    input  logic [3:0]  d_size,
-    input  logic        d_store,
-    input  logic        d_exec,
-    input  logic [1:0]  d_check_priv,
-    output logic        d_ok,
+    // Shared PMP check (rtl/pmp.sv): fetch (whole-page or word), load, store
+    // or page-table read at the privilege the core gives.
+    input  logic [63:0] pmp_addr,
+    input  logic [3:0]  pmp_size,
+    input  logic        pmp_store,
+    input  logic        pmp_exec,
+    input  logic        pmp_page,
+    input  logic [1:0]  pmp_priv,
+    output logic        pmp_ok,
+    output logic        pmp_part,
 
     input  logic [11:0] dbg_addr,
     output logic [63:0] dbg_data,
@@ -307,9 +304,9 @@ module csr
         .addr, .rdata(pmp_rdata), .exists(pmp_exists), .x_addr, .x_exists(pmp_x_exists),
         .we, .wdata, .wresult(pmp_wresult),
         .dbg_addr, .dbg_data(pmp_dbg_data), .dbg_exists(pmp_dbg_exists),
-        .i_addr, .i_priv(priv), .i_ok, .ip_page, .ip_ok, .ip_part,
-        .d_addr, .d_size, .d_store, .d_exec, .d_priv(d_check_priv),
-        .d_ok
+        .chk_addr(pmp_addr), .chk_size(pmp_size), .chk_store(pmp_store),
+        .chk_exec(pmp_exec), .chk_page(pmp_page), .chk_priv(pmp_priv),
+        .chk_ok(pmp_ok), .chk_part(pmp_part)
     );
 
     localparam logic [63:0] MISA = (64'd2 << 62)   // MXL = 64

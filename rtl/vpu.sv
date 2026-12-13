@@ -221,11 +221,16 @@ module vpu
         return 1'b1;
     endfunction
     // sail's valid_disjoint_reg_groups (the destination as `fields` groups).
+    // gregs(e) is always a power of two (1, 2, 4, 8), so multiplying by it
+    // is a 2-bit shift rather than a multiplier.
+    function automatic logic [1:0] gshift(logic signed [3:0] e);
+        return e > 0 ? e[1:0] : 2'd0;
+    endfunction
     function automatic logic disjoint(logic [4:0] rs, logic [4:0] rd, logic signed [3:0] ers,
                                       logic signed [3:0] erd, logic [3:0] fields);
         logic [6:0] s1, d1;
         s1 = {2'b0, rs} + {3'b0, gregs(ers)};
-        d1 = {2'b0, rd} + 7'({3'b0, gregs(erd)} * {3'b0, fields});
+        d1 = {2'b0, rd} + ({3'b0, fields} << gshift(erd));
         if (!aligned(rs, ers) || !aligned(rd, erd)) return 1'b0;
         return s1 <= {2'b0, rd} || d1 <= {2'b0, rs};
     endfunction
@@ -249,7 +254,7 @@ module vpu
     // A segment of `fields` groups must fit in eight registers and end by v31.
     function automatic logic segment_ok(logic [4:0] r, logic [3:0] fields, logic signed [3:0] e);
         logic [7:0] n;
-        n = 8'({4'b0, fields} * {4'b0, gregs(e)});
+        n = {4'b0, fields} << gshift(e);
         if (e > 0 && n > 8'd8) return 1'b0;
         return {3'b0, r} + n <= 8'd32;
     endfunction
@@ -409,13 +414,16 @@ module vpu
     endfunction
 
     // vfrsqrt7 and vfrec7 of a single (d = 0) or double: {flags, result}.
-    // A subnormal is normalized first: its exponent becomes -(leading
-    // zeros of the significand), the significand loses its leading one.
+    // Keeps its own local 52-bit subnormal normalizer (only the top 7 bits
+    // of the normalized significand index the table), off the shared VPU
+    // clz/shifter path.
     function automatic logic [68:0] estimate(logic recip, logic d, logic [2:0] rm, logic [63:0] v);
         logic        s, e_max, e_zero, s_max, snan, qnan, zero, inf;
         logic [10:0] e;
-        logic [51:0] f, fn;
-        logic [6:0]  lz;
+        logic [51:0] f;
+        logic [58:0] f_ext;
+        logic [6:0]  lz, fn7;
+        logic [5:0]  fidx;
         logic signed [12:0] en, oe;
         logic [6:0]  t;
         logic [51:0] os;
@@ -433,12 +441,14 @@ module vpu
         zero   = e_zero && s_max;
         cnan   = d ? 64'h7FF8_0000_0000_0000 : 64'h7FC0_0000;
         lz     = clz64({f, 12'b0});
+        f_ext  = {f, 7'b0};
+        fidx   = lz > 7'd51 ? 6'd0 : 6'(7'd51 - lz);
         if (e_zero) begin
-            en = -$signed({6'b0, lz});
-            fn = f << (lz + 7'd1);
+            en  = -$signed({6'b0, lz});
+            fn7 = f_ext[fidx +: 7];
         end else begin
-            en = $signed({2'b0, e});
-            fn = f;
+            en  = $signed({2'b0, e});
+            fn7 = f[51:45];
         end
         fl = '0;
         r  = '0;
@@ -454,7 +464,7 @@ module vpu
             end else if (inf) begin
                 r = '0;
             end else begin
-                t  = rsqrt7_tab({en[0], fn[51:46]});
+                t  = rsqrt7_tab({en[0], fn7[6:1]});
                 // (3 * bias - 1 - e) / 2, never negative
                 oe = ((d ? 13'sd3068 : 13'sd380) - en) >>> 1;
                 r  = d ? {1'b0, oe[10:0], t, 45'b0} : {32'b0, 1'b0, oe[7:0], t, 16'b0};
@@ -478,7 +488,7 @@ module vpu
                 else
                     r = d ? {s, 11'h7FF, 52'b0} : {32'b0, s, 8'hFF, 23'b0};
             end else begin
-                t  = recip7_tab(fn[51:45]);
+                t  = recip7_tab(fn7);
                 // 2 * bias - 1 - e, as the exponent field wraps
                 oe = (d ? 13'sd2045 : 13'sd253) - en;
                 os = {t, 45'b0};
@@ -732,7 +742,7 @@ module vpu
             d_vbad = nx[63:8] != '0 || nx[2:0] == 3'b100 || nx[5] || $signed({2'b0, nsb}) > nlm + 4'sd3
                   || (keep && (vill_q || lm - $signed({2'b0, sewb}) != nlm - $signed({2'b0, nsb})));
             d_vtype = d_vbad ? 8'd0 : nx[7:0];
-            d_vl    = d_vbad ? 8'd0 : avl < {56'b0, nvlmax} ? avl[7:0] : nvlmax;
+            d_vl    = d_vbad ? 8'd0 : (avl[63:8] == 56'd0 && avl[7:0] < nvlmax) ? avl[7:0] : nvlmax;
         end else if (vill_q) begin
             d_ill = 1'b1;
         end else if (opf) begin
@@ -1130,11 +1140,18 @@ module vpu
         .v0, .dbg_addr, .dbg_data
     );
 
+    // Declared ahead of first use (Vivado warns on forward references).
+    logic [4:0]  wd;            // burst: next doubleword to offer
+    logic [4:0]  sd;            // word path: doubleword to read next
+    logic [4:0]  sw_src;        // word path: source doubleword index
+    logic [63:0] w4_cnt;        // word path: masked bits for vcpop.m / vfirst.m
+
     // What A reads for element i: element i of vs2, a slide's or gather's
     // other element, an index (indexed accesses), or a mask bit.
     logic [7:0]  a_idx;
     logic        a_oob;         // the element read is past the end: the result is 0
     wire  [63:0] off = cfg.scalar;
+    wire         off_ge_vlmax = off[63:8] != 56'd0 || off[7:0] >= vlmax;
     always_comb begin
         a_idx = i;
         a_oob = 1'b0;
@@ -1142,13 +1159,13 @@ module vpu
             AM_UP:     a_idx = i - off[7:0];
             AM_DOWN: begin
                 a_idx = i + off[7:0];
-                a_oob = off >= {56'b0, vlmax} || {1'b0, i} + {1'b0, off[7:0]} >= {1'b0, vlmax};
+                a_oob = off_ge_vlmax || {1'b0, i} + {1'b0, off[7:0]} >= {1'b0, vlmax};
             end
             AM_UP1:    a_idx = i - 8'd1;
             AM_DOWN1:  a_idx = i + 8'd1;
             AM_GATHER: begin
                 a_idx = cfg.bvec ? gidx : off[7:0];
-                a_oob = cfg.bvec ? g_oob : off >= {56'b0, vlmax};
+                a_oob = cfg.bvec ? g_oob : off_ge_vlmax;
             end
             default: ;
         endcase
@@ -1176,11 +1193,12 @@ module vpu
     wire        rb_bit = rb_data[lmb[5:0]];
 
     // ------------------------------------------------------------------
-    // An element's result, computed here
+    // Shared element datapath: one clz64, one cpop64, one 130-bit barrel
+    // right-shifter, and one 66-bit add/sub unit shared across V_EX,
+    // V_UNIT, V_SW (vcpop/vfirst), and FP estimates. Common integer ops
+    // (add/sub/min/max/logic/merge/cmp/sat/mask-logic/cnt/wmul/wmacc) run
+    // unconditionally on V_SW (rtl/vsimd.sv) and are omitted from V_EX.
     // ------------------------------------------------------------------
-    // From the operands a (vs2's, zero-extended), b (vs1's, or the scalar
-    // at SEW), dv (vd's) and c0 (v0's bit): the result (at the write's
-    // width), or a mask bit, and whether it saturated.
     logic [63:0] ew_res;
     logic        ew_bit, ew_sat, ew_wr;
     // The rounding fixed-point ops (vssrl, vssra, the narrowing shifts and
@@ -1192,52 +1210,162 @@ module vpu
     wire fx_op = cfg.kind == VK_EW && cfg.am == AM_I && !opf
               && (opm ? f6[5:2] == 4'b0010
                       : f6 == 6'b101010 || f6 == 6'b101011 || f6[5:2] == 4'b1011);
-    always_comb begin
-        logic [63:0] sa, sb, umax, smax, smin, r64, ua2, sa2;
-        logic [64:0] s65, hi;
-        logic        over, under;
-        logic [65:0] s66, kept, rs;
-        logic [5:0]  sh;
-        logic [6:0]  sh2;
-        logic        lt, ltu, half, rest;
-        logic [1:0]  wb;
 
-        sa   = sa_q;
-        sb   = sb_q;
-        umax = emask(sewb);
-        smax = umax >> 1;
-        smin = ~smax;
-        // The bits above a signed SEW-bit range. Whether a sum in hand
-        // fits is whether those bits all match its sign: a test of bits,
-        // not a second carry chain after the one that made the sum.
-        hi   = {1'b1, smin};
-        sh   = b[5:0] & (sewbits[5:0] - 6'd1);
-        lt   = $signed(sa) < $signed(sb);
-        ltu  = a < (b & umax);
-        wb   = sewb + 2'd1;
-        ua2  = a & emask(wb);
-        sa2  = sa2_q;
-        sh2  = {1'b0, b[5:0]} & ({sewbits[5:0], 1'b0} - 7'd1);
-        ew_res = '0;
-        ew_bit = 1'b0;
-        ew_sat = 1'b0;
-        ew_wr  = 1'b1;
-        s65 = '0;
-        s66 = '0;
-        kept = '0;
-        rs   = '0;
-        r64  = '0;
-        half = 1'b0;
-        rest = 1'b0;
-        over  = 1'b0;
-        under = 1'b0;
+    wire s64 = sewb == 2'd3;
+    wire [63:0] umax = emask(sewb);
+    wire [63:0] smax = umax >> 1;
+    wire [63:0] smin = ~smax;
+    // The bits above a signed SEW-bit range. Whether a sum in hand
+    // fits is whether those bits all match its sign: a test of bits,
+    // not a second carry chain after the one that made the sum.
+    wire [64:0] hi_s = {1'b1, smin};
+    wire [5:0]  sh   = b[5:0] & (sewbits[5:0] - 6'd1);
+    wire [1:0]  wb_w = sewb + 2'd1;
+    wire [63:0] ua2  = a & emask(wb_w);
+    wire [5:0]  sh2  = b[5:0] & ({sewbits[4:0], 1'b0} - 6'd1);
+    wire [63:0] rev_a = rev64(a);
+
+    // Single shared clz64 and cpop64 trees (V_SW vfirst/vcpop, V_EX vclz/vctz/vcpop).
+    logic [63:0] sh_clz_in;
+    always_comb begin
+        if (st == V_SW)                              sh_clz_in = rev64(w4_cnt);
+        else if (opm && f6 == 6'b010010 && rs1[0])   sh_clz_in = rev_a;       // vctz
+        else                                         sh_clz_in = a;           // vclz
+    end
+    wire [6:0] clz_out  = clz64(sh_clz_in);
+    wire [6:0] cpop_out = cpop64(st == V_SW ? w4_cnt : a);
+
+    // Single shared 130-bit right-shifter (6-bit amount): handles vror/vrol,
+    // vsll/vwsll/vsrl/vsra, vssrl/vssra/vnsrl/vnsra/vnclip*, vrev8/vbrev.
+    // Left shifts bit-reverse in/out.
+    logic [65:0] sh_hi;
+    logic [63:0] sh_lo;
+    logic [5:0]  sh_amt;
+    logic        sh_arith;
+    always_comb begin
+        logic [63:0] r64;
+        r64      = rep(a, sewb);
+        sh_hi    = {2'b0, a};
+        sh_lo    = 64'd0;
+        sh_amt   = sh;
+        sh_arith = 1'b0;
+        if (!opm) begin
+            case (f6)
+                6'b010100, 6'b010101: begin
+                    // vror, and vrol (f6[0] && !vi)
+                    sh_hi = {2'b0, (f6[0] && !vi) ? rev64(r64) : r64};
+                    sh_lo = (f6[0] && !vi) ? rev64(r64) : r64;
+                end
+                6'b100101: begin                    // vsll
+                    sh_hi = {2'b0, rev_a};
+                end
+                6'b110101: begin                    // vwsll
+                    sh_hi  = {2'b0, rev_a};
+                    sh_amt = sh2;
+                end
+                6'b101001: begin                    // vsra
+                    sh_hi    = {{2{sa_q[63]}}, sa_q};
+                    sh_arith = 1'b1;
+                end
+                6'b101010, 6'b101011: begin         // vssrl, vssra
+                    sh_hi    = f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a};
+                    sh_arith = f6[0];
+                end
+                6'b101100, 6'b101101, 6'b101110, 6'b101111: begin
+                    // vnsrl, vnsra, vnclipu, vnclip
+                    sh_hi    = f6[0] ? {{2{sa2_q[63]}}, sa2_q} : {2'b0, ua2};
+                    sh_amt   = sh2;
+                    sh_arith = f6[0];
+                end
+                default: ;                          // vsrl
+            endcase
+        end else begin
+            // vrev8, vbrev
+            sh_hi  = {2'b0, rs1[1] ? rev_a : bswap(a)};
+            sh_amt = 6'(7'd64 - sewbits);
+        end
+    end
+    wire [129:0] sh_raw    = {sh_hi, sh_lo};
+    wire [129:0] sh_out    = sh_arith ? $unsigned($signed(sh_raw) >>> sh_amt) : (sh_raw >> sh_amt);
+    wire [63:0]  sh_rev_hi = rev64(sh_out[127:64]);
+    wire [63:0]  sh_rev_lo = rev64(sh_out[63:0]);
+
+    // Single shared 66-bit add/sub unit for V_EX: as_y = as_a +/- as_b +/- as_cin.
+    // Serves vadc/vsbc/vmadc/vmsbc, vaadd*/vasub*, vwadd*/vwsub*, fixed-point
+    // rounding (fx_s2), and integer reductions (VK_RED). Kept separate from
+    // V_UNIT's muldiv result so md_result does not create a false path into ew_res.
+    logic [65:0] as_a, as_b;
+    logic        as_sub, as_cin;
+    always_comb begin
+        logic [63:0] sacc;
+        sacc   = sx(acc, sewb);
+        as_a   = {2'b0, a};
+        as_b   = {2'b0, b};
+        as_sub = 1'b0;
+        as_cin = 1'b0;
+        if (cfg.kind == VK_RED) begin
+            if (!opm) begin
+                // vwredsum(u)
+                as_a = {2'b0, acc};
+                as_b = f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a};
+            end else if (f6[2]) begin
+                // vredminu, vredmin, vredmaxu, vredmax: as_y[65] means pick a
+                as_a   = f6[1] ? (f6[0] ? {{2{sacc[63]}}, sacc} : {2'b0, acc & umax})
+                               : (f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a});
+                as_b   = f6[1] ? (f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a})
+                               : (f6[0] ? {{2{sacc[63]}}, sacc} : {2'b0, acc & umax});
+                as_sub = 1'b1;
+            end else begin
+                // vredsum
+                as_a = {2'b0, acc};
+                as_b = {2'b0, a};
+            end
+        end else if (fx_op && fx_s2) begin
+            // Second cycle of rounding fixed-point ops
+            as_a   = kq;
+            as_b   = 66'd0;
+            as_cin = (!opm && f6[5:2] == 4'b1011 && !f6[1])
+                   ? 1'b0
+                   : rnd_inc(vxrm_q, kq[0], hq, rq);
+        end else if (!opm) begin
+            // vadc, vsbc, vmadc, vmsbc
+            as_a   = {2'b0, a};
+            as_b   = {2'b0, b & umax};
+            as_sub = f6[1];
+            as_cin = f6[0] ? (mk && c0) : c0;
+        end else if (f6[5:2] == 4'b0010) begin
+            // vaaddu, vaadd, vasubu, vasub
+            as_a   = f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a};
+            as_b   = f6[0] ? {{2{sb_q[63]}}, sb_q} : {2'b0, b & umax};
+            as_sub = f6[1];
+        end else begin
+            // vwadd*, vwsub* (f6[5:3] == 3'b110)
+            as_a   = f6[2] ? (f6[0] ? {{2{sa2_q[63]}}, sa2_q} : {2'b0, ua2})
+                           : (f6[0] ? {{2{sa_q[63]}}, sa_q} : {2'b0, a});
+            as_b   = f6[0] ? {{2{sb_q[63]}}, sb_q} : {2'b0, b};
+            as_sub = f6[1];
+        end
+    end
+    wire [65:0] as_y = as_a + (as_sub ? ~as_b : as_b) + {65'b0, as_sub ? !as_cin : as_cin};
+
+    always_comb begin
+        logic over, under;
+        ew_res  = '0;
+        ew_bit  = 1'b0;
+        ew_sat  = 1'b0;
+        ew_wr   = 1'b1;
+        fx_kept = sh_out[129:64];
+        fx_half = sh_out[63];
+        fx_rest = sh_out[62:0] != '0;
+        over    = 1'b0;
+        under   = 1'b0;
 
         if (cfg.am != AM_I) begin
             // Slides and gathers: an element of vs2, or 0 past the end.
             // vslideup leaves the elements below its offset alone, and
             // vslide1up/down bring the scalar in at their ends.
             ew_res = a_oob ? '0 : a;
-            if (cfg.am == AM_UP && {56'b0, i} < off) ew_wr = 1'b0;
+            if (cfg.am == AM_UP && (off[63:8] != 56'd0 || i < off[7:0])) ew_wr = 1'b0;
             if (cfg.am == AM_UP1 && i == 8'd0) ew_res = b;
             if (cfg.am == AM_DOWN1 && i + 8'd1 == vl_q) ew_res = b;
         end else if (opf) begin
@@ -1246,87 +1374,31 @@ module vpu
             ew_res = mk && !c0 ? a : b;
         end else if (!opm) begin
             case (f6)
-                6'b000000: ew_res = a + b;
-                6'b000010: ew_res = a - b;
-                6'b000011: ew_res = b - a;
                 6'b000001: ew_res = a & ~b;
-                6'b000100: ew_res = ltu ? a : b;             // vminu
-                6'b000101: ew_res = lt ? a : b;              // vmin
-                6'b000110: ew_res = ltu ? b : a;             // vmaxu
-                6'b000111: ew_res = lt ? b : a;              // vmax
-                6'b001001: ew_res = a & b;
-                6'b001010: ew_res = a | b;
-                6'b001011: ew_res = a ^ b;
-                6'b010100, 6'b010101: begin
-                    // vror, and vrol but for .vi (Zvkb)
-                    r64 = rep(a, sewb);
-                    ew_res = f6[0] && !vi ? (r64 << sh) | (r64 >> (7'd64 - {1'b0, sh}))
-                                          : (r64 >> sh) | (r64 << (7'd64 - {1'b0, sh}));
-                    if (sh == '0) ew_res = a;
-                end
-                6'b110101: ew_res = a << sh2;                // vwsll
-                6'b010000: ew_res = a + b + {63'b0, c0};     // vadc
-                6'b010010: ew_res = a - b - {63'b0, c0};     // vsbc
-                6'b010001: begin                             // vmadc
-                    s65 = {1'b0, a} + {1'b0, b & umax} + {64'b0, mk && c0};
-                    ew_bit = s65[sewbits];
-                end
-                6'b010011:                                   // vmsbc
-                    ew_bit = {1'b0, a} < {1'b0, b & umax} + {64'b0, mk && c0};
-                6'b010111: ew_res = mk && !c0 ? a : b;       // vmerge, vmv.v.*
-                6'b011000: ew_bit = a == (b & umax);
-                6'b011001: ew_bit = a != (b & umax);
-                6'b011010: ew_bit = ltu;
-                6'b011011: ew_bit = lt;
-                6'b011100: ew_bit = ltu || a == (b & umax);
-                6'b011101: ew_bit = lt || a == (b & umax);
-                6'b011110: ew_bit = !ltu && a != (b & umax);
-                6'b011111: ew_bit = !lt && a != (b & umax);
-                6'b100000: begin                             // vsaddu
-                    s65 = {1'b0, a} + {1'b0, b & umax};
-                    ew_sat = (s65 & ~{1'b0, umax}) != '0;
-                    ew_res = ew_sat ? umax : s65[63:0];
-                end
-                6'b100010: begin                             // vssubu
-                    ew_sat = ltu;
-                    ew_res = ltu ? '0 : a - b;
-                end
-                6'b100001, 6'b100011: begin                  // vsadd, vssub
-                    s66 = f6[1] ? {{2{sa[63]}}, sa} - {{2{sb[63]}}, sb} : {{2{sa[63]}}, sa} + {{2{sb[63]}}, sb};
-                    over  = !s66[65] && (s66[64:0] & hi) != '0;
-                    under = s66[65] && (~s66[64:0] & hi) != '0;
-                    ew_sat = over || under;
-                    ew_res = over ? smax : under ? smin : s66[63:0];
-                end
-                6'b100101: ew_res = a << sh;                 // vsll
+                6'b010100, 6'b010101:                        // vror, vrol (Zvkb)
+                    ew_res = (f6[0] && !vi) ? sh_rev_lo : sh_out[63:0];
+                6'b110101, 6'b100101:                        // vwsll, vsll
+                    ew_res = sh_rev_hi;
+                6'b010000, 6'b010010:                        // vadc, vsbc
+                    ew_res = as_y[63:0];
+                6'b010001: ew_bit = as_y[sewbits];           // vmadc
+                6'b010011: ew_bit = as_y[65];                // vmsbc
                 6'b100111: ew_res = a;                       // vmv<nr>r
-                6'b101000: ew_res = a >> sh;                 // vsrl
-                6'b101001: ew_res = $unsigned($signed(sa) >>> sh);
-                6'b101010, 6'b101011: begin                  // vssrl, vssra
-                    s66  = f6[0] ? {{2{sa[63]}}, sa} : {2'b0, a};
-                    kept = $signed(s66) >>> sh;
-                    half = sh != '0 && s66[{1'b0, sh} - 7'd1];
-                    rest = sh > 6'd1 && (s66[63:0] & ~({64{1'b1}} << (sh - 6'd1))) != '0;
-                    rs   = kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)};
-                    ew_res = rs[63:0];
-                end
+                6'b101000, 6'b101001:                        // vsrl, vsra
+                    ew_res = sh_out[127:64];
+                6'b101010, 6'b101011:                        // vssrl, vssra
+                    ew_res = as_y[63:0];
                 6'b101100, 6'b101101, 6'b101110, 6'b101111: begin
-                    // vnsrl vnsra vnclipu vnclip: vs2 at 2*SEW, a shift of
-                    // log2(2*SEW) bits.
-                    s66  = f6[0] ? {{2{sa2[63]}}, sa2} : {2'b0, ua2};
-                    kept = $signed(s66) >>> sh2;
-                    half = sh2 != '0 && s66[sh2 - 7'd1];
-                    rest = sh2 > 7'd1 && (s66[63:0] & ~({64{1'b1}} << (sh2 - 7'd1))) != '0;
-                    rs   = f6[1] ? kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)} : kq;
-                    ew_res = rs[63:0];
+                    // vnsrl, vnsra, vnclipu, vnclip
+                    ew_res = as_y[63:0];
                     if (f6[1]) begin
                         if (f6[0]) begin
-                            over  = !rs[65] && (rs[64:0] & hi) != '0;
-                            under = rs[65] && (~rs[64:0] & hi) != '0;
+                            over   = !as_y[65] && (as_y[64:0] & hi_s) != '0;
+                            under  =  as_y[65] && (~as_y[64:0] & hi_s) != '0;
                             ew_sat = over || under;
                             if (over)  ew_res = smax;
                             if (under) ew_res = smin;
-                        end else if ((rs & ~{2'b0, umax}) != '0) begin
+                        end else if ((as_y & ~{2'b0, umax}) != '0) begin
                             ew_sat = 1'b1;
                             ew_res = umax;
                         end
@@ -1337,24 +1409,21 @@ module vpu
         end else begin
             case (f6)
                 6'b001000, 6'b001001, 6'b001010, 6'b001011: begin
-                    // vaaddu vaadd vasubu vasub: with one more bit, halved
+                    // vaaddu, vaadd, vasubu, vasub: with one more bit, halved
                     // under vxrm.
-                    s66 = f6[0] ? (f6[1] ? {{2{sa[63]}}, sa} - {{2{sb[63]}}, sb} : {{2{sa[63]}}, sa} + {{2{sb[63]}}, sb})
-                                : (f6[1] ? {2'b0, a} - {2'b0, b & umax} : {2'b0, a} + {2'b0, b & umax});
-                    kept = $signed(s66) >>> 1;
-                    half = s66[0];
-                    rs   = kq + {65'b0, rnd_inc(vxrm_q, kq[0], hq, rq)};
-                    ew_res = rs[63:0];
+                    fx_kept = $signed(as_y) >>> 1;
+                    fx_half = as_y[0];
+                    fx_rest = 1'b0;
+                    ew_res  = as_y[63:0];
                 end
                 6'b010000: ew_res = b;                       // vmv.s.x
                 6'b010010:
                     case (rs1)
                         5'b01000: ew_res = brev8(a);
-                        5'b01001: ew_res = bswap(a) >> (7'd64 - sewbits);
-                        5'b01010: ew_res = rev64(a) >> (7'd64 - sewbits);
-                        5'b01100: ew_res = {57'b0, clz64(a) - (7'd64 - sewbits)};
-                        5'b01101: ew_res = {57'b0, clz64(rev64(a)) > sewbits ? sewbits : clz64(rev64(a))};
-                        5'b01110: ew_res = {57'b0, cpop64(a)};
+                        5'b01001, 5'b01010: ew_res = sh_out[127:64];
+                        5'b01100: ew_res = {57'b0, clz_out - (7'd64 - sewbits)};
+                        5'b01101: ew_res = {57'b0, clz_out > sewbits ? sewbits : clz_out};
+                        5'b01110: ew_res = {57'b0, cpop_out};
                         // vzext, vsext (rs1 bit 0)
                         default:  ew_res = rs1[0] ? sx(a, cfg.abp) : a;
                     endcase
@@ -1370,29 +1439,13 @@ module vpu
                     ew_res = a;
                     ew_wr  = mb;
                 end
-                6'b011000: ew_bit = ma && !mb;
-                6'b011001: ew_bit = ma && mb;
-                6'b011010: ew_bit = ma || mb;
-                6'b011011: ew_bit = ma != mb;
-                6'b011100: ew_bit = ma || !mb;
-                6'b011101: ew_bit = !(ma && mb);
-                6'b011110: ew_bit = !(ma || mb);
-                6'b011111: ew_bit = ma == mb;
                 // Widening add and subtract (.w: vs2 already wide).
-                6'b110000: ew_res = a + b;
-                6'b110001: ew_res = sa + sb;
-                6'b110010: ew_res = a - b;
-                6'b110011: ew_res = sa - sb;
-                6'b110100: ew_res = ua2 + b;
-                6'b110101: ew_res = sa2 + sb;
-                6'b110110: ew_res = ua2 - b;
-                6'b110111: ew_res = sa2 - sb;
+                6'b110000, 6'b110001, 6'b110010, 6'b110011,
+                6'b110100, 6'b110101, 6'b110110, 6'b110111:
+                    ew_res = as_y[63:0];
                 default: ;
             endcase
         end
-        fx_kept = kept;
-        fx_half = half;
-        fx_rest = rest;
     end
 
     // ------------------------------------------------------------------
@@ -1402,88 +1455,65 @@ module vpu
     // element's answer: below SEW 64, a product fits in 64 bits, its high
     // half above SEW; at 64, MULH* give the high half (and vsmul needs
     // both halves: MULH first, then MUL).
-    wire s64 = sewb == 2'd3;
     always_comb begin
-        logic [63:0] ua_, sa_, ub_, sb_;
-        ua_ = a;
-        sa_ = sx(a, sewb);
-        ub_ = b & emask(sewb);
-        sb_ = sx(b, sewb);
+        logic [63:0] ua_, ub_;
+        ua_   = a;
+        ub_   = b & umax;
         md_op = MD_MUL;
-        md_a  = sa_;
-        md_b  = sb_;
+        md_a  = sa_q;
+        md_b  = sb_q;
         if (!opm) begin
             // vsmul
             md_op = s64 && fstep == 2'd0 ? MD_MULH : MD_MUL;
         end else if (f6[5:2] == 4'b1000) begin
             md_op = f6[1:0] == 2'b00 ? MD_DIVU : f6[1:0] == 2'b01 ? MD_DIV : f6[1:0] == 2'b10 ? MD_REMU : MD_REM;
-            md_a  = f6[0] ? sa_ : ua_;
-            md_b  = f6[0] ? sb_ : ub_;
+            md_a  = f6[0] ? sa_q : ua_;
+            md_b  = f6[0] ? sb_q : ub_;
         end else if (f6[5:2] == 4'b1001) begin
             case (f6[1:0])
-                2'b00: begin md_op = s64 ? MD_MULHU : MD_MUL;  md_a = ua_; md_b = ub_; end
-                2'b01: begin md_op = MD_MUL; end
-                2'b10: begin md_op = s64 ? MD_MULHSU : MD_MUL; md_a = sa_; md_b = ub_; end
-                default: md_op = s64 ? MD_MULH : MD_MUL;
+                2'b00:   begin md_op = MD_MULHU;  md_a = ua_;   md_b = ub_; end
+                2'b01:   begin md_op = MD_MUL; end
+                2'b10:   begin md_op = MD_MULHSU; md_a = sa_q;  md_b = ub_; end
+                default: begin md_op = MD_MULH; end
             endcase
-        end else if (f6[5:3] == 3'b101) begin
-            // vmadd, vnmsub multiply vd; vmacc, vnmsac vs2.
+        end else begin
+            // vmadd, vnmsub multiply vd; vmacc, vnmsac vs2 (e64).
             md_a = f6[2] ? a : dv;
             md_b = b;
-        end else begin
-            // vwmul*, vwmacc*
-            case (f6)
-                6'b111000, 6'b111100: begin md_a = ua_; md_b = ub_; end
-                6'b111010:            begin md_a = sa_; md_b = ub_; end
-                6'b111110:            begin md_a = sa_; md_b = ub_; end
-                6'b111111:            begin md_a = ua_; md_b = sb_; end
-                default: ;
-            endcase
         end
     end
     // The element's result, from the product (or quotient) in hand.
+    // Uses its own 66-bit add/sub so muldiv's late result stays off V_EX's adder.
     logic [63:0] md_res;
     logic        md_sat;
     always_comb begin
         logic [127:0] p;
-        logic [65:0]  kept, rs;
-        logic         half, rest;
+        logic [65:0]  kept, md_a0, md_b0, md_sum;
+        logic         half, rest, md_sub, md_cin;
+        p = s64 ? {t0, md_result} : {{64{md_result[63]}}, md_result};
+        case (sewb)
+            2'd0: begin kept = 66'($signed(p) >>> 7);  half = p[6];  rest = p[5:0] != '0;  end
+            2'd1: begin kept = 66'($signed(p) >>> 15); half = p[14]; rest = p[13:0] != '0; end
+            2'd2: begin kept = 66'($signed(p) >>> 31); half = p[30]; rest = p[29:0] != '0; end
+            default: begin kept = 66'($signed(p) >>> 63); half = p[62]; rest = p[61:0] != '0; end
+        endcase
+        md_a0  = !opm ? kept : {2'b0, f6[2] ? dv : a};
+        md_b0  = !opm ? 66'd0 : {2'b0, md_result};
+        md_sub = opm && f6[1];
+        md_cin = !opm ? rnd_inc(vxrm_q, kept[0], half, rest) : 1'b0;
+        md_sum = md_a0 + (md_sub ? ~md_b0 : md_b0) + {65'b0, md_sub ? !md_cin : md_cin};
         md_res = md_result;
         md_sat = 1'b0;
-        p      = '0;
-        kept   = '0;
-        rs     = '0;
-        half   = 1'b0;
-        rest   = 1'b0;
         if (!opm) begin
             // vsmul: (a * b) >> (SEW - 1), rounded; only -1 * -1 saturates.
-            p = s64 ? {t0, md_result} : {{64{md_result[63]}}, md_result};
-            case (sewb)
-                2'd0: begin kept = 66'($signed(p) >>> 7);  half = p[6];  rest = p[5:0] != '0;  end
-                2'd1: begin kept = 66'($signed(p) >>> 15); half = p[14]; rest = p[13:0] != '0; end
-                2'd2: begin kept = 66'($signed(p) >>> 31); half = p[30]; rest = p[29:0] != '0; end
-                default: begin kept = 66'($signed(p) >>> 63); half = p[62]; rest = p[61:0] != '0; end
-            endcase
-            rs = kept + {65'b0, rnd_inc(vxrm_q, kept[0], half, rest)};
-            // Too big is a clear sign bit with a set bit above the range
-            // (see hi above); nothing here comes out too small.
-            if (!rs[65] && (rs[64:0] & {1'b1, ~(emask(sewb) >> 1)}) != '0) begin
+            if (!md_sum[65] && (md_sum[64:0] & hi_s) != '0) begin
                 md_sat = 1'b1;
-                md_res = emask(sewb) >> 1;
+                md_res = smax;
             end else begin
-                md_res = rs[63:0];
+                md_res = md_sum[63:0];
             end
-        end else if (f6[5:2] == 4'b1001) begin
-            md_res = s64 || f6[1:0] == 2'b01 ? md_result : md_result >> sewbits;
         end else if (f6[5:3] == 3'b101) begin
-            case (f6)
-                6'b101001: md_res = md_result + a;          // vmadd
-                6'b101011: md_res = a - md_result;          // vnmsub
-                6'b101101: md_res = md_result + dv;         // vmacc
-                default:   md_res = dv - md_result;         // vnmsac
-            endcase
-        end else if (f6[5:2] == 4'b1111) begin
-            md_res = dv + md_result;                        // vwmacc*
+            md_res = md_sum[63:0];
         end
     end
 
@@ -1678,7 +1708,6 @@ module vpu
     // taken and not answered in a ring (bf_*, oldest at bf_hd), from which
     // a load's answer is written. A retry is for the oldest; MEM drops the
     // rest it holds, none of which it has made.
-    logic [4:0]  wd;            // the next doubleword to offer
     logic [7:0]  rp_end;        // a replay ends at this element
     logic        q_v, q_same;   // the doubleword offered
     logic [4:0]  q_wd;
@@ -1743,10 +1772,9 @@ module vpu
                                          SW_MNOR, SW_MXNOR, SW_CNT};
     wire        sw_cmp  = cfg.sw inside {SW_SEQ, SW_SNE, SW_SLTU, SW_SLT, SW_SLEU, SW_SLE, SW_SGTU, SW_SGT};
     wire [1:0]  sw_db   = sw_wide ? sewb + 2'd1 : sewb;     // the destination's element width
-    logic [4:0] sd;                 // the doubleword to read next
     logic [4:0] sw_n;               // how many
     wire        sw_rd   = st == V_SW && sd < sw_n;          // a read this cycle
-    wire  [4:0] sw_src  = sw_wide ? sd >> 1 : sd;
+    assign      sw_src  = sw_wide ? sd >> 1 : sd;
     // The destination's lanes in doubleword sd that are active and below
     // vl (for a compare, the source's lanes, whose bits it writes).
     logic [7:0] sw_lv, sw_mb;
@@ -1801,7 +1829,7 @@ module vpu
     logic [63:0] w4_vlm;
     always_comb
         for (int k = 0; k < 64; k++) w4_vlm[k] = 8'(w4_base + 8'(k)) < vl_q && w4_d < 5'd2;
-    wire [63:0] w4_cnt  = sw_res & w4_vlm & (cfg.act ? v0[64 * w4_d[0] +: 64] : '1);
+    assign w4_cnt  = sw_res & w4_vlm & (cfg.act ? v0[64 * w4_d[0] +: 64] : '1);
     // A compare's bits: lane k of doubleword sd is element sd * n + k.
     wire [6:0]  w4_mpos = 7'(w4_d << (3 - sewb));
     logic [63:0] w4_lspread;
@@ -1916,23 +1944,17 @@ module vpu
         endcase
     end
 
-    // An integer reduction's step.
+    // An integer reduction's step (sum and min/max use the shared 66-bit adder).
     logic [63:0] red_next;
     always_comb begin
-        logic [63:0] sa_, sacc;
-        sa_  = sx(a, sewb);
-        sacc = sx(acc, sewb);
         case (f6[2:0])
-            3'b000:  red_next = acc + a;
+            3'b000:  red_next = as_y[63:0];
             3'b001:  red_next = acc & a;
             3'b010:  red_next = acc | a;
             3'b011:  red_next = acc ^ a;
-            3'b100:  red_next = a < (acc & emask(sewb)) ? a : acc;
-            3'b101:  red_next = $signed(sa_) < $signed(sacc) ? a : acc;
-            3'b110:  red_next = a > (acc & emask(sewb)) ? a : acc;
-            default: red_next = $signed(sa_) > $signed(sacc) ? a : acc;
+            default: red_next = as_y[65] ? a : acc;
         endcase
-        if (!opm) red_next = acc + (f6[0] ? sa_ : a);       // vwredsum(u)
+        if (!opm) red_next = as_y[63:0];                    // vwredsum(u)
     end
 
     // Element access to MEM.
@@ -2046,7 +2068,7 @@ module vpu
                     end
                 V_GA: begin
                     gidx  <= rb_el[7:0];
-                    g_oob <= rb_el >= {56'b0, vlmax};
+                    g_oob <= rb_el[63:8] != 56'd0 || rb_el[7:0] >= vlmax;
                     st    <= V_RD;
                 end
                 V_RD: begin
@@ -2185,10 +2207,10 @@ module vpu
                         if ((sw_fl & w4_lv) != '0 && cfg.sw inside {SW_SADDU, SW_SADD, SW_SSUBU, SW_SSUB})
                             sat_q <= 1'b1;
                         if (cfg.sw == SW_CNT) begin
-                            cnt <= cnt + 8'(cpop64(w4_cnt));
+                            cnt <= cnt + {1'b0, cpop_out};
                             if (!found && w4_cnt != '0) begin
                                 found <= 1'b1;
-                                acc   <= {56'b0, w4_base + 8'(clz64(rev64(w4_cnt)))};
+                                acc   <= {56'b0, w4_base + {1'b0, clz_out}};
                             end
                         end
                     end

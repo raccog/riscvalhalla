@@ -358,12 +358,12 @@ module core
         pm_d <= pm_d_c;  pm_d_sext <= pm_d_sext_c;
         pm_h <= pm_h_c;  pm_h_sext <= pm_h_sext_c;
     end
-    logic        pmp_i_ok, pmp_d_ok, pmp_ip_ok, pmp_ip_part;
+    logic        pmp_d_ok, pmp_part;
     logic [63:0] i_pa, chk_addr;
     logic [3:0]  chk_size;
     logic        chk_store;
     logic [1:0]  chk_priv;
-    logic        chk_exec;
+    logic        chk_exec, chk_page;
     logic        fs_off;
     logic [2:0]  frm;
 
@@ -1433,12 +1433,20 @@ module core
     wire [63:0] wk_start_va   = f_walk ? fpc : dchk_va;
     wire        wk_start_virt = f_walk ? virt : m_virt;
 
-    // PMP's data port: a PTE read (an S-mode load, as the spec has it),
-    // else the piece CHK checks, else A2's access. A2 never needs it in a
-    // cycle the others have it: the walker's PMP cycle and CHK are both
-    // cycles MEM does not retire in, so A2 cannot move on then anyway.
-    wire pmp_busy = wk_state == WK_PMP || (m_valid && m_state == M_CHK) || vb2_chk;
+    // Declared ahead of first use (Vivado warns on forward references).
+    logic        vb2_chk, vb_done, v_mretry_q;
+    logic [63:0] vb2_pa;
+    logic [3:0]  vb2_size;
+
+    // Shared PMP port: walker PTE reads, MEM's CHK, and vector bursts have
+    // priority; otherwise IF borrows it on the rare cycle it needs a new
+    // page check (!fp_valid) or a word check on a PMP-split page, holding A2
+    // for that single cycle; otherwise A2 checks its access.
+    wire pmp_busy    = wk_state == WK_PMP || (m_valid && m_state == M_CHK) || vb2_chk;
+    wire i_pmp_need  = (!xl_i || ft_valid) && !f_settle && (!fp_valid || (fp_part && !fw_valid));
+    wire i_pmp_grant = i_pmp_need && !pmp_busy;
     always_comb begin
+        chk_page = 1'b0;
         if (wk_state == WK_PMP) begin
             chk_addr  = pte_addr;
             chk_size  = 4'd8;
@@ -1460,6 +1468,13 @@ module core
             chk_store = v_st;
             chk_exec  = 1'b0;
             chk_priv  = m_priv;
+        end else if (i_pmp_grant) begin
+            chk_addr  = i_pa;
+            chk_size  = 4'd4;
+            chk_store = 1'b0;
+            chk_exec  = 1'b1;
+            chk_page  = !fp_valid;
+            chk_priv  = priv;
         end else begin
             chk_addr  = a2_pa;
             chk_size  = a2_len0;
@@ -1710,14 +1725,14 @@ module core
     wire  [63:0] vb2_va    = vq_va[vq_hd];
     wire  [63:0] vb2_raw   = vq_raw[vq_hd];
     wire  [63:0] vb2_wdata = vq_wdata[vq_hd];
-    wire  [3:0]  vb2_size  = vq_size[vq_hd];
+    assign       vb2_size  = vq_size[vq_hd];
     wire         vb2_same  = vq_same[vq_hd];
     wire         vb2_cross = vq_cross[vq_hd];
     logic [43:0] vpg_ppn;
     wire        vb_busy  = vb2_valid || vb3_valid || vb_out;
     wire        vb_mvec  = m_valid && m_state == M_VEC && m_d.kind == K_VEC;
-    wire [63:0] vb2_pa   = m_xl ? {8'b0, vpg_ppn, vb2_va[11:0]} : vb2_va;
-    wire        vb2_chk  = vb_mvec && vb2_valid && vb2_same && !vb2_cross && vpg_valid;
+    assign      vb2_pa   = m_xl ? {8'b0, vpg_ppn, vb2_va[11:0]} : vb2_va;
+    assign      vb2_chk  = vb_mvec && vb2_valid && vb2_same && !vb2_cross && vpg_valid;
     wire        vb2_ok   = vb2_chk && pmp_d_ok;
     wire        vb_req   = vb3_valid && bus_mine && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     wire        vb3_go   = vb_req && dmem_req_ready;
@@ -1738,13 +1753,13 @@ module core
                              || (v_word && ((m_state == M_WALK && wk_fault)
                                             || (m_state == M_CHK && in_chk && (chk_fin || !in_ram))
                                             || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err))));
-    wire vb_done = vb_out && vb_out_ld && dmem_rsp_valid;   // VB3's load is answered
+    assign vb_done = vb_out && vb_out_ld && dmem_rsp_valid; // VB3's load is answered
     wire vb_pass = vb3_go && vb3_st;                        // VB3's store goes
     wire rvfi_vst_now = (v_mdone && v_st) || vb_pass;
     // The vector unit hears how its access ended a cycle later, from
     // flops: the bus response, the walk's and PMP's verdicts are late, and
     // it has nothing to do in that cycle but wait.
-    logic        v_mdone_q, v_msoft_q, v_mretry_q, v_mpass_q;
+    logic        v_mdone_q, v_msoft_q, v_mpass_q;
     logic [63:0] v_mrdata_q;
     always_ff @(posedge clk) begin
         v_mdone_q  <= !rst && v_mdone;
@@ -1891,9 +1906,8 @@ module core
         .vec_set_vl(vpu_set_vl), .vec_vl(vpu_new_vl), .vec_set_vtype(vpu_set_vtype),
         .vec_vill(vpu_new_vill), .vec_vtype(vpu_new_vtype), .vec_sat(vpu_sat),
         .vec_fp(vpu_fp_used), .vec_flags(vpu_fflags), .vec_fwrite(vpu_wf),
-        .i_addr(i_pa), .i_ok(pmp_i_ok), .ip_page(i_pa[63:12]), .ip_ok(pmp_ip_ok), .ip_part(pmp_ip_part),
-        .d_addr(chk_addr), .d_size(chk_size), .d_store(chk_store), .d_exec(chk_exec), .d_check_priv(chk_priv),
-        .d_ok(pmp_d_ok),
+        .pmp_addr(chk_addr), .pmp_size(chk_size), .pmp_store(chk_store), .pmp_exec(chk_exec),
+        .pmp_page(chk_page), .pmp_priv(chk_priv), .pmp_ok(pmp_d_ok), .pmp_part(pmp_part),
         .dbg_addr(dbg_csr_addr), .dbg_data(dbg_csr_data), .dbg_exists(dbg_csr_exists)
     );
     assign dbg_priv = priv;
@@ -1947,7 +1961,7 @@ module core
     // again after its flush) must not make its access, or retire, before
     // the wakeup.
     wire m_accept  = !m_valid || m_done;
-    wire a2_go     = a2_valid && m_accept && !pmp_busy && !sleep;
+    wire a2_go     = a2_valid && m_accept && !pmp_busy && !i_pmp_grant && !sleep;
     wire a2_accept = !a2_valid || a2_go;
     wire a1_go     = a1_valid && a2_accept && !(tlb_mem && a1_plain);
     assign a1_accept = !a1_valid || a1_go;
@@ -2021,13 +2035,17 @@ module core
                 ft_ok    <= itlb_ok;
                 ft_ppn   <= itlb_ppn;
             end
-            if (!fp_valid && (!xl_i || ft_valid) && !f_settle) begin
+            if (!fp_valid && i_pmp_grant) begin
                 fp_valid <= 1'b1;
-                fp_ok    <= pmp_ip_ok;
-                fp_part  <= pmp_ip_part;
+                fp_ok    <= pmp_d_ok;
+                fp_part  <= pmp_part;
             end
-            fw_ok    <= pmp_i_ok;
-            fw_valid <= (!xl_i || ft_valid) && !f_settle && !f_adv && !redirect && !(wk_ok && wk_fetch);
+            if (redirect || f_adv || (wk_ok && wk_fetch) || f_settle) begin
+                fw_valid <= 1'b0;
+            end else if (fp_valid && fp_part && !fw_valid && i_pmp_grant) begin
+                fw_valid <= 1'b1;
+                fw_ok    <= pmp_d_ok;
+            end
             if (wk_ok && wk_fetch) begin
                 ft_valid <= 1'b0;
                 fp_valid <= 1'b0;

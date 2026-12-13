@@ -40,27 +40,18 @@ module pmp
     output logic [63:0] dbg_data,
     output logic        dbg_exists,
 
-    // Fetch: the instruction at i_addr, run at i_priv.
-    /* verilator lint_off UNUSEDSIGNAL */
-    input  logic [63:0] i_addr,     // 4-aligned (no C)
-    /* verilator lint_on UNUSEDSIGNAL */
-    input  logic [1:0]  i_priv,
-    output logic        i_ok,
-    // ... and the whole page ip_page (address bits 63:12) at i_priv: what
-    // it allows, unless ip_part, when the page is not all alike and only
-    // i_ok can say.
-    input  logic [51:0] ip_page,
-    output logic        ip_ok,
-    output logic        ip_part,
-
-    // Load or store of d_size bytes at d_addr, within one 4 KiB page, at
-    // privilege d_priv (MPRV already applied).
-    input  logic [63:0] d_addr,
-    input  logic [3:0]  d_size,
-    input  logic        d_store,
-    input  logic        d_exec,     // H's HLVX: a load that needs X in place of R
-    input  logic [1:0]  d_priv,
-    output logic        d_ok
+    // Single shared PMP check port: either a whole 4 KiB page fetch
+    // (chk_page = 1, using chk_addr[63:12]), a single 4-byte fetch
+    // (chk_exec = 1, chk_size = 4), or a data access of chk_size bytes
+    // within one 4 KiB page, at privilege chk_priv.
+    input  logic [63:0] chk_addr,
+    input  logic [3:0]  chk_size,
+    input  logic        chk_store,
+    input  logic        chk_exec,   // fetch, or H's HLVX (needs X in place of R)
+    input  logic        chk_page,   // check the whole 4 KiB page holding chk_addr
+    input  logic [1:0]  chk_priv,
+    output logic        chk_ok,
+    output logic        chk_part
 );
 
     localparam int N = 16;
@@ -127,20 +118,57 @@ module pmp
         end
     end
 
+    // Precomputed NAPOT masks and TOR ordering, updated one cycle after a
+    // pmpaddr write (shared adder/comparators). Every CSR instruction flushes,
+    // and the core holds fetch one more cycle after one, so no check sees
+    // them stale. Bits 61:55 of the 62-bit grain mask are always 1 because
+    // paddr is 54 bits; bit 54 is 0 only when paddr is all ones (57-bit span).
+    logic [54:0]  nmask [N];        // bits 54:0 of the NAPOT grain mask
+    logic [N-1:0] nmask_pg;         // nmask[i][9:0] == 0 (NAPOT covers a full 4 KiB page)
+    logic [N-1:0] pa_lo_nz;         // paddr[i][9:0] != 0
+    logic [N-1:0] tor_some;         // TOR region non-empty: base < top
+    logic         upd_pend;
+    logic [3:0]   upd_idx;
+
+    wire [54:0] upd_pa    = {1'b0, paddr[upd_idx]};
+    wire [54:0] upd_nmask = ~(upd_pa ^ (upd_pa + 55'd1));
+    wire        upd_gt_lo = paddr[upd_idx == 4'd0 ? 4'd0 : upd_idx - 4'd1] < paddr[upd_idx];
+    wire        upd_lt_hi = paddr[upd_idx] < paddr[upd_idx == 4'd15 ? 4'd15 : upd_idx + 4'd1];
+
     always_ff @(posedge clk) begin
         if (rst) begin
             for (int i = 0; i < N; i++) begin
-                cfg[i]   <= '0;
-                paddr[i] <= '0;
+                cfg[i]      <= '0;
+                paddr[i]    <= '0;
+                nmask[i]    <= ~55'd1;
+                nmask_pg[i] <= 1'b0;
+                pa_lo_nz[i] <= 1'b0;
+                tor_some[i] <= (i == 0);
             end
-        end else if (we) begin
-            if (addr == CSR_PMPCFG0 || addr == CSR_PMPCFG2) begin
-                for (int k = 0; k < 8; k++) begin
-                    if (!cfg[{addr == CSR_PMPCFG2, 3'(k)}][7])
-                        cfg[{addr == CSR_PMPCFG2, 3'(k)}] <= legal_cfg(wdata[8*k +: 8]);
+            upd_pend <= 1'b0;
+            upd_idx  <= '0;
+        end else begin
+            upd_pend <= 1'b0;
+            if (we) begin
+                if (addr == CSR_PMPCFG0 || addr == CSR_PMPCFG2) begin
+                    for (int k = 0; k < 8; k++) begin
+                        if (!cfg[{addr == CSR_PMPCFG2, 3'(k)}][7])
+                            cfg[{addr == CSR_PMPCFG2, 3'(k)}] <= legal_cfg(wdata[8*k +: 8]);
+                    end
+                end else if (addr[11:4] == CSR_PMPADDR0[11:4]) begin
+                    if (addr_writable(int'(addr[3:0]))) begin
+                        paddr[addr[3:0]] <= wdata[53:0];
+                        upd_pend         <= 1'b1;
+                        upd_idx          <= addr[3:0];
+                    end
                 end
-            end else if (addr[11:4] == CSR_PMPADDR0[11:4]) begin
-                if (addr_writable(int'(addr[3:0]))) paddr[addr[3:0]] <= wdata[53:0];
+            end
+            if (upd_pend) begin
+                nmask[upd_idx]    <= upd_nmask;
+                nmask_pg[upd_idx] <= (upd_nmask[9:0] == 10'd0);
+                pa_lo_nz[upd_idx] <= (paddr[upd_idx][9:0] != 10'd0);
+                if (upd_idx != 4'd0)  tor_some[upd_idx]        <= upd_gt_lo;
+                if (upd_idx != 4'd15) tor_some[upd_idx + 4'd1] <= upd_lt_hi;
             end
         end
     end
@@ -148,58 +176,21 @@ module pmp
     // ------------------------------------------------------------------
     // Matching, on grain numbers (byte address >> 2)
     // ------------------------------------------------------------------
-    // Each entry's region: NAPOT's trailing ones of pmpaddr, and the zero
-    // above them, give its size; the bits above them its base.
-    // a < b, as a tree of 2-bit steps rather than a carry chain: a chain
-    // is 62 bits long here, and there are 64 of them.
-    function automatic logic lt(logic [61:0] a, logic [61:0] b);
-        logic [63:0] l, e;      // over each block: a < b, a == b
-        l = {2'b0, ~a & b};
-        e = {2'b11, ~(a ^ b)};
-        for (int w = 1; w < 64; w *= 2)
-            for (int i = 0; i + w < 64; i += 2 * w) begin
-                l[i] = l[i + w] | (e[i + w] & l[i]);
-                e[i] = e[i + w] & e[i];
-            end
-        return l[0];
-    endfunction
-    // The trailing ones of v and the zero above them: v ^ (v + 1), without
-    // the adder.
-    function automatic logic [61:0] ones_low(logic [61:0] v);
-        logic [61:0] r;
-        logic        run;
-        run = 1'b1;
-        for (int b = 0; b < 62; b++) begin
-            r[b] = run;
-            run  = run & v[b];
-        end
-        return r;
-    endfunction
-
-    // nmask and tor_some are a carry chain each, and depend on the CSRs
-    // alone, so they are registered: they lag a pmpaddr write by a cycle.
-    // Every CSR instruction flushes, and the core holds fetch one more
-    // cycle after one, so no check sees them stale.
-    logic [61:0]  a_of [N];
-    logic [61:0]  nmask [N];        // the bits a NAPOT region's grains share
-    logic [N-1:0] tor_some;         // a TOR region holds a grain: its base is below its top
-    always_comb
-        for (int i = 0; i < N; i++) a_of[i] = {8'b0, paddr[i]};
-    always_ff @(posedge clk)
-        for (int i = 0; i < N; i++) begin
-            nmask[i]    <= ~ones_low(a_of[i]);
-            tor_some[i] <= i == 0 || lt(a_of[i == 0 ? 0 : i - 1], a_of[i]);
-        end
+    // paddr is 54 bits (grain bits 53:0), so bits 61:54 of a_of are always 0.
+    // Factoring each check into its 44-bit page number [55:12] and 10-bit
+    // in-page grain [11:2] shares one 44-bit compare across ip_page and i_ok
+    // (which always inspect the same i_addr) and across first/last of d_addr.
 
     // The lowest entry any grain matches decides: it must match them all,
     // and allow the access (bit 0 load, 1 store, 2 fetch: R, W and X) at
-    // privilege p, which M may do in an unlocked one. No match allows M alone.
+    // privilege p (is_m = M-mode), which M may do in an unlocked one. No
+    // match allows M alone.
     function automatic logic decide(logic [N-1:0] any_m, logic [N-1:0] all_m,
-                                    logic [2:0] kind, logic [1:0] p);
+                                    logic [2:0] kind, logic is_m);
         for (int i = 0; i < N; i++)
             if (any_m[i])
-                return all_m[i] && ((p == PRIV_M && !cfg[i][7]) || (cfg[i][2:0] & kind) != 3'b0);
-        return p == PRIV_M;
+                return all_m[i] && ((is_m && !cfg[i][7]) || (cfg[i][2:0] & kind) != 3'b0);
+        return is_m;
     endfunction
 
     // Whether the lowest entry any grain matches fails to match them all.
@@ -209,80 +200,31 @@ module pmp
         return 1'b0;
     endfunction
 
-    // Fetch, a page at a time: a page is grains {P, 10'h000} to {P, 10'h3FF},
-    // so its ends are as cheap as a grain's. A NAPOT region and a page are
-    // both aligned powers of two: they meet if they agree above the larger
-    // one's size, and the region holds the page if it is the larger.
-    always_comb begin
-        logic [61:0]  first, last;
-        logic [N-1:0] f_below, l_below, any_m, all_m;
-        first = {ip_page, 10'h000};
-        last  = {ip_page, 10'h3FF};
-        for (int i = 0; i < N; i++) begin
-            f_below[i] = lt(first, a_of[i]);
-            l_below[i] = lt(last, a_of[i]);
-        end
-        for (int i = 0; i < N; i++) begin
-            any_m[i] = 1'b0;
-            all_m[i] = 1'b0;
-            case (cfg[i][4:3])
-                A_TOR: begin
-                    any_m[i] = f_below[i] && (i == 0 || !l_below[i == 0 ? 0 : i - 1]) && tor_some[i];
-                    all_m[i] = l_below[i] && (i == 0 || !f_below[i == 0 ? 0 : i - 1]);
-                end
-                A_NA4:   any_m[i] = a_of[i][61:10] == ip_page;
-                A_NAPOT: begin
-                    any_m[i] = ((first ^ a_of[i]) & nmask[i] & ~62'h3FF) == '0;
-                    all_m[i] = any_m[i] && nmask[i][9:0] == '0;
-                end
-                default: ;
-            endcase
-        end
-        ip_ok   = decide(any_m, all_m, 3'b100, i_priv);
-        ip_part = split(any_m, all_m);
-    end
-
-    // Fetch: one grain. TOR's lower bound is the entry below's upper one,
-    // so one compare per entry serves both.
-    always_comb begin
-        logic [61:0]  g;
-        logic [N-1:0] below, m;     // below[i]: g < pmpaddr[i]
-        g = i_addr[63:2];
-        for (int i = 0; i < N; i++) below[i] = lt(g, a_of[i]);
-        for (int i = 0; i < N; i++)
-            case (cfg[i][4:3])
-                A_TOR:   m[i] = below[i] && (i == 0 || !below[i == 0 ? 0 : i - 1]);
-                A_NA4:   m[i] = g == a_of[i];
-                A_NAPOT: m[i] = ((g ^ a_of[i]) & nmask[i]) == '0;
-                default: m[i] = 1'b0;
-            endcase
-        i_ok = decide(m, m, 3'b100, i_priv);
-    end
-
-    // Data: the grains from the first byte's to the last's, one to three of
-    // them, all on one page (the core checks an access that crosses a page
-    // as two pieces). A TOR or NAPOT region is a range of grains and the
-    // access is one too, so whether it touches some or all of them is a
-    // question about its two ends; a NAPOT region has at least two grains,
-    // so an access of three cannot surround one. NA4's one grain can be the
-    // middle one.
+    // Shared PMP check: handles whole-page fetch (chk_page), single-word
+    // fetch, and 1..8 byte data accesses (one to three grains on one 4 KiB
+    // page). First, mid and last share chk_addr[63:12].
     always_comb begin
         /* verilator lint_off UNUSEDSIGNAL */
         logic [12:0]  lastoff;      // the last byte's offset: 12 never set, 1:0 not grains
         /* verilator lint_on UNUSEDSIGNAL */
-        logic [61:0]  first, last, mid;
-        logic         three, one;
-        logic [N-1:0] f_below, l_below, any_m, all_m;
-        logic         f_in, l_in;
-        lastoff = {1'b0, d_addr[11:0]} + {9'b0, d_size} - 13'd1;
-        first   = d_addr[63:2];
-        last    = {d_addr[63:12], lastoff[11:2]};
-        mid     = {d_addr[63:12], d_addr[11:2] + 10'd1};
-        three   = lastoff[11:2] == d_addr[11:2] + 10'd2;
-        one     = lastoff[11:2] == d_addr[11:2];
+        logic         hi_zero, nap_top, three, one, is_m;
+        logic [9:0]   f_lo, l_lo, m_lo;
+        logic [N-1:0] pg_lt, pg_eq, f_below, l_below, any_m, all_m;
+        logic         nap_hi, f_in, l_in;
+        lastoff = {1'b0, chk_addr[11:0]} + {9'b0, chk_size} - 13'd1;
+        hi_zero = chk_addr[63:56] == 8'd0;
+        nap_top = chk_addr[63:57] == 7'd0;
+        is_m    = chk_priv == PRIV_M;
+        f_lo    = chk_addr[11:2];
+        l_lo    = lastoff[11:2];
+        m_lo    = chk_addr[11:2] + 10'd1;
+        three   = l_lo == chk_addr[11:2] + 10'd2;
+        one     = l_lo == f_lo;
         for (int i = 0; i < N; i++) begin
-            f_below[i] = lt(first, a_of[i]);
-            l_below[i] = lt(last, a_of[i]);
+            pg_lt[i]   = hi_zero && (chk_addr[55:12] <  paddr[i][53:10]);
+            pg_eq[i]   = hi_zero && (chk_addr[55:12] == paddr[i][53:10]);
+            f_below[i] = pg_lt[i] || (pg_eq[i] && (chk_page ? pa_lo_nz[i] : (f_lo < paddr[i][9:0])));
+            l_below[i] = pg_lt[i] || (!chk_page && pg_eq[i] && (l_lo < paddr[i][9:0]));
         end
         for (int i = 0; i < N; i++) begin
             any_m[i] = 1'b0;
@@ -294,19 +236,31 @@ module pmp
                     all_m[i] = l_below[i] && (i == 0 || !f_below[i == 0 ? 0 : i - 1]);
                 end
                 A_NA4: begin
-                    any_m[i] = first == a_of[i] || last == a_of[i] || (three && mid == a_of[i]);
-                    all_m[i] = one && first == a_of[i];
+                    if (chk_page) begin
+                        any_m[i] = pg_eq[i];
+                    end else begin
+                        any_m[i] = pg_eq[i] && (f_lo == paddr[i][9:0] || l_lo == paddr[i][9:0]
+                                                || (three && m_lo == paddr[i][9:0]));
+                        all_m[i] = one && pg_eq[i] && (f_lo == paddr[i][9:0]);
+                    end
                 end
                 A_NAPOT: begin
-                    f_in = ((first ^ a_of[i]) & nmask[i]) == '0;
-                    l_in = ((last ^ a_of[i]) & nmask[i]) == '0;
-                    any_m[i] = f_in || l_in;
-                    all_m[i] = f_in && l_in;
+                    nap_hi = nap_top && (({chk_addr[56:12] ^ {1'b0, paddr[i][53:10]}} & nmask[i][54:10]) == 45'd0);
+                    if (chk_page) begin
+                        any_m[i] = nap_hi;
+                        all_m[i] = nap_hi && nmask_pg[i];
+                    end else begin
+                        f_in     = nap_hi && (((f_lo ^ paddr[i][9:0]) & nmask[i][9:0]) == 10'd0);
+                        l_in     = nap_hi && (((l_lo ^ paddr[i][9:0]) & nmask[i][9:0]) == 10'd0);
+                        any_m[i] = f_in || l_in;
+                        all_m[i] = f_in && l_in;
+                    end
                 end
                 default: ;
             endcase
         end
-        d_ok = decide(any_m, all_m, d_store ? 3'b010 : d_exec ? 3'b100 : 3'b001, d_priv);
+        chk_ok   = decide(any_m, all_m, chk_store ? 3'b010 : chk_exec ? 3'b100 : 3'b001, is_m);
+        chk_part = split(any_m, all_m);
     end
 
 endmodule
