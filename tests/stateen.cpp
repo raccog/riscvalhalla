@@ -44,7 +44,7 @@ static void writableBits() {
     for (unsigned addr = MSTATEEN0; addr <= MSTATEEN3; ++addr)
         CHECK(csrs.read(addr) == 0);
     csrs.write(MSTATEEN0, ~0ull);
-    CHECK(csrs.read(MSTATEEN0) == (STATEEN_SE | MSTATEEN0_ENVCFG));
+    CHECK(csrs.read(MSTATEEN0) == MSTATEEN0_WRITABLE);
     for (unsigned addr = MSTATEEN0 + 1; addr <= MSTATEEN3; ++addr) {
         csrs.write(addr, ~0ull);
         CHECK(csrs.read(addr) == STATEEN_SE);

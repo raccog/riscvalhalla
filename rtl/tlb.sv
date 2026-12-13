@@ -44,6 +44,7 @@ module tlb #(
     output logic [43:0] ppn,        // va's physical page
     output logic [5:0]  perm,       // the leaf's {D, A, U, X, W, R}
     output logic [5:0]  gperm,      // ... and, for a guest, G-stage's leaf's
+    output logic        mtag,       // Zimt: first-stage leaf's MTAG bit (PTE[58])
 
     // Fill from a walk that succeeded: the page's VPN, the level its leaf
     // was found at (2 for 1 GiB, 1 for 2 MiB, 0 for 4 KiB), the leaf's PPN
@@ -54,7 +55,8 @@ module tlb #(
     input  logic [1:0]  fill_lvl,
     input  logic [43:0] fill_ppn,
     input  logic [5:0]  fill_perm,
-    input  logic [5:0]  fill_gperm
+    input  logic [5:0]  fill_gperm,
+    input  logic        fill_mtag
 );
 
     localparam int IW = ENTRIES > 1 ? $clog2(ENTRIES) : 1;
@@ -66,6 +68,7 @@ module tlb #(
     logic [43:0] pn    [ENTRIES];
     logic [5:0]  pm    [ENTRIES];
     logic [5:0]  gpm   [ENTRIES];
+    logic        mt    [ENTRIES];
     logic [IW-1:0] next;
 
     // Whether an entry (its kind, VPN and level) covers the page v: the
@@ -105,6 +108,7 @@ module tlb #(
         endcase
         perm  = pm[hit_idx];
         gperm = gpm[hit_idx];
+        mtag  = mt[hit_idx];
     end
 
     // Where a fill goes: over an entry that already covers its page, else
@@ -134,6 +138,7 @@ module tlb #(
             lvl[slot]   <= fill_lvl;
             pn[slot]    <= fill_ppn;
             pm[slot]    <= fill_perm;
+            mt[slot]    <= fill_mtag;
             if (!fill_old) next <= IW'((32'(next) + 1) % ENTRIES);
         end
     end

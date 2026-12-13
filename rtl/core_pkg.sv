@@ -54,6 +54,9 @@ package core_pkg;
     localparam logic [63:0] CAUSE_FETCH_PAGE       = 64'd12;
     localparam logic [63:0] CAUSE_LOAD_PAGE        = 64'd13;
     localparam logic [63:0] CAUSE_STORE_PAGE       = 64'd15;
+    // Zimt: Software Check exception (memory tag mismatch reports tval = 4).
+    localparam logic [63:0] CAUSE_SOFTWARE_CHECK   = 64'd18;
+    localparam logic [63:0] TVAL_MTAG              = 64'd4;
     // H's own: VS-mode's ECALL, the guest-page faults (a G-stage refusal)
     // and the virtual-instruction exception.
     localparam logic [63:0] CAUSE_ECALL_VS         = 64'd10;
@@ -89,6 +92,25 @@ package core_pkg;
     localparam logic [11:0] CSR_STVAL      = 12'h143;
     localparam logic [11:0] CSR_SIP        = 12'h144;
     localparam logic [11:0] CSR_SATP       = 12'h180;
+    // Svatag / Smvatag / Zimt CSRs (provisional unallocated addresses,
+    // matching src/rv64gc.h; mseccfg 0x747 is standard Smmpm/Zimt).
+    localparam logic [11:0] CSR_SVITTU           = 12'h182;
+    localparam logic [11:0] CSR_SVITTS           = 12'h183;
+    localparam logic [11:0] CSR_SENVMTAGEXCLUDE0 = 12'h184;
+    localparam logic [11:0] CSR_SENVMTAGEXCLUDE1 = 12'h185;
+    localparam logic [11:0] CSR_VSVITTU          = 12'h282;
+    localparam logic [11:0] CSR_VSVITTS          = 12'h283;
+    localparam logic [11:0] CSR_MVITT            = 12'h382;
+    localparam logic [11:0] CSR_HENVMTAGEXCLUDE0 = 12'h684;
+    localparam logic [11:0] CSR_HENVMTAGEXCLUDE1 = 12'h685;
+    localparam logic [11:0] CSR_MSECCFG          = 12'h747;
+    localparam logic [11:0] CSR_MMTAGEXCLUDE0    = 12'h748;
+    localparam logic [11:0] CSR_MMTAGEXCLUDE1    = 12'h749;
+    localparam logic [11:0] CSR_MENVMTAGEXCLUDE0 = 12'h74A;
+    localparam logic [11:0] CSR_MENVMTAGEXCLUDE1 = 12'h74B;
+    // Implementation-defined VITT range in Bare/M-mode (matching src/rv64gc.h).
+    localparam logic [63:0] BARE_VITT_LOWEST     = 64'h0000_0000_8000_0000;
+    localparam logic [63:0] BARE_VITT_HIGHEST    = 64'h0000_0000_FFFF_FFFF;
     // H: the hypervisor's CSRs, the VS-mode stand-ins and M's two additions.
     localparam logic [11:0] CSR_HSTATUS    = 12'h600;
     localparam logic [11:0] CSR_HEDELEG    = 12'h602;
@@ -179,7 +201,11 @@ package core_pkg;
         K_CBO,      // Zicbom, Zicboz: rs2 (the selector) 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
         K_WRS,      // Zawrs's WRS.NTO: a NOP, in every mode, whatever TW (WRS.STO is a FENCE)
         K_HFENCE,   // H: HFENCE.VVMA/GVMA, HINVAL.VVMA/GVMA (funct7[5] for G): empty the TLBs
-        K_VEC       // V: the vector unit (rtl/vpu.sv) runs it all in MEM, legality too
+        K_VEC,      // V: the vector unit (rtl/vpu.sv) runs it all in MEM, legality too
+        K_GENTAG,   // Zimt: gentag rd (MOP.RR.1, rs1=0, imm4=0, rd!=0)
+        K_ADDTAG,   // Zimt: addtag rd, rs1, #imm4 (MOP.RR.1, imm4!=0, rd!=0)
+        K_SETTAG,   // Zimt: settag rs1, #chunk_count (MOP.RR.0, rd=0)
+        K_CHECKTAG  // Zimt: checktag rs1, #chunk_count (MOP.RR.1, rd=0)
     } kind_t;
 
     // What the FPU does. FMA covers FMADD, FMSUB, FNMSUB and FNMADD (with

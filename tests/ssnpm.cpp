@@ -88,9 +88,13 @@ static void pmmLegalization() {
     // Setting bit 32 over 0b10 makes 0b11, which is legal.
     csrs.write(SENVCFG, (csrs.read(SENVCFG) | (1ull << 32)));
     CHECK((csrs.read(SENVCFG) & ENVCFG_PMM_MASK) == PMLEN16);
-    // No Smnpm: menvcfg.PMM is read-only zero, so S is never masked.
+    // Smnpm: menvcfg.PMM is writable with the same WARL rules as senvcfg.PMM.
+    csrs.write(MENVCFG, PMLEN7);
+    CHECK((csrs.read(MENVCFG) & ENVCFG_PMM_MASK) == PMLEN7);
+    csrs.write(MENVCFG, ENVCFG_PMM_RESERVED << ENVCFG_PMM_SHIFT);
+    CHECK((csrs.read(MENVCFG) & ENVCFG_PMM_MASK) == PMLEN7);
     csrs.write(MENVCFG, ENVCFG_PMM_MASK);
-    CHECK((csrs.read(MENVCFG) & ENVCFG_PMM_MASK) == 0);
+    CHECK((csrs.read(MENVCFG) & ENVCFG_PMM_MASK) == PMLEN16);
 }
 
 // With satp Bare a U-mode address is physical: the kept bits are

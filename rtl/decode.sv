@@ -423,9 +423,25 @@ module decode
                                 end
                         endcase
                     end else if (funct3 == 3'b100) begin
-                        // Zimop's MOP.R.n (insn[25:22] 0111) and MOP.RR.n
-                        // (insn[25] 1): rd = 0.
-                        if (insn[31] && insn[29:28] == 2'b00 && (insn[25] || insn[24:22] == 3'b111)) begin
+                        // Zimt carves settag out of MOP.RR.0 and gentag/addtag/checktag
+                        // out of MOP.RR.1 (all with insn[24] == 0); remaining Zimop
+                        // MOP.R.n / MOP.RR.n write rd = 0.
+                        if (insn[31:25] == 7'b1000001 && insn[11:7] == 5'd0 && !insn[24]) begin
+                            d.legal = 1'b1;
+                            d.kind  = K_SETTAG;
+                            d.imm   = '0;
+                        end else if (insn[31:25] == 7'b1000011 && !insn[24]) begin
+                            d.legal = 1'b1;
+                            d.imm   = '0;
+                            if (insn[11:7] == 5'd0)
+                                d.kind = K_CHECKTAG;
+                            else if (insn[23:20] == 4'd0 && insn[19:15] == 5'd0)
+                                d.kind = K_GENTAG;
+                            else if (insn[23:20] != 4'd0)
+                                d.kind = K_ADDTAG;
+                            else
+                                d.kind = K_LUI;
+                        end else if (insn[31] && insn[29:28] == 2'b00 && (insn[25] || insn[24:22] == 3'b111)) begin
                             d.legal = 1'b1;
                             d.kind  = K_LUI;
                             d.imm   = '0;

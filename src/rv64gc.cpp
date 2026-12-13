@@ -494,13 +494,30 @@ static u64 legalizeTvec(u64 old, u64 written) {
 
 // CBIE's reserved 0b10 becomes 0b00 (sail's Xenvcfg_ClearPermissions), the
 // one choice that cannot hand a lower mode an operation nobody enabled.
-// PMM's reserved 0b01 leaves the field as it was, as sail's legalizer does
-// for a PMLEN it does not support.
+// PMM's and MT_MODE's reserved 0b01 leave their fields as they were.
 static u64 legalizeEnvcfg(u64 old, u64 written) {
     if (((written & ENVCFG_CBIE_MASK) >> ENVCFG_CBIE_SHIFT) == ENVCFG_CBIE_RESERVED)
         written &= ~ENVCFG_CBIE_MASK;
     if (((written & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT) == ENVCFG_PMM_RESERVED)
         written = (written & ~ENVCFG_PMM_MASK) | (old & ENVCFG_PMM_MASK);
+    if (((written & ENVCFG_MT_MODE_MASK) >> ENVCFG_MT_MODE_SHIFT) == MT_MODE_RESERVED)
+        written = (written & ~ENVCFG_MT_MODE_MASK) | (old & ENVCFG_MT_MODE_MASK);
+    return written;
+}
+
+static u64 legalizeSeccfg(u64 old, u64 written) {
+    if (((written & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT) == ENVCFG_PMM_RESERVED)
+        written = (written & ~ENVCFG_PMM_MASK) | (old & ENVCFG_PMM_MASK);
+    if (((written & ENVCFG_MT_MODE_MASK) >> ENVCFG_MT_MODE_SHIFT) == MT_MODE_RESERVED)
+        written = (written & ~ENVCFG_MT_MODE_MASK) | (old & ENVCFG_MT_MODE_MASK);
+    return written;
+}
+
+// Zimt tag generation exclusion mask (low 64 bits): WARL must leave at least
+// one bit clear in [15:0] so gentag always has at least one permitted tag in
+// both 4-bit and 7-bit modes.
+static u64 legalizeTagExclude0(u64 /*old*/, u64 written) {
+    if ((written & 0xffffull) == 0xffffull) written &= ~1ull;
     return written;
 }
 
@@ -524,11 +541,12 @@ static u64 legalizeVsatp(u64 old, u64 written) {
     return written;
 }
 
-// hstatus.HUPMM's reserved 0b01 keeps the field as it was, as senvcfg.PMM's
-// does.
+// hstatus.HUPMM's and VUMT_MODE's reserved 0b01 keep their fields as they were.
 static u64 legalizeHstatus(u64 old, u64 written) {
     if (((written & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT) == ENVCFG_PMM_RESERVED)
         written = (written & ~HSTATUS_HUPMM_MASK) | (old & HSTATUS_HUPMM_MASK);
+    if (((written & HSTATUS_VUMT_MODE_MASK) >> HSTATUS_VUMT_MODE_SHIFT) == MT_MODE_RESERVED)
+        written = (written & ~HSTATUS_VUMT_MODE_MASK) | (old & HSTATUS_VUMT_MODE_MASK);
     return written;
 }
 
@@ -610,6 +628,12 @@ Csrs::Csrs() {
     // MODE, all 16 ASID bits and PPN: every bit is writable, and legalizeSatp
     // turns away the modes there are none of.
     implement({0, ~0ull, ~0ull, SATP, std::nullopt, std::nullopt, legalizeSatp});
+    // Svatag / Zimt supervisor CSRs: VITT bases (4 KiB aligned) and U/VU
+    // tag generation exclusion mask.
+    implement({0, VITT_BASE_MASK, ~0ull, SVITTU});
+    implement({0, VITT_BASE_MASK, ~0ull, SVITTS});
+    implement({0, ~0ull, ~0ull, SENVMTAGEXCLUDE0, std::nullopt, std::nullopt, legalizeTagExclude0});
+    implement({0, ~0ull, ~0ull, SENVMTAGEXCLUDE1});
 
     // Hypervisor (H). hstatus resets with VSXL = 2 (VS-mode is 64-bit only).
     implement({HSTATUS_VSXL_64, HSTATUS_WRITABLE, HSTATUS_WRITABLE | (3ull << 32), HSTATUS,
@@ -645,6 +669,11 @@ Csrs::Csrs() {
     implement({0, ~0ull, ~0ull, HTVAL});
     implement({0, ~0ull, ~0ull, HTINST});
     implement({0, ~0ull, ~0ull, HGATP, std::nullopt, std::nullopt, legalizeHgatp});
+    // Svatag / Zimt hypervisor CSRs: guest VITT bases and VS exclusion mask.
+    implement({0, VITT_BASE_MASK, ~0ull, VSVITTU});
+    implement({0, VITT_BASE_MASK, ~0ull, VSVITTS});
+    implement({0, ~0ull, ~0ull, HENVMTAGEXCLUDE0, std::nullopt, std::nullopt, legalizeTagExclude0});
+    implement({0, ~0ull, ~0ull, HENVMTAGEXCLUDE1});
     // The VS CSRs, VS-mode's supervisor CSRs. vsstatus has sstatus's fields
     // (UXL read-only 2); vsie and vsip are views of mie and mip that read()
     // and write() work out, so they hold nothing of their own.
@@ -679,8 +708,9 @@ Csrs::Csrs() {
     // resets to Off so that an FP instruction traps until software turns the
     // unit on. VS (10:9) is the same for the vector unit. SD sits in the
     // write mask only so legalizeStatus can place it.
-    // With H, MPV (39) and GVA (38) are writable too.
-    implement({0xa00000000, 0x800000C0007E7FAA, 0x800000CF007E7FAA, MSTATUS,
+    // With H, MPV (39) and GVA (38) are writable too; Zimt adds MTAG_I (40).
+    implement({0xa00000000, 0x800000C0007E7FAA | MSTATUS_MTAG_I,
+               0x800000CF007E7FAA | MSTATUS_MTAG_I, MSTATUS,
                std::nullopt, std::nullopt, legalizeStatus});
     implement({MISA_VAL, 0, ~0ull, MISA});
     implement({0, MEDELEG_DELEGATABLE, ~0ull, MEDELEG});
@@ -710,6 +740,15 @@ Csrs::Csrs() {
     // Machine Configuration
     implement({0, MENVCFG_WRITABLE, MENVCFG_WRITABLE, MENVCFG,
                std::nullopt, std::nullopt, legalizeEnvcfg});
+    // Smmpm / Zimt / Smvatag machine CSRs: mseccfg (PMM + MT_MODE), mvitt,
+    // and the M-mode and S/HS-mode tag generation exclusion masks.
+    implement({0, MSECCFG_WRITABLE, MSECCFG_WRITABLE, MSECCFG,
+               std::nullopt, std::nullopt, legalizeSeccfg});
+    implement({0, VITT_BASE_MASK, ~0ull, MVITT});
+    implement({0, ~0ull, ~0ull, MMTAGEXCLUDE0, std::nullopt, std::nullopt, legalizeTagExclude0});
+    implement({0, ~0ull, ~0ull, MMTAGEXCLUDE1});
+    implement({0, ~0ull, ~0ull, MENVMTAGEXCLUDE0, std::nullopt, std::nullopt, legalizeTagExclude0});
+    implement({0, ~0ull, ~0ull, MENVMTAGEXCLUDE1});
     // Smstateen. Reset clears every writable bit, so until M-mode opts in,
     // senvcfg and sstateen0 trap below M.
     implement({0, MSTATEEN0_WRITABLE, ~0ull, MSTATEEN0});
@@ -805,6 +844,8 @@ unsigned Csrs::virtualAlias(unsigned addr) {
     case SIP: return VSIP;
     case STIMECMP: return VSTIMECMP;
     case SATP: return VSATP;
+    case SVITTU: return VSVITTU;
+    case SVITTS: return VSVITTS;
     default: return 0;
     }
 }
@@ -865,6 +906,19 @@ unsigned Csrs::checkGates(unsigned addr, u64 priv, bool v, bool tvm) const {
         break;
     case HENVCFG:
         if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_ENVCFG)) illegalCsr();
+        break;
+    case SVITTU:
+    case SVITTS:
+    case SENVMTAGEXCLUDE0:
+    case SENVMTAGEXCLUDE1:
+        if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_MT)) illegalCsr();
+        if (v && !(regs[HSTATEEN0] & stateen(0) & MSTATEEN0_MT)) virtualCsr();
+        break;
+    case VSVITTU:
+    case VSVITTS:
+    case HENVMTAGEXCLUDE0:
+    case HENVMTAGEXCLUDE1:
+        if (priv < PRIV_M && !(stateen(0) & MSTATEEN0_MT)) illegalCsr();
         break;
     default:
         if (addr >= SSTATEEN0 && addr <= SSTATEEN3) {
@@ -1264,6 +1318,9 @@ void Hart::reset(u64 entry) {
     reserveValid = false;
     reserveAddr = 0;
     reserveSize = 0;
+    instrFetchMtag = false;
+    spBaseAccess = false;
+    tagPrngState = 0x9e3779b97f4a7c15ull;
 
     flushTlb();
 
@@ -1277,6 +1334,7 @@ Instr Hart::decode() {
 }
 
 u64 Hart::execute() {
+    spBaseAccess = false;
     Instr instr = decode();
 
     u64 next_pc = pc + 2;
@@ -1514,26 +1572,32 @@ u64 Hart::execute() {
                 if (instr.rd() == 0) {
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                 }
+                spBaseAccess = true;
                 rd = sext<32>(load(regs[2] + instr.immLwspC(), 4));
                 break;
             case FUNCT3C_SWSP:
+                spBaseAccess = true;
                 store(regs[2] + instr.immSwspC(), 4, rs2CR);
                 break;
             case FUNCT3C_LDSP:
                 if (instr.rd() == 0) {
                     throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.rawC());
                 }
+                spBaseAccess = true;
                 rd = load(regs[2] + instr.immLdspC(), 8);
                 break;
             case FUNCT3C_FLDSP:
                 requireFpu(instr);
+                spBaseAccess = true;
                 writeFp(softfp::Fmt::D, instr.rd(), load(regs[2] + instr.immLdspC(), 8));
                 break;
             case FUNCT3C_FSDSP:
                 requireFpu(instr);
+                spBaseAccess = true;
                 store(regs[2] + instr.immSdspC(), 8, fregs[instr.rs2CR()]);
                 break;
             case FUNCT3C_SDSP:
+                spBaseAccess = true;
                 store(regs[2] + instr.immSdspC(), 8, rs2CR);
                 break;
             case FUNCT3C_CR:
@@ -1590,6 +1654,7 @@ u64 Hart::execute() {
         rd = pc + instr.immU();
         break;
     case OPCODE_LOAD:
+        spBaseAccess = (instr.rs1() == 2);
         switch (instr.funct3()) {
         case FUNCT3_LB:
             rd = sext<8>(load(rs1 + instr.immI(), 1));
@@ -1617,6 +1682,7 @@ u64 Hart::execute() {
         }
         break;
     case OPCODE_STORE:
+        spBaseAccess = (instr.rs1() == 2);
         switch (instr.funct3()) {
         case FUNCT3_SB:
             store(rs1 + instr.immS(), 1, rs2 & 0xff);
@@ -2179,10 +2245,12 @@ u64 Hart::execute() {
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
         break;
-    case OPCODE_AMO:
-        // Masked up front, so the reservation, SC's match against it and a
-        // misaligned trap's tval all see the address actually accessed.
-        rs1 = maskAddress(rs1);
+    case OPCODE_AMO: {
+        // Keep the raw pointer for Zimt tag extraction while using the masked
+        // address for alignment checks, the reservation and misaligned tval.
+        spBaseAccess = (instr.rs1() == 2);
+        const u64 rawRs1 = rs1;
+        const u64 addr = maskAddress(rawRs1);
         // MISALIGNED_AMO is false, so a read-modify-write AMO traps rather
         // than splitting the access, and LRSC_MISALIGNED_BEHAVIOR makes SC
         // trap whether or not its reservation is still live. LR is excluded:
@@ -2190,9 +2258,9 @@ u64 Hart::execute() {
         // reserved rs2!=0 encoding first, since an illegal instruction
         // outranks an address-misaligned one.
         if (instr.funct5() != FUNCT5_LR) {
-            if ((instr.funct3() == FUNCT3_AMO_32 && rs1 % 4 != 0)
-                    || (instr.funct3() == FUNCT3_AMO_64 && rs1 % 8 != 0)) {
-                throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
+            if ((instr.funct3() == FUNCT3_AMO_32 && addr % 4 != 0)
+                    || (instr.funct3() == FUNCT3_AMO_64 && addr % 8 != 0)) {
+                throw Exception(EXCEPTION_STORE_MISALIGN, addr);
             }
         }
         switch (instr.funct5()) {
@@ -2202,23 +2270,23 @@ u64 Hart::execute() {
             }
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
-                if (rs1 % 4 != 0) {
-                    throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
+                if (addr % 4 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, addr);
                 }
                 // The reservation is taken only once the load has succeeded:
                 // an LR that faults must not let a later SC pair with it.
-                rd = sext<32>(load(rs1, 4));
+                rd = sext<32>(load(rawRs1, 4));
                 reserveSize = 4;
-                reserveAddr = rs1;
+                reserveAddr = addr;
                 reserveValid = true;
                 break;
             case FUNCT3_AMO_64:
-                if (rs1 % 8 != 0) {
-                    throw Exception(EXCEPTION_LOAD_MISALIGN, rs1);
+                if (addr % 8 != 0) {
+                    throw Exception(EXCEPTION_LOAD_MISALIGN, addr);
                 }
-                rd = load(rs1, 8);
+                rd = load(rawRs1, 8);
                 reserveSize = 8;
-                reserveAddr = rs1;
+                reserveAddr = addr;
                 reserveValid = true;
                 break;
             default:
@@ -2226,33 +2294,48 @@ u64 Hart::execute() {
             }
             break;
         case FUNCT5_SC:
-            // An SC is checked as the store it would be -- translation, PMP
-            // and PMAs -- before its reservation is, so one that would fault
-            // faults even without a reservation to fail on, as in sail. The
-            // misaligned cases are already out (above).
+            // An SC is checked as the store it would be -- translation, PMP,
+            // PMAs and Zimt tag/VITT checks -- before its reservation is, so
+            // one that would fault faults even without a reservation to fail
+            // on, as in sail. The misaligned cases are already out (above).
             if (instr.funct3() == FUNCT3_AMO_32 || instr.funct3() == FUNCT3_AMO_64) {
                 const u64 size = instr.funct3() == FUNCT3_AMO_32 ? 4 : 8;
-                if (!memory.mapped(translate(rs1, Access::Store, size), size))
-                    throw Exception(EXCEPTION_STORE_ACCESS, rs1);
+                const u64 mstatus = csrs.regs[MSTATUS];
+                u64 effPriv = csrs.privilege;
+                bool effVirt = csrs.virt;
+                if (mstatus & MSTATUS_MPRV) {
+                    effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+                    effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+                }
+                const u64 mtMode = (effPriv != PRIV_M && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR))
+                                 ? MT_MODE_DISABLED : effectiveMtMode(effPriv, effVirt, false, false);
+                u64 vittFault = addr;
+                if (mtMode != MT_MODE_DISABLED && overlapsVitt(addr, size, effPriv, effVirt, mtMode, &vittFault))
+                    throw Exception(EXCEPTION_STORE_ACCESS, vittFault);
+                u64 leaf = 0;
+                if (!memory.mapped(translate(addr, Access::Store, size, &leaf), size))
+                    throw Exception(EXCEPTION_STORE_ACCESS, addr);
+                if (mtMode != MT_MODE_DISABLED)
+                    checkRegularMemTag(rawRs1, addr, size, Access::Store, true, leaf, false, 0);
             }
             switch (instr.funct3()) {
             case FUNCT3_AMO_32:
-                if (reserveValid && reserveSize == 4 && (reserveAddr & ~7ull) == (rs1 & ~7ull)) {
+                if (reserveValid && reserveSize == 4 && (reserveAddr & ~7ull) == (addr & ~7ull)) {
                     if (reserveAddr % reserveSize != 0) {
-                        throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
+                        throw Exception(EXCEPTION_STORE_MISALIGN, addr);
                     }
-                    store(rs1, 4, rs2);
+                    store(rawRs1, 4, rs2);
                     rd = 0;
                 } else {
                     rd = 1;
                 }
                 break;
             case FUNCT3_AMO_64:
-                if (reserveValid && reserveSize == 8 && (reserveAddr & ~7ull) == (rs1 & ~7ull)) {
+                if (reserveValid && reserveSize == 8 && (reserveAddr & ~7ull) == (addr & ~7ull)) {
                     if (reserveAddr % reserveSize != 0) {
-                        throw Exception(EXCEPTION_STORE_MISALIGN, rs1);
+                        throw Exception(EXCEPTION_STORE_MISALIGN, addr);
                     }
-                    store(rs1, 8, rs2);
+                    store(rawRs1, 8, rs2);
                     rd = 0;
                 } else {
                     rd = 1;
@@ -2268,14 +2351,14 @@ u64 Hart::execute() {
         case FUNCT5_ADD:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, tmp + rs2_u32);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, tmp + rs2_u32);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp + rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp + rs2);
                 rd = tmp;
                 break;
             }
@@ -2286,14 +2369,14 @@ u64 Hart::execute() {
         case FUNCT5_SWAP:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, rs2_u32);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, rs2_u32);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, rs2);
                 rd = tmp;
                 break;
             }
@@ -2304,14 +2387,14 @@ u64 Hart::execute() {
         case FUNCT5_AND:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, tmp & rs2_u32);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, tmp & rs2_u32);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp & rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp & rs2);
                 rd = tmp;
                 break;
             }
@@ -2322,14 +2405,14 @@ u64 Hart::execute() {
         case FUNCT5_XOR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, tmp ^ rs2_u32);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, tmp ^ rs2_u32);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp ^ rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp ^ rs2);
                 rd = tmp;
                 break;
             }
@@ -2340,14 +2423,14 @@ u64 Hart::execute() {
         case FUNCT5_OR:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, tmp | rs2_u32);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, tmp | rs2_u32);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp | rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp | rs2);
                 rd = tmp;
                 break;
             }
@@ -2358,14 +2441,14 @@ u64 Hart::execute() {
         case FUNCT5_MAX:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, static_cast<i32>(tmp) > rs2_i32 ? tmp : rs2);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, static_cast<i32>(tmp) > rs2_i32 ? tmp : rs2);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, static_cast<i64>(tmp) > rs2_i64 ? tmp : rs2);
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, static_cast<i64>(tmp) > rs2_i64 ? tmp : rs2);
                 rd = tmp;
                 break;
             }
@@ -2376,14 +2459,14 @@ u64 Hart::execute() {
         case FUNCT5_MIN:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, static_cast<i32>(tmp) < rs2_i32 ? tmp : rs2);
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, static_cast<i32>(tmp) < rs2_i32 ? tmp : rs2);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, static_cast<i64>(tmp) < static_cast<i64>(rs2)
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, static_cast<i64>(tmp) < static_cast<i64>(rs2)
                     ? tmp : rs2);
                 rd = tmp;
                 break;
@@ -2395,15 +2478,15 @@ u64 Hart::execute() {
         case FUNCT5_MAXU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, static_cast<u32>(tmp) > static_cast<u32>(rs2)
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, static_cast<u32>(tmp) > static_cast<u32>(rs2)
                     ? tmp : rs2);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp > rs2
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp > rs2
                     ? tmp : rs2);
                 rd = tmp;
                 break;
@@ -2415,15 +2498,15 @@ u64 Hart::execute() {
         case FUNCT5_MINU:
             switch(instr.funct3()) {
             case FUNCT3_AMO_32: {
-                u64 tmp = sext<32>(load(rs1, 4, Access::Store));
-                store(rs1, 4, static_cast<u32>(tmp) < static_cast<u32>(rs2)
+                u64 tmp = sext<32>(load(rawRs1, 4, Access::Store));
+                store(rawRs1, 4, static_cast<u32>(tmp) < static_cast<u32>(rs2)
                     ? tmp : rs2);
                 rd = tmp;
                 break;
             }
             case FUNCT3_AMO_64: {
-                u64 tmp = load(rs1, 8, Access::Store);
-                store(rs1, 8, tmp < rs2
+                u64 tmp = load(rawRs1, 8, Access::Store);
+                store(rawRs1, 8, tmp < rs2
                     ? tmp : rs2);
                 rd = tmp;
                 break;
@@ -2436,6 +2519,7 @@ u64 Hart::execute() {
             throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
         }
         break;
+    }
     case OPCODE_SYSTEM:
         switch (instr.funct3()) {
         case 0b000:
@@ -2663,7 +2747,28 @@ u64 Hart::execute() {
                     && (instr.rs2() & RS2_MOP_R_FIXED_MASK) != RS2_MOP_R_FIXED_BITS) {
                 throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             }
-            // The spec leaves the result unspecified; this always writes 0.
+            // Zimt carves settag out of MOP.RR.0 and gentag/addtag/checktag
+            // out of MOP.RR.1, all with rs2[4] == 0.
+            if (instr.funct7() == FUNCT7_MOP_RR_0 && instr.rd() == 0 && !(instr.rs2() & 0x10)) {
+                executeSettag(rs1, instr.rs2() & 0xf);
+                break;
+            }
+            if (instr.funct7() == FUNCT7_MOP_RR_1 && !(instr.rs2() & 0x10)) {
+                const u32 imm4 = instr.rs2() & 0xf;
+                if (instr.rd() == 0) {
+                    executeChecktag(rs1, imm4);
+                    break;
+                }
+                if (imm4 == 0 && instr.rs1() == 0) {
+                    rd = executeGentag();
+                    break;
+                }
+                if (imm4 != 0) {
+                    rd = executeAddtag(rs1, imm4);
+                    break;
+                }
+            }
+            // Remaining Zimop encodings write 0.
             rd = 0;
             break;
         default:
@@ -2672,6 +2777,7 @@ u64 Hart::execute() {
         break;
     case OPCODE_LOAD_FP:
     case OPCODE_STORE_FP:
+        spBaseAccess = (instr.rs1() == 2);
         // The widths F and D leave unused (and FLQ's 100, which no Q makes
         // reserved) are V's: 000 for 8-bit elements, 101/110/111 for 16/32/64.
         switch (instr.funct3()) {
@@ -2707,6 +2813,7 @@ u64 Hart::execute() {
         case FUNCT3_FENCE_I:
             break;
         case FUNCT3_CBO:
+            spBaseAccess = (instr.rs1() == 2);
             if (instr.rd() != 0) throw Exception(EXCEPTION_ILLEGAL_INSTR, instr.raw);
             switch (instr.func12()) {
             case FUNCT12_CBO_CLEAN:
@@ -3164,19 +3271,41 @@ static bool tlbPermits(u64 pte, Access type, u64 priv, u64 mstatus) {
     return false;
 }
 
+u64 Hart::maskAddressFor(u64 vaddr, u64 priv, bool virt, bool forHlsv, bool isHlvx,
+                         bool respectMxr) const {
+    if (isHlvx) return vaddr;
+    // MXR below M turns pointer masking off for explicit data accesses (sail's
+    // is_pmm_applicable): software reading code as data with it set means the
+    // address as written. M-mode is always Bare and unaffected.
+    if (respectMxr && priv != PRIV_M
+            && ((csrs.regs[MSTATUS] | (virt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR))
+        return vaddr;
+    u64 pmm;
+    if (priv == PRIV_M)
+        pmm = (csrs.regs[MSECCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    else if (priv == PRIV_S)
+        pmm = (csrs.regs[virt ? HENVCFG : MENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    else if (forHlsv && csrs.privilege == PRIV_U)
+        pmm = (csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT;
+    else
+        pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+    if (pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16) return vaddr;
+    // The low XLEN-PMLEN bits survive. A virtual address is sign-extended
+    // from the top of them, so it is canonical whenever the bits Sv39 reads
+    // are; a physical one (M-mode, or satp/vsatp Bare) is zero-extended.
+    const unsigned keep = 64 - (pmm == ENVCFG_PMM_PMLEN7 ? 7 : 16);
+    if (priv != PRIV_M && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
+        return static_cast<u64>(static_cast<i64>(vaddr << (64 - keep)) >> (64 - keep));
+    return vaddr & ((1ull << keep) - 1);
+}
+
 u64 Hart::maskAddress(u64 vaddr) const {
     // The common case pays one test: every PMM field is clear unless
     // software has asked for masking somewhere.
     static_assert(HSTATUS_HUPMM_SHIFT - ENVCFG_PMM_SHIFT == 16);
-    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK))
+    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | csrs.regs[MENVCFG]
+           | csrs.regs[MSECCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_PMM_MASK))
         [[likely]] return vaddr;
-    // The privilege (and V) the access is made at counts, as for its
-    // translation: MPRV's, or a hypervisor load or store's. senvcfg.PMM
-    // governs U and VU, henvcfg.PMM VS, and hstatus.HUPMM a hypervisor load
-    // or store made from U-mode; HS has none (no Smnpm). MXR, in mstatus or
-    // for a guest in vsstatus, turns masking off for every access (sail's
-    // is_pmm_applicable): software reading code as data with it set means
-    // the address as written. So does an HLVX's.
     const u64 mstatus = csrs.regs[MSTATUS];
     u64 priv = csrs.privilege;
     bool virt = csrs.virt;
@@ -3187,27 +3316,302 @@ u64 Hart::maskAddress(u64 vaddr) const {
         priv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
         virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
     }
-    if (priv == PRIV_M || hlvx) return vaddr;
-    if ((mstatus | (virt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR) return vaddr;
-    u64 pmm;
-    if (priv == PRIV_S)
-        pmm = virt ? (csrs.regs[HENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT : 0;
-    else if (forcedVirt && csrs.privilege == PRIV_U)
-        pmm = (csrs.regs[HSTATUS] & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT;
-    else
-        pmm = (csrs.regs[SENVCFG] & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
-    if (pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16) return vaddr;
-    // The low XLEN-PMLEN bits survive. A virtual address is sign-extended
-    // from the top of them, so it is canonical whenever the bits Sv39 reads
-    // are; a physical one (satp, or for a guest vsatp, Bare) is
-    // zero-extended.
-    const unsigned keep = 64 - (pmm == ENVCFG_PMM_PMLEN7 ? 7 : 16);
-    if ((csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39)
-        return static_cast<u64>(static_cast<i64>(vaddr << (64 - keep)) >> (64 - keep));
-    return vaddr & ((1ull << keep) - 1);
+    return maskAddressFor(vaddr, priv, virt, forcedVirt, hlvx);
 }
 
-u64 Hart::translate(u64 vaddr, Access type, u64 len) {
+u64 Hart::effectiveMtMode(u64 priv, bool virt, bool forHlsv, bool isHlvx) const {
+    if (isHlvx) return MT_MODE_DISABLED;
+    u64 pmm, mt;
+    if (priv == PRIV_M) {
+        const u64 cfg = csrs.regs[MSECCFG];
+        pmm = (cfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+        mt = (cfg & ENVCFG_MT_MODE_MASK) >> ENVCFG_MT_MODE_SHIFT;
+    } else if (priv == PRIV_S) {
+        const u64 cfg = csrs.regs[virt ? HENVCFG : MENVCFG];
+        pmm = (cfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+        mt = (cfg & ENVCFG_MT_MODE_MASK) >> ENVCFG_MT_MODE_SHIFT;
+    } else if (forHlsv && csrs.privilege == PRIV_U) {
+        const u64 h = csrs.regs[HSTATUS];
+        pmm = (h & HSTATUS_HUPMM_MASK) >> HSTATUS_HUPMM_SHIFT;
+        mt = (h & HSTATUS_VUMT_MODE_MASK) >> HSTATUS_VUMT_MODE_SHIFT;
+    } else {
+        const u64 cfg = csrs.regs[SENVCFG];
+        pmm = (cfg & ENVCFG_PMM_MASK) >> ENVCFG_PMM_SHIFT;
+        mt = (cfg & ENVCFG_MT_MODE_MASK) >> ENVCFG_MT_MODE_SHIFT;
+    }
+    // Pointer masking must be enabled for memory tagging to take effect.
+    if ((pmm != ENVCFG_PMM_PMLEN7 && pmm != ENVCFG_PMM_PMLEN16)
+            || (mt != MT_MODE_TAG4 && mt != MT_MODE_TAG7))
+        return MT_MODE_DISABLED;
+    return mt;
+}
+
+u64 Hart::vittBase(u64 priv, bool virt) const {
+    if (priv == PRIV_M) return csrs.regs[MVITT];
+    if (virt) return csrs.regs[priv == PRIV_S ? VSVITTS : VSVITTU];
+    return csrs.regs[priv == PRIV_S ? SVITTS : SVITTU];
+}
+
+u64 Hart::tagVa(u64 va, u64 priv, bool virt, u64 mtMode) const {
+    const unsigned shift = mtMode == MT_MODE_TAG4 ? 5 : 4;
+    const bool sv39 = priv != PRIV_M
+                   && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39;
+    // Under Sv39, va[38:0] indexes [0, 2^38-1] for U and [2^38, 2^39-1] for
+    // S/HS/VS, matching Svatag's LOWEST/HIGHEST_VADDR_CURR_PRIV table.
+    const u64 idx = sv39 ? (va & ((1ull << 39) - 1)) : va;
+    return vittBase(priv, virt) + (idx >> shift);
+}
+
+bool Hart::overlapsVitt(u64 va, u64 len, u64 priv, bool virt, u64 mtMode, u64 *faultAddr) const {
+    if (len == 0) return false;
+    const unsigned shift = mtMode == MT_MODE_TAG4 ? 5 : 4;
+    const bool sv39 = priv != PRIV_M
+                   && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39;
+    const u64 base = vittBase(priv, virt);
+    u64 low, high;
+    if (sv39) {
+        if (priv == PRIV_U) {
+            low = 0;
+            high = (1ull << 38) - 1;
+        } else {
+            low = 1ull << 38;
+            high = (1ull << 39) - 1;
+        }
+    } else {
+        low = BARE_VITT_LOWEST;
+        high = BARE_VITT_HIGHEST;
+    }
+    const u64 start = base + (low >> shift);
+    const u64 end = base + (high >> shift);
+    if (end < start) return false;
+    const u64 accEnd = va + len - 1;
+    if (accEnd < va) {
+        if (va <= end || accEnd >= start) {
+            if (faultAddr) *faultAddr = (va >= start && va <= end) ? va : start;
+            return true;
+        }
+        return false;
+    }
+    if (va <= end && accEnd >= start) {
+        if (faultAddr) *faultAddr = va >= start ? va : start;
+        return true;
+    }
+    return false;
+}
+
+u8 Hart::loadTagByte(u64 tagAddr, u64 priv, bool virt) {
+    const u64 phys = translateAt(tagAddr, Access::Load, 1, priv, virt, nullptr, true);
+    try {
+        return static_cast<u8>(memory.read(phys, 1, Access::Load));
+    } catch (const Exception &e) {
+        throw Exception(e.code, tagAddr);
+    }
+}
+
+void Hart::checkRegularMemTag(u64 rawVaddr, u64 maskedVaddr, u64 len, Access /*type*/,
+                              bool hasLeaf0, u64 leaf0, bool hasLeaf1, u64 leaf1) {
+    static_assert(HSTATUS_VUMT_MODE_SHIFT - ENVCFG_MT_MODE_SHIFT == 16);
+    if (!((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | csrs.regs[MENVCFG]
+           | csrs.regs[MSECCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_MT_MODE_MASK))
+        [[likely]] return;
+    if (len == 0 || hlvx || spBaseAccess) return;
+    const u64 mstatus = csrs.regs[MSTATUS];
+    u64 effPriv = csrs.privilege;
+    bool effVirt = csrs.virt;
+    if (forcedVirt) {
+        if (csrs.regs[HSTATUS] & HSTATUS_MTAG_I) return;
+        effVirt = true;
+        effPriv = (csrs.regs[HSTATUS] & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+    } else if (mstatus & MSTATUS_MPRV) {
+        if (mstatus & MSTATUS_MTAG_I) return;
+        effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+        effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+    } else if (instrFetchMtag) {
+        return;
+    }
+    if (effPriv != PRIV_M && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR))
+        return;
+    const u64 mtMode = effectiveMtMode(effPriv, effVirt, forcedVirt, hlvx);
+    if (mtMode == MT_MODE_DISABLED) return;
+
+    const bool sv39 = effPriv != PRIV_M
+                   && (csrs.regs[effVirt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39;
+    if (sv39) {
+        const auto isTaggedPage = [&](u64 leaf) {
+            // Supervisor accesses to user pages never generate checked accesses.
+            if (effPriv == PRIV_S && (leaf & PTE_U)) return false;
+            return (leaf & PTE_MTAG) != 0 && (leaf & PTE_X) == 0;
+        };
+        // Rule 6: an access straddling a tagged-data page and a normal page is
+        // checked as a tagged-data page across both pages.
+        if (!((hasLeaf0 && isTaggedPage(leaf0)) || (hasLeaf1 && isTaggedPage(leaf1))))
+            return;
+    }
+
+    const unsigned width = mtMode == MT_MODE_TAG4 ? 4 : 7;
+    const u8 ptrTag = static_cast<u8>(rawVaddr >> (64 - width));
+    const u64 c0 = maskedVaddr & ~0xfull;
+    const u64 c1 = (maskedVaddr + len - 1) & ~0xfull;
+    for (u64 c = c0; ; c += 16) {
+        const u64 tva = tagVa(c, effPriv, effVirt, mtMode);
+        const u8 tb = loadTagByte(tva, effPriv, effVirt);
+        const u8 mcTag = mtMode == MT_MODE_TAG4
+                       ? (((c >> 4) & 1) ? static_cast<u8>(tb >> 4) : static_cast<u8>(tb & 0xf))
+                       : tb;
+        if (mcTag != ptrTag) throw Exception(EXCEPTION_SOFTWARE_CHECK, TVAL_SOFTWARE_CHECK_MTAG);
+        if (c == c1) break;
+    }
+}
+
+u64 Hart::executeGentag() {
+    const u64 mtMode = effectiveMtMode(csrs.privilege, csrs.virt, false, false);
+    if (mtMode == MT_MODE_DISABLED) return 0;
+    const unsigned width = mtMode == MT_MODE_TAG4 ? 4 : 7;
+    unsigned excl0Csr, excl1Csr;
+    if (csrs.privilege == PRIV_M) {
+        excl0Csr = MMTAGEXCLUDE0;
+        excl1Csr = MMTAGEXCLUDE1;
+    } else if (csrs.privilege == PRIV_S) {
+        excl0Csr = csrs.virt ? HENVMTAGEXCLUDE0 : MENVMTAGEXCLUDE0;
+        excl1Csr = csrs.virt ? HENVMTAGEXCLUDE1 : MENVMTAGEXCLUDE1;
+    } else {
+        excl0Csr = SENVMTAGEXCLUDE0;
+        excl1Csr = SENVMTAGEXCLUDE1;
+    }
+    const u64 lo = width == 4 ? (~csrs.regs[excl0Csr] & 0xffffull) : ~csrs.regs[excl0Csr];
+    const u64 hi = width == 4 ? 0 : ~csrs.regs[excl1Csr];
+    const unsigned permitted = static_cast<unsigned>(std::popcount(lo) + std::popcount(hi));
+    // Step xorshift64* state deterministically on each enabled gentag.
+    u64 x = tagPrngState;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    tagPrngState = x;
+    if (permitted == 0) return 0;
+    unsigned target = static_cast<unsigned>(((x & 0xffffull) * permitted) >> 16);
+    const unsigned loCnt = static_cast<unsigned>(std::popcount(lo));
+    u64 word = lo;
+    unsigned base = 0;
+    if (target >= loCnt) {
+        target -= loCnt;
+        word = hi;
+        base = 64;
+    }
+    unsigned tag = 0;
+    for (unsigned b = 0; b < 64; ++b) {
+        if ((word >> b) & 1) {
+            if (target == 0) {
+                tag = base + b;
+                break;
+            }
+            --target;
+        }
+    }
+    return static_cast<u64>(tag) << (64 - width);
+}
+
+u64 Hart::executeAddtag(u64 rs1Val, u32 imm4) const {
+    const u64 mtMode = effectiveMtMode(csrs.privilege, csrs.virt, false, false);
+    // When Zimt is implemented but disabled in the current execution
+    // environment, addtag copies rs1 into rd so pointers stay valid.
+    if (mtMode == MT_MODE_DISABLED) return rs1Val;
+    const unsigned width = mtMode == MT_MODE_TAG4 ? 4 : 7;
+    return rs1Val + (static_cast<u64>(imm4 & 0xf) << (64 - width));
+}
+
+void Hart::executeSettag(u64 rawRs1, u32 chunkCount) {
+    const u64 priv = csrs.privilege;
+    const bool virt = csrs.virt;
+    const u64 mtMode = effectiveMtMode(priv, virt, false, false);
+    if (mtMode == MT_MODE_DISABLED) return;
+    const unsigned width = mtMode == MT_MODE_TAG4 ? 4 : 7;
+    const u8 ptrTag = static_cast<u8>(rawRs1 >> (64 - width));
+    const u64 va0 = maskAddressFor(rawRs1, priv, virt, false, false, false) & ~0xfull;
+    const unsigned nChunks = (chunkCount & 0xf) + 1;
+    const bool sv39 = priv != PRIV_M
+                   && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39;
+
+    // Validate canonicality, VITT-overlap, translation and idempotency chunk by
+    // chunk before writing any byte, so a fault leaves tag memory untouched and
+    // matches the RTL's per-chunk pass order.
+    struct PendingTagByte {
+        u64 tva;
+        u64 phys;
+        u8 mask;
+        u8 val;
+    };
+    PendingTagByte bytes[16];
+    unsigned count = 0;
+
+    for (unsigned i = 0; i < nChunks; ++i) {
+        const u64 va = va0 + static_cast<u64>(i) * 16;
+        if (sv39 && sext<39>(va) != static_cast<i64>(va))
+            throw Exception(EXCEPTION_STORE_PAGE, va);
+        u64 vittFault = va;
+        if (overlapsVitt(va, 16, priv, virt, mtMode, &vittFault))
+            throw Exception(EXCEPTION_STORE_ACCESS, vittFault);
+        const u64 tva = tagVa(va, priv, virt, mtMode);
+        u8 mask, val;
+        if (mtMode == MT_MODE_TAG4) {
+            if ((va >> 4) & 1) {
+                mask = 0xf0;
+                val = static_cast<u8>(ptrTag << 4);
+            } else {
+                mask = 0x0f;
+                val = ptrTag;
+            }
+        } else {
+            mask = 0xff;
+            val = ptrTag;
+        }
+        if (count > 0 && bytes[count - 1].tva == tva) {
+            bytes[count - 1].mask |= mask;
+            bytes[count - 1].val |= val;
+        } else {
+            u64 leaf = 0;
+            const u64 phys = translateAt(tva, Access::Store, 1, priv, virt, &leaf, true);
+            if (!memory.inRam(phys, 1) || (leaf & PTE_PBMT_MASK) == (2ull << PTE_PBMT_SHIFT))
+                throw Exception(EXCEPTION_STORE_ACCESS, tva);
+            bytes[count++] = {tva, phys, mask, val};
+        }
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        u8 out = bytes[i].val;
+        if (bytes[i].mask != 0xff) {
+            const u8 cur = static_cast<u8>(memory.read(bytes[i].phys, 1, Access::Load));
+            out = static_cast<u8>((cur & ~bytes[i].mask) | bytes[i].val);
+        }
+        memory.write(bytes[i].phys, 1, out, Access::Store);
+    }
+}
+
+void Hart::executeChecktag(u64 rawRs1, u32 chunkCount) {
+    const u64 priv = csrs.privilege;
+    const bool virt = csrs.virt;
+    const u64 mtMode = effectiveMtMode(priv, virt, false, false);
+    if (mtMode == MT_MODE_DISABLED) return;
+    const unsigned width = mtMode == MT_MODE_TAG4 ? 4 : 7;
+    const u8 ptrTag = static_cast<u8>(rawRs1 >> (64 - width));
+    const u64 va0 = maskAddressFor(rawRs1, priv, virt, false, false, false) & ~0xfull;
+    const unsigned nChunks = (chunkCount & 0xf) + 1;
+    const bool sv39 = priv != PRIV_M
+                   && (csrs.regs[virt ? VSATP : SATP] >> SATP_MODE_SHIFT) == SATP_MODE_SV39;
+
+    for (unsigned i = 0; i < nChunks; ++i) {
+        const u64 va = va0 + static_cast<u64>(i) * 16;
+        if (sv39 && sext<39>(va) != static_cast<i64>(va))
+            throw Exception(EXCEPTION_LOAD_PAGE, va);
+        const u64 tva = tagVa(va, priv, virt, mtMode);
+        const u8 tb = loadTagByte(tva, priv, virt);
+        const u8 mcTag = mtMode == MT_MODE_TAG4
+                       ? (((va >> 4) & 1) ? static_cast<u8>(tb >> 4) : static_cast<u8>(tb & 0xf))
+                       : tb;
+        if (mcTag != ptrTag) throw Exception(EXCEPTION_SOFTWARE_CHECK, TVAL_SOFTWARE_CHECK_MTAG);
+    }
+}
+
+u64 Hart::translate(u64 vaddr, Access type, u64 len, u64 *leafOut) {
     // MPRV redirects load/store (never fetch) through MPP's privilege, and
     // with MPV through a guest's translation; a hypervisor load or store
     // goes through a guest's at hstatus.SPVP's privilege.
@@ -3223,12 +3627,18 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
             virt = (mstatus & MSTATUS_MPV) && priv != PRIV_M;
         }
     }
-    if (virt) [[unlikely]] return translateGuest(vaddr, type, len, priv);
+    return translateAt(vaddr, type, len, priv, virt, leafOut, false);
+}
+
+u64 Hart::translateAt(u64 vaddr, Access type, u64 len, u64 priv, bool virt,
+                      u64 *leafOut, bool tagAccess) {
+    if (virt) [[unlikely]] return translateGuest(vaddr, type, len, priv, leafOut, tagAccess);
 
     const u64 satp = csrs.regs[SATP];
     if (priv == PRIV_M || (satp >> SATP_MODE_SHIFT) != SATP_MODE_SV39) {
         // M-mode is bound only by locked entries, and needs no look without.
         if (priv != PRIV_M || csrs.pmpBindsM) pmpCheck(vaddr, vaddr, len, type, priv);
+        if (leafOut) *leafOut = 0;
         return vaddr;
     }
 
@@ -3236,6 +3646,8 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
         flushTlb();
         csrs.pmpChanged = false;
     }
+    // Tag loads require read permission (--R) without relying on MXR.
+    const u64 mstatus = tagAccess ? (csrs.regs[MSTATUS] & ~MSTATUS_MXR) : csrs.regs[MSTATUS];
     // A non-canonical vaddr never matches: entries are only filled from
     // canonical ones, and the tag keeps every upper bit.
     TlbEntry &entry = (type == Access::Fetch ? itlb : dtlb)
@@ -3253,6 +3665,7 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
         // fault if there is one.
         if (!(entry.pte & (static_cast<u64>(pmpNeed(type)) << TLB_PMP_SHIFT))) [[unlikely]]
             pmpCheck(phys, vaddr, len, type, priv);
+        if (leafOut) *leafOut = entry.pte;
         return phys;
     }
 
@@ -3266,6 +3679,7 @@ u64 Hart::translate(u64 vaddr, Access type, u64 len) {
              satp};
     const u64 phys = (page << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
     if (!(perms & pmpNeed(type))) pmpCheck(phys, vaddr, len, type, priv);
+    if (leafOut) *leafOut = leaf;
     return phys;
 }
 
@@ -3307,16 +3721,19 @@ u64 Hart::walkSv39(u64 vaddr, Access type, u64 priv, u64 status, bool pbmte, u64
         bool readable = pte & PTE_R;
         bool writable = pte & PTE_W;
         // Write-without-read is a reserved encoding, so it faults rather than
-        // being taken for a writable page.
-        if (!(pte & PTE_V) || (!readable && writable) || (pte & PTE_RESERVED_MASK)) {
+        // being taken for a writable page. On a first-stage leaf, PTE_MTAG is
+        // valid (and ignored when MT is disabled); on a non-leaf it is rejected
+        // below along with D/A/U/PBMT/N.
+        if (!(pte & PTE_V) || (!readable && writable) || (pte & PTE_LEAF_RESERVED_MASK)) {
             throwPageFault(type, vaddr);
         }
 
         if (!readable && !(pte & PTE_X)) {
             // Neither R nor X means this PTE points at the next level down, and
             // D/A/U are reserved on one that does, and so are PBMT (Svpbmt
-            // leaves it for future use there, PBMTE or not) and Svnapot's N.
-            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) {
+            // leaves it for future use there, PBMTE or not), Svnapot's N and
+            // Zimt's MTAG.
+            if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N | PTE_MTAG)) {
                 throwPageFault(type, vaddr);
             }
             root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
@@ -3448,7 +3865,8 @@ u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64
 // entries and HS's never match each other's lookups. An entry keeps the
 // VS-stage leaf, with the G-stage leaf's flags and PBMT in its PPN field
 // (TLB_GSTAGE_SHIFT), so that a hit rechecks both stages' permissions live.
-[[gnu::noinline]] u64 Hart::translateGuest(u64 vaddr, Access type, u64 len, u64 priv) {
+[[gnu::noinline]] u64 Hart::translateGuest(u64 vaddr, Access type, u64 len, u64 priv,
+                                         u64 *leafOut, bool tagAccess) {
     if (csrs.pmpChanged) [[unlikely]] {
         flushTlb();
         csrs.pmpChanged = false;
@@ -3456,8 +3874,8 @@ u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64
     const u64 vsatp = csrs.regs[VSATP];
     const bool vsBare = (vsatp >> SATP_MODE_SHIFT) != SATP_MODE_SV39;
     const u64 tag = guestTag(vsBare ? 0 : vsatp, csrs.regs[HGATP]);
-    const u64 mstatus = csrs.regs[MSTATUS];
-    const u64 vsstatus = csrs.regs[VSSTATUS];
+    const u64 mstatus = tagAccess ? (csrs.regs[MSTATUS] & ~MSTATUS_MXR) : csrs.regs[MSTATUS];
+    const u64 vsstatus = tagAccess ? (csrs.regs[VSSTATUS] & ~MSTATUS_MXR) : csrs.regs[VSSTATUS];
     // The VS-stage sees vsstatus.SUM, and MXR from either status.
     const u64 status = (vsstatus & MSTATUS_SUM) | ((vsstatus | mstatus) & MSTATUS_MXR);
     const bool vsPbmte = csrs.regs[HENVCFG] & MENVCFG_PBMTE;
@@ -3475,6 +3893,7 @@ u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64
             const u64 phys = (entry.ppn << PAGE_SHIFT) | (vaddr & (PGSIZE - 1));
             if (!(entry.pte & (static_cast<u64>(pmpNeed(type)) << TLB_PMP_SHIFT))) [[unlikely]]
                 pmpCheck(phys, vaddr, len, type, priv);
+            if (leafOut) *leafOut = vsBare ? 0 : entry.pte;
             return phys;
         }
     }
@@ -3501,6 +3920,7 @@ u64 Hart::gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64
         if (hlvx && !csrs.pmpGrants(phys, len, PMP_X, priv)) throwAccessFault(type, vaddr);
         pmpCheck(phys, vaddr, len, type, priv);
     }
+    if (leafOut) *leafOut = vsBare ? 0 : leaf;
     return phys;
 }
 
@@ -3528,22 +3948,44 @@ u64 Hart::guestTag(u64 vsatp, u64 hgatp) {
 }
 
 u64 Hart::load(u64 vaddr, u64 len, Access type) {
+    const u64 masked = maskAddress(vaddr);
     if (COMMIT_RECORDING && memLog) [[unlikely]] {
-        const u64 masked = maskAddress(vaddr);
-        const u64 value = loadMasked(masked, len, type);
+        const u64 value = loadMasked(vaddr, masked, len, type);
         memLog->push_back({masked, len, value, false});
         return value;
     }
-    return loadMasked(maskAddress(vaddr), len, type);
+    return loadMasked(vaddr, masked, len, type);
 }
 
-[[gnu::always_inline]] inline u64 Hart::loadMasked(u64 vaddr, u64 len, Access type) {
+[[gnu::always_inline]] inline u64 Hart::loadMasked(u64 rawVaddr, u64 vaddr, u64 len, Access type) {
     if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, false);
+    const bool mtAny = ((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | csrs.regs[MENVCFG]
+                         | csrs.regs[MSECCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_MT_MODE_MASK) != 0;
+    if (mtAny) [[unlikely]] {
+        const u64 mstatus = csrs.regs[MSTATUS];
+        u64 effPriv = csrs.privilege;
+        bool effVirt = csrs.virt;
+        if (forcedVirt) {
+            effVirt = true;
+            effPriv = (csrs.regs[HSTATUS] & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+        } else if (mstatus & MSTATUS_MPRV) {
+            effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+            effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+        }
+        const bool mxrOff = effPriv != PRIV_M
+                         && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR);
+        const u64 mtMode = mxrOff ? MT_MODE_DISABLED : effectiveMtMode(effPriv, effVirt, forcedVirt, hlvx);
+        u64 vittFault = vaddr;
+        if (mtMode != MT_MODE_DISABLED && overlapsVitt(vaddr, len, effPriv, effVirt, mtMode, &vittFault))
+            throwAccessFault(type, vittFault);
+    }
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
         // A fault on the translated physical access still names the vaddr
         // that caused it; translate's own already do.
-        const u64 phys = translate(vaddr, type, len);
+        u64 leaf = 0;
+        const u64 phys = translate(vaddr, type, len, mtAny ? &leaf : nullptr);
+        if (mtAny) [[unlikely]] checkRegularMemTag(rawVaddr, vaddr, len, type, true, leaf, false, 0);
         try {
             return memory.read(phys, len, type);
         } catch (const Exception &e) {
@@ -3554,13 +3996,15 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
     // load crosses page boundaries
     u64 lowLen = PGSIZE - offset;
     u64 low, high;
-    const u64 lowPhys = translate(vaddr, type, lowLen);
+    u64 leaf0 = 0, leaf1 = 0;
+    const u64 lowPhys = translate(vaddr, type, lowLen, mtAny ? &leaf0 : nullptr);
+    const u64 highPhys = translate(vaddr + lowLen, type, len - lowLen, mtAny ? &leaf1 : nullptr);
+    if (mtAny) [[unlikely]] checkRegularMemTag(rawVaddr, vaddr, len, type, true, leaf0, true, leaf1);
     try {
         low = memory.read(lowPhys, lowLen, type);
     } catch (const Exception &e) {
         throw Exception(e.code, vaddr);
     }
-    const u64 highPhys = translate(vaddr + lowLen, type, len - lowLen);
     try {
         high = memory.read(highPhys, len - lowLen, type);
     } catch (const Exception &e) {
@@ -3570,20 +4014,42 @@ u64 Hart::load(u64 vaddr, u64 len, Access type) {
 }
 
 void Hart::store(u64 vaddr, u64 len, u64 value) {
-    vaddr = maskAddress(vaddr);
+    const u64 masked = maskAddress(vaddr);
     if (COMMIT_RECORDING && memLog) [[unlikely]] {
-        storeMasked(vaddr, len, value);
-        memLog->push_back({vaddr, len, len < 8 ? value & ((1ull << (8 * len)) - 1) : value, true});
+        storeMasked(vaddr, masked, len, value);
+        memLog->push_back({masked, len, len < 8 ? value & ((1ull << (8 * len)) - 1) : value, true});
         return;
     }
-    storeMasked(vaddr, len, value);
+    storeMasked(vaddr, masked, len, value);
 }
 
-[[gnu::always_inline]] inline void Hart::storeMasked(u64 vaddr, u64 len, u64 value) {
+[[gnu::always_inline]] inline void Hart::storeMasked(u64 rawVaddr, u64 vaddr, u64 len, u64 value) {
     if (!watchpoints.empty()) [[unlikely]] checkWatch(vaddr, len, true);
+    const bool mtAny = ((csrs.regs[SENVCFG] | csrs.regs[HENVCFG] | csrs.regs[MENVCFG]
+                         | csrs.regs[MSECCFG] | (csrs.regs[HSTATUS] >> 16)) & ENVCFG_MT_MODE_MASK) != 0;
+    if (mtAny) [[unlikely]] {
+        const u64 mstatus = csrs.regs[MSTATUS];
+        u64 effPriv = csrs.privilege;
+        bool effVirt = csrs.virt;
+        if (forcedVirt) {
+            effVirt = true;
+            effPriv = (csrs.regs[HSTATUS] & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+        } else if (mstatus & MSTATUS_MPRV) {
+            effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+            effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+        }
+        const bool mxrOff = effPriv != PRIV_M
+                         && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR);
+        const u64 mtMode = mxrOff ? MT_MODE_DISABLED : effectiveMtMode(effPriv, effVirt, forcedVirt, hlvx);
+        u64 vittFault = vaddr;
+        if (mtMode != MT_MODE_DISABLED && overlapsVitt(vaddr, len, effPriv, effVirt, mtMode, &vittFault))
+            throw Exception(EXCEPTION_STORE_ACCESS, vittFault);
+    }
     u64 offset = vaddr & (PGSIZE - 1);
     if (offset + len <= PGSIZE) {
-        const u64 phys = translate(vaddr, Access::Store, len);
+        u64 leaf = 0;
+        const u64 phys = translate(vaddr, Access::Store, len, mtAny ? &leaf : nullptr);
+        if (mtAny) [[unlikely]] checkRegularMemTag(rawVaddr, vaddr, len, Access::Store, true, leaf, false, 0);
         try {
             memory.write(phys, len, value, Access::Store);
         } catch (const Exception &e) {
@@ -3592,12 +4058,13 @@ void Hart::store(u64 vaddr, u64 len, u64 value) {
         return;
     }
 
-    // The store crosses a page boundary. Both pages are translated before
-    // either is written, so a page fault on the second leaves no half-store
-    // behind in the first.
+    // The store crosses a page boundary. Both pages are translated and
+    // tag-checked before either is written, so a fault leaves no half-store.
     u64 lowLen = PGSIZE - offset;
-    const u64 lowPhys = translate(vaddr, Access::Store, lowLen);
-    const u64 highPhys = translate(vaddr + lowLen, Access::Store, len - lowLen);
+    u64 leaf0 = 0, leaf1 = 0;
+    const u64 lowPhys = translate(vaddr, Access::Store, lowLen, mtAny ? &leaf0 : nullptr);
+    const u64 highPhys = translate(vaddr + lowLen, Access::Store, len - lowLen, mtAny ? &leaf1 : nullptr);
+    if (mtAny) [[unlikely]] checkRegularMemTag(rawVaddr, vaddr, len, Access::Store, true, leaf0, true, leaf1);
     try {
         memory.write(lowPhys, lowLen, value, Access::Store);
     } catch (const Exception &e) {
@@ -3671,6 +4138,18 @@ void Hart::cacheBlockManage(u64 vaddr) {
     // must be RAM or in one device window. Every fault is reported as a
     // store's, at rs1 rather than the block's base, as sail does.
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
+    const u64 mstatus = csrs.regs[MSTATUS];
+    u64 effPriv = csrs.privilege;
+    bool effVirt = csrs.virt;
+    if (mstatus & MSTATUS_MPRV) {
+        effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+        effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+    }
+    const bool mxrOff = effPriv != PRIV_M
+                     && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR);
+    const u64 mtMode = mxrOff ? MT_MODE_DISABLED : effectiveMtMode(effPriv, effVirt, false, false);
+    if (mtMode != MT_MODE_DISABLED && overlapsVitt(block, CACHE_BLOCK_SIZE, effPriv, effVirt, mtMode))
+        throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
     try {
         if (!memory.mapped(translate(block, Access::Load, CACHE_BLOCK_SIZE), CACHE_BLOCK_SIZE))
             throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
@@ -3684,8 +4163,8 @@ void Hart::cacheBlockManage(u64 vaddr) {
     }
 }
 
-void Hart::cacheBlockZero(u64 vaddr) {
-    vaddr = maskAddress(vaddr);
+void Hart::cacheBlockZero(u64 rawVaddr) {
+    const u64 vaddr = maskAddress(rawVaddr);
     // One translation covers the block, which cannot cross a page: it is a
     // store's, so W and D are needed and faults are a store's already. Only
     // main memory supports CBO.ZERO (sail.json's supports_cbo_zero), so a
@@ -3693,21 +4172,37 @@ void Hart::cacheBlockZero(u64 vaddr) {
     // effects. Faults name rs1, as in sail.
     const u64 block = vaddr & ~(CACHE_BLOCK_SIZE - 1);
     if (!watchpoints.empty()) [[unlikely]] checkWatch(block, CACHE_BLOCK_SIZE, true);
+    const u64 mstatus = csrs.regs[MSTATUS];
+    u64 effPriv = csrs.privilege;
+    bool effVirt = csrs.virt;
+    if (mstatus & MSTATUS_MPRV) {
+        effPriv = (mstatus >> MSTATUS_MPP_SHIFT) & MSTATUS_MPP_MASK;
+        effVirt = (mstatus & MSTATUS_MPV) && effPriv != PRIV_M;
+    }
+    const bool mxrOff = effPriv != PRIV_M
+                     && ((mstatus | (effVirt ? csrs.regs[VSSTATUS] : 0)) & MSTATUS_MXR);
+    const u64 mtMode = mxrOff ? MT_MODE_DISABLED : effectiveMtMode(effPriv, effVirt, false, false);
+    if (mtMode != MT_MODE_DISABLED && overlapsVitt(block, CACHE_BLOCK_SIZE, effPriv, effVirt, mtMode))
+        throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
+    u64 leaf = 0;
+    u64 phys;
     try {
-        const u64 phys = translate(block, Access::Store, CACHE_BLOCK_SIZE);
+        phys = translate(block, Access::Store, CACHE_BLOCK_SIZE, &leaf);
         if (!memory.inRam(phys, CACHE_BLOCK_SIZE))
             throw Exception(EXCEPTION_STORE_ACCESS, vaddr);
-        // A doubleword can straddle two abutting regions, which takes it a
-        // byte at a time.
-        for (u64 at = phys; at < phys + CACHE_BLOCK_SIZE; at += 8) {
-            if (memory.findRegion(at, 8)) {
-                memory.write(at, 8, 0, Access::Store);
-            } else {
-                for (u64 i = 0; i < 8; ++i) memory.write(at + i, 1, 0, Access::Store);
-            }
-        }
     } catch (const Exception &e) {
         throw e.at(vaddr);
+    }
+    if (mtMode != MT_MODE_DISABLED)
+        checkRegularMemTag(rawVaddr, block, CACHE_BLOCK_SIZE, Access::Store, true, leaf, false, 0);
+    // A doubleword can straddle two abutting regions, which takes it a
+    // byte at a time.
+    for (u64 at = phys; at < phys + CACHE_BLOCK_SIZE; at += 8) {
+        if (memory.findRegion(at, 8)) {
+            memory.write(at, 8, 0, Access::Store);
+        } else {
+            for (u64 i = 0; i < 8; ++i) memory.write(at + i, 1, 0, Access::Store);
+        }
     }
 }
 
@@ -3817,13 +4312,15 @@ u32 Hart::fetchInstr(u64 vaddr) {
         // needs that half is the halfword path's to find out. Every other
         // fault translate raises names vaddr, and is the fetch's.
         u64 phys;
+        u64 leaf = 0;
         try {
-            phys = translate(vaddr, Access::Fetch, 4);
+            phys = translate(vaddr, Access::Fetch, 4, &leaf);
         } catch (const Exception &e) {
             if (e.val != vaddr + 2) throw;
             goto halves;
         }
         if (const MemRegion *region = memory.findRegion(phys, 4)) {
+            instrFetchMtag = (leaf & PTE_MTAG) != 0;
             const u32 raw = static_cast<u32>(region->read(phys, 4, Access::Fetch));
             return (raw & 3) == 3 ? raw : (raw & 0xffff);
         }
@@ -3832,10 +4329,10 @@ u32 Hart::fetchInstr(u64 vaddr) {
     }
 
 halves:
-    const auto half = [&](u64 addr) -> u32 {
+    const auto half = [&](u64 addr, u64 &leafOut) -> u32 {
         try {
             return static_cast<u32>(
-                memory.read(translate(addr, Access::Fetch, 2), 2, Access::Fetch));
+                memory.read(translate(addr, Access::Fetch, 2, &leafOut), 2, Access::Fetch));
         } catch (const Exception &e) {
             // translate reports the PTE it stumbled on and Memory the physical
             // address, but a fetch fault names the virtual address of the half
@@ -3845,11 +4342,18 @@ halves:
         }
     };
 
-    const u32 low = half(vaddr);
+    u64 lowLeaf = 0;
+    const u32 low = half(vaddr, lowLeaf);
     if ((low & 3) != 3) {
+        instrFetchMtag = (lowLeaf & PTE_MTAG) != 0;
         return low;
     }
-    return low | (half(vaddr + 2) << 16);
+    u64 highLeaf = 0;
+    const u32 high = half(vaddr + 2, highLeaf);
+    // Rule 5: an instruction straddling a tagcheck-exempt code page and a
+    // normal code page is treated as fetched from a normal code page.
+    instrFetchMtag = ((lowLeaf & PTE_MTAG) != 0) && ((highLeaf & PTE_MTAG) != 0);
+    return low | (high << 16);
 }
 
 static u64 trapVector(u64 tvec, u64 code, bool interrupt) {
@@ -3897,6 +4401,7 @@ void Hart::trapEntry(const Exception &e) {
         case EXCEPTION_STORE_PAGE:
         case EXCEPTION_LOAD_GUEST_PAGE:
         case EXCEPTION_STORE_GUEST_PAGE:
+        case EXCEPTION_SOFTWARE_CHECK:
             gva = dataAccessVirt();
             break;
         default:
@@ -3946,6 +4451,8 @@ void Hart::trapEntry(const Exception &e) {
             if (fromVirt) h = (h & ~HSTATUS_SPVP) | (priv == PRIV_S ? HSTATUS_SPVP : 0);
             h = (h & ~HSTATUS_SPV) | (fromVirt ? HSTATUS_SPV : 0);
             h = (h & ~HSTATUS_GVA) | (gva ? HSTATUS_GVA : 0);
+            if (e.tinst != 0)
+                h = (h & ~HSTATUS_MTAG_I) | (instrFetchMtag ? HSTATUS_MTAG_I : 0);
             csrs.regs[HSTATUS] = h;
             csrs.privilege = PRIV_S;
             csrs.virt = false;
@@ -3965,6 +4472,8 @@ void Hart::trapEntry(const Exception &e) {
     mstatus &= ~MSTATUS_MIE;
     mstatus = (mstatus & ~MSTATUS_MPV) | (fromVirt ? MSTATUS_MPV : 0);
     mstatus = (mstatus & ~MSTATUS_GVA) | (gva ? MSTATUS_GVA : 0);
+    if (e.tinst != 0)
+        mstatus = (mstatus & ~MSTATUS_MTAG_I) | (instrFetchMtag ? MSTATUS_MTAG_I : 0);
     csrs.regs[MSTATUS] = mstatus;
     csrs.privilege = PRIV_M;
     csrs.virt = false;
@@ -4047,6 +4556,7 @@ std::optional<u64> Hart::pendingInterrupt() {
 void Hart::step() {
     trapped = false;
     forcedVirt = hlvx = false;
+    instrFetchMtag = spBaseAccess = false;
     // The mode the step runs in, as the counters' inhibit bits see it.
     const u64 priv = csrs.mode();
     memory.tickDevices(*this, ++stepCount);

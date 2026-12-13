@@ -29,6 +29,10 @@ constexpr u64 EXCEPTION_INSTR_PAGE = 12;
 constexpr u64 EXCEPTION_LOAD_PAGE = 13;
 constexpr u64 EXCEPTION_STORE_PAGE = 15;
 constexpr u64 EXCEPTION_DOUBLE_TRAP = 16;
+// Zimt (and Zicfilp/Zicfiss): Software Check exception. A memory tag mismatch
+// reports TVAL_SOFTWARE_CHECK_MTAG (4) in xtval.
+constexpr u64 EXCEPTION_SOFTWARE_CHECK = 18;
+constexpr u64 TVAL_SOFTWARE_CHECK_MTAG = 4;
 // H's causes: an ECALL from VS-mode, the guest-page faults G-stage
 // translation raises (stval/mtval the guest virtual address, htval/mtval2
 // the guest physical one >> 2), and the virtual-instruction exception, which
@@ -394,6 +398,10 @@ constexpr u32 FUNCT7_MOP_FIXED_BITS = 0b1000000;
 constexpr u32 FUNCT7_MOP_RR_BIT = 0b0000001;
 constexpr u32 RS2_MOP_R_FIXED_MASK = 0b11100;
 constexpr u32 RS2_MOP_R_FIXED_BITS = 0b11100;
+// Zimt instructions carved out of Zimop's MOP.RR.0 (settag) and MOP.RR.1
+// (gentag, addtag, checktag), all with rs2[4] == 0.
+constexpr u32 FUNCT7_MOP_RR_0 = 0b1000001;
+constexpr u32 FUNCT7_MOP_RR_1 = 0b1000011;
 
 constexpr u64 PRIV_U = 0b00;
 constexpr u64 PRIV_S = 0b01;
@@ -471,6 +479,31 @@ constexpr unsigned SIP = 0x144;
 constexpr unsigned STIMECMP = 0x14d;
 // Supervisor Protection and Translation
 constexpr unsigned SATP = 0x180;
+// Svatag / Smvatag & Zimt CSRs. Exact CSR numbers for the VITT bases and
+// tag-generation exclusion masks are not yet allocated in the draft spec;
+// these provisional standard-space addresses are centralized here and in
+// rtl/core_pkg.sv so they can be updated in one place upon ratification.
+// VITT base CSRs are 4 KiB aligned (bits 11:0 read-only zero).
+constexpr unsigned SVITTU = 0x182;
+constexpr unsigned SVITTS = 0x183;
+constexpr unsigned SENVMTAGEXCLUDE0 = 0x184;
+constexpr unsigned SENVMTAGEXCLUDE1 = 0x185;
+constexpr unsigned VSVITTU = 0x282;
+constexpr unsigned VSVITTS = 0x283;
+constexpr unsigned MVITT = 0x382;
+constexpr unsigned HENVMTAGEXCLUDE0 = 0x684;
+constexpr unsigned HENVMTAGEXCLUDE1 = 0x685;
+constexpr unsigned MSECCFG = 0x747;
+constexpr unsigned MMTAGEXCLUDE0 = 0x748;
+constexpr unsigned MMTAGEXCLUDE1 = 0x749;
+constexpr unsigned MENVMTAGEXCLUDE0 = 0x74a;
+constexpr unsigned MENVMTAGEXCLUDE1 = 0x74b;
+constexpr u64 VITT_BASE_MASK = ~0xfffull;
+// Implementation-defined VITT-protected virtual range in Bare/M-mode
+// (mte_vatag.adoc leaves Bare/M-mode LOWEST/HIGHEST implementation-defined):
+// covers the standard 2 GiB RAM window [0x8000_0000, 0xffff_ffff].
+constexpr u64 BARE_VITT_LOWEST = 0x80000000ull;
+constexpr u64 BARE_VITT_HIGHEST = 0xffffffffull;
 
 // Hypervisor (H). HS-mode reaches these and the VS CSRs below; from VS or VU
 // any access HS-mode could make is a virtual-instruction exception instead.
@@ -519,14 +552,20 @@ constexpr u64 HSTATUS_GVA = 1ull << 6;
 constexpr u64 HSTATUS_SPV = 1ull << 7;
 constexpr u64 HSTATUS_SPVP = 1ull << 8;
 constexpr u64 HSTATUS_HU = 1ull << 9;
+// Zimt: emulates PTE.MTAG for the code page on HLV*/HSV* (suppresses tag
+// checks when set), and selects xMT_MODE for HLV*/HSV* executed from HU-mode.
+constexpr u64 HSTATUS_MTAG_I = 1ull << 10;
 constexpr u64 HSTATUS_VTVM = 1ull << 20;
 constexpr u64 HSTATUS_VTW = 1ull << 21;
 constexpr u64 HSTATUS_VTSR = 1ull << 22;
 constexpr unsigned HSTATUS_HUPMM_SHIFT = 48;
 constexpr u64 HSTATUS_HUPMM_MASK = 3ull << HSTATUS_HUPMM_SHIFT;
+constexpr unsigned HSTATUS_VUMT_MODE_SHIFT = 50;
+constexpr u64 HSTATUS_VUMT_MODE_MASK = 3ull << HSTATUS_VUMT_MODE_SHIFT;
 constexpr u64 HSTATUS_VSXL_64 = 2ull << 32;
 constexpr u64 HSTATUS_WRITABLE = HSTATUS_GVA | HSTATUS_SPV | HSTATUS_SPVP | HSTATUS_HU
-                                 | HSTATUS_VTVM | HSTATUS_VTW | HSTATUS_VTSR | HSTATUS_HUPMM_MASK;
+                                 | HSTATUS_MTAG_I | HSTATUS_VTVM | HSTATUS_VTW | HSTATUS_VTSR
+                                 | HSTATUS_HUPMM_MASK | HSTATUS_VUMT_MODE_MASK;
 
 // hgatp. Sv39x4 is Sv39 with a root table four times the size, so a guest
 // physical address has 41 bits and the root page number's low two bits are
@@ -606,8 +645,11 @@ constexpr u64 MSTATUS_FS_DIRTY = 3;
 constexpr u64 MSTATUS_SD = 1ull << 63;
 // H: MPV is the V an MRET returns to, as MPP is the privilege, and GVA says
 // the trap into M-mode wrote a guest virtual address to mtval.
+// Zimt: MTAG_I (bit 40) suppresses tag checks on MPRV=1 loads/stores and
+// captures the code-page MTAG bit when a trap to M-mode writes nonzero mtinst.
 constexpr u64 MSTATUS_GVA = 1ull << 38;
 constexpr u64 MSTATUS_MPV = 1ull << 39;
+constexpr u64 MSTATUS_MTAG_I = 1ull << 40;
 // The fields both mstatus and vsstatus hold, at the same places.
 constexpr u64 MSTATUS_SIE = 1ull << 1;
 constexpr u64 MSTATUS_MIE = 1ull << 3;
@@ -680,37 +722,43 @@ constexpr u64 ENVCFG_CBIE_ILLEGAL = 0b00;
 constexpr u64 ENVCFG_CBIE_RESERVED = 0b10;
 constexpr u64 ENVCFG_CBCFE = 1ull << 6;
 constexpr u64 ENVCFG_CBZE = 1ull << 7;
-// Ssnpm: senvcfg.PMM sets how many upper bits of a U-mode data address are
-// ignored -- none (0b00), 7 (0b10) or 16 (0b11). 0b01 is reserved, and a
-// write of it keeps the field's old value, as sail's legalizer does. The
-// same field in menvcfg (Smnpm, masking for S) and mseccfg (Smmpm, for M)
-// is not implemented: RVA23 asks only for U's, so menvcfg.PMM is read-only
-// zero and sail.json leaves both unsupported.
+// Pointer masking (Ssnpm, Smnpm, Smmpm) and Zimt memory tagging (MT_MODE).
+// PMM (bits 33:32) sets how many upper bits of a data address are ignored:
+// none (0b00), 7 (0b10) or 16 (0b11); 0b01 is reserved and keeps the old value.
+// MT_MODE (bits 35:34) enables Zimt and sets pointer_tag_width (0b00 off,
+// 0b01 reserved -> keeps old value, 0b10 4-bit pointer/memory tag, 0b11 7-bit
+// pointer / 8-bit memory tag). Memory tagging requires pointer masking to be
+// enabled in the same execution environment.
 constexpr unsigned ENVCFG_PMM_SHIFT = 32;
 constexpr u64 ENVCFG_PMM_MASK = 3ull << ENVCFG_PMM_SHIFT;
 constexpr u64 ENVCFG_PMM_RESERVED = 0b01;
 constexpr u64 ENVCFG_PMM_PMLEN7 = 0b10;
 constexpr u64 ENVCFG_PMM_PMLEN16 = 0b11;
+constexpr unsigned ENVCFG_MT_MODE_SHIFT = 34;
+constexpr u64 ENVCFG_MT_MODE_MASK = 3ull << ENVCFG_MT_MODE_SHIFT;
+constexpr u64 MT_MODE_DISABLED = 0b00;
+constexpr u64 MT_MODE_RESERVED = 0b01;
+constexpr u64 MT_MODE_TAG4 = 0b10;
+constexpr u64 MT_MODE_TAG7 = 0b11;
 constexpr u64 ENVCFG_CBO_WRITABLE =
     ENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
-constexpr u64 ENVCFG_SENVCFG_WRITABLE = ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK;
-constexpr u64 MENVCFG_WRITABLE = MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_CBO_WRITABLE;
+constexpr u64 ENVCFG_SENVCFG_WRITABLE =
+    ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK | ENVCFG_MT_MODE_MASK;
+constexpr u64 MENVCFG_WRITABLE =
+    MENVCFG_STCE | MENVCFG_PBMTE | ENVCFG_CBO_WRITABLE | ENVCFG_PMM_MASK | ENVCFG_MT_MODE_MASK;
 // henvcfg is VS-mode's menvcfg: the same cache-block enables, STCE and PBMTE
-// (each writable only while menvcfg's is set, as Spike has it), and PMM,
-// which with Ssnpm masks VS-mode's data addresses.
-constexpr u64 HENVCFG_WRITABLE = MENVCFG_WRITABLE | ENVCFG_PMM_MASK;
-// Smstateen. mstateenN's SE bit lets the modes below M reach sstateenN, and
-// mstateen0's ENVCFG lets them reach senvcfg. Every other bit gates state
-// this hart lacks (Zcmt's jvt, the AIA, Sdtrig's scontext, Ssqosid, Ssctr;
-// FCSR only matters under Zfinx) or custom state (C), so is read-only zero,
-// as sail.json's C_readonly_zero has it. That leaves SE1-3 nothing to
-// enable -- sstateen1-3 hold no bits -- so they are read-only zero as well
-// (sail's legalize_mstateen1-3), and sstateen1-3 trap below M for good.
+// (each writable only while menvcfg's is set, as Spike has it), PMM and MT_MODE.
+constexpr u64 HENVCFG_WRITABLE = MENVCFG_WRITABLE;
+constexpr u64 MSECCFG_WRITABLE = ENVCFG_PMM_MASK | ENVCFG_MT_MODE_MASK;
+// Smstateen. mstateenN's SE bit lets the modes below M reach sstateenN,
+// mstateen0's ENVCFG lets them reach senvcfg/henvcfg, and MT (provisional bit
+// 55, matching rtl/core_pkg.sv) gates the Zimt/Svatag CSRs below M.
 constexpr unsigned MSTATEEN0 = 0x30c;
 constexpr unsigned MSTATEEN3 = 0x30f;
 constexpr u64 STATEEN_SE = 1ull << 63;
 constexpr u64 MSTATEEN0_ENVCFG = 1ull << 62;
-constexpr u64 MSTATEEN0_WRITABLE = STATEEN_SE | MSTATEEN0_ENVCFG;
+constexpr u64 MSTATEEN0_MT = 1ull << 55;
+constexpr u64 MSTATEEN0_WRITABLE = STATEEN_SE | MSTATEEN0_ENVCFG | MSTATEEN0_MT;
 // Debug/Trace Registers
 constexpr unsigned TSELECT = 0x7a0;
 constexpr unsigned TDATA1 = 0x7a1;
@@ -765,6 +813,7 @@ constexpr u64 COUNTINHIBIT_IMPLEMENTED = 0xfffffffd;
 // With H, M-mode may also hand HS-mode the ECALL from VS-mode, the guest-page
 // faults and the virtual-instruction exception.
 constexpr u64 MEDELEG_DELEGATABLE = 0xcb3ff | (1ull << EXCEPTION_VS_ECALL)
+                                    | (1ull << EXCEPTION_SOFTWARE_CHECK)
                                     | (0xfull << EXCEPTION_INSTR_GUEST_PAGE);
 // What HS-mode may hand on to VS-mode: all of that but the ECALLs from HS
 // and VS (and M) and H's own causes, which only a hypervisor can handle.
@@ -796,9 +845,13 @@ constexpr u64 PTE_G = 1ull << 5;
 constexpr u64 PTE_A = 1ull << 6;
 constexpr u64 PTE_D = 1ull << 7;
 
-// Bits 60:54 are reserved for future standard use, so a PTE setting any of
-// them faults.
+// Bits 60:54 are reserved on non-leaf and G-stage PTEs; on first-stage leaf
+// PTEs, Zimt's MTAG bit (provisional bit 58, matching rtl/core_pkg.sv) marks a
+// tagged-data page (X=0) or tagcheck-exempt code page (X=1) and is ignored
+// when memory tagging is disabled.
 constexpr u64 PTE_RESERVED_MASK = 0x1fc0000000000000ull;
+constexpr u64 PTE_MTAG = 1ull << 58;
+constexpr u64 PTE_LEAF_RESERVED_MASK = PTE_RESERVED_MASK & ~PTE_MTAG;
 // Svnapot's N, bit 63: the leaf is one of 16 contiguous 4 KiB PTEs mapping a
 // naturally aligned 64 KiB range, and PPN[3:0] holds the size encoding (0b1000
 // for 64 KiB, the only one defined) in place of the address bits, which come
@@ -1386,6 +1439,14 @@ struct Hart {
     bool forcedVirt = false;
     // And for an HLVX, whose read needs execute permission in place of read.
     bool hlvx = false;
+    // Zimt: MTAG bit of the code page(s) the current instruction was fetched
+    // from (false in Bare/M-mode or if a 32-bit instruction straddles a normal
+    // code page), and whether the current instruction's memory base is sp (x2).
+    bool instrFetchMtag = false;
+    bool spBaseAccess = false;
+    // Deterministic pseudorandom state for Zimt's gentag (stepped only on
+    // enabled gentag instructions, matching rtl/core.sv).
+    u64 tagPrngState = 0x9e3779b97f4a7c15ull;
     bool dataAccessVirt() const;
 
     // Steps begun since the hart was made, idle steps included: the clock
@@ -1415,8 +1476,11 @@ struct Hart {
     // Virtual to physical for the `len` bytes of one access, through the TLB
     // below when it can and the Sv39 walk when it cannot, and PMP-checked:
     // every fault an access can take short of the PMAs is raised here, named
-    // by virtual address.
-    u64 translate(u64 vaddr, Access type, u64 len = 1);
+    // by virtual address. When `leafOut` is non-null, it receives the
+    // first-stage leaf PTE (or 0 when first-stage translation is Bare/M).
+    u64 translate(u64 vaddr, Access type, u64 len = 1, u64 *leafOut = nullptr);
+    u64 translateAt(u64 vaddr, Access type, u64 len, u64 priv, bool virt,
+                    u64 *leafOut = nullptr, bool tagAccess = false);
 
     // A direct-mapped software TLB per access kind, so code and data pages
     // do not evict each other. An entry caches a leaf's translation (at 4 KiB
@@ -1439,13 +1503,11 @@ struct Hart {
         u64 pte = 0;      // the leaf PTE, and in its reserved bits the below
         u64 satp = 0;     // the satp it was filled under
     };
-    // A cached PTE's bits 60:54 are reserved, so zero in any leaf that got
-    // this far, and hold the rest of what an entry needs, keeping it 32
-    // bytes: Csrs::pmpPagePerms of the page at TLB_PMP_SHIFT, and the leaf's
-    // level at TLB_LEVEL_SHIFT (with N, how much a fence must take). G is
-    // set if any PTE on the walk had it.
+    // A cached PTE's unused reserved bits hold PMP's verdict (bits 56:54) and
+    // the leaf's level (bits 60:59), keeping PTE_MTAG intact at bit 58 and
+    // TlbEntry at 32 bytes. G is set if any PTE on the walk had it.
     static constexpr unsigned TLB_PMP_SHIFT = 54;
-    static constexpr unsigned TLB_LEVEL_SHIFT = 57;
+    static constexpr unsigned TLB_LEVEL_SHIFT = 59;
     // A guest's entry (see translateGuest) keeps the G-stage leaf's low
     // eight bits and PBMT (as bits 9:8) in the VS-stage leaf's PPN field.
     static constexpr unsigned TLB_GSTAGE_SHIFT = 10;
@@ -1462,7 +1524,8 @@ struct Hart {
     unsigned guestContextCount = 0;
     u64 lastGuestVsatp = ~0ull, lastGuestHgatp = ~0ull, lastGuestTag = 0;
     u64 guestTag(u64 vsatp, u64 hgatp);
-    u64 translateGuest(u64 vaddr, Access type, u64 len, u64 priv);
+    u64 translateGuest(u64 vaddr, Access type, u64 len, u64 priv,
+                       u64 *leafOut = nullptr, bool tagAccess = false);
     u64 walkSv39(u64 vaddr, Access type, u64 priv, u64 status, bool pbmte, u64 satp, bool guest,
                  u64 &leaf, unsigned &level);
     u64 gstage(u64 gpa, Access check, Access trap, u64 gva, bool implicit, u64 &gflags);
@@ -1479,11 +1542,23 @@ struct Hart {
     // reports it.
     void pmpCheck(u64 paddr, u64 vaddr, u64 len, Access type, u64 priv) const;
 
-    // Ssnpm's pointer masking of an explicit data access's effective address
-    // (never a fetch or a page-table read). load, store and the CBO.* apply
-    // it themselves; it is idempotent, so an address masked early (the AMOs',
-    // for their reservation and misaligned tval) can be passed on as it is.
+    // Pointer masking (Ssnpm/Smnpm/Smmpm) of an explicit data access's
+    // effective address (never a fetch or a page-table read).
     u64 maskAddress(u64 vaddr) const;
+    u64 maskAddressFor(u64 vaddr, u64 priv, bool virt, bool forHlsv, bool isHlvx,
+                       bool respectMxr = true) const;
+    // Zimt / Svatag / Smvatag helpers.
+    u64 effectiveMtMode(u64 priv, bool virt, bool forHlsv, bool isHlvx) const;
+    u64 vittBase(u64 priv, bool virt) const;
+    u64 tagVa(u64 va, u64 priv, bool virt, u64 mtMode) const;
+    bool overlapsVitt(u64 va, u64 len, u64 priv, bool virt, u64 mtMode, u64 *faultAddr = nullptr) const;
+    u8 loadTagByte(u64 tagAddr, u64 priv, bool virt);
+    void checkRegularMemTag(u64 rawVaddr, u64 maskedVaddr, u64 len, Access type,
+                            bool hasLeaf0, u64 leaf0, bool hasLeaf1, u64 leaf1);
+    u64 executeGentag();
+    u64 executeAddtag(u64 rs1Val, u32 imm4) const;
+    void executeSettag(u64 rawRs1, u32 chunkCount);
+    void executeChecktag(u64 rawRs1, u32 chunkCount);
 
     // The AMOs read through their store's access type: an AMO reports a
     // store/AMO fault for both halves of its read-modify-write.
@@ -1515,9 +1590,10 @@ struct Hart {
     bool debugRead(u64 vaddr, u8 *out, u64 len) const;
     bool debugWrite(u64 vaddr, const u8 *in, u64 len);
     void store(u64 vaddr, u64 len, u64 value);
-    // load and store once the address is masked, unrecorded.
-    u64 loadMasked(u64 vaddr, u64 len, Access type);
-    void storeMasked(u64 vaddr, u64 len, u64 value);
+    // load and store once the address is masked, unrecorded. `rawVaddr`
+    // preserves the unmasked pointer tag for Zimt checking.
+    u64 loadMasked(u64 rawVaddr, u64 vaddr, u64 len, Access type);
+    void storeMasked(u64 rawVaddr, u64 vaddr, u64 len, u64 value);
     // Zicbom's CBO.CLEAN, CBO.FLUSH and CBO.INVAL, once the envcfg gates
     // have let them through: the checks a block at rs1 must pass, and
     // nothing else, since there is no cache to act on.

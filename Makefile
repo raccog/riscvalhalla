@@ -1,5 +1,5 @@
 LIB_SRC  := src/clint.cpp src/commit.cpp src/elf.cpp src/gdbstub.cpp src/net_backend.cpp src/platform.cpp src/plic.cpp src/rv64gc.cpp src/softfp.cpp src/uart.cpp src/vector.cpp src/virtio_blk.cpp src/virtio_net.cpp
-TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/virtio_blk.cpp tests/virtio_net.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/legality.cpp tests/hypervisor.cpp
+TEST_SRC := tests/clint.cpp tests/failures.cpp tests/fpu.cpp tests/gdbstub.cpp tests/platform.cpp tests/plic.cpp tests/simulate.cpp tests/tlb.cpp tests/uart.cpp tests/virtio_blk.cpp tests/virtio_net.cpp tests/sstc.cpp tests/sscofpmf.cpp tests/ssnpm.cpp tests/stateen.cpp tests/svpbmt.cpp tests/svnapot.cpp tests/zic64b.cpp tests/zicbom.cpp tests/zicboz.cpp tests/zcb.cpp tests/zfa.cpp tests/zfhmin.cpp tests/zimt.cpp tests/legality.cpp tests/hypervisor.cpp
 TOOL_SRC := tools/machine.cpp
 LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
 TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
@@ -35,7 +35,7 @@ obj_dir/tests/%.o: tests/%.cpp
 all: obj_dir/failures obj_dir/machine obj_dir/riscvalhalla.dtb
 -include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TOOL_OBJS:.o=.d)
 
-tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/virtio_blk obj_dir/virtio_net obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
+tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/virtio_blk obj_dir/virtio_net obj_dir/plic obj_dir/tlb obj_dir/platform obj_dir/failures obj_dir/fpu obj_dir/sstc obj_dir/sscofpmf obj_dir/stateen obj_dir/ssnpm obj_dir/svpbmt obj_dir/svnapot obj_dir/zic64b obj_dir/zicbom obj_dir/zicboz obj_dir/zcb obj_dir/zfa obj_dir/zfhmin obj_dir/zimt obj_dir/legality obj_dir/pmp obj_dir/hypervisor obj_dir/simulate riscv-tests riscv-arch-test $(H_TESTS)
 	./obj_dir/clint
 	./obj_dir/uart
 	./obj_dir/virtio_blk
@@ -57,6 +57,7 @@ tests: obj_dir/clint obj_dir/gdbstub obj_dir/uart obj_dir/virtio_blk obj_dir/vir
 	./obj_dir/zcb
 	./obj_dir/zfa
 	./obj_dir/zfhmin
+	./obj_dir/zimt
 	./obj_dir/legality
 	./obj_dir/pmp
 	./obj_dir/hypervisor
@@ -364,7 +365,7 @@ obj_dir/rtl/fpu/fpu_test: rtl/tb/fpu_tb.cpp obj_dir/rtl/fpu/Vfpu__ALL.a
 rtl-fpu-test: obj_dir/rtl/fpu/fpu_test
 	./obj_dir/rtl/fpu/fpu_test $(RTL_FPU_ARGS)
 
-.PHONY: rtl rtl-sim rtl-tests rtl-arch-tests rtl-selftest rtl-fpu-test rtl-boot
+.PHONY: rtl rtl-sim rtl-tests rtl-zimt-test rtl-arch-tests rtl-selftest rtl-fpu-test rtl-boot
 rtl: obj_dir/rtl/core/sim
 
 rtl-sim: obj_dir/rtl/core/sim
@@ -372,6 +373,12 @@ rtl-sim: obj_dir/rtl/core/sim
 
 rtl-tests: obj_dir/rtl/core/sim riscv-tests $(RTL_DIRECTED)
 	./obj_dir/rtl/core/sim $(RTL_COSIM) $(RTL_SIM_ARGS) $(RTL_TESTS)
+
+# Zimt is not in Spike yet, so run its bare-metal RTL test standalone on both
+# the C++ simulator and the Verilator core.
+rtl-zimt-test: obj_dir/rtl/core/sim obj_dir/simulate obj_dir/rtl/zimt.elf
+	./obj_dir/simulate obj_dir/rtl/zimt.elf
+	./obj_dir/rtl/core/sim -v $(RTL_SIM_ARGS) obj_dir/rtl/zimt.elf
 
 # The whole arch suite (as `make riscv-arch-test` left it) on the RTL, an ELF
 # per process, all cores at once: it prints only the failures and a count.

@@ -289,8 +289,9 @@ module core
     // have already translated and checked arrives in REQ, or, for a load
     // from memory that A2 has already sent to the bus, in SPEC, which
     // retires as its response comes (or has come).
-    typedef enum logic [3:0] {
-        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR, M_SPEC, M_VEC
+    typedef enum logic [4:0] {
+        M_NEW, M_XL, M_WALK, M_CHK, M_FIN, M_REQ, M_WAIT, M_AMO_ST, M_AMO_ST_WAIT, M_CSR, M_SPEC, M_VEC,
+        M_TAG_GEN, M_TAG_XL, M_TAG_WALK, M_TAG_CHK, M_TAG_REQ, M_TAG_WAIT, M_TAG_ST_REQ, M_TAG_ST_WAIT
     } mstate_t;
     // The walker: REQ reads a PTE, WAIT waits for it, CHK judges it.
     typedef enum logic [2:0] { WK_IDLE, WK_PMP, WK_REQ, WK_WAIT, WK_CHK } wkstate_t;
@@ -316,6 +317,7 @@ module core
         logic [63:0] next_pc;
         logic [63:0] rs1, rs2;
         logic [63:0] va, raw, wdata;
+        logic        mtag;          // Zimt: code page PTE.MTAG bit for this instruction
     } stage_t;
 
     // ------------------------------------------------------------------
@@ -350,13 +352,22 @@ module core
     logic [2:0]  cbo_ill, cbo_vir;
     logic [1:0]  h_priv;
     logic [43:0] satp_ppn, vsatp_ppn, hgatp_ppn;
-    // Ssnpm's masking for loads and stores, and for HLV and HSV (see
-    // rtl/csr.sv), registered like d_priv: what changes it flushes.
-    logic [1:0]  pm_d_c, pm_h_c, pm_d, pm_h;
-    logic        pm_d_sext_c, pm_h_sext_c, pm_d_sext, pm_h_sext;
+    // Pointer masking and Zimt CSR outputs, registered like d_priv: what
+    // changes them flushes.
+    logic [1:0]  pm_d_c, pm_h_c, pm_cur_c, pm_d, pm_h, pm_cur;
+    logic        pm_d_sext_c, pm_h_sext_c, pm_cur_sext_c, pm_d_sext, pm_h_sext, pm_cur_sext;
+    logic [1:0]  mt_d_c, mt_h_c, mt_cur_c, mt_d, mt_h, mt_cur;
+    logic        d_mprv_c, mtag_i_d_c, mtag_i_h_c, d_mprv, mtag_i_d, mtag_i_h;
+    logic [63:0] vitt_d_c, vitt_h_c, vitt_cur_c, vitt_d, vitt_h, vitt_cur;
+    logic [63:0] mtag_excl0_c, mtag_excl1_c, mtag_excl0, mtag_excl1;
     always_ff @(posedge clk) begin
-        pm_d <= pm_d_c;  pm_d_sext <= pm_d_sext_c;
-        pm_h <= pm_h_c;  pm_h_sext <= pm_h_sext_c;
+        pm_d <= pm_d_c;      pm_d_sext <= pm_d_sext_c;
+        pm_h <= pm_h_c;      pm_h_sext <= pm_h_sext_c;
+        pm_cur <= pm_cur_c;  pm_cur_sext <= pm_cur_sext_c;
+        mt_d <= mt_d_c;      mt_h <= mt_h_c;      mt_cur <= mt_cur_c;
+        d_mprv <= d_mprv_c;  mtag_i_d <= mtag_i_d_c;  mtag_i_h <= mtag_i_h_c;
+        vitt_d <= vitt_d_c;  vitt_h <= vitt_h_c;  vitt_cur <= vitt_cur_c;
+        mtag_excl0 <= mtag_excl0_c;  mtag_excl1 <= mtag_excl1_c;
     end
     logic        pmp_d_ok, pmp_part;
     logic [63:0] i_pa, chk_addr;
@@ -425,7 +436,8 @@ module core
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic writes_x(decoded_t t);
         case (t.kind)
-            K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_CSR, K_MULDIV, K_LR, K_SC, K_AMO: return 1'b1;
+            K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_CSR, K_MULDIV, K_LR, K_SC, K_AMO,
+            K_GENTAG, K_ADDTAG: return 1'b1;
             K_LOAD:  return !t.fp;
             K_FPU:   return !t.fp_wf;
             K_VEC:   return t.v_wx;
@@ -437,7 +449,8 @@ module core
     endfunction
     function automatic logic reads_x1(decoded_t t);
         case (t.kind)
-            K_ALU, K_JALR, K_BRANCH, K_LOAD, K_STORE, K_LR, K_SC, K_AMO, K_CBO, K_MULDIV: return 1'b1;
+            K_ALU, K_JALR, K_BRANCH, K_LOAD, K_STORE, K_LR, K_SC, K_AMO, K_CBO, K_MULDIV,
+            K_ADDTAG, K_SETTAG, K_CHECKTAG: return 1'b1;
             K_CSR:   return !t.csr_imm;
             K_FPU:   return t.fp_xs1;
             K_VEC:   return t.v_rx1;
@@ -480,11 +493,13 @@ module core
     logic        wk_virt;       // a guest's walk: VS-stage (if vsatp is not Bare), then G-stage
     logic        wk_fill;       // the TLB keeps what it finds (not for HLV or HSV)
     logic        wk_g, wk_gfinal, wk_direct, wk_vsbare, wk_hx;     // (see the walk below)
+    logic        wk_tag;        // Zimt: tag storage walk (never uses MXR, never fills DTLB)
+    logic        wk_vsmtag, wk_vspbmt_io;
     logic [1:0]  wk_priv, wk_glvl;
     logic [63:0] wk_gpa;
     logic [43:0] wk_gppn, wk_hpa;
     logic [43:0] pte_ppn, fill_ppn, leaf_page;
-    logic        pte_n;
+    logic        pte_n, pte_mtag;
     logic [5:0]  pte_perm, wk_vsperm;
     logic [63:0] wk_tval2;      // a guest-page fault's htval/mtval2 ...
     logic        wk_tinst;      // ... and whether it came reading a VS-stage PTE (htinst 0x3000)
@@ -509,8 +524,10 @@ module core
     logic [63:0] fpc, apc;
     logic [3:0]  f_out;         // requests the bus has taken and not answered
     logic [3:0]  f_drop;        // ... of which this many are stale
-    logic        f_hold, f_hold_stale;
+    logic        f_hold, f_hold_stale, f_hold_mtag;
     logic [63:0] f_hold_addr;
+    logic        f_imtag [16];  // code-page MTAG for each in-flight fetch request
+    logic [3:0]  f_im_wr, f_im_rd;
     logic        f_stop;        // a fault is queued: request nothing more
     logic        f_blocked;     // the aligner handed out a fault: hand out nothing more
     logic [1:0]  f_pfault;      // a fault for fpc's word, waiting to be queued
@@ -520,6 +537,7 @@ module core
                                 // (nothing fetches or asks PMP about the page)
     logic [31:0] fq_word [FQ_DEPTH];
     logic [1:0]  fq_flt  [FQ_DEPTH];
+    logic        fq_mtag [FQ_DEPTH];
     logic [1:0]  fq_head;
     logic [2:0]  fq_count;
 
@@ -529,18 +547,19 @@ module core
     wire [63:0]  f_va = fpc;
     logic        a1_valid, a2_valid;
     logic        a1_lp;
-    logic        itlb_hit;
+    logic        itlb_hit, itlb_mtag;
     logic [43:0] itlb_ppn;
     logic [5:0]  itlb_perm, itlb_gperm;
     // A guest's entries are 4 KiB pages, holding both stages' bits.
     wire [1:0]  tfill_lvl   = wk_virt ? 2'd0 : wk_lvl;
     wire [43:0] tfill_ppn   = wk_virt ? leaf_page : fill_ppn;
     wire [5:0]  tfill_perm  = wk_virt && wk_g ? wk_vsperm : pte_perm;
+    wire        tfill_mtag  = wk_virt && wk_vsbare ? 1'b0 : (wk_virt && wk_g ? wk_vsmtag : pte_mtag);
     tlb #(.ENTRIES(ITLB_ENTRIES)) u_itlb (
         .clk, .rst, .flush(tlb_flush), .va(f_va), .virt, .zext(virt && !vsatp_sv39),
-        .hit(itlb_hit), .ppn(itlb_ppn), .perm(itlb_perm), .gperm(itlb_gperm),
+        .hit(itlb_hit), .ppn(itlb_ppn), .perm(itlb_perm), .gperm(itlb_gperm), .mtag(itlb_mtag),
         .fill(wk_ok && wk_fetch), .fill_virt(wk_virt), .fill_vpn(wk_va[40:12]), .fill_lvl(tfill_lvl),
-        .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm)
+        .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm), .fill_mtag(tfill_mtag)
     );
     // IF requests only from fpc, a register: a redirect lands there and is
     // requested in the next cycle, so that what decides a redirect (EX's
@@ -551,7 +570,7 @@ module core
     // goes from registers through PMP alone: a cycle with none (after a
     // redirect to another page, crossing onto the next page, a fetch walk,
     // or anything from MEM) only looks the page up.
-    logic        ft_valid, ft_ok;
+    logic        ft_valid, ft_ok, ft_mtag;
     logic [43:0] ft_ppn;
     wire f_xl_ok = !xl_i || ft_ok;
     assign i_pa  = xl_i ? {8'b0, ft_ppn, f_va[11:0]} : f_va;
@@ -587,6 +606,7 @@ module core
     wire in_push  = rsp_push || flt_push;
     wire [31:0] in_word = flt_push ? 32'd0 : imem_rsp_rdata;
     wire [1:0]  in_flt  = flt_push ? f_pfault : imem_rsp_err ? FLT_ACCESS : FLT_NONE;
+    wire        in_mtag = flt_push ? 1'b0 : f_imtag[f_im_rd];
     wire [1:0]  fq_tail = fq_head + fq_count[1:0];
 
     // The aligner, on the two oldest words of the queue with what enters
@@ -595,9 +615,11 @@ module core
     wire [1:0]  fq_h1 = fq_head + 2'd1;
     wire [31:0] e0  = fq_count != 3'd0 ? fq_word[fq_head] : in_word;
     wire [1:0]  e0f = fq_count != 3'd0 ? fq_flt[fq_head] : in_flt;
+    wire        e0m = fq_count != 3'd0 ? fq_mtag[fq_head] : in_mtag;
     wire [15:0] e1  = fq_count >= 3'd2 ? fq_word[fq_h1][15:0] : in_word[15:0];
     wire [1:0]  e1f = fq_count >= 3'd2 ? fq_flt[fq_h1] : in_flt;
-    logic        al_valid, al_pop;
+    wire        e1m = fq_count >= 3'd2 ? fq_mtag[fq_h1] : in_mtag;
+    logic        al_valid, al_pop, al_mtag;
     logic [31:0] al_insn;
     logic [1:0]  al_flt;
     logic [63:0] al_tval, al_npc;
@@ -606,6 +628,7 @@ module core
         al_pop   = 1'b0;
         al_insn  = '0;
         al_flt   = FLT_NONE;
+        al_mtag  = e0m;
         al_tval  = apc;
         al_npc   = apc + 64'd2;
         if (al_count != 3'd0) begin
@@ -626,10 +649,13 @@ module core
                 al_insn  = {16'b0, e0[31:16]};
                 al_pop   = 1'b1;
             end else if (al_count >= 3'd2) begin
-                // A 32-bit instruction straddling two words.
+                // A 32-bit instruction straddling two words. Rule 5: if it
+                // straddles a tagcheck-exempt page and a normal page, treat
+                // it as fetched from a normal page (e0m && e1m).
                 al_valid = 1'b1;
                 al_pop   = 1'b1;
                 al_npc   = apc + 64'd4;
+                al_mtag  = e0m && e1m;
                 if (e1f != FLT_NONE) begin
                     al_flt  = e1f;
                     al_tval = apc + 64'd2;
@@ -653,6 +679,7 @@ module core
     logic [63:0] d_pc, d_ftval;
     logic [31:0] d_insn;
     logic [1:0]  d_flt;
+    logic        d_mtag;
     wire         d_comp = d_insn[1:0] != 2'b11;
     logic [31:0] d_cexp;
     logic        d_clegal;
@@ -721,6 +748,7 @@ module core
     decoded_t    xd;
     logic        x_clegal;
     logic [1:0]  x_flt;
+    logic        x_mtag;
     logic        x_pred;                        // ID guessed it taken (a return: its target)
     logic        x_push, x_pop, x_ras;          // a call or return, for the stack, which moves now
     /* verilator lint_off UNUSEDSIGNAL */
@@ -746,7 +774,7 @@ module core
     stage_t      a1, a2;
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic made_late(decoded_t t);     // the result is MEM's own
-        return t.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR, K_VEC};
+        return t.kind inside {K_LOAD, K_LR, K_SC, K_AMO, K_CSR, K_VEC, K_GENTAG};
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
     wire a1_wx = a1_valid && a1.flt == FLT_NONE && writes_x(a1.d) && a1.d.rd != 5'd0;
@@ -894,13 +922,14 @@ module core
     wire [63:0] x_unit_res  = x_done ? x_res : x_md ? md_result : fpu_result;
     wire [4:0]  x_unit_fl   = x_done ? x_flags : x_md ? 5'b0 : fpu_flags;
 
-    // A load's or store's address, pointer-masked (Ssnpm): where the mode
-    // it acts at has it on (see rtl/csr.sv), the top 7 or 16 bits become
-    // copies of the next one under translation, else zeros. HLVX is never
-    // masked.
+    // A load's or store's address, pointer-masked (Ssnpm/Smnpm/Smmpm): where
+    // the mode it acts at has it on (see rtl/csr.sv), the top 7 or 16 bits
+    // become copies of the next one under translation, else zeros. HLVX is
+    // never masked; settag and checktag mask under the current mode.
     wire [63:0] ea_raw = rs1v + xd.imm;
-    wire [1:0]  x_pm   = !xd.hyp ? pm_d : xd.hlvx ? 2'd0 : pm_h;
-    wire        x_sext = xd.hyp ? pm_h_sext : pm_d_sext;
+    wire        x_tag_op = xd.kind == K_SETTAG || xd.kind == K_CHECKTAG;
+    wire [1:0]  x_pm   = x_tag_op ? pm_cur : !xd.hyp ? pm_d : xd.hlvx ? 2'd0 : pm_h;
+    wire        x_sext = x_tag_op ? pm_cur_sext : xd.hyp ? pm_h_sext : pm_d_sext;
     logic [63:0] x_ea;
     always_comb
         if (!x_pm[1])    x_ea = ea_raw;
@@ -998,6 +1027,11 @@ module core
     end
     wire [63:0] x_size_mask = xd.funct3[1:0] == 2'd3 ? '1 : ~({64{1'b1}} << (8 * x_size));
 
+    // Zimt addtag: adds imm4 to pointer_tag in-place when enabled, or copies
+    // rs1 unchanged when disabled.
+    wire [63:0] x_addtag = mt_cur == 2'd0 ? rs1v
+                         : mt_cur == 2'd2 ? {rs1v[63:60] + xd.rs2[3:0], rs1v[59:0]}
+                                          : {rs1v[63:57] + {3'b0, xd.rs2[3:0]}, rs1v[56:0]};
     logic [63:0] x_result;
     always_comb
         case (xd.kind)
@@ -1006,6 +1040,7 @@ module core
             K_JAL, K_JALR:  x_result = x_pc_next;
             K_MULDIV, K_FPU: x_result = x_unit_res;
             K_VEC:          x_result = frs1v;      // f[rs1], for the vector unit
+            K_ADDTAG:       x_result = x_addtag;
             default:        x_result = alu_y;
         endcase
 
@@ -1028,7 +1063,8 @@ module core
         pc: x_pc, insn: x_insn, d: xd, flt: x_flt,
         exc: x_exc, exc_cause: x_exc_cause, exc_tval: x_exc_tval, exc_gva: x_exc_gva,
         result: x_result, flags: x_unit_fl, next_pc: x_jumps ? x_target : x_pc_next,
-        rs1: rs1v, rs2: rs2v, va: x_ea, raw: ea_raw, wdata: (xd.fp ? frs2v : rs2v) & x_size_mask
+        rs1: rs1v, rs2: rs2v, va: x_ea, raw: ea_raw, wdata: (xd.fp ? frs2v : rs2v) & x_size_mask,
+        mtag: x_mtag
     };
 
     // ------------------------------------------------------------------
@@ -1042,6 +1078,7 @@ module core
     logic        m_exc_gva;
     logic [1:0]  m_flt;
     logic [4:0]  m_flags;
+    logic        m_mtag;        // Zimt: code-page MTAG bit of MEM's instruction
     logic        sleep;         // a WFI retired and waits for an interrupt
     logic [63:0] order;
     // The data access: its virtual address (pointer-masked), the address
@@ -1049,6 +1086,22 @@ module core
     // (under translation) the physical page of each piece.
     logic [63:0] mem_va, mem_raw, mem_wdata;
     logic [43:0] dpage0, dpage1;
+    logic        dleaf0_tag, dleaf1_tag;  // Zimt: piece 0/1 is a tagged-data page
+    // Zimt tag engine state (shared by settag, checktag and checked loads/stores).
+    logic [63:0] tag_prng;
+    logic [63:0] gt_sr;
+    logic [23:0] gt_acc;
+    logic [7:0]  gt_cnt, gt_lo_cnt, gt_mul, gt_rem;
+    logic [6:0]  gt_tag;
+    logic [3:0]  gt_step;
+    logic [1:0]  gt_ph;
+    logic        gt_zero;
+    logic        tag_is_set, tag_is_chk, tag_pbmt_io;
+    logic [3:0]  tag_idx, tag_cnt;
+    logic [63:0] tag_base_va, tag_pa;
+    logic [63:0] settag_pa [16];
+    logic [6:0]  tag_ptr;
+    logic [7:0]  tag_wbyte;
     logic        piece;         // XL, CHK: the piece being checked
     logic        bp;            // REQ, WAIT: the piece on the bus
     logic [63:0] lo_bytes;      // the first piece's bytes, of a load that crosses a page
@@ -1191,14 +1244,15 @@ module core
     // The DTLB is MEM's on its slow path (the first piece's lookup, and
     // XL's), and otherwise A1's: A1 waits while MEM has it.
     wire        tlb_mem = m_valid && ((m_state == M_NEW && is_mem) || m_state == M_XL);
-    logic        dtlb_hit;
+    logic        dtlb_hit, dtlb_mtag;
     logic [43:0] dtlb_ppn;
     logic [5:0]  dtlb_perm, dtlb_gperm;
     tlb #(.ENTRIES(DTLB_ENTRIES)) u_dtlb (
         .clk, .rst, .flush(tlb_flush), .va(tlb_mem ? dchk_va : a1.va), .virt(d_virt), .zext(d_virt && !vsatp_sv39),
-        .hit(dtlb_hit), .ppn(dtlb_ppn), .perm(dtlb_perm), .gperm(dtlb_gperm),
+        .hit(dtlb_hit), .ppn(dtlb_ppn), .perm(dtlb_perm), .gperm(dtlb_gperm), .mtag(dtlb_mtag),
         .fill(wk_ok && !wk_fetch && wk_fill), .fill_virt(wk_virt), .fill_vpn(wk_va[40:12]),
-        .fill_lvl(tfill_lvl), .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm)
+        .fill_lvl(tfill_lvl), .fill_ppn(tfill_ppn), .fill_perm(tfill_perm), .fill_gperm(pte_perm),
+        .fill_mtag(tfill_mtag)
     );
     wire dtlb_ok   = !m_hyp && dtlb_hit
                   && !tlb_bad(dtlb_perm, dtlb_gperm, d_virt, 1'b0, writes_mem, d_priv == PRIV_S);
@@ -1243,7 +1297,8 @@ module core
     wire [3:0]  a1_end   = {1'b0, a1.va[2:0]} + a1_size;
     wire        a1_cross = a1.va[11:3] == '1 && a1_end > 4'd8;
     wire [3:0]  a1_len0  = a1_cross ? 4'd8 - {1'b0, a1.va[2:0]} : a1_size;
-    wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc && !a1.d.hyp;
+    wire        a1_plain = (a1.d.kind == K_LOAD || a1.d.kind == K_STORE) && !a1.exc && !a1.d.hyp
+                        && mt_d == 2'd0;
     wire        a1_fast  = a1_plain && !a1_cross
                         && (!xl_d || a1_lp || (dtlb_hit && !tlb_bad(dtlb_perm, dtlb_gperm, d_virt, 1'b0,
                                                             a1.d.kind == K_STORE, d_priv == PRIV_S)));
@@ -1352,7 +1407,8 @@ module core
     // G-stage is a guest-page fault (but for the bus or PMP refusing a
     // PTE read, an access fault, as everywhere).
     wire        wk_sum   = wk_virt ? vsum : sum;
-    wire        wk_mxr   = mxr || (wk_virt && vmxr);
+    // Tag loads require --R without relying on MXR.
+    wire        wk_mxr   = wk_tag ? 1'b0 : (mxr || (wk_virt && vmxr));
     wire [1:0]  cur_lvl  = wk_g ? wk_glvl : wk_lvl;
     wire [8:0]  wk_vpn   = wk_lvl == 2'd2 ? wk_va[38:30] : wk_lvl == 2'd1 ? wk_va[29:21] : wk_va[20:12];
     // Sv39x4's root index is 11 bits (its root table is 16 KiB, and its
@@ -1375,8 +1431,9 @@ module core
     logic [63:0] pte;                       // the PTE read, judged in CHK; G (5) and RSW (9:8) unused
     /* verilator lint_on UNUSEDSIGNAL */
     logic        pte_err;                   // ... or the bus refused the read
-    assign pte_ppn = pte[53:10];
-    assign pte_n   = pte[63];
+    assign pte_ppn  = pte[53:10];
+    assign pte_n    = pte[63];
+    assign pte_mtag = pte[58];
     wire        pte_v = pte[0], pte_r = pte[1], pte_w = pte[2], pte_x = pte[3];
     wire        pte_u = pte[4], pte_a = pte[6], pte_d = pte[7];
     wire [1:0]  pte_pbmt = pte[62:61];
@@ -1391,20 +1448,21 @@ module core
     assign leaf_page = cur_lvl == 2'd2 ? {pte_ppn[43:18], cur_addr[29:12]}
                      : cur_lvl == 2'd1 ? {pte_ppn[43:9], cur_addr[20:12]}
                      : pte_n ? {pte_ppn[43:4], cur_addr[15:12]} : pte_ppn;
-    // Reserved bits (60:54), and a PBMT that is reserved or not enabled
-    // (menvcfg's for HS-mode's tables and G-stage's, henvcfg's for
-    // VS-stage's), fault anywhere.
+    // Reserved bits: G-stage reserves all of 60:54; first-stage reserves all
+    // except bit 58 (Zimt's MTAG, which is still rejected on non-leaf pointers
+    // below). PBMT reserved or disabled faults anywhere.
     wire        pbmt_on = wk_virt && !wk_g ? hpbmte : pbmte;
-    wire        pte_bad = pte[60:54] != '0 || (pte_pbmt != 2'd0 && !pbmt_on) || pte_pbmt == 2'd3;
+    wire        pte_rsv = wk_g ? (pte[60:54] != '0) : ({pte[60:59], pte[57:54]} != '0);
+    wire        pte_bad = pte_rsv || (pte_pbmt != 2'd0 && !pbmt_on) || pte_pbmt == 2'd3;
     wire        pte_table = pte_v && !pte_r && !pte_w && !pte_x;
-    // A pointer to the next level: D, A, U, N and PBMT are reserved in one,
-    // and there is no level below 0.
-    wire        table_bad = pte_d || pte_a || pte_u || pte_n || pte_pbmt != 2'd0 || cur_lvl == 2'd0;
+    // A pointer to the next level: D, A, U, N, MTAG and PBMT are reserved in
+    // one, and there is no level below 0.
+    wire        table_bad = pte_d || pte_a || pte_u || pte_n || pte_mtag || pte_pbmt != 2'd0 || cur_lvl == 2'd0;
     // G-stage judges a VS-stage PTE's address as a load's, without MXR.
     wire        g_fetch = wk_gfinal && wk_fetch;
     wire        g_store = wk_gfinal && wk_store;
     wire        leaf_bad  =
-        (wk_g ? gperm_bad(pte_perm, g_fetch, wk_gfinal && wk_hx, g_store, wk_gfinal && mxr)
+        (wk_g ? gperm_bad(pte_perm, g_fetch, wk_gfinal && wk_hx, g_store, wk_gfinal && !wk_tag && mxr)
               : perm_bad(pte_perm, wk_fetch, wk_hx, wk_store, wk_priv == PRIV_S, wk_sum, wk_mxr))
         || !pte_v || (!pte_r && pte_w)
         // Svnapot: only a 64 KiB page at level 0 (PPN[3:0] = 1000).
@@ -1430,19 +1488,122 @@ module core
     assign wk_tinst = wk_fault_guest && !wk_gfinal;
     // Done: the leaf of the last stage there is.
     assign wk_ok = wk_leaf_ok && (wk_g ? wk_gfinal : !(wk_virt && hgatp_on));
-    wire [63:0] wk_start_va   = f_walk ? fpc : dchk_va;
-    wire        wk_start_virt = f_walk ? virt : m_virt;
+    // ------------------------------------------------------------------
+    // Zimt / Svatag / Smvatag helpers (VITT address, overlap, gentag)
+    // ------------------------------------------------------------------
+    function automatic logic [63:0] xorshift64(logic [63:0] x);
+        logic [63:0] a, b;
+        a = x ^ (x << 13);
+        b = a ^ (a >> 7);
+        return b ^ (b << 17);
+    endfunction
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic logic [63:0] tag_va_calc(logic [63:0] va, logic [63:0] vbase,
+                                                logic [1:0] mtm, logic sv39);
+        logic [63:0] idx;
+        idx = sv39 ? {25'b0, va[38:0]} : va;
+        return vbase + (mtm == 2'd2 ? {5'b0, idx[63:5]} : {4'b0, idx[63:4]});
+    endfunction
+
+    function automatic logic [64:0] vitt_overlap(logic [63:0] va, logic [63:0] len,
+                                                 logic [63:0] vbase, logic [1:0] priv_,
+                                                 logic [1:0] mtm, logic sv39);
+        logic [63:0] lo, hi, s, e, ae;
+        if (len == 64'd0 || !mtm[1]) return 65'd0;
+        if (sv39) begin
+            lo = priv_ == PRIV_U ? 64'd0 : (64'd1 << 38);
+            hi = priv_ == PRIV_U ? ((64'd1 << 38) - 64'd1) : ((64'd1 << 39) - 64'd1);
+        end else begin
+            lo = BARE_VITT_LOWEST;
+            hi = BARE_VITT_HIGHEST;
+        end
+        s = vbase + (mtm == 2'd2 ? {5'b0, lo[63:5]} : {4'b0, lo[63:4]});
+        e = vbase + (mtm == 2'd2 ? {5'b0, hi[63:5]} : {4'b0, hi[63:4]});
+        if (e < s) return 65'd0;
+        ae = va + len - 64'd1;
+        if (ae < va) begin
+            if (va <= e || ae >= s) return {1'b1, (va >= s && va <= e) ? va : s};
+            return 65'd0;
+        end
+        if (va <= e && ae >= s) return {1'b1, va >= s ? va : s};
+        return 65'd0;
+    endfunction
+
+    function automatic logic leaf_is_tagged(logic [5:0] pm, logic mt_bit, logic sv39_, logic [1:0] p_);
+        // Bare/M-mode: all pages are tagged-data pages. Under Sv39, supervisor
+        // accesses to U-pages (pm[3]) ignore MTAG; otherwise MTAG && !X (pm[2]).
+        return !sv39_ || (!(p_ == PRIV_S && pm[3]) && mt_bit && !pm[2]);
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // Effective Zimt parameters for regular loads/stores and for the tag FSM.
+    wire [1:0]  m_mt      = m_d.hlvx ? 2'd0 : m_hyp ? mt_h : mt_d;
+    wire [63:0] m_vitt    = m_hyp ? vitt_h : vitt_d;
+    wire        m_sv39    = m_priv != PRIV_M && (m_virt ? vsatp_sv39 : satp_sv39);
+    wire [63:0] m_acc_va  = is_cbo ? {mem_va[63:6], 6'b0} : mem_va;
+    wire [63:0] m_acc_len = is_cbo ? 64'd64 : (m_d.kind == K_VEC ? {60'b0, v_size} : {60'b0, mem_size});
+    wire        m_exempt     = m_hyp ? mtag_i_h : d_mprv ? mtag_i_d : m_mtag;
+    wire        m_sp_exempt  = !m_hyp && m_d.rs1 == 5'd2;
+    wire        m_page_tagged = dleaf0_tag || (crossing && dleaf1_tag);
+    wire        reg_need_tag  = m_mt != 2'd0 && !m_d.hlvx && !m_exempt && !m_sp_exempt
+                             && m_page_tagged && !(is_cbo && !cbo_zero);
+
+    wire        tag_op    = tag_is_set || tag_is_chk;
+    wire [1:0]  tag_priv  = tag_op ? priv : m_priv;
+    wire        tag_virt  = tag_op ? virt : m_virt;
+    wire [1:0]  tag_mt    = tag_op ? mt_cur : m_mt;
+    wire [63:0] tag_vitt  = tag_op ? vitt_cur : m_vitt;
+    wire        tag_sv39  = tag_priv != PRIV_M && (tag_virt ? vsatp_sv39 : satp_sv39);
+    wire        tag_xl    = tag_virt ? gxl : (satp_sv39 && tag_priv != PRIV_M);
+    wire [63:0] tag_cur_va  = tag_base_va + {56'b0, tag_idx, 4'b0};
+    wire [63:0] tag_cur_tva = tag_va_calc(tag_cur_va, tag_vitt, tag_mt, tag_sv39);
+    wire        tag_va_noncanon = tag_sv39 && (tag_cur_va[63:38] != 26'd0 && tag_cur_va[63:38] != 26'h3FF_FFFF);
+    wire        vov_tag   = m_state == M_TAG_XL;
+    wire [64:0] vitt_ov   = vitt_overlap(vov_tag ? tag_cur_va : m_acc_va,
+                                         vov_tag ? 64'd16     : m_acc_len,
+                                         vov_tag ? tag_vitt   : m_vitt,
+                                         vov_tag ? tag_priv   : m_priv,
+                                         vov_tag ? tag_mt     : m_mt,
+                                         vov_tag ? tag_sv39   : m_sv39);
+    wire        tag_walk_go = m_valid && m_state == M_TAG_XL && wk_state == WK_IDLE
+                           && !(tag_op && tag_va_noncanon) && !(tag_is_set && vitt_ov[64]) && tag_xl;
+    wire        tag_in_ram  = tag_pa >= MEM_BASE && below(tag_pa[63:12], ram_top[63:12]);
+    wire [7:0]  tag_loaded  = tag_mt == 2'd2
+                            ? {4'b0, tag_cur_va[4] ? dmem_rsp_rdata[7:4] : dmem_rsp_rdata[3:0]}
+                            : dmem_rsp_rdata[7:0];
+    wire        tag_mismatch = tag_loaded != {1'b0, tag_ptr};
+    wire        tag_is_async = m_d.kind == K_GENTAG && mt_cur != 2'd0
+                            || (m_d.kind inside {K_SETTAG, K_CHECKTAG}) && mt_cur != 2'd0;
+
+    // Sequential gentag helper datapath (byte-wise popcount, shift-and-add
+    // multiply, bit-by-bit scan): avoids a 64-level combinational chain and
+    // keeps rf_wdata registered on retirement.
+    wire [63:0] gt_lo_init = mt_cur == 2'd2 ? (~mtag_excl0 & 64'h0000_0000_0000_FFFF) : ~mtag_excl0;
+    wire [63:0] gt_hi_init = mt_cur == 2'd2 ? 64'd0 : ~mtag_excl1;
+    wire [3:0]  gt_p8      = {3'b0, gt_sr[0]} + {3'b0, gt_sr[1]} + {3'b0, gt_sr[2]} + {3'b0, gt_sr[3]}
+                           + {3'b0, gt_sr[4]} + {3'b0, gt_sr[5]} + {3'b0, gt_sr[6]} + {3'b0, gt_sr[7]};
+    wire [7:0]  gt_cnt_nxt = gt_cnt + {4'b0, gt_p8};
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [24:0] gt_mul_sum = {1'b0, gt_acc} + (gt_mul[0] ? {1'b0, tag_prng[15:0], 8'b0} : 25'd0);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [63:0] gentag_val = gt_zero ? 64'd0
+                           : mt_cur == 2'd2 ? {gt_tag[3:0], 60'b0}
+                                            : {gt_tag[6:0], 57'b0};
+
+    wire [63:0] wk_start_va   = f_walk ? fpc : tag_walk_go ? tag_cur_tva : dchk_va;
+    wire        wk_start_virt = f_walk ? virt : tag_walk_go ? tag_virt : m_virt;
 
     // Declared ahead of first use (Vivado warns on forward references).
     logic        vb2_chk, vb_done, v_mretry_q;
     logic [63:0] vb2_pa;
     logic [3:0]  vb2_size;
 
-    // Shared PMP port: walker PTE reads, MEM's CHK, and vector bursts have
-    // priority; otherwise IF borrows it on the rare cycle it needs a new
+    // Shared PMP port: walker PTE reads, MEM's CHK / TAG_CHK, and vector bursts
+    // have priority; otherwise IF borrows it on the rare cycle it needs a new
     // page check (!fp_valid) or a word check on a PMP-split page, holding A2
     // for that single cycle; otherwise A2 checks its access.
-    wire pmp_busy    = wk_state == WK_PMP || (m_valid && m_state == M_CHK) || vb2_chk;
+    wire pmp_busy    = wk_state == WK_PMP || (m_valid && (m_state == M_CHK || m_state == M_TAG_CHK)) || vb2_chk;
     wire i_pmp_need  = (!xl_i || ft_valid) && !f_settle && (!fp_valid || (fp_part && !fw_valid));
     wire i_pmp_grant = i_pmp_need && !pmp_busy;
     always_comb begin
@@ -1453,6 +1614,12 @@ module core
             chk_store = 1'b0;
             chk_exec  = 1'b0;
             chk_priv  = PRIV_S;
+        end else if (m_valid && m_state == M_TAG_CHK) begin
+            chk_addr  = tag_pa;
+            chk_size  = 4'd1;
+            chk_store = tag_is_set;
+            chk_exec  = 1'b0;
+            chk_priv  = tag_priv;
         end else if (m_valid && m_state == M_CHK) begin
             // A CBO's block is checked a doubleword at a time (cz), all
             // of it before CBO.ZERO writes any.
@@ -1502,8 +1669,9 @@ module core
         trap_cause = m_exc_cause;
         trap_tval  = m_exc_tval;
         // EX's exception: a guest-page fault on the fetch brings its tval2
-        // and tinst; MEM's are the access's, a guest's or not.
-        trap_gva   = m_exc ? m_exc_gva : m_virt;
+        // and tinst; MEM's are the access's, a guest's or not. settag/checktag
+        // run in the current execution environment (virt), not MPRV.
+        trap_gva   = m_exc ? m_exc_gva : (m_d.kind inside {K_SETTAG, K_CHECKTAG}) ? virt : m_virt;
         trap_tval2 = m_exc && m_flt == FLT_GUEST ? f_tval2 : '0;
         trap_tinst = m_exc && m_flt == FLT_GUEST && f_tinst ? 64'h3000 : '0;
         mret       = 1'b0;
@@ -1519,19 +1687,25 @@ module core
         if (m_first && m_exc) begin
             retire = 1'b1;
             trap   = 1'b1;
-        end else if (m_first && !is_mem && m_d.kind != K_CSR && m_d.kind != K_VEC) begin
+        end else if (m_first && !is_mem && m_d.kind != K_CSR && m_d.kind != K_VEC && !tag_is_async) begin
             retire = 1'b1;
             case (m_d.kind)
-                K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_MULDIV:
+                K_ALU, K_LUI, K_AUIPC, K_JAL, K_JALR, K_MULDIV, K_ADDTAG:
                          rf_we = 1'b1;
+                K_GENTAG: begin rf_we = 1'b1; rf_wdata = 64'd0; end
                 K_MRET:  begin mret = 1'b1; next_pc = mepc; end
                 K_SRET:  begin sret = 1'b1; next_pc = sepc; end
                 K_FPU:   begin frf_we = m_d.fp_wf; rf_we = !m_d.fp_wf; end
-                // BRANCH, FENCE, the SFENCEs, WFI (which then waits)
+                // BRANCH, FENCE, the SFENCEs, WFI, disabled SETTAG/CHECKTAG
                 default: ;
             endcase
         end else if (m_valid) begin
             case (m_state)
+                M_TAG_GEN: if (gt_ph == 2'd3) begin
+                    retire   = 1'b1;
+                    rf_we    = 1'b1;
+                    rf_wdata = gentag_val;
+                end
                 M_REQ:
                     // A posted store retires as the bus takes it.
                     if (ps_go) retire = 1'b1;
@@ -1665,9 +1839,10 @@ module core
             // a device they fault without touching it (an SC even when it
             // would have failed anyway).
             chk_cause = m_d.kind == K_LR ? CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS;
-        end else if (m_d.kind == K_SC && !sc_ok) begin
+        end else if (m_d.kind == K_SC && !sc_ok && !reg_need_tag) begin
             // No reservation: the SC fails, having been translated and
-            // checked as its store, as in Spike.
+            // checked as its store (when tag checking is active, the tag check
+            // runs first so a bad tag still raises Software Check).
             chk_trap = 1'b0;
         end else begin
             chk_fin  = 1'b0;
@@ -1694,8 +1869,12 @@ module core
     wire v_in    = m_valid && m_d.kind == K_VEC;
     wire v_mdone = v_in && ((m_state == M_WAIT && dmem_rsp_valid && !dmem_rsp_err && (bp || !crossing)) || vb_done);
     wire v_msoft = v_in && v_cut && !v_word
-                 && ((m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
-                     || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err));
+                 && ((m_state == M_XL && !piece && m_mt != 2'd0 && vitt_ov[64])
+                     || (m_state == M_WALK && wk_fault) || (m_state == M_CHK && in_chk && chk_fin)
+                     || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err)
+                     || (m_state == M_TAG_WALK && wk_fault)
+                     || (m_state == M_TAG_CHK && !pmp_d_ok)
+                     || (m_state == M_TAG_WAIT && dmem_rsp_valid && (dmem_rsp_err || tag_mismatch)));
     // Bursts (rtl/vpu.sv): a unit-stride access's doublewords, offered one
     // a cycle. MEM takes each into VB2 (vb_take), where PMP checks it; one
     // on the page the burst last translated (vpg_*) goes on to VB3, whose
@@ -1732,7 +1911,7 @@ module core
     wire        vb_busy  = vb2_valid || vb3_valid || vb_out;
     wire        vb_mvec  = m_valid && m_state == M_VEC && m_d.kind == K_VEC;
     assign      vb2_pa   = m_xl ? {8'b0, vpg_ppn, vb2_va[11:0]} : vb2_va;
-    assign      vb2_chk  = vb_mvec && vb2_valid && vb2_same && !vb2_cross && vpg_valid;
+    assign      vb2_chk  = vb_mvec && vb2_valid && vb2_same && !vb2_cross && vpg_valid && m_mt == 2'd0;
     wire        vb2_ok   = vb2_chk && pmp_d_ok;
     wire        vb_req   = vb3_valid && bus_mine && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     wire        vb3_go   = vb_req && dmem_req_ready;
@@ -1749,7 +1928,7 @@ module core
     wire [3:0]  vs_size  = vb2_valid ? vb2_size  : vpu_msize;
     wire        vs_cross = vb2_valid ? vb2_cross : v_cross;
     wire [3:0]  vs_len0  = vs_cross ? 4'd8 - {1'b0, vs_va[2:0]} : vs_size;
-    wire v_mretry = v_in && ((v_slow && vs_word && vs_cross)
+    wire v_mretry = v_in && ((v_slow && vs_word && (vs_cross || m_mt != 2'd0))
                              || (v_word && ((m_state == M_WALK && wk_fault)
                                             || (m_state == M_CHK && in_chk && (chk_fin || !in_ram))
                                             || (m_state == M_WAIT && dmem_rsp_valid && dmem_rsp_err))));
@@ -1877,7 +2056,8 @@ module core
     always_ff @(posedge clk) f_settle <= !rst && retire && !trap && m_d.kind == K_CSR && !csr_quiet;
     assign tlb_flush = retire && !trap
                     && (m_d.kind == K_SFENCE_VMA || m_d.kind == K_HFENCE
-                        || (csr_we && m_d.csr_addr inside {CSR_SATP, CSR_VSATP, CSR_HGATP}));
+                        || (csr_we && m_d.csr_addr inside {CSR_SATP, CSR_VSATP, CSR_HGATP,
+                                                           CSR_MENVCFG, CSR_HENVCFG}));
 
     // CSR file, privilege and PMP.
     csr u_csr (
@@ -1887,6 +2067,7 @@ module core
         .x_addr(xd.csr_addr), .x_writes(x_csr_writes), .x_illegal(x_csr_illegal), .x_virtual(x_csr_virtual),
         .retired(retire && !trap), .mtime,
         .trap, .trap_cause, .trap_tval, .trap_epc(m_pc), .trap_gva, .trap_tval2, .trap_tinst,
+        .trap_mtag_i(m_mtag),
         .trap_base, .trap_vec, .trap_base_hi1, .vec_code,
         .mret, .sret, .mepc_out(mepc), .sepc_out(sepc),
         .irq_mei, .irq_mti, .irq_msi, .irq_sei, .sample(irq_sample), .step(retire), .sleeping(sleep),
@@ -1897,6 +2078,11 @@ module core
         .sum, .mxr, .vsum, .vmxr, .pbmte, .hpbmte,
         .cbo_ill, .cbo_vir,
         .pm_d(pm_d_c), .pm_d_sext(pm_d_sext_c), .pm_h(pm_h_c), .pm_h_sext(pm_h_sext_c),
+        .pm_cur(pm_cur_c), .pm_cur_sext(pm_cur_sext_c),
+        .mt_d(mt_d_c), .mt_h(mt_h_c), .mt_cur(mt_cur_c),
+        .d_mprv(d_mprv_c), .mtag_i_d(mtag_i_d_c), .mtag_i_h(mtag_i_h_c),
+        .vitt_d(vitt_d_c), .vitt_h(vitt_h_c), .vitt_cur(vitt_cur_c),
+        .mtag_excl0(mtag_excl0_c), .mtag_excl1(mtag_excl1_c),
         .wake, .irq_take, .irq_code,
         .fs_off, .frm, .fp_dirty, .fp_flags,
         .vs_off, .vstart_o(c_vstart), .vl_o(c_vl), .vill_o(c_vill), .vtype_o(c_vtype), .vxrm_o(c_vxrm),
@@ -1919,12 +2105,12 @@ module core
     // MEM's and the walker's requests wait for A2's to be answered. A
     // step that arrives in REQ asks in its first cycle, unless that cycle
     // takes an interrupt in its place.
-    wire m_req_st = m_valid && (m_state == M_REQ || m_state == M_AMO_ST);
+    wire m_req_st = m_valid && (m_state inside {M_REQ, M_AMO_ST, M_TAG_REQ, M_TAG_ST_REQ});
     assign bus_mine = !sp_hold && (!sp_out || dmem_rsp_valid);
     assign m_req    = m_req_st && bus_mine && !(m_new && irq_take);
     // A2's load may pass an older store only once the store is on the bus
     // (whose responses, and accesses, are in order).
-    wire sp_order = !m_valid || !writes_mem
+    wire sp_order = !m_valid || (!writes_mem && m_d.kind != K_SETTAG)
                  || (m_state == M_WAIT && m_d.kind == K_STORE && (bp || !crossing));
     // Nor while a vector step is in MEM, whose bursts keep the bus busy.
     wire v_in_mem = m_valid && m_d.kind == K_VEC;
@@ -1933,23 +2119,32 @@ module core
     // A1's load may go once A2 has none of its own to send, when nothing
     // older that writes memory is in A2 (MEM's is covered by sp_order).
     wire a2_wants = a2_spec_ok && !a2_sp && !a2_sd_valid;
-    wire a2_writes = a2_valid && (a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO} || (a2.d.kind == K_VEC && a2.d.v_st));
+    wire a2_writes = a2_valid && (a2.d.kind inside {K_STORE, K_SC, K_AMO, K_CBO, K_SETTAG}
+                                  || (a2.d.kind == K_VEC && a2.d.v_st));
     wire a1_new   = a1_spec_ok && !a1_sp && !a1_sd_valid && !a2_wants && !a2_writes && !sp_hold && !v_in_mem
                  && sp_order && !m_req_st && wk_state != WK_REQ && (!d_busy || dmem_rsp_valid);
     wire sp_req   = sp_hold || sp_new || a1_new;
     // Requests go out from registers alone (REQ, the walker's REQ, A2's
     // registers), never in CHK's or A2's PMP cycle's logic, so that PMP's
     // compares do not lead to the bus.
+    wire        m_tag_bus = m_state == M_TAG_REQ || m_state == M_TAG_ST_REQ;
+    wire [63:0] m_tag_addr = tag_is_set ? settag_pa[tag_idx] : tag_pa;
+    wire [63:0] m_tag_wdata = {56'b0, tag_mt == 2'd2 ? tag_wbyte : {1'b0, tag_ptr}};
     assign dmem_req_valid = wk_req || m_req || sp_req || vb_req;
     assign dmem_req_addr  = sp_hold ? sp_haddr : wk_state == WK_REQ ? pte_addr : vb3_valid ? vb3_pa
-                          : !m_req_st ? (a2_wants ? a2_pa : a1_pa) : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
+                          : !m_req_st ? (a2_wants ? a2_pa : a1_pa)
+                          : m_tag_bus ? m_tag_addr
+                          : cbo_zero ? {pa0[63:6], cz, 3'b000} : bp ? pa1 : pa0;
     assign dmem_req_size  = sp_hold ? sp_hsize : wk_state == WK_REQ ? 4'd8 : vb3_valid ? vb3_size
-                          : !m_req_st ? (a2_wants ? a2_len0 : a1_size) : cbo_zero ? 4'd8 : bp ? len1 : len0;
+                          : !m_req_st ? (a2_wants ? a2_len0 : a1_size)
+                          : m_tag_bus ? 4'd1
+                          : cbo_zero ? 4'd8 : bp ? len1 : len0;
     assign dmem_req_we    = !sp_hold && wk_state != WK_REQ && (vb3_valid ? vb3_st : m_req_st
-                         && (m_state == M_AMO_ST
+                         && (m_state == M_AMO_ST || m_state == M_TAG_ST_REQ
                              || (m_state == M_REQ
                                  && (m_d.kind == K_STORE || m_d.kind == K_SC || cbo_zero || v_st))));
-    assign dmem_req_wdata = vb3_valid ? vb3_wdata : cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
+    assign dmem_req_wdata = vb3_valid ? vb3_wdata : m_state == M_TAG_ST_REQ ? m_tag_wdata
+                          : cbo_zero ? '0 : bp ? mem_wdata >> {len0, 3'b000} : mem_wdata;
     wire d_acc  = dmem_req_valid && dmem_req_ready;
     wire sp_acc = sp_req && dmem_req_ready;
     assign ps_go  = m_req_st && bus_mine && dmem_req_ready && m_posted && m_state == M_REQ;
@@ -1990,6 +2185,9 @@ module core
             f_drop       <= '0;
             f_hold       <= 1'b0;
             f_hold_stale <= 1'b0;
+            f_hold_mtag  <= 1'b0;
+            f_im_wr      <= '0;
+            f_im_rd      <= '0;
             f_stop       <= 1'b0;
             f_blocked    <= 1'b0;
             f_pfault     <= FLT_NONE;
@@ -2018,22 +2216,36 @@ module core
             m_sp         <= 1'b0;
             m_sd_valid   <= 1'b0;
             wk_state     <= WK_IDLE;
+            wk_tag       <= 1'b0;
             sleep        <= 1'b0;
             res_valid    <= 1'b0;
             piece        <= 1'b0;
             bp           <= 1'b0;
+            tag_prng     <= 64'h9e37_79b9_7f4a_7c15;
+            tag_is_set   <= 1'b0;
+            tag_is_chk   <= 1'b0;
             order        <= '0;
         end else begin
             // ---------------- IF and IA ----------------
             f_out  <= f_out + 4'(f_acc) - 4'(imem_rsp_valid);
             f_hold <= imem_req_valid && !imem_req_ready;
-            if (imem_req_valid && !imem_req_ready && !f_hold) f_hold_addr <= imem_req_addr;
+            if (imem_req_valid && !imem_req_ready && !f_hold) begin
+                f_hold_addr <= imem_req_addr;
+                f_hold_mtag <= xl_i && !(virt && !vsatp_sv39) ? ft_mtag : 1'b0;
+            end
+            if (f_acc) begin
+                f_imtag[f_im_wr] <= f_hold ? f_hold_mtag
+                                  : (xl_i && !(virt && !vsatp_sv39) ? ft_mtag : 1'b0);
+                f_im_wr <= f_im_wr + 4'd1;
+            end
+            if (imem_rsp_valid) f_im_rd <= f_im_rd + 4'd1;
             // A request held at a redirect, or made in its cycle, is stale.
             f_hold_stale <= imem_req_valid && !imem_req_ready && ((f_hold && f_hold_stale) || redirect);
             if (!ft_valid) begin
                 ft_valid <= 1'b1;
                 ft_ok    <= itlb_ok;
                 ft_ppn   <= itlb_ppn;
+                ft_mtag  <= itlb_mtag;
             end
             if (!fp_valid && i_pmp_grant) begin
                 fp_valid <= 1'b1;
@@ -2056,6 +2268,7 @@ module core
             if (in_push) begin
                 fq_word[fq_tail] <= in_word;
                 fq_flt[fq_tail]  <= in_flt;
+                fq_mtag[fq_tail] <= in_mtag;
             end
             if (redirect) begin
                 // A jump or branch within the page keeps its translation;
@@ -2122,6 +2335,7 @@ module core
                 d_insn  <= al_insn;
                 d_flt   <= al_flt;
                 d_ftval <= al_tval;
+                d_mtag  <= al_mtag;
             end
 
             // ---------------- EX ----------------
@@ -2146,6 +2360,7 @@ module core
                 x_clegal  <= d_clegal;
                 x_flt     <= d_flt;
                 x_ftval   <= d_ftval;
+                x_mtag    <= d_mtag;
                 x_pred    <= d_pred;
                 x_ptarget <= d_target;
                 x_push    <= d_push;
@@ -2270,6 +2485,7 @@ module core
                 m_insn    <= a2.insn;
                 m_d       <= a2.d;
                 m_flt     <= a2.flt;
+                m_mtag    <= a2.mtag;
                 m_exc       <= a2.exc;
                 m_exc_cause <= a2.exc_cause;
                 m_exc_tval  <= a2.exc_tval;
@@ -2300,11 +2516,39 @@ module core
                     // walk waits for XL, once the step is sure to make the
                     // access (no interrupt, no exception).
                     M_NEW: if (m_access) begin
-                        dpage0  <= dtlb_ppn;
-                        m_state <= !m_xl || dtlb_ok ? M_CHK : M_XL;
+                        if (m_mt != 2'd0 && vitt_ov[64]) begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= store_fault ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                            fin_tval  <= is_cbo ? mem_va : vitt_ov[63:0];
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= M_FIN;
+                        end else begin
+                            dpage0     <= dtlb_ppn;
+                            dleaf0_tag <= !m_sv39 ? 1'b1 : leaf_is_tagged(dtlb_perm, dtlb_mtag, 1'b1, m_priv);
+                            m_state    <= !m_xl || dtlb_ok ? M_CHK : M_XL;
+                        end
                     end else if (m_first && !irq_take && !m_exc && m_d.kind == K_CSR) begin
                         csr_old <= csr_rdata;
                         m_state <= M_CSR;
+                    end else if (m_first && !irq_take && !m_exc && m_d.kind == K_GENTAG && mt_cur != 2'd0) begin
+                        tag_prng  <= xorshift64(tag_prng);
+                        gt_ph     <= 2'd0;
+                        gt_step   <= 4'd0;
+                        gt_sr     <= gt_lo_init;
+                        gt_cnt    <= 8'd0;
+                        gt_lo_cnt <= 8'd0;
+                        gt_zero   <= 1'b0;
+                        m_state   <= M_TAG_GEN;
+                    end else if (m_first && !irq_take && !m_exc
+                                 && (m_d.kind inside {K_SETTAG, K_CHECKTAG}) && mt_cur != 2'd0) begin
+                        tag_is_set  <= m_d.kind == K_SETTAG;
+                        tag_is_chk  <= m_d.kind == K_CHECKTAG;
+                        tag_idx     <= 4'd0;
+                        tag_cnt     <= m_d.rs2[3:0];
+                        tag_base_va <= {mem_va[63:4], 4'b0};
+                        tag_ptr     <= mt_cur == 2'd2 ? {3'b0, mem_raw[63:60]} : mem_raw[63:57];
+                        m_state     <= M_TAG_XL;
                     end else if (vpu_go) begin
                         m_state <= M_VEC;
                     end
@@ -2325,9 +2569,25 @@ module core
                         bp        <= 1'b0;
                         m_state   <= M_XL;
                     end
-                    M_XL: if (in_xl && !dchk_walk) begin
-                        if (piece) dpage1 <= dtlb_ppn;
-                        else       dpage0 <= dtlb_ppn;
+                    M_XL: if (in_xl && !piece && m_d.kind == K_VEC && m_mt != 2'd0 && vitt_ov[64]) begin
+                        if (v_cut) begin
+                            m_state <= M_VEC;
+                        end else begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= v_st ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                            fin_tval  <= vitt_ov[63:0];
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= M_FIN;
+                        end
+                    end else if (in_xl && !dchk_walk) begin
+                        if (piece) begin
+                            dpage1     <= dtlb_ppn;
+                            dleaf1_tag <= !m_sv39 ? 1'b1 : leaf_is_tagged(dtlb_perm, dtlb_mtag, 1'b1, m_priv);
+                        end else begin
+                            dpage0     <= dtlb_ppn;
+                            dleaf0_tag <= !m_sv39 ? 1'b1 : leaf_is_tagged(dtlb_perm, dtlb_mtag, 1'b1, m_priv);
+                        end
                         m_state <= M_CHK;
                     end else if (dchk_walk) begin
                         m_state <= M_WALK;
@@ -2335,8 +2595,13 @@ module core
                     // The walk's page is used as it comes: HLV and HSV
                     // leave the DTLB as it was.
                     M_WALK: if (wk_ok) begin
-                        if (piece) dpage1 <= leaf_page;
-                        else       dpage0 <= leaf_page;
+                        if (piece) begin
+                            dpage1     <= leaf_page;
+                            dleaf1_tag <= !m_sv39 ? 1'b1 : leaf_is_tagged(tfill_perm, tfill_mtag, 1'b1, m_priv);
+                        end else begin
+                            dpage0     <= leaf_page;
+                            dleaf0_tag <= !m_sv39 ? 1'b1 : leaf_is_tagged(tfill_perm, tfill_mtag, 1'b1, m_priv);
+                        end
                         m_state <= M_CHK;
                     end else if (wk_fault && (v_cut || v_word)) begin
                         m_state   <= M_VEC;
@@ -2367,9 +2632,196 @@ module core
                         end else if (!piece && crossing) begin
                             piece   <= 1'b1;
                             m_state <= M_XL;
+                        end else if (reg_need_tag) begin
+                            tag_is_set  <= 1'b0;
+                            tag_is_chk  <= 1'b0;
+                            tag_idx     <= 4'd0;
+                            tag_base_va <= {m_acc_va[63:4], 4'b0};
+                            tag_cnt     <= cbo_zero ? 4'd3
+                                         : (({1'b0, m_acc_va[3:0]} + {1'b0, m_acc_len[3:0]}) > 5'd16 ? 4'd1 : 4'd0);
+                            tag_ptr     <= m_mt == 2'd2 ? {3'b0, mem_raw[63:60]} : mem_raw[63:57];
+                            m_state     <= M_TAG_XL;
                         end else begin
                             cz      <= '0;      // CBO.ZERO writes from the block's start
                             m_state <= M_REQ;
+                        end
+                    end
+                    // ---------------- Zimt Tag FSM ----------------
+                    M_TAG_GEN: case (gt_ph)
+                        2'd0: begin
+                            gt_cnt <= gt_cnt_nxt;
+                            if (gt_step == 4'd7) begin
+                                gt_lo_cnt <= gt_cnt_nxt;
+                                gt_sr     <= gt_hi_init;
+                                gt_step   <= 4'd8;
+                            end else if (gt_step == 4'd15) begin
+                                if (gt_cnt_nxt == 8'd0) begin
+                                    gt_tag  <= 7'd0;
+                                    gt_zero <= 1'b1;
+                                    gt_ph   <= 2'd3;
+                                end else begin
+                                    gt_acc  <= 24'd0;
+                                    gt_mul  <= gt_cnt_nxt;
+                                    gt_step <= 4'd0;
+                                    gt_ph   <= 2'd1;
+                                end
+                            end else begin
+                                gt_sr   <= {8'b0, gt_sr[63:8]};
+                                gt_step <= gt_step + 4'd1;
+                            end
+                        end
+                        2'd1: begin
+                            gt_acc <= gt_mul_sum[24:1];
+                            gt_mul <= {1'b0, gt_mul[7:1]};
+                            if (gt_step == 4'd7) begin
+                                if (gt_mul_sum[24:17] >= gt_lo_cnt) begin
+                                    gt_rem <= gt_mul_sum[24:17] - gt_lo_cnt;
+                                    gt_sr  <= gt_hi_init;
+                                    gt_tag <= 7'd64;
+                                end else begin
+                                    gt_rem <= gt_mul_sum[24:17];
+                                    gt_sr  <= gt_lo_init;
+                                    gt_tag <= 7'd0;
+                                end
+                                gt_ph <= 2'd2;
+                            end else begin
+                                gt_step <= gt_step + 4'd1;
+                            end
+                        end
+                        2'd2: begin
+                            if (gt_sr[0] && gt_rem == 8'd0) begin
+                                gt_ph <= 2'd3;
+                            end else begin
+                                if (gt_sr[0]) gt_rem <= gt_rem - 8'd1;
+                                gt_sr  <= {1'b0, gt_sr[63:1]};
+                                gt_tag <= gt_tag + 7'd1;
+                            end
+                        end
+                        default: ;
+                    endcase
+                    M_TAG_XL: begin
+                        if (tag_op && tag_va_noncanon) begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= tag_is_set ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE;
+                            fin_tval  <= tag_cur_va;
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= M_FIN;
+                        end else if (tag_is_set && vitt_ov[64]) begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= CAUSE_STORE_ACCESS;
+                            fin_tval  <= vitt_ov[63:0];
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= M_FIN;
+                        end else if (tag_xl) begin
+                            if (wk_state == WK_IDLE) m_state <= M_TAG_WALK;
+                        end else begin
+                            tag_pa      <= tag_cur_tva;
+                            tag_pbmt_io <= 1'b0;
+                            m_state     <= M_TAG_CHK;
+                        end
+                    end
+                    M_TAG_WALK: if (wk_ok) begin
+                        tag_pa      <= {8'b0, leaf_page, tag_cur_tva[11:0]};
+                        tag_pbmt_io <= (wk_virt && wk_g ? wk_vspbmt_io : (pte_pbmt == 2'd2))
+                                    || (wk_g && pte_pbmt == 2'd2);
+                        m_state     <= M_TAG_CHK;
+                    end else if (wk_fault) begin
+                        if (v_cut && !tag_op) begin
+                            m_state <= M_VEC;
+                        end else begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= wk_fault_page  ? (tag_is_set ? CAUSE_STORE_PAGE : CAUSE_LOAD_PAGE)
+                                       : wk_fault_guest ? (tag_is_set ? CAUSE_STORE_GUEST : CAUSE_LOAD_GUEST)
+                                                        : (tag_is_set ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS);
+                            fin_tval  <= tag_cur_tva;
+                            fin_tval2 <= wk_tval2;
+                            fin_tinst <= wk_tinst;
+                            m_state   <= M_FIN;
+                        end
+                    end
+                    M_TAG_CHK: begin
+                        if (!pmp_d_ok || (tag_is_set && (!tag_in_ram || tag_pbmt_io))) begin
+                            if (v_cut && !tag_op) begin
+                                m_state <= M_VEC;
+                            end else begin
+                                fin_trap  <= 1'b1;
+                                fin_cause <= tag_is_set ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                                fin_tval  <= tag_cur_tva;
+                                fin_tval2 <= '0;
+                                fin_tinst <= 1'b0;
+                                m_state   <= M_FIN;
+                            end
+                        end else if (tag_is_set) begin
+                            settag_pa[tag_idx] <= tag_pa;
+                            if (tag_idx != tag_cnt) begin
+                                tag_idx <= tag_idx + 4'd1;
+                                m_state <= M_TAG_XL;
+                            end else begin
+                                tag_idx  <= 4'd0;
+                                m_state  <= tag_mt == 2'd2 ? M_TAG_REQ : M_TAG_ST_REQ;
+                            end
+                        end else begin
+                            m_state <= M_TAG_REQ;
+                        end
+                    end
+                    M_TAG_REQ: if (m_req && dmem_req_ready) m_state <= M_TAG_WAIT;
+                    M_TAG_WAIT: if (dmem_rsp_valid) begin
+                        if (dmem_rsp_err) begin
+                            if (v_cut && !tag_op) begin
+                                m_state <= M_VEC;
+                            end else begin
+                                fin_trap  <= 1'b1;
+                                fin_cause <= tag_is_set ? CAUSE_STORE_ACCESS : CAUSE_LOAD_ACCESS;
+                                fin_tval  <= tag_cur_tva;
+                                fin_tval2 <= '0;
+                                fin_tinst <= 1'b0;
+                                m_state   <= M_FIN;
+                            end
+                        end else if (tag_is_set) begin
+                            // 4-bit tag RMW: merge the target nibble and write back.
+                            tag_wbyte <= tag_cur_va[4]
+                                       ? {tag_ptr[3:0], dmem_rsp_rdata[3:0]}
+                                       : {dmem_rsp_rdata[7:4], tag_ptr[3:0]};
+                            m_state   <= M_TAG_ST_REQ;
+                        end else if (tag_mismatch) begin
+                            if (v_cut && !tag_op) begin
+                                m_state <= M_VEC;
+                            end else begin
+                                fin_trap  <= 1'b1;
+                                fin_cause <= CAUSE_SOFTWARE_CHECK;
+                                fin_tval  <= TVAL_MTAG;
+                                fin_tval2 <= '0;
+                                fin_tinst <= 1'b0;
+                                m_state   <= M_FIN;
+                            end
+                        end else if (tag_idx != tag_cnt) begin
+                            tag_idx <= tag_idx + 4'd1;
+                            m_state <= M_TAG_XL;
+                        end else if (tag_is_chk || (m_d.kind == K_SC && !sc_ok)) begin
+                            fin_trap <= 1'b0;
+                            m_state  <= M_FIN;
+                        end else begin
+                            cz      <= '0;
+                            m_state <= M_REQ;
+                        end
+                    end
+                    M_TAG_ST_REQ: if (m_req && dmem_req_ready) m_state <= M_TAG_ST_WAIT;
+                    M_TAG_ST_WAIT: if (dmem_rsp_valid) begin
+                        if (dmem_rsp_err) begin
+                            fin_trap  <= 1'b1;
+                            fin_cause <= CAUSE_STORE_ACCESS;
+                            fin_tval  <= tag_cur_tva;
+                            fin_tval2 <= '0;
+                            fin_tinst <= 1'b0;
+                            m_state   <= M_FIN;
+                        end else if (tag_idx != tag_cnt) begin
+                            tag_idx <= tag_idx + 4'd1;
+                            m_state <= tag_mt == 2'd2 ? M_TAG_REQ : M_TAG_ST_REQ;
+                        end else begin
+                            fin_trap <= 1'b0;
+                            m_state  <= M_FIN;
                         end
                     end
                     M_REQ: if (m_req && dmem_req_ready) m_state <= M_WAIT;
@@ -2410,17 +2862,20 @@ module core
 
             // ---------------- the walker ----------------
             case (wk_state)
-                WK_IDLE: if (f_walk || dchk_walk) begin
+                WK_IDLE: if (f_walk || dchk_walk || tag_walk_go) begin
                     wk_va     <= wk_start_va;
                     wk_lvl    <= 2'd2;
                     wk_ppn    <= wk_start_virt ? vsatp_ppn : satp_ppn;
                     wk_fetch  <= f_walk;
-                    wk_store  <= !f_walk && writes_mem;
+                    wk_tag    <= !f_walk && tag_walk_go;
+                    wk_store  <= !f_walk && (tag_walk_go ? tag_is_set : writes_mem);
                     wk_virt   <= wk_start_virt;
-                    wk_priv   <= f_walk ? priv : m_priv;
-                    wk_hx     <= !f_walk && m_d.hlvx;
-                    wk_fill   <= f_walk || !m_hyp;
+                    wk_priv   <= f_walk ? priv : tag_walk_go ? tag_priv : m_priv;
+                    wk_hx     <= !f_walk && !tag_walk_go && m_d.hlvx;
+                    wk_fill   <= f_walk || (!tag_walk_go && !m_hyp);
                     wk_vsbare <= !vsatp_sv39;
+                    wk_vsmtag <= 1'b0;
+                    wk_vspbmt_io <= 1'b0;
                     wk_direct <= 1'b0;
                     // A guest starts in G-stage: on its VS-stage root PTE's
                     // address, or (vsatp Bare) on the address itself.
@@ -2464,8 +2919,10 @@ module core
                         wk_gppn   <= hgatp_ppn;
                     end else begin
                         // VS-stage's leaf: G-stage translates the address.
-                        wk_vsperm <= pte_perm;
-                        wk_direct <= 1'b0;
+                        wk_vsperm    <= pte_perm;
+                        wk_vsmtag    <= pte_mtag;
+                        wk_vspbmt_io <= pte_pbmt == 2'd2;
+                        wk_direct    <= 1'b0;
                         wk_g      <= 1'b1;
                         wk_gfinal <= 1'b1;
                         wk_gpa    <= {8'b0, leaf_page, wk_va[11:0]};

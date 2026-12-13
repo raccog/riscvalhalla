@@ -134,6 +134,7 @@ const char *exceptionName(u64 code) {
     case EXCEPTION_INSTR_PAGE: return "trap_instruction_page_fault";
     case EXCEPTION_LOAD_PAGE: return "trap_load_page_fault";
     case EXCEPTION_STORE_PAGE: return "trap_store_page_fault";
+    case EXCEPTION_SOFTWARE_CHECK: return "trap_software_check";
     default: return nullptr;
     }
 }

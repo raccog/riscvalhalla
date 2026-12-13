@@ -65,6 +65,7 @@ module csr
     input  logic        trap_gva,
     input  logic [63:0] trap_tval2,
     input  logic [63:0] trap_tinst,
+    input  logic        trap_mtag_i,
     output logic [63:0] trap_base,  // the handler's xtvec base ...
     output logic        trap_vec,   // ... plus 4 * cause for an interrupt, in MODE 1
     output logic [56:0] trap_base_hi1,  // trap_base[63:7] + 1, for that sum's carry
@@ -124,13 +125,24 @@ module csr
     // CBO.CLEAN/FLUSH ({ZERO, INVAL, CLEAN}): illegal, or (VS, VU) virtual.
     output logic [2:0]  cbo_ill,
     output logic [2:0]  cbo_vir,
-    // Ssnpm: the pointer masking a load or store gets (0 off, 2 PMLEN 7, 3
-    // PMLEN 16) and whether it sign-extends (translation on), for the mode
-    // loads and stores act at and for HLV and HSV.
+    // Pointer masking (Ssnpm/Smnpm/Smmpm) and Zimt memory tagging outputs.
     output logic [1:0]  pm_d,
     output logic        pm_d_sext,
     output logic [1:0]  pm_h,
     output logic        pm_h_sext,
+    output logic [1:0]  pm_cur,
+    output logic        pm_cur_sext,
+    output logic [1:0]  mt_d,
+    output logic [1:0]  mt_h,
+    output logic [1:0]  mt_cur,
+    output logic        d_mprv,
+    output logic        mtag_i_d,
+    output logic        mtag_i_h,
+    output logic [63:0] vitt_d,
+    output logic [63:0] vitt_h,
+    output logic [63:0] vitt_cur,
+    output logic [63:0] mtag_excl0,
+    output logic [63:0] mtag_excl1,
     output logic        wake,       // an enabled interrupt is pending: WFI is over
     // F and D: FS Off (mstatus's, or in V vsstatus's) makes their
     // instructions and fcsr illegal; frm is the dynamic rounding mode. A
@@ -194,7 +206,7 @@ module csr
     // SD is FS or VS Dirty.
     logic        st_sie, st_mie, st_spie, st_mpie, st_spp;
     logic [1:0]  st_mpp, st_fs, st_vs;
-    logic        st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr, st_gva, st_mpv;
+    logic        st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr, st_gva, st_mpv, st_mtag_i;
     logic [63:0] mtvec, mscratch, mepc, mcause, mtval;
     logic [63:0] stvec, sscratch, sepc, scause, stval;
     logic [63:0] medeleg;
@@ -210,14 +222,21 @@ module csr
     logic        lcofip;                // Sscofpmf's overflow bit (software clears it)
     logic        lcof_pend;             // an overflow, for lcofip at the step's end
     logic [3:0]  mideleg;               // LCOFI, SEI, STI, SSI
-    // envcfg: FIOM, CBIE (2 bits), CBCFE, CBZE; menvcfg's PBMTE and STCE;
-    // senvcfg's PMM.
+    // envcfg: FIOM, CBIE (2 bits), CBCFE, CBZE; menvcfg's PBMTE, STCE, PMM,
+    // MT_MODE; senvcfg's PMM, MT_MODE; mseccfg's PMM, MT_MODE.
     logic        menvcfg_fiom, menvcfg_pbmte, menvcfg_stce, senvcfg_fiom;
-    logic [1:0]  menvcfg_cbie, senvcfg_cbie, senvcfg_pmm;
+    logic [1:0]  menvcfg_cbie, menvcfg_pmm, menvcfg_mt_mode;
+    logic [1:0]  senvcfg_cbie, senvcfg_pmm, senvcfg_mt_mode;
+    logic [1:0]  mseccfg_pmm, mseccfg_mt_mode;
     logic        menvcfg_cbcfe, menvcfg_cbze, senvcfg_cbcfe, senvcfg_cbze;
     logic [63:0] stimecmp;
-    logic        mstateen0_se, mstateen0_envcfg;
+    logic        mstateen0_se, mstateen0_envcfg, mstateen0_mt;
     logic [3:1]  mstateen_se;           // SE (bit 63) of mstateen1-3: with H, writable
+    // Svatag / Smvatag VITT base addresses (4 KiB aligned: bits 63:12 stored).
+    logic [63:12] svittu_q, svitts_q, vsvittu_q, vsvitts_q, mvitt_q;
+    // Zimt 128-bit tag generation exclusion masks (per execution environment).
+    logic [63:0] mmtagexcl0, mmtagexcl1, menvmtagexcl0, menvmtagexcl1;
+    logic [63:0] senvmtagexcl0, senvmtagexcl1, henvmtagexcl0, henvmtagexcl1;
     logic [63:0] tdata2;
     logic [4:0]  fflags;                // NV DZ OF UF NX
     // V's state. vl and vtype only a vset writes (vtype: vma, vta, vsew,
@@ -228,9 +247,9 @@ module csr
     logic [7:0]  vl, vtype;
     logic        vill;
 
-    // H. hstatus: GVA, SPV, SPVP, HU, VTVM, VTW, VTSR, HUPMM; VSXL reads 2.
-    logic        hs_gva, hs_spv, hs_spvp, hs_hu, hs_vtvm, hs_vtw, hs_vtsr;
-    logic [1:0]  hs_hupmm;
+    // H. hstatus: GVA, SPV, SPVP, HU, MTAG_I, VTVM, VTW, VTSR, HUPMM, VUMT_MODE; VSXL reads 2.
+    logic        hs_gva, hs_spv, hs_spvp, hs_hu, hs_mtag_i, hs_vtvm, hs_vtw, hs_vtsr;
+    logic [1:0]  hs_hupmm, hs_vumt_mode;
     logic [63:0] hedeleg;
     logic [2:0]  hideleg;               // VSEI, VSTI, VSSI
     logic        hvip_vstip, hvip_vseip;
@@ -241,8 +260,8 @@ module csr
     logic [13:0] hgatp_vmid;
     logic [43:0] hgatp_ppn_q;
     logic        henvcfg_fiom, henvcfg_cbcfe, henvcfg_cbze, henvcfg_pbmte_q, henvcfg_stce_q;
-    logic [1:0]  henvcfg_cbie, henvcfg_pmm;
-    logic        hstateen0_se, hstateen0_envcfg;
+    logic [1:0]  henvcfg_cbie, henvcfg_pmm, henvcfg_mt_mode;
+    logic        hstateen0_se, hstateen0_envcfg, hstateen0_mt;
     logic [3:1]  hstateen_se;           // ... and of hstateen1-3
     // The VS CSRs. vsstatus: SIE, SPIE, SPP, FS, VS, SUM, MXR; UXL reads 2.
     logic        vs_sie, vs_spie, vs_spp, vs_sum, vs_mxr;
@@ -271,7 +290,8 @@ module csr
     // every exception S can handle (not 0, which cannot happen with C, nor
     // the ECALL from M), the hardware-error cause 19, and H's own (the
     // ECALL from VS, the guest-page faults and the virtual instruction).
-    localparam logic [63:0] MEDELEG_WRITABLE = 64'hF8_B7FE;
+    // What can be delegated: includes software-check (cause 18) for Zimt.
+    localparam logic [63:0] MEDELEG_WRITABLE = 64'hFC_B7FE;
     // What HS-mode may hand on to VS-mode, as Spike has it: misaligned
     // fetches (which cannot happen) through U's ECALL, the page faults, and
     // the software-check and hardware-error causes 18 and 19.
@@ -325,8 +345,9 @@ module csr
     function automatic logic [63:0] mstatus_value(
         logic sie_, logic mie_, logic spie_, logic mpie_, logic spp_, logic [1:0] mpp_,
         logic [1:0] fs_, logic [1:0] vs_, logic mprv_, logic sum_, logic mxr_, logic tvm_, logic tw_,
-        logic tsr_, logic gva_, logic mpv_);
-        return ({63'b0, fs_ == 2'b11 || vs_ == 2'b11} << 63) | ({63'b0, mpv_} << 39) | ({63'b0, gva_} << 38)
+        logic tsr_, logic gva_, logic mpv_, logic mtag_i_);
+        return ({63'b0, fs_ == 2'b11 || vs_ == 2'b11} << 63) | ({63'b0, mtag_i_} << 40)
+             | ({63'b0, mpv_} << 39) | ({63'b0, gva_} << 38)
              | (64'd2 << 34) | (64'd2 << 32)
              | ({63'b0, tsr_} << 22) | ({63'b0, tw_} << 21) | ({63'b0, tvm_} << 20)
              | ({63'b0, mxr_} << 19) | ({63'b0, sum_} << 18) | ({63'b0, mprv_} << 17)
@@ -337,10 +358,10 @@ module csr
 
     wire [63:0] mstatus = mstatus_value(st_sie, st_mie, st_spie, st_mpie, st_spp, st_mpp, st_fs, st_vs,
                                         st_mprv, st_sum, st_mxr, st_tvm, st_tw, st_tsr,
-                                        st_gva, st_mpv);
+                                        st_gva, st_mpv, st_mtag_i);
     // vsstatus has sstatus's fields, its own.
     wire [63:0] vsstatus = mstatus_value(vs_sie, 1'b0, vs_spie, 1'b0, vs_spp, 2'b0, vs_fs, vs_vs,
-                                         1'b0, vs_sum, vs_mxr, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
+                                         1'b0, vs_sum, vs_mxr, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
                            & SSTATUS_MASK;
 
     // In V = 1 the supervisor CSRs are VS-mode's stand-ins.
@@ -357,6 +378,8 @@ module csr
             CSR_SIP:      return CSR_VSIP;
             CSR_STIMECMP: return CSR_VSTIMECMP;
             CSR_SATP:     return CSR_VSATP;
+            CSR_SVITTU:   return CSR_VSVITTU;
+            CSR_SVITTS:   return CSR_VSVITTS;
             default:      return a;
         endcase
     endfunction
@@ -367,7 +390,7 @@ module csr
     /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic [63:0] mstatus_legal(logic [63:0] v);
         return mstatus_value(v[1], v[3], v[5], v[7], v[8], v[12:11] == 2'd2 ? PRIV_U : v[12:11],
-                             v[14:13], v[10:9], v[17], v[18], v[19], v[20], v[21], v[22], v[38], v[39]);
+                             v[14:13], v[10:9], v[17], v[18], v[19], v[20], v[21], v[22], v[38], v[39], v[40]);
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
     // The new mstatus for a write to mstatus or sstatus, and vsstatus for
@@ -376,7 +399,7 @@ module csr
                                             ? (mstatus & ~SSTATUS_MASK) | (wdata & SSTATUS_MASK)
                                             : wdata);
     wire [63:0] vsstatus_new = mstatus_value(wdata[1], 1'b0, wdata[5], 1'b0, wdata[8], 2'b0, wdata[14:13],
-                                             wdata[10:9], 1'b0, wdata[18], wdata[19], 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
+                                             wdata[10:9], 1'b0, wdata[18], wdata[19], 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0)
                                & SSTATUS_MASK;
 
     // Sstc: with menvcfg.STCE, STIP is the comparison of time against
@@ -417,11 +440,13 @@ module csr
                                              : {satp_mode_ok ? wdata[63:60] : vsatp[63:60], wdata[59:0]};
     wire [63:0] hgatp      = {hgatp_mode ? 4'd8 : 4'd0, 2'b0, hgatp_vmid, hgatp_ppn_q};
     wire        hgatp_mode_new = satp_mode_ok ? wdata[63] : hgatp_mode;
-    wire [63:0] hstatus = {14'b0, hs_hupmm, 14'b0, 2'd2, 9'b0, hs_vtsr, hs_vtw, hs_vtvm,
-                           10'b0, hs_hu, hs_spvp, hs_spv, hs_gva, 6'b0};
-    wire [63:0] henvcfg = {henvcfg_stce, henvcfg_pbmte, 28'b0, henvcfg_pmm, 24'b0, henvcfg_cbze,
-                           henvcfg_cbcfe, henvcfg_cbie, 3'b0, henvcfg_fiom};
-    wire [63:0] hstateen0 = {hstateen0_se && mstateen0_se, hstateen0_envcfg && mstateen0_envcfg, 62'b0};
+    wire [63:0] hstatus = {12'b0, hs_vumt_mode, hs_hupmm, 14'b0, 2'd2, 9'b0, hs_vtsr, hs_vtw, hs_vtvm,
+                           9'b0, hs_mtag_i, hs_hu, hs_spvp, hs_spv, hs_gva, 6'b0};
+    wire [63:0] henvcfg = {henvcfg_stce, henvcfg_pbmte, 26'b0, henvcfg_mt_mode, henvcfg_pmm, 24'b0,
+                           henvcfg_cbze, henvcfg_cbcfe, henvcfg_cbie, 3'b0, henvcfg_fiom};
+    wire [63:0] mseccfg = {28'b0, mseccfg_mt_mode, mseccfg_pmm, 32'b0};
+    wire [63:0] hstateen0 = {hstateen0_se && mstateen0_se, hstateen0_envcfg && mstateen0_envcfg,
+                             6'b0, hstateen0_mt && mstateen0_mt, 55'b0};
 
     // A read: {exists, value}, of the CSR at `a` (stand-ins already applied).
     function automatic logic [64:0] read_csr(logic [11:0] a, logic [3:0] l, logic lc, logic vst);
@@ -444,11 +469,11 @@ module csr
             CSR_MTINST:     return {1'b1, mtinst};
             CSR_MVENDORID, CSR_MARCHID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR:
                             return {1'b1, 64'd0};
-            // FIOM, and Svpbmt's PBMTE.
-            CSR_MENVCFG:    return {1'b1, menvcfg_stce, menvcfg_pbmte, 54'b0, menvcfg_cbze, menvcfg_cbcfe,
-                                        menvcfg_cbie, 3'b0, menvcfg_fiom};
+            CSR_MENVCFG:    return {1'b1, menvcfg_stce, menvcfg_pbmte, 26'b0, menvcfg_mt_mode, menvcfg_pmm,
+                                        24'b0, menvcfg_cbze, menvcfg_cbcfe, menvcfg_cbie, 3'b0, menvcfg_fiom};
+            CSR_MSECCFG:    return {1'b1, mseccfg};
             CSR_STIMECMP:   return {1'b1, stimecmp};
-            CSR_MSTATEEN0:  return {1'b1, mstateen0_se, mstateen0_envcfg, 62'b0};
+            CSR_MSTATEEN0:  return {1'b1, mstateen0_se, mstateen0_envcfg, 6'b0, mstateen0_mt, 55'b0};
             12'h30D, 12'h30E, CSR_MSTATEEN3:
                             return {1'b1, mstateen_se[a[1:0]], 63'd0};
             CSR_SSTATEEN0, 12'h10D, 12'h10E, CSR_SSTATEEN3:
@@ -462,8 +487,22 @@ module csr
             CSR_SCAUSE:     return {1'b1, scause};
             CSR_STVAL:      return {1'b1, stval};
             CSR_SATP:       return {1'b1, satp};
-            CSR_SENVCFG:    return {1'b1, 30'b0, senvcfg_pmm, 24'b0, senvcfg_cbze, senvcfg_cbcfe,
-                                        senvcfg_cbie, 3'b0, senvcfg_fiom};
+            CSR_SENVCFG:    return {1'b1, 28'b0, senvcfg_mt_mode, senvcfg_pmm, 24'b0, senvcfg_cbze,
+                                        senvcfg_cbcfe, senvcfg_cbie, 3'b0, senvcfg_fiom};
+            // Svatag / Smvatag / Zimt CSRs
+            CSR_SVITTU:           return {1'b1, svittu_q, 12'b0};
+            CSR_SVITTS:           return {1'b1, svitts_q, 12'b0};
+            CSR_VSVITTU:          return {1'b1, vsvittu_q, 12'b0};
+            CSR_VSVITTS:          return {1'b1, vsvitts_q, 12'b0};
+            CSR_MVITT:            return {1'b1, mvitt_q, 12'b0};
+            CSR_SENVMTAGEXCLUDE0: return {1'b1, senvmtagexcl0};
+            CSR_SENVMTAGEXCLUDE1: return {1'b1, senvmtagexcl1};
+            CSR_HENVMTAGEXCLUDE0: return {1'b1, henvmtagexcl0};
+            CSR_HENVMTAGEXCLUDE1: return {1'b1, henvmtagexcl1};
+            CSR_MMTAGEXCLUDE0:    return {1'b1, mmtagexcl0};
+            CSR_MMTAGEXCLUDE1:    return {1'b1, mmtagexcl1};
+            CSR_MENVMTAGEXCLUDE0: return {1'b1, menvmtagexcl0};
+            CSR_MENVMTAGEXCLUDE1: return {1'b1, menvmtagexcl1};
             // H
             CSR_HSTATUS:    return {1'b1, hstatus};
             CSR_HEDELEG:    return {1'b1, hedeleg};
@@ -568,6 +607,11 @@ module csr
             vir = v && !(hstateen0_envcfg && mstateen0_envcfg);
         end else if (a == CSR_HENVCFG) begin
             ill = p != PRIV_M && !mstateen0_envcfg;
+        end else if (a inside {CSR_SVITTU, CSR_SVITTS, CSR_SENVMTAGEXCLUDE0, CSR_SENVMTAGEXCLUDE1}) begin
+            ill = p != PRIV_M && !mstateen0_mt;
+            vir = v && !(hstateen0_mt && mstateen0_mt);
+        end else if (a inside {CSR_VSVITTU, CSR_VSVITTS, CSR_HENVMTAGEXCLUDE0, CSR_HENVMTAGEXCLUDE1}) begin
+            ill = p != PRIV_M && !mstateen0_mt;
         end else if (a >= CSR_SSTATEEN0 && a <= CSR_SSTATEEN3) begin
             // mstateenN's SE gates sstateenN and hstateenN, hstateenN's
             // sstateenN from VS.
@@ -633,11 +677,25 @@ module csr
     wire       seip_new = a_eff == CSR_SIP ? seip : wdata[9];
     wire       lcof_new = a_eff == CSR_SIP ? (mideleg[3] ? wdata[13] : lcofip) : wdata[13];
     wire       vssip_new = a_eff == CSR_VSIP ? (hideleg[0] ? wdata[1] : vssip) : wdata[2];
-    // envcfg after a write: CBIE's reserved 2 becomes 0, and so does PMM's
-    // reserved 1, as Spike has them.
+    // envcfg / mseccfg / hstatus WARL: CBIE's reserved 2 becomes 0; PMM,
+    // MT_MODE, HUPMM and VUMT_MODE keep their old value on reserved 1.
+    function automatic logic [1:0] warl_2(logic [1:0] old_v, logic [1:0] new_v);
+        return new_v == 2'd1 ? old_v : new_v;
+    endfunction
+    function automatic logic [63:0] legal_excl0(logic [63:0] v);
+        return v[15:0] == 16'hFFFF ? (v & ~64'd1) : v;
+    endfunction
     wire [1:0] cbie_new = wdata[5:4] == 2'd2 ? 2'd0 : wdata[5:4];
-    wire [1:0] pmm_new  = wdata[33:32] == 2'd1 ? 2'd0 : wdata[33:32];
-    wire [1:0] hupmm_new = wdata[49:48] == 2'd1 ? 2'd0 : wdata[49:48];
+    wire [1:0] mpmm_new  = warl_2(menvcfg_pmm, wdata[33:32]);
+    wire [1:0] mmt_new   = warl_2(menvcfg_mt_mode, wdata[35:34]);
+    wire [1:0] spmm_new  = warl_2(senvcfg_pmm, wdata[33:32]);
+    wire [1:0] smt_new   = warl_2(senvcfg_mt_mode, wdata[35:34]);
+    wire [1:0] hpmm_new  = warl_2(henvcfg_pmm, wdata[33:32]);
+    wire [1:0] hmt_new   = warl_2(henvcfg_mt_mode, wdata[35:34]);
+    wire [1:0] sec_pmm_new = warl_2(mseccfg_pmm, wdata[33:32]);
+    wire [1:0] sec_mt_new  = warl_2(mseccfg_mt_mode, wdata[35:34]);
+    wire [1:0] hupmm_new = warl_2(hs_hupmm, wdata[49:48]);
+    wire [1:0] vumt_new  = warl_2(hs_vumt_mode, wdata[51:50]);
     // LCOFIP as this step leaves it, before any overflow lands.
     wire       lcof_step = we && (a_eff == CSR_MIP || a_eff == CSR_SIP)
                          ? lcof_new : lcofip;
@@ -675,14 +733,22 @@ module csr
                           wresult = wdata & ~64'd2;     // MODE 0 or 1; bit 1 is reserved
             CSR_MEPC, CSR_SEPC, CSR_VSEPC:
                           wresult = wdata & ~64'd1;
-            CSR_MENVCFG:  wresult = (wdata & 64'hC000_0000_0000_00C1) | {58'b0, cbie_new, 4'b0};
-            CSR_SENVCFG:  wresult = (wdata & 64'h0000_0000_0000_00C1) | {30'b0, pmm_new, 26'b0, cbie_new, 4'b0};
-            CSR_HENVCFG:  wresult = {hstce_new && menvcfg_stce, hpbmte_new && menvcfg_pbmte, 28'b0, pmm_new,
-                                     24'b0, wdata[7:6], cbie_new, 3'b0, wdata[0]};
+            CSR_MENVCFG:  wresult = {wdata[63:62], 26'b0, mmt_new, mpmm_new, 24'b0, wdata[7:6],
+                                     cbie_new, 3'b0, wdata[0]};
+            CSR_SENVCFG:  wresult = {28'b0, smt_new, spmm_new, 24'b0, wdata[7:6], cbie_new, 3'b0, wdata[0]};
+            CSR_HENVCFG:  wresult = {hstce_new && menvcfg_stce, hpbmte_new && menvcfg_pbmte, 26'b0,
+                                     hmt_new, hpmm_new, 24'b0, wdata[7:6], cbie_new, 3'b0, wdata[0]};
+            CSR_MSECCFG:  wresult = {28'b0, sec_mt_new, sec_pmm_new, 32'b0};
+            CSR_SVITTU, CSR_SVITTS, CSR_VSVITTU, CSR_VSVITTS, CSR_MVITT:
+                          wresult = {wdata[63:12], 12'b0};
+            CSR_SENVMTAGEXCLUDE0, CSR_HENVMTAGEXCLUDE0, CSR_MMTAGEXCLUDE0, CSR_MENVMTAGEXCLUDE0:
+                          wresult = legal_excl0(wdata);
+            CSR_SENVMTAGEXCLUDE1, CSR_HENVMTAGEXCLUDE1, CSR_MMTAGEXCLUDE1, CSR_MENVMTAGEXCLUDE1:
+                          wresult = wdata;
             CSR_STIMECMP, CSR_VSTIMECMP:
                           wresult = wdata;
-            CSR_MSTATEEN0: wresult = wdata & 64'hC000_0000_0000_0000;
-            CSR_HSTATEEN0: wresult = wdata & {mstateen0_se, mstateen0_envcfg, 62'b0};
+            CSR_MSTATEEN0: wresult = wdata & 64'hC080_0000_0000_0000;
+            CSR_HSTATEEN0: wresult = wdata & {mstateen0_se, mstateen0_envcfg, 6'b0, mstateen0_mt, 55'b0};
             12'h30D, 12'h30E, CSR_MSTATEEN3:
                            wresult = wdata & 64'h8000_0000_0000_0000;
             12'h60D, 12'h60E, CSR_HSTATEEN3:
@@ -690,7 +756,8 @@ module csr
             CSR_SATP:     wresult = satp_new;
             CSR_VSATP:    wresult = vsatp_new;
             CSR_HGATP:    wresult = {hgatp_mode_new ? 4'd8 : 4'd0, 2'b0, wdata[57:44], wdata[43:2], 2'b0};
-            CSR_HSTATUS:  wresult = {14'b0, hupmm_new, 14'b0, 2'd2, 9'b0, wdata[22:20], 10'b0, wdata[9:6], 6'b0};
+            CSR_HSTATUS:  wresult = {12'b0, vumt_new, hupmm_new, 14'b0, 2'd2, 9'b0, wdata[22:20],
+                                     9'b0, wdata[10:6], 6'b0};
             CSR_FFLAGS:   wresult = wdata & 64'h1F;
             CSR_FRM:      wresult = wdata & 64'h7;
             CSR_FCSR:     wresult = wdata & 64'hFF;
@@ -748,7 +815,7 @@ module csr
             vl       <= '0;  vtype <= '0;  vill <= 1'b1;
             st_mprv  <= 1'b0;  st_sum  <= 1'b0;  st_mxr  <= 1'b0;
             st_tvm   <= 1'b0;  st_tw   <= 1'b0;  st_tsr  <= 1'b0;
-            st_gva   <= 1'b0;  st_mpv  <= 1'b0;
+            st_gva   <= 1'b0;  st_mpv  <= 1'b0;  st_mtag_i <= 1'b0;
             medeleg  <= '0;
             mideleg  <= '0;
             mie      <= '0;
@@ -756,12 +823,17 @@ module csr
             vssip    <= 1'b0;
             menvcfg_stce  <= 1'b0;
             menvcfg_cbie  <= '0;  menvcfg_cbcfe <= 1'b0;  menvcfg_cbze <= 1'b0;
+            menvcfg_pmm   <= '0;  menvcfg_mt_mode <= '0;
             senvcfg_cbie  <= '0;  senvcfg_cbcfe <= 1'b0;  senvcfg_cbze <= 1'b0;
-            senvcfg_pmm   <= '0;
+            senvcfg_pmm   <= '0;  senvcfg_mt_mode <= '0;
+            mseccfg_pmm   <= '0;  mseccfg_mt_mode <= '0;
             // No architectural reset value: all ones keeps STIP low until
             // software arms it, as on the interpreter.
             stimecmp <= '1;
-            mstateen0_se <= 1'b0;  mstateen0_envcfg <= 1'b0;  mstateen_se <= '0;
+            mstateen0_se <= 1'b0;  mstateen0_envcfg <= 1'b0;  mstateen0_mt <= 1'b0;  mstateen_se <= '0;
+            svittu_q <= '0;  svitts_q <= '0;  vsvittu_q <= '0;  vsvitts_q <= '0;  mvitt_q <= '0;
+            mmtagexcl0 <= '0;  mmtagexcl1 <= '0;  menvmtagexcl0 <= '0;  menvmtagexcl1 <= '0;
+            senvmtagexcl0 <= '0;  senvmtagexcl1 <= '0;  henvmtagexcl0 <= '0;  henvmtagexcl1 <= '0;
             mtvec    <= '0;  mscratch <= '0;  mepc <= '0;  mcause <= '0;  mtval <= '0;
             stvec    <= '0;  sscratch <= '0;  sepc <= '0;  scause <= '0;  stval <= '0;
             satp     <= '0;
@@ -772,7 +844,8 @@ module csr
             fflags   <= '0;
             frm      <= '0;
             hs_gva   <= 1'b0;  hs_spv  <= 1'b0;  hs_spvp <= 1'b0;  hs_hu   <= 1'b0;
-            hs_vtvm  <= 1'b0;  hs_vtw  <= 1'b0;  hs_vtsr <= 1'b0;  hs_hupmm <= '0;
+            hs_mtag_i <= 1'b0;
+            hs_vtvm  <= 1'b0;  hs_vtw  <= 1'b0;  hs_vtsr <= 1'b0;  hs_hupmm <= '0;  hs_vumt_mode <= '0;
             hedeleg  <= '0;
             hideleg  <= '0;
             hvip_vstip <= 1'b0;  hvip_vseip <= 1'b0;
@@ -780,8 +853,8 @@ module csr
             hgatp_mode <= 1'b0;  hgatp_vmid <= '0;  hgatp_ppn_q <= '0;
             henvcfg_fiom <= 1'b0;  henvcfg_cbcfe <= 1'b0;  henvcfg_cbze <= 1'b0;
             henvcfg_pbmte_q <= 1'b0;  henvcfg_stce_q <= 1'b0;
-            henvcfg_cbie <= '0;  henvcfg_pmm <= '0;
-            hstateen0_se <= 1'b0;  hstateen0_envcfg <= 1'b0;  hstateen_se <= '0;
+            henvcfg_cbie <= '0;  henvcfg_pmm <= '0;  henvcfg_mt_mode <= '0;
+            hstateen0_se <= 1'b0;  hstateen0_envcfg <= 1'b0;  hstateen0_mt <= 1'b0;  hstateen_se <= '0;
             vs_sie   <= 1'b0;  vs_spie <= 1'b0;  vs_spp <= 1'b0;  vs_sum <= 1'b0;  vs_mxr <= 1'b0;
             vs_fs    <= 2'b00;
             vs_vs    <= 2'b00;
@@ -804,6 +877,7 @@ module csr
                         st_mxr  <= mstatus_new[19]; st_tvm  <= mstatus_new[20];
                         st_tw   <= mstatus_new[21]; st_tsr  <= mstatus_new[22];
                         st_gva  <= mstatus_new[38]; st_mpv  <= mstatus_new[39];
+                        st_mtag_i <= mstatus_new[40];
                     end
                     CSR_VSSTATUS: begin
                         vs_sie  <= wdata[1];   vs_spie <= wdata[5];   vs_spp <= wdata[8];
@@ -847,21 +921,43 @@ module csr
                     CSR_MENVCFG:  begin
                         menvcfg_fiom  <= wdata[0];   menvcfg_cbie <= cbie_new;
                         menvcfg_cbcfe <= wdata[6];   menvcfg_cbze <= wdata[7];
+                        menvcfg_pmm   <= mpmm_new;   menvcfg_mt_mode <= mmt_new;
                         menvcfg_pbmte <= wdata[62];  menvcfg_stce <= wdata[63];
                     end
                     CSR_SENVCFG:  begin
                         senvcfg_fiom  <= wdata[0];   senvcfg_cbie <= cbie_new;
                         senvcfg_cbcfe <= wdata[6];   senvcfg_cbze <= wdata[7];
-                        senvcfg_pmm   <= pmm_new;
+                        senvcfg_pmm   <= spmm_new;   senvcfg_mt_mode <= smt_new;
                     end
+                    CSR_MSECCFG:  begin
+                        mseccfg_pmm     <= sec_pmm_new;
+                        mseccfg_mt_mode <= sec_mt_new;
+                    end
+                    CSR_SVITTU:   svittu_q  <= wdata[63:12];
+                    CSR_SVITTS:   svitts_q  <= wdata[63:12];
+                    CSR_VSVITTU:  vsvittu_q <= wdata[63:12];
+                    CSR_VSVITTS:  vsvitts_q <= wdata[63:12];
+                    CSR_MVITT:    mvitt_q   <= wdata[63:12];
+                    CSR_SENVMTAGEXCLUDE0: senvmtagexcl0 <= legal_excl0(wdata);
+                    CSR_SENVMTAGEXCLUDE1: senvmtagexcl1 <= wdata;
+                    CSR_HENVMTAGEXCLUDE0: henvmtagexcl0 <= legal_excl0(wdata);
+                    CSR_HENVMTAGEXCLUDE1: henvmtagexcl1 <= wdata;
+                    CSR_MMTAGEXCLUDE0:    mmtagexcl0    <= legal_excl0(wdata);
+                    CSR_MMTAGEXCLUDE1:    mmtagexcl1    <= wdata;
+                    CSR_MENVMTAGEXCLUDE0: menvmtagexcl0 <= legal_excl0(wdata);
+                    CSR_MENVMTAGEXCLUDE1: menvmtagexcl1 <= wdata;
                     CSR_STIMECMP: stimecmp <= wdata;
-                    CSR_MSTATEEN0: begin mstateen0_se <= wdata[63]; mstateen0_envcfg <= wdata[62]; end
+                    CSR_MSTATEEN0: begin
+                        mstateen0_se <= wdata[63];  mstateen0_envcfg <= wdata[62];
+                        mstateen0_mt <= wdata[55];
+                    end
                     CSR_TDATA2:   tdata2   <= wdata;
                     // H
                     CSR_HSTATUS: begin
                         hs_gva  <= wdata[6];   hs_spv  <= wdata[7];   hs_spvp <= wdata[8];
-                        hs_hu   <= wdata[9];   hs_vtvm <= wdata[20];  hs_vtw  <= wdata[21];
-                        hs_vtsr <= wdata[22];  hs_hupmm <= hupmm_new;
+                        hs_hu   <= wdata[9];   hs_mtag_i <= wdata[10];
+                        hs_vtvm <= wdata[20];  hs_vtw  <= wdata[21];  hs_vtsr <= wdata[22];
+                        hs_hupmm <= hupmm_new; hs_vumt_mode <= vumt_new;
                     end
                     CSR_HTIMEDELTA: htimedelta <= wdata;
                     CSR_HTVAL:    htval    <= wdata;
@@ -874,12 +970,13 @@ module csr
                     CSR_HENVCFG: begin
                         henvcfg_fiom  <= wdata[0];   henvcfg_cbie <= cbie_new;
                         henvcfg_cbcfe <= wdata[6];   henvcfg_cbze <= wdata[7];
-                        henvcfg_pmm   <= pmm_new;
+                        henvcfg_pmm   <= hpmm_new;   henvcfg_mt_mode <= hmt_new;
                         henvcfg_pbmte_q <= hpbmte_new;  henvcfg_stce_q <= hstce_new;
                     end
                     CSR_HSTATEEN0: begin
                         if (mstateen0_se)     hstateen0_se     <= wdata[63];
                         if (mstateen0_envcfg) hstateen0_envcfg <= wdata[62];
+                        if (mstateen0_mt)     hstateen0_mt     <= wdata[55];
                     end
                     12'h30D, 12'h30E, CSR_MSTATEEN3:
                         mstateen_se[a_eff[1:0]] <= wdata[63];
@@ -956,6 +1053,7 @@ module csr
                 hs_spv  <= virt;
                 if (virt) hs_spvp <= priv[0];
                 hs_gva  <= trap_gva;
+                if (trap_tinst != '0) hs_mtag_i <= trap_mtag_i;
                 priv    <= PRIV_S;
                 virt    <= 1'b0;
             end else if (trap) begin
@@ -969,6 +1067,7 @@ module csr
                 st_mpp  <= priv;
                 st_mpv  <= virt;
                 st_gva  <= trap_gva;
+                if (trap_tinst != '0) st_mtag_i <= trap_mtag_i;
                 priv    <= PRIV_M;
                 virt    <= 1'b0;
             end else if (mret) begin
@@ -1080,18 +1179,45 @@ module csr
     assign cbo_ill = (priv != PRIV_M ? ~m_cbo : 3'b0) | (priv == PRIV_U && !virt ? ~s_cbo : 3'b0);
     assign cbo_vir = ~cbo_ill & (virt ? ~h_cbo | (priv == PRIV_U ? ~s_cbo : 3'b0) : 3'b0);
 
-    // Ssnpm: what masks a load's or store's address, by the mode it acts at
-    // (as Spike's get_pmlen): none in M or under either MXR, henvcfg.PMM in
-    // VS, senvcfg.PMM in U and VU, and for HLV and HSV made from U,
-    // hstatus.HUPMM. HS-mode's own would be menvcfg's (Smnpm), which this
-    // hart lacks. The address sign-extends when the mode translates.
+    // Pointer masking (Ssnpm/Smnpm/Smmpm) and Zimt memory tagging.
+    // MXR below M suppresses pointer masking (and therefore memory tagging) on
+    // regular loads/stores; M-mode is always Bare and unaffected.
     wire       d_mxr = st_mxr || (d_virt && vs_mxr);
-    assign pm_d      = d_priv == PRIV_M || d_mxr ? 2'd0
-                     : d_priv == PRIV_S ? (d_virt ? henvcfg_pmm : 2'd0) : senvcfg_pmm;
+    assign pm_d      = d_priv == PRIV_M ? mseccfg_pmm
+                     : d_mxr ? 2'd0
+                     : d_priv == PRIV_S ? (d_virt ? henvcfg_pmm : menvcfg_pmm) : senvcfg_pmm;
     assign pm_d_sext = d_priv != PRIV_M && (d_virt ? vsatp_sv39 : satp_sv39);
     assign pm_h      = st_mxr || vs_mxr ? 2'd0 : hs_spvp ? henvcfg_pmm
                      : priv == PRIV_U ? hs_hupmm : senvcfg_pmm;
     assign pm_h_sext = vsatp_sv39;
+    assign pm_cur    = priv == PRIV_M ? mseccfg_pmm
+                     : priv == PRIV_S ? (virt ? henvcfg_pmm : menvcfg_pmm) : senvcfg_pmm;
+    assign pm_cur_sext = priv != PRIV_M && (virt ? vsatp_sv39 : satp_sv39);
+
+    wire [1:0] mt_d_raw   = d_priv == PRIV_M ? mseccfg_mt_mode
+                          : d_priv == PRIV_S ? (d_virt ? henvcfg_mt_mode : menvcfg_mt_mode) : senvcfg_mt_mode;
+    wire [1:0] mt_h_raw   = hs_spvp ? henvcfg_mt_mode
+                          : priv == PRIV_U ? hs_vumt_mode : senvcfg_mt_mode;
+    wire [1:0] mt_cur_raw = priv == PRIV_M ? mseccfg_mt_mode
+                          : priv == PRIV_S ? (virt ? henvcfg_mt_mode : menvcfg_mt_mode) : senvcfg_mt_mode;
+    // Memory tagging requires pointer masking to be enabled in the same mode.
+    assign mt_d      = pm_d[1] && mt_d_raw[1] ? mt_d_raw : 2'd0;
+    assign mt_h      = pm_h[1] && mt_h_raw[1] ? mt_h_raw : 2'd0;
+    assign mt_cur    = pm_cur[1] && mt_cur_raw[1] ? mt_cur_raw : 2'd0;
+    assign d_mprv    = priv == PRIV_M && st_mprv;
+    assign mtag_i_d  = st_mtag_i;
+    assign mtag_i_h  = hs_mtag_i;
+    assign vitt_d    = d_priv == PRIV_M ? {mvitt_q, 12'b0}
+                     : d_virt ? (d_priv == PRIV_S ? {vsvitts_q, 12'b0} : {vsvittu_q, 12'b0})
+                              : (d_priv == PRIV_S ? {svitts_q, 12'b0}  : {svittu_q, 12'b0});
+    assign vitt_h    = hs_spvp ? {vsvitts_q, 12'b0} : {vsvittu_q, 12'b0};
+    assign vitt_cur  = priv == PRIV_M ? {mvitt_q, 12'b0}
+                     : virt ? (priv == PRIV_S ? {vsvitts_q, 12'b0} : {vsvittu_q, 12'b0})
+                            : (priv == PRIV_S ? {svitts_q, 12'b0}  : {svittu_q, 12'b0});
+    assign mtag_excl0 = priv == PRIV_M ? mmtagexcl0
+                      : priv == PRIV_S ? (virt ? henvmtagexcl0 : menvmtagexcl0) : senvmtagexcl0;
+    assign mtag_excl1 = priv == PRIV_M ? mmtagexcl1
+                      : priv == PRIV_S ? (virt ? henvmtagexcl1 : menvmtagexcl1) : senvmtagexcl1;
 
     // ------------------------------------------------------------------
     // Interrupts
