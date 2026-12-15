@@ -256,50 +256,81 @@ impl Hart {
                 self.pc.wrapping_add(sext32(instr.imm_u() as u64)),
             ),
             OPCODE_JAL => {
+                let dest = (self.pc as i64 + instr.imm_j()) as u64;
+                if dest & 0b11 != 0 {
+                    return Err(Trap::exception(Exception::InstrMisalign, dest));
+                }
                 self.regs.set(instr.rd(), self.pc + 4);
-                self.pc = (self.pc as i64 + instr.imm_j()) as u64;
+                self.pc = dest;
                 return Ok(self.pc);
             }
             OPCODE_JALR => {
-                let temp = (rs1 as i64 + instr.imm_i()) as u64 & !1;
+                let dest = (rs1 as i64 + instr.imm_i()) as u64 & !1;
+                if dest & 0b11 != 0 {
+                    return Err(Trap::exception(Exception::InstrMisalign, dest));
+                }
                 self.regs.set(instr.rd(), self.pc + 4);
-                self.pc = temp;
+                self.pc = dest;
                 return Ok(self.pc);
             }
             OPCODE_BRANCH => match instr.funct3() {
                 FUNCT3_BEQ => {
                     if rs1 == rs2 {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
                 FUNCT3_BNE => {
                     if rs1 != rs2 {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
                 FUNCT3_BLT => {
                     if (rs1 as i64) < (rs2 as i64) {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
                 FUNCT3_BGE => {
                     if (rs1 as i64) >= (rs2 as i64) {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
                 FUNCT3_BLTU => {
                     if rs1 < rs2 {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
                 FUNCT3_BGEU => {
                     if rs1 >= rs2 {
-                        self.pc = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
+                        if dest & 0b11 != 0 {
+                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                        }
+                        self.pc = dest;
                         return Ok(self.pc);
                     }
                 }
