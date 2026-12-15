@@ -64,6 +64,11 @@ pub const CYCLE: u16 = 0xc00;
 pub const TIME: u16 = 0xc01;
 pub const INSTRET: u16 = 0xc02;
 
+// Debug trigger registers
+pub const TSELECT: u16 = 0x7a0;
+pub const TDATA1: u16 = 0x7a1;
+pub const TDATA2: u16 = 0x7a2;
+
 pub const SATP_MODE_SHIFT: u32 = 60;
 pub const SATP_MODE_BARE: u64 = 0;
 pub const SATP_MODE_SV39: u64 = 8;
@@ -299,6 +304,9 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MCYCLE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MINSTRET, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MCOUNTINHIBIT, 0, 0b101, 0b101));
+        csrs.implement(CsrEntry::new(TSELECT, 0, 0, u64::MAX));
+        csrs.implement(CsrEntry::new(TDATA1, 0, 0, u64::MAX));
+        csrs.implement(CsrEntry::new(TDATA2, 0, u64::MAX, u64::MAX));
 
         csrs.reset();
         csrs
