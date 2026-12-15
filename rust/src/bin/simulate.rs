@@ -80,6 +80,19 @@ fn add_dram(hart: &mut Hart) {
 }
 
 fn setup_arch_platform(hart: &mut Hart) {
+    let loaded: Vec<(u64, u64)> = hart
+        .memory
+        .regions
+        .values()
+        .map(|r| (r.base, r.size))
+        .collect();
+    for pair in loaded.windows(2) {
+        let end = pair[0].0 + pair[0].1;
+        if pair[1].0 > end {
+            hart.memory.add_region(end, pair[1].0 - end);
+        }
+    }
+
     hart.memory.add_region(UART_BASE, UART_SIZE);
     let _ = hart.memory.write(UART_LSR, 1, UART_LSR_THRE, Access::Store);
     hart.memory.add_region(CLINT_BASE, CLINT_SIZE);
@@ -143,9 +156,10 @@ fn main() -> ExitCode {
         eprintln!("ERROR: {err}");
         return ExitCode::FAILURE;
     }
-    add_dram(&mut hart);
     if is_arch_test {
         setup_arch_platform(&mut hart);
+    } else {
+        add_dram(&mut hart);
     }
 
     let max_steps = args

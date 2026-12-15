@@ -78,8 +78,60 @@ fn discover_tests(isa_dir: &Path) -> BTreeMap<String, Vec<String>> {
     suites
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+fn discover_arch_tests(arch_dir: &Path) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let mut suites: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+
+    for suite in ["rv64i", "priv"] {
+        let suite_dir = arch_dir.join(suite);
+        if !suite_dir.is_dir() {
+            continue;
+        }
+        println!("cargo::rerun-if-changed={}", suite_dir.display());
+
+        let Ok(group_entries) = fs::read_dir(&suite_dir) else {
+            continue;
+        };
+        for group_entry in group_entries.flatten() {
+            if !group_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let group_path = group_entry.path();
+            let Some(group_name) = group_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            println!("cargo::rerun-if-changed={}", group_path.display());
+
+            let Ok(elf_entries) = fs::read_dir(&group_path) else {
+                continue;
+            };
+            let mut elfs = Vec::new();
+            for elf_entry in elf_entries.flatten() {
+                if !elf_entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let path = elf_entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("elf") {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                elfs.push(file_name.to_string());
+            }
+            if !elfs.is_empty() {
+                elfs.sort();
+                suites
+                    .entry(suite.to_string())
+                    .or_default()
+                    .insert(group_name.to_string(), elfs);
+            }
+        }
+    }
+
+    suites
+}
+
+fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
     let isa_dir = manifest_dir.join("../riscv-tests/isa");
     println!("cargo::rerun-if-changed={}", isa_dir.display());
 
@@ -106,6 +158,50 @@ fn main() {
         writeln!(out, "}}").unwrap();
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join("riscv_tests_gen.rs"), out).unwrap();
+}
+
+fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
+    let arch_dir = manifest_dir.join("../riscv-arch-test/work/riscvalhalla-rv64gc/elfs");
+    println!("cargo::rerun-if-changed={}", arch_dir.display());
+
+    let suites = discover_arch_tests(&arch_dir);
+    if suites.is_empty() {
+        println!(
+            "cargo::warning=no built riscv-arch-test ELFs found in {} (run `make riscv-arch-test` first)",
+            arch_dir.display()
+        );
+    }
+
+    let mut out = String::new();
+    for (suite, groups) in suites {
+        let suite_mod = sanitize_ident(&suite);
+        writeln!(out, "#[allow(non_snake_case)]").unwrap();
+        writeln!(out, "mod {suite_mod} {{").unwrap();
+        for (group, elfs) in groups {
+            let group_mod = sanitize_ident(&group);
+            writeln!(out, "    mod {group_mod} {{").unwrap();
+            for file_name in elfs {
+                let stem = file_name.strip_suffix(".elf").unwrap_or(&file_name);
+                let fn_name = sanitize_ident(stem);
+                let rel_path = format!("{suite}/{group}/{file_name}");
+                writeln!(out, "        #[test]").unwrap();
+                writeln!(out, "        fn {fn_name}() {{").unwrap();
+                writeln!(out, "            super::super::run_arch_test({rel_path:?});").unwrap();
+                writeln!(out, "        }}").unwrap();
+            }
+            writeln!(out, "    }}").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+    }
+
+    fs::write(out_dir.join("arch_tests_gen.rs"), out).unwrap();
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    generate_riscv_tests(&manifest_dir, &out_dir);
+    generate_arch_tests(&manifest_dir, &out_dir);
 }

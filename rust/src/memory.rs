@@ -100,6 +100,10 @@ impl Memory {
         self.regions.entry(region.base).or_insert(region);
     }
 
+    pub fn contains(&self, addr: u64, len: u64) -> bool {
+        self.regions.values().any(|r| r.contains(addr, len))
+    }
+
     pub fn fetch(&self, pc: u64) -> Result<u32, Trap> {
         if pc & 1 != 0 {
             return Err(Trap::exception(Exception::InstrMisalign, pc));

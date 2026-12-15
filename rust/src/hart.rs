@@ -95,7 +95,15 @@ impl Hart {
         let mut root = (self.csrs.regs[SATP as usize] & SATP_PPN_MASK) << PAGE_SHIFT;
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
-            let pte = self.memory.read(root + vpn * PTE_SIZE, PTE_SIZE, access)?;
+            let pte = self
+                .memory
+                .read(root + vpn * PTE_SIZE, PTE_SIZE, access)
+                .map_err(|mut trap| {
+                    // A fault reading a PTE reports the virtual address that
+                    // started the walk, not the PTE's physical address.
+                    trap.val = vaddr;
+                    trap
+                })?;
 
             let readable = (pte & PTE_R) != 0;
             let writeable = (pte & PTE_W) != 0;
@@ -178,7 +186,10 @@ impl Hart {
             return Err(Trap::exception(Exception::InstrMisalign, vaddr));
         }
         let paddr = self.translate(vaddr, Access::Fetch)?;
-        self.memory.fetch(paddr)
+        self.memory.fetch(paddr).map_err(|mut trap| {
+            trap.val = vaddr;
+            trap
+        })
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
@@ -188,51 +199,76 @@ impl Hart {
         if offset + len <= PAGE_SIZE {
             return self
                 .memory
-                .read(self.translate(vaddr, access)?, len, access);
+                .read(self.translate(vaddr, access)?, len, access)
+                .map_err(|mut trap| {
+                    trap.val = vaddr;
+                    trap
+                });
         }
 
         // Load crosses page boundaries
         let low_len = PAGE_SIZE - offset;
-        let low = self
+        let low = self.translate(vaddr, access)?;
+        let high = self.translate(vaddr + low_len, access)?;
+        let low = self.memory.read(low, low_len, access).map_err(|mut trap| {
+            trap.val = vaddr;
+            trap
+        })?;
+        let high = self
             .memory
-            .read(self.translate(vaddr, access)?, low_len, access)?;
-        let high = self.memory.read(
-            self.translate(vaddr + low_len, access)?,
-            len - low_len,
-            access,
-        )?;
+            .read(high, len - low_len, access)
+            .map_err(|mut trap| {
+                trap.val = vaddr + low_len;
+                trap
+            })?;
 
-        return Ok(low | (high << (8 * low_len)));
+        Ok(low | (high << (8 * low_len)))
     }
 
     pub fn store(&mut self, vaddr: u64, len: u64, value: u64) -> Result<(), Trap> {
         let offset = vaddr & (PAGE_SIZE - 1);
         // Store does not cross page boundaries
         if offset + len <= PAGE_SIZE {
-            return self.memory.write(
-                self.translate(vaddr, Access::Store)?,
-                len,
-                value,
-                Access::Store,
-            );
+            return self
+                .memory
+                .write(
+                    self.translate(vaddr, Access::Store)?,
+                    len,
+                    value,
+                    Access::Store,
+                )
+                .map_err(|mut trap| {
+                    trap.val = vaddr;
+                    trap
+                });
         }
 
         // Store crosses page boundaries
         let low_len = PAGE_SIZE - offset;
-        self.memory.write(
-            self.translate(vaddr, Access::Store)?,
-            low_len,
-            value,
-            Access::Store,
-        )?;
-        self.memory.write(
-            self.translate(vaddr + low_len, Access::Store)?,
-            len - low_len,
-            value >> (low_len * 8),
-            Access::Store,
-        )?;
+        let low = self.translate(vaddr, Access::Store)?;
+        let high = self.translate(vaddr + low_len, Access::Store)?;
+        // Check both physical halves before writing either so a fault on the
+        // second page never leaves a partial store in memory.
+        if !self.memory.contains(low, low_len) {
+            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+        }
+        if !self.memory.contains(high, len - low_len) {
+            return Err(Trap::exception(Exception::StoreAccess, vaddr + low_len));
+        }
+        self.memory
+            .write(low, low_len, value, Access::Store)
+            .map_err(|mut trap| {
+                trap.val = vaddr;
+                trap
+            })?;
+        self.memory
+            .write(high, len - low_len, value >> (low_len * 8), Access::Store)
+            .map_err(|mut trap| {
+                trap.val = vaddr + low_len;
+                trap
+            })?;
 
-        return Ok(());
+        Ok(())
     }
 
     pub fn decode(&self) -> Result<Instr, Trap> {
@@ -476,7 +512,7 @@ impl Hart {
                     ),
                     FUNCT3_MULHU => self.regs.set(
                         instr.rd(),
-                        (((rs1 as i128).wrapping_mul(rs2 as i128)) >> 64) as u64,
+                        (((rs1 as u128).wrapping_mul(rs2 as u128)) >> 64) as u64,
                     ),
                     FUNCT3_DIV => self.regs.set(
                         instr.rd(),
@@ -539,8 +575,8 @@ impl Hart {
                         instr.rd(),
                         if (rs2 as i32) == 0 {
                             u64::MAX
-                        } else if (rs1 == (1 << 31)) && (rs2 as i32) == -1 {
-                            rs2 as i32 as u64
+                        } else if (rs1 as i32) == i32::MIN && (rs2 as i32) == -1 {
+                            sext32(rs1)
                         } else {
                             (rs1 as i32).wrapping_div(rs2 as i32) as u64
                         },
@@ -555,9 +591,9 @@ impl Hart {
                     ),
                     FUNCT3_REM => self.regs.set(
                         instr.rd(),
-                        if rs2 == 0 {
+                        if (rs2 as i32) == 0 {
                             sext32(rs1)
-                        } else if rs1 == (1 << 63) && rs2 as i32 == -1 {
+                        } else if (rs1 as i32) == i32::MIN && (rs2 as i32) == -1 {
                             0
                         } else {
                             sext32((rs1 as i32).wrapping_rem(rs2 as i32) as u64)
@@ -565,11 +601,11 @@ impl Hart {
                     ),
                     FUNCT3_REMU => self.regs.set(
                         instr.rd(),
-                        if rs2 == 0 {
+                        if (rs2 as u32) == 0 {
                             sext32(rs1)
                         } else {
                             sext32((rs1 as u32).wrapping_rem(rs2 as u32) as u64)
-                        }
+                        },
                     ),
                     _ => return illegal_instr,
                 },
@@ -875,5 +911,112 @@ impl Hart {
                 self.csrs.tick_counters(false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    }
+
+    fn exec_r_op32(funct3: u32, rs1_val: u64, rs2_val: u64) -> u64 {
+        let mut hart = Hart::new();
+        hart.memory.add_region(0x8000_0000, 0x1000);
+        let insn = encode_r(FUNCT7_MULDIV, 2, 1, funct3, 3, OPCODE_OP_32);
+        hart.memory
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, rs1_val);
+        hart.regs.set(2, rs2_val);
+        hart.execute().unwrap();
+        hart.regs.get(3)
+    }
+
+    #[test]
+    fn muldiv_w_edge_cases() {
+        // DIVW overflow returns sign-extended i32::MIN regardless of upper 32 bits.
+        let min_i32_sext = (i32::MIN as i64) as u64;
+        assert_eq!(exec_r_op32(FUNCT3_DIV, min_i32_sext, u64::MAX), min_i32_sext);
+        assert_eq!(
+            exec_r_op32(FUNCT3_DIV, 0x1234_0000_8000_0000, 0x5678_0000_ffff_ffff),
+            min_i32_sext
+        );
+
+        // REMW overflow returns 0 regardless of upper 32 bits.
+        assert_eq!(
+            exec_r_op32(FUNCT3_REM, 0x1234_0000_8000_0000, 0x5678_0000_ffff_ffff),
+            0
+        );
+
+        // REMW/REMUW by zero checks only the low 32 bits of rs2.
+        assert_eq!(
+            exec_r_op32(FUNCT3_REM, 0x0000_0000_8000_0005, 0x0000_0001_0000_0000),
+            0xffff_ffff_8000_0005
+        );
+        assert_eq!(
+            exec_r_op32(FUNCT3_REMU, 0x0000_0000_8000_0005, 0x0000_0001_0000_0000),
+            0xffff_ffff_8000_0005
+        );
+    }
+
+    #[test]
+    fn sv39_pte_and_translated_access_faults_report_vaddr() {
+        let mut hart = Hart::new();
+        // Root page table at an unmapped physical page (0x9000_0000).
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000 >> 12);
+        let vaddr = 0x1234_5000;
+        assert_eq!(
+            hart.translate(vaddr, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, vaddr))
+        );
+
+        // Valid 1 GiB superpage leaf pointing to unmapped physical RAM at 0x4000_0000.
+        let pt_base = 0x8000_0000;
+        hart.memory.add_region(pt_base, PAGE_SIZE);
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_base >> 12);
+        let pte = ((0x4000_0000u64 >> 12) << PTE_PPN_SHIFT)
+            | PTE_V
+            | PTE_R
+            | PTE_W
+            | PTE_X
+            | PTE_A
+            | PTE_D;
+        // VPN[2] = 0 for vaddr = 0x1000.
+        hart.memory.write(pt_base, 8, pte, Access::Store).unwrap();
+        assert_eq!(
+            hart.load(0x1000, 8, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, 0x1000))
+        );
+        assert_eq!(
+            hart.store(0x1000, 8, 0xaa),
+            Err(Trap::exception(Exception::StoreAccess, 0x1000))
+        );
+        assert_eq!(
+            hart.fetch_instr(0x1000),
+            Err(Trap::exception(Exception::InstrAccess, 0x1000))
+        );
+    }
+
+    #[test]
+    fn cross_page_store_fault_on_second_page_is_atomic() {
+        let mut hart = Hart::new();
+        // Map only one page; second page at 0x8000_1000 is unmapped.
+        hart.memory.add_region(0x8000_0000, PAGE_SIZE);
+        hart.memory
+            .write(0x8000_0ffc, 4, 0x1122_3344, Access::Store)
+            .unwrap();
+
+        let err = hart.store(0x8000_0ffc, 8, 0xaabb_ccdd_eeff_0011).unwrap_err();
+        assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x8000_1000));
+        // First page must remain untouched.
+        assert_eq!(
+            hart.memory.read(0x8000_0ffc, 4, Access::Load).unwrap(),
+            0x1122_3344
+        );
     }
 }
