@@ -74,6 +74,8 @@ pub const FUNCT7_OP: u32 = 0b000_0000;
 pub const FUNCT7_MULDIV: u32 = 0b000_0001;
 pub const FUNCT7_OP_ALT: u32 = 0b010_0000;
 
+pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
+
 pub const FUNCT12_ECALL: u32 = 0x000;
 pub const FUNCT12_EBREAK: u32 = 0x001;
 pub const FUNCT12_SRET: u32 = 0x102;

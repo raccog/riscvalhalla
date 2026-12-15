@@ -68,10 +68,79 @@ pub const SATP_MODE_SHIFT: u32 = 60;
 pub const SATP_MODE_BARE: u64 = 0;
 pub const SATP_MODE_SV39: u64 = 8;
 pub const SATP_PPN_MASK: u64 = 0x0fff_ffff_ffff;
+// ASID is hardwired to 0 (ASIDLEN=0), so only MODE (63:60) and PPN (43:0) are writable.
+pub const SATP_WRITE_MASK: u64 = (0xf << SATP_MODE_SHIFT) | SATP_PPN_MASK;
 
-pub const MSTATUS_MPRV: u64 = 1 << 17;
-pub const MSTATUS_SUM: u64 = 1 << 18;
-pub const MSTATUS_MXR: u64 = 1 << 19;
+// Sv39 parameters
+pub const PAGE_SHIFT: u32 = 12;
+pub const PAGE_LEVELS: u64 = 3;
+pub const PAGE_VPN_BITS: u64 = 9;
+pub const PAGE_VPN_MASK: u64 = (1 << PAGE_VPN_BITS) - 1;
+pub const PAGE_SIZE: u64 = 4096;
+
+// Sv39 PTE flags
+pub const PTE_SIZE: u64 = 8;
+pub const PTE_V: u64 = 1;
+pub const PTE_R: u64 = 1 << 1;
+pub const PTE_W: u64 = 1 << 2;
+pub const PTE_X: u64 = 1 << 3;
+pub const PTE_U: u64 = 1 << 4;
+pub const PTE_G: u64 = 1 << 5;
+pub const PTE_A: u64 = 1 << 6;
+pub const PTE_D: u64 = 1 << 7;
+pub const PTE_RESERVED_MASK: u64 = 0xffc0000000000000;
+pub const PTE_PPN_SHIFT: u64 = 10;
+pub const PTE_PPN_MASK: u64 = 0xfffffffffff;
+
+pub const MSTATUS_SIE_SHIFT: u32 = 1;
+pub const MSTATUS_SIE: u64 = 1 << MSTATUS_SIE_SHIFT;
+pub const MSTATUS_MIE_SHIFT: u32 = 3;
+pub const MSTATUS_MIE: u64 = 1 << MSTATUS_MIE_SHIFT;
+pub const MSTATUS_SPIE_SHIFT: u32 = 5;
+pub const MSTATUS_SPIE: u64 = 1 << MSTATUS_SPIE_SHIFT;
+pub const MSTATUS_MPIE_SHIFT: u32 = 7;
+pub const MSTATUS_MPIE: u64 = 1 << MSTATUS_MPIE_SHIFT;
+pub const MSTATUS_SPP_SHIFT: u32 = 8;
+pub const MSTATUS_SPP: u64 = 1 << MSTATUS_SPP_SHIFT;
+pub const MSTATUS_MPP_SHIFT: u32 = 11;
+pub const MSTATUS_MPP_MASK: u64 = 0b11 << MSTATUS_MPP_SHIFT;
+pub const MSTATUS_MPRV_SHIFT: u32 = 17;
+pub const MSTATUS_MPRV: u64 = 1 << MSTATUS_MPRV_SHIFT;
+pub const MSTATUS_SUM_SHIFT: u32 = 18;
+pub const MSTATUS_SUM: u64 = 1 << MSTATUS_SUM_SHIFT;
+pub const MSTATUS_MXP_SHIFT: u32 = 19;
+pub const MSTATUS_MXR: u64 = 1 << MSTATUS_MXP_SHIFT;
+pub const MSTATUS_TVM_SHIFT: u32 = 20;
+pub const MSTATUS_TVM: u64 = 1 << MSTATUS_TVM_SHIFT;
+pub const MSTATUS_TW_SHIFT: u32 = 21;
+pub const MSTATUS_TW: u64 = 1 << MSTATUS_TW_SHIFT;
+pub const MSTATUS_TSR_SHIFT: u32 = 22;
+pub const MSTATUS_TSR: u64 = 1 << MSTATUS_TSR_SHIFT;
+pub const MSTATUS_UXL_SHIFT: u32 = 32;
+pub const MSTATUS_UXL_MASK: u64 = 0b11 << MSTATUS_UXL_SHIFT;
+pub const MSTATUS_SXL_SHIFT: u32 = 34;
+pub const MSTATUS_SXL_MASK: u64 = 0b11 << MSTATUS_SXL_SHIFT;
+
+// S-mode and U-mode are 64-bit only, so SXL and UXL are read-only 2.
+pub const MSTATUS_RESET: u64 = (2 << MSTATUS_SXL_SHIFT) | (2 << MSTATUS_UXL_SHIFT);
+pub const SSTATUS_WRITE_MASK: u64 =
+    MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
+pub const SSTATUS_READ_MASK: u64 = SSTATUS_WRITE_MASK | MSTATUS_UXL_MASK;
+pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
+    | MSTATUS_MIE
+    | MSTATUS_MPIE
+    | MSTATUS_MPP_MASK
+    | MSTATUS_MPRV
+    | MSTATUS_TVM
+    | MSTATUS_TW
+    | MSTATUS_TSR;
+pub const MSTATUS_READ_MASK: u64 = MSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SXL_MASK;
+
+// Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64im/sail.json.
+pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
+pub const S_INT_MASK: u64 = 0x222;
+pub const ALL_INT_MASK: u64 = 0xaaa;
+pub const SIP_WRITE_MASK: u64 = 1 << 1;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -81,7 +150,38 @@ pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
-pub const MISA_VAL: u64 = MISA_64 | MISA_I | MISA_M;
+pub const MISA_VAL: u64 = MISA_64 | MISA_I | MISA_M | MISA_S | MISA_U;
+
+// satp.MODE is WARL and must reject unsupported modes whole rather than
+// coercing them, because software probes for Sv39 by writing it and reading back.
+fn legalize_satp(old: u64, written: u64) -> u64 {
+    let mode = written >> SATP_MODE_SHIFT;
+    if mode != SATP_MODE_BARE && mode != SATP_MODE_SV39 {
+        old
+    } else {
+        written
+    }
+}
+
+// MPP is a 2-bit WARL field; 0b10 is reserved and must not be stored.
+fn legalize_mstatus(old: u64, written: u64) -> u64 {
+    let mpp = (written & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT;
+    if Privilege::from_bits(mpp).is_none() {
+        (written & !MSTATUS_MPP_MASK) | (old & MSTATUS_MPP_MASK)
+    } else {
+        written
+    }
+}
+
+// Direct (0) and Vectored (1) are the only supported trap-vector modes; writing
+// a reserved mode retains the previous mode bits.
+fn legalize_tvec(old: u64, written: u64) -> u64 {
+    if (written & 0b11) >= 2 {
+        (written & !0b11) | (old & 0b11)
+    } else {
+        written
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct CsrEntry {
@@ -91,7 +191,7 @@ pub struct CsrEntry {
     pub read_mask: u64,
     pub alias: Option<u16>,
     pub shift: Option<u32>,
-    /// Legalizer sees (previous_value, raw_written) and returns the stored value.
+    /// Legalizer sees (previous_value, raw_written) and returns the value to mask into place.
     /// Returning `previous_value` drops an illegal WARL write cleanly (e.g. unsupported satp.MODE).
     pub legalize: Option<fn(u64, u64) -> u64>,
 }
@@ -107,6 +207,21 @@ impl CsrEntry {
             shift: None,
             legalize: None,
         }
+    }
+
+    pub const fn alias(mut self, target: u16) -> Self {
+        self.alias = Some(target);
+        self
+    }
+
+    pub const fn shift(mut self, bits: u32) -> Self {
+        self.shift = Some(bits);
+        self
+    }
+
+    pub const fn legalize(mut self, f: fn(u64, u64) -> u64) -> Self {
+        self.legalize = Some(f);
+        self
     }
 }
 
@@ -134,24 +249,53 @@ impl Csrs {
             table: BTreeMap::new(),
         };
 
-        // Starter set of M-mode CSRs; port the full table from src/rv64gc.cpp as
-        // you bring up S-mode, Sv39, counters, and additional extensions.
+        // Unprivileged read-only counters
+        csrs.implement(CsrEntry::new(CYCLE, 0, 0, u64::MAX).alias(MCYCLE));
+        csrs.implement(CsrEntry::new(TIME, 0, 0, u64::MAX));
+        csrs.implement(CsrEntry::new(INSTRET, 0, 0, u64::MAX).alias(MINSTRET));
+
+        // Supervisor trap setup, handling & translation
+        csrs.implement(
+            CsrEntry::new(SSTATUS, 0, SSTATUS_WRITE_MASK, SSTATUS_READ_MASK).alias(MSTATUS),
+        );
+        csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
+        csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
+        // sail.json's scounteren_writable_bits is 0: hardwired read-only zero.
+        csrs.implement(CsrEntry::new(SCOUNTEREN, 0, 0, 0xffff_ffff));
+        csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
+        // No C extension yet, so IALIGN=32 keeps sepc[1:0] hardwired to 0.
+        csrs.implement(CsrEntry::new(SEPC, 0, !3, u64::MAX));
+        csrs.implement(CsrEntry::new(SCAUSE, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(STVAL, 0, u64::MAX, u64::MAX));
+        // Only SSIP is writable through sip; STIP and SEIP are read-only in S-mode.
+        csrs.implement(CsrEntry::new(SIP, 0, SIP_WRITE_MASK, S_INT_MASK).alias(MIP));
+        csrs.implement(
+            CsrEntry::new(SATP, 0, SATP_WRITE_MASK, u64::MAX).legalize(legalize_satp),
+        );
+
+        // Machine information, trap setup & handling
         csrs.implement(CsrEntry::new(MVENDORID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MARCHID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MIMPID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MHARTID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MCONFIGPTR, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MISA, MISA_VAL, 0, u64::MAX));
-        csrs.implement(CsrEntry::new(MSTATUS, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MEDELEG, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MIDELEG, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MIE, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX));
+        csrs.implement(
+            CsrEntry::new(MSTATUS, MSTATUS_RESET, MSTATUS_WRITE_MASK, MSTATUS_READ_MASK)
+                .legalize(legalize_mstatus),
+        );
+        csrs.implement(CsrEntry::new(MEDELEG, 0, MEDELEG_MASK, MEDELEG_MASK));
+        csrs.implement(CsrEntry::new(MIDELEG, 0, S_INT_MASK, S_INT_MASK));
+        csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
+        csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
+        // sail.json's mcounteren_writable_bits is 0: hardwired read-only zero.
+        csrs.implement(CsrEntry::new(MCOUNTEREN, 0, 0, 0xffff_ffff));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
+        // No C extension yet, so IALIGN=32 keeps mepc[1:0] hardwired to 0.
+        csrs.implement(CsrEntry::new(MEPC, 0, !3, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MTVAL, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MIP, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(MIP, 0, S_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MCYCLE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MINSTRET, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MCOUNTINHIBIT, 0, 0b101, 0b101));
@@ -184,6 +328,26 @@ impl Csrs {
         if is_write && ((addr >> 10) & 0b11) == 0b11 {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
+        // Unprivileged counters (0xc00..=0xc1f) are visible below M only when
+        // mcounteren enables the bit, and below S only when scounteren does too.
+        if (addr & !0x1f) == 0xc00 {
+            let bit = 1u64 << (addr & 0x1f);
+            if self.privilege < Privilege::Machine && (self.regs[MCOUNTEREN as usize] & bit) == 0 {
+                return Err(Trap::exception(Exception::IllegalInstr, 0));
+            }
+            if self.privilege < Privilege::Supervisor
+                && (self.regs[SCOUNTEREN as usize] & bit) == 0
+            {
+                return Err(Trap::exception(Exception::IllegalInstr, 0));
+            }
+        }
+        // mstatus.TVM traps satp reads and writes from S-mode, not other S CSRs.
+        if addr == SATP
+            && self.privilege == Privilege::Supervisor
+            && (self.regs[MSTATUS as usize] & MSTATUS_TVM) != 0
+        {
+            return Err(Trap::exception(Exception::IllegalInstr, 0));
+        }
         self.table
             .get(&addr)
             .copied()
@@ -193,26 +357,25 @@ impl Csrs {
     pub fn read(&self, addr: u16) -> Result<u64, Trap> {
         let entry = self.check_access(addr, false)?;
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
-        let raw = self.regs[backing] & entry.read_mask;
-        Ok(match entry.shift {
-            Some(s) => raw >> s,
-            None => raw,
-        })
+        let shifted = match entry.shift {
+            Some(s) => self.regs[backing] >> s,
+            None => self.regs[backing],
+        };
+        Ok(shifted & entry.read_mask)
     }
 
-    pub fn write(&mut self, addr: u16, value: u64) -> Result<(), Trap> {
+    pub fn write(&mut self, addr: u16, mut value: u64) -> Result<(), Trap> {
         let entry = self.check_access(addr, true)?;
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
-        let shifted = match entry.shift {
-            Some(s) => value << s,
-            None => value,
-        };
         let old = self.regs[backing];
-        let next = match entry.legalize {
-            Some(legalize) => legalize(old, shifted),
-            None => (old & !entry.write_mask) | (shifted & entry.write_mask),
-        };
-        self.regs[backing] = next;
+        // A legalizer sees the raw written value and the register it replaces so
+        // an illegal WARL write can return `old` unchanged; write_mask still applies.
+        if let Some(legalize) = entry.legalize {
+            value = legalize(old, value);
+        }
+        let shift = entry.shift.unwrap_or(0);
+        let mask = entry.write_mask << shift;
+        self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if addr == MINSTRET {
             self.instret_written = true;
         }
@@ -221,17 +384,13 @@ impl Csrs {
 
     pub fn bitset(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        if mask != 0 {
-            self.write(addr, old | mask)?;
-        }
+        self.write(addr, old | mask)?;
         Ok(old)
     }
 
     pub fn bitclear(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        if mask != 0 {
-            self.write(addr, old & !mask)?;
-        }
+        self.write(addr, old & !mask)?;
         Ok(old)
     }
 
@@ -244,5 +403,182 @@ impl Csrs {
             self.regs[MINSTRET as usize] = self.regs[MINSTRET as usize].wrapping_add(1);
         }
         self.instret_written = false;
+        // time tracks a real-time clock rather than retired-instruction counters,
+        // so mcountinhibit (which only gates CY and IR) never stops it.
+        self.regs[TIME as usize] = self.regs[TIME as usize].wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misa_advertises_s_and_u_and_is_read_only() {
+        let mut csrs = Csrs::new();
+        let misa = csrs.read(MISA).unwrap();
+        assert_ne!(misa & MISA_S, 0);
+        assert_ne!(misa & MISA_U, 0);
+        csrs.write(MISA, 0).unwrap();
+        assert_eq!(csrs.read(MISA).unwrap(), misa);
+    }
+
+    #[test]
+    fn mstatus_and_sstatus_aliasing_and_warl_fields() {
+        let mut csrs = Csrs::new();
+        assert_eq!(csrs.read(MSTATUS).unwrap(), MSTATUS_RESET);
+        assert_eq!(csrs.read(SSTATUS).unwrap(), 2 << MSTATUS_UXL_SHIFT);
+
+        // Reserved MPP=0b10 retains prior MPP while applying other writable bits.
+        csrs.write(MSTATUS, MSTATUS_MIE | (3 << MSTATUS_MPP_SHIFT))
+            .unwrap();
+        csrs.write(
+            MSTATUS,
+            MSTATUS_SIE | (0b10 << MSTATUS_MPP_SHIFT) | MSTATUS_MPRV,
+        )
+        .unwrap();
+        let mstatus = csrs.read(MSTATUS).unwrap();
+        assert_eq!(
+            (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT,
+            Privilege::Machine as u64
+        );
+        assert_ne!(mstatus & MSTATUS_SIE, 0);
+        assert_ne!(mstatus & MSTATUS_MPRV, 0);
+        assert_eq!(mstatus & MSTATUS_MIE, 0);
+        // SXL and UXL remain read-only 2.
+        assert_eq!(mstatus & (MSTATUS_SXL_MASK | MSTATUS_UXL_MASK), MSTATUS_RESET);
+
+        // Writing through sstatus cannot modify M-only bits (e.g. MIE, MPP, MPRV).
+        csrs.privilege = Privilege::Supervisor;
+        csrs.write(SSTATUS, u64::MAX).unwrap();
+        assert_eq!(
+            csrs.read(SSTATUS).unwrap(),
+            SSTATUS_WRITE_MASK | (2 << MSTATUS_UXL_SHIFT)
+        );
+        csrs.privilege = Privilege::Machine;
+        assert_eq!(csrs.read(MSTATUS).unwrap() & MSTATUS_MIE, 0);
+        assert_ne!(csrs.read(MSTATUS).unwrap() & MSTATUS_MPRV, 0);
+        assert_eq!(
+            (csrs.read(MSTATUS).unwrap() & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT,
+            Privilege::Machine as u64
+        );
+    }
+
+    #[test]
+    fn delegation_and_interrupt_masks() {
+        let mut csrs = Csrs::new();
+        csrs.write(MEDELEG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MEDELEG).unwrap() & (1 << 11), 0);
+        assert_eq!(csrs.read(MEDELEG).unwrap(), MEDELEG_MASK);
+
+        csrs.write(MIDELEG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MIDELEG).unwrap(), S_INT_MASK);
+
+        csrs.write(MIE, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MIE).unwrap(), ALL_INT_MASK);
+        assert_eq!(csrs.read(SIE).unwrap(), S_INT_MASK);
+
+        // M-mode can write SSIP/STIP/SEIP in mip; S-mode can only write SSIP in sip.
+        csrs.write(MIP, ALL_INT_MASK).unwrap();
+        assert_eq!(csrs.read(MIP).unwrap(), S_INT_MASK);
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK);
+        csrs.write(SIP, 0).unwrap();
+        assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK & !SIP_WRITE_MASK);
+    }
+
+    #[test]
+    fn satp_legalizes_mode_and_tvm_traps_in_s_mode() {
+        let mut csrs = Csrs::new();
+        let sv39 = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x1234 << 44) | 0x8_0000;
+        csrs.write(SATP, sv39).unwrap();
+        // ASID is hardwired 0; MODE and PPN stick.
+        assert_eq!(
+            csrs.read(SATP).unwrap(),
+            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | 0x8_0000
+        );
+
+        // Unsupported mode (Sv48 = 9) rejects the entire write without changing PPN.
+        let sv48 = (9 << SATP_MODE_SHIFT) | 0x1_2345;
+        csrs.write(SATP, sv48).unwrap();
+        assert_eq!(
+            csrs.read(SATP).unwrap(),
+            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | 0x8_0000
+        );
+
+        // TVM traps satp access in S-mode, not in M-mode or on other S CSRs.
+        csrs.bitset(MSTATUS, MSTATUS_TVM).unwrap();
+        assert!(csrs.read(SATP).is_ok());
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(SATP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(SATP, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert!(csrs.read(SSCRATCH).is_ok());
+    }
+
+    #[test]
+    fn privilege_and_counteren_gating() {
+        let mut csrs = Csrs::new();
+        csrs.tick_counters(true);
+        assert_eq!(csrs.read(CYCLE).unwrap(), 1);
+        assert_eq!(csrs.read(TIME).unwrap(), 1);
+        assert_eq!(csrs.read(INSTRET).unwrap(), 1);
+
+        // Read-only CSRs reject writes even via bitset/bitclear with mask 0.
+        assert_eq!(
+            csrs.bitset(CYCLE, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // mcounteren/scounteren are hardwired 0 so lower modes trap by default.
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(MSTATUS),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(CYCLE),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // If mcounteren enables bit 0, S-mode can read cycle, while U-mode still
+        // needs scounteren bit 0 as well.
+        csrs.regs[MCOUNTEREN as usize] = 1;
+        assert_eq!(csrs.read(CYCLE).unwrap(), 1);
+        assert_eq!(
+            csrs.read(INSTRET),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(SSTATUS),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(CYCLE),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.regs[SCOUNTEREN as usize] = 1;
+        assert_eq!(csrs.read(CYCLE).unwrap(), 1);
+    }
+
+    #[test]
+    fn shifted_alias_reads_and_writes_in_place() {
+        let mut csrs = Csrs::new();
+        // Model frm (bits 7:5) aliasing fcsr (0x003) to verify shift-then-mask
+        // on reads and shifted write_mask on writes.
+        csrs.implement(CsrEntry::new(0x003, 0, 0xff, 0xff));
+        csrs.implement(CsrEntry::new(0x002, 0, 0x7, 0x7).alias(0x003).shift(5));
+
+        csrs.write(0x003, 0x15).unwrap();
+        csrs.write(0x002, 0x5).unwrap();
+        assert_eq!(csrs.read(0x002).unwrap(), 0x5);
+        assert_eq!(csrs.read(0x003).unwrap(), (0x5 << 5) | 0x15);
     }
 }

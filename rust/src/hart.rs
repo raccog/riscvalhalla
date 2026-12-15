@@ -63,28 +63,175 @@ impl Hart {
         self.last_trap = None;
     }
 
-    pub fn translate(&self, vaddr: u64, _access: Access) -> Result<u64, Trap> {
+    fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
+        match access {
+            Access::Fetch => Trap::exception(Exception::InstrPage, vaddr),
+            Access::Load => Trap::exception(Exception::LoadPage, vaddr),
+            Access::Store => Trap::exception(Exception::StorePage, vaddr),
+        }
+    }
+
+    pub fn translate(&self, vaddr: u64, access: Access) -> Result<u64, Trap> {
         let mode = self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT;
         if self.csrs.privilege == Privilege::Machine || mode == SATP_MODE_BARE {
             return Ok(vaddr);
         }
-        todo!("implement Sv39 page-table walk (see Hart::translate in src/rv64gc.cpp)")
+
+        let privilege =
+            if access != Access::Fetch && (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV) != 0 {
+                match (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
+                    0 => Privilege::User,
+                    1 => Privilege::Supervisor,
+                    3 => Privilege::Machine,
+                    _ => Privilege::User,
+                }
+            } else {
+                self.csrs.privilege
+            };
+
+        if sext(vaddr, 39) != (vaddr as i64) {
+            return Err(self.page_fault(vaddr, access));
+        }
+
+        let mut root = (self.csrs.regs[SATP as usize] & SATP_PPN_MASK) << PAGE_SHIFT;
+        for i in (0..PAGE_LEVELS).rev() {
+            let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
+            let pte = self.memory.read(root + vpn * PTE_SIZE, PTE_SIZE, access)?;
+
+            let readable = (pte & PTE_R) != 0;
+            let writeable = (pte & PTE_W) != 0;
+            // Write-without-read is reserved
+            if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0 {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            // Neither R nor X means this PTE points to the next level
+            if !readable && (pte & PTE_X) == 0 {
+                // D/A/U are reserved here
+                if (pte & (PTE_D | PTE_A | PTE_U)) != 0 {
+                    return Err(self.page_fault(vaddr, access));
+                }
+                root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
+                continue;
+            }
+
+            // Fetch page faults
+            if access == Access::Fetch
+                && ((pte & PTE_X) == 0
+                    || (privilege == Privilege::Supervisor && ((pte & PTE_U) != 0)))
+            {
+                return Err(Trap::exception(Exception::InstrPage, vaddr));
+            }
+
+            // Load page faults
+            if access == Access::Load
+                && !(readable
+                    || ((self.csrs.regs[MSTATUS as usize] & MSTATUS_MXR) != 0
+                        && (pte & PTE_X) != 0))
+            {
+                return Err(Trap::exception(Exception::LoadPage, vaddr));
+            }
+
+            // Store page faults
+            if access == Access::Store && !writeable {
+                return Err(Trap::exception(Exception::StorePage, vaddr));
+            }
+
+            // U mode page
+            if privilege == Privilege::User && (pte & PTE_U) == 0 {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            // S mode page
+            if privilege == Privilege::Supervisor
+                && ((pte & PTE_U) != 0 && (self.csrs.regs[MSTATUS as usize] & MSTATUS_SUM) == 0)
+            {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            let ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+            let low = (1 << (PAGE_VPN_BITS * i)) - 1;
+            if (ppn & low) != 0 {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            // Fault when A=0
+            if (pte & PTE_A) == 0 {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            // Fault during store when D=0
+            if access == Access::Store && (pte & PTE_D) == 0 {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            return Ok(
+                (((ppn & !low) | ((vaddr >> PAGE_SHIFT) & low)) << PAGE_SHIFT)
+                    | (vaddr & (PAGE_SIZE - 1)),
+            );
+        }
+
+        Err(self.page_fault(vaddr, access))
     }
 
     pub fn fetch_instr(&self, vaddr: u64) -> Result<u32, Trap> {
+        if (vaddr & 0b11) != 0 {
+            return Err(Trap::exception(Exception::InstrMisalign, vaddr));
+        }
         let paddr = self.translate(vaddr, Access::Fetch)?;
         self.memory.fetch(paddr)
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
     pub fn load(&self, vaddr: u64, len: u64, access: Access) -> Result<u64, Trap> {
-        let paddr = self.translate(vaddr, access)?;
-        self.memory.read(paddr, len, access)
+        let offset = vaddr & (PAGE_SIZE - 1);
+        // Load does not cross page boundaries
+        if offset + len <= PAGE_SIZE {
+            return self
+                .memory
+                .read(self.translate(vaddr, access)?, len, access);
+        }
+
+        // Load crosses page boundaries
+        let low_len = PAGE_SIZE - offset;
+        let low = self
+            .memory
+            .read(self.translate(vaddr, access)?, low_len, access)?;
+        let high = self
+            .memory
+            .read(self.translate(vaddr, access)?, len - low_len, access)?;
+
+        return Ok(low | (high << (8 * low_len)));
     }
 
     pub fn store(&mut self, vaddr: u64, len: u64, value: u64) -> Result<(), Trap> {
-        let paddr = self.translate(vaddr, Access::Store)?;
-        self.memory.write(paddr, len, value, Access::Store)
+        let offset = vaddr & (PAGE_SIZE - 1);
+        // Store does not cross page boundaries
+        if offset + len <= PAGE_SIZE {
+            return self.memory.write(
+                self.translate(vaddr, Access::Store)?,
+                len,
+                value,
+                Access::Store,
+            );
+        }
+
+        // Store crosses page boundaries
+        let low_len = PAGE_SIZE - offset;
+        self.memory.write(
+            self.translate(vaddr, Access::Store)?,
+            low_len,
+            value,
+            Access::Store,
+        )?;
+        self.memory.write(
+            self.translate(vaddr, Access::Store)?,
+            len - low_len,
+            value >> (low_len * 8),
+            Access::Store,
+        )?;
+
+        return Ok(());
     }
 
     pub fn decode(&self) -> Result<Instr, Trap> {
@@ -95,15 +242,20 @@ impl Hart {
         let instr = self.decode()?;
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
+        let with_tval = |mut t: Trap| {
+            t.val = instr.0 as u64;
+            t
+        };
 
         let rs1 = self.regs.get(instr.rs1());
         let rs2 = self.regs.get(instr.rs2());
 
         match instr.opcode() {
             OPCODE_LUI => self.regs.set(instr.rd(), sext32(instr.imm_u() as u64)),
-            OPCODE_AUIPC => self
-                .regs
-                .set(instr.rd(), self.pc.wrapping_add(sext32(instr.imm_u() as u64))),
+            OPCODE_AUIPC => self.regs.set(
+                instr.rd(),
+                self.pc.wrapping_add(sext32(instr.imm_u() as u64)),
+            ),
             OPCODE_JAL => {
                 self.regs.set(instr.rd(), self.pc + 4);
                 self.pc = (self.pc as i64 + instr.imm_j()) as u64;
@@ -286,7 +438,9 @@ impl Hart {
                 FUNCT7_OP => match instr.funct3() {
                     FUNCT3_ADD => self.regs.set(instr.rd(), sext32(rs1.wrapping_add(rs2))),
                     FUNCT3_SLL => self.regs.set(instr.rd(), sext32(rs1 << (rs2 & 0x1f))),
-                    FUNCT3_SRL => self.regs.set(instr.rd(), sext32(((rs1 as u32) >> (rs2 & 0x1f)) as u64)),
+                    FUNCT3_SRL => self
+                        .regs
+                        .set(instr.rd(), sext32(((rs1 as u32) >> (rs2 & 0x1f)) as u64)),
                     _ => return illegal_instr,
                 },
                 FUNCT7_OP_ALT => match instr.funct3() {
@@ -306,61 +460,100 @@ impl Hart {
                         Privilege::Supervisor => return Err(Trap::exception(Exception::SEcall, 0)),
                         Privilege::User => return Err(Trap::exception(Exception::UEcall, 0)),
                     },
+                    FUNCT12_SRET => {
+                        if self.csrs.privilege == Privilege::User {
+                            return illegal_instr;
+                        }
+                        // mstatus.TSR keeps S-mode from returning on its own, so that
+                        // M-mode software can step in on every sret.
+                        if self.csrs.privilege == Privilege::Supervisor
+                            && ((self.csrs.regs[MSTATUS as usize] & MSTATUS_TSR) >> 22) == 1
+                        {
+                            return illegal_instr;
+                        }
+                        self.trap_exit(Privilege::Supervisor);
+                        return Ok(self.pc);
+                    }
                     FUNCT12_MRET => {
+                        if self.csrs.privilege < Privilege::Machine {
+                            return illegal_instr;
+                        }
                         self.trap_exit(self.csrs.privilege);
                         return Ok(self.pc);
+                    }
+                    FUNCT12_WFI => {}
+                    _ => match instr.funct7() {
+                        FUNCT7_SFENCE_VMA => {
+                            // Raises illegal instruction exception when TVM bit set in MSTATUS
+                            // and in supervisor mode.
+                            if self.csrs.privilege == Privilege::User
+                                || (self.csrs.privilege == Privilege::Supervisor
+                                    && ((self.csrs.regs[MSTATUS as usize] >> 20) & 1 == 1))
+                            {
+                                return illegal_instr;
+                            }
+                        }
+                        _ => return illegal_instr,
                     },
-                    _ => return illegal_instr,
                 },
                 FUNCT3_CSRRC => {
-                    let old = self.csrs.read(instr.funct12() as u16)?;
+                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
                     if instr.rs1() != 0 {
-                        self.csrs.bitclear(instr.funct12() as u16, rs1)?;
+                        self.csrs
+                            .bitclear(instr.funct12() as u16, rs1)
+                            .map_err(with_tval)?;
                     }
                     self.regs.set(instr.rd(), old);
                 }
                 FUNCT3_CSRRCI => {
-                    let old = self.csrs.read(instr.funct12() as u16)?;
+                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
                     if instr.rs1() != 0 {
                         self.csrs
-                            .bitclear(instr.funct12() as u16, instr.rs1() as u64)?;
+                            .bitclear(instr.funct12() as u16, instr.rs1() as u64)
+                            .map_err(with_tval)?;
                     }
                     self.regs.set(instr.rd(), old);
                 }
                 FUNCT3_CSRRS => {
-                    let old = self.csrs.read(instr.funct12() as u16)?;
+                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
                     if instr.rs1() != 0 {
-                        self.csrs.bitset(instr.funct12() as u16, rs1)?;
+                        self.csrs
+                            .bitset(instr.funct12() as u16, rs1)
+                            .map_err(with_tval)?;
                     }
                     self.regs.set(instr.rd(), old);
                 }
                 FUNCT3_CSRRSI => {
-                    let old = self.csrs.read(instr.funct12() as u16)?;
+                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
                     if instr.rs1() != 0 {
                         self.csrs
-                            .bitset(instr.funct12() as u16, instr.rs1() as u64)?;
+                            .bitset(instr.funct12() as u16, instr.rs1() as u64)
+                            .map_err(with_tval)?;
                     }
                     self.regs.set(instr.rd(), old);
                 }
                 FUNCT3_CSRRW => {
                     let old = if instr.rd() != 0 {
-                        self.csrs.read(instr.funct12() as u16)?
+                        self.csrs.read(instr.funct12() as u16).map_err(with_tval)?
                     } else {
                         0
                     };
-                    self.csrs.write(instr.funct12() as u16, rs1)?;
+                    self.csrs
+                        .write(instr.funct12() as u16, rs1)
+                        .map_err(with_tval)?;
                     if instr.rd() != 0 {
                         self.regs.set(instr.rd(), old);
                     }
                 }
                 FUNCT3_CSRRWI => {
                     let old = if instr.rd() != 0 {
-                        self.csrs.read(instr.funct12() as u16)?
+                        self.csrs.read(instr.funct12() as u16).map_err(with_tval)?
                     } else {
                         0
                     };
                     self.csrs
-                        .write(instr.funct12() as u16, instr.rs1() as u64)?;
+                        .write(instr.funct12() as u16, instr.rs1() as u64)
+                        .map_err(with_tval)?;
                     if instr.rd() != 0 {
                         self.regs.set(instr.rd(), old);
                     }
@@ -375,8 +568,61 @@ impl Hart {
     }
 
     pub fn pending_interrupt(&self) -> Option<Interrupt> {
-        // TODO: port MIP & MIE + MIDELEG priority ordering from src/rv64gc.cpp
-        None
+        let pending = self.csrs.regs[MIP as usize] & self.csrs.regs[MIE as usize];
+        if pending == 0 {
+            return None;
+        }
+
+        // Priority: MEI, MSI, MTI, SEI, SSI, STI
+        let order = [11, 3, 7, 9, 1, 5];
+
+        let m_pending = pending & !self.csrs.regs[MIDELEG as usize];
+        let s_pending = pending & self.csrs.regs[MIDELEG as usize];
+
+        let m_enabled = self.csrs.privilege < Privilege::Machine
+            || (self.csrs.privilege == Privilege::Machine
+                && ((self.csrs.regs[MSTATUS as usize] >> MSTATUS_MIE_SHIFT) & 1) == 1);
+        let s_enabled = self.csrs.privilege < Privilege::Supervisor
+            || (self.csrs.privilege == Privilege::Supervisor
+                && ((self.csrs.regs[MSTATUS as usize] >> MSTATUS_SIE_SHIFT) & 1) == 1);
+
+        for bit in order {
+            if m_enabled && ((m_pending >> bit) & 1) == 1 {
+                return match bit {
+                    1 => Some(Interrupt::SupervisorSoftware),
+                    3 => Some(Interrupt::MachineSoftware),
+                    5 => Some(Interrupt::SupervisorTimer),
+                    7 => Some(Interrupt::MachineTimer),
+                    9 => Some(Interrupt::SupervisorExternal),
+                    11 => Some(Interrupt::MachineExternal),
+                    _ => None,
+                };
+            }
+        }
+        for bit in order {
+            if s_enabled && ((s_pending >> bit) & 1) == 1 {
+                return match bit {
+                    1 => Some(Interrupt::SupervisorSoftware),
+                    3 => Some(Interrupt::MachineSoftware),
+                    5 => Some(Interrupt::SupervisorTimer),
+                    7 => Some(Interrupt::MachineTimer),
+                    9 => Some(Interrupt::SupervisorExternal),
+                    11 => Some(Interrupt::MachineExternal),
+                    _ => None,
+                };
+            }
+        }
+
+        return None;
+    }
+
+    pub fn trap_vector(&self, v: u16, trap: Trap) -> u64 {
+        let base = self.csrs.regs[v as usize] & !3;
+        if trap.interrupt && (self.csrs.regs[v as usize] & 3) == 1 {
+            base + 4 * (trap.code & 0x3f)
+        } else {
+            base
+        }
     }
 
     pub fn trap_entry(&mut self, trap: Trap) {
@@ -387,6 +633,26 @@ impl Hart {
         };
         if self.csrs.privilege <= Privilege::Supervisor && ((deleg >> (trap.code & 0x3f)) & 1) != 0
         {
+            self.csrs.regs[SEPC as usize] = self.pc;
+            self.csrs.regs[SCAUSE as usize] =
+                (trap.code & 0x3f) | (if trap.interrupt { 1 } else { 0 } << 63);
+            self.csrs.regs[STVAL as usize] = trap.val;
+
+            let mut mstatus = self.csrs.regs[MSTATUS as usize];
+            mstatus = (mstatus & !MSTATUS_SPP)
+                | ((match self.csrs.privilege {
+                    Privilege::Machine => 3,
+                    Privilege::Supervisor => 1,
+                    Privilege::User => 0,
+                } & 1)
+                    << MSTATUS_SPP_SHIFT);
+            mstatus = (mstatus & !MSTATUS_SPIE)
+                | (((mstatus >> MSTATUS_SIE_SHIFT) & 1) << MSTATUS_SPIE_SHIFT);
+            mstatus &= !MSTATUS_SIE;
+            self.csrs.regs[MSTATUS as usize] = mstatus;
+
+            self.csrs.privilege = Privilege::Supervisor;
+            self.pc = self.trap_vector(STVEC, trap);
             return;
         }
 
@@ -397,46 +663,63 @@ impl Hart {
 
         let mut mstatus = self.csrs.regs[MSTATUS as usize];
         // Save privilege
-        mstatus = (mstatus & !(3 << 11)) | ((self.csrs.privilege as u64) << 11);
+        mstatus =
+            (mstatus & !MSTATUS_MPP_MASK) | ((self.csrs.privilege as u64) << MSTATUS_MPP_SHIFT);
         // Save interrupt enable bit
-        mstatus = (mstatus & !(1 << 7)) | (((mstatus >> 3) & 1) << 7);
+        mstatus = (mstatus & !MSTATUS_MPIE)
+            | (((mstatus >> MSTATUS_MIE_SHIFT) & 1) << MSTATUS_MPIE_SHIFT);
         // Disable interrupts
-        mstatus &= !(1 << 3);
+        mstatus &= !MSTATUS_MIE;
         self.csrs.regs[MSTATUS as usize] = mstatus;
 
         self.csrs.privilege = Privilege::Machine;
-        let base = self.csrs.read(MTVEC).unwrap() & !3;
-        self.pc = if trap.interrupt && (self.csrs.read(MTVEC).unwrap() & 3) == 1 {
-            base + 4 * (trap.code & 0x3f)
-        } else {
-            base
-        };
+        self.pc = self.trap_vector(MTVEC, trap);
     }
 
     pub fn trap_exit(&mut self, from: Privilege) {
-        if from == Privilege::Supervisor {
+        if from == Privilege::User {
+            return;
+        } else if from == Privilege::Supervisor {
+            // Restore interrupts
+            let mut mstatus = self.csrs.regs[MSTATUS as usize];
+            mstatus &= MSTATUS_SIE;
+            mstatus |= ((mstatus >> MSTATUS_SPIE_SHIFT) & 1) << MSTATUS_SIE_SHIFT;
+            mstatus |= MSTATUS_SPIE;
+
+            // Restore privilege
+            self.csrs.privilege = match (mstatus >> MSTATUS_SPP_SHIFT) & 0b11 {
+                0 => Privilege::User,
+                1 => Privilege::Supervisor,
+                3 => Privilege::Machine,
+                _ => Privilege::User,
+            };
+            mstatus &= !MSTATUS_MPRV;
+            mstatus &= !MSTATUS_SPP;
+            self.csrs.regs[MSTATUS as usize] = mstatus;
+
+            self.pc = self.csrs.regs[SEPC as usize];
             return;
         }
 
         // Restore interrupts
-        let mut mstatus = self.csrs.read(MSTATUS).unwrap() & !(1 << 3);
-        mstatus |= ((mstatus >> 7) & 1) << 3;
-        mstatus |= 1 << 7;
-        self.csrs.write(MSTATUS, mstatus).unwrap();
+        let mut mstatus = self.csrs.regs[MSTATUS as usize] & !MSTATUS_MIE;
+        mstatus |= ((mstatus >> MSTATUS_MPIE_SHIFT) & 1) << MSTATUS_MIE_SHIFT;
+        mstatus |= MSTATUS_MPIE;
+        self.csrs.regs[MSTATUS as usize] = mstatus;
 
-        let privilege = (mstatus >> 11) & 3;
+        let privilege = (mstatus >> MSTATUS_MPP_SHIFT) & 0b11;
         let privilege = match privilege {
             0 => Privilege::User,
             1 => Privilege::Supervisor,
             3 => Privilege::Machine,
-            _ => return,
+            _ => Privilege::User,
         };
         if privilege != Privilege::Machine {
             self.csrs.bitclear(MSTATUS, MSTATUS_MPRV).unwrap();
         }
         self.csrs.privilege = privilege;
         // Clear MPP
-        self.csrs.regs[MSTATUS as usize] &= !(3 << 11);
+        self.csrs.regs[MSTATUS as usize] &= !MSTATUS_MPP_MASK;
 
         // Jump to return address
         self.pc = self.csrs.regs[MEPC as usize];
