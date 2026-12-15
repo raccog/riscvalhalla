@@ -38,6 +38,7 @@ pub const MIDELEG: u16 = 0x303;
 pub const MIE: u16 = 0x304;
 pub const MTVEC: u16 = 0x305;
 pub const MCOUNTEREN: u16 = 0x306;
+pub const MENVCFG: u16 = 0x30a;
 pub const MCOUNTINHIBIT: u16 = 0x320;
 pub const MSCRATCH: u16 = 0x340;
 pub const MEPC: u16 = 0x341;
@@ -295,6 +296,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         // sail.json's mcounteren_writable_bits is 0: hardwired read-only zero.
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, 0, 0xffff_ffff));
+        csrs.implement(CsrEntry::new(MENVCFG, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         // No C extension yet, so IALIGN=32 keeps mepc[1:0] hardwired to 0.
         csrs.implement(CsrEntry::new(MEPC, 0, !3, u64::MAX));

@@ -294,20 +294,20 @@ impl Hart {
                 self.pc.wrapping_add(sext32(instr.imm_u() as u64)),
             ),
             OPCODE_JAL => {
-                let dest = (self.pc as i64 + instr.imm_j()) as u64;
+                let dest = (self.pc as i64).wrapping_add(instr.imm_j()) as u64;
                 if dest & 0b11 != 0 {
                     return Err(Trap::exception(Exception::InstrMisalign, dest));
                 }
-                self.regs.set(instr.rd(), self.pc + 4);
+                self.regs.set(instr.rd(), self.pc.wrapping_add(4));
                 self.pc = dest;
                 return Ok(self.pc);
             }
             OPCODE_JALR => {
-                let dest = (rs1 as i64 + instr.imm_i()) as u64 & !1;
+                let dest = (rs1 as i64).wrapping_add(instr.imm_i()) as u64 & !1;
                 if dest & 0b11 != 0 {
                     return Err(Trap::exception(Exception::InstrMisalign, dest));
                 }
-                self.regs.set(instr.rd(), self.pc + 4);
+                self.regs.set(instr.rd(), self.pc.wrapping_add(4));
                 self.pc = dest;
                 return Ok(self.pc);
             }
@@ -378,47 +378,47 @@ impl Hart {
                 FUNCT3_LB => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64 + instr.imm_i()) as u64, 1, Access::Load)?,
+                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 1, Access::Load)?,
                         8,
                     ) as u64,
                 ),
                 FUNCT3_LH => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64 + instr.imm_i()) as u64, 2, Access::Load)?,
+                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 2, Access::Load)?,
                         16,
                     ) as u64,
                 ),
                 FUNCT3_LW => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64 + instr.imm_i()) as u64, 4, Access::Load)?,
+                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 4, Access::Load)?,
                         32,
                     ) as u64,
                 ),
                 FUNCT3_LD => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64 + instr.imm_i()) as u64, 8, Access::Load)?,
+                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 8, Access::Load)?,
                 ),
                 FUNCT3_LBU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64 + instr.imm_i()) as u64, 1, Access::Load)?,
+                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 1, Access::Load)?,
                 ),
                 FUNCT3_LHU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64 + instr.imm_i()) as u64, 2, Access::Load)?,
+                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 2, Access::Load)?,
                 ),
                 FUNCT3_LWU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64 + instr.imm_i()) as u64, 4, Access::Load)?,
+                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 4, Access::Load)?,
                 ),
                 _ => return illegal_instr,
             },
             OPCODE_STORE => match instr.funct3() {
-                FUNCT3_SB => self.store((rs1 as i64 + instr.imm_s()) as u64, 1, rs2)?,
-                FUNCT3_SH => self.store((rs1 as i64 + instr.imm_s()) as u64, 2, rs2)?,
-                FUNCT3_SW => self.store((rs1 as i64 + instr.imm_s()) as u64, 4, rs2)?,
-                FUNCT3_SD => self.store((rs1 as i64 + instr.imm_s()) as u64, 8, rs2)?,
+                FUNCT3_SB => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 1, rs2)?,
+                FUNCT3_SH => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 2, rs2)?,
+                FUNCT3_SW => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 4, rs2)?,
+                FUNCT3_SD => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 8, rs2)?,
                 _ => return illegal_instr,
             },
             OPCODE_OP_IMM => match instr.funct3() {
