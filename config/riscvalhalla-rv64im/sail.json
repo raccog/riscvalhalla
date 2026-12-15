@@ -26,7 +26,7 @@
     // the top 29 bits of `writable_hpm_counters`.
     "scounteren_writable_bits": {
       "len": 32,
-      "value": "0x0"
+      "value": "0x7"
     },
     // The bits in this value control whether the corresponding bits
     // of the `mcounteren` CSR that control access to HPM counters,
@@ -36,7 +36,7 @@
     // bit is read-only zero.
     "mcounteren_writable_bits": {
       "len": 32,
-      "value": "0x0"
+      "value": "0x7"
     },
     // `mtvec.{direct,vectored}.supported` indicates whether the
     // corresponding mode is supported for `mtvec`.  At least one mode
@@ -166,7 +166,7 @@
     // Note that currently, not all functionality for these versions
     // is available currently, and not all versions of the privileged
     // ISA can be specified.
-    "privileged_isa_version": "Privileged_ISA_1_12"
+    "privileged_isa_version": "Privileged_ISA_1_13"
   },
   "memory": {
     // This specifies the number of implemented physical address bits.
@@ -512,7 +512,7 @@
       }
     },
     "B": {
-      "supported": true
+      "supported": false
     },
     "S": {
       "supported": true
@@ -539,7 +539,7 @@
       "supported": false
     },
     "Ziccamoa": {
-      "supported": true
+      "supported": false
     },
     "Ziccamoc": {
       "supported": false
@@ -551,7 +551,7 @@
       "supported": true
     },
     "Ziccrse": {
-      "supported": true
+      "supported": false
     },
     "Zicfilp": {
       "supported": false
@@ -560,7 +560,7 @@
       "supported": false
     },
     "Zicond": {
-      "supported": true
+      "supported": false
     },
     "Zicntr": {
       "supported": true
@@ -572,22 +572,22 @@
       "supported": true
     },
     "Zihintntl": {
-      "supported": true
+      "supported": false
     },
     "Zihintpause": {
-      "supported": true
+      "supported": false
     },
     "Zihpm": {
-      "supported": true
+      "supported": false
     },
     "Zimop": {
-      "supported": true
+      "supported": false
     },
     "Zmmul": {
       "supported": true
     },
     "Zaamo": {
-      "supported": true
+      "supported": false
     },
     "Zabha": {
       "supported": false
@@ -596,7 +596,7 @@
       "supported": false
     },
     "Zalrsc": {
-      "supported": true
+      "supported": false
     },
     // This extension just asserts that each memory region has a MAG
     // PMA of at least 16 bytes.  If you enable this you also need to ensure
@@ -638,7 +638,7 @@
       "supported": false
     },
     "Zca": {
-      "supported": true
+      "supported": false
     },
     "Zcf": {
       "supported": false
@@ -653,13 +653,13 @@
       "supported": false
     },
     "Zba": {
-      "supported": true
+      "supported": false
     },
     "Zbb": {
-      "supported": true
+      "supported": false
     },
     "Zbs": {
-      "supported": true
+      "supported": false
     },
     "Zbc": {
       "supported": false
@@ -698,7 +698,7 @@
       "supported": false
     },
     "Zkt": {
-      "supported": true
+      "supported": false
     },
     "Zhinx": {
       "supported": false
@@ -758,7 +758,7 @@
       "supported": false
     },
     "Sscounterenw": {
-      "supported": true
+      "supported": false
     },
     "Sstc": {
       "supported": false
@@ -773,7 +773,7 @@
       "supported": false
     },
     "Svinval": {
-      "supported": true
+      "supported": false
     },
     "Svrsw60t59b": {
       "supported": false

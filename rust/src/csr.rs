@@ -73,9 +73,11 @@ pub const TDATA2: u16 = 0x7a2;
 pub const SATP_MODE_SHIFT: u32 = 60;
 pub const SATP_MODE_BARE: u64 = 0;
 pub const SATP_MODE_SV39: u64 = 8;
+pub const SATP_ASID_SHIFT: u32 = 44;
+pub const SATP_ASID_MASK: u64 = 0xffff << SATP_ASID_SHIFT;
 pub const SATP_PPN_MASK: u64 = 0x0fff_ffff_ffff;
-// ASID is hardwired to 0 (ASIDLEN=0), so only MODE (63:60) and PPN (43:0) are writable.
-pub const SATP_WRITE_MASK: u64 = (0xf << SATP_MODE_SHIFT) | SATP_PPN_MASK;
+// 16-bit ASID matches sail_riscv_sim (no TLB here, so ASID is plain storage).
+pub const SATP_WRITE_MASK: u64 = (0xf << SATP_MODE_SHIFT) | SATP_ASID_MASK | SATP_PPN_MASK;
 
 // Sv39 parameters
 pub const PAGE_SHIFT: u32 = 12;
@@ -266,8 +268,8 @@ impl Csrs {
         );
         csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
-        // sail.json's scounteren_writable_bits is 0: hardwired read-only zero.
-        csrs.implement(CsrEntry::new(SCOUNTEREN, 0, 0, 0xffff_ffff));
+        // Zicntr counters (cycle, time, instret) are delegatable; HPM bits stay 0.
+        csrs.implement(CsrEntry::new(SCOUNTEREN, 0, 0b111, 0xffff_ffff));
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
         // No C extension yet, so IALIGN=32 keeps sepc[1:0] hardwired to 0.
         csrs.implement(CsrEntry::new(SEPC, 0, !3, u64::MAX));
@@ -294,8 +296,8 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIDELEG, 0, S_INT_MASK, S_INT_MASK));
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
-        // sail.json's mcounteren_writable_bits is 0: hardwired read-only zero.
-        csrs.implement(CsrEntry::new(MCOUNTEREN, 0, 0, 0xffff_ffff));
+        // Zicntr counters (cycle, time, instret) are delegatable; HPM bits stay 0.
+        csrs.implement(CsrEntry::new(MCOUNTEREN, 0, 0b111, 0xffff_ffff));
         csrs.implement(CsrEntry::new(MENVCFG, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         // No C extension yet, so IALIGN=32 keeps mepc[1:0] hardwired to 0.
@@ -500,21 +502,15 @@ mod tests {
     #[test]
     fn satp_legalizes_mode_and_tvm_traps_in_s_mode() {
         let mut csrs = Csrs::new();
-        let sv39 = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x1234 << 44) | 0x8_0000;
+        let sv39 = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x1234 << SATP_ASID_SHIFT) | 0x8_0000;
         csrs.write(SATP, sv39).unwrap();
-        // ASID is hardwired 0; MODE and PPN stick.
-        assert_eq!(
-            csrs.read(SATP).unwrap(),
-            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | 0x8_0000
-        );
+        // MODE, 16-bit ASID, and PPN all stick.
+        assert_eq!(csrs.read(SATP).unwrap(), sv39);
 
-        // Unsupported mode (Sv48 = 9) rejects the entire write without changing PPN.
+        // Unsupported mode (Sv48 = 9) rejects the entire write without changing ASID or PPN.
         let sv48 = (9 << SATP_MODE_SHIFT) | 0x1_2345;
         csrs.write(SATP, sv48).unwrap();
-        assert_eq!(
-            csrs.read(SATP).unwrap(),
-            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | 0x8_0000
-        );
+        assert_eq!(csrs.read(SATP).unwrap(), sv39);
 
         // TVM traps satp access in S-mode, not in M-mode or on other S CSRs.
         csrs.bitset(MSTATUS, MSTATUS_TVM).unwrap();
@@ -545,7 +541,8 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        // mcounteren/scounteren are hardwired 0 so lower modes trap by default.
+        // Only the Zicntr bits (CY/TM/IR) of mcounteren/scounteren are writable;
+        // reset is 0 so lower modes trap until enabled.
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
             csrs.read(MSTATUS),
@@ -556,9 +553,13 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        // If mcounteren enables bit 0, S-mode can read cycle, while U-mode still
-        // needs scounteren bit 0 as well.
-        csrs.regs[MCOUNTEREN as usize] = 1;
+        // Enabling bit 0 in mcounteren lets S-mode read cycle, while U-mode
+        // still needs scounteren bit 0 as well.
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MCOUNTEREN, 0xffff_ffff).unwrap();
+        assert_eq!(csrs.read(MCOUNTEREN).unwrap(), 0b111);
+        csrs.write(MCOUNTEREN, 1).unwrap();
+        csrs.privilege = Privilege::Supervisor;
         assert_eq!(csrs.read(CYCLE).unwrap(), 1);
         assert_eq!(
             csrs.read(INSTRET),
@@ -574,7 +575,11 @@ mod tests {
             csrs.read(CYCLE),
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
-        csrs.regs[SCOUNTEREN as usize] = 1;
+        csrs.privilege = Privilege::Supervisor;
+        csrs.write(SCOUNTEREN, 0xffff_ffff).unwrap();
+        assert_eq!(csrs.read(SCOUNTEREN).unwrap(), 0b111);
+        csrs.write(SCOUNTEREN, 1).unwrap();
+        csrs.privilege = Privilege::User;
         assert_eq!(csrs.read(CYCLE).unwrap(), 1);
     }
 
