@@ -196,9 +196,11 @@ impl Hart {
         let low = self
             .memory
             .read(self.translate(vaddr, access)?, low_len, access)?;
-        let high = self
-            .memory
-            .read(self.translate(vaddr + low_len, access)?, len - low_len, access)?;
+        let high = self.memory.read(
+            self.translate(vaddr + low_len, access)?,
+            len - low_len,
+            access,
+        )?;
 
         return Ok(low | (high << (8 * low_len)));
     }
@@ -462,6 +464,54 @@ impl Hart {
                         .set(instr.rd(), ((rs1 as i64) >> (rs2 & 0x3f)) as u64),
                     _ => return illegal_instr,
                 },
+                FUNCT7_MULDIV => match instr.funct3() {
+                    FUNCT3_MUL => self.regs.set(instr.rd(), rs1.wrapping_mul(rs2)),
+                    FUNCT3_MULH => self.regs.set(
+                        instr.rd(),
+                        (((rs1 as i64 as i128).wrapping_mul(rs2 as i64 as i128)) >> 64) as u64,
+                    ),
+                    FUNCT3_MULHSU => self.regs.set(
+                        instr.rd(),
+                        (((rs1 as i64 as i128).wrapping_mul(rs2 as i128)) >> 64) as u64,
+                    ),
+                    FUNCT3_MULHU => self.regs.set(
+                        instr.rd(),
+                        (((rs1 as i128).wrapping_mul(rs2 as i128)) >> 64) as u64,
+                    ),
+                    FUNCT3_DIV => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 {
+                            u64::MAX
+                        } else if rs1 == (1 << 63) && rs2 == u64::MAX {
+                            rs1
+                        } else {
+                            ((rs1 as i64).wrapping_div(rs2 as i64)) as u64
+                        },
+                    ),
+                    FUNCT3_DIVU => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 {
+                            u64::MAX
+                        } else {
+                            rs1.wrapping_div(rs2)
+                        },
+                    ),
+                    FUNCT3_REM => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 {
+                            rs1
+                        } else if rs1 == (1 << 63) && rs2 == u64::MAX {
+                            0
+                        } else {
+                            ((rs1 as i64).wrapping_rem(rs2 as i64)) as u64
+                        },
+                    ),
+                    FUNCT3_REMU => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 { rs1 } else { rs1.wrapping_rem(rs2) },
+                    ),
+                    _ => return illegal_instr,
+                },
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {
@@ -478,6 +528,49 @@ impl Hart {
                     FUNCT3_SRA => self
                         .regs
                         .set(instr.rd(), sext32(((rs1 as i32) >> (rs2 & 0x1f)) as u64)),
+                    _ => return illegal_instr,
+                },
+                FUNCT7_MULDIV => match instr.funct3() {
+                    FUNCT3_MUL => self.regs.set(
+                        instr.rd(),
+                        sext32((rs1 as u32).wrapping_mul(rs2 as u32) as u64),
+                    ),
+                    FUNCT3_DIV => self.regs.set(
+                        instr.rd(),
+                        if (rs2 as i32) == 0 {
+                            u64::MAX
+                        } else if (rs1 == (1 << 31)) && (rs2 as i32) == -1 {
+                            rs2 as i32 as u64
+                        } else {
+                            (rs1 as i32).wrapping_div(rs2 as i32) as u64
+                        },
+                    ),
+                    FUNCT3_DIVU => self.regs.set(
+                        instr.rd(),
+                        if rs2 as u32 == 0 {
+                            u64::MAX
+                        } else {
+                            sext32((rs1 as u32).wrapping_div(rs2 as u32) as u64)
+                        },
+                    ),
+                    FUNCT3_REM => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 {
+                            sext32(rs1)
+                        } else if rs1 == (1 << 63) && rs2 as i32 == -1 {
+                            0
+                        } else {
+                            sext32((rs1 as i32).wrapping_rem(rs2 as i32) as u64)
+                        },
+                    ),
+                    FUNCT3_REMU => self.regs.set(
+                        instr.rd(),
+                        if rs2 == 0 {
+                            sext32(rs1)
+                        } else {
+                            sext32((rs1 as u32).wrapping_rem(rs2 as u32) as u64)
+                        }
+                    ),
                     _ => return illegal_instr,
                 },
                 _ => return illegal_instr,

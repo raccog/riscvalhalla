@@ -62,6 +62,15 @@ pub const FUNCT3_CSRRWI: u32 = 0b101;
 pub const FUNCT3_CSRRSI: u32 = 0b110;
 pub const FUNCT3_CSRRCI: u32 = 0b111;
 
+pub const FUNCT3_MUL: u32 = 0b000;
+pub const FUNCT3_MULH: u32 = 0b001;
+pub const FUNCT3_MULHSU: u32 = 0b010;
+pub const FUNCT3_MULHU: u32 = 0b011;
+pub const FUNCT3_DIV: u32 = 0b100;
+pub const FUNCT3_DIVU: u32 = 0b101;
+pub const FUNCT3_REM: u32 = 0b110;
+pub const FUNCT3_REMU: u32 = 0b111;
+
 pub const FUNCT6_SLLI: u32 = 0b000000;
 pub const FUNCT6_SRLI: u32 = 0b000000;
 pub const FUNCT6_SRAI: u32 = 0b010000;
