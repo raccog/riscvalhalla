@@ -1,0 +1,220 @@
+pub const OPCODE_LOAD: u32 = 0b000_0011;
+pub const OPCODE_LOAD_FP: u32 = 0b000_0111;
+pub const OPCODE_MISC_MEM: u32 = 0b000_1111;
+pub const OPCODE_OP_IMM: u32 = 0b001_0011;
+pub const OPCODE_AUIPC: u32 = 0b001_0111;
+pub const OPCODE_OP_IMM_32: u32 = 0b001_1011;
+pub const OPCODE_STORE: u32 = 0b010_0011;
+pub const OPCODE_STORE_FP: u32 = 0b010_0111;
+pub const OPCODE_AMO: u32 = 0b010_1111;
+pub const OPCODE_OP: u32 = 0b011_0011;
+pub const OPCODE_LUI: u32 = 0b011_0111;
+pub const OPCODE_OP_32: u32 = 0b011_1011;
+pub const OPCODE_BRANCH: u32 = 0b110_0011;
+pub const OPCODE_JALR: u32 = 0b110_0111;
+pub const OPCODE_JAL: u32 = 0b110_1111;
+pub const OPCODE_SYSTEM: u32 = 0b111_0011;
+
+pub const FUNCT3_LB: u32 = 0b000;
+pub const FUNCT3_LH: u32 = 0b001;
+pub const FUNCT3_LW: u32 = 0b010;
+pub const FUNCT3_LD: u32 = 0b011;
+pub const FUNCT3_LBU: u32 = 0b100;
+pub const FUNCT3_LHU: u32 = 0b101;
+pub const FUNCT3_LWU: u32 = 0b110;
+
+pub const FUNCT3_SB: u32 = 0b000;
+pub const FUNCT3_SH: u32 = 0b001;
+pub const FUNCT3_SW: u32 = 0b010;
+pub const FUNCT3_SD: u32 = 0b011;
+
+pub const FUNCT3_ADD: u32 = 0b000;
+pub const FUNCT3_SUB: u32 = 0b000;
+pub const FUNCT3_SLL: u32 = 0b001;
+pub const FUNCT3_SLT: u32 = 0b010;
+pub const FUNCT3_SLTU: u32 = 0b011;
+pub const FUNCT3_XOR: u32 = 0b100;
+pub const FUNCT3_SRL: u32 = 0b101;
+pub const FUNCT3_SRA: u32 = 0b101;
+pub const FUNCT3_OR: u32 = 0b110;
+pub const FUNCT3_AND: u32 = 0b111;
+
+pub const FUNCT3_ADDI: u32 = 0b000;
+pub const FUNCT3_SLLI: u32 = 0b001;
+pub const FUNCT3_SLTI: u32 = 0b010;
+pub const FUNCT3_SLTIU: u32 = 0b011;
+pub const FUNCT3_XORI: u32 = 0b100;
+pub const FUNCT3_SRLI_SRAI: u32 = 0b101;
+pub const FUNCT3_ORI: u32 = 0b110;
+pub const FUNCT3_ANDI: u32 = 0b111;
+
+pub const FUNCT3_BEQ: u32 = 0b000;
+pub const FUNCT3_BNE: u32 = 0b001;
+pub const FUNCT3_BLT: u32 = 0b100;
+pub const FUNCT3_BGE: u32 = 0b101;
+pub const FUNCT3_BLTU: u32 = 0b110;
+pub const FUNCT3_BGEU: u32 = 0b111;
+
+pub const FUNCT3_CSRRW: u32 = 0b001;
+pub const FUNCT3_CSRRS: u32 = 0b010;
+pub const FUNCT3_CSRRC: u32 = 0b011;
+pub const FUNCT3_CSRRWI: u32 = 0b101;
+pub const FUNCT3_CSRRSI: u32 = 0b110;
+pub const FUNCT3_CSRRCI: u32 = 0b111;
+
+pub const FUNCT6_SLLI: u32 = 0b000000;
+pub const FUNCT6_SRLI: u32 = 0b000000;
+pub const FUNCT6_SRAI: u32 = 0b010000;
+
+pub const FUNCT7_SLLI: u32 = 0b0000000;
+pub const FUNCT7_SRLI: u32 = 0b0000000;
+pub const FUNCT7_SRAI: u32 = 0b0100000;
+
+pub const FUNCT7_OP: u32 = 0b000_0000;
+pub const FUNCT7_MULDIV: u32 = 0b000_0001;
+pub const FUNCT7_OP_ALT: u32 = 0b010_0000;
+
+pub const FUNCT12_ECALL: u32 = 0x000;
+pub const FUNCT12_EBREAK: u32 = 0x001;
+pub const FUNCT12_SRET: u32 = 0x102;
+pub const FUNCT12_WFI: u32 = 0x105;
+pub const FUNCT12_MRET: u32 = 0x302;
+
+#[inline]
+pub const fn sext(value: u64, bits: u32) -> i64 {
+    debug_assert!(bits > 0 && bits < 64);
+    let shift = 64 - bits;
+    ((value << shift) as i64) >> shift
+}
+
+#[inline]
+pub const fn sext32(value: u64) -> u64 {
+    (value as i32) as i64 as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Instr(pub u32);
+
+impl Instr {
+    #[inline]
+    pub const fn raw_c(self) -> u16 {
+        (self.0 & 0xffff) as u16
+    }
+
+    #[inline]
+    pub const fn is_compressed(self) -> bool {
+        (self.0 & 0b11) != 0b11
+    }
+
+    #[inline]
+    pub const fn byte_len(self) -> u64 {
+        if self.is_compressed() { 2 } else { 4 }
+    }
+
+    #[inline]
+    pub const fn opcode(self) -> u32 {
+        self.0 & 0x7f
+    }
+
+    #[inline]
+    pub const fn rd(self) -> usize {
+        ((self.0 >> 7) & 0x1f) as usize
+    }
+
+    #[inline]
+    pub const fn rs1(self) -> usize {
+        ((self.0 >> 15) & 0x1f) as usize
+    }
+
+    #[inline]
+    pub const fn rs2(self) -> usize {
+        ((self.0 >> 20) & 0x1f) as usize
+    }
+
+    #[inline]
+    pub const fn funct3(self) -> u32 {
+        (self.0 >> 12) & 0x7
+    }
+
+    #[inline]
+    pub const fn funct5(self) -> u32 {
+        (self.0 >> 27) & 0x1f
+    }
+
+    #[inline]
+    pub const fn funct6(self) -> u32 {
+        (self.0 >> 26) & 0x3f
+    }
+
+    #[inline]
+    pub const fn funct7(self) -> u32 {
+        (self.0 >> 25) & 0x7f
+    }
+
+    #[inline]
+    pub const fn funct12(self) -> u32 {
+        (self.0 >> 20) & 0xfff
+    }
+
+    #[inline]
+    pub const fn shamt(self) -> u32 {
+        (self.0 >> 20) & 0x3f
+    }
+
+    #[inline]
+    pub const fn imm_i(self) -> i64 {
+        sext((self.0 >> 20) as u64, 12)
+    }
+
+    #[inline]
+    pub const fn imm_s(self) -> i64 {
+        let lo = (self.0 >> 7) & 0x1f;
+        let hi = (self.0 >> 25) & 0x7f;
+        sext(((hi << 5) | lo) as u64, 12)
+    }
+
+    #[inline]
+    pub const fn imm_b(self) -> i64 {
+        let b11 = (self.0 >> 7) & 0x1;
+        let b4_1 = (self.0 >> 8) & 0xf;
+        let b10_5 = (self.0 >> 25) & 0x3f;
+        let b12 = (self.0 >> 31) & 0x1;
+        let raw = (b12 << 12) | (b11 << 11) | (b10_5 << 5) | (b4_1 << 1);
+        sext(raw as u64, 13)
+    }
+
+    #[inline]
+    pub const fn imm_u(self) -> i64 {
+        (self.0 & 0xffff_f000) as i32 as i64
+    }
+
+    #[inline]
+    pub const fn imm_j(self) -> i64 {
+        let b19_12 = (self.0 >> 12) & 0xff;
+        let b11 = (self.0 >> 20) & 0x1;
+        let b10_1 = (self.0 >> 21) & 0x3ff;
+        let b20 = (self.0 >> 31) & 0x1;
+        let raw = (b20 << 20) | (b19_12 << 12) | (b11 << 11) | (b10_1 << 1);
+        sext(raw as u64, 21)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_jal_and_negative_immediates() {
+        // j +0x50 (0x0500_006f)
+        let j = Instr(0x0500_006f);
+        assert_eq!(j.opcode(), OPCODE_JAL);
+        assert_eq!(j.rd(), 0);
+        assert_eq!(j.imm_j(), 0x50);
+
+        // addi x1, x0, -1 (0xfff0_0093)
+        let addi = Instr(0xfff0_0093);
+        assert_eq!(addi.opcode(), OPCODE_OP_IMM);
+        assert_eq!(addi.rd(), 1);
+        assert_eq!(addi.imm_i(), -1);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "riscvalhalla"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "riscvalhalla"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simulate"
+path = "src/bin/simulate.rs"
