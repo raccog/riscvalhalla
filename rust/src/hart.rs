@@ -73,10 +73,6 @@ impl Hart {
 
     pub fn translate(&self, vaddr: u64, access: Access) -> Result<u64, Trap> {
         let mode = self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT;
-        if self.csrs.privilege == Privilege::Machine || mode == SATP_MODE_BARE {
-            return Ok(vaddr);
-        }
-
         let privilege =
             if access != Access::Fetch && (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV) != 0 {
                 match (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
@@ -88,6 +84,9 @@ impl Hart {
             } else {
                 self.csrs.privilege
             };
+        if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
+            return Ok(vaddr);
+        }
 
         if sext(vaddr, 39) != (vaddr as i64) {
             return Err(self.page_fault(vaddr, access));
@@ -199,7 +198,7 @@ impl Hart {
             .read(self.translate(vaddr, access)?, low_len, access)?;
         let high = self
             .memory
-            .read(self.translate(vaddr, access)?, len - low_len, access)?;
+            .read(self.translate(vaddr + low_len, access)?, len - low_len, access)?;
 
         return Ok(low | (high << (8 * low_len)));
     }
@@ -225,7 +224,7 @@ impl Hart {
             Access::Store,
         )?;
         self.memory.write(
-            self.translate(vaddr, Access::Store)?,
+            self.translate(vaddr + low_len, Access::Store)?,
             len - low_len,
             value >> (low_len * 8),
             Access::Store,
@@ -682,7 +681,7 @@ impl Hart {
         } else if from == Privilege::Supervisor {
             // Restore interrupts
             let mut mstatus = self.csrs.regs[MSTATUS as usize];
-            mstatus &= MSTATUS_SIE;
+            mstatus &= !MSTATUS_SIE;
             mstatus |= ((mstatus >> MSTATUS_SPIE_SHIFT) & 1) << MSTATUS_SIE_SHIFT;
             mstatus |= MSTATUS_SPIE;
 
