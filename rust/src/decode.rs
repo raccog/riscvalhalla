@@ -76,6 +76,15 @@ pub const FUNCT3_AMO_64: u32 = 0b011;
 
 pub const FUNCT5_LR: u32 = 0b00010;
 pub const FUNCT5_SC: u32 = 0b00011;
+pub const FUNCT5_AMO_SWAP: u32 = 0b00001;
+pub const FUNCT5_AMO_ADD: u32 = 0b00000;
+pub const FUNCT5_AMO_XOR: u32 = 0b00100;
+pub const FUNCT5_AMO_AND: u32 = 0b01100;
+pub const FUNCT5_AMO_OR: u32 = 0b01000;
+pub const FUNCT5_AMO_MIN: u32 = 0b10000;
+pub const FUNCT5_AMO_MINU: u32 = 0b11000;
+pub const FUNCT5_AMO_MAX: u32 = 0b10100;
+pub const FUNCT5_AMO_MAXU: u32 = 0b11100;
 
 pub const FUNCT6_SLLI: u32 = 0b000000;
 pub const FUNCT6_SRLI: u32 = 0b000000;
