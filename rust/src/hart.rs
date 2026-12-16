@@ -378,39 +378,67 @@ impl Hart {
                 FUNCT3_LB => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 1, Access::Load)?,
+                        self.load(
+                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                            1,
+                            Access::Load,
+                        )?,
                         8,
                     ) as u64,
                 ),
                 FUNCT3_LH => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 2, Access::Load)?,
+                        self.load(
+                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                            2,
+                            Access::Load,
+                        )?,
                         16,
                     ) as u64,
                 ),
                 FUNCT3_LW => self.regs.set(
                     instr.rd(),
                     sext(
-                        self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 4, Access::Load)?,
+                        self.load(
+                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                            4,
+                            Access::Load,
+                        )?,
                         32,
                     ) as u64,
                 ),
                 FUNCT3_LD => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 8, Access::Load)?,
+                    self.load(
+                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                        8,
+                        Access::Load,
+                    )?,
                 ),
                 FUNCT3_LBU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 1, Access::Load)?,
+                    self.load(
+                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                        1,
+                        Access::Load,
+                    )?,
                 ),
                 FUNCT3_LHU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 2, Access::Load)?,
+                    self.load(
+                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                        2,
+                        Access::Load,
+                    )?,
                 ),
                 FUNCT3_LWU => self.regs.set(
                     instr.rd(),
-                    self.load((rs1 as i64).wrapping_add(instr.imm_i()) as u64, 4, Access::Load)?,
+                    self.load(
+                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
+                        4,
+                        Access::Load,
+                    )?,
                 ),
                 _ => return illegal_instr,
             },
@@ -611,6 +639,50 @@ impl Hart {
                 },
                 _ => return illegal_instr,
             },
+            OPCODE_AMO => {
+                if instr.funct5() != FUNCT5_LR {
+                    if (instr.funct3() == FUNCT3_AMO_32 && (rs1 % 4) != 0)
+                        || (instr.funct3() == FUNCT3_AMO_64 && (rs1 % 8) != 0)
+                    {
+                        return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                    }
+                }
+                match instr.funct5() {
+                    FUNCT5_LR => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        if rs1
+                            % match instr.funct3() {
+                                FUNCT3_AMO_32 => 4,
+                                FUNCT3_AMO_64 => 8,
+                                _ => return illegal_instr,
+                            }
+                            != 0
+                        {
+                            return Err(Trap::exception(Exception::LoadMisalign, rs1));
+                        }
+                        self.reserve_size = match instr.funct3() {
+                            FUNCT3_AMO_32 => 4,
+                            FUNCT3_AMO_64 => 8,
+                            _ => return illegal_instr,
+                        };
+                        self.reserve_addr = rs1;
+                        self.reserve_valid = true;
+                        self.regs.set(
+                            instr.rd(),
+                            match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    sext32(self.load(rs1, self.reserve_size, Access::Load)?)
+                                }
+                                FUNCT3_AMO_64 => self.load(rs1, self.reserve_size, Access::Load)?,
+                                _ => return illegal_instr,
+                            },
+                        );
+                    }
+                    _ => return illegal_instr,
+                }
+            }
             OPCODE_SYSTEM => match instr.funct3() {
                 0 => match instr.funct12() {
                     FUNCT12_EBREAK => return Err(Trap::exception(Exception::Breakpoint, self.pc)),
@@ -940,7 +1012,10 @@ mod tests {
     fn muldiv_w_edge_cases() {
         // DIVW overflow returns sign-extended i32::MIN regardless of upper 32 bits.
         let min_i32_sext = (i32::MIN as i64) as u64;
-        assert_eq!(exec_r_op32(FUNCT3_DIV, min_i32_sext, u64::MAX), min_i32_sext);
+        assert_eq!(
+            exec_r_op32(FUNCT3_DIV, min_i32_sext, u64::MAX),
+            min_i32_sext
+        );
         assert_eq!(
             exec_r_op32(FUNCT3_DIV, 0x1234_0000_8000_0000, 0x5678_0000_ffff_ffff),
             min_i32_sext
@@ -1011,7 +1086,9 @@ mod tests {
             .write(0x8000_0ffc, 4, 0x1122_3344, Access::Store)
             .unwrap();
 
-        let err = hart.store(0x8000_0ffc, 8, 0xaabb_ccdd_eeff_0011).unwrap_err();
+        let err = hart
+            .store(0x8000_0ffc, 8, 0xaabb_ccdd_eeff_0011)
+            .unwrap_err();
         assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x8000_1000));
         // First page must remain untouched.
         assert_eq!(

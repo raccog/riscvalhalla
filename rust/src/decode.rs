@@ -71,6 +71,12 @@ pub const FUNCT3_DIVU: u32 = 0b101;
 pub const FUNCT3_REM: u32 = 0b110;
 pub const FUNCT3_REMU: u32 = 0b111;
 
+pub const FUNCT3_AMO_32: u32 = 0b010;
+pub const FUNCT3_AMO_64: u32 = 0b011;
+
+pub const FUNCT5_LR: u32 = 0b00010;
+pub const FUNCT5_SC: u32 = 0b00011;
+
 pub const FUNCT6_SLLI: u32 = 0b000000;
 pub const FUNCT6_SRLI: u32 = 0b000000;
 pub const FUNCT6_SRAI: u32 = 0b010000;
