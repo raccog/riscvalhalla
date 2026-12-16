@@ -677,11 +677,17 @@ impl Hart {
                         self.reserve_valid = true;
                     }
                     FUNCT5_SC => {
-                        if self.reserve_valid
-                            && self.reserve_size == amo_size()?
-                            && (self.reserve_addr & !7) == (rs1 & !7)
+                        let reserve_valid = self.reserve_valid;
+                        let reserve_addr = self.reserve_addr;
+                        let reserve_size = self.reserve_size;
+                        self.reserve_valid = false;
+                        self.reserve_addr = 0;
+                        self.reserve_size = 0;
+                        if reserve_valid
+                            && reserve_size == amo_size()?
+                            && (reserve_addr & !7) == (rs1 & !7)
                         {
-                            if self.reserve_addr % self.reserve_size != 0 {
+                            if reserve_addr % reserve_size != 0 {
                                 return Err(Trap::exception(Exception::StoreMisalign, rs1));
                             }
                             self.store(rs1, amo_size()?, rs2)?;
@@ -689,9 +695,6 @@ impl Hart {
                         } else {
                             self.regs.set(instr.rd(), 1);
                         }
-                        self.reserve_valid = false;
-                        self.reserve_addr = 0;
-                        self.reserve_size = 0;
                     }
                     FUNCT5_AMO_ADD => {
                         match instr.funct3() {
