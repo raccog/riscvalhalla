@@ -640,6 +640,13 @@ impl Hart {
                 _ => return illegal_instr,
             },
             OPCODE_AMO => {
+                let amo_size = || {
+                    Ok(match instr.funct3() {
+                        FUNCT3_AMO_32 => 4,
+                        FUNCT3_AMO_64 => 8,
+                        _ => return illegal_instr,
+                    })
+                };
                 if instr.funct5() != FUNCT5_LR {
                     if (instr.funct3() == FUNCT3_AMO_32 && (rs1 % 4) != 0)
                         || (instr.funct3() == FUNCT3_AMO_64 && (rs1 % 8) != 0)
@@ -652,23 +659,9 @@ impl Hart {
                         if instr.rs2() != 0 {
                             return illegal_instr;
                         }
-                        if rs1
-                            % match instr.funct3() {
-                                FUNCT3_AMO_32 => 4,
-                                FUNCT3_AMO_64 => 8,
-                                _ => return illegal_instr,
-                            }
-                            != 0
-                        {
+                        if rs1 % amo_size()? != 0 {
                             return Err(Trap::exception(Exception::LoadMisalign, rs1));
                         }
-                        self.reserve_size = match instr.funct3() {
-                            FUNCT3_AMO_32 => 4,
-                            FUNCT3_AMO_64 => 8,
-                            _ => return illegal_instr,
-                        };
-                        self.reserve_addr = rs1;
-                        self.reserve_valid = true;
                         self.regs.set(
                             instr.rd(),
                             match instr.funct3() {
@@ -679,6 +672,26 @@ impl Hart {
                                 _ => return illegal_instr,
                             },
                         );
+                        self.reserve_size = amo_size()?;
+                        self.reserve_addr = rs1;
+                        self.reserve_valid = true;
+                    }
+                    FUNCT5_SC => {
+                        if self.reserve_valid
+                            && self.reserve_size == amo_size()?
+                            && (self.reserve_addr & !7) == (rs1 & !7)
+                        {
+                            if self.reserve_addr % self.reserve_size != 0 {
+                                return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                            }
+                            self.store(rs1, amo_size()?, rs2)?;
+                            self.regs.set(instr.rd(), 0);
+                        } else {
+                            self.regs.set(instr.rd(), 1);
+                        }
+                        self.reserve_valid = false;
+                        self.reserve_addr = 0;
+                        self.reserve_size = 0;
                     }
                     _ => return illegal_instr,
                 }
