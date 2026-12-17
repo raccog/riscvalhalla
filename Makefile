@@ -1,33 +1,19 @@
-LIB_SRC  := src/elf.cpp src/rv64gc.cpp
-TEST_SRC := tests/failures.cpp tests/simulate.cpp
-LIB_OBJS  := $(LIB_SRC:%.cpp=obj_dir/%.o)
-TEST_OBJS := $(TEST_SRC:%.cpp=obj_dir/%.o)
-
 RISCV_PREFIX ?= riscv64-elf-
+SIM_BIN      := target/debug/simulate
 
-CXXFLAGS += -MMD -MP -Wall -Wextra -std=c++20 -Isrc -g
+.PHONY: all tests clean lint sim sail saildiff riscv-tests riscv-arch-test
 
-obj_dir/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+all:
+	cargo build
 
-obj_dir/tests/%.o: tests/%.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-
-.PHONY: all check tests clean lint sim sail saildiff
-all: obj_dir/failures
--include $(LIB_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
-
-# going to add RTL testbenches here
-tests: obj_dir/failures obj_dir/simulate riscv-tests riscv-arch-test
-	./obj_dir/failures
-	./obj_dir/simulate
+tests: riscv-tests riscv-arch-test
+	cargo test
 
 # Options go through SIM_ARGS, since make claims anything starting with a dash
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
-sim: obj_dir/simulate riscv-tests riscv-arch-test
-	./obj_dir/simulate $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+sim: riscv-tests riscv-arch-test
+	@cargo build --quiet --bin simulate
+	./$(SIM_BIN) $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add
@@ -41,7 +27,7 @@ sim: obj_dir/simulate riscv-tests riscv-arch-test
 sail_target = $(if $(findstring /elfs/,$(1)),$(subst .elf,.sig.elf,$(subst /elfs/,/build/,$(1))),$(1))
 
 # TRACE=True prints one line per retired instruction, same idea as
-# ./obj_dir/simulate --trace: make sail TRACE=True riscv-tests/isa/rv64ui-p-add
+# cargo run --bin simulate -- --trace: make sail TRACE=True riscv-tests/isa/rv64ui-p-add
 ifeq ($(TRACE),True)
 SAIL_TRACE_ARGS := --trace-instr
 endif
@@ -52,22 +38,23 @@ sail: riscv-tests riscv-arch-test
 # Diffs our PC stream against sail's on the same ELF and names the step where
 # they part company, for a failure whose own diagnostics do not localize it:
 #
-#   make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/Zca/Zca-c.andi-00.elf
+#   make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 #
 # Only the PCs are compared. Our --trace prints the whole fetched word for a
 # 16-bit instruction where sail prints just the halfword, so diffing the
 # encoding column would report every compressed instruction as a difference.
-# Both traces and the diff are left in obj_dir/saildiff for a closer look.
+# Both traces and the diff are left in target/saildiff for a closer look.
 # The trace window is cut from ours.trace, one line further down than the
 # line the diff names, since that file carries a header row and ours.pc does
 # not -- so the divergence lands third of the five lines printed.
 #
 # Both simulators are expected to exit non-zero here -- a test worth diffing is
 # a test that fails -- so neither status gates the diff.
-saildiff: obj_dir/simulate riscv-tests riscv-arch-test
-	@mkdir -p obj_dir/saildiff
-	@elf=$(call sail_target,$(filter-out $@,$(MAKECMDGOALS))); out=obj_dir/saildiff; \
-	  ./obj_dir/simulate --trace $(SIM_ARGS) $$elf > $$out/ours.trace 2>&1 || true; \
+saildiff: riscv-tests riscv-arch-test
+	@cargo build --quiet --bin simulate
+	@mkdir -p target/saildiff
+	@elf=$(call sail_target,$(filter-out $@,$(MAKECMDGOALS))); out=target/saildiff; \
+	  ./$(SIM_BIN) --trace $(SIM_ARGS) $$elf > $$out/ours.trace 2>&1 || true; \
 	  awk 'NR > 1 && length($$2) == 16 && $$2 ~ /^[0-9a-f]+$$/ { print $$2 }' \
 	      $$out/ours.trace > $$out/ours.pc; \
 	  sail_riscv_sim --config $(CURDIR)/config/riscvalhalla-rv64im/sail.json \
@@ -85,17 +72,12 @@ saildiff: obj_dir/simulate riscv-tests riscv-arch-test
 	    sed -n "$$((n - 2)),$$((n + 2))p" $$out/ours.trace; \
 	  fi
 
-obj_dir/%: $(LIB_OBJS) obj_dir/tests/%.o
-	@mkdir -p obj_dir
-	clang++ $(CXXFLAGS) $^ -o $@
-
 clean:
-	rm -rf obj_dir
+	cargo clean
 
 lint:
-	@echo "No RTL yet - nothing to lint."
+	cargo clippy --all-targets
 
-.PHONY: riscv-tests
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
 
@@ -111,15 +93,10 @@ riscv-tests:
 # to survive the config's own filter: its tests name the extensions they need,
 # and riscvalhalla-rv64gc.yaml has to claim them. The privileged groups also
 # need include_priv_tests in test_config.yaml, without which they are dropped
-# whole -- which is what made Svinval a no-op here until now.
+# whole.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
 ARCH_TEST_EXTENSIONS := I,M,Zicsr,Zmmul,Zicntr,Zifencei,Sv,Svbare,Svade,ExceptionsSv,Ssccptr,Sstvala,Sstvecd,Ssu64xl
 
-.PHONY: riscv-arch-test
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
-
-RVCC      := riscv64-elf-gcc
-RVOBJCOPY := riscv64-elf-objcopy
-RVFLAGS   := -march=rv64gc -mabi=lp64d

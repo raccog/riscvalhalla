@@ -56,7 +56,7 @@ fn console_summary(uart_out: &str) -> &str {
 
 fn run_arch_test(rel_path: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../riscv-arch-test/work/riscvalhalla-rv64gc/elfs")
+        .join("riscv-arch-test/work/riscvalhalla-rv64gc/elfs")
         .join(rel_path);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     let tohost_addr = elf

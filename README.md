@@ -1,7 +1,10 @@
 # riscvalhalla
 
+An RV64 interpreting RISC-V simulator written in Rust.
+
 ## Prerequisites
 
+    rustc / cargo             # Rust 2024 edition
     riscv64-elf-gcc riscv64-elf-binutils verilator yosys
 
 riscv-arch-test generates its tests rather than shipping them, so building that
@@ -14,27 +17,41 @@ suite needs a little more:
 
 ## Setup
 
-Initialize riscv-tests and riscv-arch-test.
+Initialize `riscv-tests` and `riscv-arch-test`:
 
     git submodule update --init --recursive
 
-## Building
+## Building & Testing
 
-    make tests     # build and run the ELF loader test
+Build the ISA test suites and run all unit and ISA tests:
 
-## Testing
+    make tests
 
-`make tests` runs both ISA suites through the simulator:
+Once the test ELFs are built (`make riscv-tests` and `make riscv-arch-test`),
+you can run tests directly with Cargo:
 
-  - **riscv-tests** — the Berkeley suite, taken as it comes.
-  - **riscv-arch-test** — RV64I and M only, generated against
-    `config/riscvalhalla-rv64im`, which describes the hart to the generator.
-    The tests probe for exactly what that config claims, so keep it in step
-    with what `src/rv64gc.cpp` really executes: claiming an extension the hart
-    does not have fails every test in the preamble, and dropping one that it
-    does have leaves it untested.
+    cargo test                                     # unit tests + both ISA suites
+    cargo test --test riscv_tests -- rv64ui_p      # filter by suite or test name
+    cargo test --test arch_tests                   # riscv-arch-test suite only
 
-Options go through `SIM_ARGS`, since make claims anything starting with a dash
-for itself:
+`build.rs` discovers the built ELFs and generates one `#[test]` per binary for
+both suites:
 
+  - **riscv-tests** — the Berkeley suite (`tests/riscv_tests.rs`).
+  - **riscv-arch-test** — generated against `config/riscvalhalla-rv64im`
+    (`tests/arch_tests.rs`). The tests probe for exactly what that config
+    claims, so keep it in step with what `src/hart.rs` and `src/csr.rs`
+    execute: claiming an extension the hart does not have fails every test in
+    the preamble, and dropping one that it does have leaves it untested.
+
+## Running Single ELFs & Debugging
+
+Run a single ELF directly (with optional instruction tracing):
+
+    cargo run --bin simulate -- --trace riscv-tests/isa/rv64ui-p-add
     make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
+
+Compare against the Sail reference model:
+
+    make sail riscv-tests/isa/rv64ui-p-add
+    make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf

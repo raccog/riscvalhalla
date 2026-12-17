@@ -1,4 +1,4 @@
-obj_dir/
+/target/
 obj_lockstep/
 obj_bootload/
 .vscode/

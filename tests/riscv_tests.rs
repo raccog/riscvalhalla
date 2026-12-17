@@ -23,7 +23,7 @@ fn add_dram(hart: &mut Hart) {
 
 fn run_riscv_test(name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../riscv-tests/isa")
+        .join("riscv-tests/isa")
         .join(name);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     let tohost_addr = elf

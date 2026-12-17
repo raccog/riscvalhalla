@@ -132,7 +132,7 @@ fn discover_arch_tests(arch_dir: &Path) -> BTreeMap<String, BTreeMap<String, Vec
 }
 
 fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
-    let isa_dir = manifest_dir.join("../riscv-tests/isa");
+    let isa_dir = manifest_dir.join("riscv-tests/isa");
     println!("cargo::rerun-if-changed={}", isa_dir.display());
 
     let suites = discover_tests(&isa_dir);
@@ -162,7 +162,7 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
 }
 
 fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
-    let arch_dir = manifest_dir.join("../riscv-arch-test/work/riscvalhalla-rv64gc/elfs");
+    let arch_dir = manifest_dir.join("riscv-arch-test/work/riscvalhalla-rv64gc/elfs");
     println!("cargo::rerun-if-changed={}", arch_dir.display());
 
     let suites = discover_arch_tests(&arch_dir);

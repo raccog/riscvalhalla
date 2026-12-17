@@ -96,7 +96,7 @@ impl Memory {
     }
 
     pub fn insert_region(&mut self, region: MemRegion) {
-        // Match std::map::insert semantics: do not overwrite an existing base.
+        // Preserve any already-mapped region at the same base address.
         self.regions.entry(region.base).or_insert(region);
     }
 

@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn loads_rv64ui_add_if_built() {
-        let path = Path::new("../riscv-tests/isa/rv64ui-p-add");
+        let path = Path::new("riscv-tests/isa/rv64ui-p-add");
         if path.exists() {
             let elf = Elf::load(path).expect("should parse rv64ui-p-add");
             assert_eq!(elf.header.kind, ET_EXEC);

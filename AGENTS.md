@@ -1,47 +1,50 @@
 # AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with
-code in this repository. It is the single source of truth for agent
-instructions; `CLAUDE.md` only points here, so put changes in this file.
+This file provides guidance to AI coding agents when working with code in this
+repository. It is the single source of truth for agent instructions;
+`CLAUDE.md` only points here, so put changes in this file.
 
 ## Commands
 
 ```
-make tests                 # build everything and run both ISA suites
+make tests                 # build ISA suites and run cargo test
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
-make clean                 # rm -rf obj_dir
-make lint                  # no RTL yet, prints a placeholder
+make clean                 # cargo clean
+make lint                  # cargo clippy --all-targets
 ```
 
-Run one test, or pass options — make claims anything starting with a dash, so
-options go through `SIM_ARGS`:
+Once the ISA test ELFs are built, invoke Cargo directly to run subsets:
 
 ```
+cargo test                                         # unit tests + both ISA suites
+cargo test --lib                                   # unit tests only
+cargo test --test riscv_tests -- rv64ui_p::add     # one riscv-tests case
+cargo test --test arch_tests -- rv64i::I           # one arch-test group
+```
+
+Run a single ELF with the CLI simulator — via Cargo or `make sim` (make claims
+anything starting with a dash, so options go through `SIM_ARGS`):
+
+```
+cargo run --bin simulate -- --trace riscv-tests/isa/rv64ui-p-add
+cargo run --bin simulate -- --max-steps N <elf>
 make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
-./obj_dir/simulate -v                              # a line per test, not just failures
-./obj_dir/simulate --trace <elf>                   # one line per retired instruction
-./obj_dir/simulate --max-steps N <elf>             # widen the timeout budget
 ```
-
-`--trace` disassembly comes from the objdump listing the suites leave beside
-each ELF (`.dump` for riscv-tests, `.objdump` for arch-test); without one the
-column is dropped.
 
 When a failing test does not say enough to localize itself, diff our PC stream
 against sail's on the same ELF:
 
 ```
-make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/Zca/Zca-c.andi-00.elf
+make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 ```
 
 It prints the first place the two part company and the surrounding lines of our
-own trace, and leaves both traces in `obj_dir/saildiff`. Two caveats: it
+own trace, and leaves both traces in `target/saildiff`. Two caveats: it
 compares PCs only, because `--trace` prints the whole fetched word for a 16-bit
 instruction where sail prints the halfword; and a divergence is not by itself a
 bug, since sail runs from `sail.json`, a separate description of the hart that
-can legitimately disagree with the DUT yaml (it sets `pmp.count` to 0, so the
-riscv-tests reset vector diverges there on tests that pass).
+can legitimately disagree with the DUT yaml.
 
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
 `config/riscvalhalla-rv64im/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
@@ -54,86 +57,84 @@ Submodules must be initialized first: `git submodule update --init --recursive`.
 
 ## Architecture
 
-An RV64 interpreting simulator in C++20. RTL is intended but not yet present.
+An RV64 interpreting simulator in Rust (2024 edition, zero external crate
+dependencies). RTL is intended but not yet present.
 
-- `src/rv64gc.{h,cpp}` — the whole hart. `Hart::step()` is the single entry
-  point: it takes a pending interrupt if there is one, otherwise calls
-  `execute()` (which decodes and runs one instruction, returning the next PC)
-  inside a try/catch that turns a thrown `Exception` into a trap. Faults are
-  C++ exceptions all the way down — a memory access throws an access fault,
-  `Csrs::read/write` throw illegal-instruction on privilege/implemented checks
-  — so an instruction that faults never reaches its writeback.
+- `src/hart.rs` — the hart (`Hart`). `Hart::step()` is the single entry point:
+  it takes a pending interrupt if there is one, otherwise calls `execute()`
+  (which decodes and runs one instruction, returning `Result<u64, Trap>` with
+  the next PC) and turns any `Err(trap)` into `trap_entry(trap)`. Faults
+  propagate via `?` all the way down — a memory access returns `Err(Trap)`,
+  `Csrs::read`/`write` return `Err(Trap)` on privilege or implemented checks —
+  so an instruction that faults never reaches its writeback.
 - Every memory access an instruction makes goes through `Hart::load`,
-  `Hart::store` or `Hart::fetchInstr`; nothing in `execute()` touches
-  `memory` directly, which is what leaves a single place for address
-  translation to sit. Each carries an `Access` (Fetch/Load/Store) down to
-  `Memory` so a miss names the right cause, and the AMOs read with
-  `Access::Store`, since an AMO reports a store/AMO fault for both halves of
-  its read-modify-write. `Hart::translate` does the Sv39 walk: it is the
+  `Hart::store`, or `Hart::fetch_instr`; nothing in `execute()` touches
+  `memory` directly, leaving a single place for address translation and
+  cross-page splitting to sit. Each carries an `Access` (`Fetch`/`Load`/`Store`)
+  down to `Memory` so a miss names the right cause, and the AMOs read with
+  `Access::Store` since an AMO reports a store/AMO fault for both halves of its
+  read-modify-write. `Hart::translate` performs the Sv39 walk: it is the
   identity in M-mode and whenever `satp.MODE` is Bare, and otherwise walks
-  three levels, faulting on a reserved PTE rather than treating a Svnapot N
-  or Svpbmt PBMT bit as a hint it may ignore. A fault reading a PTE keeps the
-  cause the walk raised but reports the original virtual address, not the PTE
-  address.
-- `execute()` is one large nested switch on opcode → funct3 → funct7/funct5.
-  Every encoding field is a named `constexpr` in `rv64gc.h`; add new ones there
-  rather than writing bare bit patterns.
-- `Csrs` is a flat `u64 regs[4096]` plus a table of `CsrEntry` describing each
-  implemented CSR: reset value, write mask, read mask, an optional `alias`
-  so a shadow CSR (`sstatus`→`mstatus`, `cycle`→`mcycle`) reads and writes the
-  machine register through a narrower mask instead of holding its own copy,
-  and an optional `legalize` for a WARL field no mask can express. A legalizer
-  sees the raw written value and the register it would replace, so returning
-  that register drops the write whole — which is how `satp` rejects a MODE it
-  does not implement instead of coercing it to one it does.
-  Implementing a CSR means adding an `implement({...})` line in `Csrs::Csrs()`.
-- `Registers::operator[]` returns a throwaway slot for x0, so writes to it can
-  be unconditional at the call site.
-- `Memory` is a `std::map` of `MemRegion`s, populated from the ELF's PT_LOAD
-  segments. Anything outside a mapped region is an access fault, of whichever
-  kind the `Access` it was handed names.
-- `src/elf.{h,cpp}` — a self-contained ELF64 reader (no libelf), enough to get
-  segments, sections, and the entry point.
-- `tests/simulate.cpp` — the testbench that runs both suites. It detects an
-  arch test by the `.text.rvmodel` section, and for those adds the platform the
-  generated tests assume (RAM backing the linker-script holes, a stub 16550
-  UART at `0x10000000`, a CLINT at `0x02000000`) and collects the UART bytes
-  off the retiring store stream to recover the test's own failure text. Both
-  suites report through the HTIF `tohost` word.
+  three levels, faulting on reserved PTE bits (`PTE_RESERVED_MASK`) rather than
+  ignoring Svnapot/Svpbmt bits. A fault reading a PTE keeps the cause the walk
+  raised while reporting the original virtual address, not the PTE address.
+- `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
+  (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
+  constants. Add new encoding constants here rather than writing bare bit
+  patterns in `execute()`.
+- `src/csr.rs` — `Csrs` holds a flat `[u64; 4096]` plus a `BTreeMap<u16, CsrEntry>`
+  describing each implemented CSR: reset value, write mask, read mask, optional
+  `alias` (so shadow CSRs like `sstatus`→`mstatus` and `cycle`→`mcycle` share
+  storage), optional `shift` for sub-register aliases, and optional `legalize`
+  hook for WARL fields no mask can express. A legalizer receives `(old, raw_written)`,
+  so returning `old` drops an illegal write whole (used by `satp` to reject
+  unimplemented modes). Implementing a CSR means adding a `csrs.implement(...)`
+  line in `Csrs::new()`.
+- `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
+  hardwired to zero) and `FloatRegisters`.
+- `src/memory.rs` — `Memory` is a `BTreeMap<u64, MemRegion>` populated from an
+  ELF's `PT_LOAD` segments. Any access outside a mapped region returns an access
+  fault matching the `Access` it was given.
+- `src/trap.rs` — `Exception`, `Interrupt`, and `Trap` types plus display
+  formatting for trace output.
+- `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
+  headers, segments, sections, and entry point.
+- `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
+  for both suites. Detects an arch test by the `.text.rvmodel` section, sets up
+  the arch-test platform (backing linker-script holes between `PT_LOAD`
+  segments, stub 16550 UART at `0x1000_0000`, CLINT at `0x0200_0000`), collects
+  UART bytes off retiring stores, and checks the HTIF `.tohost` word.
+- `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
+  `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
+  generates one `#[test]` function per ELF so Cargo runs and filters every test
+  case individually.
 
 ## Keeping the arch-test config in step
 
 `riscv-arch-test` generates its tests against the DUT description in
 `config/riscvalhalla-rv64im/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
-dropping one it has leaves it untested. So when `src/rv64gc.cpp` gains or loses
-an extension, update all three in the same change:
+dropping one it has leaves it untested. When `src/hart.rs` / `src/csr.rs` gains
+or loses an extension that you want covered by `riscv-arch-test`, update both
+in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
-   `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml`
+   `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml` (and `sail.json` /
+   `MISA_VAL` in `src/csr.rs` when applicable)
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
-3. `ARCH_UNPRIV_GROUPS` / `ARCH_PRIV_GROUPS` in `tests/simulate.cpp` — these
-   name arch-test *directories*, not extensions, which is why `Sv` and
-   `ExceptionsSv` sit beside names like `Zba`
 
-Currently implemented: RV64I, M/Zmmul, A (Zalrsc + Zaamo), B (Zba + Zbb +
-Zbs), Zicsr, Zicntr, Zifencei, Zicond, Zimop, and M/S/U mode with Sv39,
-Svbare, Svade and Svinval. `misa` is read-only and reads back `A B I M S U`
-plus MXL=64; `misa.C` is off, so IALIGN is 32 and misaligned jump targets
-trap.
+`build.rs` automatically discovers every generated `.elf` under
+`riscv-arch-test/work/riscvalhalla-rv64gc/elfs/{rv64i,priv}/`, so
+`tests/arch_tests.rs` needs no manual group list.
 
-Two things the CSR file claims that the datapath does not, so do not read them
-as extension support:
-
-- `fflags`/`frm`/`fcsr` and a `FloatRegisters` file exist, and `mstatus.FS` is
-  writable, but no F or D instruction decodes — `OPCODE_LOAD_FP`,
-  `OPCODE_STORE_FP`, `OPCODE_OP_FP`, `OPCODE_MADD` and `OPCODE_MSUB` are
-  declared in `rv64gc.h` and handled nowhere in `execute()`.
-- Many S-mode and M-mode CSRs are implemented as plain storage with wide
-  masks (`stimecmp`, `scountovf`, the `*stateen` pairs, the `*iselect`/`*ireg`
-  windows). Holding the register is not implementing Sstc, Sscofpmf or
-  Ssstateen: the gating bits those need are masked off in `menvcfg` (no STCE,
-  PBMTE or ADUE) and in `mie` (no LCOFI).
+Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
+(Zalrsc + Zaamo), Zba, partial Zbb (`clz`/`clzw`, `ctz`/`ctzw`, `cpop`/`cpopw`,
+`zext.h`, `rol`/`rolw`, `ror`/`rorw`, `rori`/`roriw`, `rev8`), Zicsr, Zicntr,
+Zifencei, and M/S/U mode with Sv39, Svbare, and Svade. `misa` is read-only and
+currently advertises `I M S U` plus `MXL=64` (matching the arch-test config);
+`misa.C` is off, so IALIGN is 32 and misaligned fetch/branch/jump targets trap.
+`FloatRegisters` and the `OPCODE_LOAD_FP`/`OPCODE_STORE_FP` constants exist,
+but no F/D instructions or FP CSRs are implemented yet.
 
 ## Style
 
