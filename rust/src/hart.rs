@@ -488,7 +488,17 @@ impl Hart {
                     FUNCT6_SRAI => self
                         .regs
                         .set(instr.rd(), (rs1 as i64 >> instr.shamt()) as u64),
-                    _ => return illegal_instr,
+                    FUNCT6_RORI => self.regs.set(instr.rd(), rs1.rotate_right(instr.shamt())),
+                    _ => match instr.funct7() {
+                        FUNCT7_REV8 => self.regs.set(instr.rd(), {
+                            let mut result = 0;
+                            for i in 0..8 {
+                                result |= ((rs1 >> (i * 8)) & 0xff) << ((7 - i) * 8);
+                            }
+                            result
+                        }),
+                        _ => return illegal_instr,
+                    }
                 },
                 _ => return illegal_instr,
             },
@@ -528,6 +538,10 @@ impl Hart {
                     FUNCT7_SRAI => self
                         .regs
                         .set(instr.rd(), (rs1 as i32 >> instr.shamt()) as u64),
+                    FUNCT7_ROTATE => self.regs.set(
+                        instr.rd(),
+                        sext32((rs1 as u32).rotate_right(instr.shamt()) as u64),
+                    ),
                     _ => return illegal_instr,
                 },
                 _ => return illegal_instr,
@@ -608,14 +622,12 @@ impl Hart {
                     _ => return illegal_instr,
                 },
                 FUNCT7_ROTATE => match instr.funct3() {
-                    FUNCT3_ROL => self.regs.set(
-                        instr.rd(),
-                        rs1.rotate_left((rs2 & 0x3f) as u32),
-                    ),
-                    FUNCT3_ROR => self.regs.set(
-                        instr.rd(),
-                        rs1.rotate_right((rs2 & 0x3f) as u32),
-                    ),
+                    FUNCT3_ROL => self
+                        .regs
+                        .set(instr.rd(), rs1.rotate_left((rs2 & 0x3f) as u32)),
+                    FUNCT3_ROR => self
+                        .regs
+                        .set(instr.rd(), rs1.rotate_right((rs2 & 0x3f) as u32)),
                     _ => return illegal_instr,
                 },
                 _ => return illegal_instr,

@@ -29,15 +29,19 @@ pub const FUNCT3_SW: u32 = 0b010;
 pub const FUNCT3_SD: u32 = 0b011;
 
 pub const FUNCT3_ADD: u32 = 0b000;
-pub const FUNCT3_SUB: u32 = 0b000;
 pub const FUNCT3_SLL: u32 = 0b001;
 pub const FUNCT3_SLT: u32 = 0b010;
 pub const FUNCT3_SLTU: u32 = 0b011;
 pub const FUNCT3_XOR: u32 = 0b100;
 pub const FUNCT3_SRL: u32 = 0b101;
-pub const FUNCT3_SRA: u32 = 0b101;
 pub const FUNCT3_OR: u32 = 0b110;
 pub const FUNCT3_AND: u32 = 0b111;
+
+pub const FUNCT3_SUB: u32 = 0b000;
+pub const FUNCT3_SRA: u32 = 0b101;
+pub const FUNCT3_ANDN: u32 = 0b111;
+pub const FUNCT3_ORN: u32 = 0b110;
+pub const FUNCT3_XNOR: u32 = 0b100;
 
 pub const FUNCT3_ADDI: u32 = 0b000;
 pub const FUNCT3_SLLI: u32 = 0b001;
@@ -84,6 +88,11 @@ pub const FUNCT3_SH3ADD: u32 = 0b110;
 pub const FUNCT3_ROL: u32 = 0b001;
 pub const FUNCT3_ROR: u32 = 0b101;
 
+pub const FUNCT3_MAX: u32 = 0b110;
+pub const FUNCT3_MAXU: u32 = 0b111;
+pub const FUNCT3_MIN: u32 = 0b100;
+pub const FUNCT3_MINU: u32 = 0b101;
+
 pub const FUNCT5_LR: u32 = 0b0_0010;
 pub const FUNCT5_SC: u32 = 0b0_0011;
 pub const FUNCT5_AMO_SWAP: u32 = 0b0_0001;
@@ -99,9 +108,12 @@ pub const FUNCT5_AMO_MAXU: u32 = 0b1_1100;
 pub const FUNCT5_CLZ: u32 = 0b0_0000;
 pub const FUNCT5_CPOP: u32 = 0b0_0010;
 pub const FUNCT5_CTZ: u32 = 0b0_0001;
+pub const FUNCT5_SEXTB: u32 = 0b0_0100;
+pub const FUNCT5_SEXTH: u32 = 0b0_0101;
 
 pub const FUNCT6_SRLI: u32 = 0b00_0000;
 pub const FUNCT6_SRAI: u32 = 0b01_0000;
+pub const FUNCT6_RORI: u32 = 0b01_1000;
 
 pub const FUNCT6_SLLI: u32 = 0b00_0000;
 pub const FUNCT6_SLLIUW: u32 = 0b00_0010;
@@ -110,6 +122,8 @@ pub const FUNCT7_CLZ: u32 = 0b011_0000;
 
 pub const FUNCT7_SRLI: u32 = 0b000_0000;
 pub const FUNCT7_SRAI: u32 = 0b010_0000;
+pub const FUNCT7_REV8: u32 = 0b011_0101;
+pub const FUNCT7_ORCB: u32 = 0b001_0100;
 
 pub const FUNCT7_OP: u32 = 0b000_0000;
 pub const FUNCT7_MULDIV: u32 = 0b000_0001;
@@ -117,6 +131,7 @@ pub const FUNCT7_OP_ALT: u32 = 0b010_0000;
 pub const FUNCT7_ADDUW: u32 = 0b000_0100;
 pub const FUNCT7_SHADD: u32 = 0b001_0000;
 pub const FUNCT7_ROTATE: u32 = 0b011_0000;
+pub const FUNCT7_MINMAX: u32 = 0b000_0101;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 
