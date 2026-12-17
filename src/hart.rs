@@ -1080,13 +1080,23 @@ impl Hart {
                         return Ok(self.pc);
                     }
                     FUNCT12_WFI => {}
+                    FUNCT12_SFENCE_W_INVAL | FUNCT12_SFENCE_INVAL_IR => {
+                        // Supervisor-only ordering fences for Svinval; unlike sinval.vma
+                        // and sfence.vma, these do not trap on mstatus.TVM in S-mode.
+                        if instr.rs1() != 0
+                            || instr.rd() != 0
+                            || self.csrs.privilege < Privilege::Supervisor
+                        {
+                            return illegal_instr;
+                        }
+                    }
                     _ => match instr.funct7() {
-                        FUNCT7_SFENCE_VMA => {
-                            // Raises illegal instruction exception when TVM bit set in MSTATUS
-                            // and in supervisor mode.
-                            if self.csrs.privilege == Privilege::User
+                        FUNCT7_SFENCE_VMA | FUNCT7_SINVAL_VMA => {
+                            // Illegal in U-mode, or in S-mode when mstatus.TVM=1.
+                            if instr.rd() != 0
+                                || self.csrs.privilege < Privilege::Supervisor
                                 || (self.csrs.privilege == Privilege::Supervisor
-                                    && ((self.csrs.regs[MSTATUS as usize] >> 20) & 1 == 1))
+                                    && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TVM) != 0)
                             {
                                 return illegal_instr;
                             }
@@ -1484,5 +1494,97 @@ mod tests {
         let err = hart.execute().unwrap_err();
         assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x9000_0000));
         assert_eq!(hart.regs.get(3), 0xbad);
+    }
+
+    #[test]
+    fn svinval_privileges_tvm_and_encoding_checks() {
+        let exec_raw = |priv_mode: Privilege, tvm: bool, insn: u32| {
+            let mut hart = Hart::new();
+            hart.memory.add_region(0x8000_0000, 0x1000);
+            hart.memory
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.csrs.privilege = priv_mode;
+            if tvm {
+                hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TVM;
+            }
+            hart.execute()
+        };
+
+        let sfence_w_inval = (FUNCT12_SFENCE_W_INVAL << 20) | OPCODE_SYSTEM;
+        let sfence_inval_ir = (FUNCT12_SFENCE_INVAL_IR << 20) | OPCODE_SYSTEM;
+        let sinval_vma = encode_r(FUNCT7_SINVAL_VMA, 2, 1, 0, 0, OPCODE_SYSTEM);
+
+        // M-mode: all three succeed regardless of mstatus.TVM.
+        for tvm in [false, true] {
+            assert_eq!(
+                exec_raw(Privilege::Machine, tvm, sfence_w_inval),
+                Ok(0x8000_0004)
+            );
+            assert_eq!(
+                exec_raw(Privilege::Machine, tvm, sfence_inval_ir),
+                Ok(0x8000_0004)
+            );
+            assert_eq!(
+                exec_raw(Privilege::Machine, tvm, sinval_vma),
+                Ok(0x8000_0004)
+            );
+        }
+
+        // S-mode with TVM=0: all three succeed.
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, false, sfence_w_inval),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, false, sfence_inval_ir),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, false, sinval_vma),
+            Ok(0x8000_0004)
+        );
+
+        // S-mode with TVM=1: sinval.vma traps, while sfence.w.inval and sfence.inval.ir do not.
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, true, sfence_w_inval),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, true, sfence_inval_ir),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Supervisor, true, sinval_vma),
+            Err(Trap::exception(Exception::IllegalInstr, sinval_vma as u64))
+        );
+
+        // U-mode: all three trap regardless of TVM.
+        for insn in [sfence_w_inval, sfence_inval_ir, sinval_vma] {
+            assert_eq!(
+                exec_raw(Privilege::User, false, insn),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+        }
+
+        // Non-zero rd or rs1 fields where spec requires zero must trap.
+        let bad_sinval_rd = encode_r(FUNCT7_SINVAL_VMA, 0, 0, 0, 1, OPCODE_SYSTEM);
+        let bad_w_inval_rs1 = sfence_w_inval | (1 << 15);
+        let bad_w_inval_rd = sfence_w_inval | (1 << 7);
+        let bad_inval_ir_rs1 = sfence_inval_ir | (1 << 15);
+        let bad_inval_ir_rd = sfence_inval_ir | (1 << 7);
+        for insn in [
+            bad_sinval_rd,
+            bad_w_inval_rs1,
+            bad_w_inval_rd,
+            bad_inval_ir_rs1,
+            bad_inval_ir_rd,
+        ] {
+            assert_eq!(
+                exec_raw(Privilege::Machine, false, insn),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+        }
     }
 }

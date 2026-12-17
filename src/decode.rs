@@ -152,11 +152,14 @@ pub const FUNCT7_BINV: u32 = 0b011_0100;
 pub const FUNCT7_ZICOND: u32 = 0b000_0111;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
+pub const FUNCT7_SINVAL_VMA: u32 = 0b000_1011;
 
 pub const FUNCT12_ECALL: u32 = 0x000;
 pub const FUNCT12_EBREAK: u32 = 0x001;
 pub const FUNCT12_SRET: u32 = 0x102;
 pub const FUNCT12_WFI: u32 = 0x105;
+pub const FUNCT12_SFENCE_W_INVAL: u32 = 0x180;
+pub const FUNCT12_SFENCE_INVAL_IR: u32 = 0x181;
 pub const FUNCT12_MRET: u32 = 0x302;
 
 #[inline]
