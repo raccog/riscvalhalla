@@ -65,6 +65,7 @@ pub const FUNCT3_CSRRC: u32 = 0b011;
 pub const FUNCT3_CSRRWI: u32 = 0b101;
 pub const FUNCT3_CSRRSI: u32 = 0b110;
 pub const FUNCT3_CSRRCI: u32 = 0b111;
+pub const FUNCT3_ZIMOP: u32 = 0b100;
 
 pub const FUNCT3_MUL: u32 = 0b000;
 pub const FUNCT3_MULH: u32 = 0b001;

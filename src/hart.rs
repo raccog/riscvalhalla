@@ -466,7 +466,9 @@ impl Hart {
                         let shift = instr.shamt();
                         self.regs.set(instr.rd(), rs1 << shift);
                     }
-                    FUNCT6_BCLRI => self.regs.set(instr.rd(), rs1 & !(1 << (instr.shamt() & 63))),
+                    FUNCT6_BCLRI => self
+                        .regs
+                        .set(instr.rd(), rs1 & !(1 << (instr.shamt() & 63))),
                     FUNCT6_BSETI => self.regs.set(instr.rd(), rs1 | (1 << (instr.shamt() & 63))),
                     FUNCT6_BINVI => self.regs.set(instr.rd(), rs1 ^ (1 << (instr.shamt() & 63))),
                     _ => match instr.funct7() {
@@ -686,7 +688,7 @@ impl Hart {
                     FUNCT3_BCLR => self.regs.set(instr.rd(), rs1 & !(1 << (rs2 & 63))),
                     FUNCT3_BEXT => self.regs.set(instr.rd(), (rs1 >> (rs2 & 63)) & 1),
                     _ => return illegal_instr,
-                }
+                },
                 FUNCT7_BSET => {
                     if instr.funct3() != FUNCT3_BSET {
                         return illegal_instr;
@@ -700,10 +702,10 @@ impl Hart {
                     self.regs.set(instr.rd(), rs1 ^ (1 << (rs2 & 63)));
                 }
                 FUNCT7_ZICOND => match instr.funct3() {
-                    FUNCT3_CZERO_EQZ => self.regs.set(instr.rd(), if rs2 == 0 {0} else {rs1}),
-                    FUNCT3_CZERO_NEZ => self.regs.set(instr.rd(), if rs2 != 0 {0} else {rs1}),
-                    _ => return illegal_instr
-                }
+                    FUNCT3_CZERO_EQZ => self.regs.set(instr.rd(), if rs2 == 0 { 0 } else { rs1 }),
+                    FUNCT3_CZERO_NEZ => self.regs.set(instr.rd(), if rs2 != 0 { 0 } else { rs1 }),
+                    _ => return illegal_instr,
+                },
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {
@@ -875,8 +877,7 @@ impl Hart {
                             FUNCT5_AMO_ADD => {
                                 match instr.funct3() {
                                     FUNCT3_AMO_32 => {
-                                        let tmp =
-                                            sext32(self.load(rs1, size, Access::Store)?);
+                                        let tmp = sext32(self.load(rs1, size, Access::Store)?);
                                         self.store(
                                             rs1,
                                             size,
@@ -1018,11 +1019,7 @@ impl Hart {
                                 }
                                 FUNCT3_AMO_64 => {
                                     let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if tmp > rs2 { tmp } else { rs2 },
-                                    )?;
+                                    self.store(rs1, size, if tmp > rs2 { tmp } else { rs2 })?;
                                     self.regs.set(instr.rd(), tmp);
                                 }
                                 _ => return illegal_instr,
@@ -1043,11 +1040,7 @@ impl Hart {
                                 }
                                 FUNCT3_AMO_64 => {
                                     let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if tmp < rs2 { tmp } else { rs2 },
-                                    )?;
+                                    self.store(rs1, size, if tmp < rs2 { tmp } else { rs2 })?;
                                     self.regs.set(instr.rd(), tmp);
                                 }
                                 _ => return illegal_instr,
@@ -1163,6 +1156,9 @@ impl Hart {
                         self.regs.set(instr.rd(), old);
                     }
                 }
+                FUNCT3_ZIMOP => match instr.funct7() {
+                    _ => self.regs.set(instr.rd(), 0),
+                },
                 _ => return illegal_instr,
             },
             OPCODE_MISC_MEM => {}
