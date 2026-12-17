@@ -460,6 +460,10 @@ impl Hart {
                             FUNCT5_CLZ => self.regs.set(instr.rd(), rs1.leading_zeros() as u64),
                             FUNCT5_CPOP => self.regs.set(instr.rd(), rs1.count_ones() as u64),
                             FUNCT5_CTZ => self.regs.set(instr.rd(), rs1.trailing_zeros() as u64),
+                            FUNCT5_SEXTB => self.regs.set(instr.rd(), sext(rs1 & 0xff, 8) as u64),
+                            FUNCT5_SEXTH => {
+                                self.regs.set(instr.rd(), sext(rs1 & 0xffff, 16) as u64)
+                            }
                             _ => return illegal_instr,
                         },
                         _ => return illegal_instr,
@@ -497,8 +501,17 @@ impl Hart {
                             }
                             result
                         }),
+                        FUNCT7_ORCB => {
+                            let mut result = 0;
+                            for i in 0..8 {
+                                if (rs1 >> (i * 8)) & 0xff != 0 {
+                                    result |= 0xff << (i * 8);
+                                }
+                            }
+                            self.regs.set(instr.rd(), result);
+                        }
                         _ => return illegal_instr,
-                    }
+                    },
                 },
                 _ => return illegal_instr,
             },
@@ -565,6 +578,9 @@ impl Hart {
                     FUNCT3_SRA => self
                         .regs
                         .set(instr.rd(), ((rs1 as i64) >> (rs2 & 0x3f)) as u64),
+                    FUNCT3_ANDN => self.regs.set(instr.rd(), rs1 & !rs2),
+                    FUNCT3_ORN => self.regs.set(instr.rd(), rs1 | !rs2),
+                    FUNCT3_XNOR => self.regs.set(instr.rd(), !(rs1 ^ rs2)),
                     _ => return illegal_instr,
                 },
                 FUNCT7_MULDIV => match instr.funct3() {
@@ -628,6 +644,27 @@ impl Hart {
                     FUNCT3_ROR => self
                         .regs
                         .set(instr.rd(), rs1.rotate_right((rs2 & 0x3f) as u32)),
+                    _ => return illegal_instr,
+                },
+                FUNCT7_MINMAX => match instr.funct3() {
+                    FUNCT3_MAX => self.regs.set(
+                        instr.rd(),
+                        if (rs1 as i64) > (rs2 as i64) {
+                            rs1
+                        } else {
+                            rs2
+                        },
+                    ),
+                    FUNCT3_MAXU => self.regs.set(instr.rd(), if rs1 > rs2 { rs1 } else { rs2 }),
+                    FUNCT3_MIN => self.regs.set(
+                        instr.rd(),
+                        if (rs1 as i64) < (rs2 as i64) {
+                            rs1
+                        } else {
+                            rs2
+                        },
+                    ),
+                    FUNCT3_MINU => self.regs.set(instr.rd(), if rs1 < rs2 { rs1 } else { rs2 }),
                     _ => return illegal_instr,
                 },
                 _ => return illegal_instr,
