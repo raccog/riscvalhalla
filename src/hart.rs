@@ -466,6 +466,9 @@ impl Hart {
                         let shift = instr.shamt();
                         self.regs.set(instr.rd(), rs1 << shift);
                     }
+                    FUNCT6_BCLRI => self.regs.set(instr.rd(), rs1 & !(1 << (instr.shamt() & 63))),
+                    FUNCT6_BSETI => self.regs.set(instr.rd(), rs1 | (1 << (instr.shamt() & 63))),
+                    FUNCT6_BINVI => self.regs.set(instr.rd(), rs1 ^ (1 << (instr.shamt() & 63))),
                     _ => match instr.funct7() {
                         FUNCT7_CLZ => match instr.rs2() as u32 {
                             FUNCT5_CLZ => self.regs.set(instr.rd(), rs1.leading_zeros() as u64),
@@ -504,6 +507,7 @@ impl Hart {
                         .regs
                         .set(instr.rd(), (rs1 as i64 >> instr.shamt()) as u64),
                     FUNCT6_RORI => self.regs.set(instr.rd(), rs1.rotate_right(instr.shamt())),
+                    FUNCT6_BEXTI => self.regs.set(instr.rd(), (rs1 >> (instr.shamt() & 63)) & 1),
                     _ => match instr.funct7() {
                         FUNCT7_REV8 => self.regs.set(instr.rd(), {
                             let mut result = 0;
@@ -678,6 +682,23 @@ impl Hart {
                     FUNCT3_MINU => self.regs.set(instr.rd(), if rs1 < rs2 { rs1 } else { rs2 }),
                     _ => return illegal_instr,
                 },
+                FUNCT7_BCLR_BEXT => match instr.funct3() {
+                    FUNCT3_BCLR => self.regs.set(instr.rd(), rs1 & !(1 << (rs2 & 63))),
+                    FUNCT3_BEXT => self.regs.set(instr.rd(), (rs1 >> (rs2 & 63)) & 1),
+                    _ => return illegal_instr,
+                }
+                FUNCT7_BSET => {
+                    if instr.funct3() != FUNCT3_BSET {
+                        return illegal_instr;
+                    }
+                    self.regs.set(instr.rd(), rs1 | (1 << (rs2 & 63)));
+                }
+                FUNCT7_BINV => {
+                    if instr.funct3() != FUNCT3_BINV {
+                        return illegal_instr;
+                    }
+                    self.regs.set(instr.rd(), rs1 ^ (1 << (rs2 & 63)));
+                }
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {

@@ -146,6 +146,8 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
     "rv64uzba-v",
     "rv64uzbb-p",
     "rv64uzbb-v",
+    "rv64uzbs-p",
+    "rv64uzbs-v",
     "rv64si-p",
     "rv64mi-p",
 ];
