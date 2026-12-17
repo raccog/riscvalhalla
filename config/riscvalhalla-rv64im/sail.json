@@ -512,7 +512,7 @@
       }
     },
     "B": {
-      "supported": false
+      "supported": true
     },
     "S": {
       "supported": true
@@ -533,7 +533,7 @@
       "supported": false
     },
     "Zicbop": {
-      "supported": false
+      "supported": true
     },
     "Zicboz": {
       "supported": false
@@ -575,7 +575,7 @@
       "supported": true
     },
     "Zihintpause": {
-      "supported": false
+      "supported": true
     },
     "Zihpm": {
       "supported": false

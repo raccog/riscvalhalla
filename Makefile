@@ -95,7 +95,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,Zicsr,Zmmul,Zicntr,Zifencei,Zihintntl,Zalrsc,Zaamo,Zba,Zbb,Zbs,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,ExceptionsSv,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,Ssccptr,Sstvala,Sstvecd,Ssu64xl
+ARCH_TEST_EXTENSIONS := I,M,Misalign,Zicsr,Zmmul,Zicntr,Zifencei,Zihintntl,Zihintpause,Zicbop,Zalrsc,Zaamo,Zba,Zbb,Zbs,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,ExceptionsSv,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,Ssccptr,Sstvala,Sstvecd,Ssu64xl
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \

@@ -4,22 +4,25 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMA + Zba/Zbb/Zbs/Zicond/Zimop/Zihintntl with S/U modes and Sv39 - the riscvalhalla simulator
+description: RV64IMAB + Zicond/Zimop/Zihintntl/Zihintpause/Zicbop with S/U modes and Sv39 - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
+  - { name: B, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }
   - { name: Zbs, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
+  - { name: Zicbop, version: "= 1.0.0" }
   - { name: Zicntr, version: "= 2.0" }
   - { name: Zicond, version: "= 1.0" }
   - { name: Zicsr, version: "= 2.0" }
   - { name: Zifencei, version: "= 2.0.0" }
   - { name: Zihintntl, version: "= 1.0.0" }
+  - { name: Zihintpause, version: "= 2.0.0" }
   - { name: Zimop, version: "= 1.0.0" }
   - { name: Ziccif, version: "= 1.0.0" }
   - { name: Ziccamoa, version: "= 1.0.0" }
@@ -48,6 +51,10 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
   MISALIGNED_AMO: false
+  # B params
+  MUTABLE_MISA_B: false
+  # CBO params
+  CACHE_BLOCK_SIZE: 64
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
   # Sm params
