@@ -689,6 +689,36 @@ mod tests {
     }
 
     #[test]
+    fn sscounterenw_all_counter_bits_writable_in_s_mode() {
+        let mut csrs = Csrs::new();
+        csrs.privilege = Privilege::Supervisor;
+
+        // Sscounterenw requires scounteren bits for all non-RO-zero counters
+        // (CY/TM/IR + HPM3..HPM31) to be writable; upper 32 bits stay 0.
+        for bit in 0..64u32 {
+            let mask = 1u64 << bit;
+            let expected = mask & COUNTEREN_MASK;
+            csrs.write(SCOUNTEREN, 0).unwrap();
+            csrs.bitset(SCOUNTEREN, mask).unwrap();
+            assert_eq!(csrs.read(SCOUNTEREN).unwrap(), expected);
+
+            csrs.write(SCOUNTEREN, u64::MAX).unwrap();
+            csrs.bitclear(SCOUNTEREN, mask).unwrap();
+            assert_eq!(csrs.read(SCOUNTEREN).unwrap(), COUNTEREN_MASK & !mask);
+        }
+
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(SCOUNTEREN),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(SCOUNTEREN, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+    }
+
+    #[test]
     fn shifted_alias_reads_and_writes_in_place() {
         let mut csrs = Csrs::new();
         // Model frm (bits 7:5) aliasing fcsr (0x003) to verify shift-then-mask
