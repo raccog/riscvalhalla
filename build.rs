@@ -131,6 +131,38 @@ fn discover_arch_tests(arch_dir: &Path) -> BTreeMap<String, BTreeMap<String, Vec
     suites
 }
 
+// Suites whose extensions are implemented in the hart. Everything else in
+// riscv-tests/isa still gets a generated #[test] marked #[ignore] so it can be
+// run on demand (`cargo test --test riscv_tests -- <suite> --ignored`) while
+// keeping default `cargo test` green.
+const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
+    "rv64ui-p",
+    "rv64ui-v",
+    "rv64um-p",
+    "rv64um-v",
+    "rv64ua-p",
+    "rv64ua-v",
+    "rv64uzba-p",
+    "rv64uzba-v",
+    "rv64uzbb-p",
+    "rv64uzbb-v",
+    "rv64si-p",
+    "rv64mi-p",
+];
+
+// Individual tests within an enabled suite that depend on optional features
+// not yet implemented.
+const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
+
+fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
+    if !ENABLED_RISCV_TEST_SUITES.contains(&suite) {
+        return Some("extension not implemented");
+    }
+    IGNORED_RISCV_TESTS
+        .iter()
+        .find_map(|&(test, reason)| (test == name).then_some(reason))
+}
+
 fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
     let isa_dir = manifest_dir.join("riscv-tests/isa");
     println!("cargo::rerun-if-changed={}", isa_dir.display());
@@ -151,6 +183,9 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
             let (_, case) = split_suite_and_case(&name).unwrap();
             let fn_name = sanitize_ident(case);
             writeln!(out, "    #[test]").unwrap();
+            if let Some(reason) = ignore_reason(&suite, &name) {
+                writeln!(out, "    #[ignore = {reason:?}]").unwrap();
+            }
             writeln!(out, "    fn {fn_name}() {{").unwrap();
             writeln!(out, "        super::run_riscv_test({name:?});").unwrap();
             writeln!(out, "    }}").unwrap();
@@ -187,7 +222,11 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();
                 writeln!(out, "        fn {fn_name}() {{").unwrap();
-                writeln!(out, "            super::super::run_arch_test({rel_path:?});").unwrap();
+                writeln!(
+                    out,
+                    "            super::super::run_arch_test({rel_path:?});"
+                )
+                .unwrap();
                 writeln!(out, "        }}").unwrap();
             }
             writeln!(out, "    }}").unwrap();

@@ -271,6 +271,17 @@ impl Hart {
         Ok(())
     }
 
+    /// Validates store translation and backing memory for a naturally aligned
+    /// access without writing, returning the translated physical address. Used
+    /// by SC so a failing store-conditional still raises page/access faults.
+    pub fn check_store(&self, vaddr: u64, len: u64) -> Result<u64, Trap> {
+        let paddr = self.translate(vaddr, Access::Store)?;
+        if !self.memory.contains(paddr, len) {
+            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+        }
+        Ok(paddr)
+    }
+
     pub fn decode(&self) -> Result<Instr, Trap> {
         Ok(Instr(self.fetch_instr(self.pc)?))
     }
@@ -773,34 +784,32 @@ impl Hart {
                         _ => return illegal_instr,
                     })
                 };
-                if instr.funct5() != FUNCT5_LR {
-                    if (instr.funct3() == FUNCT3_AMO_32 && (rs1 % 4) != 0)
-                        || (instr.funct3() == FUNCT3_AMO_64 && (rs1 % 8) != 0)
-                    {
-                        return Err(Trap::exception(Exception::StoreMisalign, rs1));
-                    }
-                }
                 match instr.funct5() {
                     FUNCT5_LR => {
                         if instr.rs2() != 0 {
                             return illegal_instr;
                         }
-                        if rs1 % amo_size()? != 0 {
+                        let size = amo_size()?;
+                        if !rs1.is_multiple_of(size) {
                             return Err(Trap::exception(Exception::LoadMisalign, rs1));
                         }
-                        self.regs.set(
-                            instr.rd(),
-                            match instr.funct3() {
-                                FUNCT3_AMO_32 => sext32(self.load(rs1, 4, Access::Load)?),
-                                FUNCT3_AMO_64 => self.load(rs1, 8, Access::Load)?,
-                                _ => return illegal_instr,
-                            },
-                        );
-                        self.reserve_size = amo_size()?;
-                        self.reserve_addr = rs1;
+                        let val = self.load(rs1, size, Access::Load)?;
+                        let paddr = self.translate(rs1, Access::Load)?;
+                        self.regs
+                            .set(instr.rd(), if size == 4 { sext32(val) } else { val });
+                        self.reserve_size = size;
+                        self.reserve_addr = paddr;
                         self.reserve_valid = true;
                     }
                     FUNCT5_SC => {
+                        let size = amo_size()?;
+                        if !rs1.is_multiple_of(size) {
+                            return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                        }
+                        // Check translation and physical mapping before testing
+                        // the reservation so a failing SC still reports page
+                        // and access faults.
+                        let paddr = self.check_store(rs1, size)?;
                         let reserve_valid = self.reserve_valid;
                         let reserve_addr = self.reserve_addr;
                         let reserve_size = self.reserve_size;
@@ -808,190 +817,218 @@ impl Hart {
                         self.reserve_addr = 0;
                         self.reserve_size = 0;
                         if reserve_valid
-                            && reserve_size == amo_size()?
-                            && (reserve_addr & !7) == (rs1 & !7)
+                            && reserve_size == size
+                            && (reserve_addr & !7) == (paddr & !7)
                         {
-                            if reserve_addr % reserve_size != 0 {
-                                return Err(Trap::exception(Exception::StoreMisalign, rs1));
-                            }
-                            self.store(rs1, amo_size()?, rs2)?;
+                            self.store(rs1, size, rs2)?;
                             self.regs.set(instr.rd(), 0);
                         } else {
                             self.regs.set(instr.rd(), 1);
                         }
                     }
-                    FUNCT5_AMO_ADD => {
-                        match instr.funct3() {
-                            FUNCT3_AMO_32 => {
-                                let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                                self.store(
-                                    rs1,
-                                    amo_size()?,
-                                    tmp.wrapping_add((rs2 as u32) as u64),
-                                )?;
-                                self.regs.set(instr.rd(), tmp);
+                    funct5 => {
+                        let size = amo_size()?;
+                        if !matches!(
+                            funct5,
+                            FUNCT5_AMO_ADD
+                                | FUNCT5_AMO_SWAP
+                                | FUNCT5_AMO_AND
+                                | FUNCT5_AMO_XOR
+                                | FUNCT5_AMO_OR
+                                | FUNCT5_AMO_MAX
+                                | FUNCT5_AMO_MIN
+                                | FUNCT5_AMO_MAXU
+                                | FUNCT5_AMO_MINU
+                        ) {
+                            return illegal_instr;
+                        }
+                        if !rs1.is_multiple_of(size) {
+                            return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                        }
+                        match funct5 {
+                            FUNCT5_AMO_ADD => {
+                                match instr.funct3() {
+                                    FUNCT3_AMO_32 => {
+                                        let tmp =
+                                            sext32(self.load(rs1, size, Access::Store)?);
+                                        self.store(
+                                            rs1,
+                                            size,
+                                            tmp.wrapping_add((rs2 as u32) as u64),
+                                        )?;
+                                        self.regs.set(instr.rd(), tmp);
+                                    }
+                                    FUNCT3_AMO_64 => {
+                                        let tmp = self.load(rs1, size, Access::Store)?;
+                                        self.store(rs1, size, tmp.wrapping_add(rs2))?;
+                                        self.regs.set(instr.rd(), tmp);
+                                    }
+                                    _ => return illegal_instr,
+                                };
                             }
-                            FUNCT3_AMO_64 => {
-                                let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                                self.store(rs1, amo_size()?, tmp.wrapping_add(rs2))?;
-                                self.regs.set(instr.rd(), tmp);
-                            }
+                            FUNCT5_AMO_SWAP => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(rs1, size, (rs2 as u32) as u64)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(rs1, size, rs2)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_AND => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(rs1, size, tmp & (rs2 as u32) as u64)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(rs1, size, tmp & rs2)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_XOR => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(rs1, size, tmp ^ (rs2 as u32) as u64)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(rs1, size, tmp ^ rs2)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_OR => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(rs1, size, tmp | (rs2 as u32) as u64)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(rs1, size, tmp | rs2)?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_MAX => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as i32) > (rs2 as i32) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as i64) > (rs2 as i64) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_MIN => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as i32) < (rs2 as i32) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as i64) < (rs2 as i64) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_MAXU => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as u32) > (rs2 as u32) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if tmp > rs2 { tmp } else { rs2 },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
+                            FUNCT5_AMO_MINU => match instr.funct3() {
+                                FUNCT3_AMO_32 => {
+                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if (tmp as u32) < (rs2 as u32) {
+                                            tmp
+                                        } else {
+                                            rs2
+                                        },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                FUNCT3_AMO_64 => {
+                                    let tmp = self.load(rs1, size, Access::Store)?;
+                                    self.store(
+                                        rs1,
+                                        size,
+                                        if tmp < rs2 { tmp } else { rs2 },
+                                    )?;
+                                    self.regs.set(instr.rd(), tmp);
+                                }
+                                _ => return illegal_instr,
+                            },
                             _ => return illegal_instr,
-                        };
+                        }
                     }
-                    FUNCT5_AMO_SWAP => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(rs1, amo_size()?, (rs2 as u32) as u64)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, rs2)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_AND => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(rs1, amo_size()?, tmp & (rs2 as u32) as u64)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, tmp & rs2)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_XOR => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(rs1, amo_size()?, tmp ^ (rs2 as u32) as u64)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, tmp ^ rs2)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_OR => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(rs1, amo_size()?, tmp | (rs2 as u32) as u64)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, tmp | rs2)?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_MAX => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as i32) > (rs2 as i32) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as i64) > (rs2 as i64) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_MIN => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as i32) < (rs2 as i32) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as i64) < (rs2 as i64) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_MAXU => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as u32) > (rs2 as u32) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, if tmp > rs2 { tmp } else { rs2 })?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    FUNCT5_AMO_MINU => match instr.funct3() {
-                        FUNCT3_AMO_32 => {
-                            let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if (tmp as u32) < (rs2 as u32) {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        FUNCT3_AMO_64 => {
-                            let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(rs1, amo_size()?, if tmp < rs2 { tmp } else { rs2 })?;
-                            self.regs.set(instr.rd(), tmp);
-                        }
-                        _ => return illegal_instr,
-                    },
-                    _ => return illegal_instr,
                 }
             }
             OPCODE_SYSTEM => match instr.funct3() {
@@ -1406,5 +1443,24 @@ mod tests {
             hart.memory.read(0x8000_0ffc, 4, Access::Load).unwrap(),
             0x1122_3344
         );
+    }
+
+    #[test]
+    fn sc_faults_on_unmapped_address_even_without_reservation() {
+        let mut hart = Hart::new();
+        hart.memory.add_region(0x8000_0000, 0x1000);
+        // sc.w x3, x2, (x1)
+        let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        hart.memory
+            .write(0x8000_0000, 4, sc_w as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, 0x9000_0000);
+        hart.regs.set(2, 0xdead_beef);
+        hart.regs.set(3, 0xbad);
+
+        let err = hart.execute().unwrap_err();
+        assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x9000_0000));
+        assert_eq!(hart.regs.get(3), 0xbad);
     }
 }

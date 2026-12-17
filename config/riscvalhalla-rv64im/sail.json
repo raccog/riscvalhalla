@@ -216,12 +216,12 @@
         // Similarly, a misaligned AMO currently always faults, and this field
         // can specify either `"AccessFault"` or `"AlignmentException"`.
         "amo": {
-          "Some": "AccessFault"
+          "Some": "AlignmentException"
         },
         // A misaligned LR/SC currently always faults, and this field can specify
         // whether it generates an access fault (use `"AccessFault"`)
         // or a misaligned exception (use `"AlignmentException"`).
-        "lrsc": "AccessFault"
+        "lrsc": "AlignmentException"
       },
       // If multiple memory operations are needed, this controls whether they
       // are done in increasing or decreasing address order. This is architecturally
@@ -283,7 +283,7 @@
             "vector": {
               "None": null
             },
-            "amo": "AccessFault"
+            "amo": "AlignmentException"
           },
           "atomic_support": "AMONone",
           "misaligned_atomicity_granule_size_exp": 0,
@@ -321,7 +321,7 @@
             "vector": {
               "None": null
             },
-            "amo": "AccessFault"
+            "amo": "AlignmentException"
           },
           "atomic_support": "AMONone",
           "misaligned_atomicity_granule_size_exp": 0,
@@ -359,7 +359,7 @@
             "vector": {
               "None": null
             },
-            "amo": "AccessFault"
+            "amo": "AlignmentException"
           },
           "atomic_support": "AMOCASQ",
           "misaligned_atomicity_granule_size_exp": 0,
@@ -440,7 +440,7 @@
       "supported": true
     },
     "A": {
-      "supported": false
+      "supported": true
     },
     "F": {
       "supported": false,
@@ -539,7 +539,7 @@
       "supported": false
     },
     "Ziccamoa": {
-      "supported": false
+      "supported": true
     },
     "Ziccamoc": {
       "supported": false
@@ -551,7 +551,7 @@
       "supported": true
     },
     "Ziccrse": {
-      "supported": false
+      "supported": true
     },
     "Zicfilp": {
       "supported": false
@@ -587,7 +587,7 @@
       "supported": true
     },
     "Zaamo": {
-      "supported": false
+      "supported": true
     },
     "Zabha": {
       "supported": false
@@ -596,7 +596,7 @@
       "supported": false
     },
     "Zalrsc": {
-      "supported": false
+      "supported": true
     },
     // This extension just asserts that each memory region has a MAG
     // PMA of at least 16 bytes.  If you enable this you also need to ensure
@@ -653,10 +653,10 @@
       "supported": false
     },
     "Zba": {
-      "supported": false
+      "supported": true
     },
     "Zbb": {
-      "supported": false
+      "supported": true
     },
     "Zbs": {
       "supported": false

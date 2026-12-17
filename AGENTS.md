@@ -107,7 +107,11 @@ dependencies). RTL is intended but not yet present.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test
-  case individually.
+  case individually. Unimplemented `riscv-tests` suites (and individual
+  unimplemented feature tests like `rv64mi-p-pmpaddr`) are emitted with
+  `#[ignore]` via `ENABLED_RISCV_TEST_SUITES` / `IGNORED_RISCV_TESTS` in
+  `build.rs` so default `cargo test` stays green while still allowing on-demand
+  runs with `--ignored`.
 
 ## Keeping the arch-test config in step
 
@@ -122,19 +126,20 @@ in the same change:
    `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml` (and `sail.json` /
    `MISA_VAL` in `src/csr.rs` when applicable)
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
+3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if
+   `riscv-tests` has ELFs for the extension
 
 `build.rs` automatically discovers every generated `.elf` under
 `riscv-arch-test/work/riscvalhalla-rv64gc/elfs/{rv64i,priv}/`, so
 `tests/arch_tests.rs` needs no manual group list.
 
 Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo), Zba, partial Zbb (`clz`/`clzw`, `ctz`/`ctzw`, `cpop`/`cpopw`,
-`zext.h`, `rol`/`rolw`, `ror`/`rorw`, `rori`/`roriw`, `rev8`), Zicsr, Zicntr,
-Zifencei, and M/S/U mode with Sv39, Svbare, and Svade. `misa` is read-only and
-currently advertises `I M S U` plus `MXL=64` (matching the arch-test config);
-`misa.C` is off, so IALIGN is 32 and misaligned fetch/branch/jump targets trap.
-`FloatRegisters` and the `OPCODE_LOAD_FP`/`OPCODE_STORE_FP` constants exist,
-but no F/D instructions or FP CSRs are implemented yet.
+(Zalrsc + Zaamo + Za64rs), Zba, Zbb, Zicsr, Zicntr, Zifencei, and M/S/U mode
+with Sv39, Svbare, and Svade. `misa` is read-only and currently advertises
+`I M A S U` plus `MXL=64` (matching the arch-test config); `misa.C` is off, so
+IALIGN is 32 and misaligned fetch/branch/jump targets trap. `FloatRegisters`
+and the `OPCODE_LOAD_FP`/`OPCODE_STORE_FP` constants exist, but no F/D
+instructions or FP CSRs are implemented yet.
 
 ## Style
 
