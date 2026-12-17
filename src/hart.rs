@@ -699,6 +699,11 @@ impl Hart {
                     }
                     self.regs.set(instr.rd(), rs1 ^ (1 << (rs2 & 63)));
                 }
+                FUNCT7_ZICOND => match instr.funct3() {
+                    FUNCT3_CZERO_EQZ => self.regs.set(instr.rd(), if rs2 == 0 {0} else {rs1}),
+                    FUNCT3_CZERO_NEZ => self.regs.set(instr.rd(), if rs2 != 0 {0} else {rs1}),
+                    _ => return illegal_instr
+                }
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {

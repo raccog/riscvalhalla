@@ -99,6 +99,9 @@ pub const FUNCT3_BEXT: u32 = 0b101;
 pub const FUNCT3_BSET: u32 = 0b001;
 pub const FUNCT3_BINV: u32 = 0b001;
 
+pub const FUNCT3_CZERO_EQZ: u32 = 0b101;
+pub const FUNCT3_CZERO_NEZ: u32 = 0b111;
+
 pub const FUNCT5_LR: u32 = 0b0_0010;
 pub const FUNCT5_SC: u32 = 0b0_0011;
 pub const FUNCT5_AMO_SWAP: u32 = 0b0_0001;
@@ -145,6 +148,7 @@ pub const FUNCT7_MINMAX: u32 = 0b000_0101;
 pub const FUNCT7_BCLR_BEXT: u32 = 0b010_0100;
 pub const FUNCT7_BSET: u32 = 0b001_0100;
 pub const FUNCT7_BINV: u32 = 0b011_0100;
+pub const FUNCT7_ZICOND: u32 = 0b000_0111;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 
