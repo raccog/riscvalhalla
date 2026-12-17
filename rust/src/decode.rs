@@ -75,10 +75,14 @@ pub const FUNCT3_AMO_32: u32 = 0b010;
 pub const FUNCT3_AMO_64: u32 = 0b011;
 
 pub const FUNCT3_ADDUW: u32 = 0b000;
+pub const FUNCT3_ZEXTH: u32 = 0b100;
 
 pub const FUNCT3_SH1ADD: u32 = 0b010;
 pub const FUNCT3_SH2ADD: u32 = 0b100;
 pub const FUNCT3_SH3ADD: u32 = 0b110;
+
+pub const FUNCT3_ROL: u32 = 0b001;
+pub const FUNCT3_ROR: u32 = 0b101;
 
 pub const FUNCT5_LR: u32 = 0b0_0010;
 pub const FUNCT5_SC: u32 = 0b0_0011;
@@ -92,11 +96,17 @@ pub const FUNCT5_AMO_MINU: u32 = 0b1_1000;
 pub const FUNCT5_AMO_MAX: u32 = 0b1_0100;
 pub const FUNCT5_AMO_MAXU: u32 = 0b1_1100;
 
+pub const FUNCT5_CLZ: u32 = 0b0_0000;
+pub const FUNCT5_CPOP: u32 = 0b0_0010;
+pub const FUNCT5_CTZ: u32 = 0b0_0001;
+
 pub const FUNCT6_SRLI: u32 = 0b00_0000;
 pub const FUNCT6_SRAI: u32 = 0b01_0000;
 
 pub const FUNCT6_SLLI: u32 = 0b00_0000;
 pub const FUNCT6_SLLIUW: u32 = 0b00_0010;
+
+pub const FUNCT7_CLZ: u32 = 0b011_0000;
 
 pub const FUNCT7_SRLI: u32 = 0b000_0000;
 pub const FUNCT7_SRAI: u32 = 0b010_0000;
@@ -106,6 +116,7 @@ pub const FUNCT7_MULDIV: u32 = 0b000_0001;
 pub const FUNCT7_OP_ALT: u32 = 0b010_0000;
 pub const FUNCT7_ADDUW: u32 = 0b000_0100;
 pub const FUNCT7_SHADD: u32 = 0b001_0000;
+pub const FUNCT7_ROTATE: u32 = 0b011_0000;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 

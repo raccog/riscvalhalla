@@ -455,7 +455,15 @@ impl Hart {
                         let shift = instr.shamt();
                         self.regs.set(instr.rd(), rs1 << shift);
                     }
-                    _ => return illegal_instr,
+                    _ => match instr.funct7() {
+                        FUNCT7_CLZ => match instr.rs2() as u32 {
+                            FUNCT5_CLZ => self.regs.set(instr.rd(), rs1.leading_zeros() as u64),
+                            FUNCT5_CPOP => self.regs.set(instr.rd(), rs1.count_ones() as u64),
+                            FUNCT5_CTZ => self.regs.set(instr.rd(), rs1.trailing_zeros() as u64),
+                            _ => return illegal_instr,
+                        },
+                        _ => return illegal_instr,
+                    },
                 },
                 FUNCT3_SLTI => self.regs.set(
                     instr.rd(),
@@ -497,7 +505,21 @@ impl Hart {
                     FUNCT6_SLLIUW => self
                         .regs
                         .set(instr.rd(), (rs1 as u32 as u64) << instr.shamt()),
-                    _ => return illegal_instr,
+                    _ => match instr.funct7() {
+                        FUNCT7_CLZ => match instr.rs2() as u32 {
+                            FUNCT5_CLZ => self
+                                .regs
+                                .set(instr.rd(), (rs1 as u32).leading_zeros() as u64),
+                            FUNCT5_CPOP => {
+                                self.regs.set(instr.rd(), (rs1 as u32).count_ones() as u64)
+                            }
+                            FUNCT5_CTZ => self
+                                .regs
+                                .set(instr.rd(), (rs1 as u32).trailing_zeros() as u64),
+                            _ => return illegal_instr,
+                        },
+                        _ => return illegal_instr,
+                    },
                 },
                 FUNCT3_SRLI_SRAI => match instr.funct7() {
                     FUNCT7_SRLI => self
@@ -585,6 +607,17 @@ impl Hart {
                     FUNCT3_SH3ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 3)),
                     _ => return illegal_instr,
                 },
+                FUNCT7_ROTATE => match instr.funct3() {
+                    FUNCT3_ROL => self.regs.set(
+                        instr.rd(),
+                        rs1.rotate_left((rs2 & 0x3f) as u32),
+                    ),
+                    FUNCT3_ROR => self.regs.set(
+                        instr.rd(),
+                        rs1.rotate_right((rs2 & 0x3f) as u32),
+                    ),
+                    _ => return illegal_instr,
+                },
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {
@@ -650,6 +683,12 @@ impl Hart {
                     FUNCT3_ADDUW => self
                         .regs
                         .set(instr.rd(), (rs1 as u32 as u64).wrapping_add(rs2)),
+                    FUNCT3_ZEXTH => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        self.regs.set(instr.rd(), rs1 as u16 as u64);
+                    }
                     _ => return illegal_instr,
                 },
                 FUNCT7_SHADD => match instr.funct3() {
@@ -662,6 +701,17 @@ impl Hart {
                     FUNCT3_SH3ADD => self
                         .regs
                         .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 3)),
+                    _ => return illegal_instr,
+                },
+                FUNCT7_ROTATE => match instr.funct3() {
+                    FUNCT3_ROL => self.regs.set(
+                        instr.rd(),
+                        sext32((rs1 as u32).rotate_left((rs2 as u32 & 0x1f) as u32) as u64),
+                    ),
+                    FUNCT3_ROR => self.regs.set(
+                        instr.rd(),
+                        sext32((rs1 as u32).rotate_right((rs2 as u32 & 0x1f) as u32) as u64),
+                    ),
                     _ => return illegal_instr,
                 },
                 _ => return illegal_instr,
