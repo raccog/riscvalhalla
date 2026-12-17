@@ -40,6 +40,8 @@ pub const MTVEC: u16 = 0x305;
 pub const MCOUNTEREN: u16 = 0x306;
 pub const MENVCFG: u16 = 0x30a;
 pub const MCOUNTINHIBIT: u16 = 0x320;
+pub const MHPMEVENT3: u16 = 0x323;
+pub const MHPMEVENT31: u16 = 0x33f;
 pub const MSCRATCH: u16 = 0x340;
 pub const MEPC: u16 = 0x341;
 pub const MCAUSE: u16 = 0x342;
@@ -47,6 +49,8 @@ pub const MTVAL: u16 = 0x343;
 pub const MIP: u16 = 0x344;
 pub const MCYCLE: u16 = 0xb00;
 pub const MINSTRET: u16 = 0xb02;
+pub const MHPMCOUNTER3: u16 = 0xb03;
+pub const MHPMCOUNTER31: u16 = 0xb1f;
 
 // Supervisor trap setup, handling & translation
 pub const SSTATUS: u16 = 0x100;
@@ -64,6 +68,9 @@ pub const SATP: u16 = 0x180;
 pub const CYCLE: u16 = 0xc00;
 pub const TIME: u16 = 0xc01;
 pub const INSTRET: u16 = 0xc02;
+pub const HPMCOUNTER3: u16 = 0xc03;
+pub const HPMCOUNTER31: u16 = 0xc1f;
+pub const HPM_COUNT: u16 = 29;
 
 // Debug trigger registers
 pub const TSELECT: u16 = 0x7a0;
@@ -149,6 +156,9 @@ pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
 pub const S_INT_MASK: u64 = 0x222;
 pub const ALL_INT_MASK: u64 = 0xaaa;
 pub const SIP_WRITE_MASK: u64 = 1 << 1;
+// Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
+pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
+pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -257,10 +267,15 @@ impl Csrs {
             table: BTreeMap::new(),
         };
 
-        // Unprivileged read-only counters
+        // Unprivileged read-only counters (Zicntr + Zihpm)
         csrs.implement(CsrEntry::new(CYCLE, 0, 0, u64::MAX).alias(MCYCLE));
         csrs.implement(CsrEntry::new(TIME, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(INSTRET, 0, 0, u64::MAX).alias(MINSTRET));
+        for i in 0..HPM_COUNT {
+            csrs.implement(
+                CsrEntry::new(HPMCOUNTER3 + i, 0, 0, u64::MAX).alias(MHPMCOUNTER3 + i),
+            );
+        }
 
         // Supervisor trap setup, handling & translation
         csrs.implement(
@@ -268,8 +283,7 @@ impl Csrs {
         );
         csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
-        // Zicntr counters (cycle, time, instret) are delegatable; HPM bits stay 0.
-        csrs.implement(CsrEntry::new(SCOUNTEREN, 0, 0b111, 0xffff_ffff));
+        csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
         // No C extension yet, so IALIGN=32 keeps sepc[1:0] hardwired to 0.
         csrs.implement(CsrEntry::new(SEPC, 0, !3, u64::MAX));
@@ -296,8 +310,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIDELEG, 0, S_INT_MASK, S_INT_MASK));
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
-        // Zicntr counters (cycle, time, instret) are delegatable; HPM bits stay 0.
-        csrs.implement(CsrEntry::new(MCOUNTEREN, 0, 0b111, 0xffff_ffff));
+        csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(CsrEntry::new(MENVCFG, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         // No C extension yet, so IALIGN=32 keeps mepc[1:0] hardwired to 0.
@@ -307,7 +320,17 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIP, 0, S_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MCYCLE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MINSTRET, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MCOUNTINHIBIT, 0, 0b101, 0b101));
+        csrs.implement(CsrEntry::new(
+            MCOUNTINHIBIT,
+            0,
+            MCOUNTINHIBIT_MASK,
+            MCOUNTINHIBIT_MASK,
+        ));
+        for i in 0..HPM_COUNT {
+            csrs.implement(CsrEntry::new(MHPMCOUNTER3 + i, 0, u64::MAX, u64::MAX));
+            // Only event 0 ("no event") is implemented; WARL writes legalize to 0.
+            csrs.implement(CsrEntry::new(MHPMEVENT3 + i, 0, 0, u64::MAX));
+        }
         csrs.implement(CsrEntry::new(TSELECT, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(TDATA1, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(TDATA2, 0, u64::MAX, u64::MAX));
@@ -543,7 +566,7 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        // Only the Zicntr bits (CY/TM/IR) of mcounteren/scounteren are writable;
+        // All 32 counteren bits (CY/TM/IR + HPM3..HPM31) are writable;
         // reset is 0 so lower modes trap until enabled.
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
@@ -558,8 +581,8 @@ mod tests {
         // Enabling bit 0 in mcounteren lets S-mode read cycle, while U-mode
         // still needs scounteren bit 0 as well.
         csrs.privilege = Privilege::Machine;
-        csrs.write(MCOUNTEREN, 0xffff_ffff).unwrap();
-        assert_eq!(csrs.read(MCOUNTEREN).unwrap(), 0b111);
+        csrs.write(MCOUNTEREN, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MCOUNTEREN).unwrap(), COUNTEREN_MASK);
         csrs.write(MCOUNTEREN, 1).unwrap();
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(csrs.read(CYCLE).unwrap(), 1);
@@ -578,11 +601,91 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
         csrs.privilege = Privilege::Supervisor;
-        csrs.write(SCOUNTEREN, 0xffff_ffff).unwrap();
-        assert_eq!(csrs.read(SCOUNTEREN).unwrap(), 0b111);
+        csrs.write(SCOUNTEREN, u64::MAX).unwrap();
+        assert_eq!(csrs.read(SCOUNTEREN).unwrap(), COUNTEREN_MASK);
         csrs.write(SCOUNTEREN, 1).unwrap();
         csrs.privilege = Privilege::User;
         assert_eq!(csrs.read(CYCLE).unwrap(), 1);
+    }
+
+    #[test]
+    fn zihpm_counters_events_and_gating() {
+        let mut csrs = Csrs::new();
+
+        // mcountinhibit exposes CY, IR, and HPM3..HPM31; bit 1 (time) stays 0.
+        csrs.write(MCOUNTINHIBIT, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MCOUNTINHIBIT).unwrap(), MCOUNTINHIBIT_MASK);
+
+        for i in 0..HPM_COUNT {
+            let mhpm = MHPMCOUNTER3 + i;
+            let hpm = HPMCOUNTER3 + i;
+            let event = MHPMEVENT3 + i;
+            let bit = 1u64 << (i + 3);
+            let pattern = 0x1234_5678_9abc_0000u64 | (i as u64);
+
+            // M-mode: mhpmcounter is 64-bit R/W and shadowed by hpmcounter;
+            // hpmcounter rejects writes; mhpmevent legalizes writes to 0.
+            csrs.privilege = Privilege::Machine;
+            csrs.write(mhpm, pattern).unwrap();
+            assert_eq!(csrs.read(mhpm).unwrap(), pattern);
+            assert_eq!(csrs.read(hpm).unwrap(), pattern);
+            assert_eq!(
+                csrs.write(hpm, 0),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+            csrs.write(event, u64::MAX).unwrap();
+            assert_eq!(csrs.read(event).unwrap(), 0);
+
+            // S-mode: trapped until mcounteren[i+3] is set; M-only HPM CSRs always trap.
+            csrs.write(MCOUNTEREN, 0).unwrap();
+            csrs.write(SCOUNTEREN, 0).unwrap();
+            csrs.privilege = Privilege::Supervisor;
+            assert_eq!(
+                csrs.read(mhpm),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+            assert_eq!(
+                csrs.read(event),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+            assert_eq!(
+                csrs.read(hpm),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+
+            csrs.privilege = Privilege::Machine;
+            csrs.write(MCOUNTEREN, bit).unwrap();
+            csrs.privilege = Privilege::Supervisor;
+            assert_eq!(csrs.read(hpm).unwrap(), pattern);
+            assert_eq!(
+                csrs.write(hpm, 0),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+
+            // U-mode: requires both mcounteren[i+3] and scounteren[i+3].
+            csrs.privilege = Privilege::User;
+            assert_eq!(
+                csrs.read(hpm),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+            csrs.privilege = Privilege::Supervisor;
+            csrs.write(SCOUNTEREN, bit).unwrap();
+            csrs.privilege = Privilege::User;
+            assert_eq!(csrs.read(hpm).unwrap(), pattern);
+            assert_eq!(
+                csrs.write(hpm, 0),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+        }
+
+        // RV32-only high-half HPM CSRs must trap on RV64.
+        csrs.privilege = Privilege::Machine;
+        for addr in (0xb83..=0xb9f).chain(0xc83..=0xc9f) {
+            assert_eq!(
+                csrs.read(addr),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+        }
     }
 
     #[test]

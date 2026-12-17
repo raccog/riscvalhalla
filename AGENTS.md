@@ -135,8 +135,8 @@ in the same change:
 
 Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), B (Zba + Zbb + Zbs), Zicond, Zimop, Zicsr, Zicntr,
-Zifencei, Zihintntl, Zihintpause, Zicbop, and M/S/U mode with Sv39, Svbare,
-Svade, and Svinval. `misa` is read-only and currently advertises `I M A B S U` plus `MXL=64`
+Zihpm, Zifencei, Zihintntl, Zihintpause, Zicbop, and M/S/U mode with Sv39,
+Svbare, Svade, and Svinval. `misa` is read-only and currently advertises `I M A B S U` plus `MXL=64`
 (matching the arch-test config); `misa.C` is off, so IALIGN is 32 and misaligned
 fetch/branch/jump targets trap. `FloatRegisters` and the
 `OPCODE_LOAD_FP`/`OPCODE_STORE_FP` constants exist, but no F/D instructions or
