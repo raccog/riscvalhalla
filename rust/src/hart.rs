@@ -489,11 +489,14 @@ impl Hart {
                     instr.rd(),
                     sext32(((rs1 as i64).wrapping_add(instr.imm_i())) as u64),
                 ),
-                FUNCT3_SLLI => match instr.funct7() {
-                    FUNCT7_SLLI => {
+                FUNCT3_SLLI => match instr.funct6() {
+                    FUNCT6_SLLI => {
                         let shift = instr.shamt() & 0x1f;
                         self.regs.set(instr.rd(), sext32(rs1 << shift));
                     }
+                    FUNCT6_SLLIUW => self
+                        .regs
+                        .set(instr.rd(), (rs1 as u32 as u64) << instr.shamt()),
                     _ => return illegal_instr,
                 },
                 FUNCT3_SRLI_SRAI => match instr.funct7() {
@@ -576,6 +579,12 @@ impl Hart {
                     ),
                     _ => return illegal_instr,
                 },
+                FUNCT7_SHADD => match instr.funct3() {
+                    FUNCT3_SH1ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 1)),
+                    FUNCT3_SH2ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 2)),
+                    FUNCT3_SH3ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 3)),
+                    _ => return illegal_instr,
+                },
                 _ => return illegal_instr,
             },
             OPCODE_OP_32 => match instr.funct7() {
@@ -637,6 +646,24 @@ impl Hart {
                     ),
                     _ => return illegal_instr,
                 },
+                FUNCT7_ADDUW => match instr.funct3() {
+                    FUNCT3_ADDUW => self
+                        .regs
+                        .set(instr.rd(), (rs1 as u32 as u64).wrapping_add(rs2)),
+                    _ => return illegal_instr,
+                },
+                FUNCT7_SHADD => match instr.funct3() {
+                    FUNCT3_SH1ADD => self
+                        .regs
+                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 1)),
+                    FUNCT3_SH2ADD => self
+                        .regs
+                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 2)),
+                    FUNCT3_SH3ADD => self
+                        .regs
+                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 3)),
+                    _ => return illegal_instr,
+                },
                 _ => return illegal_instr,
             },
             OPCODE_AMO => {
@@ -665,9 +692,7 @@ impl Hart {
                         self.regs.set(
                             instr.rd(),
                             match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    sext32(self.load(rs1, 4, Access::Load)?)
-                                }
+                                FUNCT3_AMO_32 => sext32(self.load(rs1, 4, Access::Load)?),
                                 FUNCT3_AMO_64 => self.load(rs1, 8, Access::Load)?,
                                 _ => return illegal_instr,
                             },
@@ -700,7 +725,11 @@ impl Hart {
                         match instr.funct3() {
                             FUNCT3_AMO_32 => {
                                 let tmp = sext32(self.load(rs1, amo_size()?, Access::Store)?);
-                                self.store(rs1, amo_size()?, tmp.wrapping_add((rs2 as u32) as u64))?;
+                                self.store(
+                                    rs1,
+                                    amo_size()?,
+                                    tmp.wrapping_add((rs2 as u32) as u64),
+                                )?;
                                 self.regs.set(instr.rd(), tmp);
                             }
                             FUNCT3_AMO_64 => {
@@ -837,15 +866,7 @@ impl Hart {
                         }
                         FUNCT3_AMO_64 => {
                             let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if tmp > rs2 {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
+                            self.store(rs1, amo_size()?, if tmp > rs2 { tmp } else { rs2 })?;
                             self.regs.set(instr.rd(), tmp);
                         }
                         _ => return illegal_instr,
@@ -866,15 +887,7 @@ impl Hart {
                         }
                         FUNCT3_AMO_64 => {
                             let tmp = self.load(rs1, amo_size()?, Access::Store)?;
-                            self.store(
-                                rs1,
-                                amo_size()?,
-                                if tmp < rs2 {
-                                    tmp
-                                } else {
-                                    rs2
-                                },
-                            )?;
+                            self.store(rs1, amo_size()?, if tmp < rs2 { tmp } else { rs2 })?;
                             self.regs.set(instr.rd(), tmp);
                         }
                         _ => return illegal_instr,
