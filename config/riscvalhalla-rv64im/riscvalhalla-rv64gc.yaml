@@ -4,12 +4,14 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAB + Zicond/Zimop/Zihintntl/Zihintpause/Zicbop with S/U modes and Sv39 - the riscvalhalla simulator
+description: RV64IMABC + Zicond/Zimop/Zihintntl/Zihintpause/Zicbop with S/U modes and Sv39 - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
   - { name: B, version: "= 1.0.0" }
+  - { name: C, version: "= 2.0" }
+  - { name: Zca, version: "= 1.0.0" }
   - { name: Zba, version: "= 1.0.0" }
   - { name: Zbb, version: "= 1.0.0" }
   - { name: Zbs, version: "= 1.0.0" }
@@ -56,6 +58,8 @@ params:
   MISALIGNED_AMO: false
   # B params
   MUTABLE_MISA_B: false
+  # C params
+  MUTABLE_MISA_C: false
   # CBO params
   CACHE_BLOCK_SIZE: 64
   # Zicntr params

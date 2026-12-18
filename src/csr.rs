@@ -168,7 +168,8 @@ pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
-pub const MISA_VAL: u64 = MISA_64 | MISA_A | MISA_B | MISA_I | MISA_M | MISA_S | MISA_U;
+pub const MISA_VAL: u64 =
+    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_I | MISA_M | MISA_S | MISA_U;
 
 // satp.MODE is WARL and must reject unsupported modes whole rather than
 // coercing them, because software probes for Sv39 by writing it and reading back.
@@ -454,6 +455,7 @@ mod tests {
         let misa = csrs.read(MISA).unwrap();
         assert_ne!(misa & MISA_A, 0);
         assert_ne!(misa & MISA_B, 0);
+        assert_ne!(misa & MISA_C, 0);
         assert_ne!(misa & MISA_S, 0);
         assert_ne!(misa & MISA_U, 0);
         csrs.write(MISA, 0).unwrap();

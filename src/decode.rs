@@ -1,3 +1,7 @@
+pub const QUADRANT0: u32 = 0b00;
+pub const QUADRANT1: u32 = 0b01;
+pub const QUADRANT2: u32 = 0b10;
+
 pub const OPCODE_LOAD: u32 = 0b000_0011;
 pub const OPCODE_LOAD_FP: u32 = 0b000_0111;
 pub const OPCODE_MISC_MEM: u32 = 0b000_1111;
@@ -14,6 +18,23 @@ pub const OPCODE_BRANCH: u32 = 0b110_0011;
 pub const OPCODE_JALR: u32 = 0b110_0111;
 pub const OPCODE_JAL: u32 = 0b110_1111;
 pub const OPCODE_SYSTEM: u32 = 0b111_0011;
+
+pub const FUNCT2CB_SRLI: u32 = 0b00;
+pub const FUNCT2CB_SRAI: u32 = 0b01;
+pub const FUNCT2CB_ANDI: u32 = 0b10;
+
+pub const FUNCT2_DWORD: u32 = 0b0;
+pub const FUNCT2_WORD: u32 = 0b1;
+
+pub const FUNCT2C_SUB: u32 = 0b00;
+pub const FUNCT2C_XOR: u32 = 0b01;
+pub const FUNCT2C_OR: u32 = 0b10;
+pub const FUNCT2C_AND: u32 = 0b11;
+
+pub const FUNCT2C_SUBW: u32 = 0b00;
+pub const FUNCT2C_ADDW: u32 = 0b01;
+pub const FUNCT2C_MUL: u32 = 0b10;
+pub const FUNCT2C_UNARY: u32 = 0b11;
 
 pub const FUNCT3_LB: u32 = 0b000;
 pub const FUNCT3_LH: u32 = 0b001;
@@ -103,6 +124,29 @@ pub const FUNCT3_BINV: u32 = 0b001;
 pub const FUNCT3_CZERO_EQZ: u32 = 0b101;
 pub const FUNCT3_CZERO_NEZ: u32 = 0b111;
 
+pub const FUNCT3C_ADDI4SPN: u32 = 0b000;
+pub const FUNCT3C_LW: u32 = 0b010;
+pub const FUNCT3C_SW: u32 = 0b110;
+pub const FUNCT3C_LD: u32 = 0b011;
+pub const FUNCT3C_SD: u32 = 0b111;
+
+pub const FUNCT3C_ADDI: u32 = 0b000;
+pub const FUNCT3C_ADDIW: u32 = 0b001;
+pub const FUNCT3C_LI: u32 = 0b010;
+pub const FUNCT3C_ADDI16SP: u32 = 0b011;
+pub const FUNCT3C_LUI: u32 = 0b011;
+pub const FUNCT3C_ALU: u32 = 0b100;
+pub const FUNCT3C_J: u32 = 0b101;
+pub const FUNCT3C_BEQZ: u32 = 0b110;
+pub const FUNCT3C_BNEZ: u32 = 0b111;
+
+pub const FUNCT3CB_ZEXTB: u32 = 0b000;
+pub const FUNCT3CB_SEXTB: u32 = 0b001;
+pub const FUNCT3CB_ZEXTH: u32 = 0b010;
+pub const FUNCT3CB_SEXTH: u32 = 0b011;
+pub const FUNCT3CB_ZEXTW: u32 = 0b100;
+pub const FUNCT3CB_NOT: u32 = 0b101;
+
 pub const FUNCT5_LR: u32 = 0b0_0010;
 pub const FUNCT5_SC: u32 = 0b0_0011;
 pub const FUNCT5_AMO_SWAP: u32 = 0b0_0001;
@@ -185,7 +229,115 @@ impl Instr {
 
     #[inline]
     pub const fn is_compressed(self) -> bool {
-        (self.0 & 0b11) != 0b11
+        self.quadrant() != 0b11
+    }
+
+    #[inline]
+    pub const fn quadrant(self) -> u32 {
+        self.0 & 0b11
+    }
+
+    #[inline]
+    pub const fn rs1_c(self) -> usize {
+        (((self.0 >> 7) & 0b111) | 0b1000) as usize
+    }
+
+    #[inline]
+    pub const fn rs2_c(self) -> usize {
+        (((self.0 >> 2) & 0b111) | 0b1000) as usize
+    }
+
+    #[inline]
+    pub const fn rd_c(self) -> usize {
+        self.funct3_cb() as usize | 0b1000
+    }
+
+    #[inline]
+    pub const fn funct2_word_bit(self) -> u32 {
+        (self.0 >> 12) & 1
+    }
+
+    #[inline]
+    pub const fn funct2_c(self) -> u32 {
+        (self.0 >> 5) & 0b11
+    }
+
+    #[inline]
+    pub const fn funct2_cb(self) -> u32 {
+        (self.0 >> 10) & 0b11
+    }
+
+    #[inline]
+    pub const fn funct3_c(self) -> u32 {
+        (self.0 >> 13) & 0b111
+    }
+
+    #[inline]
+    pub const fn funct3_cb(self) -> u32 {
+        (self.0 >> 2) & 0b111
+    }
+
+    #[inline]
+    pub const fn nzimm(self) -> i64 {
+        sext((((self.0 >> 2) & 0x1f) | ((self.0 >> 7) & 0x20)) as u64, 6) as i64
+    }
+
+    #[inline]
+    pub const fn nzuimm(self) -> u64 {
+        (((self.0 >> 4) & 4)
+            | ((self.0 >> 2) & 8)
+            | ((self.0 >> 1) & 0x3c0)
+            | ((self.0 >> 7) & 0x30)) as u64
+    }
+
+    #[inline]
+    pub const fn imm_lui_c(self) -> i64 {
+        sext(
+            (((self.0 << 5) & 0x2_0000) | ((self.0 << 10) & 0x1_f000)) as u64,
+            18,
+        ) as i64
+    }
+
+    #[inline]
+    pub const fn imm_j_c(self) -> i64 {
+        sext(
+            (((self.0 << 3) & 0x20)
+                | ((self.0 >> 2) & 0xe)
+                | ((self.0 >> 1) & 0xb40)
+                | ((self.0 << 1) & 0x80)
+                | ((self.0 << 2) & 0x400)
+                | ((self.0 >> 7) & 0x10)) as u64,
+            12,
+        )
+    }
+
+    #[inline]
+    pub const fn imm_b_c(self) -> i64 {
+        sext(
+            (((self.0 >> 4) & 0x100)
+                | ((self.0 >> 7) & 0x18)
+                | ((self.0 << 1) & 0xc0)
+                | ((self.0 >> 2) & 6)
+                | ((self.0 << 3) & 0x20)) as u64,
+            9,
+        )
+    }
+
+    #[inline]
+    pub const fn imm_addi16_sp_c(self) -> i64 {
+        sext(
+            (((self.0 >> 3) & 0x200)
+                | ((self.0 >> 2) & 0x10)
+                | ((self.0 << 1) & 0x40)
+                | ((self.0 << 4) & 0x180)
+                | ((self.0 << 3) & 0x20)) as u64,
+            10,
+        ) as i64
+    }
+
+    #[inline]
+    pub const fn imm_w_c(self) -> u64 {
+        (((self.0 >> 4) & 4) | ((self.0 << 1) & 0x40) | ((self.0 >> 7) & 0x38)) as u64
     }
 
     #[inline]

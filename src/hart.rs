@@ -298,6 +298,131 @@ impl Hart {
         let rs1 = self.regs.get(instr.rs1());
         let rs2 = self.regs.get(instr.rs2());
 
+        if instr.is_compressed() {
+            match instr.quadrant() {
+                QUADRANT0 => {
+                    let rs1 = self.regs.get(instr.rs1_c());
+                    let rs2 = self.regs.get(instr.rs2_c());
+                    let illegal_instr = Err(Trap::exception(
+                        Exception::IllegalInstr,
+                        (instr.0 & 0xffff) as u64,
+                    ));
+                    match instr.funct3_c() {
+                        FUNCT3C_ADDI4SPN => {
+                            if instr.nzuimm() == 0 {
+                                return illegal_instr;
+                            }
+                            self.regs
+                                .set(instr.rd_c(), self.regs.get(2).wrapping_add(instr.nzuimm()));
+                        }
+                        FUNCT3C_LW => self.regs.set(
+                            instr.rd_c(),
+                            sext32(self.load(
+                                rs1.wrapping_add(instr.imm_w_c()),
+                                4,
+                                Access::Load,
+                            )?),
+                        ),
+                        FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
+                        FUNCT3C_LD => self.regs.set(
+                            instr.rd_c(),
+                            self.load(rs1.wrapping_add(instr.imm_w_c()), 8, Access::Load)?,
+                        ),
+                        FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_w_c()), 8, rs2)?,
+                        _ => return illegal_instr,
+                    }
+                }
+                QUADRANT1 => {
+                    let rs1 = self.regs.get(instr.rs1_c());
+                    let rs2 = self.regs.get(instr.rs2_c());
+                    let rd = self.regs.get(instr.rd());
+                    let illegal_instr = Err(Trap::exception(
+                        Exception::IllegalInstr,
+                        (instr.0 & 0xffff) as u64,
+                    ));
+                    match instr.funct3_c() {
+                        FUNCT3C_ADDI => self
+                            .regs
+                            .set(instr.rd(), (rd as i64).wrapping_add(instr.nzimm()) as u64),
+                        FUNCT3C_ADDIW => {
+                            if instr.rd() == 0 {
+                                return illegal_instr;
+                            }
+                            self.regs.set(
+                                instr.rd(),
+                                sext32((rd as i64).wrapping_add(instr.nzimm()) as u64),
+                            );
+                        }
+                        FUNCT3C_LI => self.regs.set(instr.rd(), instr.nzimm() as u64),
+                        FUNCT3C_LUI => {
+                            if instr.rd() == 2 {
+                                if instr.imm_addi16_sp_c() == 0 {
+                                    return illegal_instr;
+                                }
+                                self.regs.set(
+                                    2,
+                                    self.regs
+                                        .get(2)
+                                        .wrapping_add(instr.imm_addi16_sp_c() as u64),
+                                );
+                            } else if instr.imm_lui_c() == 0 {
+                                if instr.rd() != 0 && (instr.rd() % 2 == 0 || instr.rd() >= 16) {
+                                    return illegal_instr;
+                                }
+                            } else {
+                                self.regs.set(instr.rd(), instr.imm_lui_c() as u64);
+                            }
+                        }
+                        FUNCT3C_ALU => match instr.funct2_cb() {
+                            FUNCT2CB_SRLI => self.regs.set(instr.rs1_c(), rs1.wrapping_shr(instr.shamt())),
+                            FUNCT2CB_SRAI => self.regs.set(instr.rs1_c(), (rs1 as i64).wrapping_shr(instr.shamt()) as u64),
+                            FUNCT2CB_ANDI => self.regs.set(instr.rs1_c(), rs1 & (instr.nzimm() as u64)),
+                            _ => match instr.funct2_word_bit() {
+                                FUNCT2_DWORD => match instr.funct2_c(){
+                                    FUNCT2C_SUB => self.regs.set(instr.rs1_c(),  rs1.wrapping_sub(rs2)),
+                                    FUNCT2C_XOR => self.regs.set(instr.rs1_c(),  rs1 ^ rs2),
+                                    FUNCT2C_OR => self.regs.set(instr.rs1_c(),  rs1 | rs2),
+                                    FUNCT2C_AND => self.regs.set(instr.rs1_c(),  rs1 & rs2),
+                                    _ => return illegal_instr
+                                }
+                                FUNCT2_WORD => match instr.funct2_c() {
+                                    FUNCT2C_SUBW => self.regs.set(instr.rs1_c(), sext32(rs1.wrapping_sub(rs2))),
+                                    FUNCT2C_ADDW => self.regs.set(instr.rs1_c(), sext32(rs1.wrapping_add(rs2))),
+                                    FUNCT2C_MUL => self.regs.set(instr.rs1_c(), rs1.wrapping_mul(rs2)),
+                                    FUNCT2C_UNARY => match instr.funct3_cb() {
+                                        FUNCT3CB_ZEXTB => self.regs.set(instr.rs1_c(), rs1 & 0xff),
+                                        FUNCT3CB_SEXTB => self.regs.set(instr.rs1_c(), sext(rs1, 8) as u64),
+                                        FUNCT3CB_ZEXTH => self.regs.set(instr.rs1_c(), rs1 & 0xffff),
+                                        FUNCT3CB_SEXTH => self.regs.set(instr.rs1_c(), sext(rs1, 16) as u64),
+                                        FUNCT3CB_ZEXTW => self.regs.set(instr.rs1_c(), rs1 & 0xffff_ffff),
+                                        FUNCT3CB_NOT => self.regs.set(instr.rs1_c(), !rs1),
+                                        _ => return illegal_instr
+                                    }
+                                    _ => return illegal_instr
+                                }
+                                _ => return illegal_instr
+                            }
+                        }
+                        FUNCT3C_J => {
+                            return Ok(self.pc.wrapping_add(instr.imm_j_c() as u64))
+                        }
+                        FUNCT3C_BEQZ => if rs1 == 0 {
+                            return Ok(self.pc.wrapping_add(instr.imm_b_c() as u64));
+                        }
+                        FUNCT3C_BNEZ => if rs1 != 0 {
+                            return Ok(self.pc.wrapping_add(instr.imm_b_c() as u64));
+                        }
+                        _ => return illegal_instr,
+                    }
+                }
+                QUADRANT2 => {
+                    
+                }
+                _ => {}
+            }
+            return Ok(self.pc + 2);
+        }
+
         match instr.opcode() {
             OPCODE_LUI => self.regs.set(instr.rd(), sext32(instr.imm_u() as u64)),
             OPCODE_AUIPC => self.regs.set(
