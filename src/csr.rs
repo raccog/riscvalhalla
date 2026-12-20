@@ -286,8 +286,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
-        // No C extension yet, so IALIGN=32 keeps sepc[1:0] hardwired to 0.
-        csrs.implement(CsrEntry::new(SEPC, 0, !3, u64::MAX));
+        csrs.implement(CsrEntry::new(SEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(SCAUSE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(STVAL, 0, u64::MAX, u64::MAX));
         // Only SSIP is writable through sip; STIP and SEIP are read-only in S-mode.
@@ -314,8 +313,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(CsrEntry::new(MENVCFG, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
-        // No C extension yet, so IALIGN=32 keeps mepc[1:0] hardwired to 0.
-        csrs.implement(CsrEntry::new(MEPC, 0, !3, u64::MAX));
+        csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MTVAL, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MIP, 0, S_INT_MASK, ALL_INT_MASK));

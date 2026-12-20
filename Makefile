@@ -40,10 +40,8 @@ sail: riscv-tests riscv-arch-test
 #
 #   make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 #
-# Only the PCs are compared. Our --trace prints the whole fetched word for a
-# 16-bit instruction where sail prints just the halfword, so diffing the
-# encoding column would report every compressed instruction as a difference.
-# Both traces and the diff are left in target/saildiff for a closer look.
+# Only the PCs are compared. Both traces and the diff are left in
+# target/saildiff for a closer look.
 # The trace window is cut from ours.trace, one line further down than the
 # line the diff names, since that file carries a header row and ours.pc does
 # not -- so the divergence lands third of the five lines printed.
@@ -95,7 +93,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64im/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,Misalign,MisalignZca,Zicsr,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zicbop,Zalrsc,Zaamo,Zba,Zbb,Zbs,Zca,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,ExceptionsSv,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,Ssccptr,Sscounterenw,Sstvala,Sstvecd,Ssu64xl
+ARCH_TEST_EXTENSIONS := I,M,Misalign,MisalignZca,Zicsr,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zicbop,Zalrsc,Zaamo,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,ExceptionsSv,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,Ssccptr,Sscounterenw,Sstvala,Sstvecd,Ssu64xl
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \

@@ -41,8 +41,7 @@ make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 
 It prints the first place the two part company and the surrounding lines of our
 own trace, and leaves both traces in `target/saildiff`. Two caveats: it
-compares PCs only, because `--trace` prints the whole fetched word for a 16-bit
-instruction where sail prints the halfword; and a divergence is not by itself a
+compares PCs only; and a divergence is not by itself a
 bug, since sail runs from `sail.json`, a separate description of the hart that
 can legitimately disagree with the DUT yaml.
 

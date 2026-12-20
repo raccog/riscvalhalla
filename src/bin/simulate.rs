@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use riscvalhalla::decode::{Instr, OPCODE_STORE};
+use riscvalhalla::decode::Instr;
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
 use riscvalhalla::{Access, Elf, Hart};
 
@@ -108,12 +108,13 @@ fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NU
     }
 
     let instr = Instr(raw);
-    if !hart.trapped && !instr.is_compressed() && instr.opcode() == OPCODE_STORE {
-        let addr = before[instr.rs1()].wrapping_add(instr.imm_s() as u64);
-        let width = instr.funct3() & 3;
-        let mut val = before[instr.rs2()];
-        if width < 3 {
-            val &= (1u64 << (8 << width)) - 1;
+    if !hart.trapped
+        && let Some(st) = instr.store_info()
+    {
+        let addr = before[st.base].wrapping_add(st.offset as u64);
+        let mut val = before[st.src];
+        if st.len < 8 {
+            val &= (1u64 << (8 * st.len)) - 1;
         }
         effect.push_str(&format!("mem[{addr:#x}]={val:#x} "));
     }
@@ -124,7 +125,15 @@ fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NU
         effect.push_str(&format!("-> pc={:#x}", hart.pc));
     }
 
-    println!("{step:>6}  {pc:016x}  {raw:08x}  {}", effect.trim_end());
+    if instr.is_compressed() {
+        println!(
+            "{step:>6}  {pc:016x}  {:04x}      {}",
+            instr.raw_c(),
+            effect.trim_end()
+        );
+    } else {
+        println!("{step:>6}  {pc:016x}  {raw:08x}  {}", effect.trim_end());
+    }
 }
 
 fn main() -> ExitCode {
@@ -182,13 +191,13 @@ fn main() -> ExitCode {
             print_trace_line(&hart, step, pc, raw, &before);
         }
 
-        if is_arch_test && !hart.trapped {
-            let instr = Instr(raw);
-            if !instr.is_compressed() && instr.opcode() == OPCODE_STORE {
-                let addr = before[instr.rs1()].wrapping_add(instr.imm_s() as u64);
-                if addr == UART_THR {
-                    uart_out.push((before[instr.rs2()] & 0xff) as u8 as char);
-                }
+        if is_arch_test
+            && !hart.trapped
+            && let Some(st) = Instr(raw).store_info()
+        {
+            let addr = before[st.base].wrapping_add(st.offset as u64);
+            if addr == UART_THR {
+                uart_out.push((before[st.src] & 0xff) as u8 as char);
             }
         }
 

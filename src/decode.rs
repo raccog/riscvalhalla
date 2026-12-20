@@ -226,6 +226,14 @@ pub const fn sext32(value: u64) -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreInfo {
+    pub base: usize,
+    pub src: usize,
+    pub offset: i64,
+    pub len: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Instr(pub u32);
 
 impl Instr {
@@ -353,13 +361,81 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn imm_d_c(self) -> u64 {
+        (((self.0 << 1) & 0xc0) | ((self.0 >> 7) & 0x38)) as u64
+    }
+
+    #[inline]
     pub const fn imm_lwsp_c(self) -> u64 {
         (((self.0 >> 7) & 0x20) | ((self.0 >> 2) & 0x1c) | ((self.0 << 4) & 0xc0)) as u64
     }
 
     #[inline]
+    pub const fn imm_ldsp_c(self) -> u64 {
+        (((self.0 >> 7) & 0x20) | ((self.0 >> 2) & 0x18) | ((self.0 << 4) & 0x1c0)) as u64
+    }
+
+    #[inline]
+    pub const fn imm_swsp_c(self) -> u64 {
+        (((self.0 >> 7) & 0x3c) | ((self.0 >> 1) & 0xc0)) as u64
+    }
+
+    #[inline]
+    pub const fn imm_sdsp_c(self) -> u64 {
+        (((self.0 >> 7) & 0x38) | ((self.0 >> 1) & 0x1c0)) as u64
+    }
+
+    #[inline]
     pub const fn byte_len(self) -> u64 {
         if self.is_compressed() { 2 } else { 4 }
+    }
+
+    pub const fn store_info(self) -> Option<StoreInfo> {
+        if self.is_compressed() {
+            match (self.quadrant(), self.funct3_c()) {
+                (QUADRANT0, FUNCT3C_SW) => Some(StoreInfo {
+                    base: self.rs1_c(),
+                    src: self.rs2_c(),
+                    offset: self.imm_w_c() as i64,
+                    len: 4,
+                }),
+                (QUADRANT0, FUNCT3C_SD) => Some(StoreInfo {
+                    base: self.rs1_c(),
+                    src: self.rs2_c(),
+                    offset: self.imm_d_c() as i64,
+                    len: 8,
+                }),
+                (QUADRANT2, FUNCT3C_SWSP) => Some(StoreInfo {
+                    base: 2,
+                    src: self.rs2_cr(),
+                    offset: self.imm_swsp_c() as i64,
+                    len: 4,
+                }),
+                (QUADRANT2, FUNCT3C_SDSP) => Some(StoreInfo {
+                    base: 2,
+                    src: self.rs2_cr(),
+                    offset: self.imm_sdsp_c() as i64,
+                    len: 8,
+                }),
+                _ => None,
+            }
+        } else if self.opcode() == OPCODE_STORE {
+            let len = match self.funct3() {
+                FUNCT3_SB => 1,
+                FUNCT3_SH => 2,
+                FUNCT3_SW => 4,
+                FUNCT3_SD => 8,
+                _ => return None,
+            };
+            Some(StoreInfo {
+                base: self.rs1(),
+                src: self.rs2(),
+                offset: self.imm_s(),
+                len,
+            })
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -472,5 +548,71 @@ mod tests {
         assert_eq!(addi.opcode(), OPCODE_OP_IMM);
         assert_eq!(addi.rd(), 1);
         assert_eq!(addi.imm_i(), -1);
+    }
+
+    #[test]
+    fn decodes_store_info_for_32bit_and_compressed() {
+        // sb x10, -4(x11)
+        let sb = Instr(0xfea5_8e23);
+        assert_eq!(
+            sb.store_info(),
+            Some(StoreInfo {
+                base: 11,
+                src: 10,
+                offset: -4,
+                len: 1,
+            })
+        );
+
+        // c.sw x11, 4(x8) -> funct3=110, uimm[5:3]=0, rs1'=0(x8), uimm[2|6]=10, rs2'=3(x11), q=00
+        let c_sw = Instr(0xc04c);
+        assert_eq!(
+            c_sw.store_info(),
+            Some(StoreInfo {
+                base: 8,
+                src: 11,
+                offset: 4,
+                len: 4,
+            })
+        );
+
+        // c.sd x11, 208(x10) (0xe96c)
+        let c_sd = Instr(0xe96c);
+        assert_eq!(
+            c_sd.store_info(),
+            Some(StoreInfo {
+                base: 10,
+                src: 11,
+                offset: 208,
+                len: 8,
+            })
+        );
+
+        // c.swsp x1, 12(sp) -> funct3=110, uimm[5:2|7:6]=001100, rs2=1, q=10
+        let c_swsp = Instr(0xc606);
+        assert_eq!(
+            c_swsp.store_info(),
+            Some(StoreInfo {
+                base: 2,
+                src: 1,
+                offset: 12,
+                len: 4,
+            })
+        );
+
+        // c.sdsp x8, 24(sp) -> funct3=111, uimm[5:3|8:6]=011000, rs2=8, q=10
+        let c_sdsp = Instr(0xec22);
+        assert_eq!(
+            c_sdsp.store_info(),
+            Some(StoreInfo {
+                base: 2,
+                src: 8,
+                offset: 24,
+                len: 8,
+            })
+        );
+
+        // c.nop (0x0001) is not a store
+        assert_eq!(Instr(0x0001).store_info(), None);
     }
 }

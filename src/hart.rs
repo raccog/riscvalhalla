@@ -185,11 +185,27 @@ impl Hart {
         if (vaddr & 0b1) != 0 {
             return Err(Trap::exception(Exception::InstrMisalign, vaddr));
         }
-        let paddr = self.translate(vaddr, Access::Fetch)?;
-        self.memory.fetch(paddr).map_err(|mut trap| {
+        let offset = vaddr & (PAGE_SIZE - 1);
+        if offset <= PAGE_SIZE - 4 {
+            let paddr = self.translate(vaddr, Access::Fetch)?;
+            return self.memory.fetch(paddr).map_err(|mut trap| {
+                trap.val = vaddr;
+                trap
+            });
+        }
+
+        let low = self.translate(vaddr, Access::Fetch)?;
+        let high = self.translate(vaddr + 2, Access::Fetch)?;
+        let low = self.memory.fetch(low).map_err(|mut trap| {
             trap.val = vaddr;
             trap
-        })
+        })?;
+        let high = self.memory.fetch(high).map_err(|mut trap| {
+            trap.val = vaddr + 2;
+            trap
+        })?;
+
+        Ok((low & 0xffff) | (high << (8 * 2)))
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
@@ -322,9 +338,9 @@ impl Hart {
                     FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
                     FUNCT3C_LD => self.regs.set(
                         instr.rd_c(),
-                        self.load(rs1.wrapping_add(instr.imm_w_c()), 8, Access::Load)?,
+                        self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?,
                     ),
-                    FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_w_c()), 8, rs2)?,
+                    FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
                     _ => return illegal_instr,
                 },
                 QUADRANT1 => match instr.funct3_c() {
@@ -434,6 +450,50 @@ impl Hart {
                                     Access::Load,
                                 )?),
                             )
+                        }
+                        FUNCT3C_LDSP => {
+                            if instr.rd() == 0 {
+                                return illegal_instr;
+                            }
+                            self.regs.set(
+                                instr.rd(),
+                                self.load(
+                                    self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
+                                    8,
+                                    Access::Load,
+                                )?,
+                            )
+                        }
+                        FUNCT3C_SWSP => {
+                            self.store(self.regs.get(2).wrapping_add(instr.imm_swsp_c()), 4, rs2)?
+                        }
+                        FUNCT3C_SDSP => {
+                            self.store(self.regs.get(2).wrapping_add(instr.imm_sdsp_c()), 8, rs2)?
+                        }
+                        FUNCT3C_CR => {
+                            if ((instr.0 >> 12) & 1) == 0 {
+                                if instr.rs2_cr() != 0 {
+                                    // C.MV
+                                    self.regs.set(instr.rd(), rs2);
+                                } else if instr.rd() != 0 {
+                                    // C.JR
+                                    return Ok(rd & !1);
+                                } else {
+                                    return illegal_instr;
+                                }
+                            } else {
+                                if instr.rs2_cr() != 0 {
+                                    // C.ADD
+                                    self.regs.set(instr.rd(), rd.wrapping_add(rs2));
+                                } else if instr.rd() != 0 {
+                                    // C.JALR
+                                    let target = rd & !1;
+                                    self.regs.set(1, self.pc + 2);
+                                    return Ok(target);
+                                } else {
+                                    return Err(Trap::exception(Exception::Breakpoint, self.pc));
+                                }
+                            }
                         }
                         _ => return illegal_instr,
                     }

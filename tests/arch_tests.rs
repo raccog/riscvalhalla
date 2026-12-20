@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use riscvalhalla::decode::{Instr, OPCODE_STORE};
+use riscvalhalla::decode::Instr;
 use riscvalhalla::{Access, Elf, Hart};
 
 const DEFAULT_ARCH_MAX_STEPS: u64 = 200_000;
@@ -73,15 +73,12 @@ fn run_arch_test(rel_path: &str) {
     let mut uart_out = String::new();
     for step in 1..=DEFAULT_ARCH_MAX_STEPS {
         let raw = hart.fetch_instr(hart.pc).unwrap_or(0);
-        let instr = Instr(raw);
-        let store = if !instr.is_compressed() && instr.opcode() == OPCODE_STORE {
-            Some((
-                hart.regs.get(instr.rs1()).wrapping_add(instr.imm_s() as u64),
-                hart.regs.get(instr.rs2()),
-            ))
-        } else {
-            None
-        };
+        let store = Instr(raw).store_info().map(|st| {
+            (
+                hart.regs.get(st.base).wrapping_add(st.offset as u64),
+                hart.regs.get(st.src),
+            )
+        });
 
         hart.step();
 
