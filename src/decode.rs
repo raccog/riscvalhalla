@@ -140,6 +140,13 @@ pub const FUNCT3C_J: u32 = 0b101;
 pub const FUNCT3C_BEQZ: u32 = 0b110;
 pub const FUNCT3C_BNEZ: u32 = 0b111;
 
+pub const FUNCT3C_SLLI: u32 = 0b000;
+pub const FUNCT3C_LWSP: u32 = 0b010;
+pub const FUNCT3C_LDSP: u32 = 0b011;
+pub const FUNCT3C_CR: u32 = 0b100;
+pub const FUNCT3C_SWSP: u32 = 0b110;
+pub const FUNCT3C_SDSP: u32 = 0b111;
+
 pub const FUNCT3CB_ZEXTB: u32 = 0b000;
 pub const FUNCT3CB_SEXTB: u32 = 0b001;
 pub const FUNCT3CB_ZEXTH: u32 = 0b010;
@@ -248,6 +255,11 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn rs2_cr(self) -> usize {
+        ((self.0 >> 2) & 0b11111) as usize
+    }
+
+    #[inline]
     pub const fn rd_c(self) -> usize {
         self.funct3_cb() as usize | 0b1000
     }
@@ -341,6 +353,11 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn imm_lwsp_c(self) -> u64 {
+        (((self.0 >> 7) & 0x20) | ((self.0 >> 2) & 0x1c) | ((self.0 << 4) & 0xc0)) as u64
+    }
+
+    #[inline]
     pub const fn byte_len(self) -> u64 {
         if self.is_compressed() { 2 } else { 4 }
     }
@@ -393,6 +410,11 @@ impl Instr {
     #[inline]
     pub const fn shamt(self) -> u32 {
         (self.0 >> 20) & 0x3f
+    }
+
+    #[inline]
+    pub const fn shamt_c(self) -> u32 {
+        ((self.0 >> 7) & 0x20) | ((self.0 >> 2) & 0x1f)
     }
 
     #[inline]
