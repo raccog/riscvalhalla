@@ -341,6 +341,44 @@ impl Hart {
                         self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?,
                     ),
                     FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
+                    FUNCT3C_ZCB => match instr.funct6_c() {
+                        FUNCT6C_LBU => self.regs.set(
+                            instr.rd_c(),
+                            self.load(rs1.wrapping_add(instr.imm_byte_c()), 1, Access::Load)?,
+                        ),
+                        FUNCT6C_LH => {
+                            if ((instr.0 >> 6) & 1) == 1 {
+                                self.regs.set(
+                                    instr.rd_c(),
+                                    sext(
+                                        self.load(
+                                            rs1.wrapping_add(instr.imm_half_c()),
+                                            2,
+                                            Access::Load,
+                                        )?,
+                                        16,
+                                    ) as u64,
+                                );
+                            } else {
+                                self.regs.set(
+                                    instr.rd_c(),
+                                    self.load(
+                                        rs1.wrapping_add(instr.imm_half_c()),
+                                        2,
+                                        Access::Load,
+                                    )?,
+                                );
+                            }
+                        }
+                        FUNCT6C_SB => self.store(rs1.wrapping_add(instr.imm_byte_c()), 1, rs2)?,
+                        FUNCT6C_SH => {
+                            if ((instr.0 >> 6) & 1) == 1 {
+                                return illegal_instr;
+                            }
+                            self.store(rs1.wrapping_add(instr.imm_half_c()), 2, rs2)?;
+                        }
+                        _ => return illegal_instr,
+                    },
                     _ => return illegal_instr,
                 },
                 QUADRANT1 => match instr.funct3_c() {

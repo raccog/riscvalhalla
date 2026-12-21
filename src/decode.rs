@@ -129,6 +129,7 @@ pub const FUNCT3C_LW: u32 = 0b010;
 pub const FUNCT3C_SW: u32 = 0b110;
 pub const FUNCT3C_LD: u32 = 0b011;
 pub const FUNCT3C_SD: u32 = 0b111;
+pub const FUNCT3C_ZCB: u32 = 0b100;
 
 pub const FUNCT3C_ADDI: u32 = 0b000;
 pub const FUNCT3C_ADDIW: u32 = 0b001;
@@ -182,6 +183,11 @@ pub const FUNCT6_SLLIUW: u32 = 0b00_0010;
 pub const FUNCT6_BCLRI: u32 = 0b01_0010;
 pub const FUNCT6_BSETI: u32 = 0b00_1010;
 pub const FUNCT6_BINVI: u32 = 0b01_1010;
+
+pub const FUNCT6C_LBU: u32 = 0b10_0000;
+pub const FUNCT6C_LH: u32 = 0b10_0001;
+pub const FUNCT6C_SB: u32 = 0b10_0010;
+pub const FUNCT6C_SH: u32 = 0b10_0011;
 
 pub const FUNCT7_CLZ: u32 = 0b011_0000;
 
@@ -298,6 +304,11 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn funct6_c(self) -> u32 {
+        (self.0 >> 10) & 0b111111
+    }
+
+    #[inline]
     pub const fn nzimm(self) -> i64 {
         sext((((self.0 >> 2) & 0x1f) | ((self.0 >> 7) & 0x20)) as u64, 6) as i64
     }
@@ -386,6 +397,16 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn imm_byte_c(self) -> u64 {
+        (((self.0 >> 6) & 1) | ((self.0 >> 4) & 2)) as u64
+    }
+
+    #[inline]
+    pub const fn imm_half_c(self) -> u64 {
+        (((self.0 >> 4) & 2)) as u64
+    }
+
+    #[inline]
     pub const fn byte_len(self) -> u64 {
         if self.is_compressed() { 2 } else { 4 }
     }
@@ -417,7 +438,21 @@ impl Instr {
                     offset: self.imm_sdsp_c() as i64,
                     len: 8,
                 }),
-                _ => None,
+                _ => match (self.quadrant(), self.funct6_c()) {
+                    (QUADRANT0, FUNCT6C_SB) => Some(StoreInfo{
+                        base: self.rs1_c(),
+                        src: self.rs2_c(),
+                        offset: self.imm_byte_c() as i64,
+                        len: 1
+                    }),
+                    (QUADRANT0, FUNCT6C_SH) => Some(StoreInfo{
+                        base: self.rs1_c(),
+                        src: self.rs2_c(),
+                        offset: self.imm_half_c() as i64,
+                        len: 2
+                    }),
+                    _ => None
+                },
             }
         } else if self.opcode() == OPCODE_STORE {
             let len = match self.funct3() {
