@@ -296,6 +296,124 @@ impl Bus {
         self.dram_contains(addr, len) || self.find(addr, len).is_some()
     }
 
+    /// Returns true if every byte in `[addr, addr + len)` is backed by mapped
+    /// bus devices (possibly spanning adjacent segments).
+    pub fn contains_range(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.dram_contains(addr, len) {
+            return true;
+        }
+        let mut cur = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let avail = if let Some((base, ref ram)) = self.dram
+                && cur >= base
+                && (cur - base) < ram.len()
+            {
+                ram.len() - (cur - base)
+            } else if let Some(entry) = self.find(cur, 1) {
+                entry.size - (cur - entry.base)
+            } else {
+                return false;
+            };
+            let chunk = remaining.min(avail);
+            remaining -= chunk;
+            if remaining > 0 {
+                let Some(next) = cur.checked_add(chunk) else {
+                    return false;
+                };
+                cur = next;
+            }
+        }
+        true
+    }
+
+    /// Returns true if every byte in `[addr, addr + len)` is backed by writable
+    /// RAM (not MMIO or unmapped), even across adjacent RAM segments.
+    pub fn is_ram_range(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.dram_contains(addr, len) {
+            return true;
+        }
+        let mut cur = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let avail = if let Some((base, ref ram)) = self.dram
+                && cur >= base
+                && (cur - base) < ram.len()
+            {
+                ram.len() - (cur - base)
+            } else if let Some(entry) = self.find(cur, 1)
+                && entry.device.is_ram()
+            {
+                entry.size - (cur - entry.base)
+            } else {
+                return false;
+            };
+            let chunk = remaining.min(avail);
+            remaining -= chunk;
+            if remaining > 0 {
+                let Some(next) = cur.checked_add(chunk) else {
+                    return false;
+                };
+                cur = next;
+            }
+        }
+        true
+    }
+
+    /// Zeroes `[addr, addr + len)` in RAM atomically: checks the full range
+    /// first so an unmapped or MMIO byte never leaves a partial zero.
+    pub fn zero_ram(&mut self, addr: u64, len: u64) -> Result<(), BusError> {
+        if !self.is_ram_range(addr, len) {
+            return Err(BusError);
+        }
+        if let Some((base, ref mut ram)) = self.dram
+            && len <= ram.len()
+            && addr >= base
+            && (addr - base) <= (ram.len() - len)
+        {
+            let off = (addr - base) as usize;
+            ram.data[off..off + len as usize].fill(0);
+            return Ok(());
+        }
+        let mut cur = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = if let Some((base, ref mut ram)) = self.dram
+                && cur >= base
+                && (cur - base) < ram.len()
+            {
+                let off = (cur - base) as usize;
+                let chunk = remaining.min(ram.len() - (cur - base));
+                ram.data[off..off + chunk as usize].fill(0);
+                chunk
+            } else {
+                let entry = self.find_mut(cur, 1).ok_or(BusError)?;
+                let base = entry.base;
+                let size = entry.size;
+                let ram = entry
+                    .device
+                    .as_any_mut()
+                    .downcast_mut::<Ram>()
+                    .ok_or(BusError)?;
+                let off = (cur - base) as usize;
+                let chunk = remaining.min(size - (cur - base));
+                ram.data[off..off + chunk as usize].fill(0);
+                chunk
+            };
+            remaining -= chunk;
+            if remaining > 0 {
+                cur = cur.checked_add(chunk).ok_or(BusError)?;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn is_mmio(&self, addr: u64) -> bool {
         if self.dram_contains(addr, 1) {
@@ -727,5 +845,42 @@ mod tests {
             bus.read(u64::MAX, 4, Access::Load),
             Err(Trap::exception(Exception::LoadAccess, u64::MAX))
         );
+    }
+
+    #[test]
+    fn range_checks_and_atomic_zero_ram_across_segments() {
+        let mut bus = Bus::new();
+        bus.insert_ram(0x8000_0000, vec![0xaa; 32]);
+        bus.insert_ram(0x8000_0020, vec![0xbb; 64]);
+        bus.attach(0x8000_0060, 0x100, Box::new(Uart16550::new()));
+
+        assert!(!bus.contains_range(0x8000_0000, 0));
+        assert!(!bus.is_ram_range(0x8000_0000, 0));
+        assert!(!bus.contains_range(u64::MAX - 4, 64));
+
+        // 64-byte block spanning two adjacent RAM segments succeeds.
+        assert!(bus.contains_range(0x8000_0000, 64));
+        assert!(bus.is_ram_range(0x8000_0000, 64));
+        bus.zero_ram(0x8000_0000, 64).unwrap();
+        for addr in 0x8000_0000..0x8000_0040 {
+            assert_eq!(bus.read(addr, 1, Access::Load).unwrap(), 0);
+        }
+        // Bytes past the zeroed block remain intact.
+        for addr in 0x8000_0040..0x8000_0060 {
+            assert_eq!(bus.read(addr, 1, Access::Load).unwrap(), 0xbb);
+        }
+
+        // Range crossing from RAM into MMIO passes contains_range but fails is_ram_range/zero_ram
+        // atomically without clobbering the RAM prefix.
+        assert!(bus.contains_range(0x8000_0040, 64));
+        assert!(!bus.is_ram_range(0x8000_0040, 64));
+        assert_eq!(bus.zero_ram(0x8000_0040, 64), Err(BusError));
+        for addr in 0x8000_0040..0x8000_0060 {
+            assert_eq!(bus.read(addr, 1, Access::Load).unwrap(), 0xbb);
+        }
+
+        // Range extending past mapped devices into unmapped space fails both checks.
+        assert!(!bus.contains_range(0x8000_0140, 64));
+        assert!(!bus.is_ram_range(0x8000_0140, 64));
     }
 }

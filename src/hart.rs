@@ -11,6 +11,10 @@ use crate::trap::{Exception, Interrupt, Trap};
 /// WFI with no armed interrupt cannot deadlock the simulator.
 const WFI_MAX_WAIT: u64 = 2000;
 
+/// Architectural cache block size for Zicbom/Zicboz (matches `CACHE_BLOCK_SIZE`
+/// in `riscvalhalla-rv64gc.yaml` and `cache_block_size_exp: 6` in `sail.json`).
+pub const CACHE_BLOCK_SIZE: u64 = 64;
+
 pub struct Hart {
     pub bus: Bus,
     pub pc: u64,
@@ -364,6 +368,50 @@ impl Hart {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
         Ok(paddr)
+    }
+
+    /// Checks whether the current privilege mode is allowed to execute a CBO
+    /// instruction gated by `mask` in `menvcfg`/`senvcfg`.
+    fn cbo_permitted(&self, mask: u64) -> bool {
+        match self.csrs.privilege {
+            Privilege::Machine => true,
+            Privilege::Supervisor => (self.csrs.regs[MENVCFG as usize] & mask) != 0,
+            Privilege::User => {
+                (self.csrs.regs[MENVCFG as usize] & mask) != 0
+                    && (self.csrs.regs[SENVCFG as usize] & mask) != 0
+            }
+        }
+    }
+
+    /// Translates and validates physical backing for Zicbom (`cbo.inval`,
+    /// `cbo.clean`, `cbo.flush`). Per CMO spec, management ops are permitted
+    /// whenever load or store is permitted (checking A but not D), and any
+    /// fault reports a Store/AMO cause with the raw `rs1` effective address.
+    fn exec_cbo_manage(&mut self, vaddr: u64) -> Result<(), Trap> {
+        let paddr = self.translate(vaddr, Access::Load).map_err(|mut trap| {
+            trap.code = match trap.code {
+                c if c == Exception::LoadPage as u64 => Exception::StorePage as u64,
+                c if c == Exception::LoadAccess as u64 => Exception::StoreAccess as u64,
+                other => other,
+            };
+            trap
+        })?;
+        let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
+        if !self.bus.contains_range(block_paddr, CACHE_BLOCK_SIZE) {
+            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+        }
+        Ok(())
+    }
+
+    /// Translates and zeroes the cache block containing `vaddr` for Zicboz
+    /// (`cbo.zero`). Requires store permission (W, A, D) and writable RAM
+    /// backing across the whole block (matching `supports_cbo_zero` in sail.json).
+    fn exec_cbo_zero(&mut self, vaddr: u64) -> Result<(), Trap> {
+        let paddr = self.translate(vaddr, Access::Store)?;
+        let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
+        self.bus
+            .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
+            .map_err(|_| Trap::exception(Exception::StoreAccess, vaddr))
     }
 
     /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
@@ -1864,6 +1912,32 @@ impl Hart {
             },
             OPCODE_MISC_MEM => match instr.funct3() {
                 FUNCT3_FENCE | FUNCT3_FENCE_I => {}
+                FUNCT3_CBO => {
+                    if instr.rd() != 0 {
+                        return illegal_instr;
+                    }
+                    match instr.funct12() {
+                        FUNCT12_CBO_INVAL => {
+                            if !self.cbo_permitted(ENVCFG_CBIE_MASK) {
+                                return illegal_instr;
+                            }
+                            self.exec_cbo_manage(rs1)?;
+                        }
+                        FUNCT12_CBO_CLEAN | FUNCT12_CBO_FLUSH => {
+                            if !self.cbo_permitted(ENVCFG_CBCFE) {
+                                return illegal_instr;
+                            }
+                            self.exec_cbo_manage(rs1)?;
+                        }
+                        FUNCT12_CBO_ZERO => {
+                            if !self.cbo_permitted(ENVCFG_CBZE) {
+                                return illegal_instr;
+                            }
+                            self.exec_cbo_zero(rs1)?;
+                        }
+                        _ => return illegal_instr,
+                    }
+                }
                 _ => return illegal_instr,
             },
             _ => return illegal_instr,
@@ -3429,10 +3503,10 @@ mod tests {
             }
         }
 
-        // MISC_MEM allows FENCE (0) and FENCE.I (1) and rejects funct3 = 2..=7.
+        // MISC_MEM allows FENCE (0), FENCE.I (1), and CBO (2) and rejects funct3 = 3..=7.
         assert_eq!(exec32(0x0100_000f, 0, 0).0, Ok(0x8000_0004)); // PAUSE
         assert_eq!(exec32(0x0000_100f, 0, 0).0, Ok(0x8000_0004)); // FENCE.I
-        for f3 in 2..=7u32 {
+        for f3 in 3..=7u32 {
             let bad = (f3 << 12) | OPCODE_MISC_MEM;
             assert_eq!(
                 exec32(bad, 0, 0).0,
@@ -3722,5 +3796,374 @@ mod tests {
         }
         assert_eq!(hart.pc, 0x8000_000c);
         assert_eq!(hart.csrs.read(MINSTRET).unwrap(), ir_before + 1);
+    }
+
+    fn encode_cbo(funct12: u32, rs1: u32, rd: u32) -> u32 {
+        (funct12 << 20) | (rs1 << 15) | (FUNCT3_CBO << 12) | (rd << 7) | OPCODE_MISC_MEM
+    }
+
+    #[test]
+    fn zicbom_zicboz_encoding_and_xenvcfg_privilege_gating() {
+        let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+        let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+        let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+        let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+
+        let exec_cbo = |priv_mode: Privilege, menvcfg: u64, senvcfg: u64, insn: u32, addr: u64| {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.regs.set(1, addr);
+            hart.csrs.write(MENVCFG, menvcfg).unwrap();
+            hart.csrs.write(SENVCFG, senvcfg).unwrap();
+            hart.csrs.privilege = priv_mode;
+            hart.execute()
+        };
+
+        // Non-zero rd or reserved funct12 always traps with IllegalInstr.
+        for bad in [
+            encode_cbo(FUNCT12_CBO_INVAL, 1, 1),
+            encode_cbo(FUNCT12_CBO_ZERO, 1, 2),
+            encode_cbo(0x003, 1, 0),
+            encode_cbo(0x005, 1, 0),
+        ] {
+            assert_eq!(
+                exec_cbo(Privilege::Machine, ENVCFG_WRITE_MASK, ENVCFG_WRITE_MASK, bad, 0x8000_0100),
+                Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+            );
+        }
+
+        // M-mode allows all CBO ops even with menvcfg=0 and senvcfg=0.
+        for insn in [cbo_inval, cbo_clean, cbo_flush, cbo_zero] {
+            assert_eq!(
+                exec_cbo(Privilege::Machine, 0, 0, insn, 0x8000_0100),
+                Ok(0x8000_0004)
+            );
+        }
+
+        // S-mode gates on menvcfg (ignoring senvcfg) and traps IllegalInstr before
+        // checking an unmapped address.
+        for insn in [cbo_inval, cbo_clean, cbo_flush, cbo_zero] {
+            assert_eq!(
+                exec_cbo(Privilege::Supervisor, 0, ENVCFG_WRITE_MASK, insn, 0x9000_0000),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+        }
+        // CBIE=0b01 (flush) and CBIE=0b11 (inval) both permit cbo.inval in S-mode.
+        for cbie in [0b01u64, 0b11] {
+            assert_eq!(
+                exec_cbo(
+                    Privilege::Supervisor,
+                    cbie << ENVCFG_CBIE_SHIFT,
+                    0,
+                    cbo_inval,
+                    0x8000_0100
+                ),
+                Ok(0x8000_0004)
+            );
+        }
+        assert_eq!(
+            exec_cbo(Privilege::Supervisor, ENVCFG_CBCFE, 0, cbo_clean, 0x8000_0100),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_cbo(Privilege::Supervisor, ENVCFG_CBCFE, 0, cbo_flush, 0x8000_0100),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_cbo(Privilege::Supervisor, ENVCFG_CBZE, 0, cbo_zero, 0x8000_0100),
+            Ok(0x8000_0004)
+        );
+
+        // U-mode requires BOTH menvcfg and senvcfg bits enabled.
+        for (insn, bit) in [
+            (cbo_inval, 0b01u64 << ENVCFG_CBIE_SHIFT),
+            (cbo_inval, 0b11u64 << ENVCFG_CBIE_SHIFT),
+            (cbo_clean, ENVCFG_CBCFE),
+            (cbo_flush, ENVCFG_CBCFE),
+            (cbo_zero, ENVCFG_CBZE),
+        ] {
+            assert_eq!(
+                exec_cbo(Privilege::User, bit, 0, insn, 0x8000_0100),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+            assert_eq!(
+                exec_cbo(Privilege::User, 0, bit, insn, 0x8000_0100),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+            assert_eq!(
+                exec_cbo(Privilege::User, bit, bit, insn, 0x8000_0100),
+                Ok(0x8000_0004)
+            );
+        }
+        // Mixed CBIE values (menvcfg=0b11, senvcfg=0b01) still enable cbo.inval in U-mode.
+        assert_eq!(
+            exec_cbo(
+                Privilege::User,
+                0b11 << ENVCFG_CBIE_SHIFT,
+                0b01 << ENVCFG_CBIE_SHIFT,
+                cbo_inval,
+                0x8000_0100
+            ),
+            Ok(0x8000_0004)
+        );
+    }
+
+    #[test]
+    fn zicboz_zeroes_aligned_block_and_rejects_mmio_or_unmapped() {
+        let mut hart = Hart::new();
+        hart.bus.insert_ram(0x8000_0000, vec![0x5a; 0x1000]);
+        hart.bus
+            .attach(0x1000_0000, 0x1000, Box::new(crate::Uart16550::new()));
+
+        let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+        let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+        let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+        let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+        hart.bus
+            .write(0x8000_0000, 4, cbo_zero as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, cbo_clean as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0008, 4, cbo_flush as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_000c, 4, cbo_inval as u64, Access::Store)
+            .unwrap();
+
+        // Unaligned effective address inside block [0x8000_0140, 0x8000_0180) zeroes
+        // the entire 64-byte block without touching adjacent bytes.
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, 0x8000_0167);
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+        assert_eq!(hart.bus.read(0x8000_013f, 1, Access::Load).unwrap(), 0x5a);
+        for addr in 0x8000_0140..0x8000_0180 {
+            assert_eq!(hart.bus.read(addr, 1, Access::Load).unwrap(), 0);
+        }
+        assert_eq!(hart.bus.read(0x8000_0180, 1, Access::Load).unwrap(), 0x5a);
+
+        // cbo.zero on MMIO or unmapped memory raises StoreAccess with raw rs1 in tval.
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, 0x1000_0013);
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StoreAccess, 0x1000_0013))
+        );
+        hart.regs.set(1, 0x9000_0025);
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StoreAccess, 0x9000_0025))
+        );
+
+        // Zicbom ops succeed on mapped MMIO without faulting, and raise StoreAccess
+        // with raw rs1 on unmapped addresses.
+        for pc in [0x8000_0004, 0x8000_0008, 0x8000_000c] {
+            hart.pc = pc;
+            hart.regs.set(1, 0x1000_0013);
+            assert_eq!(hart.execute(), Ok(pc + 4));
+
+            hart.regs.set(1, 0x9000_0025);
+            assert_eq!(
+                hart.execute(),
+                Err(Trap::exception(Exception::StoreAccess, 0x9000_0025))
+            );
+        }
+    }
+
+    #[test]
+    fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
+        let mut hart = Hart::new();
+        let code_pa = 0x8000_0000u64;
+        let pt_pa = 0x8000_1000u64;
+        let data_pa = 0x8000_2000u64;
+        hart.bus.add_ram(code_pa, PAGE_SIZE);
+        hart.bus.add_ram(pt_pa, PAGE_SIZE);
+        hart.bus.insert_ram(data_pa, vec![0xcc; PAGE_SIZE as usize]);
+
+        let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+        let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+        let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+        let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+        for (i, insn) in [cbo_inval, cbo_clean, cbo_flush, cbo_zero]
+            .into_iter()
+            .enumerate()
+        {
+            hart.bus
+                .write(code_pa + (i as u64) * 4, 4, insn as u64, Access::Store)
+                .unwrap();
+        }
+
+        // Single-level Sv39 gigapage mapping at VPN[2] = 2 (VA 0x8000_0000..0xc000_0000)
+        // for code fetch, plus a second gigapage slot at VPN[2] = 0 (VA 0x0..0x4000_0000)
+        // that we rewrite for each permission test case.
+        let code_pte = ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT)
+            | PTE_V
+            | PTE_R
+            | PTE_W
+            | PTE_X
+            | PTE_A
+            | PTE_D;
+        hart.bus
+            .write(pt_pa + 2 * PTE_SIZE, 8, code_pte, Access::Store)
+            .unwrap();
+        hart.csrs
+            .write(SATP, (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_pa >> PAGE_SHIFT))
+            .unwrap();
+        hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
+        hart.csrs.write(SENVCFG, ENVCFG_WRITE_MASK).unwrap();
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // VA inside VPN[2]=0 mapping to data_pa (0x8000_2000 -> offset 0x2000 from 0x8000_0000).
+        let target_va = 0x2019u64;
+        let set_data_pte = |hart: &mut Hart, flags: u64| {
+            let pte = ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V | flags;
+            hart.bus.write(pt_pa, 8, pte, Access::Store).unwrap();
+            hart.tlb.flush_all();
+        };
+
+        // 1. Read-only (R=1, W=0, A=1, D=0): Zicbom succeeds, cbo.zero raises StorePage.
+        set_data_pte(&mut hart, PTE_R | PTE_A);
+        hart.regs.set(1, target_va);
+        for pc in [code_pa, code_pa + 4, code_pa + 8] {
+            hart.pc = pc;
+            assert_eq!(hart.execute(), Ok(pc + 4));
+        }
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+
+        // 2. Writable clean (R=1, W=1, A=1, D=0): Zicbom succeeds without needing D=1,
+        //    while cbo.zero raises StorePage under Svade.
+        set_data_pte(&mut hart, PTE_R | PTE_W | PTE_A);
+        hart.pc = code_pa;
+        assert_eq!(hart.execute(), Ok(code_pa + 4));
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+
+        // 3. Unaccessed (R=1, W=1, A=0, D=1): both Zicbom and cbo.zero raise StorePage.
+        set_data_pte(&mut hart, PTE_R | PTE_W | PTE_D);
+        hart.pc = code_pa + 4;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+
+        // 4. Execute-only (R=0, W=0, X=1, A=1): Zicbom faults when MXR=0, succeeds when MXR=1;
+        //    cbo.zero still faults when MXR=1.
+        set_data_pte(&mut hart, PTE_X | PTE_A | PTE_D);
+        hart.pc = code_pa + 8;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_MXR;
+        assert_eq!(hart.execute(), Ok(code_pa + 12));
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_MXR;
+
+        // 5. User page in S-mode: faults when SUM=0, succeeds when SUM=1 (and zeroes data_pa).
+        set_data_pte(&mut hart, PTE_R | PTE_W | PTE_U | PTE_A | PTE_D);
+        hart.pc = code_pa;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SUM;
+        hart.pc = code_pa;
+        assert_eq!(hart.execute(), Ok(code_pa + 4));
+        hart.pc = code_pa + 12;
+        assert_eq!(hart.execute(), Ok(code_pa + 16));
+        for addr in data_pa..data_pa + CACHE_BLOCK_SIZE {
+            assert_eq!(hart.bus.read(addr, 1, Access::Load).unwrap(), 0);
+        }
+        assert_eq!(
+            hart.bus
+                .read(data_pa + CACHE_BLOCK_SIZE, 1, Access::Load)
+                .unwrap(),
+            0xcc
+        );
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_SUM;
+
+        // 6. Non-canonical VA raises StorePage with raw rs1 in tval.
+        let non_canonical = 0x0000_0040_0000_2019u64;
+        hart.regs.set(1, non_canonical);
+        hart.pc = code_pa;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, non_canonical))
+        );
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, non_canonical))
+        );
+
+        // 7. Hardware A/D update: Zicbom sets A without setting D; cbo.zero sets both A and D.
+        hart.hw_ad_update = true;
+        hart.regs.set(1, target_va);
+        set_data_pte(&mut hart, PTE_R | PTE_W);
+        hart.pc = code_pa + 4;
+        assert_eq!(hart.execute(), Ok(code_pa + 8));
+        let pte_after_bom = hart.bus.read(pt_pa, 8, Access::Load).unwrap();
+        assert_ne!(pte_after_bom & PTE_A, 0);
+        assert_eq!(pte_after_bom & PTE_D, 0);
+
+        hart.pc = code_pa + 12;
+        assert_eq!(hart.execute(), Ok(code_pa + 16));
+        let pte_after_boz = hart.bus.read(pt_pa, 8, Access::Load).unwrap();
+        assert_ne!(pte_after_boz & PTE_A, 0);
+        assert_ne!(pte_after_boz & PTE_D, 0);
+        hart.hw_ad_update = false;
+
+        // 8. M-mode with MPRV=1, MPP=User and menvcfg=0: legality uses current M-mode
+        //    (no IllegalInstr), while translation uses MPP=User (faults on non-U page).
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.write(MENVCFG, 0).unwrap();
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV; // MPP=0 (User)
+        set_data_pte(&mut hart, PTE_R | PTE_W | PTE_A | PTE_D); // U=0
+        hart.pc = code_pa + 12;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, target_va))
+        );
+
+        // 9. Fault reading a PTE during Zicbom walk raises StoreAccess (not LoadAccess).
+        //    Execute from M-mode with MPRV=1, MPP=Supervisor so instruction fetch bypasses broken SATP.
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
+        hart.csrs.regs[SATP as usize] =
+            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000u64 >> PAGE_SHIFT);
+        hart.tlb.flush_all();
+        hart.csrs.regs[MSTATUS as usize] =
+            MSTATUS_RESET | MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT);
+        hart.pc = code_pa;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StoreAccess, target_va))
+        );
     }
 }

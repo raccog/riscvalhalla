@@ -72,6 +72,7 @@ pub const SSTATUS: u16 = 0x100;
 pub const SIE: u16 = 0x104;
 pub const STVEC: u16 = 0x105;
 pub const SCOUNTEREN: u16 = 0x106;
+pub const SENVCFG: u16 = 0x10a;
 pub const SSCRATCH: u16 = 0x140;
 pub const SEPC: u16 = 0x141;
 pub const SCAUSE: u16 = 0x142;
@@ -198,6 +199,12 @@ pub const SIP_WRITE_MASK: u64 = MIP_SSIP;
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
 pub const MENVCFG_FIOM: u64 = 1 << 0;
+pub const ENVCFG_CBIE_SHIFT: u32 = 4;
+pub const ENVCFG_CBIE_MASK: u64 = 0b11 << ENVCFG_CBIE_SHIFT;
+pub const ENVCFG_CBIE_RESERVED: u64 = 0b10;
+pub const ENVCFG_CBCFE: u64 = 1 << 6;
+pub const ENVCFG_CBZE: u64 = 1 << 7;
+pub const ENVCFG_WRITE_MASK: u64 = MENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 pub const MENVCFG_ADUE: u64 = 1 << 61;
 pub const MENVCFG_STCE: u64 = 1 << 63;
 
@@ -240,6 +247,16 @@ fn legalize_mstatus(old: u64, written: u64) -> u64 {
 fn legalize_tvec(old: u64, written: u64) -> u64 {
     if (written & 0b11) >= 2 {
         (written & !0b11) | (old & 0b11)
+    } else {
+        written
+    }
+}
+
+// CBIE (bits 5:4) is WARL; writing reserved 0b10 clears it to 0b00
+// (matching `xenvcfg_cbie: "Xenvcfg_ClearPermissions"` in sail.json).
+fn legalize_envcfg(_old: u64, written: u64) -> u64 {
+    if ((written & ENVCFG_CBIE_MASK) >> ENVCFG_CBIE_SHIFT) == ENVCFG_CBIE_RESERVED {
+        written & !ENVCFG_CBIE_MASK
     } else {
         written
     }
@@ -343,6 +360,9 @@ impl Csrs {
         csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
+        csrs.implement(
+            CsrEntry::new(SENVCFG, 0, ENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
+        );
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(SEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(SCAUSE, 0, u64::MAX, u64::MAX));
@@ -370,8 +390,10 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
-        // FIOM (bit 0) is the only implemented menvcfg field (matches sail.json writable_fiom).
-        csrs.implement(CsrEntry::new(MENVCFG, 0, MENVCFG_FIOM, u64::MAX));
+        // FIOM plus Zicbom (CBIE, CBCFE) and Zicboz (CBZE) control fields.
+        csrs.implement(
+            CsrEntry::new(MENVCFG, 0, ENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
+        );
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
@@ -722,10 +744,10 @@ mod tests {
         csrs.write(SIP, 0).unwrap();
         assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK & !SIP_WRITE_MASK);
 
-        // menvcfg exposes FIOM (bit 0) and ignores unimplemented fields.
+        // menvcfg exposes FIOM, CBIE, CBCFE, and CBZE and ignores unimplemented fields.
         csrs.privilege = Privilege::Machine;
         csrs.write(MENVCFG, u64::MAX).unwrap();
-        assert_eq!(csrs.read(MENVCFG).unwrap(), MENVCFG_FIOM);
+        assert_eq!(csrs.read(MENVCFG).unwrap(), ENVCFG_WRITE_MASK);
     }
 
     #[test]
@@ -1158,6 +1180,76 @@ mod tests {
         assert_eq!(
             csrs.read(0x3ff),
             Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+    }
+
+    #[test]
+    fn envcfg_cbo_fields_cbie_warl_and_privilege_checks() {
+        let mut csrs = Csrs::new();
+        assert_eq!(csrs.read(MENVCFG).unwrap(), 0);
+        assert_eq!(csrs.read(SENVCFG).unwrap(), 0);
+
+        for csr in [MENVCFG, SENVCFG] {
+            // Writing all 1s exposes only FIOM, CBIE, CBCFE, and CBZE.
+            csrs.write(csr, u64::MAX).unwrap();
+            assert_eq!(csrs.read(csr).unwrap(), ENVCFG_WRITE_MASK);
+
+            // Valid CBIE values (0b00, 0b01, 0b11) stick.
+            for cbie in [0b00u64, 0b01, 0b11] {
+                let val = MENVCFG_FIOM | (cbie << ENVCFG_CBIE_SHIFT) | ENVCFG_CBCFE | ENVCFG_CBZE;
+                csrs.write(csr, val).unwrap();
+                assert_eq!(csrs.read(csr).unwrap(), val);
+            }
+
+            // Reserved CBIE=0b10 clears CBIE to 0b00 while keeping sibling fields.
+            let with_reserved = MENVCFG_FIOM | (0b10 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBZE;
+            csrs.write(csr, with_reserved).unwrap();
+            assert_eq!(csrs.read(csr).unwrap(), MENVCFG_FIOM | ENVCFG_CBZE);
+
+            // CSRRS/CSRRC producing CBIE=0b10 also legalize CBIE to 0b00.
+            csrs.write(csr, ENVCFG_CBCFE).unwrap();
+            csrs.bitset(csr, 0b10 << ENVCFG_CBIE_SHIFT).unwrap();
+            assert_eq!(csrs.read(csr).unwrap(), ENVCFG_CBCFE);
+
+            csrs.write(csr, (0b11 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBCFE)
+                .unwrap();
+            csrs.bitclear(csr, 0b01 << ENVCFG_CBIE_SHIFT).unwrap();
+            assert_eq!(csrs.read(csr).unwrap(), ENVCFG_CBCFE);
+        }
+
+        // Privilege checks: senvcfg is R/W in S-mode (even when TVM=1), traps in U-mode;
+        // menvcfg traps in S-mode and U-mode.
+        csrs.bitset(MSTATUS, MSTATUS_TVM).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(MENVCFG),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.write(SENVCFG, ENVCFG_CBZE).unwrap();
+        assert_eq!(csrs.read(SENVCFG).unwrap(), ENVCFG_CBZE);
+
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(SENVCFG),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(SENVCFG, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // Sstc/ADUE bits remain writable alongside CBIE legalization on menvcfg.
+        csrs.privilege = Privilege::Machine;
+        csrs.enable_sstc();
+        csrs.enable_adue_bit();
+        csrs.write(
+            MENVCFG,
+            MENVCFG_STCE | MENVCFG_ADUE | (0b10 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBZE,
+        )
+        .unwrap();
+        assert_eq!(
+            csrs.read(MENVCFG).unwrap(),
+            MENVCFG_STCE | MENVCFG_ADUE | ENVCFG_CBZE
         );
     }
 }

@@ -95,6 +95,7 @@ pub const FUNCT3_ZIMOP: u32 = 0b100;
 
 pub const FUNCT3_FENCE: u32 = 0b000;
 pub const FUNCT3_FENCE_I: u32 = 0b001;
+pub const FUNCT3_CBO: u32 = 0b010;
 
 // Zimop encodings within SYSTEM (funct3 = 0b100):
 // MOP.R.n  (32 variants): funct12 matches 1-00--0111--
@@ -295,6 +296,10 @@ pub const RM_DYN: u32 = 0b111;
 
 pub const FUNCT12_ECALL: u32 = 0x000;
 pub const FUNCT12_EBREAK: u32 = 0x001;
+pub const FUNCT12_CBO_INVAL: u32 = 0x000;
+pub const FUNCT12_CBO_CLEAN: u32 = 0x001;
+pub const FUNCT12_CBO_FLUSH: u32 = 0x002;
+pub const FUNCT12_CBO_ZERO: u32 = 0x004;
 pub const FUNCT12_SRET: u32 = 0x102;
 pub const FUNCT12_WFI: u32 = 0x105;
 pub const FUNCT12_SFENCE_W_INVAL: u32 = 0x180;
