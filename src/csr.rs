@@ -77,7 +77,14 @@ pub const SEPC: u16 = 0x141;
 pub const SCAUSE: u16 = 0x142;
 pub const STVAL: u16 = 0x143;
 pub const SIP: u16 = 0x144;
+pub const STIMECMP: u16 = 0x14d;
 pub const SATP: u16 = 0x180;
+
+// Physical Memory Protection CSRs (RV64 uses even pmpcfg0..pmpcfg14)
+pub const PMPCFG0: u16 = 0x3a0;
+pub const PMPADDR0: u16 = 0x3b0;
+pub const PMP_COUNT: u16 = 64;
+pub const PMPADDR_MASK: u64 = 0x003f_ffff_ffff_ffff;
 
 // Unprivileged counters
 pub const CYCLE: u16 = 0xc00;
@@ -191,6 +198,8 @@ pub const SIP_WRITE_MASK: u64 = MIP_SSIP;
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
 pub const MENVCFG_FIOM: u64 = 1 << 0;
+pub const MENVCFG_ADUE: u64 = 1 << 61;
+pub const MENVCFG_STCE: u64 = 1 << 63;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -287,6 +296,7 @@ pub struct Csrs {
     /// Set when the retiring instruction wrote minstret directly so tick_counters
     /// leaves the written value intact rather than incrementing past it.
     pub instret_written: bool,
+    sstc_enabled: bool,
     table: BTreeMap<u16, CsrEntry>,
 }
 
@@ -303,6 +313,7 @@ impl Csrs {
             hw_mip: 0,
             privilege: Privilege::Machine,
             instret_written: false,
+            sstc_enabled: false,
             table: BTreeMap::new(),
         };
 
@@ -391,6 +402,41 @@ impl Csrs {
         self.table.insert(entry.addr, entry);
     }
 
+    /// Enable the Sstc supervisor timer extension (`stimecmp` CSR `0x14d` and
+    /// `menvcfg.STCE`), used by modern xv6-riscv kernels for S-mode timer ticks.
+    pub fn enable_sstc(&mut self) {
+        self.sstc_enabled = true;
+        if let Some(entry) = self.table.get_mut(&MENVCFG) {
+            entry.write_mask |= MENVCFG_STCE;
+        }
+        // Reset stimecmp to u64::MAX so enabling STCE never fires a spurious STIP.
+        self.implement(CsrEntry::new(STIMECMP, u64::MAX, u64::MAX, u64::MAX));
+        self.regs[STIMECMP as usize] = u64::MAX;
+    }
+
+    /// Expose `menvcfg.ADUE` (Svadu control bit) as writable.
+    pub fn enable_adue_bit(&mut self) {
+        if let Some(entry) = self.table.get_mut(&MENVCFG) {
+            entry.write_mask |= MENVCFG_ADUE;
+        }
+    }
+
+    /// Expose RV64 PMP configuration and address CSRs (`pmpcfg0..pmpcfg14` even,
+    /// `pmpaddr0..pmpaddr63`) as M-mode R/W registers so kernels like xv6-riscv
+    /// that unlock physical memory via `pmpaddr0`/`pmpcfg0` at boot do not trap.
+    pub fn enable_pmp_csrs(&mut self) {
+        for i in (0..16u16).step_by(2) {
+            self.implement(CsrEntry::new(PMPCFG0 + i, 0, u64::MAX, u64::MAX));
+        }
+        for i in 0..PMP_COUNT {
+            self.implement(CsrEntry::new(PMPADDR0 + i, 0, PMPADDR_MASK, PMPADDR_MASK));
+        }
+    }
+
+    pub fn sstc_active(&self) -> bool {
+        self.sstc_enabled && (self.regs[MENVCFG as usize] & MENVCFG_STCE) != 0
+    }
+
     pub fn reset(&mut self) {
         self.regs.fill(0);
         self.hw_mip = 0;
@@ -407,8 +453,21 @@ impl Csrs {
         self.hw_mip = bits & HW_MIP_MASK;
     }
 
+    fn effective_mip_raw(&self) -> u64 {
+        let mut raw = self.regs[MIP as usize] | self.hw_mip;
+        // Per Sstc spec, when menvcfg.STCE=1, mip.STIP is driven exclusively by
+        // the `time >= stimecmp` comparator rather than software writes to mip.
+        if self.sstc_active() {
+            raw &= !MIP_STIP;
+            if self.regs[TIME as usize] >= self.regs[STIMECMP as usize] {
+                raw |= MIP_STIP;
+            }
+        }
+        raw
+    }
+
     pub fn effective_mip(&self) -> u64 {
-        (self.regs[MIP as usize] | self.hw_mip) & ALL_INT_MASK
+        self.effective_mip_raw() & ALL_INT_MASK
     }
 
     pub fn fp_enabled(&self) -> bool {
@@ -450,6 +509,15 @@ impl Csrs {
                 return Err(Trap::exception(Exception::IllegalInstr, 0));
             }
         }
+        // Per Sstc spec, S-mode access to stimecmp traps unless both
+        // menvcfg.STCE and mcounteren.TM (bit 1) are set.
+        if addr == STIMECMP
+            && self.privilege == Privilege::Supervisor
+            && ((self.regs[MENVCFG as usize] & MENVCFG_STCE) == 0
+                || (self.regs[MCOUNTEREN as usize] & (1 << 1)) == 0)
+        {
+            return Err(Trap::exception(Exception::IllegalInstr, 0));
+        }
         // mstatus.TVM traps satp reads and writes from S-mode, not other S CSRs.
         if addr == SATP
             && self.privilege == Privilege::Supervisor
@@ -467,7 +535,7 @@ impl Csrs {
         let entry = self.check_access(addr, false)?;
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
         let raw = if backing == MIP as usize {
-            self.regs[backing] | self.hw_mip
+            self.effective_mip_raw()
         } else {
             self.regs[backing]
         };
@@ -504,6 +572,10 @@ impl Csrs {
         // Interrupts not delegated in mideleg are read-only zero in sie and sip.
         if matches!(addr, SIE | SIP) {
             write_mask &= self.regs[MIDELEG as usize];
+        }
+        // Per Sstc spec, mip.STIP is read-only when menvcfg.STCE=1.
+        if backing == MIP as usize && self.sstc_active() {
+            write_mask &= !MIP_STIP;
         }
         let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
@@ -965,5 +1037,78 @@ mod tests {
         csrs.set_hw_mip(0);
         assert_eq!(csrs.read(MIP).unwrap(), 0);
         assert_eq!(csrs.read(SIP).unwrap(), 0);
+    }
+
+    #[test]
+    fn sstc_gating_and_hardware_stip_semantics() {
+        let mut csrs = Csrs::new();
+        // Disabled by default so Sm arch-tests keep exact riscvalhalla-rv64gc behavior.
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+        assert_eq!(csrs.read(MENVCFG).unwrap() & MENVCFG_STCE, 0);
+
+        csrs.enable_sstc();
+        assert_eq!(csrs.read(STIMECMP).unwrap(), u64::MAX);
+        csrs.write(MIDELEG, S_INT_MASK).unwrap();
+
+        // In S-mode, stimecmp traps until both menvcfg.STCE and mcounteren.TM are set.
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MCOUNTEREN, 1 << 1).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(STIMECMP).unwrap(), u64::MAX);
+
+        // When STCE=1, mip.STIP is driven exclusively by time >= stimecmp and is RO.
+        csrs.regs[TIME as usize] = 100;
+        csrs.write(STIMECMP, 105).unwrap();
+        assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MIP, MIP_STIP).unwrap();
+        assert_eq!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+
+        csrs.regs[TIME as usize] = 105;
+        assert_ne!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+        assert_ne!(csrs.effective_mip() & MIP_STIP, 0);
+
+        // Re-arming stimecmp clears STIP immediately.
+        csrs.privilege = Privilege::Supervisor;
+        csrs.write(STIMECMP, 200).unwrap();
+        assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+    }
+
+    #[test]
+    fn pmp_csrs_enable_and_privilege_checks() {
+        let mut csrs = Csrs::new();
+        assert_eq!(
+            csrs.write(PMPADDR0, 0x3fff_ffff_ffff_ffff),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        csrs.enable_pmp_csrs();
+        csrs.write(PMPADDR0, u64::MAX).unwrap();
+        assert_eq!(csrs.read(PMPADDR0).unwrap(), PMPADDR_MASK);
+        csrs.write(PMPCFG0, 0xf).unwrap();
+        assert_eq!(csrs.read(PMPCFG0).unwrap(), 0xf);
+
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            csrs.read(PMPADDR0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
     }
 }

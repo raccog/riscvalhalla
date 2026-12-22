@@ -17,15 +17,11 @@ const L1_WAYS: usize = 2;
 const L2_SETS: usize = 4;
 const L2_WAYS: usize = 2;
 
-/// Checks Sv39 leaf PTE permission and A/D bits against the effective privilege
-/// mode and `mstatus.{SUM,MXR}`. Shared by the TLB fast path and page-table walk.
+/// Checks Sv39 leaf PTE privilege and RWX permission bits against the effective
+/// privilege mode and `mstatus.{SUM,MXR}` without enforcing A/D bits.
 #[inline]
-pub fn pte_permits(flags: u8, access: Access, privilege: Privilege, mstatus: u64) -> bool {
+pub fn pte_permits_rwx(flags: u8, access: Access, privilege: Privilege, mstatus: u64) -> bool {
     let f = flags as u64;
-    // Under Svade, A=0 always faults; software sets A in memory.
-    if (f & PTE_A) == 0 {
-        return false;
-    }
     let is_user_page = (f & PTE_U) != 0;
     match privilege {
         Privilege::User => {
@@ -44,8 +40,24 @@ pub fn pte_permits(flags: u8, access: Access, privilege: Privilege, mstatus: u64
     match access {
         Access::Fetch => (f & PTE_X) != 0,
         Access::Load => (f & PTE_R) != 0 || ((mstatus & MSTATUS_MXR) != 0 && (f & PTE_X) != 0),
-        Access::Store => (f & PTE_W) != 0 && (f & PTE_D) != 0,
+        Access::Store => (f & PTE_W) != 0,
     }
+}
+
+/// Checks Sv39 leaf PTE permission and A/D bits against the effective privilege
+/// mode and `mstatus.{SUM,MXR}`. Shared by the TLB fast path and page-table walk.
+#[inline]
+pub fn pte_permits(flags: u8, access: Access, privilege: Privilege, mstatus: u64) -> bool {
+    let f = flags as u64;
+    // Under Svade, A=0 always faults; under Svadu, missing A/D causes a TLB
+    // miss so the page-table walk updates the PTE in memory.
+    if (f & PTE_A) == 0 {
+        return false;
+    }
+    if access == Access::Store && (f & PTE_D) == 0 {
+        return false;
+    }
+    pte_permits_rwx(flags, access, privilege, mstatus)
 }
 
 #[derive(Clone, Copy, Default)]

@@ -7,6 +7,7 @@ use crate::elf::{ET_EXEC, Elf, PT_LOAD};
 use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, Plic};
 use crate::trap::{Exception, Trap};
 use crate::uart::Uart16550;
+use crate::virtio::VirtioBlk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -82,46 +83,75 @@ impl Ram {
         let size = self.len();
         len != 0 && len <= 8 && len <= size && offset <= size - len
     }
-}
-
-impl Device for Ram {
-    fn read(&mut self, offset: u64, len: u64) -> Result<u64, BusError> {
+    #[inline]
+    fn read_fast(&self, offset: u64, len: u64) -> Result<u64, BusError> {
         if !self.in_bounds(offset, len) {
             return Err(BusError);
         }
         let off = offset as usize;
-        let mut value = 0u64;
-        for i in 0..len as usize {
-            value |= (self.data[off + i] as u64) << (8 * i);
-        }
-        Ok(value)
+        let val = match len {
+            1 => self.data[off] as u64,
+            2 => u16::from_le_bytes(self.data[off..off + 2].try_into().unwrap()) as u64,
+            4 => u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap()) as u64,
+            8 => u64::from_le_bytes(self.data[off..off + 8].try_into().unwrap()),
+            _ => {
+                let mut value = 0u64;
+                for i in 0..len as usize {
+                    value |= (self.data[off + i] as u64) << (8 * i);
+                }
+                value
+            }
+        };
+        Ok(val)
     }
 
-    fn write(&mut self, offset: u64, len: u64, value: u64) -> Result<(), BusError> {
+    #[inline]
+    fn write_fast(&mut self, offset: u64, len: u64, value: u64) -> Result<(), BusError> {
         if !self.in_bounds(offset, len) {
             return Err(BusError);
         }
         let off = offset as usize;
-        for i in 0..len as usize {
-            self.data[off + i] = (value >> (8 * i)) as u8;
+        match len {
+            1 => self.data[off] = value as u8,
+            2 => self.data[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+            4 => self.data[off..off + 4].copy_from_slice(&(value as u32).to_le_bytes()),
+            8 => self.data[off..off + 8].copy_from_slice(&value.to_le_bytes()),
+            _ => {
+                for i in 0..len as usize {
+                    self.data[off + i] = (value >> (8 * i)) as u8;
+                }
+            }
         }
         Ok(())
     }
 
-    fn fetch(&self, offset: u64) -> Result<u32, BusError> {
+    #[inline]
+    fn fetch_fast(&self, offset: u64) -> Result<u32, BusError> {
         let size = self.len();
         if size < 2 || offset > size - 2 {
             return Err(BusError);
         }
-        // A full instruction is 32 bits, but a compressed one at the end of a
-        // region only has 16 bits behind it; let the decoder decide the width.
-        let width = 4u64.min(size - offset);
         let off = offset as usize;
-        let mut instr = 0u32;
-        for i in 0..width as usize {
-            instr |= (self.data[off + i] as u32) << (8 * i);
+        if offset <= size - 4 {
+            return Ok(u32::from_le_bytes(
+                self.data[off..off + 4].try_into().unwrap(),
+            ));
         }
-        Ok(instr)
+        Ok(u16::from_le_bytes(self.data[off..off + 2].try_into().unwrap()) as u32)
+    }
+}
+
+impl Device for Ram {
+    fn read(&mut self, offset: u64, len: u64) -> Result<u64, BusError> {
+        self.read_fast(offset, len)
+    }
+
+    fn write(&mut self, offset: u64, len: u64, value: u64) -> Result<(), BusError> {
+        self.write_fast(offset, len, value)
+    }
+
+    fn fetch(&self, offset: u64) -> Result<u32, BusError> {
+        self.fetch_fast(offset)
     }
 
     fn is_ram(&self) -> bool {
@@ -140,7 +170,6 @@ impl Device for Ram {
 struct MappedDevice {
     base: u64,
     size: u64,
-    irq: Option<u32>,
     device: Box<dyn Device>,
 }
 
@@ -158,10 +187,16 @@ pub struct BusIrqState {
 
 #[derive(Default)]
 pub struct Bus {
+    /// Dedicated fast-path contiguous DRAM window (populated by
+    /// `load_elf_into_ram`) so normal instruction fetches and loads/stores
+    /// bypass `BTreeMap` lookup and dynamic dispatch.
+    dram: Option<(u64, Ram)>,
     devices: BTreeMap<u64, MappedDevice>,
     clint_base: Option<u64>,
     plic_base: Option<u64>,
     uart_base: Option<u64>,
+    virtio_base: Option<u64>,
+    irq_devices: Vec<(u64, u32)>,
 }
 
 impl Bus {
@@ -179,7 +214,6 @@ impl Bus {
         self.devices.entry(base).or_insert_with(|| MappedDevice {
             base,
             size,
-            irq: None,
             device: Box::new(Ram::from_bytes(data)),
         });
     }
@@ -202,23 +236,44 @@ impl Bus {
         if device.as_any().is::<Uart16550>() {
             self.uart_base = Some(base);
         }
+        if device.as_any().is::<VirtioBlk>() {
+            self.virtio_base = Some(base);
+        }
+        self.irq_devices.retain(|&(b, _)| b != base);
+        if let Some(id) = irq {
+            self.irq_devices.push((base, id));
+        }
         self.devices.insert(
             base,
             MappedDevice {
                 base,
                 size,
-                irq,
                 device,
             },
         );
     }
 
     pub fn ram_ranges(&self) -> Vec<(u64, u64)> {
-        self.devices
+        let mut ranges: Vec<(u64, u64)> = self
+            .devices
             .values()
             .filter(|m| m.device.is_ram())
             .map(|m| (m.base, m.size))
-            .collect()
+            .collect();
+        if let Some((base, ref ram)) = self.dram {
+            ranges.push((base, ram.len()));
+            ranges.sort_by_key(|&(b, _)| b);
+        }
+        ranges
+    }
+
+    #[inline]
+    fn dram_contains(&self, addr: u64, len: u64) -> bool {
+        if let Some((base, ref ram)) = self.dram {
+            let size = ram.len();
+            return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
+        }
+        false
     }
 
     fn find(&self, addr: u64, len: u64) -> Option<&MappedDevice> {
@@ -238,16 +293,30 @@ impl Bus {
     }
 
     pub fn contains(&self, addr: u64, len: u64) -> bool {
-        self.find(addr, len).is_some()
+        self.dram_contains(addr, len) || self.find(addr, len).is_some()
     }
 
+    #[inline]
     pub fn is_mmio(&self, addr: u64) -> bool {
+        if self.dram_contains(addr, 1) {
+            return false;
+        }
         self.find(addr, 1).is_some_and(|m| !m.device.is_ram())
     }
 
+    #[inline]
     pub fn fetch(&self, pc: u64) -> Result<u32, Trap> {
         if pc & 1 != 0 {
             return Err(Trap::exception(Exception::InstrMisalign, pc));
+        }
+        if let Some((base, ref ram)) = self.dram
+            && pc >= base
+            && ram.len() >= 2
+            && (pc - base) <= (ram.len() - 2)
+        {
+            return ram
+                .fetch_fast(pc - base)
+                .map_err(|_| Trap::exception(Exception::InstrAccess, pc));
         }
         let Some(entry) = self.find(pc, 2) else {
             return Err(Trap::exception(Exception::InstrAccess, pc));
@@ -258,7 +327,18 @@ impl Bus {
             .map_err(|_| Trap::exception(Exception::InstrAccess, pc))
     }
 
+    #[inline]
     pub fn read(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+        if let Some((base, ref ram)) = self.dram
+            && len != 0
+            && len <= ram.len()
+            && addr >= base
+            && (addr - base) <= (ram.len() - len)
+        {
+            return ram
+                .read_fast(addr - base, len)
+                .map_err(|_| access_fault(access, addr));
+        }
         let Some(entry) = self.find_mut(addr, len) else {
             return Err(access_fault(access, addr));
         };
@@ -269,20 +349,98 @@ impl Bus {
             .map_err(|_| access_fault(access, addr))
     }
 
+    #[inline]
     pub fn write(&mut self, addr: u64, len: u64, value: u64, access: Access) -> Result<(), Trap> {
+        if let Some((base, ref mut ram)) = self.dram
+            && len != 0
+            && len <= ram.len()
+            && addr >= base
+            && (addr - base) <= (ram.len() - len)
+        {
+            return ram
+                .write_fast(addr - base, len, value)
+                .map_err(|_| access_fault(access, addr));
+        }
         let Some(entry) = self.find_mut(addr, len) else {
             return Err(access_fault(access, addr));
         };
-        let off = addr - entry.base;
+        let entry_base = entry.base;
+        let off = addr - entry_base;
         entry
             .device
             .write(off, len, value)
-            .map_err(|_| access_fault(access, addr))
+            .map_err(|_| access_fault(access, addr))?;
+        let needs_dma = entry
+            .device
+            .as_any_mut()
+            .downcast_mut::<VirtioBlk>()
+            .is_some_and(|v| v.take_notify());
+        if needs_dma {
+            self.service_virtio(entry_base);
+        }
+        Ok(())
+    }
+
+    fn service_virtio(&mut self, base: u64) {
+        let Some(mut mapped) = self.devices.remove(&base) else {
+            return;
+        };
+        if let Some(virtio) = mapped.device.as_any_mut().downcast_mut::<VirtioBlk>() {
+            virtio.process_queue(self);
+        }
+        self.devices.insert(base, mapped);
+    }
+
+    pub fn dma_read_bytes(&self, paddr: u64, buf: &mut [u8]) -> Result<(), BusError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let len = buf.len() as u64;
+        if let Some((base, ref ram)) = self.dram
+            && len <= ram.len()
+            && paddr >= base
+            && (paddr - base) <= (ram.len() - len)
+        {
+            let off = (paddr - base) as usize;
+            buf.copy_from_slice(&ram.data[off..off + buf.len()]);
+            return Ok(());
+        }
+        let entry = self.find(paddr, len).ok_or(BusError)?;
+        let ram = entry.device.as_any().downcast_ref::<Ram>().ok_or(BusError)?;
+        let off = (paddr - entry.base) as usize;
+        buf.copy_from_slice(&ram.data[off..off + buf.len()]);
+        Ok(())
+    }
+
+    pub fn dma_write_bytes(&mut self, paddr: u64, buf: &[u8]) -> Result<(), BusError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let len = buf.len() as u64;
+        if let Some((base, ref mut ram)) = self.dram
+            && len <= ram.len()
+            && paddr >= base
+            && (paddr - base) <= (ram.len() - len)
+        {
+            let off = (paddr - base) as usize;
+            ram.data[off..off + buf.len()].copy_from_slice(buf);
+            return Ok(());
+        }
+        let entry = self.find_mut(paddr, len).ok_or(BusError)?;
+        let base = entry.base;
+        let ram = entry
+            .device
+            .as_any_mut()
+            .downcast_mut::<Ram>()
+            .ok_or(BusError)?;
+        let off = (paddr - base) as usize;
+        ram.data[off..off + buf.len()].copy_from_slice(buf);
+        Ok(())
     }
 
     pub fn tick(&mut self) {
-        for entry in self.devices.values_mut() {
-            entry.device.tick();
+        if let Some(clint) = self.clint_mut() {
+            clint.tick();
         }
     }
 
@@ -301,13 +459,20 @@ impl Bus {
         let mut mtime = None;
 
         if let Some(plic_base) = self.plic_base {
-            let irq_lines: Vec<(u32, bool)> = self
-                .devices
-                .values()
-                .filter_map(|m| m.irq.map(|id| (id, m.device.irq_pending())))
-                .collect();
+            // Collect IRQ lines onto the stack so polling on every instruction
+            // step never allocates on the heap.
+            let mut irq_lines = [(0u32, false); 16];
+            let mut count = 0usize;
+            for &(dev_base, id) in &self.irq_devices {
+                if count < irq_lines.len()
+                    && let Some(m) = self.devices.get(&dev_base)
+                {
+                    irq_lines[count] = (id, m.device.irq_pending());
+                    count += 1;
+                }
+            }
             if let Some(plic) = self.device_mut::<Plic>(plic_base) {
-                for (id, asserted) in irq_lines {
+                for &(id, asserted) in &irq_lines[..count] {
                     plic.set_irq(id, asserted);
                 }
                 if plic.context_irq(PLIC_CONTEXT_M) {
@@ -372,6 +537,15 @@ impl Bus {
             .and_then(|b| self.device_mut::<Uart16550>(b))
     }
 
+    pub fn virtio(&self) -> Option<&VirtioBlk> {
+        self.virtio_base.and_then(|b| self.device::<VirtioBlk>(b))
+    }
+
+    pub fn virtio_mut(&mut self) -> Option<&mut VirtioBlk> {
+        self.virtio_base
+            .and_then(|b| self.device_mut::<VirtioBlk>(b))
+    }
+
     pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
         if elf.header.kind != ET_EXEC {
             return Err("tried to load a non-executable ELF file");
@@ -383,6 +557,40 @@ impl Bus {
                 self.insert_ram(segment.header.paddr, data);
             }
         }
+        Ok(())
+    }
+
+    /// Loads an ELF's `PT_LOAD` segments into a single contiguous DRAM window
+    /// `[dram_base, dram_base + dram_size)` so accesses spanning segment ends
+    /// or DMA buffers never cross separate `Ram` regions.
+    pub fn load_elf_into_ram(
+        &mut self,
+        elf: &Elf,
+        dram_base: u64,
+        dram_size: u64,
+    ) -> Result<(), &'static str> {
+        if elf.header.kind != ET_EXEC {
+            return Err("tried to load a non-executable ELF file");
+        }
+        let mut ram = vec![0u8; dram_size as usize];
+        let dram_end = dram_base
+            .checked_add(dram_size)
+            .ok_or("DRAM range overflow")?;
+        for segment in &elf.segments {
+            if segment.header.kind != PT_LOAD {
+                continue;
+            }
+            let paddr = segment.header.paddr;
+            let memsz = segment.header.memsz;
+            let seg_end = paddr.checked_add(memsz).ok_or("ELF segment overflow")?;
+            if paddr < dram_base || seg_end > dram_end {
+                return Err("ELF segment outside DRAM range");
+            }
+            let off = (paddr - dram_base) as usize;
+            let copy_len = (segment.header.filesz as usize).min(segment.data.len());
+            ram[off..off + copy_len].copy_from_slice(&segment.data[..copy_len]);
+        }
+        self.dram = Some((dram_base, Ram::from_bytes(ram)));
         Ok(())
     }
 }

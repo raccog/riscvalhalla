@@ -30,6 +30,9 @@ pub struct Plic {
     priorities: [u32; PLIC_NUM_SOURCES],
     level: [bool; PLIC_NUM_SOURCES],
     pending: [bool; PLIC_NUM_SOURCES],
+    /// Bitmask mirror of `pending` (bits 1..63) so `highest_pending` is O(1)
+    /// when no external interrupts are pending.
+    pending_mask: u64,
     claimed: [bool; PLIC_NUM_SOURCES],
     enables: [[u32; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS],
     thresholds: [u32; PLIC_NUM_CONTEXTS],
@@ -47,6 +50,7 @@ impl Plic {
             priorities: [0; PLIC_NUM_SOURCES],
             level: [false; PLIC_NUM_SOURCES],
             pending: [false; PLIC_NUM_SOURCES],
+            pending_mask: 0,
             claimed: [false; PLIC_NUM_SOURCES],
             enables: [[0; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS],
             thresholds: [0; PLIC_NUM_CONTEXTS],
@@ -65,6 +69,7 @@ impl Plic {
         // completion on this source.
         if asserted && !self.claimed[idx] {
             self.pending[idx] = true;
+            self.pending_mask |= 1u64 << idx;
         }
     }
 
@@ -77,16 +82,22 @@ impl Plic {
     /// Highest-priority pending and enabled source exceeding `ctx`'s threshold
     /// (lowest source ID breaks ties, per PLIC spec).
     fn highest_pending(&self, ctx: usize) -> u32 {
+        let enabled_mask =
+            (self.enables[ctx][0] as u64) | ((self.enables[ctx][1] as u64) << 32);
+        let mut active = self.pending_mask & enabled_mask;
+        if active == 0 {
+            return 0;
+        }
         let threshold = self.thresholds[ctx];
         let mut best_src = 0u32;
         let mut best_prio = threshold;
-        for src in 1..PLIC_NUM_SOURCES {
-            if self.pending[src] && self.is_enabled(ctx, src) {
-                let prio = self.priorities[src];
-                if prio > best_prio {
-                    best_prio = prio;
-                    best_src = src as u32;
-                }
+        while active != 0 {
+            let src = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let prio = self.priorities[src];
+            if prio > best_prio {
+                best_prio = prio;
+                best_src = src as u32;
             }
         }
         best_src
@@ -102,6 +113,7 @@ impl Plic {
         if src != 0 {
             let idx = src as usize;
             self.pending[idx] = false;
+            self.pending_mask &= !(1u64 << idx);
             self.claimed[idx] = true;
         }
         src
@@ -122,6 +134,7 @@ impl Plic {
             // Level-triggered source still asserted re-triggers immediately.
             if self.level[idx] {
                 self.pending[idx] = true;
+                self.pending_mask |= 1u64 << idx;
             }
         }
     }
@@ -220,6 +233,7 @@ impl Device for Plic {
         self.priorities.fill(0);
         self.level.fill(false);
         self.pending.fill(false);
+        self.pending_mask = 0;
         self.claimed.fill(false);
         self.enables = [[0; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS];
         self.thresholds.fill(0);

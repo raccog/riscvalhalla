@@ -10,6 +10,8 @@ repository. It is the single source of truth for agent instructions;
 make tests                 # build ISA suites and run cargo test
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
+make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
+make xv6                   # build xv6-riscv and boot it in the simulator
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -30,6 +32,14 @@ anything starting with a dash, so options go through `SIM_ARGS`):
 cargo run --bin simulate -- --trace riscv-tests/isa/rv64ui-p-add
 cargo run --bin simulate -- --max-steps N <elf>
 make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
+```
+
+Boot an xv6-riscv kernel and disk image with the `xv6` binary target (or `make xv6`):
+
+```
+make xv6-riscv
+make xv6
+cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
 ```
 
 When a failing test does not say enough to localize itself, diff our PC stream
@@ -114,18 +124,27 @@ dependencies). RTL is intended but not yet present.
 - `src/plic.rs` — RISC-V PLIC with 64 sources, M-mode (context 0 → `MEIP`)
   and S-mode (context 1 → `SEIP`) targets, priority/threshold arbitration,
   and gateway claim/complete state machine.
+- `src/virtio.rs` — minimal VirtIO 1.1+ MMIO block device (`virtio-blk`)
+  with a single virtqueue, DMA reads/writes against guest RAM, capacity config
+  space, and interrupt status/ack.
 - `src/trap.rs` — `Exception`, `Interrupt`, and `Trap` types plus display
   formatting for trace output.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
-- `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`)
-  and memory-map constants (DRAM at `0x8000_0000`, CLINT at `0x0200_0000`,
-  PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC IRQ 10, HTIF
-  `TOHOST_PASS`) shared by `simulate` and the test harnesses.
+- `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`,
+  `setup_xv6_platform`, `load_xv6`) and memory-map constants (DRAM at
+  `0x8000_0000`, CLINT at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at
+  `0x1000_0000` on PLIC IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1,
+  HTIF `TOHOST_PASS`) shared by `simulate`, `xv6`, and the test harnesses.
 - `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
+- `src/bin/xv6.rs` — CLI runner (`xv6 [OPTIONS] <kernel-elf> [fs.img]`) that
+  boots xv6-riscv with 128 MiB contiguous DRAM, CLINT, PLIC, 16550 UART
+  console (interactive TTY with `Ctrl-A x` exit or scripted `--input`/`--until`),
+  VirtIO-blk disk image (in-memory by default, `--persist` to write back),
+  Sstc (`stimecmp`), PMP CSRs, and hardware PTE A/D bit updates.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test

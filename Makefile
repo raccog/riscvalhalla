@@ -1,7 +1,8 @@
 RISCV_PREFIX ?= riscv64-elf-
 SIM_BIN      := target/debug/simulate
+XV6_BIN      := target/release/xv6
 
-.PHONY: all tests clean lint sim sail saildiff riscv-tests riscv-arch-test
+.PHONY: all tests clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
@@ -14,6 +15,10 @@ tests: riscv-tests riscv-arch-test
 sim: riscv-tests riscv-arch-test
 	@cargo build --quiet --bin simulate
 	./$(SIM_BIN) $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+
+xv6: xv6-riscv
+	@cargo build --quiet --release --bin xv6
+	./$(XV6_BIN) $(XV6_ARGS) xv6-riscv/kernel/kernel xv6-riscv/fs.img
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add
@@ -98,3 +103,6 @@ ARCH_TEST_EXTENSIONS := I,M,F,D,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,Z
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
+
+xv6-riscv:
+	make -C xv6-riscv TOOLPREFIX=$(RISCV_PREFIX) kernel/kernel fs.img

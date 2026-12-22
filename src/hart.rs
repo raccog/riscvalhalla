@@ -4,7 +4,7 @@ use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
-use crate::tlb::{Tlb, pte_permits};
+use crate::tlb::{Tlb, pte_permits_rwx};
 use crate::trap::{Exception, Interrupt, Trap};
 
 /// Upper bound on cycles spent stalled inside WFI before retiring so a stray
@@ -26,6 +26,9 @@ pub struct Hart {
 
     pub trapped: bool,
     pub last_trap: Option<Trap>,
+    /// When true, Sv39 page-table walks atomically set PTE A (and D on store)
+    /// bits in memory instead of raising Svade page faults (required by xv6-riscv).
+    pub hw_ad_update: bool,
 
     wfi_wait: Option<u64>,
 }
@@ -51,6 +54,7 @@ impl Hart {
             reserve_size: 0,
             trapped: false,
             last_trap: None,
+            hw_ad_update: false,
             wfi_wait: None,
         }
     }
@@ -60,6 +64,22 @@ impl Hart {
         self.tlb.flush_all();
         self.pc = elf.header.entry;
         Ok(())
+    }
+
+    pub fn load_elf_into_ram(
+        &mut self,
+        elf: &Elf,
+        dram_base: u64,
+        dram_size: u64,
+    ) -> Result<(), &'static str> {
+        self.bus.load_elf_into_ram(elf, dram_base, dram_size)?;
+        self.tlb.flush_all();
+        self.pc = elf.header.entry;
+        Ok(())
+    }
+
+    pub fn is_wfi(&self) -> bool {
+        self.wfi_wait.is_some()
     }
 
     pub fn reset(&mut self, entry: u64) {
@@ -129,15 +149,13 @@ impl Hart {
         let mut root = satp_ppn << PAGE_SHIFT;
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
-            let pte = self
-                .bus
-                .read(root + vpn * PTE_SIZE, PTE_SIZE, access)
-                .map_err(|mut trap| {
-                    // A fault reading a PTE reports the virtual address that
-                    // started the walk, not the PTE's physical address.
-                    trap.val = vaddr;
-                    trap
-                })?;
+            let pte_addr = root + vpn * PTE_SIZE;
+            let mut pte = self.bus.read(pte_addr, PTE_SIZE, access).map_err(|mut trap| {
+                // A fault reading a PTE reports the virtual address that
+                // started the walk, not the PTE's physical address.
+                trap.val = vaddr;
+                trap
+            })?;
 
             let readable = (pte & PTE_R) != 0;
             let writeable = (pte & PTE_W) != 0;
@@ -156,15 +174,32 @@ impl Hart {
                 continue;
             }
 
-            let flags = (pte & 0xff) as u8;
-            if !pte_permits(flags, access, privilege, mstatus) {
-                return Err(self.page_fault(vaddr, access));
-            }
-
             let ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
             let low = (1 << (PAGE_VPN_BITS * i)) - 1;
             if (ppn & low) != 0 {
                 return Err(self.page_fault(vaddr, access));
+            }
+
+            let mut flags = (pte & 0xff) as u8;
+            if !pte_permits_rwx(flags, access, privilege, mstatus) {
+                return Err(self.page_fault(vaddr, access));
+            }
+
+            let need_a = (pte & PTE_A) == 0;
+            let need_d = access == Access::Store && (pte & PTE_D) == 0;
+            if need_a || need_d {
+                if self.hw_ad_update {
+                    pte |= PTE_A | if access == Access::Store { PTE_D } else { 0 };
+                    self.bus
+                        .write(pte_addr, PTE_SIZE, pte, access)
+                        .map_err(|mut trap| {
+                            trap.val = vaddr;
+                            trap
+                        })?;
+                    flags = (pte & 0xff) as u8;
+                } else {
+                    return Err(self.page_fault(vaddr, access));
+                }
             }
 
             let pa_base = ppn << PAGE_SHIFT;
@@ -2786,5 +2821,72 @@ mod tests {
         hart.reset(0x8000_0000);
         assert_eq!(hart.tlb.hits, 0);
         assert_eq!(hart.tlb.misses, 0);
+    }
+
+    #[test]
+    fn hw_ad_update_sets_accessed_and_dirty_bits_without_touching_faulting_ptes() {
+        let mut hart = Hart::new();
+        hart.hw_ad_update = true;
+        hart.bus.add_ram(0x8000_0000, 6 * PAGE_SIZE);
+
+        let root_pt = 0x8000_1000u64;
+        let l1_pt = 0x8000_2000u64;
+        let l0_pt = 0x8000_3000u64;
+        let page_rw = 0x8000_4000u64;
+        let page_ro = 0x8000_5000u64;
+
+        let make_pte = |pa: u64, flags: u64| ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
+        hart.bus
+            .write(root_pt, 8, make_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        // VA 0x1000 -> page_rw (V|R|W, A=0, D=0, like xv6 mappages).
+        let pte_rw_addr = l0_pt + 8;
+        hart.bus
+            .write(
+                pte_rw_addr,
+                8,
+                make_pte(page_rw, PTE_V | PTE_R | PTE_W),
+                Access::Store,
+            )
+            .unwrap();
+        // VA 0x2000 -> page_ro (V|R, A=0, D=0).
+        let pte_ro_addr = l0_pt + 16;
+        hart.bus
+            .write(
+                pte_ro_addr,
+                8,
+                make_pte(page_ro, PTE_V | PTE_R),
+                Access::Store,
+            )
+            .unwrap();
+
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // First load sets PTE_A in RAM and leaves PTE_D clear.
+        assert_eq!(hart.translate(0x1000, Access::Load), Ok(page_rw));
+        let pte = hart.bus.read(pte_rw_addr, 8, Access::Load).unwrap();
+        assert_eq!(pte & (PTE_A | PTE_D), PTE_A);
+
+        // First store re-walks through TLB miss (D=0) and sets PTE_D in RAM.
+        assert_eq!(hart.translate(0x1000, Access::Store), Ok(page_rw));
+        let pte = hart.bus.read(pte_rw_addr, 8, Access::Load).unwrap();
+        assert_eq!(pte & (PTE_A | PTE_D), PTE_A | PTE_D);
+
+        // Subsequent store hits the TLB.
+        let hits = hart.tlb.hits;
+        assert_eq!(hart.translate(0x1008, Access::Store), Ok(page_rw + 8));
+        assert_eq!(hart.tlb.hits, hits + 1);
+
+        // Store to read-only page faults without setting A or D.
+        assert_eq!(
+            hart.translate(0x2000, Access::Store),
+            Err(Trap::exception(Exception::StorePage, 0x2000))
+        );
+        let pte_ro = hart.bus.read(pte_ro_addr, 8, Access::Load).unwrap();
+        assert_eq!(pte_ro & (PTE_A | PTE_D), 0);
     }
 }

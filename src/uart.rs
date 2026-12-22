@@ -91,6 +91,18 @@ impl Uart16550 {
         &self.tx_buf
     }
 
+    pub fn has_tx(&self) -> bool {
+        !self.tx_buf.is_empty()
+    }
+
+    pub fn rx_enabled(&self) -> bool {
+        (self.ier & IER_ERBFI) != 0
+    }
+
+    pub fn rx_len(&self) -> usize {
+        self.rx_fifo.len()
+    }
+
     pub fn drain_tx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.tx_buf)
     }

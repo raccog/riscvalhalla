@@ -17,7 +17,7 @@ suite needs a little more:
 
 ## Setup
 
-Initialize `riscv-tests` and `riscv-arch-test`:
+Initialize `riscv-tests`, `riscv-arch-test`, and `xv6-riscv`:
 
     git submodule update --init --recursive
 
@@ -55,3 +55,13 @@ Compare against the Sail reference model:
 
     make sail riscv-tests/isa/rv64ui-p-add
     make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
+
+## Booting xv6-riscv
+
+Build the `xv6-riscv` kernel and filesystem image and boot it (`Ctrl-A x` exits interactive mode):
+
+    make xv6-riscv
+    make xv6
+    cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
+
+Pass `--help` for scripted/headless options (`--input`, `--until`, `--max-steps`, `--persist`, `--dram-mb`, `--trace`), or pass them through `XV6_ARGS` (e.g. `make xv6 XV6_ARGS="--until 'init: starting sh'"`).

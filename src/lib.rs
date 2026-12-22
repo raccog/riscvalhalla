@@ -11,6 +11,7 @@ pub mod regs;
 pub mod tlb;
 pub mod trap;
 pub mod uart;
+pub mod virtio;
 
 pub use bus::{Access, Bus, BusError, Device, Ram};
 pub use clint::Clint;
@@ -20,3 +21,4 @@ pub use plic::Plic;
 pub use tlb::Tlb;
 pub use trap::{Exception, Interrupt, Trap};
 pub use uart::Uart16550;
+pub use virtio::VirtioBlk;
