@@ -132,7 +132,7 @@ impl Ram {
             return Err(BusError);
         }
         let off = offset as usize;
-        if offset <= size - 4 {
+        if size >= 4 && offset <= size - 4 {
             return Ok(u32::from_le_bytes(
                 self.data[off..off + 4].try_into().unwrap(),
             ));
@@ -304,6 +304,32 @@ impl Bus {
         self.find(addr, 1).is_some_and(|m| !m.device.is_ram())
     }
 
+    /// Fetches a single 16-bit instruction parcel without touching `pc + 2`.
+    #[inline]
+    pub fn fetch_half(&self, pc: u64) -> Result<u16, Trap> {
+        if pc & 1 != 0 {
+            return Err(Trap::exception(Exception::InstrMisalign, pc));
+        }
+        if let Some((base, ref ram)) = self.dram
+            && pc >= base
+            && ram.len() >= 2
+            && (pc - base) <= (ram.len() - 2)
+        {
+            let off = (pc - base) as usize;
+            return Ok(u16::from_le_bytes(
+                ram.data[off..off + 2].try_into().unwrap(),
+            ));
+        }
+        let Some(entry) = self.find(pc, 2) else {
+            return Err(Trap::exception(Exception::InstrAccess, pc));
+        };
+        let raw = entry
+            .device
+            .fetch(pc - entry.base)
+            .map_err(|_| Trap::exception(Exception::InstrAccess, pc))?;
+        Ok((raw & 0xffff) as u16)
+    }
+
     #[inline]
     pub fn fetch(&self, pc: u64) -> Result<u32, Trap> {
         if pc & 1 != 0 {
@@ -314,17 +340,32 @@ impl Bus {
             && ram.len() >= 2
             && (pc - base) <= (ram.len() - 2)
         {
-            return ram
-                .fetch_fast(pc - base)
-                .map_err(|_| Trap::exception(Exception::InstrAccess, pc));
+            let off = pc - base;
+            let raw = ram
+                .fetch_fast(off)
+                .map_err(|_| Trap::exception(Exception::InstrAccess, pc))?;
+            if (ram.len() >= 4 && off <= ram.len() - 4) || (raw & 0b11) != 0b11 {
+                return Ok(raw);
+            }
+            let high = self.fetch_half(pc.wrapping_add(2))?;
+            return Ok((raw & 0xffff) | ((high as u32) << 16));
         }
         let Some(entry) = self.find(pc, 2) else {
             return Err(Trap::exception(Exception::InstrAccess, pc));
         };
-        entry
+        let raw = entry
             .device
             .fetch(pc - entry.base)
-            .map_err(|_| Trap::exception(Exception::InstrAccess, pc))
+            .map_err(|_| Trap::exception(Exception::InstrAccess, pc))?;
+        // Fast path: all 4 bytes live in this device, or it is a 16-bit compressed
+        // instruction whose second halfword does not exist.
+        if entry.contains(pc, 4) || (raw & 0b11) != 0b11 {
+            return Ok(raw);
+        }
+        // A 32-bit instruction starting in the last two bytes of a region must
+        // fetch its upper parcel from pc + 2 (faulting there if unmapped/MMIO).
+        let high = self.fetch_half(pc.wrapping_add(2))?;
+        Ok((raw & 0xffff) | ((high as u32) << 16))
     }
 
     #[inline]
@@ -635,6 +676,56 @@ mod tests {
         assert_eq!(
             bus.fetch(0x1000_0000),
             Err(Trap::exception(Exception::InstrAccess, 0x1000_0000))
+        );
+        assert_eq!(
+            bus.fetch_half(0x1000_0000),
+            Err(Trap::exception(Exception::InstrAccess, 0x1000_0000))
+        );
+    }
+
+    #[test]
+    fn fetch_boundary_compressed_vs_32bit_and_alignment() {
+        let mut bus = Bus::new();
+        bus.add_ram(0x8000_0000, 16);
+
+        // Odd PC always raises InstrMisalign before consulting devices.
+        assert_eq!(
+            bus.fetch(0x8000_0001),
+            Err(Trap::exception(Exception::InstrMisalign, 0x8000_0001))
+        );
+
+        // Compressed instruction (c.nop = 0x0001) at last 2 bytes of RAM succeeds.
+        bus.write(0x8000_000e, 2, 0x0001, Access::Store).unwrap();
+        assert_eq!(bus.fetch(0x8000_000e), Ok(0x0001));
+
+        // 32-bit instruction (low bits 0b11) at last 2 bytes of RAM faults on pc + 2.
+        bus.write(0x8000_000e, 2, 0x0013, Access::Store).unwrap();
+        assert_eq!(
+            bus.fetch(0x8000_000e),
+            Err(Trap::exception(Exception::InstrAccess, 0x8000_0010))
+        );
+
+        // Mapping contiguous RAM at 0x8000_0010 allows the 32-bit fetch to assemble.
+        bus.add_ram(0x8000_0010, 16);
+        bus.write(0x8000_0010, 2, 0x0020, Access::Store).unwrap();
+        assert_eq!(bus.fetch(0x8000_000e), Ok(0x0020_0013));
+
+        // Out-of-bounds, zero-length, >8-byte, and u64::MAX-wrapping accesses fault.
+        assert_eq!(
+            bus.read(0x8000_001c, 8, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, 0x8000_001c))
+        );
+        assert_eq!(
+            bus.read(0x8000_0000, 0, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, 0x8000_0000))
+        );
+        assert_eq!(
+            bus.write(0x8000_0000, 9, 0, Access::Store),
+            Err(Trap::exception(Exception::StoreAccess, 0x8000_0000))
+        );
+        assert_eq!(
+            bus.read(u64::MAX, 4, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, u64::MAX))
         );
     }
 }

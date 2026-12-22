@@ -93,6 +93,17 @@ pub const FUNCT3_CSRRSI: u32 = 0b110;
 pub const FUNCT3_CSRRCI: u32 = 0b111;
 pub const FUNCT3_ZIMOP: u32 = 0b100;
 
+pub const FUNCT3_FENCE: u32 = 0b000;
+pub const FUNCT3_FENCE_I: u32 = 0b001;
+
+// Zimop encodings within SYSTEM (funct3 = 0b100):
+// MOP.R.n  (32 variants): funct12 matches 1-00--0111--
+// MOP.RR.n ( 8 variants): funct7  matches 1-00--1
+pub const ZIMOP_R_FUNCT12_MASK: u32 = 0xb3c;
+pub const ZIMOP_R_FUNCT12_MATCH: u32 = 0x81c;
+pub const ZIMOP_RR_FUNCT7_MASK: u32 = 0x59;
+pub const ZIMOP_RR_FUNCT7_MATCH: u32 = 0x41;
+
 pub const FUNCT3_MUL: u32 = 0b000;
 pub const FUNCT3_MULH: u32 = 0b001;
 pub const FUNCT3_MULHSU: u32 = 0b010;
@@ -288,7 +299,9 @@ pub const FUNCT12_SRET: u32 = 0x102;
 pub const FUNCT12_WFI: u32 = 0x105;
 pub const FUNCT12_SFENCE_W_INVAL: u32 = 0x180;
 pub const FUNCT12_SFENCE_INVAL_IR: u32 = 0x181;
+pub const FUNCT12_ORCB: u32 = 0x287;
 pub const FUNCT12_MRET: u32 = 0x302;
+pub const FUNCT12_REV8: u32 = 0x6b8;
 
 #[inline]
 pub const fn sext(value: u64, bits: u32) -> i64 {
@@ -516,11 +529,11 @@ impl Instr {
                         offset: self.imm_byte_c() as i64,
                         len: 1
                     }),
-                    (QUADRANT0, FUNCT6C_SH) => Some(StoreInfo{
+                    (QUADRANT0, FUNCT6C_SH) if ((self.0 >> 6) & 1) == 0 => Some(StoreInfo {
                         base: self.rs1_c(),
                         src: self.rs2_c(),
                         offset: self.imm_half_c() as i64,
-                        len: 2
+                        len: 2,
                     }),
                     _ => None
                 },

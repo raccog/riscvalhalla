@@ -602,4 +602,75 @@ mod tests {
             Some(0x8000_8000)
         );
     }
+
+    #[test]
+    fn set_eviction_satp_ppn_isolation_and_privilege_edge_cases() {
+        let mut tlb = Tlb::new();
+
+        // Same ASID but different satp_ppn must not collide for non-global entries.
+        tlb.insert(0, 0x1000, 0x8001_0000, 0x80001, 5, RWX_AD);
+        assert_eq!(
+            tlb.lookup(0x1000, 5, 0x80002, Access::Load, Privilege::Supervisor, 0),
+            None
+        );
+        assert_eq!(
+            tlb.lookup(0x1000, 5, 0x80001, Access::Load, Privilege::Supervisor, 0),
+            Some(0x8001_0000)
+        );
+
+        // S-mode can never fetch a U-mode page even with SUM=1, and Machine mode
+        // never passes pte_permits, and A=0 always fails.
+        let u_rwx_ad = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D) as u8;
+        assert!(!pte_permits(
+            u_rwx_ad,
+            Access::Fetch,
+            Privilege::Supervisor,
+            MSTATUS_SUM | MSTATUS_MXR
+        ));
+        assert!(!pte_permits(
+            RWX_AD,
+            Access::Load,
+            Privilege::Machine,
+            MSTATUS_SUM | MSTATUS_MXR
+        ));
+        assert!(!pte_permits(
+            (PTE_V | PTE_R | PTE_W | PTE_X | PTE_D) as u8,
+            Access::Load,
+            Privilege::Supervisor,
+            0
+        ));
+
+        // Filling more than L0_WAYS entries into the same set evicts oldest round-robin.
+        tlb.reset();
+        // VPNs spaced by L0_SETS (= 64) map to the same L0 set index.
+        let base_vpn = 0u64;
+        for way in 0..=(L0_WAYS as u64) {
+            let va = ((base_vpn + way * (L0_SETS as u64)) << PAGE_SHIFT) | 0x123;
+            let pa = 0x8000_0000 + (way << PAGE_SHIFT);
+            tlb.insert(0, va, pa, 0x80000, 1, RWX_AD);
+        }
+        // Way 0 was evicted; ways 1..=L0_WAYS remain resident.
+        let va0 = (base_vpn << PAGE_SHIFT) | 0x123;
+        assert_eq!(
+            tlb.lookup(va0, 1, 0x80000, Access::Load, Privilege::Supervisor, 0),
+            None
+        );
+        for way in 1..=(L0_WAYS as u64) {
+            let va = ((base_vpn + way * (L0_SETS as u64)) << PAGE_SHIFT) | 0x123;
+            let pa = 0x8000_0000 + (way << PAGE_SHIFT);
+            assert_eq!(
+                tlb.lookup(va, 1, 0x80000, Access::Load, Privilege::Supervisor, 0),
+                Some(pa | 0x123)
+            );
+        }
+
+        // sfence.vma targeting a 4 KiB address inside a 1 GiB gigapage evicts the gigapage.
+        let giga_va = 0xffff_ffc0_0000_0000u64;
+        tlb.insert(2, giga_va, 0x8000_0000, 0x80000, 3, RWX_AD);
+        tlb.fence(1, giga_va + 0x1234_5000, 2, 3);
+        assert_eq!(
+            tlb.lookup(giga_va, 3, 0x80000, Access::Load, Privilege::Supervisor, 0),
+            None
+        );
+    }
 }
