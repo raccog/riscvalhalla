@@ -356,7 +356,7 @@ impl Instr {
 
     #[inline]
     pub const fn nzimm(self) -> i64 {
-        sext((((self.0 >> 2) & 0x1f) | ((self.0 >> 7) & 0x20)) as u64, 6) as i64
+        sext((((self.0 >> 2) & 0x1f) | ((self.0 >> 7) & 0x20)) as u64, 6)
     }
 
     #[inline]
@@ -372,7 +372,7 @@ impl Instr {
         sext(
             (((self.0 << 5) & 0x2_0000) | ((self.0 << 10) & 0x1_f000)) as u64,
             18,
-        ) as i64
+        )
     }
 
     #[inline]
@@ -409,7 +409,7 @@ impl Instr {
                 | ((self.0 << 4) & 0x180)
                 | ((self.0 << 3) & 0x20)) as u64,
             10,
-        ) as i64
+        )
     }
 
     #[inline]
@@ -449,7 +449,7 @@ impl Instr {
 
     #[inline]
     pub const fn imm_half_c(self) -> u64 {
-        (((self.0 >> 4) & 2)) as u64
+        ((self.0 >> 4) & 2) as u64
     }
 
     #[inline]

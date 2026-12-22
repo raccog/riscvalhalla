@@ -741,7 +741,7 @@ impl Hart {
                 },
                 FUNCT3_SLTI => self.regs.set(
                     instr.rd(),
-                    if (rs1 as i64) < (instr.imm_i() as i64) {
+                    if (rs1 as i64) < instr.imm_i() {
                         1
                     } else {
                         0
@@ -1048,11 +1048,11 @@ impl Hart {
                 FUNCT7_ROTATE => match instr.funct3() {
                     FUNCT3_ROL => self.regs.set(
                         instr.rd(),
-                        sext32((rs1 as u32).rotate_left((rs2 as u32 & 0x1f) as u32) as u64),
+                        sext32((rs1 as u32).rotate_left(rs2 as u32 & 0x1f) as u64),
                     ),
                     FUNCT3_ROR => self.regs.set(
                         instr.rd(),
-                        sext32((rs1 as u32).rotate_right((rs2 as u32 & 0x1f) as u32) as u64),
+                        sext32((rs1 as u32).rotate_right(rs2 as u32 & 0x1f) as u64),
                     ),
                     _ => return illegal_instr,
                 },
@@ -1589,9 +1589,7 @@ impl Hart {
                         self.regs.set(instr.rd(), old);
                     }
                 }
-                FUNCT3_ZIMOP => match instr.funct7() {
-                    _ => self.regs.set(instr.rd(), 0),
-                },
+                FUNCT3_ZIMOP => self.regs.set(instr.rd(), 0),
                 _ => return illegal_instr,
             },
             OPCODE_MISC_MEM => {}
@@ -1647,7 +1645,7 @@ impl Hart {
             }
         }
 
-        return None;
+        None
     }
 
     pub fn trap_vector(&self, v: u16, trap: Trap) -> u64 {
