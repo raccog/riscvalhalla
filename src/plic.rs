@@ -302,4 +302,70 @@ mod tests {
         );
         assert!(!plic.context_irq(PLIC_CONTEXT_S));
     }
+
+    #[test]
+    fn high_sources_priority_zero_disabled_complete_and_bus_errors() {
+        let mut plic = Plic::new();
+
+        // Non-4-byte or unaligned accesses must fail with BusError.
+        assert_eq!(plic.read(0, 1), Err(BusError));
+        assert_eq!(plic.read(0, 8), Err(BusError));
+        assert_eq!(plic.read(2, 4), Err(BusError));
+        assert_eq!(plic.write(0, 2, 1), Err(BusError));
+        assert_eq!(plic.write(2, 4, 1), Err(BusError));
+
+        // Claim when nothing is pending returns 0.
+        assert_eq!(plic.read(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4).unwrap(), 0);
+
+        // Sources in word 1 (32 and 63): priority 0 never interrupts even with threshold 0.
+        plic.write(ENABLE_BASE + 4, 4, (1 << 0) | (1 << 31)).unwrap();
+        assert_eq!(
+            plic.read(ENABLE_BASE + 4, 4).unwrap(),
+            (1 << 0) | (1 << 31)
+        );
+        plic.set_irq(32, true);
+        plic.set_irq(63, true);
+        assert_eq!(
+            plic.read(PENDING_BASE + 4, 4).unwrap(),
+            (1 << 0) | (1 << 31)
+        );
+        // Pending array is read-only.
+        plic.write(PENDING_BASE + 4, 4, 0).unwrap();
+        assert_eq!(
+            plic.read(PENDING_BASE + 4, 4).unwrap(),
+            (1 << 0) | (1 << 31)
+        );
+        assert!(!plic.context_irq(PLIC_CONTEXT_M));
+
+        // Raising priorities above threshold (0) enables delivery: source 63 (prio 5) beats 32 (prio 2).
+        plic.write(4 * 32, 4, 2).unwrap();
+        plic.write(4 * 63, 4, 5).unwrap();
+        assert!(plic.context_irq(PLIC_CONTEXT_M));
+        assert_eq!(
+            plic.read(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4).unwrap(),
+            63
+        );
+        assert_eq!(
+            plic.read(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4).unwrap(),
+            32
+        );
+
+        // Completion for a source not enabled on this context is ignored (gateway stays claimed).
+        plic.write(ENABLE_BASE + 4, 4, 1 << 0).unwrap(); // disable source 63 on M-context
+        plic.write(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4, 63)
+            .unwrap();
+        // Re-enabling source 63 should NOT re-raise because completion was ignored.
+        plic.write(ENABLE_BASE + 4, 4, (1 << 0) | (1 << 31)).unwrap();
+        assert!(!plic.context_irq(PLIC_CONTEXT_M));
+
+        // Now completing source 63 while enabled re-triggers immediately because line is still high.
+        plic.write(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4, 63)
+            .unwrap();
+        assert!(plic.context_irq(PLIC_CONTEXT_M));
+
+        // Completing an unclaimed source or out-of-range source is a safe no-op.
+        plic.write(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4, 0).unwrap();
+        plic.write(CONTEXT_BASE + CONTEXT_CLAIM_OFFSET, 4, 999)
+            .unwrap();
+    }
 }

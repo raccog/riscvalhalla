@@ -966,4 +966,53 @@ mod tests {
         assert_eq!(csrs.read(MIP).unwrap(), 0);
         assert_eq!(csrs.read(SIP).unwrap(), 0);
     }
+
+    #[test]
+    fn tvec_epc_mpp_rmw_and_counteren_edge_cases() {
+        let mut csrs = Csrs::new();
+
+        // mtvec/stvec retain previous mode bits on reserved modes (2, 3) while updating base.
+        for tvec in [MTVEC, STVEC] {
+            csrs.write(tvec, 0x8000_0101).unwrap(); // Vectored (1)
+            assert_eq!(csrs.read(tvec).unwrap(), 0x8000_0101);
+            csrs.write(tvec, 0x8000_0202).unwrap(); // Reserved mode 2 -> retains mode 1
+            assert_eq!(csrs.read(tvec).unwrap(), 0x8000_0201);
+            csrs.write(tvec, 0x8000_0303).unwrap(); // Reserved mode 3 -> retains mode 1
+            assert_eq!(csrs.read(tvec).unwrap(), 0x8000_0301);
+            csrs.write(tvec, 0x8000_0400).unwrap(); // Direct (0)
+            assert_eq!(csrs.read(tvec).unwrap(), 0x8000_0400);
+            csrs.bitset(tvec, 0b11).unwrap(); // Reserved mode 3 -> retains mode 0
+            assert_eq!(csrs.read(tvec).unwrap(), 0x8000_0400);
+        }
+
+        // mepc/sepc mask bit 0 to 0 while preserving bit 1 (IALIGN=16 with C extension).
+        for epc in [MEPC, SEPC] {
+            csrs.write(epc, 0x8000_0003).unwrap();
+            assert_eq!(csrs.read(epc).unwrap(), 0x8000_0002);
+        }
+
+        // bitclear on mstatus producing reserved MPP=0b10 retains prior MPP=Machine (0b11).
+        csrs.write(MSTATUS, 3 << MSTATUS_MPP_SHIFT).unwrap();
+        csrs.bitclear(MSTATUS, 1 << MSTATUS_MPP_SHIFT).unwrap();
+        assert_eq!(
+            (csrs.read(MSTATUS).unwrap() & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT,
+            Privilege::Machine as u64
+        );
+
+        // U-mode counter access requires BOTH mcounteren and scounteren bits.
+        csrs.write(MCOUNTEREN, 0).unwrap();
+        csrs.write(SCOUNTEREN, COUNTEREN_MASK).unwrap();
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(TIME),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // Unimplemented CSR traps in M-mode.
+        csrs.privilege = Privilege::Machine;
+        assert_eq!(
+            csrs.read(0x3ff),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+    }
 }

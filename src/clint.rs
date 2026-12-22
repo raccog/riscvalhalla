@@ -78,8 +78,9 @@ impl Device for Clint {
             return Err(BusError);
         }
         let end = offset.checked_add(len).ok_or(BusError)?;
-        if end <= CLINT_MSIP_OFFSET + 4 {
-            return Ok(read_u64_slice(self.msip as u64, offset, len));
+        if offset < CLINT_MSIP_OFFSET + 4 {
+            let overlap = end.min(CLINT_MSIP_OFFSET + 4) - offset;
+            return Ok(read_u64_slice(self.msip as u64, offset, overlap));
         }
         if offset >= CLINT_MTIMECMP_OFFSET && end <= CLINT_MTIMECMP_OFFSET + 8 {
             return Ok(read_u64_slice(
@@ -99,9 +100,10 @@ impl Device for Clint {
             return Err(BusError);
         }
         let end = offset.checked_add(len).ok_or(BusError)?;
-        if end <= CLINT_MSIP_OFFSET + 4 {
+        if offset < CLINT_MSIP_OFFSET + 4 {
+            let overlap = end.min(CLINT_MSIP_OFFSET + 4) - offset;
             let mut reg = self.msip as u64;
-            write_u64_slice(&mut reg, offset, len, value);
+            write_u64_slice(&mut reg, offset, overlap, value);
             self.msip = (reg as u32) & 1;
             return Ok(());
         }
@@ -184,5 +186,49 @@ mod tests {
         // Writing a larger mtimecmp clears MTIP immediately.
         clint.write(CLINT_MTIMECMP_OFFSET, 8, u64::MAX).unwrap();
         assert!(!clint.mtip());
+    }
+
+    #[test]
+    fn msip_64bit_subword_and_wraparound_edge_cases() {
+        let mut clint = Clint::new();
+
+        // 64-bit store/load at offset 0 accesses hart 0 msip in the low 32 bits.
+        clint
+            .write(CLINT_MSIP_OFFSET, 8, 0xffff_ffff_0000_0001)
+            .unwrap();
+        assert!(clint.msip());
+        assert_eq!(clint.read(CLINT_MSIP_OFFSET, 8).unwrap(), 1);
+        clint
+            .write(CLINT_MSIP_OFFSET, 8, 0xffff_ffff_0000_0000)
+            .unwrap();
+        assert!(!clint.msip());
+        assert_eq!(clint.read(CLINT_MSIP_OFFSET, 8).unwrap(), 0);
+
+        // Byte-level writes to mtimecmp and mtime update only the targeted slice.
+        clint
+            .write(CLINT_MTIMECMP_OFFSET, 8, 0x0102_0304_0506_0708)
+            .unwrap();
+        clint.write(CLINT_MTIMECMP_OFFSET + 2, 2, 0xaabb).unwrap();
+        assert_eq!(
+            clint.read(CLINT_MTIMECMP_OFFSET, 8).unwrap(),
+            0x0102_0304_aabb_0708
+        );
+        assert_eq!(clint.read(CLINT_MTIMECMP_OFFSET + 2, 2).unwrap(), 0xaabb);
+
+        // mtime wraps cleanly from u64::MAX to 0; MTIP reflects unsigned >= comparison.
+        clint.write(CLINT_MTIMECMP_OFFSET, 8, u64::MAX).unwrap();
+        clint.write(CLINT_MTIME_OFFSET, 8, u64::MAX).unwrap();
+        assert!(clint.mtip());
+        clint.tick();
+        assert_eq!(clint.mtime(), 0);
+        assert!(!clint.mtip());
+
+        // Unmapped offsets inside CLINT read 0 and ignore writes; invalid lengths error.
+        assert_eq!(clint.read(0x1000, 4).unwrap(), 0);
+        assert!(clint.write(0x1000, 4, 0xdead_beef).is_ok());
+        assert_eq!(clint.read(CLINT_MSIP_OFFSET, 0), Err(BusError));
+        assert_eq!(clint.read(CLINT_MSIP_OFFSET, 9), Err(BusError));
+        assert_eq!(clint.write(CLINT_MSIP_OFFSET, 0, 1), Err(BusError));
+        assert_eq!(clint.write(CLINT_MSIP_OFFSET, 9, 1), Err(BusError));
     }
 }

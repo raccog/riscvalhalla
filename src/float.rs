@@ -3388,4 +3388,234 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn double_compare_minmax_class_and_int_conversion_boundaries() {
+        const D_POS_ZERO: u64 = 0x0000_0000_0000_0000;
+        const D_NEG_ZERO: u64 = 0x8000_0000_0000_0000;
+        const D_MIN_SUB: u64 = 0x0000_0000_0000_0001;
+        const D_MIN_NORM: u64 = 0x0010_0000_0000_0000;
+        const D_POS_INF: u64 = 0x7ff0_0000_0000_0000;
+        const D_NEG_INF: u64 = 0xfff0_0000_0000_0000;
+        const D_SNAN: u64 = 0x7ff0_0000_0000_0001;
+        const D_QNAN: u64 = 0xfff8_0000_0000_0123;
+
+        // fmin_d / fmax_d: signed-zero ordering and NaN propagation/canonicalization.
+        assert_eq!(
+            fmin_d(D_POS_ZERO, D_NEG_ZERO),
+            DoubleResult {
+                bits: D_NEG_ZERO,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fmax_d(D_NEG_ZERO, D_POS_ZERO),
+            DoubleResult {
+                bits: D_POS_ZERO,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fmin_d(D_SNAN, 1.0f64.to_bits()),
+            DoubleResult {
+                bits: 1.0f64.to_bits(),
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fmax_d(D_QNAN, D_QNAN),
+            DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fmin_d(D_QNAN, D_SNAN),
+            DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            }
+        );
+
+        // feq_d / flt_d / fle_d: -0.0 == +0.0, qNaN quiet on feq and NV on flt/fle.
+        assert_eq!(feq_d(D_NEG_ZERO, D_POS_ZERO), IntResult { value: 1, flags: 0 });
+        assert_eq!(flt_d(D_NEG_ZERO, D_POS_ZERO), IntResult { value: 0, flags: 0 });
+        assert_eq!(fle_d(D_NEG_ZERO, D_POS_ZERO), IntResult { value: 1, flags: 0 });
+        assert_eq!(feq_d(D_QNAN, D_QNAN), IntResult { value: 0, flags: 0 });
+        assert_eq!(feq_d(D_SNAN, 1.0f64.to_bits()), IntResult { value: 0, flags: FFLAGS_NV });
+        assert_eq!(flt_d(D_QNAN, 1.0f64.to_bits()), IntResult { value: 0, flags: FFLAGS_NV });
+        assert_eq!(fle_d(D_QNAN, 1.0f64.to_bits()), IntResult { value: 0, flags: FFLAGS_NV });
+
+        // fclass_d covers all 10 IEEE 754 classes.
+        let classes = [
+            (D_NEG_INF, 1 << 0),
+            ((-1.0f64).to_bits(), 1 << 1),
+            (D_MIN_SUB | D_NEG_ZERO, 1 << 2),
+            (D_NEG_ZERO, 1 << 3),
+            (D_POS_ZERO, 1 << 4),
+            (D_MIN_SUB, 1 << 5),
+            (D_MIN_NORM, 1 << 6),
+            (D_POS_INF, 1 << 7),
+            (D_SNAN, 1 << 8),
+            (D_QNAN, 1 << 9),
+        ];
+        for (bits, expected) in classes {
+            assert_eq!(fclass_d(bits), expected, "bits={bits:#018x}");
+        }
+
+        // fcvt.{w,wu,l,lu}.d boundary rounding across all 5 modes.
+        let max_i32_plus_half = (i32::MAX as f64 + 0.5).to_bits();
+        assert_eq!(
+            fcvt_w_d(max_i32_plus_half, RoundingMode::Rtz),
+            IntResult {
+                value: i32::MAX as u64,
+                flags: FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_w_d(max_i32_plus_half, RoundingMode::Rdn),
+            IntResult {
+                value: i32::MAX as u64,
+                flags: FFLAGS_NX,
+            }
+        );
+        for rm in [RoundingMode::Rne, RoundingMode::Rmm, RoundingMode::Rup] {
+            assert_eq!(
+                fcvt_w_d(max_i32_plus_half, rm),
+                IntResult {
+                    value: i32::MAX as u64,
+                    flags: FFLAGS_NV,
+                }
+            );
+        }
+
+        let min_i32_minus_half = (i32::MIN as f64 - 0.5).to_bits();
+        assert_eq!(
+            fcvt_w_d(min_i32_minus_half, RoundingMode::Rne),
+            IntResult {
+                value: sext32(i32::MIN as u32 as u64),
+                flags: FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_w_d(min_i32_minus_half, RoundingMode::Rmm),
+            IntResult {
+                value: sext32(i32::MIN as u32 as u64),
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fcvt_w_d(min_i32_minus_half, RoundingMode::Rdn),
+            IntResult {
+                value: sext32(i32::MIN as u32 as u64),
+                flags: FFLAGS_NV,
+            }
+        );
+
+        // fcvt.wu.d sign-extends in-range values >= 2^31 and saturates NaN to u64::MAX.
+        assert_eq!(
+            fcvt_wu_d((u32::MAX as f64).to_bits(), RoundingMode::Rne),
+            IntResult {
+                value: u64::MAX,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fcvt_wu_d(D_QNAN, RoundingMode::Rne),
+            IntResult {
+                value: u64::MAX,
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fcvt_lu_d(D_NEG_INF, RoundingMode::Rne),
+            IntResult {
+                value: 0,
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fcvt_lu_d((-0.5f64).to_bits(), RoundingMode::Rdn),
+            IntResult {
+                value: 0,
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fcvt_lu_d((-0.5f64).to_bits(), RoundingMode::Rtz),
+            IntResult {
+                value: 0,
+                flags: FFLAGS_NX,
+            }
+        );
+
+        // fcvt.s.d overflow respects all 5 rounding modes.
+        let huge = f64::from_bits(0x4800_0000_0000_0000); // 2^129 > FLT_MAX
+        assert_eq!(
+            fcvt_s_d(huge.to_bits(), RoundingMode::Rne),
+            FloatResult {
+                bits: POS_INF,
+                flags: FFLAGS_OF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_s_d(huge.to_bits(), RoundingMode::Rtz),
+            FloatResult {
+                bits: FLT_MAX,
+                flags: FFLAGS_OF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_s_d(huge.to_bits(), RoundingMode::Rdn),
+            FloatResult {
+                bits: FLT_MAX,
+                flags: FFLAGS_OF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_s_d((-huge).to_bits(), RoundingMode::Rup),
+            FloatResult {
+                bits: NEG_FLT_MAX,
+                flags: FFLAGS_OF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_s_d((-huge).to_bits(), RoundingMode::Rdn),
+            FloatResult {
+                bits: NEG_INF,
+                flags: FFLAGS_OF | FFLAGS_NX,
+            }
+        );
+
+        // fsqrt_d on MIN_SUBNORMAL is exact (2^-537), and negative subnormal raises NV.
+        assert_eq!(
+            fsqrt_d(D_MIN_SUB, RoundingMode::Rne),
+            DoubleResult {
+                bits: (1023 - 537) << D_EXPONENT_SHIFT,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fsqrt_d(D_MIN_SUB | D_NEG_ZERO, RoundingMode::Rne),
+            DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            }
+        );
+        // fmadd_d: (+0) + (-0) is -0 under RDN and +0 under RNE.
+        assert_eq!(
+            fmadd_d(D_POS_ZERO, 1.0f64.to_bits(), D_NEG_ZERO, RoundingMode::Rdn),
+            DoubleResult {
+                bits: D_NEG_ZERO,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fmadd_d(D_POS_ZERO, 1.0f64.to_bits(), D_NEG_ZERO, RoundingMode::Rne),
+            DoubleResult {
+                bits: D_POS_ZERO,
+                flags: 0,
+            }
+        );
+    }
 }

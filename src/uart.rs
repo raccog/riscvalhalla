@@ -331,4 +331,64 @@ mod tests {
         assert!(uart.tx_bytes().is_empty());
         assert_eq!(uart.read(UART_REG_RBR_THR_DLL, 1).unwrap() as u8, b'Z');
     }
+
+    #[test]
+    fn fcr_fifo_bits_rx_reset_msr_loopback_and_reset() {
+        let mut uart = Uart16550::new();
+
+        // Reading empty RBR returns 0.
+        assert_eq!(uart.read(UART_REG_RBR_THR_DLL, 1).unwrap(), 0);
+
+        // Enabling FIFO sets IIR[7:6] = 0b11; RX reset clears RX FIFO and RDA interrupt.
+        uart.push_rx(b'1');
+        uart.push_rx(b'2');
+        uart.write(UART_REG_IER_DLM, 1, IER_ERBFI as u64).unwrap();
+        uart.write(UART_REG_IIR_FCR, 1, FCR_FIFO_ENABLE as u64)
+            .unwrap();
+        assert_eq!(
+            uart.read(UART_REG_IIR_FCR, 1).unwrap() as u8,
+            IIR_FIFO_ENABLED | IIR_RDA
+        );
+        uart.write(
+            UART_REG_IIR_FCR,
+            1,
+            (FCR_FIFO_ENABLE | FCR_RX_RESET) as u64,
+        )
+        .unwrap();
+        assert!(!uart.irq_pending());
+        assert_eq!(
+            uart.read(UART_REG_IIR_FCR, 1).unwrap() as u8,
+            IIR_FIFO_ENABLED | IIR_NO_INT
+        );
+        assert_eq!(
+            uart.read(UART_REG_LSR, 1).unwrap() as u8,
+            LSR_THRE | LSR_TEMT
+        );
+
+        // Loopback MSR reflects MCR[3:0] -> MSR[7:4]: DTR->DSR, RTS->CTS, OUT1->RI, OUT2->DCD.
+        uart.write(UART_REG_MCR, 1, (MCR_LOOPBACK | 0b0001) as u64)
+            .unwrap();
+        assert_eq!(uart.read(UART_REG_MSR, 1).unwrap() as u8, 1 << 5); // DSR
+        uart.write(UART_REG_MCR, 1, (MCR_LOOPBACK | 0b0010) as u64)
+            .unwrap();
+        assert_eq!(uart.read(UART_REG_MSR, 1).unwrap() as u8, 1 << 4); // CTS
+        uart.write(UART_REG_MCR, 1, (MCR_LOOPBACK | 0b0100) as u64)
+            .unwrap();
+        assert_eq!(uart.read(UART_REG_MSR, 1).unwrap() as u8, 1 << 6); // RI
+        uart.write(UART_REG_MCR, 1, (MCR_LOOPBACK | 0b1000) as u64)
+            .unwrap();
+        assert_eq!(uart.read(UART_REG_MSR, 1).unwrap() as u8, 1 << 7); // DCD
+        uart.write(UART_REG_MCR, 1, 0b1111).unwrap();
+        assert_eq!(uart.read(UART_REG_MSR, 1).unwrap(), 0);
+
+        // Invalid bus widths return BusError; reset clears buffers and control regs.
+        assert_eq!(uart.read(0, 0), Err(BusError));
+        assert_eq!(uart.write(0, 9, 0), Err(BusError));
+        uart.write(UART_REG_RBR_THR_DLL, 1, b'A' as u64).unwrap();
+        uart.reset();
+        assert!(uart.tx_bytes().is_empty());
+        assert_eq!(uart.read(UART_REG_IER_DLM, 1).unwrap(), 0);
+        assert_eq!(uart.read(UART_REG_LCR, 1).unwrap(), 0);
+        assert_eq!(uart.read(UART_REG_SCR, 1).unwrap(), 0);
+    }
 }

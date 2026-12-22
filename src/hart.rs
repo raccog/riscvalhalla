@@ -186,23 +186,30 @@ impl Hart {
         if offset <= PAGE_SIZE - 4 {
             let paddr = self.translate(vaddr, Access::Fetch)?;
             return self.bus.fetch(paddr).map_err(|mut trap| {
-                trap.val = vaddr;
+                trap.val = vaddr.wrapping_add(trap.val.wrapping_sub(paddr));
                 trap
             });
         }
 
-        let low = self.translate(vaddr, Access::Fetch)?;
-        let high = self.translate(vaddr + 2, Access::Fetch)?;
-        let low = self.bus.fetch(low).map_err(|mut trap| {
+        let low_pa = self.translate(vaddr, Access::Fetch)?;
+        let low = self.bus.fetch_half(low_pa).map_err(|mut trap| {
             trap.val = vaddr;
             trap
         })?;
-        let high = self.bus.fetch(high).map_err(|mut trap| {
-            trap.val = vaddr + 2;
+        // A 16-bit compressed instruction at the last two bytes of a page must
+        // not translate or fetch the following page.
+        if (low & 0b11) != 0b11 {
+            return Ok(low as u32);
+        }
+
+        let high_va = vaddr.wrapping_add(2);
+        let high_pa = self.translate(high_va, Access::Fetch)?;
+        let high = self.bus.fetch_half(high_pa).map_err(|mut trap| {
+            trap.val = high_va;
             trap
         })?;
 
-        Ok((low & 0xffff) | (high << (8 * 2)))
+        Ok((low as u32) | ((high as u32) << 16))
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
@@ -223,8 +230,20 @@ impl Hart {
 
         // Load crosses page boundaries
         let low_len = PAGE_SIZE - offset;
+        let high_va = vaddr.wrapping_add(low_len);
         let low_pa = self.translate(vaddr, access)?;
-        let high_pa = self.translate(vaddr + low_len, access)?;
+        let high_pa = self.translate(high_va, access)?;
+        let fault_cause = match access {
+            Access::Fetch => Exception::InstrAccess,
+            Access::Load => Exception::LoadAccess,
+            Access::Store => Exception::StoreAccess,
+        };
+        if !self.bus.contains(low_pa, low_len) {
+            return Err(Trap::exception(fault_cause, vaddr));
+        }
+        if !self.bus.contains(high_pa, len - low_len) {
+            return Err(Trap::exception(fault_cause, high_va));
+        }
         let low = self.bus.read(low_pa, low_len, access).map_err(|mut trap| {
             trap.val = vaddr;
             trap
@@ -233,7 +252,7 @@ impl Hart {
             .bus
             .read(high_pa, len - low_len, access)
             .map_err(|mut trap| {
-                trap.val = vaddr + low_len;
+                trap.val = high_va;
                 trap
             })?;
         if self.bus.is_mmio(low_pa) || self.bus.is_mmio(high_pa) {
@@ -271,15 +290,16 @@ impl Hart {
 
         // Store crosses page boundaries
         let low_len = PAGE_SIZE - offset;
+        let high_va = vaddr.wrapping_add(low_len);
         let low = self.translate(vaddr, Access::Store)?;
-        let high = self.translate(vaddr + low_len, Access::Store)?;
+        let high = self.translate(high_va, Access::Store)?;
         // Check both physical halves before writing either so a fault on the
         // second page never leaves a partial store in memory.
         if !self.bus.contains(low, low_len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
         if !self.bus.contains(high, len - low_len) {
-            return Err(Trap::exception(Exception::StoreAccess, vaddr + low_len));
+            return Err(Trap::exception(Exception::StoreAccess, high_va));
         }
         self.bus
             .write(low, low_len, value, Access::Store)
@@ -290,7 +310,7 @@ impl Hart {
         self.bus
             .write(high, len - low_len, value >> (low_len * 8), Access::Store)
             .map_err(|mut trap| {
-                trap.val = vaddr + low_len;
+                trap.val = high_va;
                 trap
             })?;
         if self.bus.is_mmio(low) || self.bus.is_mmio(high) {
@@ -444,7 +464,10 @@ impl Hart {
                                     .wrapping_add(instr.imm_addi16_sp_c() as u64),
                             );
                         } else if instr.imm_lui_c() == 0 {
-                            if instr.rd() != 0 && (instr.rd() % 2 == 0 || instr.rd() >= 16) {
+                            // Only Zcmop (c.mop.1..c.mop.15, odd rd < 16) is valid when
+                            // nzimm == 0; all other nzimm == 0 encodings (including rd=x0)
+                            // are reserved per Zca/Zcmop.
+                            if instr.rd() % 2 == 0 || instr.rd() >= 16 {
                                 return illegal_instr;
                             }
                         } else {
@@ -581,7 +604,7 @@ impl Hart {
                                 } else if instr.rd() != 0 {
                                     // C.JALR
                                     let target = rd & !1;
-                                    self.regs.set(1, self.pc + 2);
+                                    self.regs.set(1, self.pc.wrapping_add(2));
                                     return Ok(target);
                                 } else {
                                     return Err(Trap::exception(Exception::Breakpoint, self.pc));
@@ -593,7 +616,7 @@ impl Hart {
                 }
                 _ => {}
             }
-            return Ok(self.pc + 2);
+            return Ok(self.pc.wrapping_add(2));
         }
 
         match instr.opcode() {
@@ -612,6 +635,9 @@ impl Hart {
                 return Ok(self.pc);
             }
             OPCODE_JALR => {
+                if instr.funct3() != 0 {
+                    return illegal_instr;
+                }
                 let dest = (rs1 as i64).wrapping_add(instr.imm_i()) as u64 & !1;
                 if dest & 0b1 != 0 {
                     return Err(Trap::exception(Exception::InstrMisalign, dest));
@@ -754,15 +780,9 @@ impl Hart {
                         .set(instr.rd(), (rs1 as i64 >> instr.shamt()) as u64),
                     FUNCT6_RORI => self.regs.set(instr.rd(), rs1.rotate_right(instr.shamt())),
                     FUNCT6_BEXTI => self.regs.set(instr.rd(), (rs1 >> (instr.shamt() & 63)) & 1),
-                    _ => match instr.funct7() {
-                        FUNCT7_REV8 => self.regs.set(instr.rd(), {
-                            let mut result = 0;
-                            for i in 0..8 {
-                                result |= ((rs1 >> (i * 8)) & 0xff) << ((7 - i) * 8);
-                            }
-                            result
-                        }),
-                        FUNCT7_ORCB => {
+                    _ => match instr.funct12() {
+                        FUNCT12_REV8 => self.regs.set(instr.rd(), rs1.swap_bytes()),
+                        FUNCT12_ORCB => {
                             let mut result = 0;
                             for i in 0..8 {
                                 if (rs1 >> (i * 8)) & 0xff != 0 {
@@ -783,7 +803,11 @@ impl Hart {
                 ),
                 FUNCT3_SLLI => match instr.funct6() {
                     FUNCT6_SLLI => {
-                        let shift = instr.shamt() & 0x1f;
+                        // SLLIW reserves imm[5] = 1 (bit 25).
+                        if instr.funct7() != FUNCT7_OP {
+                            return illegal_instr;
+                        }
+                        let shift = instr.shamt();
                         self.regs.set(instr.rd(), sext32(rs1 << shift));
                     }
                     FUNCT6_SLLIUW => self
@@ -1638,13 +1662,28 @@ impl Hart {
             }
             OPCODE_SYSTEM => match instr.funct3() {
                 0 => match instr.funct12() {
-                    FUNCT12_EBREAK => return Err(Trap::exception(Exception::Breakpoint, self.pc)),
-                    FUNCT12_ECALL => match self.csrs.privilege {
-                        Privilege::Machine => return Err(Trap::exception(Exception::MEcall, 0)),
-                        Privilege::Supervisor => return Err(Trap::exception(Exception::SEcall, 0)),
-                        Privilege::User => return Err(Trap::exception(Exception::UEcall, 0)),
-                    },
+                    FUNCT12_EBREAK => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
+                        return Err(Trap::exception(Exception::Breakpoint, self.pc));
+                    }
+                    FUNCT12_ECALL => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
+                        match self.csrs.privilege {
+                            Privilege::Machine => return Err(Trap::exception(Exception::MEcall, 0)),
+                            Privilege::Supervisor => {
+                                return Err(Trap::exception(Exception::SEcall, 0));
+                            }
+                            Privilege::User => return Err(Trap::exception(Exception::UEcall, 0)),
+                        }
+                    }
                     FUNCT12_SRET => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
                         if self.csrs.privilege == Privilege::User {
                             return illegal_instr;
                         }
@@ -1659,6 +1698,9 @@ impl Hart {
                         return Ok(self.pc);
                     }
                     FUNCT12_MRET => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
                         if self.csrs.privilege < Privilege::Machine {
                             return illegal_instr;
                         }
@@ -1774,14 +1816,25 @@ impl Hart {
                         self.regs.set(instr.rd(), old);
                     }
                 }
-                FUNCT3_ZIMOP => self.regs.set(instr.rd(), 0),
+                FUNCT3_ZIMOP => {
+                    let is_mop_r = (instr.funct12() & ZIMOP_R_FUNCT12_MASK) == ZIMOP_R_FUNCT12_MATCH;
+                    let is_mop_rr =
+                        (instr.funct7() & ZIMOP_RR_FUNCT7_MASK) == ZIMOP_RR_FUNCT7_MATCH;
+                    if !is_mop_r && !is_mop_rr {
+                        return illegal_instr;
+                    }
+                    self.regs.set(instr.rd(), 0);
+                }
                 _ => return illegal_instr,
             },
-            OPCODE_MISC_MEM => {}
+            OPCODE_MISC_MEM => match instr.funct3() {
+                FUNCT3_FENCE | FUNCT3_FENCE_I => {}
+                _ => return illegal_instr,
+            },
             _ => return illegal_instr,
         };
 
-        Ok(self.pc + 4)
+        Ok(self.pc.wrapping_add(4))
     }
 
     pub fn pending_interrupt(&self) -> Option<Interrupt> {
@@ -1836,7 +1889,7 @@ impl Hart {
     pub fn trap_vector(&self, v: u16, trap: Trap) -> u64 {
         let base = self.csrs.regs[v as usize] & !3;
         if trap.interrupt && (self.csrs.regs[v as usize] & 3) == 1 {
-            base + 4 * (trap.code & 0x3f)
+            base.wrapping_add(4 * (trap.code & 0x3f))
         } else {
             base
         }
@@ -1903,12 +1956,11 @@ impl Hart {
             mstatus |= ((mstatus >> MSTATUS_SPIE_SHIFT) & 1) << MSTATUS_SIE_SHIFT;
             mstatus |= MSTATUS_SPIE;
 
-            // Restore privilege
-            self.csrs.privilege = match (mstatus >> MSTATUS_SPP_SHIFT) & 0b11 {
-                0 => Privilege::User,
-                1 => Privilege::Supervisor,
-                3 => Privilege::Machine,
-                _ => Privilege::User,
+            // Restore privilege (SPP is a 1-bit field: 0 = U, 1 = S).
+            self.csrs.privilege = if (mstatus & MSTATUS_SPP) != 0 {
+                Privilege::Supervisor
+            } else {
+                Privilege::User
             };
             mstatus &= !MSTATUS_MPRV;
             mstatus &= !MSTATUS_SPP;
@@ -2786,5 +2838,787 @@ mod tests {
         hart.reset(0x8000_0000);
         assert_eq!(hart.tlb.hits, 0);
         assert_eq!(hart.tlb.misses, 0);
+    }
+
+    fn encode_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    }
+
+    fn make_sv39_pte(pa: u64, flags: u64) -> u64 {
+        ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags
+    }
+
+    #[test]
+    fn fetch_cross_page_compressed_and_32bit_edge_cases() {
+        let mut hart = Hart::new();
+        // 0x8000_0000: root PT, 0x8000_1000: L1 PT, 0x8000_2000: L0 PT
+        // 0x8000_3000: page 0 (mapped at VA 0x1000), 0x8000_4000: page 1 (mapped at VA 0x2000)
+        hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+        let (root_pt, l1_pt, l0_pt) = (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64);
+        let (page0, page1) = (0x8000_3000u64, 0x8000_4000u64);
+
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        // Map VA 0x1000 -> page0 (R+X+A); leave VA 0x2000 unmapped initially.
+        hart.bus
+            .write(
+                l0_pt + 8,
+                8,
+                make_sv39_pte(page0, PTE_V | PTE_R | PTE_X | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // 16-bit compressed instruction (c.addi x1, 1 = 0x0085) at VA 0x1ffe must NOT touch VA 0x2000.
+        hart.bus
+            .write(page0 + 0xffe, 2, 0x0085, Access::Store)
+            .unwrap();
+        hart.pc = 0x1ffe;
+        assert_eq!(hart.execute(), Ok(0x2000));
+        assert_eq!(hart.regs.get(1), 1);
+
+        // 32-bit instruction (`addi x2, x0, 7`) spanning VA 0x1ffe..0x2002 faults on VA 0x2000 when unmapped.
+        let addi = encode_i(7, 0, FUNCT3_ADDI, 2, OPCODE_OP_IMM);
+        hart.bus
+            .write(page0 + 0xffe, 2, (addi & 0xffff) as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x1ffe;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::InstrPage, 0x2000))
+        );
+
+        // Mapping VA 0x2000 -> page1 (non-contiguous PA, X+A) assembles the 32-bit instruction cleanly.
+        hart.bus
+            .write(
+                l0_pt + 16,
+                8,
+                make_sv39_pte(page1, PTE_V | PTE_R | PTE_X | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+        hart.bus
+            .write(page1, 2, (addi >> 16) as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x1ffe;
+        assert_eq!(hart.execute(), Ok(0x2002));
+        assert_eq!(hart.regs.get(2), 7);
+
+        // 32-bit instruction at the last 2 bytes of a small RAM region faults with InstrAccess at pc + 2.
+        let mut bare = Hart::new();
+        bare.bus.add_ram(0x8000_0000, 16);
+        bare.bus
+            .write(0x8000_000e, 2, (addi & 0xffff) as u64, Access::Store)
+            .unwrap();
+        bare.pc = 0x8000_000e;
+        assert_eq!(
+            bare.execute(),
+            Err(Trap::exception(Exception::InstrAccess, 0x8000_0010))
+        );
+    }
+
+    #[test]
+    fn sv39_walk_fault_modes_superpages_and_mprv() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+        let (root_pt, l1_pt, l0_pt, data_page) =
+            (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64, 0x8000_3000u64);
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // Non-canonical Sv39 virtual addresses (both bit 38 = 0 and bit 38 = 1) page-fault.
+        let bad_va_lo = 0x0000_0080_0000_0000u64;
+        let bad_va_hi = 0x0000_0040_0000_0000u64;
+        assert_eq!(
+            hart.translate(bad_va_lo, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, bad_va_lo))
+        );
+        assert_eq!(
+            hart.translate(bad_va_hi, Access::Store),
+            Err(Trap::exception(Exception::StorePage, bad_va_hi))
+        );
+
+        // Reserved upper PTE bits, write-without-read (W=1, R=0), and misaligned 1 GiB superpage fault.
+        for bad_pte in [
+            make_sv39_pte(0x8000_0000, PTE_V | PTE_R | PTE_A) | (1u64 << 54),
+            make_sv39_pte(0x8000_0000, PTE_V | PTE_W | PTE_A | PTE_D),
+            // 1 GiB leaf at level 2 with non-zero PPN[1:0].
+            make_sv39_pte(0x8000_1000, PTE_V | PTE_R | PTE_A),
+            // Non-leaf PTE with A/D/U set.
+            make_sv39_pte(l1_pt, PTE_V | PTE_A),
+            make_sv39_pte(l1_pt, PTE_V | PTE_D),
+            make_sv39_pte(l1_pt, PTE_V | PTE_U),
+        ] {
+            hart.tlb.flush_all();
+            hart.bus.write(root_pt, 8, bad_pte, Access::Store).unwrap();
+            assert_eq!(
+                hart.translate(0x1000, Access::Load),
+                Err(Trap::exception(Exception::LoadPage, 0x1000)),
+                "bad_pte={bad_pte:#018x}"
+            );
+        }
+
+        // Valid 3-level walk to level 0, where L0 PTE is non-leaf (R=W=X=0) -> page fault.
+        hart.tlb.flush_all();
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l0_pt + 8, 8, make_sv39_pte(data_page, PTE_V), Access::Store)
+            .unwrap();
+        assert_eq!(
+            hart.translate(0x1000, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0x1000))
+        );
+
+        // Misaligned 2 MiB superpage at L1 (PPN[0] != 0) faults.
+        hart.tlb.flush_all();
+        hart.bus
+            .write(
+                l1_pt,
+                8,
+                make_sv39_pte(0x8000_1000, PTE_V | PTE_R | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+        assert_eq!(
+            hart.translate(0x1000, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0x1000))
+        );
+
+        // Restore L1 -> L0 pointer and install a U-mode RWX+A+D page at VA 0x1000.
+        hart.tlb.flush_all();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(
+                l0_pt + 8,
+                8,
+                make_sv39_pte(data_page, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+                Access::Store,
+            )
+            .unwrap();
+        // S-mode with SUM=0 cannot load/store/fetch U-page; SUM=1 permits load/store but NEVER fetch.
+        assert_eq!(
+            hart.translate(0x1000, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0x1000))
+        );
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SUM;
+        assert_eq!(hart.translate(0x1000, Access::Load), Ok(data_page));
+        assert_eq!(hart.translate(0x1000, Access::Store), Ok(data_page));
+        assert_eq!(
+            hart.translate(0x1000, Access::Fetch),
+            Err(Trap::exception(Exception::InstrPage, 0x1000))
+        );
+
+        // MPRV=1 in M-mode with MPP=User translates loads/stores using U-mode rules,
+        // leaves instruction fetches untranslated (M-mode), and never delegates M-mode faults.
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.regs[MEDELEG as usize] = MEDELEG_MASK;
+        hart.csrs.regs[MTVEC as usize] = 0x8000_4000;
+        hart.csrs.regs[STVEC as usize] = 0x8000_4100;
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV; // MPP = User (0)
+        // Fetch at physical 0x8000_4000 succeeds without Sv39 mapping; load at VA 0x1000 translates!
+        hart.bus
+            .write(data_page, 8, 0xcafe_babe, Access::Store)
+            .unwrap();
+        assert_eq!(hart.load(0x1000, 8, Access::Load), Ok(0xcafe_babe));
+        // Execute `ld x1, 0(x2)` with x2 = unmapped VA 0x9000 -> traps to M-mode, NOT S-mode.
+        let ld_insn = encode_i(0, 2, FUNCT3_LD, 1, OPCODE_LOAD);
+        hart.bus
+            .write(0x8000_4000, 4, ld_insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_4000;
+        hart.regs.set(2, 0x9000);
+        hart.step();
+        assert!(hart.trapped);
+        assert_eq!(hart.csrs.privilege, Privilege::Machine);
+        assert_eq!(hart.csrs.read(MCAUSE).unwrap(), Exception::LoadPage as u64);
+        assert_eq!(hart.csrs.read(MTVAL).unwrap(), 0x9000);
+    }
+
+    #[test]
+    fn cross_page_load_store_translated_and_mmio_atomicity() {
+        use crate::Uart16550;
+        use crate::platform::{UART_BASE, UART_SIZE};
+
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+        let (root_pt, l1_pt, l0_pt, page_a, page_b) = (
+            0x8000_0000u64,
+            0x8000_1000u64,
+            0x8000_2000u64,
+            0x8000_3000u64,
+            0x8000_4000u64,
+        );
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        // Map VA 0x1000 -> page_b and VA 0x2000 -> page_a (reversed physical order).
+        let rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+        hart.bus
+            .write(l0_pt + 8, 8, make_sv39_pte(page_b, rw), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l0_pt + 16, 8, make_sv39_pte(page_a, rw), Access::Store)
+            .unwrap();
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // 8-byte store & load straddling VA 0x1ffc..0x2004 splits across page_b and page_a.
+        let val = 0x1122_3344_5566_7788u64;
+        hart.store(0x1ffc, 8, val).unwrap();
+        assert_eq!(
+            hart.bus.read(page_b + 0xffc, 4, Access::Load).unwrap(),
+            0x5566_7788
+        );
+        assert_eq!(
+            hart.bus.read(page_a, 4, Access::Load).unwrap(),
+            0x1122_3344
+        );
+        assert_eq!(hart.load(0x1ffc, 8, Access::Load), Ok(val));
+
+        // Cross-page load whose first half is UART and second half is unmapped must fault
+        // without popping the UART RX FIFO.
+        let mut mmio_hart = Hart::new();
+        let mut uart = Uart16550::new();
+        uart.push_rx(b'K');
+        mmio_hart
+            .bus
+            .attach(UART_BASE, UART_SIZE, Box::new(uart));
+        // Read 4 bytes starting at UART_BASE + 0xffe (2 bytes in UART page, 2 bytes unmapped).
+        assert_eq!(
+            mmio_hart.load(UART_BASE + 0xffe, 4, Access::Load),
+            Err(Trap::exception(
+                Exception::LoadAccess,
+                UART_BASE + PAGE_SIZE
+            ))
+        );
+        assert_eq!(
+            mmio_hart.load(UART_BASE, 1, Access::Load).unwrap() as u8,
+            b'K'
+        );
+    }
+
+    #[test]
+    fn privilege_traps_mret_sret_vectored_and_irq_priority() {
+        let mret: u32 = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
+        let sret: u32 = (FUNCT12_SRET << 20) | OPCODE_SYSTEM;
+        let nop: u32 = 0x0000_0013;
+
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, mret as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, sret as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0100, 4, nop as u64, Access::Store)
+            .unwrap();
+
+        // MRET returning to M-mode preserves MPRV; returning to S-mode clears MPRV.
+        hart.csrs.write(MEPC, 0x8000_0004).unwrap();
+        hart.csrs
+            .write(MSTATUS, MSTATUS_MPRV | (3 << MSTATUS_MPP_SHIFT) | MSTATUS_MPIE)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+        assert_eq!(hart.csrs.privilege, Privilege::Machine);
+        assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV, 0);
+        assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MIE, 0);
+
+        // SRET from M-mode succeeds even when TSR=1 and always clears MPRV.
+        hart.csrs.write(SEPC, 0x8000_0100).unwrap();
+        hart.csrs
+            .write(MSTATUS, MSTATUS_MPRV | MSTATUS_TSR | MSTATUS_SPP | MSTATUS_SPIE)
+            .unwrap();
+        hart.pc = 0x8000_0004;
+        assert_eq!(hart.execute(), Ok(0x8000_0100));
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert_eq!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV, 0);
+        assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_SIE, 0);
+
+        // SRET in S-mode with TSR=1 traps; MRET in S-mode traps; SRET in U-mode traps.
+        hart.pc = 0x8000_0004;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, sret as u64))
+        );
+        hart.pc = 0x8000_0000;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, mret as u64))
+        );
+        hart.csrs.privilege = Privilege::User;
+        hart.pc = 0x8000_0004;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, sret as u64))
+        );
+
+        // Vectored mtvec routes synchronous exceptions to base, interrupts to base + 4 * cause.
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.write(MTVEC, 0x8000_0201).unwrap(); // Vectored
+        assert_eq!(
+            hart.trap_vector(MTVEC, Trap::exception(Exception::IllegalInstr, 0)),
+            0x8000_0200
+        );
+        assert_eq!(
+            hart.trap_vector(MTVEC, Trap::interrupt(Interrupt::MachineTimer)),
+            0x8000_0200 + 4 * 7
+        );
+
+        // Interrupt priority order: MEI > MSI > MTI > SEI > SSI > STI.
+        hart.csrs.write(MIDELEG, 0).unwrap();
+        hart.csrs.write(MIE, ALL_INT_MASK).unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+        hart.csrs.set_hw_mip(MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP);
+        hart.csrs.write(MIP, MIP_SSIP | MIP_STIP).unwrap();
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineExternal));
+        hart.csrs.set_hw_mip(MIP_MSIP | MIP_MTIP | MIP_SEIP);
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineSoftware));
+        hart.csrs.set_hw_mip(MIP_MTIP | MIP_SEIP);
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineTimer));
+        hart.csrs.set_hw_mip(MIP_SEIP);
+        assert_eq!(
+            hart.pending_interrupt(),
+            Some(Interrupt::SupervisorExternal)
+        );
+        hart.csrs.set_hw_mip(0);
+        assert_eq!(
+            hart.pending_interrupt(),
+            Some(Interrupt::SupervisorSoftware)
+        );
+        hart.csrs.write(MIP, MIP_STIP).unwrap();
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+
+        // Delegated S-mode interrupt is masked in M-mode, gated by SIE in S-mode, always enabled in U-mode.
+        hart.csrs.write(MIDELEG, S_INT_MASK).unwrap();
+        assert_eq!(hart.pending_interrupt(), None);
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.regs[MSTATUS as usize] &= !(MSTATUS_MIE | MSTATUS_SIE);
+        assert_eq!(hart.pending_interrupt(), None);
+        // Undelegated M-mode interrupt preempts S-mode even when MIE=0.
+        hart.csrs.set_hw_mip(MIP_MTIP);
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineTimer));
+        hart.csrs.set_hw_mip(0);
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SIE;
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+        hart.csrs.privilege = Privilege::User;
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_SIE;
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+    }
+
+    #[test]
+    fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
+        let exec32 = |insn: u32, rs1_val: u64, init_rd: u64| {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.regs.set(1, rs1_val);
+            hart.regs.set(3, init_rd);
+            let res = hart.execute();
+            (res, hart.regs.get(3))
+        };
+        let exec16 = |insn: u16, init_regs: &[(usize, u64)]| {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
+                .write(0x8000_0000, 2, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            for &(r, v) in init_regs {
+                hart.regs.set(r, v);
+            }
+            let res = hart.execute();
+            (res, hart)
+        };
+
+        // REV8 (0x6b8) and ORC.B (0x287) succeed; wrong rs2 bits trap.
+        let rev8 = encode_i(FUNCT12_REV8 as i32, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM);
+        let orcb = encode_i(FUNCT12_ORCB as i32, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM);
+        let (res, val) = exec32(rev8, 0x0102_0304_0506_0708, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(val, 0x0807_0605_0403_0201);
+        let (res, val) = exec32(orcb, 0x0001_0000_8000_00ff, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(val, 0x00ff_0000_ff00_00ff);
+        for bad in [
+            encode_i(0x6b9, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // REV8 wrong rs2
+            encode_i(0x698, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // RV32 REV8 on RV64
+            encode_i(0x280, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // ORC.B wrong rs2
+        ] {
+            let (res, _) = exec32(bad, 1, 0);
+            assert_eq!(res, Err(Trap::exception(Exception::IllegalInstr, bad as u64)));
+        }
+
+        // SLLIW reserves bit 25 (shamt >= 32), while SLLI.UW permits 6-bit shamt.
+        let bad_slliw = encode_i(32, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM_32);
+        let (res, _) = exec32(bad_slliw, 1, 0);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, bad_slliw as u64))
+        );
+        let slli_uw = encode_i(
+            ((FUNCT6_SLLIUW << 6) | 33) as i32,
+            1,
+            FUNCT3_SLLI,
+            3,
+            OPCODE_OP_IMM_32,
+        );
+        let (res, val) = exec32(slli_uw, 0xffff_ffff_0000_0003, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(val, 3u64 << 33);
+
+        // Zimop: valid MOP.R.0/31 and MOP.RR.0/7 write 0 to rd; other funct3=100 encodings trap.
+        for valid_zimop in [
+            0x81c0_41f3u32, // mop.r.0 x3, x0
+            0xcdf0_41f3u32, // mop.r.31 x3, x0
+            0x8200_41f3u32, // mop.rr.0 x3, x0, x0
+            0xce20_c1f3u32, // mop.rr.7 x3, x1, x2
+        ] {
+            let (res, val) = exec32(valid_zimop, 0x1234, 0xdead_beef);
+            assert_eq!(res, Ok(0x8000_0004), "insn={valid_zimop:#010x}");
+            assert_eq!(val, 0);
+        }
+        for bad_zimop in [
+            0x0000_41f3u32, // bit 31 = 0
+            0x8000_41f3u32, // bits 24:22 != 111 and bit 25 = 0
+            0xa1c0_41f3u32, // bit 29 = 1
+            0x9200_41f3u32, // bit 28 = 1
+        ] {
+            let (res, val) = exec32(bad_zimop, 0x1234, 0xdead_beef);
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, bad_zimop as u64))
+            );
+            assert_eq!(val, 0xdead_beef);
+        }
+
+        // SYSTEM (ECALL/EBREAK/SRET/MRET/WFI) require rs1 == 0 && rd == 0.
+        for base in [
+            (FUNCT12_ECALL << 20) | OPCODE_SYSTEM,
+            (FUNCT12_EBREAK << 20) | OPCODE_SYSTEM,
+            (FUNCT12_SRET << 20) | OPCODE_SYSTEM,
+            (FUNCT12_MRET << 20) | OPCODE_SYSTEM,
+            (FUNCT12_WFI << 20) | OPCODE_SYSTEM,
+        ] {
+            for bad in [base | (1 << 15), base | (1 << 7)] {
+                let (res, _) = exec32(bad, 0, 0);
+                assert_eq!(res, Err(Trap::exception(Exception::IllegalInstr, bad as u64)));
+            }
+        }
+
+        // MISC_MEM allows FENCE (0) and FENCE.I (1) and rejects funct3 = 2..=7.
+        assert_eq!(exec32(0x0100_000f, 0, 0).0, Ok(0x8000_0004)); // PAUSE
+        assert_eq!(exec32(0x0000_100f, 0, 0).0, Ok(0x8000_0004)); // FENCE.I
+        for f3 in 2..=7u32 {
+            let bad = (f3 << 12) | OPCODE_MISC_MEM;
+            assert_eq!(
+                exec32(bad, 0, 0).0,
+                Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+            );
+        }
+
+        // JALR rejects funct3 != 0; valid JALR clears target bit 0 and handles rd == rs1.
+        let bad_jalr = encode_i(0, 1, 1, 3, OPCODE_JALR);
+        assert_eq!(
+            exec32(bad_jalr, 0x8000_0100, 0).0,
+            Err(Trap::exception(Exception::IllegalInstr, bad_jalr as u64))
+        );
+        let jalr_alias = encode_i(3, 1, 0, 1, OPCODE_JALR); // target = (rs1 + 3) & !1
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, jalr_alias as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, 0x8000_0100);
+        assert_eq!(hart.execute(), Ok(0x8000_0102));
+        assert_eq!(hart.regs.get(1), 0x8000_0004);
+
+        // Compressed illegal encodings & Zcmop:
+        // c.lui with nzimm=0 is valid ONLY for odd rd < 16 (Zcmop); rd=0 (0x6001), rd=2,
+        // even rd, and rd>=16 all trap.
+        for bad_c in [
+            0x0000u16, // illegal zero
+            0x8002u16, // c.jr x0
+            0x6001u16, // c.lui x0, 0 (reserved!)
+            0x6101u16, // c.addi16sp 0 (reserved)
+            0x6201u16, // c.lui x4, 0 (even rd)
+            0x6881u16, // c.lui x17, 0 (rd >= 16)
+            0x2001u16, // c.addiw x0, 0 (reserved)
+            0x4002u16, // c.lwsp x0, 0 (reserved)
+            0x6002u16, // c.ldsp x0, 0 (reserved)
+            0x8c40u16, // c.sh with bit 6 = 1 (reserved)
+        ] {
+            let (res, _) = exec16(bad_c, &[]);
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, bad_c as u64)),
+                "bad_c={bad_c:#06x}"
+            );
+        }
+        // Zcmop c.mop.1..c.mop.15 execute as no-ops without modifying rd.
+        for n in (1..16u16).step_by(2) {
+            let cmop = 0x6001u16 | (n << 7);
+            let (res, hart) = exec16(cmop, &[(n as usize, 0xabcd)]);
+            assert_eq!(res, Ok(0x8000_0002));
+            assert_eq!(hart.regs.get(n as usize), 0xabcd);
+        }
+        // C.LUI x0, nzimm!=0 is a HINT (valid no-op).
+        assert_eq!(exec16(0x6005u16, &[]).0, Ok(0x8000_0002));
+        // C.JALR ra aliases x1 properly (jumps to old ra & !1, writes pc + 2 to ra).
+        let c_jalr_ra: u16 = 0x9082; // funct3=100, bit12=1, rd=1, rs2=0, q=10
+        let (res, hart) = exec16(c_jalr_ra, &[(1, 0x8000_0203)]);
+        assert_eq!(res, Ok(0x8000_0202));
+        assert_eq!(hart.regs.get(1), 0x8000_0002);
+    }
+
+    #[test]
+    fn atomic_lr_sc_and_amo_edge_cases() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+        let lr_w = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let lr_bad_rs2 = encode_r(FUNCT5_LR << 2, 1, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let sc_d = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_64, 3, OPCODE_AMO);
+        let amoadd_w = encode_r(FUNCT5_AMO_ADD << 2, 2, 1, FUNCT3_AMO_32, 1, OPCODE_AMO); // rd == rs1
+
+        let run_one = |hart: &mut Hart, insn: u32| {
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.execute()
+        };
+
+        // Misaligned LR raises LoadMisalign; misaligned SC and AMO raise StoreMisalign.
+        hart.regs.set(1, 0x8000_0102);
+        assert_eq!(
+            run_one(&mut hart, lr_w),
+            Err(Trap::exception(Exception::LoadMisalign, 0x8000_0102))
+        );
+        assert_eq!(
+            run_one(&mut hart, sc_w),
+            Err(Trap::exception(Exception::StoreMisalign, 0x8000_0102))
+        );
+        assert_eq!(
+            run_one(&mut hart, amoadd_w),
+            Err(Trap::exception(Exception::StoreMisalign, 0x8000_0102))
+        );
+        // LR with non-zero rs2 traps with IllegalInstr.
+        hart.regs.set(1, 0x8000_0100);
+        assert_eq!(
+            run_one(&mut hart, lr_bad_rs2),
+            Err(Trap::exception(Exception::IllegalInstr, lr_bad_rs2 as u64))
+        );
+
+        // LR.W followed by SC.D (size mismatch) fails with rd=1 and clears reservation.
+        hart.bus
+            .write(0x8000_0100, 4, 0x8000_0005, Access::Store)
+            .unwrap();
+        assert_eq!(run_one(&mut hart, lr_w), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 0xffff_ffff_8000_0005); // sign-extended
+        hart.regs.set(2, 0x1234);
+        assert_eq!(run_one(&mut hart, sc_d), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 1);
+        assert_eq!(
+            hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(),
+            0x8000_0005
+        );
+
+        // LR.W + matching SC.W succeeds (rd=0), and a second SC.W fails (rd=1).
+        assert_eq!(run_one(&mut hart, lr_w), Ok(0x8000_0004));
+        assert_eq!(run_one(&mut hart, sc_w), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 0);
+        assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 0x1234);
+        hart.regs.set(2, 0x9999);
+        assert_eq!(run_one(&mut hart, sc_w), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 1);
+        assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 0x1234);
+
+        // AMO with rd == rs1 returns old sign-extended value and writes sum to memory.
+        hart.bus
+            .write(0x8000_0100, 4, 0xffff_fffe, Access::Store)
+            .unwrap();
+        hart.regs.set(1, 0x8000_0100);
+        hart.regs.set(2, 5);
+        assert_eq!(run_one(&mut hart, amoadd_w), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(1), 0xffff_ffff_ffff_fffe);
+        assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 3);
+
+        // AMO on unmapped address reports StoreAccess (not LoadAccess).
+        hart.regs.set(1, 0x9000_0000);
+        assert_eq!(
+            run_one(&mut hart, amoadd_w),
+            Err(Trap::exception(Exception::StoreAccess, 0x9000_0000))
+        );
+
+        // AMO on a read-only Sv39 page reports StorePage (not LoadPage).
+        let (root_pt, l1_pt, l0_pt, code_page, ro_page) = (
+            0x8000_1000u64,
+            0x8000_2000u64,
+            0x8000_3000u64,
+            0x8000_0000u64,
+            0x8000_4000u64,
+        );
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(
+                l0_pt + 8,
+                8,
+                make_sv39_pte(code_page, PTE_V | PTE_R | PTE_X | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+        hart.bus
+            .write(
+                l0_pt + 16,
+                8,
+                make_sv39_pte(ro_page, PTE_V | PTE_R | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.regs.set(1, 0x2000);
+        hart.pc = 0x1000;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StorePage, 0x2000))
+        );
+    }
+
+    #[test]
+    fn bitmanip_zicond_muldiv64_wfi_and_counter_edge_cases() {
+        let exec = |insn: u32, r1: u64, r2: u64| {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.regs.set(1, r1);
+            hart.regs.set(2, r2);
+            let res = hart.execute();
+            (res, hart.regs.get(3))
+        };
+
+        // 64-bit M extension division/remainder & multiply-high edge cases.
+        let div = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_DIV, 3, OPCODE_OP);
+        let divu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_DIVU, 3, OPCODE_OP);
+        let rem = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_REM, 3, OPCODE_OP);
+        let remu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_REMU, 3, OPCODE_OP);
+        let mulh = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULH, 3, OPCODE_OP);
+        let mulhsu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULHSU, 3, OPCODE_OP);
+        let mulhu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULHU, 3, OPCODE_OP);
+
+        assert_eq!(exec(div, 42, 0).1, u64::MAX);
+        assert_eq!(exec(divu, 42, 0).1, u64::MAX);
+        assert_eq!(exec(rem, 42, 0).1, 42);
+        assert_eq!(exec(remu, 42, 0).1, 42);
+        assert_eq!(exec(div, i64::MIN as u64, u64::MAX).1, i64::MIN as u64);
+        assert_eq!(exec(rem, i64::MIN as u64, u64::MAX).1, 0);
+        // (-1) * (-1) = +1 -> high 64 bits = 0; (-1) * (u64::MAX) = -(2^64-1) -> high = -1; u64::MAX^2 -> high = u64::MAX - 1
+        assert_eq!(exec(mulh, u64::MAX, u64::MAX).1, 0);
+        assert_eq!(exec(mulhsu, u64::MAX, u64::MAX).1, u64::MAX);
+        assert_eq!(exec(mulhu, u64::MAX, u64::MAX).1, u64::MAX - 1);
+
+        // Zicond: czero.eqz and czero.nez.
+        let czero_eqz = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_EQZ, 3, OPCODE_OP);
+        let czero_nez = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_NEZ, 3, OPCODE_OP);
+        assert_eq!(exec(czero_eqz, 0xabcd, 0).1, 0);
+        assert_eq!(exec(czero_eqz, 0xabcd, 1).1, 0xabcd);
+        assert_eq!(exec(czero_nez, 0xabcd, 0).1, 0xabcd);
+        assert_eq!(exec(czero_nez, 0xabcd, 1).1, 0);
+
+        // Zbb: clz/ctz/cpop edge cases, word variants ignore upper 32 bits, zext.h checks rs2==0.
+        let clz = encode_r(FUNCT7_CLZ, FUNCT5_CLZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+        let ctz = encode_r(FUNCT7_CLZ, FUNCT5_CTZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+        let cpop = encode_r(FUNCT7_CLZ, FUNCT5_CPOP, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+        let clzw = encode_r(FUNCT7_CLZ, FUNCT5_CLZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM_32);
+        let zexth_bad = encode_r(FUNCT7_ADDUW, 1, 1, FUNCT3_ZEXTH, 3, OPCODE_OP_32);
+        assert_eq!(exec(clz, 0, 0).1, 64);
+        assert_eq!(exec(ctz, 0, 0).1, 64);
+        assert_eq!(exec(cpop, u64::MAX, 0).1, 64);
+        assert_eq!(exec(clzw, 0xffff_ffff_0000_0000, 0).1, 32);
+        assert_eq!(
+            exec(zexth_bad, 0x1234, 0).0,
+            Err(Trap::exception(Exception::IllegalInstr, zexth_bad as u64))
+        );
+
+        // Writing minstret via CSRRW leaves the written value intact without +1,
+        // and mcountinhibit stops mcycle/minstret while time still advances.
+        let csrw_minstret = ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
+        let nop: u32 = 0x0000_0013;
+        let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, csrw_minstret as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, nop as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0008, 4, wfi as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, 100);
+        hart.step();
+        assert_eq!(hart.csrs.read(MINSTRET).unwrap(), 100);
+
+        hart.csrs.write(MCOUNTINHIBIT, 0b101).unwrap(); // inhibit CY and IR
+        let cy_before = hart.csrs.read(MCYCLE).unwrap();
+        let time_before = hart.csrs.read(TIME).unwrap();
+        hart.step(); // executes nop
+        assert_eq!(hart.csrs.read(MCYCLE).unwrap(), cy_before);
+        assert_eq!(hart.csrs.read(MINSTRET).unwrap(), 100);
+        assert_eq!(hart.csrs.read(TIME).unwrap(), time_before + 1);
+
+        // WFI in S-mode with TW=1 completes immediately when an interrupt is already pending
+        // in mip & mie (even with MIE=0 and SIE=0).
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_TW;
+        hart.csrs.regs[MIE as usize] = MIP_SSIP;
+        hart.csrs.regs[MIP as usize] = MIP_SSIP;
+        assert_eq!(hart.execute(), Ok(0x8000_000c));
+
+        // WFI with no pending interrupt in M-mode does not deadlock: retires after WFI_MAX_WAIT.
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.regs[MIE as usize] = 0;
+        hart.csrs.regs[MIP as usize] = 0;
+        hart.csrs.write(MCOUNTINHIBIT, 0).unwrap();
+        let ir_before = hart.csrs.read(MINSTRET).unwrap();
+        hart.pc = 0x8000_0008;
+        for _ in 0..=WFI_MAX_WAIT + 1 {
+            hart.step();
+        }
+        assert_eq!(hart.pc, 0x8000_000c);
+        assert_eq!(hart.csrs.read(MINSTRET).unwrap(), ir_before + 1);
     }
 }
