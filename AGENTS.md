@@ -68,43 +68,59 @@ dependencies). RTL is intended but not yet present.
   so an instruction that faults never reaches its writeback.
 - Every memory access an instruction makes goes through `Hart::load`,
   `Hart::store`, or `Hart::fetch_instr`; nothing in `execute()` touches
-  `memory` directly, leaving a single place for address translation and
-  cross-page splitting to sit. Each carries an `Access` (`Fetch`/`Load`/`Store`)
-  down to `Memory` so a miss names the right cause, and the AMOs read with
-  `Access::Store` since an AMO reports a store/AMO fault for both halves of its
-  read-modify-write. `Hart::translate` performs the Sv39 walk: it is the
-  identity in M-mode and whenever `satp.MODE` is Bare, and otherwise walks
-  three levels, faulting on reserved PTE bits (`PTE_RESERVED_MASK`) rather than
-  ignoring Svnapot/Svpbmt bits. A fault reading a PTE keeps the cause the walk
-  raised while reporting the original virtual address, not the PTE address.
+  `bus` directly, leaving a single place for address translation, cross-page
+  splitting, and post-MMIO interrupt/time synchronization (`Hart::sync_bus_state`).
+  Each carries an `Access` (`Fetch`/`Load`/`Store`) down to `Bus` so a miss
+  names the right cause, and the AMOs read with `Access::Store` since an AMO
+  reports a store/AMO fault for both halves of its read-modify-write.
+  `Hart::translate` performs the Sv39 walk: it is the identity in M-mode and
+  whenever `satp.MODE` is Bare, and otherwise walks three levels, faulting on
+  reserved PTE bits (`PTE_RESERVED_MASK`) rather than ignoring Svnapot/Svpbmt
+  bits. A fault reading a PTE keeps the cause the walk raised while reporting
+  the original virtual address, not the PTE address.
 - `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
   patterns in `execute()`.
-- `src/csr.rs` — `Csrs` holds a flat `[u64; 4096]` plus a `BTreeMap<u16, CsrEntry>`
-  describing each implemented CSR: reset value, write mask, read mask, optional
-  `alias` (so shadow CSRs like `sstatus`→`mstatus` and `cycle`→`mcycle` share
-  storage), optional `shift` for sub-register aliases, and optional `legalize`
-  hook for WARL fields no mask can express. A legalizer receives `(old, raw_written)`,
-  so returning `old` drops an illegal write whole (used by `satp` to reject
-  unimplemented modes). Implementing a CSR means adding a `csrs.implement(...)`
-  line in `Csrs::new()`.
+- `src/csr.rs` — `Csrs` holds a flat `[u64; 4096]`, a separate `hw_mip` mask
+  for hardware-driven interrupt lines (`MSIP`/`MTIP`/`SEIP`/`MEIP`, OR'd on
+  reads without latching into software-writable `mip.SEIP` on `CSRRS`/`CSRRC`),
+  plus a `BTreeMap<u16, CsrEntry>` describing each implemented CSR: reset
+  value, write mask, read mask, optional `alias` (so shadow CSRs like
+  `sstatus`→`mstatus` and `cycle`→`mcycle` share storage), optional `shift`
+  for sub-register aliases, and optional `legalize` hook for WARL fields no
+  mask can express. A legalizer receives `(old, raw_written)`, so returning
+  `old` drops an illegal write whole (used by `satp` to reject unimplemented
+  modes). Implementing a CSR means adding a `csrs.implement(...)` line in
+  `Csrs::new()`.
 - `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
   hardwired to zero) and `FloatRegisters`.
-- `src/memory.rs` — `Memory` is a `BTreeMap<u64, MemRegion>` populated from an
-  ELF's `PT_LOAD` segments. Any access outside a mapped region returns an access
-  fault matching the `Access` it was given.
+- `src/bus.rs` — `Device` MMIO trait, `Ram`, and `Bus` (a `BTreeMap` of
+  mapped devices populated from an ELF's `PT_LOAD` segments plus attached
+  peripherals). Any access outside a mapped device (or an instruction fetch
+  from non-executable MMIO) returns an access fault matching the `Access` it
+  was given. `Bus::poll_irqs` feeds device IRQ lines into the PLIC and samples
+  hardware `mip` bits and CLINT `mtime`.
+- `src/clint.rs` — SiFive-compatible CLINT (`msip`, `mtimecmp`, `mtime`),
+  ticking `mtime` once per step and driving `MSIP`/`MTIP` in `mip` plus the
+  `time` CSR.
+- `src/uart.rs` — NS16550A-compatible 16550 UART with RX FIFO, TX buffer,
+  DLAB divisor latch, loopback, and RDA/THRE interrupt generation.
+- `src/plic.rs` — RISC-V PLIC with 64 sources, M-mode (context 0 → `MEIP`)
+  and S-mode (context 1 → `SEIP`) targets, priority/threshold arbitration,
+  and gateway claim/complete state machine.
 - `src/trap.rs` — `Exception`, `Interrupt`, and `Trap` types plus display
   formatting for trace output.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
 - `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`)
-  and memory-map constants (DRAM, stub 16550 UART at `0x1000_0000`, CLINT at
-  `0x0200_0000`, HTIF `TOHOST_PASS`) shared by `simulate` and the test harnesses.
+  and memory-map constants (DRAM at `0x8000_0000`, CLINT at `0x0200_0000`,
+  PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC IRQ 10, HTIF
+  `TOHOST_PASS`) shared by `simulate` and the test harnesses.
 - `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
-  `platform::setup_arch_platform` or `platform::add_dram`, collects UART bytes
-  off retiring stores, and checks the HTIF `.tohost` word.
+  `platform::setup_arch_platform` or `platform::add_dram`, reads console output
+  from the bus `Uart16550`, and checks the HTIF `.tohost` word.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test

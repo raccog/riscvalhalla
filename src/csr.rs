@@ -177,9 +177,16 @@ pub const MSTATUS_READ_MASK: u64 =
 
 // Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64gc/sail.json.
 pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
-pub const S_INT_MASK: u64 = 0x222;
-pub const ALL_INT_MASK: u64 = 0xaaa;
-pub const SIP_WRITE_MASK: u64 = 1 << 1;
+pub const MIP_SSIP: u64 = 1 << 1;
+pub const MIP_MSIP: u64 = 1 << 3;
+pub const MIP_STIP: u64 = 1 << 5;
+pub const MIP_MTIP: u64 = 1 << 7;
+pub const MIP_SEIP: u64 = 1 << 9;
+pub const MIP_MEIP: u64 = 1 << 11;
+pub const S_INT_MASK: u64 = MIP_SSIP | MIP_STIP | MIP_SEIP;
+pub const ALL_INT_MASK: u64 = S_INT_MASK | MIP_MSIP | MIP_MTIP | MIP_MEIP;
+pub const HW_MIP_MASK: u64 = MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_MEIP;
+pub const SIP_WRITE_MASK: u64 = MIP_SSIP;
 // Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
@@ -273,6 +280,9 @@ impl CsrEntry {
 
 pub struct Csrs {
     pub regs: [u64; CSR_REGS],
+    /// Hardware-driven interrupt lines (CLINT MSIP/MTIP, PLIC MEIP/SEIP), OR'd
+    /// into reads of `mip`/`sip` without latching into software-writable bits.
+    pub hw_mip: u64,
     pub privilege: Privilege,
     /// Set when the retiring instruction wrote minstret directly so tick_counters
     /// leaves the written value intact rather than incrementing past it.
@@ -290,6 +300,7 @@ impl Csrs {
     pub fn new() -> Self {
         let mut csrs = Self {
             regs: [0; CSR_REGS],
+            hw_mip: 0,
             privilege: Privilege::Machine,
             instret_written: false,
             table: BTreeMap::new(),
@@ -382,6 +393,7 @@ impl Csrs {
 
     pub fn reset(&mut self) {
         self.regs.fill(0);
+        self.hw_mip = 0;
         self.privilege = Privilege::Machine;
         self.instret_written = false;
         for entry in self.table.values() {
@@ -389,6 +401,14 @@ impl Csrs {
                 self.regs[entry.addr as usize] = entry.reset_value;
             }
         }
+    }
+
+    pub fn set_hw_mip(&mut self, bits: u64) {
+        self.hw_mip = bits & HW_MIP_MASK;
+    }
+
+    pub fn effective_mip(&self) -> u64 {
+        (self.regs[MIP as usize] | self.hw_mip) & ALL_INT_MASK
     }
 
     pub fn fp_enabled(&self) -> bool {
@@ -446,9 +466,14 @@ impl Csrs {
     pub fn read(&self, addr: u16) -> Result<u64, Trap> {
         let entry = self.check_access(addr, false)?;
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
+        let raw = if backing == MIP as usize {
+            self.regs[backing] | self.hw_mip
+        } else {
+            self.regs[backing]
+        };
         let shifted = match entry.shift {
-            Some(s) => self.regs[backing] >> s,
-            None => self.regs[backing],
+            Some(s) => raw >> s,
+            None => raw,
         };
         let mut value = shifted & entry.read_mask;
         // Interrupts not delegated in mideleg read as zero in sie and sip.
@@ -493,17 +518,30 @@ impl Csrs {
 
     pub fn bitset(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        self.write(addr, old | mask)?;
+        // Per Priv Spec 3.1.9, CSRRS/CSRRC on mip/sip return the OR of the
+        // software-writable bit and external interrupt signals (e.g. PLIC SEIP),
+        // but the writeback only modifies the software-writable register.
+        let base = if matches!(addr, MIP | SIP) {
+            self.regs[MIP as usize]
+        } else {
+            old
+        };
+        self.write(addr, base | mask)?;
         Ok(old)
     }
 
     pub fn bitclear(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        self.write(addr, old & !mask)?;
+        let base = if matches!(addr, MIP | SIP) {
+            self.regs[MIP as usize]
+        } else {
+            old
+        };
+        self.write(addr, base & !mask)?;
         Ok(old)
     }
 
-    pub fn tick_counters(&mut self, instruction_retired: bool) {
+    pub fn tick_counters(&mut self, instruction_retired: bool, tick_time: bool) {
         let inhibit = self.regs[MCOUNTINHIBIT as usize];
         if inhibit & 1 == 0 {
             self.regs[MCYCLE as usize] = self.regs[MCYCLE as usize].wrapping_add(1);
@@ -514,7 +552,9 @@ impl Csrs {
         self.instret_written = false;
         // time tracks a real-time clock rather than retired-instruction counters,
         // so mcountinhibit (which only gates CY and IR) never stops it.
-        self.regs[TIME as usize] = self.regs[TIME as usize].wrapping_add(1);
+        if tick_time {
+            self.regs[TIME as usize] = self.regs[TIME as usize].wrapping_add(1);
+        }
     }
 }
 
@@ -647,7 +687,7 @@ mod tests {
     #[test]
     fn privilege_and_counteren_gating() {
         let mut csrs = Csrs::new();
-        csrs.tick_counters(true);
+        csrs.tick_counters(true, true);
         assert_eq!(csrs.read(CYCLE).unwrap(), 1);
         assert_eq!(csrs.read(TIME).unwrap(), 1);
         assert_eq!(csrs.read(INSTRET).unwrap(), 1);
@@ -902,5 +942,28 @@ mod tests {
             csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
             MSTATUS_FS_DIRTY | MSTATUS_SD
         );
+    }
+
+    #[test]
+    fn hw_mip_ors_external_seip_without_latching_on_rmw() {
+        let mut csrs = Csrs::new();
+        csrs.write(MIDELEG, S_INT_MASK).unwrap();
+        csrs.write(MIP, MIP_SSIP).unwrap();
+
+        // Hardware asserts MEIP, MTIP, MSIP, and external SEIP.
+        csrs.set_hw_mip(MIP_MEIP | MIP_MTIP | MIP_MSIP | MIP_SEIP);
+        assert_eq!(
+            csrs.read(MIP).unwrap(),
+            MIP_SSIP | MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_MEIP
+        );
+        assert_eq!(csrs.read(SIP).unwrap(), MIP_SSIP | MIP_SEIP);
+
+        // Clearing SSIP via CSRRC returns the OR'd SEIP in rd, but must NOT
+        // latch external SEIP into the software-writable mip.SEIP bit.
+        let old = csrs.bitclear(MIP, MIP_SSIP).unwrap();
+        assert_ne!(old & MIP_SEIP, 0);
+        csrs.set_hw_mip(0);
+        assert_eq!(csrs.read(MIP).unwrap(), 0);
+        assert_eq!(csrs.read(SIP).unwrap(), 0);
     }
 }

@@ -24,7 +24,7 @@ fn run_riscv_test(name: &str) {
     for step in 1..=DEFAULT_MAX_STEPS {
         hart.step();
 
-        if let Ok(tohost) = hart.memory.read(tohost_addr, 8, Access::Load)
+        if let Ok(tohost) = hart.bus.read(tohost_addr, 8, Access::Load)
             && tohost != 0
         {
             assert_eq!(

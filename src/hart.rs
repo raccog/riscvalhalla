@@ -1,14 +1,17 @@
+use crate::bus::{Access, Bus};
 use crate::csr::*;
 use crate::decode::*;
 use crate::elf::Elf;
-use crate::memory::{Access, Memory};
-use crate::platform::CLINT_MTIME;
+use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
 use crate::trap::{Exception, Interrupt, Trap};
-use crate::float::*;
+
+/// Upper bound on cycles spent stalled inside WFI before retiring so a stray
+/// WFI with no armed interrupt cannot deadlock the simulator.
+const WFI_MAX_WAIT: u64 = 2000;
 
 pub struct Hart {
-    pub memory: Memory,
+    pub bus: Bus,
     pub pc: u64,
     pub regs: Registers,
     pub fregs: FloatRegisters,
@@ -21,6 +24,8 @@ pub struct Hart {
 
     pub trapped: bool,
     pub last_trap: Option<Trap>,
+
+    wfi_wait: Option<u64>,
 }
 
 impl Default for Hart {
@@ -32,7 +37,7 @@ impl Default for Hart {
 impl Hart {
     pub fn new() -> Self {
         Self {
-            memory: Memory::new(),
+            bus: Bus::new(),
             pc: 0,
             regs: Registers::default(),
             fregs: FloatRegisters::default(),
@@ -43,11 +48,12 @@ impl Hart {
             reserve_size: 0,
             trapped: false,
             last_trap: None,
+            wfi_wait: None,
         }
     }
 
     pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
-        self.memory.load_elf(elf)?;
+        self.bus.load_elf(elf)?;
         self.pc = elf.header.entry;
         Ok(())
     }
@@ -57,12 +63,23 @@ impl Hart {
         self.regs.clear();
         self.fregs.clear();
         self.csrs.reset();
+        self.bus.reset_devices();
         self.halted = false;
         self.reserve_valid = false;
         self.reserve_addr = 0;
         self.reserve_size = 0;
         self.trapped = false;
         self.last_trap = None;
+        self.wfi_wait = None;
+        self.sync_bus_state();
+    }
+
+    pub fn sync_bus_state(&mut self) {
+        let state = self.bus.poll_irqs();
+        self.csrs.set_hw_mip(state.mip);
+        if let Some(mtime) = state.mtime {
+            self.csrs.regs[TIME as usize] = mtime;
+        }
     }
 
     fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
@@ -73,7 +90,7 @@ impl Hart {
         }
     }
 
-    pub fn translate(&self, vaddr: u64, access: Access) -> Result<u64, Trap> {
+    pub fn translate(&mut self, vaddr: u64, access: Access) -> Result<u64, Trap> {
         let mode = self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT;
         let privilege =
             if access != Access::Fetch && (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV) != 0 {
@@ -98,7 +115,7 @@ impl Hart {
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte = self
-                .memory
+                .bus
                 .read(root + vpn * PTE_SIZE, PTE_SIZE, access)
                 .map_err(|mut trap| {
                     // A fault reading a PTE reports the virtual address that
@@ -183,14 +200,14 @@ impl Hart {
         Err(self.page_fault(vaddr, access))
     }
 
-    pub fn fetch_instr(&self, vaddr: u64) -> Result<u32, Trap> {
+    pub fn fetch_instr(&mut self, vaddr: u64) -> Result<u32, Trap> {
         if (vaddr & 0b1) != 0 {
             return Err(Trap::exception(Exception::InstrMisalign, vaddr));
         }
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset <= PAGE_SIZE - 4 {
             let paddr = self.translate(vaddr, Access::Fetch)?;
-            return self.memory.fetch(paddr).map_err(|mut trap| {
+            return self.bus.fetch(paddr).map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
             });
@@ -198,11 +215,11 @@ impl Hart {
 
         let low = self.translate(vaddr, Access::Fetch)?;
         let high = self.translate(vaddr + 2, Access::Fetch)?;
-        let low = self.memory.fetch(low).map_err(|mut trap| {
+        let low = self.bus.fetch(low).map_err(|mut trap| {
             trap.val = vaddr;
             trap
         })?;
-        let high = self.memory.fetch(high).map_err(|mut trap| {
+        let high = self.bus.fetch(high).map_err(|mut trap| {
             trap.val = vaddr + 2;
             trap
         })?;
@@ -211,60 +228,50 @@ impl Hart {
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
-    pub fn load(&self, vaddr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+    pub fn load(&mut self, vaddr: u64, len: u64, access: Access) -> Result<u64, Trap> {
         let offset = vaddr & (PAGE_SIZE - 1);
         // Load does not cross page boundaries
         if offset + len <= PAGE_SIZE {
-            return self
-                .memory
-                .read(self.translate(vaddr, access)?, len, access)
-                .map_err(|mut trap| {
-                    trap.val = vaddr;
-                    trap
-                });
+            let paddr = self.translate(vaddr, access)?;
+            let val = self.bus.read(paddr, len, access).map_err(|mut trap| {
+                trap.val = vaddr;
+                trap
+            })?;
+            if self.bus.is_mmio(paddr) {
+                self.sync_bus_state();
+            }
+            return Ok(val);
         }
 
         // Load crosses page boundaries
         let low_len = PAGE_SIZE - offset;
-        let low = self.translate(vaddr, access)?;
-        let high = self.translate(vaddr + low_len, access)?;
-        let low = self.memory.read(low, low_len, access).map_err(|mut trap| {
+        let low_pa = self.translate(vaddr, access)?;
+        let high_pa = self.translate(vaddr + low_len, access)?;
+        let low = self.bus.read(low_pa, low_len, access).map_err(|mut trap| {
             trap.val = vaddr;
             trap
         })?;
         let high = self
-            .memory
-            .read(high, len - low_len, access)
+            .bus
+            .read(high_pa, len - low_len, access)
             .map_err(|mut trap| {
                 trap.val = vaddr + low_len;
                 trap
             })?;
+        if self.bus.is_mmio(low_pa) || self.bus.is_mmio(high_pa) {
+            self.sync_bus_state();
+        }
 
         Ok(low | (high << (8 * low_len)))
     }
 
-    fn sync_mtime_from_store(&mut self, paddr: u64, len: u64) {
-        let end = paddr.saturating_add(len);
-        if paddr < CLINT_MTIME + 8
-            && end > CLINT_MTIME
-            && let Ok(mtime) = self.memory.read(CLINT_MTIME, 8, Access::Load)
-        {
-            self.csrs.regs[TIME as usize] = mtime;
-        }
-    }
-
     fn tick_counters(&mut self, instruction_retired: bool) {
-        self.csrs.tick_counters(instruction_retired);
-        // Keep the memory-mapped CLINT mtime register aligned with the time CSR
-        // whenever a platform has mapped the CLINT region.
-        if self.memory.contains(CLINT_MTIME, 8) {
-            let _ = self.memory.write(
-                CLINT_MTIME,
-                8,
-                self.csrs.regs[TIME as usize],
-                Access::Store,
-            );
-        }
+        self.bus.tick();
+        // When a CLINT is attached it owns mtime (synced to TIME below);
+        // otherwise Csrs advances TIME itself.
+        let has_clint = self.bus.clint().is_some();
+        self.csrs.tick_counters(instruction_retired, !has_clint);
+        self.sync_bus_state();
     }
 
     pub fn store(&mut self, vaddr: u64, len: u64, value: u64) -> Result<(), Trap> {
@@ -272,13 +279,15 @@ impl Hart {
         // Store does not cross page boundaries
         if offset + len <= PAGE_SIZE {
             let paddr = self.translate(vaddr, Access::Store)?;
-            self.memory
+            self.bus
                 .write(paddr, len, value, Access::Store)
                 .map_err(|mut trap| {
                     trap.val = vaddr;
                     trap
                 })?;
-            self.sync_mtime_from_store(paddr, len);
+            if self.bus.is_mmio(paddr) {
+                self.sync_bus_state();
+            }
             return Ok(());
         }
 
@@ -288,26 +297,27 @@ impl Hart {
         let high = self.translate(vaddr + low_len, Access::Store)?;
         // Check both physical halves before writing either so a fault on the
         // second page never leaves a partial store in memory.
-        if !self.memory.contains(low, low_len) {
+        if !self.bus.contains(low, low_len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
-        if !self.memory.contains(high, len - low_len) {
+        if !self.bus.contains(high, len - low_len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr + low_len));
         }
-        self.memory
+        self.bus
             .write(low, low_len, value, Access::Store)
             .map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
             })?;
-        self.memory
+        self.bus
             .write(high, len - low_len, value >> (low_len * 8), Access::Store)
             .map_err(|mut trap| {
                 trap.val = vaddr + low_len;
                 trap
             })?;
-        self.sync_mtime_from_store(low, low_len);
-        self.sync_mtime_from_store(high, len - low_len);
+        if self.bus.is_mmio(low) || self.bus.is_mmio(high) {
+            self.sync_bus_state();
+        }
 
         Ok(())
     }
@@ -315,9 +325,9 @@ impl Hart {
     /// Validates store translation and backing memory for a naturally aligned
     /// access without writing, returning the translated physical address. Used
     /// by SC so a failing store-conditional still raises page/access faults.
-    pub fn check_store(&self, vaddr: u64, len: u64) -> Result<u64, Trap> {
+    pub fn check_store(&mut self, vaddr: u64, len: u64) -> Result<u64, Trap> {
         let paddr = self.translate(vaddr, Access::Store)?;
-        if !self.memory.contains(paddr, len) {
+        if !self.bus.contains(paddr, len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
         Ok(paddr)
@@ -333,7 +343,7 @@ impl Hart {
         }
     }
 
-    pub fn decode(&self) -> Result<Instr, Trap> {
+    pub fn decode(&mut self) -> Result<Instr, Trap> {
         Ok(Instr(self.fetch_instr(self.pc)?))
     }
 
@@ -375,10 +385,11 @@ impl Hart {
                         self.fregs.set(instr.rd_c(), val);
                         self.csrs.mark_fp_dirty();
                     }
-                    FUNCT3C_LW => self.regs.set(
-                        instr.rd_c(),
-                        sext32(self.load(rs1.wrapping_add(instr.imm_w_c()), 4, Access::Load)?),
-                    ),
+                    FUNCT3C_LW => {
+                        let val =
+                            sext32(self.load(rs1.wrapping_add(instr.imm_w_c()), 4, Access::Load)?);
+                        self.regs.set(instr.rd_c(), val);
+                    }
                     FUNCT3C_FSD => {
                         if !self.csrs.fp_enabled() {
                             return illegal_instr;
@@ -390,39 +401,33 @@ impl Hart {
                         )?;
                     }
                     FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
-                    FUNCT3C_LD => self.regs.set(
-                        instr.rd_c(),
-                        self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?,
-                    ),
+                    FUNCT3C_LD => {
+                        let val =
+                            self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
+                        self.regs.set(instr.rd_c(), val);
+                    }
                     FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
                     FUNCT3C_ZCB => match instr.funct6_c() {
-                        FUNCT6C_LBU => self.regs.set(
-                            instr.rd_c(),
-                            self.load(rs1.wrapping_add(instr.imm_byte_c()), 1, Access::Load)?,
-                        ),
+                        FUNCT6C_LBU => {
+                            let val = self.load(
+                                rs1.wrapping_add(instr.imm_byte_c()),
+                                1,
+                                Access::Load,
+                            )?;
+                            self.regs.set(instr.rd_c(), val);
+                        }
                         FUNCT6C_LH => {
-                            if ((instr.0 >> 6) & 1) == 1 {
-                                self.regs.set(
-                                    instr.rd_c(),
-                                    sext(
-                                        self.load(
-                                            rs1.wrapping_add(instr.imm_half_c()),
-                                            2,
-                                            Access::Load,
-                                        )?,
-                                        16,
-                                    ) as u64,
-                                );
+                            let raw = self.load(
+                                rs1.wrapping_add(instr.imm_half_c()),
+                                2,
+                                Access::Load,
+                            )?;
+                            let val = if ((instr.0 >> 6) & 1) == 1 {
+                                sext(raw, 16) as u64
                             } else {
-                                self.regs.set(
-                                    instr.rd_c(),
-                                    self.load(
-                                        rs1.wrapping_add(instr.imm_half_c()),
-                                        2,
-                                        Access::Load,
-                                    )?,
-                                );
-                            }
+                                raw
+                            };
+                            self.regs.set(instr.rd_c(), val);
                         }
                         FUNCT6C_SB => self.store(rs1.wrapping_add(instr.imm_byte_c()), 1, rs2)?,
                         FUNCT6C_SH => {
@@ -546,27 +551,23 @@ impl Hart {
                             if instr.rd() == 0 {
                                 return illegal_instr;
                             }
-                            self.regs.set(
-                                instr.rd(),
-                                sext32(self.load(
-                                    self.regs.get(2).wrapping_add(instr.imm_lwsp_c()),
-                                    4,
-                                    Access::Load,
-                                )?),
-                            )
+                            let val = sext32(self.load(
+                                self.regs.get(2).wrapping_add(instr.imm_lwsp_c()),
+                                4,
+                                Access::Load,
+                            )?);
+                            self.regs.set(instr.rd(), val);
                         }
                         FUNCT3C_LDSP => {
                             if instr.rd() == 0 {
                                 return illegal_instr;
                             }
-                            self.regs.set(
-                                instr.rd(),
-                                self.load(
-                                    self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
-                                    8,
-                                    Access::Load,
-                                )?,
-                            )
+                            let val = self.load(
+                                self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
+                                8,
+                                Access::Load,
+                            )?;
+                            self.regs.set(instr.rd(), val);
                         }
                         FUNCT3C_FSDSP => {
                             if !self.csrs.fp_enabled() {
@@ -704,74 +705,20 @@ impl Hart {
                 }
                 _ => return illegal_instr,
             },
-            OPCODE_LOAD => match instr.funct3() {
-                FUNCT3_LB => self.regs.set(
-                    instr.rd(),
-                    sext(
-                        self.load(
-                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                            1,
-                            Access::Load,
-                        )?,
-                        8,
-                    ) as u64,
-                ),
-                FUNCT3_LH => self.regs.set(
-                    instr.rd(),
-                    sext(
-                        self.load(
-                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                            2,
-                            Access::Load,
-                        )?,
-                        16,
-                    ) as u64,
-                ),
-                FUNCT3_LW => self.regs.set(
-                    instr.rd(),
-                    sext(
-                        self.load(
-                            (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                            4,
-                            Access::Load,
-                        )?,
-                        32,
-                    ) as u64,
-                ),
-                FUNCT3_LD => self.regs.set(
-                    instr.rd(),
-                    self.load(
-                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                        8,
-                        Access::Load,
-                    )?,
-                ),
-                FUNCT3_LBU => self.regs.set(
-                    instr.rd(),
-                    self.load(
-                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                        1,
-                        Access::Load,
-                    )?,
-                ),
-                FUNCT3_LHU => self.regs.set(
-                    instr.rd(),
-                    self.load(
-                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                        2,
-                        Access::Load,
-                    )?,
-                ),
-                FUNCT3_LWU => self.regs.set(
-                    instr.rd(),
-                    self.load(
-                        (rs1 as i64).wrapping_add(instr.imm_i()) as u64,
-                        4,
-                        Access::Load,
-                    )?,
-                ),
-                _ => return illegal_instr,
-            },
+            OPCODE_LOAD => {
+                let addr = (rs1 as i64).wrapping_add(instr.imm_i()) as u64;
+                let val = match instr.funct3() {
+                    FUNCT3_LB => sext(self.load(addr, 1, Access::Load)?, 8) as u64,
+                    FUNCT3_LH => sext(self.load(addr, 2, Access::Load)?, 16) as u64,
+                    FUNCT3_LW => sext(self.load(addr, 4, Access::Load)?, 32) as u64,
+                    FUNCT3_LD => self.load(addr, 8, Access::Load)?,
+                    FUNCT3_LBU => self.load(addr, 1, Access::Load)?,
+                    FUNCT3_LHU => self.load(addr, 2, Access::Load)?,
+                    FUNCT3_LWU => self.load(addr, 4, Access::Load)?,
+                    _ => return illegal_instr,
+                };
+                self.regs.set(instr.rd(), val);
+            }
             OPCODE_STORE => match instr.funct3() {
                 FUNCT3_SB => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 1, rs2)?,
                 FUNCT3_SH => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 2, rs2)?,
@@ -1740,7 +1687,28 @@ impl Hart {
                         self.trap_exit(self.csrs.privilege);
                         return Ok(self.pc);
                     }
-                    FUNCT12_WFI => {}
+                    FUNCT12_WFI => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
+                        // When S-mode is implemented, WFI is unavailable in U-mode
+                        // (matches `wfi_available_to_user_mode: false` in sail.json).
+                        if self.csrs.privilege == Privilege::User {
+                            return illegal_instr;
+                        }
+                        let woke =
+                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+                        if !woke {
+                            // With mstatus.TW=1 in S-mode, use a 0-cycle wait limit.
+                            if self.csrs.privilege == Privilege::Supervisor
+                                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
+                            {
+                                return illegal_instr;
+                            }
+                            self.wfi_wait = Some(0);
+                            return Ok(self.pc);
+                        }
+                    }
                     FUNCT12_SFENCE_W_INVAL | FUNCT12_SFENCE_INVAL_IR => {
                         // Supervisor-only ordering fences for Svinval; unlike sinval.vma
                         // and sfence.vma, these do not trap on mstatus.TVM in S-mode.
@@ -1838,7 +1806,7 @@ impl Hart {
     }
 
     pub fn pending_interrupt(&self) -> Option<Interrupt> {
-        let pending = self.csrs.regs[MIP as usize] & self.csrs.regs[MIE as usize];
+        let pending = self.csrs.effective_mip() & self.csrs.regs[MIE as usize];
         if pending == 0 {
             return None;
         }
@@ -1998,6 +1966,20 @@ impl Hart {
     pub fn step(&mut self) {
         self.trapped = false;
         self.last_trap = None;
+        self.sync_bus_state();
+
+        if let Some(waited) = self.wfi_wait {
+            let woke = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+            if woke || waited >= WFI_MAX_WAIT {
+                self.wfi_wait = None;
+                self.pc = self.pc.wrapping_add(4);
+                self.tick_counters(true);
+            } else {
+                self.wfi_wait = Some(waited + 1);
+                self.tick_counters(false);
+            }
+            return;
+        }
 
         if let Some(irq) = self.pending_interrupt() {
             let trap = Trap::interrupt(irq);
@@ -2010,10 +1992,14 @@ impl Hart {
 
         match self.execute() {
             Ok(next_pc) => {
-                if !self.halted {
-                    self.pc = next_pc;
+                if self.wfi_wait.is_some() {
+                    self.tick_counters(false);
+                } else {
+                    if !self.halted {
+                        self.pc = next_pc;
+                    }
+                    self.tick_counters(true);
                 }
-                self.tick_counters(true);
             }
             Err(trap) => {
                 self.trapped = true;
@@ -2035,9 +2021,9 @@ mod tests {
 
     fn exec_r_op32(funct3: u32, rs1_val: u64, rs2_val: u64) -> u64 {
         let mut hart = Hart::new();
-        hart.memory.add_region(0x8000_0000, 0x1000);
+        hart.bus.add_ram(0x8000_0000, 0x1000);
         let insn = encode_r(FUNCT7_MULDIV, 2, 1, funct3, 3, OPCODE_OP_32);
-        hart.memory
+        hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
             .unwrap();
         hart.pc = 0x8000_0000;
@@ -2091,7 +2077,7 @@ mod tests {
 
         // Valid 1 GiB superpage leaf pointing to unmapped physical RAM at 0x4000_0000.
         let pt_base = 0x8000_0000;
-        hart.memory.add_region(pt_base, PAGE_SIZE);
+        hart.bus.add_ram(pt_base, PAGE_SIZE);
         hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_base >> 12);
         let pte = ((0x4000_0000u64 >> 12) << PTE_PPN_SHIFT)
             | PTE_V
@@ -2101,7 +2087,7 @@ mod tests {
             | PTE_A
             | PTE_D;
         // VPN[2] = 0 for vaddr = 0x1000.
-        hart.memory.write(pt_base, 8, pte, Access::Store).unwrap();
+        hart.bus.write(pt_base, 8, pte, Access::Store).unwrap();
         assert_eq!(
             hart.load(0x1000, 8, Access::Load),
             Err(Trap::exception(Exception::LoadAccess, 0x1000))
@@ -2120,8 +2106,8 @@ mod tests {
     fn cross_page_store_fault_on_second_page_is_atomic() {
         let mut hart = Hart::new();
         // Map only one page; second page at 0x8000_1000 is unmapped.
-        hart.memory.add_region(0x8000_0000, PAGE_SIZE);
-        hart.memory
+        hart.bus.add_ram(0x8000_0000, PAGE_SIZE);
+        hart.bus
             .write(0x8000_0ffc, 4, 0x1122_3344, Access::Store)
             .unwrap();
 
@@ -2131,7 +2117,7 @@ mod tests {
         assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x8000_1000));
         // First page must remain untouched.
         assert_eq!(
-            hart.memory.read(0x8000_0ffc, 4, Access::Load).unwrap(),
+            hart.bus.read(0x8000_0ffc, 4, Access::Load).unwrap(),
             0x1122_3344
         );
     }
@@ -2139,10 +2125,10 @@ mod tests {
     #[test]
     fn sc_faults_on_unmapped_address_even_without_reservation() {
         let mut hart = Hart::new();
-        hart.memory.add_region(0x8000_0000, 0x1000);
+        hart.bus.add_ram(0x8000_0000, 0x1000);
         // sc.w x3, x2, (x1)
         let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
-        hart.memory
+        hart.bus
             .write(0x8000_0000, 4, sc_w as u64, Access::Store)
             .unwrap();
         hart.pc = 0x8000_0000;
@@ -2159,8 +2145,8 @@ mod tests {
     fn svinval_privileges_tvm_and_encoding_checks() {
         let exec_raw = |priv_mode: Privilege, tvm: bool, insn: u32| {
             let mut hart = Hart::new();
-            hart.memory.add_region(0x8000_0000, 0x1000);
-            hart.memory
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
                 .unwrap();
             hart.pc = 0x8000_0000;
@@ -2255,8 +2241,8 @@ mod tests {
 
         let exec = |fs: u64, insn: u32, rs1_idx: usize, rs1_val: u64, init_fcsr: u64| {
             let mut hart = Hart::new();
-            hart.memory.add_region(0x8000_0000, 0x1000);
-            hart.memory
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
                 .unwrap();
             hart.pc = 0x8000_0000;
@@ -2321,9 +2307,9 @@ mod tests {
     fn fadd_s_execution_fs_gating_rounding_and_flag_accrual() {
         let exec = |fs: u64, rm: u32, init_fcsr: u64, rd: u32, a: u32, b: u32| {
             let mut hart = Hart::new();
-            hart.memory.add_region(0x8000_0000, 0x1000);
+            hart.bus.add_ram(0x8000_0000, 0x1000);
             let insn = encode_r(FUNCT7_FADDS, 2, 1, rm, rd, OPCODE_OP_FP);
-            hart.memory
+            hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
                 .unwrap();
             hart.pc = 0x8000_0000;
@@ -2425,8 +2411,8 @@ mod tests {
     fn f_extension_fs_dirty_policy_and_illegal_encodings() {
         let exec = |fs: u64, init_fcsr: u64, insn: u32, f1: u32, f2: u32| {
             let mut hart = Hart::new();
-            hart.memory.add_region(0x8000_0000, 0x1000);
-            hart.memory
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
                 .unwrap();
             hart.pc = 0x8000_0000;
@@ -2543,7 +2529,7 @@ mod tests {
     #[test]
     fn d_extension_nan_boxing_and_zcd_fs_gating() {
         let mut hart = Hart::new();
-        hart.memory.add_region(0x8000_0000, 0x1000);
+        hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
 
         // Unboxed value in f1: fadd.s treats it as canonical qNaN, while fmv.x.w
@@ -2553,7 +2539,7 @@ mod tests {
         hart.fregs.set(2, nan_box_f32(1.0f32.to_bits()));
 
         let fadd_s = encode_r(FUNCT7_FADDS, 2, 1, RM_RNE, 3, OPCODE_OP_FP);
-        hart.memory
+        hart.bus
             .write(0x8000_0000, 4, fadd_s as u64, Access::Store)
             .unwrap();
         hart.pc = 0x8000_0000;
@@ -2561,7 +2547,7 @@ mod tests {
         assert_eq!(hart.fregs.get(3), nan_box_f32(CANONICAL_NAN));
 
         let fmv_xw = encode_r(FUNCT7_FMVXW_FCLASS, 0, 1, FUNCT3_FMVXW, 4, OPCODE_OP_FP);
-        hart.memory
+        hart.bus
             .write(0x8000_0004, 4, fmv_xw as u64, Access::Store)
             .unwrap();
         hart.pc = 0x8000_0004;
@@ -2571,10 +2557,10 @@ mod tests {
         // Zcd: c.fldsp allows rd = f0 (unlike c.ldsp) and traps when FS=Off.
         let c_fldsp_f0: u16 = ((FUNCT3C_FLDSP as u16) << 13) | (QUADRANT2 as u16);
         let double_bits = core::f64::consts::PI.to_bits();
-        hart.memory
+        hart.bus
             .write(0x8000_0100, 8, double_bits, Access::Store)
             .unwrap();
-        hart.memory
+        hart.bus
             .write(0x8000_0008, 2, c_fldsp_f0 as u64, Access::Store)
             .unwrap();
         hart.regs.set(2, 0x8000_0100);
@@ -2592,6 +2578,115 @@ mod tests {
         assert_eq!(
             hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
             MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+    }
+
+    #[test]
+    fn clint_uart_plic_and_wfi_end_to_end() {
+        use crate::clint::{CLINT_MSIP_OFFSET, CLINT_MTIMECMP_OFFSET};
+        use crate::platform::{
+            CLINT_BASE, CLINT_SIZE, PLIC_BASE, PLIC_SIZE, UART_BASE, UART_IRQ, UART_SIZE,
+        };
+        use crate::uart::{IER_ETBEI, UART_REG_IER_DLM};
+        use crate::{Clint, Plic, Uart16550};
+
+        let nop: u32 = 0x0000_0013; // addi x0, x0, 0
+        let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        hart.bus
+            .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
+        hart.bus.attach_with_irq(
+            UART_BASE,
+            UART_SIZE,
+            UART_IRQ,
+            Box::new(Uart16550::new()),
+        );
+        hart.sync_bus_state();
+
+        // Write `wfi; nop; nop` at 0x8000_0000 and trap vector at 0x8000_0100.
+        hart.bus
+            .write(0x8000_0000, 4, wfi as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, nop as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0100, 4, nop as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+        hart.csrs.write(MIE, MIP_MTIP | MIP_MSIP | MIP_MEIP).unwrap();
+
+        // Arm CLINT timer for 4 ticks ahead; WFI should stall until MTIP fires,
+        // then resume at pc+4 and take the MachineTimer interrupt.
+        hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 4).unwrap();
+        for _ in 0..4 {
+            hart.step();
+            assert!(!hart.trapped);
+            assert_eq!(hart.pc, 0x8000_0000);
+        }
+        // On tick 4 mtime == 4 == mtimecmp -> WFI retires to 0x8000_0004,
+        // then the next step takes the MachineTimer interrupt with mepc = 0x8000_0004.
+        hart.step();
+        assert!(!hart.trapped);
+        assert_eq!(hart.pc, 0x8000_0004);
+        hart.step();
+        assert!(hart.trapped);
+        assert_eq!(hart.last_trap, Some(Trap::interrupt(Interrupt::MachineTimer)));
+        assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
+        assert_eq!(hart.pc, 0x8000_0100);
+
+        // Clear timer, verify MSIP triggers MachineSoftware interrupt.
+        hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, u64::MAX)
+            .unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+        hart.store(CLINT_BASE + CLINT_MSIP_OFFSET, 4, 1).unwrap();
+        assert_ne!(hart.csrs.read(MIP).unwrap() & MIP_MSIP, 0);
+        hart.step();
+        assert_eq!(
+            hart.last_trap,
+            Some(Trap::interrupt(Interrupt::MachineSoftware))
+        );
+        hart.store(CLINT_BASE + CLINT_MSIP_OFFSET, 4, 0).unwrap();
+        assert_eq!(hart.csrs.read(MIP).unwrap() & MIP_MSIP, 0);
+
+        // Wire UART IRQ 10 through PLIC context 0 -> raises MEIP, claim/complete clears it.
+        hart.store(PLIC_BASE + 4 * (UART_IRQ as u64), 4, 7).unwrap();
+        hart.store(PLIC_BASE + 0x2000, 4, 1 << UART_IRQ).unwrap();
+        hart.store(PLIC_BASE + 0x200000, 4, 0).unwrap();
+        hart.store(UART_BASE + UART_REG_IER_DLM, 1, IER_ETBEI as u64)
+            .unwrap();
+        assert_ne!(hart.csrs.read(MIP).unwrap() & MIP_MEIP, 0);
+        hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+        hart.step();
+        assert_eq!(
+            hart.last_trap,
+            Some(Trap::interrupt(Interrupt::MachineExternal))
+        );
+        hart.store(UART_BASE + UART_REG_IER_DLM, 1, 0).unwrap();
+        let claimed = hart.load(PLIC_BASE + 0x200004, 4, Access::Load).unwrap();
+        assert_eq!(claimed, UART_IRQ as u64);
+        hart.store(PLIC_BASE + 0x200004, 4, claimed).unwrap();
+        assert_eq!(hart.csrs.read(MIP).unwrap() & MIP_MEIP, 0);
+
+        // WFI in S-mode with TW=1 and in U-mode both trap with IllegalInstr.
+        hart.pc = 0x8000_0000;
+        hart.csrs.write(MSTATUS, MSTATUS_TW).unwrap();
+        hart.csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
+        );
+        hart.csrs.privilege = Privilege::User;
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_TW;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
         );
     }
 }

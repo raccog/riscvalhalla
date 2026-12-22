@@ -1,14 +1,20 @@
+pub mod bus;
+pub mod clint;
 pub mod csr;
 pub mod decode;
 pub mod elf;
+pub mod float;
 pub mod hart;
-pub mod memory;
 pub mod platform;
+pub mod plic;
 pub mod regs;
 pub mod trap;
-pub mod float;
+pub mod uart;
 
+pub use bus::{Access, Bus, BusError, Device, Ram};
+pub use clint::Clint;
 pub use elf::Elf;
 pub use hart::Hart;
-pub use memory::{Access, MemRegion, Memory};
+pub use plic::Plic;
 pub use trap::{Exception, Interrupt, Trap};
+pub use uart::Uart16550;

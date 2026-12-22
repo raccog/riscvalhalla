@@ -104,21 +104,50 @@
 
 ##### Machine Interrupts #####
 
-#define RVMODEL_INTERRUPT_LATENCY 10
+#define RVMODEL_INTERRUPT_LATENCY 1
 
-#define RVMODEL_TIMER_INT_SOON_DELAY 100
+// CLINT mtime advances one tick per simulator step, so give enough headroom
+// for trap-handler return + mode transition before a delayed timer fires.
+#define RVMODEL_TIMER_INT_SOON_DELAY 500
 
-// Spike ticks the CLINT timer every 100 instructions (default --insns-per-tick).
-// Define a 100x multiplier to convert between timer tick and processor cycle count.
-
-#define RVMODEL_MAX_CYCLES_PER_TIMER_TICK 100
+// CLINT mtime advances one tick per simulator step.
+#define RVMODEL_MAX_CYCLES_PER_TIMER_TICK 1
 
 #define CLINT_BASE_ADDRESS 0x02000000
 #define MSIP_ADDRESS (CLINT_BASE_ADDRESS + 0x0)
 
-#define RVMODEL_SET_MEXT_INT(_R1, _R2)
+#define PLIC_BASE_ADDRESS    0x0C000000
+#define PLIC_ENABLE_ADDRESS  0x0C002000
+#define PLIC_THRESH_ADDRESS  0x0C200000
+#define PLIC_CLAIM_ADDRESS   0x0C200004
+#define PLIC_SENABLE_ADDRESS 0x0C002080
+#define PLIC_STHRESH_ADDRESS 0x0C201000
+#define PLIC_SCLAIM_ADDRESS  0x0C201004
+#define NS16550_BASE_ADDRESS 0x10000000
+#define UART_INT_SRC         10
 
-#define RVMODEL_CLR_MEXT_INT(_R1, _R2)
+// Generates MEIP via PLIC context 0 + NS16550 THRE interrupt (THR is always empty).
+#define RVMODEL_SET_MEXT_INT(_R1, _R2)          \
+  li _R1, 7;                                     \
+  li _R2, PLIC_BASE_ADDRESS;                     \
+  sw _R1, (4*UART_INT_SRC)(_R2);                 \
+  li _R1, (1 << UART_INT_SRC);                   \
+  li _R2, PLIC_ENABLE_ADDRESS;                   \
+  sw _R1, 0(_R2);                                \
+  li _R2, PLIC_THRESH_ADDRESS;                   \
+  sw zero, 0(_R2);                               \
+  li _R1, 0x02;                                  \
+  li _R2, NS16550_BASE_ADDRESS;                  \
+  sb _R1, 1(_R2);
+
+#define RVMODEL_CLR_MEXT_INT(_R1, _R2)          \
+  li _R2, NS16550_BASE_ADDRESS;                  \
+  sb zero, 1(_R2);                               \
+  li _R2, PLIC_CLAIM_ADDRESS;                    \
+  lw _R1, 0(_R2);                                \
+  sw _R1, 0(_R2);                                \
+  li _R2, PLIC_ENABLE_ADDRESS;                   \
+  sw zero, 0(_R2);
 
 #define RVMODEL_SET_MSW_INT(_R1, _R2) \
   li _R1, 1; \
@@ -131,19 +160,31 @@
 
 ##### Supervisor Interrupts #####
 
-#define SPIKE_SSIP_ADDRESS (CLINT_BASE_ADDRESS + 0xC000)
+// Generates SEIP via PLIC context 1 + NS16550 THRE interrupt.
+#define RVMODEL_SET_SEXT_INT(_R1, _R2)          \
+  li _R1, 7;                                     \
+  li _R2, PLIC_BASE_ADDRESS;                     \
+  sw _R1, (4*UART_INT_SRC)(_R2);                 \
+  li _R1, (1 << UART_INT_SRC);                   \
+  li _R2, PLIC_SENABLE_ADDRESS;                  \
+  sw _R1, 0(_R2);                                \
+  li _R2, PLIC_STHRESH_ADDRESS;                  \
+  sw zero, 0(_R2);                               \
+  li _R1, 0x02;                                  \
+  li _R2, NS16550_BASE_ADDRESS;                  \
+  sb _R1, 1(_R2);
 
-#define RVMODEL_SET_SEXT_INT(_R1, _R2)
-
-#define RVMODEL_CLR_SEXT_INT(_R1, _R2)
-
-#define RVMODEL_SET_SSW_INT(_R1, _R2) \
-  li _R1, 1; \
-  li _R2, SPIKE_SSIP_ADDRESS; \
-  sw _R1, 0(_R2);
-
-#define RVMODEL_CLR_SSW_INT(_R1, _R2) \
-  li _R2, SPIKE_SSIP_ADDRESS; \
+#define RVMODEL_CLR_SEXT_INT(_R1, _R2)          \
+  li _R2, NS16550_BASE_ADDRESS;                  \
+  sb zero, 1(_R2);                               \
+  li _R2, PLIC_SCLAIM_ADDRESS;                   \
+  lw _R1, 0(_R2);                                \
+  sw _R1, 0(_R2);                                \
+  li _R2, PLIC_SENABLE_ADDRESS;                  \
   sw zero, 0(_R2);
+
+#define RVMODEL_SET_SSW_INT(_R1, _R2)
+
+#define RVMODEL_CLR_SSW_INT(_R1, _R2)
 
 #endif // _RVMODEL_MACROS_H

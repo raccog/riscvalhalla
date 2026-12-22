@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use riscvalhalla::decode::Instr;
-use riscvalhalla::platform::{TOHOST_PASS, UART_THR, add_dram, setup_arch_platform};
+use riscvalhalla::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
 use riscvalhalla::{Access, Elf, Hart};
 
 const DEFAULT_MAX_STEPS: u64 = 50_000;
-const DEFAULT_ARCH_MAX_STEPS: u64 = 200_000;
+const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 struct Args {
     elf: PathBuf,
@@ -138,11 +138,18 @@ fn main() -> ExitCode {
         println!("  step  pc                instr     effect");
     }
 
-    let mut uart_out = String::new();
     for step in 1..=max_steps {
         let pc = hart.pc;
-        let raw = hart.fetch_instr(pc).unwrap_or(0);
-        let before = hart.regs.snapshot();
+        let raw = if args.trace {
+            hart.fetch_instr(pc).unwrap_or(0)
+        } else {
+            0
+        };
+        let before = if args.trace {
+            hart.regs.snapshot()
+        } else {
+            [0; NUM_REGS]
+        };
 
         hart.step();
 
@@ -150,17 +157,7 @@ fn main() -> ExitCode {
             print_trace_line(&hart, step, pc, raw, &before);
         }
 
-        if is_arch_test
-            && !hart.trapped
-            && let Some(st) = Instr(raw).store_info()
-        {
-            let addr = before[st.base].wrapping_add(st.offset as u64);
-            if addr == UART_THR {
-                uart_out.push((before[st.src] & 0xff) as u8 as char);
-            }
-        }
-
-        if let Ok(tohost) = hart.memory.read(tohost_addr, 8, Access::Load)
+        if let Ok(tohost) = hart.bus.read(tohost_addr, 8, Access::Load)
             && tohost != 0
         {
             if tohost == TOHOST_PASS {
@@ -172,8 +169,11 @@ fn main() -> ExitCode {
                 args.elf.display(),
                 tohost >> 1
             );
-            if !uart_out.is_empty() {
-                eprint!("{uart_out}");
+            if let Some(uart) = hart.bus.uart() {
+                let uart_out = uart.tx_string();
+                if !uart_out.is_empty() {
+                    eprint!("{uart_out}");
+                }
             }
             return ExitCode::FAILURE;
         }

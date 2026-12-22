@@ -1,10 +1,9 @@
 use std::path::Path;
 
-use riscvalhalla::decode::Instr;
-use riscvalhalla::platform::{TOHOST_PASS, UART_THR, setup_arch_platform};
+use riscvalhalla::platform::{TOHOST_PASS, setup_arch_platform};
 use riscvalhalla::{Access, Elf, Hart};
 
-const DEFAULT_ARCH_MAX_STEPS: u64 = 200_000;
+const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 fn console_summary(uart_out: &str) -> &str {
     const SUMMARY: &str = "RVCP-SUMMARY: ";
@@ -41,31 +40,20 @@ fn run_arch_test(rel_path: &str) {
         .unwrap_or_else(|e| panic!("{rel_path}: failed to map ELF: {e}"));
     setup_arch_platform(&mut hart);
 
-    let mut uart_out = String::new();
     for step in 1..=DEFAULT_ARCH_MAX_STEPS {
-        let raw = hart.fetch_instr(hart.pc).unwrap_or(0);
-        let store = Instr(raw).store_info().map(|st| {
-            (
-                hart.regs.get(st.base).wrapping_add(st.offset as u64),
-                hart.regs.get(st.src),
-            )
-        });
-
         hart.step();
 
-        if !hart.trapped
-            && let Some((addr, val)) = store
-            && addr == UART_THR
-        {
-            uart_out.push((val & 0xff) as u8 as char);
-        }
-
-        if let Ok(tohost) = hart.memory.read(tohost_addr, 8, Access::Load)
+        if let Ok(tohost) = hart.bus.read(tohost_addr, 8, Access::Load)
             && tohost != 0
         {
             if tohost == TOHOST_PASS {
                 return;
             }
+            let uart_out = hart
+                .bus
+                .uart()
+                .map(|u| u.tx_string())
+                .unwrap_or_default();
             let summary = console_summary(&uart_out);
             let detail = if summary.is_empty() {
                 format!("tohost={tohost:#x}, test={}", tohost >> 1)
@@ -79,6 +67,11 @@ fn run_arch_test(rel_path: &str) {
         }
     }
 
+    let uart_out = hart
+        .bus
+        .uart()
+        .map(|u| u.tx_string())
+        .unwrap_or_default();
     panic!(
         "TIMEOUT {rel_path} after {DEFAULT_ARCH_MAX_STEPS} steps (pc={:#x}, last_trap={:?})\n{uart_out}",
         hart.pc, hart.last_trap
