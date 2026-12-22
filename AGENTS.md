@@ -73,11 +73,16 @@ dependencies). RTL is intended but not yet present.
   Each carries an `Access` (`Fetch`/`Load`/`Store`) down to `Bus` so a miss
   names the right cause, and the AMOs read with `Access::Store` since an AMO
   reports a store/AMO fault for both halves of its read-modify-write.
-  `Hart::translate` performs the Sv39 walk: it is the identity in M-mode and
-  whenever `satp.MODE` is Bare, and otherwise walks three levels, faulting on
-  reserved PTE bits (`PTE_RESERVED_MASK`) rather than ignoring Svnapot/Svpbmt
+  `Hart::translate` consults the software TLB (`src/tlb.rs`) before performing
+  an Sv39 walk: it is the identity in M-mode and whenever `satp.MODE` is Bare,
+  and on a TLB miss (or permission/D-bit mismatch) walks three levels, faulting
+  on reserved PTE bits (`PTE_RESERVED_MASK`) rather than ignoring Svnapot/Svpbmt
   bits. A fault reading a PTE keeps the cause the walk raised while reporting
   the original virtual address, not the PTE address.
+- `src/tlb.rs` — set-associative Sv39 software TLB with separate tables for
+  4 KiB, 2 MiB, and 1 GiB pages, ASID/global tagging, dynamic `pte_permits`
+  checking against current privilege and `mstatus.{SUM,MXR}`, and
+  `sfence.vma`/`sinval.vma` invalidation.
 - `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit

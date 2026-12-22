@@ -98,7 +98,7 @@ pub const SATP_MODE_SV39: u64 = 8;
 pub const SATP_ASID_SHIFT: u32 = 44;
 pub const SATP_ASID_MASK: u64 = 0xffff << SATP_ASID_SHIFT;
 pub const SATP_PPN_MASK: u64 = 0x0fff_ffff_ffff;
-// 16-bit ASID matches sail_riscv_sim (no TLB here, so ASID is plain storage).
+// 16-bit ASID matches sail_riscv_sim and tags non-global TLB entries.
 pub const SATP_WRITE_MASK: u64 = (0xf << SATP_MODE_SHIFT) | SATP_ASID_MASK | SATP_PPN_MASK;
 
 // Sv39 parameters

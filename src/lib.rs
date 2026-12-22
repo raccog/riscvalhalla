@@ -8,6 +8,7 @@ pub mod hart;
 pub mod platform;
 pub mod plic;
 pub mod regs;
+pub mod tlb;
 pub mod trap;
 pub mod uart;
 
@@ -16,5 +17,6 @@ pub use clint::Clint;
 pub use elf::Elf;
 pub use hart::Hart;
 pub use plic::Plic;
+pub use tlb::Tlb;
 pub use trap::{Exception, Interrupt, Trap};
 pub use uart::Uart16550;

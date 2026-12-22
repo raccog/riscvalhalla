@@ -4,6 +4,7 @@ use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
+use crate::tlb::{Tlb, pte_permits};
 use crate::trap::{Exception, Interrupt, Trap};
 
 /// Upper bound on cycles spent stalled inside WFI before retiring so a stray
@@ -16,6 +17,7 @@ pub struct Hart {
     pub regs: Registers,
     pub fregs: FloatRegisters,
     pub csrs: Csrs,
+    pub tlb: Tlb,
     pub halted: bool,
 
     pub reserve_valid: bool,
@@ -42,6 +44,7 @@ impl Hart {
             regs: Registers::default(),
             fregs: FloatRegisters::default(),
             csrs: Csrs::new(),
+            tlb: Tlb::new(),
             halted: false,
             reserve_valid: false,
             reserve_addr: 0,
@@ -54,6 +57,7 @@ impl Hart {
 
     pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
         self.bus.load_elf(elf)?;
+        self.tlb.flush_all();
         self.pc = elf.header.entry;
         Ok(())
     }
@@ -63,6 +67,7 @@ impl Hart {
         self.regs.clear();
         self.fregs.clear();
         self.csrs.reset();
+        self.tlb.reset();
         self.bus.reset_devices();
         self.halted = false;
         self.reserve_valid = false;
@@ -91,18 +96,19 @@ impl Hart {
     }
 
     pub fn translate(&mut self, vaddr: u64, access: Access) -> Result<u64, Trap> {
-        let mode = self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT;
-        let privilege =
-            if access != Access::Fetch && (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV) != 0 {
-                match (self.csrs.regs[MSTATUS as usize] & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
-                    0 => Privilege::User,
-                    1 => Privilege::Supervisor,
-                    3 => Privilege::Machine,
-                    _ => Privilege::User,
-                }
-            } else {
-                self.csrs.privilege
-            };
+        let satp = self.csrs.regs[SATP as usize];
+        let mode = satp >> SATP_MODE_SHIFT;
+        let mstatus = self.csrs.regs[MSTATUS as usize];
+        let privilege = if access != Access::Fetch && (mstatus & MSTATUS_MPRV) != 0 {
+            match (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
+                0 => Privilege::User,
+                1 => Privilege::Supervisor,
+                3 => Privilege::Machine,
+                _ => Privilege::User,
+            }
+        } else {
+            self.csrs.privilege
+        };
         if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
             return Ok(vaddr);
         }
@@ -111,7 +117,16 @@ impl Hart {
             return Err(self.page_fault(vaddr, access));
         }
 
-        let mut root = (self.csrs.regs[SATP as usize] & SATP_PPN_MASK) << PAGE_SHIFT;
+        let asid = ((satp & SATP_ASID_MASK) >> SATP_ASID_SHIFT) as u16;
+        let satp_ppn = satp & SATP_PPN_MASK;
+        if let Some(paddr) = self
+            .tlb
+            .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
+        {
+            return Ok(paddr);
+        }
+
+        let mut root = satp_ppn << PAGE_SHIFT;
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte = self
@@ -141,37 +156,8 @@ impl Hart {
                 continue;
             }
 
-            // Fetch page faults
-            if access == Access::Fetch
-                && ((pte & PTE_X) == 0
-                    || (privilege == Privilege::Supervisor && ((pte & PTE_U) != 0)))
-            {
-                return Err(Trap::exception(Exception::InstrPage, vaddr));
-            }
-
-            // Load page faults
-            if access == Access::Load
-                && !(readable
-                    || ((self.csrs.regs[MSTATUS as usize] & MSTATUS_MXR) != 0
-                        && (pte & PTE_X) != 0))
-            {
-                return Err(Trap::exception(Exception::LoadPage, vaddr));
-            }
-
-            // Store page faults
-            if access == Access::Store && !writeable {
-                return Err(Trap::exception(Exception::StorePage, vaddr));
-            }
-
-            // U mode page
-            if privilege == Privilege::User && (pte & PTE_U) == 0 {
-                return Err(self.page_fault(vaddr, access));
-            }
-
-            // S mode page
-            if privilege == Privilege::Supervisor
-                && ((pte & PTE_U) != 0 && (self.csrs.regs[MSTATUS as usize] & MSTATUS_SUM) == 0)
-            {
+            let flags = (pte & 0xff) as u8;
+            if !pte_permits(flags, access, privilege, mstatus) {
                 return Err(self.page_fault(vaddr, access));
             }
 
@@ -181,20 +167,12 @@ impl Hart {
                 return Err(self.page_fault(vaddr, access));
             }
 
-            // Fault when A=0
-            if (pte & PTE_A) == 0 {
-                return Err(self.page_fault(vaddr, access));
-            }
+            let pa_base = ppn << PAGE_SHIFT;
+            self.tlb
+                .insert(i as u8, vaddr, pa_base, satp_ppn, asid, flags);
 
-            // Fault during store when D=0
-            if access == Access::Store && (pte & PTE_D) == 0 {
-                return Err(self.page_fault(vaddr, access));
-            }
-
-            return Ok(
-                (((ppn & !low) | ((vaddr >> PAGE_SHIFT) & low)) << PAGE_SHIFT)
-                    | (vaddr & (PAGE_SIZE - 1)),
-            );
+            let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
+            return Ok(pa_base | (vaddr & offset_mask));
         }
 
         Err(self.page_fault(vaddr, access))
@@ -1729,6 +1707,7 @@ impl Hart {
                             {
                                 return illegal_instr;
                             }
+                            self.tlb.fence(instr.rs1(), rs1, instr.rs2(), rs2);
                         }
                         _ => return illegal_instr,
                     },
@@ -2688,5 +2667,124 @@ mod tests {
             hart.execute(),
             Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
         );
+    }
+
+    #[test]
+    fn tlb_caches_sv39_walks_and_invalidates_on_sfence_and_sinval() {
+        let mut hart = Hart::new();
+        // Lay out:
+        //   0x8000_0000: code page (M-mode / identity)
+        //   0x8000_1000: level-2 root page table
+        //   0x8000_2000: level-1 page table
+        //   0x8000_3000: level-0 page table
+        //   0x8000_4000: data page A
+        //   0x8000_5000: data page B
+        hart.bus.add_ram(0x8000_0000, 6 * PAGE_SIZE);
+        let root_pt = 0x8000_1000u64;
+        let l1_pt = 0x8000_2000u64;
+        let l0_pt = 0x8000_3000u64;
+        let page_a = 0x8000_4000u64;
+        let page_b = 0x8000_5000u64;
+
+        let make_pte = |pa: u64, flags: u64| ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
+        // Map VA 0x0000_0000_0000_1000 -> page_a (R+W+A, D=0 initially).
+        let va = 0x1000u64;
+        hart.bus
+            .write(root_pt, 8, make_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        let l0_pte_addr = l0_pt + 8; // VPN[0] = 1
+        hart.bus
+            .write(
+                l0_pte_addr,
+                8,
+                make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A),
+                Access::Store,
+            )
+            .unwrap();
+
+        let satp = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (7 << SATP_ASID_SHIFT) | (root_pt >> 12);
+        hart.csrs.regs[SATP as usize] = satp;
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // First load misses and walks; second load hits the TLB.
+        assert_eq!(hart.translate(va + 0x20, Access::Load), Ok(page_a + 0x20));
+        assert_eq!(hart.tlb.misses, 1);
+        assert_eq!(hart.tlb.hits, 0);
+        assert_eq!(hart.translate(va + 0x40, Access::Load), Ok(page_a + 0x40));
+        assert_eq!(hart.tlb.hits, 1);
+
+        // Store with D=0 faults; OS sets D=1 without sfence.vma and retry succeeds
+        // via walk fallback and updates the TLB entry in place.
+        assert_eq!(
+            hart.translate(va, Access::Store),
+            Err(Trap::exception(Exception::StorePage, va))
+        );
+        hart.bus
+            .write(
+                l0_pte_addr,
+                8,
+                make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+                Access::Store,
+            )
+            .unwrap();
+        assert_eq!(hart.translate(va, Access::Store), Ok(page_a));
+        let hits_before = hart.tlb.hits;
+        assert_eq!(hart.translate(va + 8, Access::Store), Ok(page_a + 8));
+        assert_eq!(hart.tlb.hits, hits_before + 1);
+
+        // Remap VA -> page_b in memory without sfence.vma: TLB serves stale page_a.
+        hart.bus
+            .write(
+                l0_pte_addr,
+                8,
+                make_pte(page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+                Access::Store,
+            )
+            .unwrap();
+        assert_eq!(hart.translate(va, Access::Load), Ok(page_a));
+
+        // Execute `sfence.vma x1, x2` in M-mode targeting (va, ASID=7): now re-walks to page_b.
+        let sfence_vma = encode_r(FUNCT7_SFENCE_VMA, 2, 1, 0, 0, OPCODE_SYSTEM);
+        hart.bus
+            .write(0x8000_0000, 4, sfence_vma as u64, Access::Store)
+            .unwrap();
+        hart.csrs.privilege = Privilege::Machine;
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, va);
+        hart.regs.set(2, 7);
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        assert_eq!(hart.translate(va, Access::Load), Ok(page_b));
+
+        // Remap back to page_a and invalidate with `sinval.vma x1, x0` (all ASIDs).
+        hart.bus
+            .write(
+                l0_pte_addr,
+                8,
+                make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+                Access::Store,
+            )
+            .unwrap();
+        assert_eq!(hart.translate(va, Access::Load), Ok(page_b));
+
+        let sinval_vma = encode_r(FUNCT7_SINVAL_VMA, 0, 1, 0, 0, OPCODE_SYSTEM);
+        hart.bus
+            .write(0x8000_0004, 4, sinval_vma as u64, Access::Store)
+            .unwrap();
+        hart.csrs.privilege = Privilege::Machine;
+        hart.pc = 0x8000_0004;
+        assert_eq!(hart.execute(), Ok(0x8000_0008));
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        assert_eq!(hart.translate(va, Access::Load), Ok(page_a));
+
+        // Hart::reset flushes the TLB and zeroes hit/miss counters.
+        hart.reset(0x8000_0000);
+        assert_eq!(hart.tlb.hits, 0);
+        assert_eq!(hart.tlb.misses, 0);
     }
 }
