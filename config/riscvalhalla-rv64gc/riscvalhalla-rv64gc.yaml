@@ -4,7 +4,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAFDBC + Zicond/Zimop/Zihintntl/Zihintpause/Zicbom/Zicbop/Zicboz with S/U modes and Sv39 - the riscvalhalla simulator
+description: RV64IMAFDBC + Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes and Sv39 - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
@@ -23,6 +23,7 @@ implemented_extensions:
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
+  - { name: Zic64b, version: "= 1.0.0" }
   - { name: Zicbom, version: "= 1.0.0" }
   - { name: Zicbop, version: "= 1.0.0" }
   - { name: Zicboz, version: "= 1.0.0" }
@@ -34,6 +35,7 @@ implemented_extensions:
   - { name: Zihintpause, version: "= 2.0.0" }
   - { name: Zihpm, version: "= 2.0.0" }
   - { name: Zimop, version: "= 1.0.0" }
+  - { name: Zkt, version: "= 1.0.0" }
   - { name: Ziccif, version: "= 1.0.0" }
   - { name: Ziccamoa, version: "= 1.0.0" }
   - { name: Zicclsm, version: "= 1.0.0" }

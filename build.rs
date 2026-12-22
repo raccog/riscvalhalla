@@ -158,6 +158,7 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
     "rv64uzicond-v",
     "rv64si-p",
     "rv64mi-p",
+    "rv64mzicbo-p",
 ];
 
 // Individual tests within an enabled suite that depend on optional features

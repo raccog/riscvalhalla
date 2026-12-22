@@ -177,7 +177,8 @@ in the same change:
 Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), F, D, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcd +
 Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause,
-Zicbom, Zicbop, Zicboz, and M/S/U mode with Sv39, Svbare, Svade, Svinval, and Sscounterenw.
+Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39, Svbare, Svade,
+Svinval, and Sscounterenw.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus `MXL=64`
 (matching the arch-test config).
 

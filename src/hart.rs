@@ -11,8 +11,9 @@ use crate::trap::{Exception, Interrupt, Trap};
 /// WFI with no armed interrupt cannot deadlock the simulator.
 const WFI_MAX_WAIT: u64 = 2000;
 
-/// Architectural cache block size for Zicbom/Zicboz (matches `CACHE_BLOCK_SIZE`
-/// in `riscvalhalla-rv64gc.yaml` and `cache_block_size_exp: 6` in `sail.json`).
+/// Architectural cache block size for Zic64b/Zicbom/Zicboz (matches
+/// `CACHE_BLOCK_SIZE` in `riscvalhalla-rv64gc.yaml` and `cache_block_size_exp: 6`
+/// in `sail.json`).
 pub const CACHE_BLOCK_SIZE: u64 = 64;
 
 pub struct Hart {
@@ -4165,5 +4166,109 @@ mod tests {
             hart.execute(),
             Err(Trap::exception(Exception::StoreAccess, target_va))
         );
+    }
+
+    #[test]
+    fn zic64b_cbo_zero_targets_naturally_aligned_64_byte_blocks() {
+        assert_eq!(CACHE_BLOCK_SIZE, 64);
+
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+        hart.bus
+            .write(0x8000_0000, 4, cbo_zero as u64, Access::Store)
+            .unwrap();
+
+        let base = 0x8000_0200u64;
+        for offset in 0..128u64 {
+            for i in 0..128u64 {
+                hart.bus.write(base + i, 1, 0xff, Access::Store).unwrap();
+            }
+            hart.regs.set(1, base + offset);
+            hart.pc = 0x8000_0000;
+            assert_eq!(hart.execute(), Ok(0x8000_0004));
+
+            let zero_lo = if offset < 64 { 0 } else { 64 };
+            let zero_hi = zero_lo + 64;
+            for i in 0..128u64 {
+                let expected = if (zero_lo..zero_hi).contains(&i) {
+                    0x00
+                } else {
+                    0xff
+                };
+                assert_eq!(
+                    hart.bus.read(base + i, 1, Access::Load).unwrap(),
+                    expected,
+                    "offset={offset}, byte={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zkt_data_independent_cycle_latency() {
+        // Representative Zkt instructions across RV64I, M, B (Zba/Zbb/Zbs), Zicond, and C (Zca/Zcb).
+        let add = encode_r(FUNCT7_OP, 2, 1, FUNCT3_ADD, 3, OPCODE_OP);
+        let sll = encode_r(FUNCT7_OP, 2, 1, FUNCT3_SLL, 3, OPCODE_OP);
+        let mul = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MUL, 3, OPCODE_OP);
+        let mulh = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULH, 3, OPCODE_OP);
+        let sh1add = encode_r(FUNCT7_SHADD, 2, 1, FUNCT3_SH1ADD, 3, OPCODE_OP);
+        let andn = encode_r(FUNCT7_OP_ALT, 2, 1, FUNCT3_ANDN, 3, OPCODE_OP);
+        let rol = encode_r(FUNCT7_ROTATE, 2, 1, FUNCT3_ROL, 3, OPCODE_OP);
+        let rev8 = (FUNCT12_REV8 << 20)
+            | (1 << 15)
+            | (FUNCT3_SRLI_SRAI << 12)
+            | (3 << 7)
+            | OPCODE_OP_IMM;
+        let bset = encode_r(FUNCT7_BSET, 2, 1, FUNCT3_BSET, 3, OPCODE_OP);
+        let czero_eqz = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_EQZ, 3, OPCODE_OP);
+        let c_add = 0x908au32; // c.add x1, x2
+        let c_mul = 0x9c45u32; // c.mul x8, x9
+
+        let samples: &[(u64, u64)] = &[
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (u64::MAX, u64::MAX),
+            (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+            (0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa),
+        ];
+
+        for &(insn, is_compressed) in &[
+            (add, false),
+            (sll, false),
+            (mul, false),
+            (mulh, false),
+            (sh1add, false),
+            (andn, false),
+            (rol, false),
+            (rev8, false),
+            (bset, false),
+            (czero_eqz, false),
+            (c_add, true),
+            (c_mul, true),
+        ] {
+            for &(a, b) in samples {
+                let mut hart = Hart::new();
+                hart.bus.add_ram(0x8000_0000, 0x1000);
+                let width = if is_compressed { 2 } else { 4 };
+                hart.bus
+                    .write(0x8000_0000, width, insn as u64, Access::Store)
+                    .unwrap();
+                hart.regs.set(1, a);
+                hart.regs.set(2, b);
+                hart.regs.set(8, a);
+                hart.regs.set(9, b);
+                hart.pc = 0x8000_0000;
+                let cy_before = hart.csrs.read(MCYCLE).unwrap();
+                hart.step();
+                assert!(!hart.trapped, "insn=0x{insn:x} unexpectedly trapped");
+                assert_eq!(
+                    hart.csrs.read(MCYCLE).unwrap() - cy_before,
+                    1,
+                    "insn=0x{insn:x} had data-dependent cycle count for ({a:#x}, {b:#x})"
+                );
+            }
+        }
     }
 }
