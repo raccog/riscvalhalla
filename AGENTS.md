@@ -175,7 +175,7 @@ in the same change:
 `tests/arch_tests.rs` needs no manual group list.
 
 Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo + Za64rs), F, D, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcd +
+(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcd +
 Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause,
 Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39, Svbare, Svade,
 Svinval, Sscounterenw, and Sstc.

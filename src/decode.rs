@@ -296,6 +296,8 @@ pub const RM_DYN: u32 = 0b111;
 
 pub const FUNCT12_ECALL: u32 = 0x000;
 pub const FUNCT12_EBREAK: u32 = 0x001;
+pub const FUNCT12_WRS_NTO: u32 = 0x00d;
+pub const FUNCT12_WRS_STO: u32 = 0x01d;
 pub const FUNCT12_CBO_INVAL: u32 = 0x000;
 pub const FUNCT12_CBO_CLEAN: u32 = 0x001;
 pub const FUNCT12_CBO_FLUSH: u32 = 0x002;

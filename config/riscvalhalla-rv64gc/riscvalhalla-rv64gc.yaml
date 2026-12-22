@@ -4,7 +4,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAFDBC + Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, and Sstc - the riscvalhalla simulator
+description: RV64IMAFDBC + Zawrs/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, and Sstc - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
@@ -22,6 +22,7 @@ implemented_extensions:
   - { name: Zbs, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
+  - { name: Zawrs, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
   - { name: Zic64b, version: "= 1.0.0" }
   - { name: Zicbom, version: "= 1.0.0" }
@@ -66,6 +67,8 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
   MISALIGNED_AMO: false
+  # Zawrs params
+  ZAWRS_NTO_IS_NOP: false
   # F params
   MUTABLE_MISA_F: false
   HW_MSTATUS_FS_DIRTY_UPDATE: precise

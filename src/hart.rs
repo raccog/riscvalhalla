@@ -7,9 +7,26 @@ use crate::regs::{FloatRegisters, Registers};
 use crate::tlb::{Tlb, pte_permits_rwx};
 use crate::trap::{Exception, Interrupt, Trap};
 
-/// Upper bound on cycles spent stalled inside WFI before retiring so a stray
-/// WFI with no armed interrupt cannot deadlock the simulator.
+/// Upper bound on cycles spent stalled inside WFI or WRS.NTO before retiring
+/// so a stray wait with no armed interrupt cannot deadlock the simulator.
 const WFI_MAX_WAIT: u64 = 2000;
+
+/// Upper bound on cycles spent stalled inside WRS.STO (short timeout) before
+/// retiring.
+const WRS_STO_MAX_WAIT: u64 = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    Wfi,
+    WrsNto,
+    WrsSto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaitState {
+    kind: WaitKind,
+    waited: u64,
+}
 
 /// Architectural cache block size for Zic64b/Zicbom/Zicboz (matches
 /// `CACHE_BLOCK_SIZE` in `riscvalhalla-rv64gc.yaml` and `cache_block_size_exp: 6`
@@ -35,7 +52,7 @@ pub struct Hart {
     /// bits in memory instead of raising Svade page faults (required by xv6-riscv).
     pub hw_ad_update: bool,
 
-    wfi_wait: Option<u64>,
+    wait: Option<WaitState>,
 }
 
 impl Default for Hart {
@@ -60,7 +77,7 @@ impl Hart {
             trapped: false,
             last_trap: None,
             hw_ad_update: false,
-            wfi_wait: None,
+            wait: None,
         }
     }
 
@@ -84,7 +101,11 @@ impl Hart {
     }
 
     pub fn is_wfi(&self) -> bool {
-        self.wfi_wait.is_some()
+        matches!(self.wait, Some(WaitState { kind: WaitKind::Wfi, .. }))
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.wait.is_some()
     }
 
     pub fn reset(&mut self, entry: u64) {
@@ -100,7 +121,7 @@ impl Hart {
         self.reserve_size = 0;
         self.trapped = false;
         self.last_trap = None;
-        self.wfi_wait = None;
+        self.wait = None;
         self.sync_bus_state();
     }
 
@@ -1791,6 +1812,45 @@ impl Hart {
                         self.trap_exit(self.csrs.privilege);
                         return Ok(self.pc);
                     }
+                    FUNCT12_WRS_NTO => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
+                        // Per Zawrs spec, WRS.NTO completes immediately when no reservation
+                        // is valid or an enabled interrupt is already pending (WFI rules).
+                        let woke =
+                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+                        if self.reserve_valid && !woke {
+                            // mstatus.TW=1 in any mode below M traps WRS.NTO if it does not
+                            // complete within a bounded time limit (0 cycles here, matching WFI).
+                            if self.csrs.privilege < Privilege::Machine
+                                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
+                            {
+                                return illegal_instr;
+                            }
+                            self.wait = Some(WaitState {
+                                kind: WaitKind::WrsNto,
+                                waited: 0,
+                            });
+                            return Ok(self.pc);
+                        }
+                    }
+                    FUNCT12_WRS_STO => {
+                        if instr.rs1() != 0 || instr.rd() != 0 {
+                            return illegal_instr;
+                        }
+                        // WRS.STO has a short implementation-defined timeout and is
+                        // unaffected by mstatus.TW.
+                        let woke =
+                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+                        if self.reserve_valid && !woke {
+                            self.wait = Some(WaitState {
+                                kind: WaitKind::WrsSto,
+                                waited: 0,
+                            });
+                            return Ok(self.pc);
+                        }
+                    }
                     FUNCT12_WFI => {
                         if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
@@ -1809,7 +1869,10 @@ impl Hart {
                             {
                                 return illegal_instr;
                             }
-                            self.wfi_wait = Some(0);
+                            self.wait = Some(WaitState {
+                                kind: WaitKind::Wfi,
+                                waited: 0,
+                            });
                             return Ok(self.pc);
                         }
                     }
@@ -2109,14 +2172,22 @@ impl Hart {
         self.last_trap = None;
         self.sync_bus_state();
 
-        if let Some(waited) = self.wfi_wait {
-            let woke = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-            if woke || waited >= WFI_MAX_WAIT {
-                self.wfi_wait = None;
+        if let Some(wait) = self.wait {
+            let irq_pending = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+            let (woke, max_wait) = match wait.kind {
+                WaitKind::Wfi => (irq_pending, WFI_MAX_WAIT),
+                WaitKind::WrsNto => (!self.reserve_valid || irq_pending, WFI_MAX_WAIT),
+                WaitKind::WrsSto => (!self.reserve_valid || irq_pending, WRS_STO_MAX_WAIT),
+            };
+            if woke || wait.waited >= max_wait {
+                self.wait = None;
                 self.pc = self.pc.wrapping_add(4);
                 self.tick_counters(true);
             } else {
-                self.wfi_wait = Some(waited + 1);
+                self.wait = Some(WaitState {
+                    kind: wait.kind,
+                    waited: wait.waited + 1,
+                });
                 self.tick_counters(false);
             }
             return;
@@ -2133,7 +2204,7 @@ impl Hart {
 
         match self.execute() {
             Ok(next_pc) => {
-                if self.wfi_wait.is_some() {
+                if self.wait.is_some() {
                     self.tick_counters(false);
                 } else {
                     if !self.halted {
@@ -4374,5 +4445,165 @@ mod tests {
             hart.csrs.read(MCAUSE).unwrap(),
             (1u64 << 63) | (Interrupt::SupervisorTimer as u64)
         );
+    }
+
+    #[test]
+    fn zawrs_encoding_reservation_tw_and_wakeup_semantics() {
+        use crate::clint::{CLINT_MTIMECMP_OFFSET, Clint};
+        use crate::platform::{CLINT_BASE, CLINT_SIZE};
+
+        let wrs_nto: u32 = (FUNCT12_WRS_NTO << 20) | OPCODE_SYSTEM;
+        let wrs_sto: u32 = (FUNCT12_WRS_STO << 20) | OPCODE_SYSTEM;
+        let nop: u32 = 0x0000_0013;
+        assert_eq!(wrs_nto, 0x00d0_0073);
+        assert_eq!(wrs_sto, 0x01d0_0073);
+
+        let setup = |insn: u32, priv_mode: Privilege, tw: bool, reserved: bool| {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            hart.bus
+                .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.bus
+                .write(0x8000_0004, 4, nop as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+            hart.csrs.privilege = priv_mode;
+            if tw {
+                hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TW;
+            }
+            if reserved {
+                hart.reserve_valid = true;
+                hart.reserve_addr = 0x8000_0800;
+                hart.reserve_size = 4;
+            }
+            hart.sync_bus_state();
+            hart
+        };
+
+        // 1. Non-zero rs1 or rd must raise IllegalInstr in all privilege modes.
+        for base in [wrs_nto, wrs_sto] {
+            for bad in [base | (1 << 15), base | (1 << 7)] {
+                for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+                    let mut hart = setup(bad, priv_mode, false, false);
+                    assert_eq!(
+                        hart.execute(),
+                        Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+                    );
+                }
+            }
+        }
+
+        // 2. Without an active reservation, both WRS.NTO and WRS.STO retire
+        //    immediately in M/S/U modes even with mstatus.TW=1 and mie=0.
+        for insn in [wrs_nto, wrs_sto] {
+            for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+                let mut hart = setup(insn, priv_mode, true, false);
+                hart.step();
+                assert!(!hart.trapped);
+                assert!(!hart.is_waiting());
+                assert_eq!(hart.pc, 0x8000_0004);
+                assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+            }
+        }
+
+        // 3. With a valid reservation and mstatus.TW=1:
+        //    - WRS.NTO traps with IllegalInstr in S and U modes when no enabled
+        //      interrupt is pending (even if mip bits are set while mie=0).
+        //    - WRS.NTO does NOT trap if an enabled interrupt is pending (WFI rule).
+        //    - WRS.NTO in M-mode does NOT trap; it stalls.
+        //    - WRS.STO NEVER traps due to mstatus.TW in M, S, or U modes.
+        for priv_mode in [Privilege::Supervisor, Privilege::User] {
+            let mut hart = setup(wrs_nto, priv_mode, true, true);
+            hart.csrs.regs[MIP as usize] = S_INT_MASK;
+            hart.csrs.regs[MIE as usize] = 0;
+            assert_eq!(
+                hart.execute(),
+                Err(Trap::exception(Exception::IllegalInstr, wrs_nto as u64))
+            );
+
+            // Enabling the matching bit in mie wakes WRS.NTO immediately without trapping,
+            // even with mstatus.MIE=0 and sstatus.SIE=0.
+            hart.csrs.regs[MIE as usize] = MIP_SSIP;
+            assert_eq!(hart.execute(), Ok(0x8000_0004));
+            assert!(!hart.is_waiting());
+        }
+        {
+            let mut hart = setup(wrs_nto, Privilege::Machine, true, true);
+            hart.step();
+            assert!(!hart.trapped);
+            assert!(hart.is_waiting());
+            assert!(!hart.is_wfi());
+            assert_eq!(hart.pc, 0x8000_0000);
+        }
+        for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+            let mut hart = setup(wrs_sto, priv_mode, true, true);
+            hart.step();
+            assert!(!hart.trapped);
+            assert!(hart.is_waiting());
+            assert_eq!(hart.pc, 0x8000_0000);
+            assert_eq!(hart.csrs.regs[MINSTRET as usize], 0);
+            while hart.is_waiting() {
+                hart.step();
+                assert!(!hart.trapped);
+            }
+            assert_eq!(hart.pc, 0x8000_0004);
+            assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+            assert_eq!(hart.csrs.regs[MCYCLE as usize], WRS_STO_MAX_WAIT + 2);
+            // Short timeout retirement preserves the reservation.
+            assert!(hart.reserve_valid);
+        }
+
+        // 4. Clearing the reservation wakes a stalled WRS.NTO immediately.
+        {
+            let mut hart = setup(wrs_nto, Privilege::User, false, true);
+            hart.step();
+            assert!(hart.is_waiting());
+            hart.step();
+            assert!(hart.is_waiting());
+            assert_eq!(hart.pc, 0x8000_0000);
+            hart.reserve_valid = false;
+            hart.step();
+            assert!(!hart.is_waiting());
+            assert_eq!(hart.pc, 0x8000_0004);
+            assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+        }
+
+        // 5. Armed CLINT timer wakes stalled WRS.NTO and WRS.STO mid-wait,
+        //    both when MIE=1 (taking interrupt on next step) and MIE=0 (resuming).
+        for insn in [wrs_nto, wrs_sto] {
+            for mie_bit in [0, MSTATUS_MIE] {
+                let mut hart = setup(insn, Privilege::Machine, false, true);
+                hart.csrs.write(MSTATUS, MSTATUS_RESET | mie_bit).unwrap();
+                hart.csrs.write(MIE, MIP_MTIP).unwrap();
+                hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 5)
+                    .unwrap();
+                for _ in 0..5 {
+                    hart.step();
+                    assert!(!hart.trapped);
+                    assert!(hart.is_waiting());
+                    assert_eq!(hart.pc, 0x8000_0000);
+                }
+                // Tick 5 raises MTIP -> WRS wakes and retires to pc+4.
+                hart.step();
+                assert!(!hart.trapped);
+                assert!(!hart.is_waiting());
+                assert_eq!(hart.pc, 0x8000_0004);
+                // Next step takes MachineTimer iff MIE=1.
+                hart.step();
+                if mie_bit != 0 {
+                    assert!(hart.trapped);
+                    assert_eq!(hart.last_trap, Some(Trap::interrupt(Interrupt::MachineTimer)));
+                    assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
+                    assert_eq!(hart.pc, 0x8000_0100);
+                } else {
+                    assert!(!hart.trapped);
+                    assert_eq!(hart.pc, 0x8000_0008);
+                }
+            }
+        }
     }
 }
