@@ -46,7 +46,7 @@ bug, since sail runs from `sail.json`, a separate description of the hart that
 can legitimately disagree with the DUT yaml.
 
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
-`config/riscvalhalla-rv64im/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
+`config/riscvalhalla-rv64gc/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
 and `sail_riscv_sim`. Those live in `~/riscv/bin` and
 `~/riscv/sail/sail-riscv-Mac-arm64/bin` and are pinned into `env.PATH` in the
 gitignored `.claude/settings.local.json`; a `compiler_exe executable not found`
@@ -98,11 +98,13 @@ dependencies). RTL is intended but not yet present.
   formatting for trace output.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
+- `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`)
+  and memory-map constants (DRAM, stub 16550 UART at `0x1000_0000`, CLINT at
+  `0x0200_0000`, HTIF `TOHOST_PASS`) shared by `simulate` and the test harnesses.
 - `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
-  for both suites. Detects an arch test by the `.text.rvmodel` section, sets up
-  the arch-test platform (backing linker-script holes between `PT_LOAD`
-  segments, stub 16550 UART at `0x1000_0000`, CLINT at `0x0200_0000`), collects
-  UART bytes off retiring stores, and checks the HTIF `.tohost` word.
+  for both suites. Detects an arch test by the `.text.rvmodel` section, uses
+  `platform::setup_arch_platform` or `platform::add_dram`, collects UART bytes
+  off retiring stores, and checks the HTIF `.tohost` word.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test
@@ -115,14 +117,14 @@ dependencies). RTL is intended but not yet present.
 ## Keeping the arch-test config in step
 
 `riscv-arch-test` generates its tests against the DUT description in
-`config/riscvalhalla-rv64im/`, and the tests probe for exactly what that config
+`config/riscvalhalla-rv64gc/`, and the tests probe for exactly what that config
 claims. Claiming an extension the hart lacks fails every test in the preamble;
 dropping one it has leaves it untested. When `src/hart.rs` / `src/csr.rs` gains
 or loses an extension that you want covered by `riscv-arch-test`, update both
 in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
-   `config/riscvalhalla-rv64im/riscvalhalla-rv64gc.yaml` (and `sail.json` /
+   `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml` (and `sail.json` /
    `MISA_VAL` in `src/csr.rs` when applicable)
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if

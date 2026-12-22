@@ -3,6 +3,7 @@ pub mod decode;
 pub mod elf;
 pub mod hart;
 pub mod memory;
+pub mod platform;
 pub mod regs;
 pub mod trap;
 pub mod float;

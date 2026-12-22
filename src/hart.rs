@@ -2,6 +2,7 @@ use crate::csr::*;
 use crate::decode::*;
 use crate::elf::Elf;
 use crate::memory::{Access, Memory};
+use crate::platform::CLINT_MTIME;
 use crate::regs::{FloatRegisters, Registers};
 use crate::trap::{Exception, Interrupt, Trap};
 use crate::float::*;
@@ -242,22 +243,43 @@ impl Hart {
         Ok(low | (high << (8 * low_len)))
     }
 
+    fn sync_mtime_from_store(&mut self, paddr: u64, len: u64) {
+        let end = paddr.saturating_add(len);
+        if paddr < CLINT_MTIME + 8
+            && end > CLINT_MTIME
+            && let Ok(mtime) = self.memory.read(CLINT_MTIME, 8, Access::Load)
+        {
+            self.csrs.regs[TIME as usize] = mtime;
+        }
+    }
+
+    fn tick_counters(&mut self, instruction_retired: bool) {
+        self.csrs.tick_counters(instruction_retired);
+        // Keep the memory-mapped CLINT mtime register aligned with the time CSR
+        // whenever a platform has mapped the CLINT region.
+        if self.memory.contains(CLINT_MTIME, 8) {
+            let _ = self.memory.write(
+                CLINT_MTIME,
+                8,
+                self.csrs.regs[TIME as usize],
+                Access::Store,
+            );
+        }
+    }
+
     pub fn store(&mut self, vaddr: u64, len: u64, value: u64) -> Result<(), Trap> {
         let offset = vaddr & (PAGE_SIZE - 1);
         // Store does not cross page boundaries
         if offset + len <= PAGE_SIZE {
-            return self
-                .memory
-                .write(
-                    self.translate(vaddr, Access::Store)?,
-                    len,
-                    value,
-                    Access::Store,
-                )
+            let paddr = self.translate(vaddr, Access::Store)?;
+            self.memory
+                .write(paddr, len, value, Access::Store)
                 .map_err(|mut trap| {
                     trap.val = vaddr;
                     trap
-                });
+                })?;
+            self.sync_mtime_from_store(paddr, len);
+            return Ok(());
         }
 
         // Store crosses page boundaries
@@ -284,6 +306,8 @@ impl Hart {
                 trap.val = vaddr + low_len;
                 trap
             })?;
+        self.sync_mtime_from_store(low, low_len);
+        self.sync_mtime_from_store(high, len - low_len);
 
         Ok(())
     }
@@ -1980,7 +2004,7 @@ impl Hart {
             self.trapped = true;
             self.last_trap = Some(trap);
             self.trap_entry(trap);
-            self.csrs.tick_counters(false);
+            self.tick_counters(false);
             return;
         }
 
@@ -1989,13 +2013,13 @@ impl Hart {
                 if !self.halted {
                     self.pc = next_pc;
                 }
-                self.csrs.tick_counters(true);
+                self.tick_counters(true);
             }
             Err(trap) => {
                 self.trapped = true;
                 self.last_trap = Some(trap);
                 self.trap_entry(trap);
-                self.csrs.tick_counters(false);
+                self.tick_counters(false);
             }
         }
     }

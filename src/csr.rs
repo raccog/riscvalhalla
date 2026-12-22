@@ -175,7 +175,7 @@ pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
 pub const MSTATUS_READ_MASK: u64 =
     MSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SXL_MASK | MSTATUS_SD;
 
-// Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64im/sail.json.
+// Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64gc/sail.json.
 pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
 pub const S_INT_MASK: u64 = 0x222;
 pub const ALL_INT_MASK: u64 = 0xaaa;
@@ -183,6 +183,7 @@ pub const SIP_WRITE_MASK: u64 = 1 << 1;
 // Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
+pub const MENVCFG_FIOM: u64 = 1 << 0;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -332,7 +333,8 @@ impl Csrs {
 
         // Machine information, trap setup & handling
         csrs.implement(CsrEntry::new(MVENDORID, 0, 0, u64::MAX));
-        csrs.implement(CsrEntry::new(MARCHID, 0, 0, u64::MAX));
+        // Matches ARCH_ID_VALUE / platform.archid in config/riscvalhalla-rv64gc/.
+        csrs.implement(CsrEntry::new(MARCHID, 1, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MIMPID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MHARTID, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(MCONFIGPTR, 0, 0, u64::MAX));
@@ -346,7 +348,8 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
-        csrs.implement(CsrEntry::new(MENVCFG, 0, 0, u64::MAX));
+        // FIOM (bit 0) is the only implemented menvcfg field (matches sail.json writable_fiom).
+        csrs.implement(CsrEntry::new(MENVCFG, 0, MENVCFG_FIOM, u64::MAX));
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
@@ -448,6 +451,10 @@ impl Csrs {
             None => self.regs[backing],
         };
         let mut value = shifted & entry.read_mask;
+        // Interrupts not delegated in mideleg read as zero in sie and sip.
+        if matches!(addr, SIE | SIP) {
+            value &= self.regs[MIDELEG as usize];
+        }
         // SD is a read-only summary bit reflecting whether any extension context
         // (currently only FS) is Dirty.
         if backing == MSTATUS as usize
@@ -468,7 +475,12 @@ impl Csrs {
             value = legalize(old, value);
         }
         let shift = entry.shift.unwrap_or(0);
-        let mask = entry.write_mask << shift;
+        let mut write_mask = entry.write_mask;
+        // Interrupts not delegated in mideleg are read-only zero in sie and sip.
+        if matches!(addr, SIE | SIP) {
+            write_mask &= self.regs[MIDELEG as usize];
+        }
+        let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if Self::is_fp_csr(addr) {
             self.mark_fp_dirty();
@@ -574,6 +586,15 @@ mod tests {
         assert_eq!(csrs.read(MEDELEG).unwrap() & (1 << 11), 0);
         assert_eq!(csrs.read(MEDELEG).unwrap(), MEDELEG_MASK);
 
+        // Undelegated interrupts are read-only zero in sie and sip.
+        csrs.write(MIE, ALL_INT_MASK).unwrap();
+        assert_eq!(csrs.read(SIE).unwrap(), 0);
+        csrs.write(SIE, 0).unwrap();
+        assert_eq!(csrs.read(MIE).unwrap(), ALL_INT_MASK);
+        csrs.write(SIP, S_INT_MASK).unwrap();
+        assert_eq!(csrs.read(MIP).unwrap(), 0);
+        assert_eq!(csrs.read(SIP).unwrap(), 0);
+
         csrs.write(MIDELEG, u64::MAX).unwrap();
         assert_eq!(csrs.read(MIDELEG).unwrap(), S_INT_MASK);
 
@@ -588,6 +609,11 @@ mod tests {
         assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK);
         csrs.write(SIP, 0).unwrap();
         assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK & !SIP_WRITE_MASK);
+
+        // menvcfg exposes FIOM (bit 0) and ignores unimplemented fields.
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MENVCFG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MENVCFG).unwrap(), MENVCFG_FIOM);
     }
 
     #[test]

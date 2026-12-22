@@ -38,7 +38,7 @@ you can run tests directly with Cargo:
 both suites:
 
   - **riscv-tests** — the Berkeley suite (`tests/riscv_tests.rs`).
-  - **riscv-arch-test** — generated against `config/riscvalhalla-rv64im`
+  - **riscv-arch-test** — generated against `config/riscvalhalla-rv64gc`
     (`tests/arch_tests.rs`). The tests probe for exactly what that config
     claims, so keep it in step with what `src/hart.rs` and `src/csr.rs`
     execute: claiming an extension the hart does not have fails every test in

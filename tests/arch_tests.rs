@@ -1,39 +1,10 @@
 use std::path::Path;
 
 use riscvalhalla::decode::Instr;
+use riscvalhalla::platform::{TOHOST_PASS, UART_THR, setup_arch_platform};
 use riscvalhalla::{Access, Elf, Hart};
 
 const DEFAULT_ARCH_MAX_STEPS: u64 = 200_000;
-const TOHOST_PASS: u64 = 1;
-
-const UART_BASE: u64 = 0x1000_0000;
-const UART_SIZE: u64 = 0x1000;
-const UART_THR: u64 = UART_BASE;
-const UART_LSR: u64 = UART_BASE + 5;
-const UART_LSR_THRE: u64 = 0x20;
-const CLINT_BASE: u64 = 0x0200_0000;
-const CLINT_SIZE: u64 = 0x1_0000;
-
-// Back every hole between PT_LOAD segments (where the arch-test stack lives)
-// and attach the stub 16550 UART and CLINT expected by rvmodel_macros.h.
-fn setup_arch_platform(hart: &mut Hart) {
-    let loaded: Vec<(u64, u64)> = hart
-        .memory
-        .regions
-        .values()
-        .map(|r| (r.base, r.size))
-        .collect();
-    for pair in loaded.windows(2) {
-        let end = pair[0].0 + pair[0].1;
-        if pair[1].0 > end {
-            hart.memory.add_region(end, pair[1].0 - end);
-        }
-    }
-
-    hart.memory.add_region(UART_BASE, UART_SIZE);
-    let _ = hart.memory.write(UART_LSR, 1, UART_LSR_THRE, Access::Store);
-    hart.memory.add_region(CLINT_BASE, CLINT_SIZE);
-}
 
 fn console_summary(uart_out: &str) -> &str {
     const SUMMARY: &str = "RVCP-SUMMARY: ";
