@@ -4271,4 +4271,108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sstc_timer_interrupt_delegation_gating_and_wfi() {
+        use crate::clint::Clint;
+        use crate::platform::{CLINT_BASE, CLINT_SIZE};
+
+        let csr_insn = |csr: u16, rs1: u32, funct3: u32, rd: u32| -> u32 {
+            ((csr as u32) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | OPCODE_SYSTEM
+        };
+
+        let csrr_stimecmp = csr_insn(STIMECMP, 0, FUNCT3_CSRRS, 5);
+        let csrw_stimecmp = csr_insn(STIMECMP, 6, FUNCT3_CSRRW, 0);
+        let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+        let nop: u32 = 0x0000_0013;
+
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        hart.bus
+            .write(0x8000_0000, 4, csrr_stimecmp as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, csrw_stimecmp as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0008, 4, wfi as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_000c, 4, nop as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0010, 4, nop as u64, Access::Store)
+            .unwrap();
+
+        hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+        hart.csrs.write(STVEC, 0x8000_0200).unwrap();
+
+        // 1. S-mode access traps with instruction encoding in mtval when STCE or TM is 0.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.pc = 0x8000_0000;
+        hart.step();
+        assert!(hart.trapped);
+        assert_eq!(hart.csrs.privilege, Privilege::Machine);
+        assert_eq!(hart.csrs.read(MCAUSE).unwrap(), Exception::IllegalInstr as u64);
+        assert_eq!(hart.csrs.read(MTVAL).unwrap(), csrr_stimecmp as u64);
+
+        // 2. Enable STCE and TM, delegate STI to S-mode, and arm stimecmp in S-mode.
+        hart.csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+        hart.csrs.write(MCOUNTEREN, 1 << 1).unwrap();
+        hart.csrs.write(MIDELEG, MIP_STIP).unwrap();
+        hart.csrs.write(MIE, MIP_STIP).unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_RESET | MSTATUS_SIE).unwrap();
+        hart.csrs.privilege = Privilege::Supervisor;
+
+        // Read reset stimecmp (u64::MAX), then write stimecmp = mtime + 5 and execute WFI.
+        hart.pc = 0x8000_0000;
+        hart.step();
+        assert!(!hart.trapped);
+        assert_eq!(hart.regs.get(5), u64::MAX);
+
+        let target = hart.csrs.read(TIME).unwrap() + 5;
+        hart.regs.set(6, target);
+        hart.step(); // csrw stimecmp, x6
+        assert!(!hart.trapped);
+        assert_eq!(hart.csrs.read(STIMECMP).unwrap(), target);
+
+        hart.step(); // WFI stalls while time < target
+        assert!(hart.is_wfi());
+        while hart.is_wfi() {
+            hart.step();
+        }
+        assert_eq!(hart.pc, 0x8000_000c);
+        assert_ne!(hart.csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+        // Next step delivers the delegated SupervisorTimer interrupt to STVEC.
+        hart.step();
+        assert!(hart.trapped);
+        assert_eq!(hart.pc, 0x8000_0200);
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert_eq!(
+            hart.csrs.read(SCAUSE).unwrap(),
+            (1u64 << 63) | (Interrupt::SupervisorTimer as u64)
+        );
+        assert_eq!(hart.csrs.read(SEPC).unwrap(), 0x8000_000c);
+
+        // Re-arming stimecmp clears STIP immediately.
+        hart.csrs.write(STIMECMP, u64::MAX).unwrap();
+        assert_eq!(hart.csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+        // 3. Undelegated STI in M-mode traps to MTVEC when STCE=1, MIE=1, and time >= stimecmp.
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.write(MIDELEG, 0).unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_RESET | MSTATUS_MIE).unwrap();
+        hart.csrs.write(STIMECMP, 0).unwrap();
+        hart.pc = 0x8000_000c;
+        hart.step();
+        assert!(hart.trapped);
+        assert_eq!(hart.pc, 0x8000_0100);
+        assert_eq!(
+            hart.csrs.read(MCAUSE).unwrap(),
+            (1u64 << 63) | (Interrupt::SupervisorTimer as u64)
+        );
+    }
 }

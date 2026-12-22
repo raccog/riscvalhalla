@@ -207,6 +207,7 @@ pub const ENVCFG_CBZE: u64 = 1 << 7;
 pub const ENVCFG_WRITE_MASK: u64 = MENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 pub const MENVCFG_ADUE: u64 = 1 << 61;
 pub const MENVCFG_STCE: u64 = 1 << 63;
+pub const MENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | MENVCFG_STCE;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -313,7 +314,6 @@ pub struct Csrs {
     /// Set when the retiring instruction wrote minstret directly so tick_counters
     /// leaves the written value intact rather than incrementing past it.
     pub instret_written: bool,
-    sstc_enabled: bool,
     table: BTreeMap<u16, CsrEntry>,
 }
 
@@ -330,7 +330,6 @@ impl Csrs {
             hw_mip: 0,
             privilege: Privilege::Machine,
             instret_written: false,
-            sstc_enabled: false,
             table: BTreeMap::new(),
         };
 
@@ -369,6 +368,8 @@ impl Csrs {
         csrs.implement(CsrEntry::new(STVAL, 0, u64::MAX, u64::MAX));
         // Only SSIP is writable through sip; STIP and SEIP are read-only in S-mode.
         csrs.implement(CsrEntry::new(SIP, 0, SIP_WRITE_MASK, S_INT_MASK).alias(MIP));
+        // Reset stimecmp to u64::MAX so enabling menvcfg.STCE never fires a spurious STIP.
+        csrs.implement(CsrEntry::new(STIMECMP, u64::MAX, u64::MAX, u64::MAX));
         csrs.implement(
             CsrEntry::new(SATP, 0, SATP_WRITE_MASK, u64::MAX).legalize(legalize_satp),
         );
@@ -390,9 +391,9 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
-        // FIOM plus Zicbom (CBIE, CBCFE) and Zicboz (CBZE) control fields.
+        // FIOM, Zicbom (CBIE, CBCFE), Zicboz (CBZE), and Sstc (STCE) control fields.
         csrs.implement(
-            CsrEntry::new(MENVCFG, 0, ENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
+            CsrEntry::new(MENVCFG, 0, MENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
         );
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
@@ -424,18 +425,6 @@ impl Csrs {
         self.table.insert(entry.addr, entry);
     }
 
-    /// Enable the Sstc supervisor timer extension (`stimecmp` CSR `0x14d` and
-    /// `menvcfg.STCE`), used by modern xv6-riscv kernels for S-mode timer ticks.
-    pub fn enable_sstc(&mut self) {
-        self.sstc_enabled = true;
-        if let Some(entry) = self.table.get_mut(&MENVCFG) {
-            entry.write_mask |= MENVCFG_STCE;
-        }
-        // Reset stimecmp to u64::MAX so enabling STCE never fires a spurious STIP.
-        self.implement(CsrEntry::new(STIMECMP, u64::MAX, u64::MAX, u64::MAX));
-        self.regs[STIMECMP as usize] = u64::MAX;
-    }
-
     /// Expose `menvcfg.ADUE` (Svadu control bit) as writable.
     pub fn enable_adue_bit(&mut self) {
         if let Some(entry) = self.table.get_mut(&MENVCFG) {
@@ -456,7 +445,7 @@ impl Csrs {
     }
 
     pub fn sstc_active(&self) -> bool {
-        self.sstc_enabled && (self.regs[MENVCFG as usize] & MENVCFG_STCE) != 0
+        (self.regs[MENVCFG as usize] & MENVCFG_STCE) != 0
     }
 
     pub fn reset(&mut self) {
@@ -744,10 +733,10 @@ mod tests {
         csrs.write(SIP, 0).unwrap();
         assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK & !SIP_WRITE_MASK);
 
-        // menvcfg exposes FIOM, CBIE, CBCFE, and CBZE and ignores unimplemented fields.
+        // menvcfg exposes FIOM, CBIE, CBCFE, CBZE, and STCE and ignores unimplemented fields.
         csrs.privilege = Privilege::Machine;
         csrs.write(MENVCFG, u64::MAX).unwrap();
-        assert_eq!(csrs.read(MENVCFG).unwrap(), ENVCFG_WRITE_MASK);
+        assert_eq!(csrs.read(MENVCFG).unwrap(), MENVCFG_WRITE_MASK);
     }
 
     #[test]
@@ -1064,22 +1053,46 @@ mod tests {
     #[test]
     fn sstc_gating_and_hardware_stip_semantics() {
         let mut csrs = Csrs::new();
-        // Disabled by default so Sm arch-tests keep exact riscvalhalla-rv64gc behavior.
-        assert_eq!(
-            csrs.read(STIMECMP),
-            Err(Trap::exception(Exception::IllegalInstr, 0))
-        );
-        csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
-        assert_eq!(csrs.read(MENVCFG).unwrap() & MENVCFG_STCE, 0);
-
-        csrs.enable_sstc();
+        // Sstc is always implemented: stimecmp resets to u64::MAX and menvcfg.STCE resets to 0.
         assert_eq!(csrs.read(STIMECMP).unwrap(), u64::MAX);
+        assert_eq!(csrs.read(MENVCFG).unwrap() & MENVCFG_STCE, 0);
         csrs.write(MIDELEG, S_INT_MASK).unwrap();
 
-        // In S-mode, stimecmp traps until both menvcfg.STCE and mcounteren.TM are set.
+        // RV32-only stimecmph (0x15d) must trap as illegal instruction on RV64 in all modes.
+        for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+            csrs.privilege = priv_mode;
+            assert_eq!(
+                csrs.read(0x15d),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+            assert_eq!(
+                csrs.write(0x15d, 0),
+                Err(Trap::exception(Exception::IllegalInstr, 0))
+            );
+        }
+
+        // M-mode can always access stimecmp regardless of menvcfg.STCE and mcounteren.TM.
+        csrs.privilege = Privilege::Machine;
+        csrs.write(STIMECMP, 42).unwrap();
+        assert_eq!(csrs.read(STIMECMP).unwrap(), 42);
+
+        // When menvcfg.STCE=0, mip.STIP ignores time >= stimecmp and remains software R/W.
+        csrs.regs[TIME as usize] = 100;
+        assert_eq!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+        csrs.write(MIP, MIP_STIP).unwrap();
+        assert_ne!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+        csrs.write(MIP, 0).unwrap();
+        assert_eq!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+
+        // In S-mode, stimecmp read/write traps unless both menvcfg.STCE and mcounteren.TM are set.
+        csrs.write(STIMECMP, u64::MAX).unwrap();
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
             csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(STIMECMP, 0),
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
         csrs.privilege = Privilege::Machine;
@@ -1090,11 +1103,34 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
         csrs.privilege = Privilege::Machine;
+        csrs.write(MENVCFG, 0).unwrap();
         csrs.write(MCOUNTEREN, 1 << 1).unwrap();
         csrs.privilege = Privilege::Supervisor;
-        assert_eq!(csrs.read(STIMECMP).unwrap(), u64::MAX);
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
 
-        // When STCE=1, mip.STIP is driven exclusively by time >= stimecmp and is RO.
+        // With both menvcfg.STCE and mcounteren.TM set (even with scounteren=0 and TVM=1),
+        // S-mode can access stimecmp; U-mode still traps even with scounteren.TM=1.
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+        csrs.bitset(MSTATUS, MSTATUS_TVM).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(STIMECMP).unwrap(), u64::MAX);
+        csrs.write(SCOUNTEREN, 1 << 1).unwrap();
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(STIMECMP, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // When STCE=1, mip.STIP is driven exclusively by unsigned time >= stimecmp and is RO.
+        csrs.privilege = Privilege::Supervisor;
         csrs.regs[TIME as usize] = 100;
         csrs.write(STIMECMP, 105).unwrap();
         assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
@@ -1107,9 +1143,24 @@ mod tests {
         assert_ne!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
         assert_ne!(csrs.effective_mip() & MIP_STIP, 0);
 
-        // Re-arming stimecmp clears STIP immediately.
+        // CSRRS/CSRRC on mip while STCE=1 must not latch comparator STIP into software mip.
+        let old = csrs.bitset(MIP, MIP_SSIP).unwrap();
+        assert_ne!(old & MIP_STIP, 0);
+        csrs.write(MENVCFG, 0).unwrap();
+        assert_eq!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+        assert_ne!(csrs.read(MIP).unwrap() & MIP_SSIP, 0);
+        csrs.write(MIP, 0).unwrap();
+        csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+        assert_ne!(csrs.read(MIP).unwrap() & MIP_STIP, 0);
+
+        // Re-arming stimecmp clears STIP immediately, including across high-bit unsigned values.
         csrs.privilege = Privilege::Supervisor;
         csrs.write(STIMECMP, 200).unwrap();
+        assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+        csrs.regs[TIME as usize] = u64::MAX;
+        csrs.write(STIMECMP, 0x8000_0000_0000_0000).unwrap();
+        assert_ne!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+        csrs.regs[TIME as usize] = 0;
         assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
     }
 
@@ -1189,10 +1240,10 @@ mod tests {
         assert_eq!(csrs.read(MENVCFG).unwrap(), 0);
         assert_eq!(csrs.read(SENVCFG).unwrap(), 0);
 
-        for csr in [MENVCFG, SENVCFG] {
-            // Writing all 1s exposes only FIOM, CBIE, CBCFE, and CBZE.
+        for (csr, expected_mask) in [(MENVCFG, MENVCFG_WRITE_MASK), (SENVCFG, ENVCFG_WRITE_MASK)] {
+            // menvcfg exposes FIOM, CBIE, CBCFE, CBZE, and STCE; senvcfg omits STCE.
             csrs.write(csr, u64::MAX).unwrap();
-            assert_eq!(csrs.read(csr).unwrap(), ENVCFG_WRITE_MASK);
+            assert_eq!(csrs.read(csr).unwrap(), expected_mask);
 
             // Valid CBIE values (0b00, 0b01, 0b11) stick.
             for cbie in [0b00u64, 0b01, 0b11] {
@@ -1240,7 +1291,6 @@ mod tests {
 
         // Sstc/ADUE bits remain writable alongside CBIE legalization on menvcfg.
         csrs.privilege = Privilege::Machine;
-        csrs.enable_sstc();
         csrs.enable_adue_bit();
         csrs.write(
             MENVCFG,

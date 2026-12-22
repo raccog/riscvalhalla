@@ -59,10 +59,9 @@ pub fn setup_arch_platform(hart: &mut Hart) {
 }
 
 /// Configure a hart for booting xv6-riscv on a QEMU-virt-compatible memory map:
-/// CLINT, PLIC, 16550 UART (IRQ 10), VirtIO-blk MMIO v2 (IRQ 1), plus Sstc,
-/// PMP CSRs, and hardware PTE A/D updates.
+/// CLINT, PLIC, 16550 UART (IRQ 10), VirtIO-blk MMIO v2 (IRQ 1), plus PMP CSRs
+/// and hardware PTE A/D updates.
 pub fn setup_xv6_platform(hart: &mut Hart, disk: Vec<u8>) {
-    hart.csrs.enable_sstc();
     hart.csrs.enable_adue_bit();
     hart.csrs.enable_pmp_csrs();
     hart.hw_ad_update = true;
