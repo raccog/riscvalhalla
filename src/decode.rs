@@ -130,7 +130,9 @@ pub const FUNCT3_CZERO_EQZ: u32 = 0b101;
 pub const FUNCT3_CZERO_NEZ: u32 = 0b111;
 
 pub const FUNCT3_FLW: u32 = 0b010;
+pub const FUNCT3_FLD: u32 = 0b011;
 pub const FUNCT3_FSW: u32 = 0b010;
+pub const FUNCT3_FSD: u32 = 0b011;
 pub const FUNCT3_FSGNJ: u32 = 0b000;
 pub const FUNCT3_FSGNJN: u32 = 0b001;
 pub const FUNCT3_FSGNJX: u32 = 0b010;
@@ -140,18 +142,25 @@ pub const FUNCT3_FLE: u32 = 0b000;
 pub const FUNCT3_FLT: u32 = 0b001;
 pub const FUNCT3_FEQ: u32 = 0b010;
 pub const FUNCT3_FMVXW: u32 = 0b000;
+pub const FUNCT3_FMVXD: u32 = 0b000;
 pub const FUNCT3_FCLASS: u32 = 0b001;
 pub const FUNCT3_FMVWX: u32 = 0b000;
+pub const FUNCT3_FMVDX: u32 = 0b000;
 
 pub const FMT_S: u32 = 0b00;
+pub const FMT_D: u32 = 0b01;
 
+pub const RS2_FCVT_S: usize = 0b00000;
+pub const RS2_FCVT_D: usize = 0b00001;
 pub const RS2_FCVT_W: usize = 0b00000;
 pub const RS2_FCVT_WU: usize = 0b00001;
 pub const RS2_FCVT_L: usize = 0b00010;
 pub const RS2_FCVT_LU: usize = 0b00011;
 
 pub const FUNCT3C_ADDI4SPN: u32 = 0b000;
+pub const FUNCT3C_FLD: u32 = 0b001;
 pub const FUNCT3C_LW: u32 = 0b010;
+pub const FUNCT3C_FSD: u32 = 0b101;
 pub const FUNCT3C_SW: u32 = 0b110;
 pub const FUNCT3C_LD: u32 = 0b011;
 pub const FUNCT3C_SD: u32 = 0b111;
@@ -168,9 +177,11 @@ pub const FUNCT3C_BEQZ: u32 = 0b110;
 pub const FUNCT3C_BNEZ: u32 = 0b111;
 
 pub const FUNCT3C_SLLI: u32 = 0b000;
+pub const FUNCT3C_FLDSP: u32 = 0b001;
 pub const FUNCT3C_LWSP: u32 = 0b010;
 pub const FUNCT3C_LDSP: u32 = 0b011;
 pub const FUNCT3C_CR: u32 = 0b100;
+pub const FUNCT3C_FSDSP: u32 = 0b101;
 pub const FUNCT3C_SWSP: u32 = 0b110;
 pub const FUNCT3C_SDSP: u32 = 0b111;
 
@@ -238,17 +249,31 @@ pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 pub const FUNCT7_SINVAL_VMA: u32 = 0b000_1011;
 
 pub const FUNCT7_FADDS: u32 = 0b000_0000;
+pub const FUNCT7_FADDD: u32 = 0b000_0001;
 pub const FUNCT7_FSUBS: u32 = 0b000_0100;
+pub const FUNCT7_FSUBD: u32 = 0b000_0101;
 pub const FUNCT7_FMULS: u32 = 0b000_1000;
+pub const FUNCT7_FMULD: u32 = 0b000_1001;
 pub const FUNCT7_FDIVS: u32 = 0b000_1100;
+pub const FUNCT7_FDIVD: u32 = 0b000_1101;
 pub const FUNCT7_FSGNJS: u32 = 0b001_0000;
+pub const FUNCT7_FSGNJD: u32 = 0b001_0001;
 pub const FUNCT7_FMINMAXS: u32 = 0b001_0100;
+pub const FUNCT7_FMINMAXD: u32 = 0b001_0101;
+pub const FUNCT7_FCVT_S_D: u32 = 0b010_0000;
+pub const FUNCT7_FCVT_D_S: u32 = 0b010_0001;
 pub const FUNCT7_FSQRTS: u32 = 0b010_1100;
+pub const FUNCT7_FSQRTD: u32 = 0b010_1101;
 pub const FUNCT7_FCMPS: u32 = 0b101_0000;
+pub const FUNCT7_FCMPD: u32 = 0b101_0001;
 pub const FUNCT7_FCVT_INT_S: u32 = 0b110_0000;
+pub const FUNCT7_FCVT_INT_D: u32 = 0b110_0001;
 pub const FUNCT7_FCVT_S_INT: u32 = 0b110_1000;
+pub const FUNCT7_FCVT_D_INT: u32 = 0b110_1001;
 pub const FUNCT7_FMVXW_FCLASS: u32 = 0b111_0000;
+pub const FUNCT7_FMVXD_FCLASS: u32 = 0b111_0001;
 pub const FUNCT7_FMVWX: u32 = 0b111_1000;
+pub const FUNCT7_FMVDX: u32 = 0b111_1001;
 
 pub const RM_RNE: u32 = 0b000;
 pub const RM_RTZ: u32 = 0b001;

@@ -188,13 +188,14 @@ pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
 pub const MISA_B: u64 = 1 << 1;
 pub const MISA_C: u64 = 1 << 2;
+pub const MISA_D: u64 = 1 << 3;
 pub const MISA_F: u64 = 1 << 5;
 pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
 pub const MISA_VAL: u64 =
-    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
+    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
 
 // satp.MODE is WARL and must reject unsupported modes whole rather than
 // coercing them, because software probes for Sv39 by writing it and reading back.
@@ -516,6 +517,7 @@ mod tests {
         assert_ne!(misa & MISA_A, 0);
         assert_ne!(misa & MISA_B, 0);
         assert_ne!(misa & MISA_C, 0);
+        assert_ne!(misa & MISA_D, 0);
         assert_ne!(misa & MISA_F, 0);
         assert_ne!(misa & MISA_S, 0);
         assert_ne!(misa & MISA_U, 0);

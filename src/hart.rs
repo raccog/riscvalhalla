@@ -342,10 +342,29 @@ impl Hart {
                         self.regs
                             .set(instr.rd_c(), self.regs.get(2).wrapping_add(instr.nzuimm()));
                     }
+                    FUNCT3C_FLD => {
+                        if !self.csrs.fp_enabled() {
+                            return illegal_instr;
+                        }
+                        let val =
+                            self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
+                        self.fregs.set(instr.rd_c(), val);
+                        self.csrs.mark_fp_dirty();
+                    }
                     FUNCT3C_LW => self.regs.set(
                         instr.rd_c(),
                         sext32(self.load(rs1.wrapping_add(instr.imm_w_c()), 4, Access::Load)?),
                     ),
+                    FUNCT3C_FSD => {
+                        if !self.csrs.fp_enabled() {
+                            return illegal_instr;
+                        }
+                        self.store(
+                            rs1.wrapping_add(instr.imm_d_c()),
+                            8,
+                            self.fregs.get(instr.rs2_c()),
+                        )?;
+                    }
                     FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
                     FUNCT3C_LD => self.regs.set(
                         instr.rd_c(),
@@ -487,6 +506,18 @@ impl Hart {
                     let rs2 = self.regs.get(instr.rs2_cr());
                     match instr.funct3_c() {
                         FUNCT3C_SLLI => self.regs.set(instr.rd(), rd.wrapping_shl(instr.shamt_c())),
+                        FUNCT3C_FLDSP => {
+                            if !self.csrs.fp_enabled() {
+                                return illegal_instr;
+                            }
+                            let val = self.load(
+                                self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
+                                8,
+                                Access::Load,
+                            )?;
+                            self.fregs.set(instr.rd(), val);
+                            self.csrs.mark_fp_dirty();
+                        }
                         FUNCT3C_LWSP => {
                             if instr.rd() == 0 {
                                 return illegal_instr;
@@ -512,6 +543,16 @@ impl Hart {
                                     Access::Load,
                                 )?,
                             )
+                        }
+                        FUNCT3C_FSDSP => {
+                            if !self.csrs.fp_enabled() {
+                                return illegal_instr;
+                            }
+                            self.store(
+                                self.regs.get(2).wrapping_add(instr.imm_sdsp_c()),
+                                8,
+                                self.fregs.get(instr.rs2_cr()),
+                            )?;
                         }
                         FUNCT3C_SWSP => {
                             self.store(self.regs.get(2).wrapping_add(instr.imm_swsp_c()), 4, rs2)?
@@ -1059,46 +1100,74 @@ impl Hart {
                 _ => return illegal_instr,
             },
             OPCODE_LOAD_FP => {
-                if !self.csrs.fp_enabled() || instr.funct3() != FUNCT3_FLW {
+                if !self.csrs.fp_enabled() {
                     return illegal_instr;
                 }
-                self.fregs.set(
-                    instr.rd(),
-                    self.load(rs1.wrapping_add(instr.imm_i() as u64), 4, Access::Load)?,
-                );
+                let addr = rs1.wrapping_add(instr.imm_i() as u64);
+                let val = match instr.funct3() {
+                    FUNCT3_FLW => nan_box_f32(self.load(addr, 4, Access::Load)? as u32),
+                    FUNCT3_FLD => self.load(addr, 8, Access::Load)?,
+                    _ => return illegal_instr,
+                };
+                self.fregs.set(instr.rd(), val);
                 self.csrs.mark_fp_dirty();
             }
             OPCODE_STORE_FP => {
-                if !self.csrs.fp_enabled() || instr.funct3() != FUNCT3_FSW {
+                if !self.csrs.fp_enabled() {
                     return illegal_instr;
                 }
-                self.store(
-                    rs1.wrapping_add(instr.imm_s() as u64),
-                    4,
-                    self.fregs.get(instr.rs2()),
-                )?;
+                let addr = rs1.wrapping_add(instr.imm_s() as u64);
+                let len = match instr.funct3() {
+                    FUNCT3_FSW => 4,
+                    FUNCT3_FSD => 8,
+                    _ => return illegal_instr,
+                };
+                self.store(addr, len, self.fregs.get(instr.rs2()))?;
             }
             OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => {
-                if !self.csrs.fp_enabled() || instr.fmt() != FMT_S {
+                if !self.csrs.fp_enabled() {
                     return illegal_instr;
                 }
                 let frm = (self.csrs.regs[FCSR as usize] >> FRM_SHIFT) & FRM_MASK;
-                let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                    return illegal_instr;
-                };
-                let a = self.fregs.get(instr.rs1()) as u32;
-                let b = self.fregs.get(instr.rs2()) as u32;
-                let c = self.fregs.get(instr.rs3()) as u32;
-                let res = match instr.opcode() {
-                    OPCODE_MADD => fmadd_s(a, b, c, rm),
-                    OPCODE_MSUB => fmsub_s(a, b, c, rm),
-                    OPCODE_NMSUB => fnmsub_s(a, b, c, rm),
-                    OPCODE_NMADD => fnmadd_s(a, b, c, rm),
-                    _ => unreachable!(),
-                };
-                self.fregs.set(instr.rd(), res.bits as u64);
-                self.csrs.regs[FCSR as usize] |= res.flags;
-                self.csrs.mark_fp_dirty();
+                match instr.fmt() {
+                    FMT_S => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let b = unbox_f32(self.fregs.get(instr.rs2()));
+                        let c = unbox_f32(self.fregs.get(instr.rs3()));
+                        let res = match instr.opcode() {
+                            OPCODE_MADD => fmadd_s(a, b, c, rm),
+                            OPCODE_MSUB => fmsub_s(a, b, c, rm),
+                            OPCODE_NMSUB => fnmsub_s(a, b, c, rm),
+                            OPCODE_NMADD => fnmadd_s(a, b, c, rm),
+                            _ => unreachable!(),
+                        };
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FMT_D => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1());
+                        let b = self.fregs.get(instr.rs2());
+                        let c = self.fregs.get(instr.rs3());
+                        let res = match instr.opcode() {
+                            OPCODE_MADD => fmadd_d(a, b, c, rm),
+                            OPCODE_MSUB => fmsub_d(a, b, c, rm),
+                            OPCODE_NMSUB => fnmsub_d(a, b, c, rm),
+                            OPCODE_NMADD => fnmadd_d(a, b, c, rm),
+                            _ => unreachable!(),
+                        };
+                        self.fregs.set(instr.rd(), res.bits);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    _ => return illegal_instr,
+                }
             }
             OPCODE_OP_FP => {
                 if !self.csrs.fp_enabled() {
@@ -1110,8 +1179,8 @@ impl Hart {
                         let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
                             return illegal_instr;
                         };
-                        let a = self.fregs.get(instr.rs1()) as u32;
-                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let b = unbox_f32(self.fregs.get(instr.rs2()));
                         let res = match instr.funct7() {
                             FUNCT7_FADDS => fadd_s(a, b, rm),
                             FUNCT7_FSUBS => fsub_s(a, b, rm),
@@ -1119,7 +1188,24 @@ impl Hart {
                             FUNCT7_FDIVS => fdiv_s(a, b, rm),
                             _ => unreachable!(),
                         };
-                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FADDD | FUNCT7_FSUBD | FUNCT7_FMULD | FUNCT7_FDIVD => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1());
+                        let b = self.fregs.get(instr.rs2());
+                        let res = match instr.funct7() {
+                            FUNCT7_FADDD => fadd_d(a, b, rm),
+                            FUNCT7_FSUBD => fsub_d(a, b, rm),
+                            FUNCT7_FMULD => fmul_d(a, b, rm),
+                            FUNCT7_FDIVD => fdiv_d(a, b, rm),
+                            _ => unreachable!(),
+                        };
+                        self.fregs.set(instr.rd(), res.bits);
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
@@ -1130,39 +1216,103 @@ impl Hart {
                         let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
                             return illegal_instr;
                         };
-                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
                         let res = fsqrt_s(a, rm);
-                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FSQRTD => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1());
+                        let res = fsqrt_d(a, rm);
+                        self.fregs.set(instr.rd(), res.bits);
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
                     FUNCT7_FSGNJS => {
-                        let a = self.fregs.get(instr.rs1()) as u32;
-                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let b = unbox_f32(self.fregs.get(instr.rs2()));
                         let bits = match instr.funct3() {
                             FUNCT3_FSGNJ => fsgnj_s(a, b),
                             FUNCT3_FSGNJN => fsgnjn_s(a, b),
                             FUNCT3_FSGNJX => fsgnjx_s(a, b),
                             _ => return illegal_instr,
                         };
-                        self.fregs.set(instr.rd(), bits as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(bits));
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FSGNJD => {
+                        let a = self.fregs.get(instr.rs1());
+                        let b = self.fregs.get(instr.rs2());
+                        let bits = match instr.funct3() {
+                            FUNCT3_FSGNJ => fsgnj_d(a, b),
+                            FUNCT3_FSGNJN => fsgnjn_d(a, b),
+                            FUNCT3_FSGNJX => fsgnjx_d(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), bits);
                         self.csrs.mark_fp_dirty();
                     }
                     FUNCT7_FMINMAXS => {
-                        let a = self.fregs.get(instr.rs1()) as u32;
-                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let b = unbox_f32(self.fregs.get(instr.rs2()));
                         let res = match instr.funct3() {
                             FUNCT3_FMIN => fmin_s(a, b),
                             FUNCT3_FMAX => fmax_s(a, b),
                             _ => return illegal_instr,
                         };
-                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FMINMAXD => {
+                        let a = self.fregs.get(instr.rs1());
+                        let b = self.fregs.get(instr.rs2());
+                        let res = match instr.funct3() {
+                            FUNCT3_FMIN => fmin_d(a, b),
+                            FUNCT3_FMAX => fmax_d(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), res.bits);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FCVT_S_D => {
+                        if instr.rs2() != RS2_FCVT_D {
+                            return illegal_instr;
+                        }
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1());
+                        let res = fcvt_s_d(a, rm);
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FCVT_D_S => {
+                        if instr.rs2() != RS2_FCVT_S {
+                            return illegal_instr;
+                        }
+                        // Widening f32 -> f64 is always exact, but reserved rm still traps.
+                        if RoundingMode::resolve(instr.rm(), frm).is_none() {
+                            return illegal_instr;
+                        }
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let res = fcvt_d_s(a);
+                        self.fregs.set(instr.rd(), res.bits);
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
                     FUNCT7_FCMPS => {
-                        let a = self.fregs.get(instr.rs1()) as u32;
-                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
+                        let b = unbox_f32(self.fregs.get(instr.rs2()));
                         let res = match instr.funct3() {
                             FUNCT3_FLE => fle_s(a, b),
                             FUNCT3_FLT => flt_s(a, b),
@@ -1172,16 +1322,43 @@ impl Hart {
                         self.regs.set(instr.rd(), res.value);
                         self.accrue_fflags(res.flags);
                     }
+                    FUNCT7_FCMPD => {
+                        let a = self.fregs.get(instr.rs1());
+                        let b = self.fregs.get(instr.rs2());
+                        let res = match instr.funct3() {
+                            FUNCT3_FLE => fle_d(a, b),
+                            FUNCT3_FLT => flt_d(a, b),
+                            FUNCT3_FEQ => feq_d(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.regs.set(instr.rd(), res.value);
+                        self.accrue_fflags(res.flags);
+                    }
                     FUNCT7_FCVT_INT_S => {
                         let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
                             return illegal_instr;
                         };
-                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let a = unbox_f32(self.fregs.get(instr.rs1()));
                         let res = match instr.rs2() {
                             RS2_FCVT_W => fcvt_w_s(a, rm),
                             RS2_FCVT_WU => fcvt_wu_s(a, rm),
                             RS2_FCVT_L => fcvt_l_s(a, rm),
                             RS2_FCVT_LU => fcvt_lu_s(a, rm),
+                            _ => return illegal_instr,
+                        };
+                        self.regs.set(instr.rd(), res.value);
+                        self.accrue_fflags(res.flags);
+                    }
+                    FUNCT7_FCVT_INT_D => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1());
+                        let res = match instr.rs2() {
+                            RS2_FCVT_W => fcvt_w_d(a, rm),
+                            RS2_FCVT_WU => fcvt_wu_d(a, rm),
+                            RS2_FCVT_L => fcvt_l_d(a, rm),
+                            RS2_FCVT_LU => fcvt_lu_d(a, rm),
                             _ => return illegal_instr,
                         };
                         self.regs.set(instr.rd(), res.value);
@@ -1198,7 +1375,22 @@ impl Hart {
                             RS2_FCVT_LU => fcvt_s_lu(rs1, rm),
                             _ => return illegal_instr,
                         };
-                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FCVT_D_INT => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let res = match instr.rs2() {
+                            RS2_FCVT_W => fcvt_d_w(rs1, rm),
+                            RS2_FCVT_WU => fcvt_d_wu(rs1, rm),
+                            RS2_FCVT_L => fcvt_d_l(rs1, rm),
+                            RS2_FCVT_LU => fcvt_d_lu(rs1, rm),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), res.bits);
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
@@ -1211,8 +1403,23 @@ impl Hart {
                                 self.regs.set(instr.rd(), sext32(self.fregs.get(instr.rs1())));
                             }
                             FUNCT3_FCLASS => {
-                                let a = self.fregs.get(instr.rs1()) as u32;
+                                let a = unbox_f32(self.fregs.get(instr.rs1()));
                                 self.regs.set(instr.rd(), fclass_s(a));
+                            }
+                            _ => return illegal_instr,
+                        }
+                    }
+                    FUNCT7_FMVXD_FCLASS => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        match instr.funct3() {
+                            FUNCT3_FMVXD => {
+                                self.regs.set(instr.rd(), self.fregs.get(instr.rs1()));
+                            }
+                            FUNCT3_FCLASS => {
+                                let a = self.fregs.get(instr.rs1());
+                                self.regs.set(instr.rd(), fclass_d(a));
                             }
                             _ => return illegal_instr,
                         }
@@ -1221,7 +1428,14 @@ impl Hart {
                         if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVWX {
                             return illegal_instr;
                         }
-                        self.fregs.set(instr.rd(), rs1 as u32 as u64);
+                        self.fregs.set(instr.rd(), nan_box_f32(rs1 as u32));
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FMVDX => {
+                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVDX {
+                            return illegal_instr;
+                        }
+                        self.fregs.set(instr.rd(), rs1);
                         self.csrs.mark_fp_dirty();
                     }
                     _ => return illegal_instr,
@@ -2091,8 +2305,8 @@ mod tests {
             hart.pc = 0x8000_0000;
             hart.csrs.regs[FCSR as usize] = init_fcsr;
             hart.csrs.write(MSTATUS, fs).unwrap();
-            hart.fregs.set(1, a as u64);
-            hart.fregs.set(2, b as u64);
+            hart.fregs.set(1, nan_box_f32(a));
+            hart.fregs.set(2, nan_box_f32(b));
             hart.fregs.set(rd as usize, 0xdead_beef);
             let res = hart.execute();
             (res, insn, hart)
@@ -2136,7 +2350,7 @@ mod tests {
             );
         }
 
-        // Exact fadd.s into f0 writes f0 (not hardwired zero) and marks FS Dirty.
+        // Exact fadd.s into f0 writes NaN-boxed f0 (not hardwired zero) and marks FS Dirty.
         let (res, _, hart) = exec(
             MSTATUS_FS_INITIAL,
             RM_RNE,
@@ -2146,7 +2360,7 @@ mod tests {
             1.0f32.to_bits(),
         );
         assert_eq!(res, Ok(0x8000_0004));
-        assert_eq!(hart.fregs.get(0), 3.5f32.to_bits() as u64);
+        assert_eq!(hart.fregs.get(0), nan_box_f32(3.5f32.to_bits()));
         assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
         assert_eq!(
             hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
@@ -2164,7 +2378,7 @@ mod tests {
             0x8000_0000, // -0.0
         );
         assert_eq!(res, Ok(0x8000_0004));
-        assert_eq!(hart.fregs.get(3), 0x8000_0000);
+        assert_eq!(hart.fregs.get(3), nan_box_f32(0x8000_0000));
         assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ);
         assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
 
@@ -2178,7 +2392,7 @@ mod tests {
             1.1f32.to_bits(),
         );
         assert_eq!(res, Ok(0x8000_0004));
-        assert_eq!(hart.fregs.get(3), (-1234.0f32).to_bits() as u64);
+        assert_eq!(hart.fregs.get(3), nan_box_f32((-1234.0f32).to_bits()));
         assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ | FFLAGS_NX);
         assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
     }
@@ -2194,8 +2408,8 @@ mod tests {
             hart.pc = 0x8000_0000;
             hart.csrs.regs[FCSR as usize] = init_fcsr;
             hart.csrs.write(MSTATUS, fs).unwrap();
-            hart.fregs.set(1, f1 as u64);
-            hart.fregs.set(2, f2 as u64);
+            hart.fregs.set(1, nan_box_f32(f1));
+            hart.fregs.set(2, nan_box_f32(f2));
             let res = hart.execute();
             (res, hart)
         };
@@ -2250,25 +2464,39 @@ mod tests {
 
         // Illegal sub-encodings must trap with IllegalInstr.
         let bad_insns = [
-            // R4-type with fmt != 0b00 (double precision)
-            (1 << 25) | (RM_RNE << 12) | OPCODE_MADD,
-            // fsqrt.s with non-zero rs2
+            // R4-type with fmt == 0b10 (half) or 0b11 (quad)
+            (0b10 << 25) | (RM_RNE << 12) | OPCODE_MADD,
+            (0b11 << 25) | (RM_RNE << 12) | OPCODE_MADD,
+            // fsqrt.{s,d} with non-zero rs2
             encode_r(FUNCT7_FSQRTS, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
-            // fsgnj.s with invalid funct3=3
+            encode_r(FUNCT7_FSQRTD, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fsgnj.{s,d} with invalid funct3=3
             encode_r(FUNCT7_FSGNJS, 2, 1, 3, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FSGNJD, 2, 1, 3, 3, OPCODE_OP_FP),
             // fmin/fmax with invalid funct3=2
             encode_r(FUNCT7_FMINMAXS, 2, 1, 2, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMINMAXD, 2, 1, 2, 3, OPCODE_OP_FP),
+            // fcvt.s.d / fcvt.d.s with invalid rs2 or reserved rm
+            encode_r(FUNCT7_FCVT_S_D, 0, 1, RM_RNE, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_D_S, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_D_S, 0, 1, 5, 3, OPCODE_OP_FP),
             // fcmp with invalid funct3=3
             encode_r(FUNCT7_FCMPS, 2, 1, 3, 3, OPCODE_OP_FP),
-            // fcvt.{int}.s with invalid rs2=4
+            encode_r(FUNCT7_FCMPD, 2, 1, 3, 3, OPCODE_OP_FP),
+            // fcvt.{int}.{s,d} with invalid rs2=4
             encode_r(FUNCT7_FCVT_INT_S, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
-            // fcvt.s.{int} with invalid rs2=4
+            encode_r(FUNCT7_FCVT_INT_D, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fcvt.{s,d}.{int} with invalid rs2=4
             encode_r(FUNCT7_FCVT_S_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
-            // fclass with non-zero rs2
+            encode_r(FUNCT7_FCVT_D_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fclass.{s,d} with non-zero rs2
             encode_r(FUNCT7_FMVXW_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
-            // fmv.w.x with non-zero rs2 or non-zero funct3
+            encode_r(FUNCT7_FMVXD_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+            // fmv.{w,d}.x with non-zero rs2 or non-zero funct3
             encode_r(FUNCT7_FMVWX, 1, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVWX, 0, 1, 1, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVDX, 1, 1, FUNCT3_FMVDX, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVDX, 0, 1, 1, 3, OPCODE_OP_FP),
         ];
         for insn in bad_insns {
             let (res, _) = exec(MSTATUS_FS_CLEAN, 0, insn, one, one);
@@ -2285,6 +2513,61 @@ mod tests {
         assert_eq!(
             res,
             Err(Trap::exception(Exception::IllegalInstr, fmadd as u64))
+        );
+    }
+
+    #[test]
+    fn d_extension_nan_boxing_and_zcd_fs_gating() {
+        let mut hart = Hart::new();
+        hart.memory.add_region(0x8000_0000, 0x1000);
+        hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+
+        // Unboxed value in f1: fadd.s treats it as canonical qNaN, while fmv.x.w
+        // reads the raw lower 32 bits sign-extended.
+        let raw_unboxed = 0x1234_5678_3f80_0000u64;
+        hart.fregs.set(1, raw_unboxed);
+        hart.fregs.set(2, nan_box_f32(1.0f32.to_bits()));
+
+        let fadd_s = encode_r(FUNCT7_FADDS, 2, 1, RM_RNE, 3, OPCODE_OP_FP);
+        hart.memory
+            .write(0x8000_0000, 4, fadd_s as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(3), nan_box_f32(CANONICAL_NAN));
+
+        let fmv_xw = encode_r(FUNCT7_FMVXW_FCLASS, 0, 1, FUNCT3_FMVXW, 4, OPCODE_OP_FP);
+        hart.memory
+            .write(0x8000_0004, 4, fmv_xw as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0004;
+        assert_eq!(hart.execute(), Ok(0x8000_0008));
+        assert_eq!(hart.regs.get(4), 0x3f80_0000);
+
+        // Zcd: c.fldsp allows rd = f0 (unlike c.ldsp) and traps when FS=Off.
+        let c_fldsp_f0: u16 = ((FUNCT3C_FLDSP as u16) << 13) | (QUADRANT2 as u16);
+        let double_bits = core::f64::consts::PI.to_bits();
+        hart.memory
+            .write(0x8000_0100, 8, double_bits, Access::Store)
+            .unwrap();
+        hart.memory
+            .write(0x8000_0008, 2, c_fldsp_f0 as u64, Access::Store)
+            .unwrap();
+        hart.regs.set(2, 0x8000_0100);
+        hart.pc = 0x8000_0008;
+
+        hart.csrs.write(MSTATUS, MSTATUS_FS_OFF).unwrap();
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, c_fldsp_f0 as u64))
+        );
+
+        hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+        assert_eq!(hart.execute(), Ok(0x8000_000a));
+        assert_eq!(hart.fregs.get(0), double_bits);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
         );
     }
 }

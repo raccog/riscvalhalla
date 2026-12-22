@@ -12,6 +12,37 @@ pub const CANONICAL_NAN: u32 = 0x7fc0_0000;
 pub const INF_MAG: u32 = 0x7f80_0000;
 pub const MAX_FINITE_MAG: u32 = 0x7f7f_ffff;
 
+pub const D_SIGN_SHIFT: u32 = 63;
+pub const D_SIGN_MASK: u64 = 1;
+pub const D_EXPONENT_SHIFT: u32 = 52;
+pub const D_EXPONENT_MASK: u64 = 0x7ff;
+pub const D_FRACTION_MASK: u64 = 0x000f_ffff_ffff_ffff;
+pub const D_QNAN_BIT: u64 = 1 << 51;
+pub const D_IMPLICIT_BIT: u64 = 1 << 52;
+pub const D_CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
+pub const D_INF_MAG: u64 = 0x7ff0_0000_0000_0000;
+pub const D_MAX_FINITE_MAG: u64 = 0x7fef_ffff_ffff_ffff;
+
+pub const NAN_BOX_F32_MASK: u64 = 0xffff_ffff_0000_0000;
+
+/// NaN-boxes a single-precision value into an FLEN=64 floating-point register
+/// by setting bits 63..32 to all 1s.
+#[inline]
+pub const fn nan_box_f32(bits: u32) -> u64 {
+    NAN_BOX_F32_MASK | (bits as u64)
+}
+
+/// Unboxes a single-precision value from an FLEN=64 floating-point register;
+/// values whose upper 32 bits are not all 1s are treated as the canonical qNaN.
+#[inline]
+pub const fn unbox_f32(raw: u64) -> u32 {
+    if (raw & NAN_BOX_F32_MASK) == NAN_BOX_F32_MASK {
+        raw as u32
+    } else {
+        CANONICAL_NAN
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoundingMode {
     Rne,
@@ -952,6 +983,1020 @@ pub fn fcvt_s_l(val: u64, rm: RoundingMode) -> FloatResult {
 
 pub fn fcvt_s_lu(val: u64, rm: RoundingMode) -> FloatResult {
     fcvt_s_u64_signed(0, val, rm)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Double {
+    pub sign: u64,
+    pub exponent: i32,
+    pub fraction: u64,
+}
+
+impl Double {
+    pub fn pack(self) -> u64 {
+        ((self.sign & D_SIGN_MASK) << D_SIGN_SHIFT)
+            | (((self.exponent as u64) & D_EXPONENT_MASK) << D_EXPONENT_SHIFT)
+            | (self.fraction & D_FRACTION_MASK)
+    }
+
+    pub const fn is_nan(self) -> bool {
+        self.exponent == 0x7ff && self.fraction != 0
+    }
+
+    pub const fn is_snan(self) -> bool {
+        self.is_nan() && (self.fraction & D_QNAN_BIT) == 0
+    }
+
+    pub const fn is_inf(self) -> bool {
+        self.exponent == 0x7ff && self.fraction == 0
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.exponent == 0 && self.fraction == 0
+    }
+
+    /// Returns `(exp, sig)` where value = `(-1)^sign * sig * 2^(exp - 1075)`.
+    /// Subnormals share `exp = 1` with the smallest normal so magnitude compares
+    /// lexicographically on `(exp, sig)`.
+    const fn effective_exp_sig(self) -> (i32, u64) {
+        if self.exponent == 0 {
+            (1, self.fraction)
+        } else {
+            (self.exponent, D_IMPLICIT_BIT | self.fraction)
+        }
+    }
+
+    /// Normalizes a finite non-zero double so bit 52 of `sig` is set
+    /// (`1 << 52 <= sig < 1 << 53`), returning `(exp, sig)` where
+    /// value = `(-1)^sign * sig * 2^(exp - 1075)`.
+    const fn normalized_exp_sig(self) -> (i32, u64) {
+        if self.exponent == 0 {
+            let lz = self.fraction.leading_zeros() - 11;
+            (1 - lz as i32, self.fraction << lz)
+        } else {
+            (self.exponent, D_IMPLICIT_BIT | self.fraction)
+        }
+    }
+}
+
+pub fn unpack_double(f: u64) -> Double {
+    let sign = f >> D_SIGN_SHIFT;
+    let exponent = ((f >> D_EXPONENT_SHIFT) & D_EXPONENT_MASK) as i32;
+    let fraction = f & D_FRACTION_MASK;
+    Double {
+        sign,
+        exponent,
+        fraction,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleResult {
+    pub bits: u64,
+    pub flags: u64,
+}
+
+/// Maps non-NaN IEEE 754 double-precision encodings to a monotonic unsigned key
+/// where `-Inf < ... < -0.0 < +0.0 < ... < +Inf`.
+const fn total_order_key_d(bits: u64) -> u64 {
+    if (bits & (1u64 << D_SIGN_SHIFT)) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << D_SIGN_SHIFT)
+    }
+}
+
+/// 256-bit unsigned integer used to accumulate the full 106-bit product plus
+/// aligned addend in double-precision fused multiply-add without premature rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct U256(u128, u128);
+
+impl U256 {
+    const fn is_zero(self) -> bool {
+        self.0 == 0 && self.1 == 0
+    }
+
+    const fn leading_zeros(self) -> u32 {
+        if self.0 != 0 {
+            self.0.leading_zeros()
+        } else {
+            128 + self.1.leading_zeros()
+        }
+    }
+
+    const fn shl(self, shift: u32) -> Self {
+        if shift == 0 {
+            self
+        } else if shift < 128 {
+            Self((self.0 << shift) | (self.1 >> (128 - shift)), self.1 << shift)
+        } else if shift < 256 {
+            Self(self.1 << (shift - 128), 0)
+        } else {
+            Self(0, 0)
+        }
+    }
+
+    const fn shr_jam(self, shift: u32) -> Self {
+        if shift == 0 {
+            self
+        } else if shift < 128 {
+            let sticky = ((self.1 & ((1u128 << shift) - 1)) != 0) as u128;
+            let lo = (self.1 >> shift) | (self.0 << (128 - shift)) | sticky;
+            Self(self.0 >> shift, lo)
+        } else if shift == 128 {
+            let sticky = (self.1 != 0) as u128;
+            Self(0, self.0 | sticky)
+        } else if shift < 256 {
+            let s = shift - 128;
+            let sticky = (self.1 != 0 || (self.0 & ((1u128 << s) - 1)) != 0) as u128;
+            Self(0, (self.0 >> s) | sticky)
+        } else {
+            Self(0, (self.0 != 0 || self.1 != 0) as u128)
+        }
+    }
+
+    const fn add(self, rhs: Self) -> Self {
+        let (lo, carry) = self.1.overflowing_add(rhs.1);
+        let hi = self.0 + rhs.0 + (carry as u128);
+        Self(hi, lo)
+    }
+
+    const fn sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.1.overflowing_sub(rhs.1);
+        let hi = self.0 - rhs.0 - (borrow as u128);
+        Self(hi, lo)
+    }
+}
+
+/// Rounds and packs a non-zero double significand positioned with 3 GRS bits in
+/// bits 2..0 (so a normal 53-bit significand sits in bits 55..3, and a subnormal
+/// has `exp == 1` with bit 55 clear).
+fn round_and_pack_d(sign: u64, mut exp: i32, sig_grs: u64, rm: RoundingMode) -> DoubleResult {
+    let mut mant = sig_grs >> 3;
+    let guard = ((sig_grs >> 2) & 1) != 0;
+    let round_bit = ((sig_grs >> 1) & 1) != 0;
+    let sticky_bit = (sig_grs & 1) != 0;
+    let sticky = round_bit || sticky_bit;
+    let inexact = guard || sticky;
+
+    // IEEE 754-2008 §7.5 (tininess after rounding, required by RISC-V):
+    // a result is tiny iff its rounded magnitude computed with an unbounded
+    // exponent range lies strictly below 2^-1022.
+    let is_tiny = if mant < D_FRACTION_MASK {
+        true
+    } else if mant == D_FRACTION_MASK {
+        let unbounded_inexact = round_bit || sticky_bit;
+        let unbounded_round_up = match rm {
+            RoundingMode::Rne => round_bit,
+            RoundingMode::Rtz => false,
+            RoundingMode::Rdn => sign == 1 && unbounded_inexact,
+            RoundingMode::Rup => sign == 0 && unbounded_inexact,
+            RoundingMode::Rmm => round_bit,
+        };
+        !(guard && unbounded_round_up)
+    } else {
+        false
+    };
+
+    let round_up = match rm {
+        RoundingMode::Rne => guard && (sticky || (mant & 1) != 0),
+        RoundingMode::Rtz => false,
+        RoundingMode::Rdn => sign == 1 && inexact,
+        RoundingMode::Rup => sign == 0 && inexact,
+        RoundingMode::Rmm => guard,
+    };
+
+    if round_up {
+        mant += 1;
+        if mant == (1u64 << 53) {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+
+    // IEEE 754-2008 §7.4: overflow is checked on the unbounded-exponent rounded result.
+    if exp >= 0x7ff {
+        let overflow_to_inf = match rm {
+            RoundingMode::Rne | RoundingMode::Rmm => true,
+            RoundingMode::Rtz => false,
+            RoundingMode::Rdn => sign == 1,
+            RoundingMode::Rup => sign == 0,
+        };
+        let mag = if overflow_to_inf {
+            D_INF_MAG
+        } else {
+            D_MAX_FINITE_MAG
+        };
+        return DoubleResult {
+            bits: (sign << D_SIGN_SHIFT) | mag,
+            flags: FFLAGS_OF | FFLAGS_NX,
+        };
+    }
+
+    let uf = if is_tiny && inexact { FFLAGS_UF } else { 0 };
+    let nx = if inexact { FFLAGS_NX } else { 0 };
+
+    if mant < D_IMPLICIT_BIT {
+        return DoubleResult {
+            bits: (sign << D_SIGN_SHIFT) | (mant & D_FRACTION_MASK),
+            flags: uf | nx,
+        };
+    }
+
+    DoubleResult {
+        bits: Double {
+            sign,
+            exponent: exp,
+            fraction: mant & D_FRACTION_MASK,
+        }
+        .pack(),
+        flags: uf | nx,
+    }
+}
+
+pub fn fadd_d(a_bits: u64, b_bits: u64, rm: RoundingMode) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+
+    if a.is_nan() || b.is_nan() {
+        let flags = if a.is_snan() || b.is_snan() {
+            FFLAGS_NV
+        } else {
+            0
+        };
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+
+    if a.is_inf() || b.is_inf() {
+        if a.is_inf() && b.is_inf() && a.sign != b.sign {
+            return DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            };
+        }
+        let bits = if a.is_inf() { a_bits } else { b_bits };
+        return DoubleResult { bits, flags: 0 };
+    }
+
+    if a.is_zero() && b.is_zero() {
+        let sign = if a.sign == b.sign {
+            a.sign
+        } else {
+            u64::from(rm == RoundingMode::Rdn)
+        };
+        return DoubleResult {
+            bits: sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return DoubleResult {
+            bits: b_bits,
+            flags: 0,
+        };
+    }
+    if b.is_zero() {
+        return DoubleResult {
+            bits: a_bits,
+            flags: 0,
+        };
+    }
+
+    let (mut exp_a, mut sig_a) = a.effective_exp_sig();
+    let (mut exp_b, mut sig_b) = b.effective_exp_sig();
+    let same_sign = a.sign == b.sign;
+    let mut res_sign = a.sign;
+
+    if (exp_a, sig_a) < (exp_b, sig_b) {
+        res_sign = b.sign;
+        core::mem::swap(&mut exp_a, &mut exp_b);
+        core::mem::swap(&mut sig_a, &mut sig_b);
+    }
+
+    let diff = (exp_a - exp_b) as u32;
+    let sig_a_grs = sig_a << 3;
+    let sig_b_grs = shift_right_jam(sig_b << 3, diff);
+
+    let mut res_exp = exp_a;
+    let mut res_sig = if same_sign {
+        sig_a_grs + sig_b_grs
+    } else {
+        sig_a_grs - sig_b_grs
+    };
+
+    if res_sig == 0 {
+        let sign = u64::from(rm == RoundingMode::Rdn);
+        return DoubleResult {
+            bits: sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    if res_sig >= (1u64 << 56) {
+        res_sig = shift_right_jam(res_sig, 1);
+        res_exp += 1;
+    } else if res_sig < (1u64 << 55) {
+        let leading = res_sig.leading_zeros() as i32 - (64 - 56);
+        let shift = leading.min(res_exp - 1);
+        res_sig <<= shift as u32;
+        res_exp -= shift;
+    }
+
+    round_and_pack_d(res_sign, res_exp, res_sig, rm)
+}
+
+pub fn fsub_d(a_bits: u64, b_bits: u64, rm: RoundingMode) -> DoubleResult {
+    fadd_d(a_bits, b_bits ^ (1u64 << D_SIGN_SHIFT), rm)
+}
+
+pub fn fmul_d(a_bits: u64, b_bits: u64, rm: RoundingMode) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    let res_sign = a.sign ^ b.sign;
+
+    if a.is_nan() || b.is_nan() {
+        let flags = if a.is_snan() || b.is_snan() {
+            FFLAGS_NV
+        } else {
+            0
+        };
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+
+    if (a.is_inf() && b.is_zero()) || (a.is_zero() && b.is_inf()) {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: FFLAGS_NV,
+        };
+    }
+
+    if a.is_inf() || b.is_inf() {
+        return DoubleResult {
+            bits: (res_sign << D_SIGN_SHIFT) | D_INF_MAG,
+            flags: 0,
+        };
+    }
+
+    if a.is_zero() || b.is_zero() {
+        return DoubleResult {
+            bits: res_sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let (exp_b, sig_b) = b.normalized_exp_sig();
+    let prod = (sig_a as u128) * (sig_b as u128); // 2^104 <= prod < 2^106
+    let mut res_exp = exp_a + exp_b - 1023;
+
+    let base_shift = if prod >= (1u128 << 105) {
+        res_exp += 1;
+        50
+    } else {
+        49
+    };
+
+    let sig_grs = if res_exp < 1 {
+        let extra = (1 - res_exp) as u32;
+        res_exp = 1;
+        shift_right_jam_u128(prod, base_shift + extra) as u64
+    } else {
+        shift_right_jam_u128(prod, base_shift) as u64
+    };
+
+    round_and_pack_d(res_sign, res_exp, sig_grs, rm)
+}
+
+pub fn fdiv_d(a_bits: u64, b_bits: u64, rm: RoundingMode) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    let res_sign = a.sign ^ b.sign;
+
+    if a.is_nan() || b.is_nan() {
+        let flags = if a.is_snan() || b.is_snan() {
+            FFLAGS_NV
+        } else {
+            0
+        };
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+
+    if (a.is_inf() && b.is_inf()) || (a.is_zero() && b.is_zero()) {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: FFLAGS_NV,
+        };
+    }
+
+    if a.is_inf() {
+        return DoubleResult {
+            bits: (res_sign << D_SIGN_SHIFT) | D_INF_MAG,
+            flags: 0,
+        };
+    }
+
+    if b.is_inf() || a.is_zero() {
+        return DoubleResult {
+            bits: res_sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    if b.is_zero() {
+        return DoubleResult {
+            bits: (res_sign << D_SIGN_SHIFT) | D_INF_MAG,
+            flags: FFLAGS_DZ,
+        };
+    }
+
+    let (exp_a, mut sig_a) = a.normalized_exp_sig();
+    let (exp_b, sig_b) = b.normalized_exp_sig();
+    let mut res_exp = exp_a - exp_b + 1023;
+
+    if sig_a < sig_b {
+        sig_a <<= 1;
+        res_exp -= 1;
+    }
+
+    // 1 <= sig_a / sig_b < 2, so (sig_a << 55) / sig_b sits in [2^55, 2^56):
+    // 53 significand bits in 55..3 plus guard/round/sticky in 2..0.
+    let num = (sig_a as u128) << 55;
+    let denom = sig_b as u128;
+    let q = (num / denom) as u64;
+    let rem = num % denom;
+    let q_grs = q | u64::from(rem != 0);
+
+    let sig_grs = if res_exp < 1 {
+        let extra = (1 - res_exp) as u32;
+        res_exp = 1;
+        shift_right_jam(q_grs, extra)
+    } else {
+        q_grs
+    };
+
+    round_and_pack_d(res_sign, res_exp, sig_grs, rm)
+}
+
+pub fn fsqrt_d(a_bits: u64, rm: RoundingMode) -> DoubleResult {
+    let a = unpack_double(a_bits);
+
+    if a.is_nan() {
+        let flags = if a.is_snan() { FFLAGS_NV } else { 0 };
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+
+    if a.is_zero() {
+        return DoubleResult {
+            bits: a_bits,
+            flags: 0,
+        };
+    }
+
+    if a.sign == 1 {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: FFLAGS_NV,
+        };
+    }
+
+    if a.is_inf() {
+        return DoubleResult {
+            bits: D_INF_MAG,
+            flags: 0,
+        };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let unbiased = exp_a - 1023;
+    // Split unbiased = 2 * res_unbiased + odd (odd in {0, 1}), so the radicand
+    // lies in [1, 4) and its scaled integer root has bit 55 set (53 sig + 3 GRS).
+    let res_exp = (unbiased >> 1) + 1023;
+    let rad = (sig_a as u128) << (58 + (unbiased & 1) as u32);
+    let q = rad.isqrt();
+    let sig_grs = (q as u64) | u64::from(q * q != rad);
+
+    round_and_pack_d(0, res_exp, sig_grs, rm)
+}
+
+pub fn fmadd_d(a_bits: u64, b_bits: u64, c_bits: u64, rm: RoundingMode) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    let c = unpack_double(c_bits);
+    let prod_sign = a.sign ^ b.sign;
+
+    // RISC-V F/D spec: fused multiply-add must raise NV on 0 * Inf even when
+    // the addend is a quiet NaN.
+    let inf_zero = (a.is_inf() && b.is_zero()) || (a.is_zero() && b.is_inf());
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        let flags = if a.is_snan() || b.is_snan() || c.is_snan() || inf_zero {
+            FFLAGS_NV
+        } else {
+            0
+        };
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+
+    if inf_zero {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: FFLAGS_NV,
+        };
+    }
+
+    let prod_is_inf = a.is_inf() || b.is_inf();
+    if prod_is_inf || c.is_inf() {
+        if prod_is_inf && c.is_inf() && prod_sign != c.sign {
+            return DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            };
+        }
+        let bits = if prod_is_inf {
+            (prod_sign << D_SIGN_SHIFT) | D_INF_MAG
+        } else {
+            c_bits
+        };
+        return DoubleResult { bits, flags: 0 };
+    }
+
+    let prod_is_zero = a.is_zero() || b.is_zero();
+    if prod_is_zero && c.is_zero() {
+        let sign = if prod_sign == c.sign {
+            prod_sign
+        } else {
+            u64::from(rm == RoundingMode::Rdn)
+        };
+        return DoubleResult {
+            bits: sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+    if prod_is_zero {
+        return DoubleResult {
+            bits: c_bits,
+            flags: 0,
+        };
+    }
+    if c.is_zero() {
+        return fmul_d(a_bits, b_bits, rm);
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let (exp_b, sig_b) = b.normalized_exp_sig();
+    let (exp_c, sig_c) = c.normalized_exp_sig();
+
+    // Represent both product and addend as normalized 106-bit significands
+    // (2^105 <= sig < 2^106) with value = sig * 2^(exp - 1128).
+    let raw_prod = (sig_a as u128) * (sig_b as u128);
+    let (p_exp, p_sig) = if raw_prod >= (1u128 << 105) {
+        (exp_a + exp_b - 1022, raw_prod)
+    } else {
+        (exp_a + exp_b - 1023, raw_prod << 1)
+    };
+    let c_exp = exp_c;
+    let c_sig = (sig_c as u128) << 53;
+
+    let (mut big_exp, mut big_sig, mut big_sign) = (p_exp, p_sig, prod_sign);
+    let (mut small_exp, mut small_sig, mut small_sign) = (c_exp, c_sig, c.sign);
+    if (big_exp, big_sig) < (small_exp, small_sig) {
+        core::mem::swap(&mut big_exp, &mut small_exp);
+        core::mem::swap(&mut big_sig, &mut small_sig);
+        core::mem::swap(&mut big_sign, &mut small_sign);
+    }
+
+    let same_sign = big_sign == small_sign;
+    let diff = (big_exp - small_exp) as u32;
+    // Place big_sig's MSB at bit 233 so 128 fractional bits sit below its
+    // 106-bit significand: whenever diff < 128 no bits jam, and whenever
+    // diff >= 128 subtraction leaves msb >= 232 so sticky stays well below GRS.
+    let big_wide = U256(big_sig, 0);
+    let small_wide = U256(small_sig, 0).shr_jam(diff);
+
+    let res_wide = if same_sign {
+        big_wide.add(small_wide)
+    } else {
+        big_wide.sub(small_wide)
+    };
+
+    if res_wide.is_zero() {
+        let sign = u64::from(rm == RoundingMode::Rdn);
+        return DoubleResult {
+            bits: sign << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    let msb = 255 - res_wide.leading_zeros() as i32;
+    let mut res_exp = big_exp + (msb - 233);
+    let mut shift = msb - 55;
+    if res_exp < 1 {
+        shift += 1 - res_exp;
+        res_exp = 1;
+    }
+
+    let sig_grs = if shift >= 0 {
+        res_wide.shr_jam(shift as u32).1 as u64
+    } else {
+        res_wide.shl((-shift) as u32).1 as u64
+    };
+
+    round_and_pack_d(big_sign, res_exp, sig_grs, rm)
+}
+
+pub fn fmsub_d(a_bits: u64, b_bits: u64, c_bits: u64, rm: RoundingMode) -> DoubleResult {
+    fmadd_d(a_bits, b_bits, c_bits ^ (1u64 << D_SIGN_SHIFT), rm)
+}
+
+pub fn fnmsub_d(a_bits: u64, b_bits: u64, c_bits: u64, rm: RoundingMode) -> DoubleResult {
+    fmadd_d(a_bits ^ (1u64 << D_SIGN_SHIFT), b_bits, c_bits, rm)
+}
+
+pub fn fnmadd_d(a_bits: u64, b_bits: u64, c_bits: u64, rm: RoundingMode) -> DoubleResult {
+    fmadd_d(
+        a_bits ^ (1u64 << D_SIGN_SHIFT),
+        b_bits,
+        c_bits ^ (1u64 << D_SIGN_SHIFT),
+        rm,
+    )
+}
+
+pub const fn fsgnj_d(a_bits: u64, b_bits: u64) -> u64 {
+    (a_bits & !(1u64 << D_SIGN_SHIFT)) | (b_bits & (1u64 << D_SIGN_SHIFT))
+}
+
+pub const fn fsgnjn_d(a_bits: u64, b_bits: u64) -> u64 {
+    (a_bits & !(1u64 << D_SIGN_SHIFT)) | ((b_bits ^ (1u64 << D_SIGN_SHIFT)) & (1u64 << D_SIGN_SHIFT))
+}
+
+pub const fn fsgnjx_d(a_bits: u64, b_bits: u64) -> u64 {
+    a_bits ^ (b_bits & (1u64 << D_SIGN_SHIFT))
+}
+
+pub fn fmin_d(a_bits: u64, b_bits: u64) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    let flags = if a.is_snan() || b.is_snan() {
+        FFLAGS_NV
+    } else {
+        0
+    };
+    if a.is_nan() && b.is_nan() {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+    if a.is_nan() {
+        return DoubleResult {
+            bits: b_bits,
+            flags,
+        };
+    }
+    if b.is_nan() {
+        return DoubleResult {
+            bits: a_bits,
+            flags,
+        };
+    }
+    let bits = if total_order_key_d(a_bits) <= total_order_key_d(b_bits) {
+        a_bits
+    } else {
+        b_bits
+    };
+    DoubleResult { bits, flags }
+}
+
+pub fn fmax_d(a_bits: u64, b_bits: u64) -> DoubleResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    let flags = if a.is_snan() || b.is_snan() {
+        FFLAGS_NV
+    } else {
+        0
+    };
+    if a.is_nan() && b.is_nan() {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags,
+        };
+    }
+    if a.is_nan() {
+        return DoubleResult {
+            bits: b_bits,
+            flags,
+        };
+    }
+    if b.is_nan() {
+        return DoubleResult {
+            bits: a_bits,
+            flags,
+        };
+    }
+    let bits = if total_order_key_d(a_bits) >= total_order_key_d(b_bits) {
+        a_bits
+    } else {
+        b_bits
+    };
+    DoubleResult { bits, flags }
+}
+
+pub fn feq_d(a_bits: u64, b_bits: u64) -> IntResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    if a.is_nan() || b.is_nan() {
+        let flags = if a.is_snan() || b.is_snan() {
+            FFLAGS_NV
+        } else {
+            0
+        };
+        return IntResult { value: 0, flags };
+    }
+    let eq = (a.is_zero() && b.is_zero()) || a_bits == b_bits;
+    IntResult {
+        value: u64::from(eq),
+        flags: 0,
+    }
+}
+
+pub fn flt_d(a_bits: u64, b_bits: u64) -> IntResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return IntResult {
+            value: 0,
+            flags: FFLAGS_NV,
+        };
+    }
+    if a.is_zero() && b.is_zero() {
+        return IntResult { value: 0, flags: 0 };
+    }
+    IntResult {
+        value: u64::from(total_order_key_d(a_bits) < total_order_key_d(b_bits)),
+        flags: 0,
+    }
+}
+
+pub fn fle_d(a_bits: u64, b_bits: u64) -> IntResult {
+    let a = unpack_double(a_bits);
+    let b = unpack_double(b_bits);
+    if a.is_nan() || b.is_nan() {
+        return IntResult {
+            value: 0,
+            flags: FFLAGS_NV,
+        };
+    }
+    if a.is_zero() && b.is_zero() {
+        return IntResult { value: 1, flags: 0 };
+    }
+    IntResult {
+        value: u64::from(total_order_key_d(a_bits) <= total_order_key_d(b_bits)),
+        flags: 0,
+    }
+}
+
+pub fn fclass_d(a_bits: u64) -> u64 {
+    let a = unpack_double(a_bits);
+    if a.is_nan() {
+        if a.is_snan() { 1 << 8 } else { 1 << 9 }
+    } else if a.is_inf() {
+        if a.sign == 1 { 1 << 0 } else { 1 << 7 }
+    } else if a.is_zero() {
+        if a.sign == 1 { 1 << 3 } else { 1 << 4 }
+    } else if a.exponent == 0 {
+        if a.sign == 1 { 1 << 2 } else { 1 << 5 }
+    } else if a.sign == 1 {
+        1 << 1
+    } else {
+        1 << 6
+    }
+}
+
+pub fn fcvt_d_s(a_bits: u32) -> DoubleResult {
+    let a = unpack_float(a_bits);
+    if a.is_nan() {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return DoubleResult {
+            bits: ((a.sign as u64) << D_SIGN_SHIFT) | D_INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return DoubleResult {
+            bits: (a.sign as u64) << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    // Every finite non-zero single (including subnormals) is an exact normal double.
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let d_exp = exp_a + (1023 - 127);
+    let d_frac = (sig_a & (FRACTION_MASK as u64)) << (D_EXPONENT_SHIFT - EXPONENT_SHIFT);
+    DoubleResult {
+        bits: Double {
+            sign: a.sign as u64,
+            exponent: d_exp,
+            fraction: d_frac,
+        }
+        .pack(),
+        flags: 0,
+    }
+}
+
+pub fn fcvt_s_d(a_bits: u64, rm: RoundingMode) -> FloatResult {
+    let a = unpack_double(a_bits);
+    if a.is_nan() {
+        return FloatResult {
+            bits: CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return FloatResult {
+            bits: ((a.sign as u32) << SIGN_SHIFT) | INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return FloatResult {
+            bits: (a.sign as u32) << SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let mut res_exp = exp_a - (1023 - 127);
+    // Align bit 52 of sig_a to bit 26 (24-bit single significand + 3 GRS bits).
+    let sig_grs = if res_exp < 1 {
+        let extra = (1 - res_exp) as u32;
+        res_exp = 1;
+        shift_right_jam(sig_a, 26 + extra)
+    } else {
+        shift_right_jam(sig_a, 26)
+    };
+    round_and_pack(a.sign as u32, res_exp, sig_grs, rm)
+}
+
+fn fcvt_int_d(a_bits: u64, rm: RoundingMode, signed: bool, bits: u32) -> IntResult {
+    let (min_val, max_val, min_out, max_out) = match (signed, bits) {
+        (true, 32) => (
+            i32::MIN as i128,
+            i32::MAX as i128,
+            sext32(i32::MIN as u32 as u64),
+            i32::MAX as u64,
+        ),
+        (false, 32) => (0i128, u32::MAX as i128, 0u64, sext32(u32::MAX as u64)),
+        (true, 64) => (
+            i64::MIN as i128,
+            i64::MAX as i128,
+            i64::MIN as u64,
+            i64::MAX as u64,
+        ),
+        (false, 64) => (0i128, u64::MAX as i128, 0u64, u64::MAX),
+        _ => unreachable!(),
+    };
+
+    let a = unpack_double(a_bits);
+    if a.is_nan() {
+        return IntResult {
+            value: max_out,
+            flags: FFLAGS_NV,
+        };
+    }
+    if a.is_inf() {
+        return IntResult {
+            value: if a.sign == 1 { min_out } else { max_out },
+            flags: FFLAGS_NV,
+        };
+    }
+    if a.is_zero() {
+        return IntResult { value: 0, flags: 0 };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    if exp_a - 1023 >= 64 {
+        return IntResult {
+            value: if a.sign == 1 { min_out } else { max_out },
+            flags: FFLAGS_NV,
+        };
+    }
+
+    let shift = exp_a - 1075;
+    let (mag, inexact) = if shift >= 0 {
+        ((sig_a as u128) << (shift as u32), false)
+    } else {
+        let rshift = (-shift) as u32;
+        let (int_part, guard, sticky) = if rshift > 53 {
+            (0u64, false, true)
+        } else if rshift == 1 {
+            (sig_a >> 1, (sig_a & 1) != 0, false)
+        } else {
+            let guard = ((sig_a >> (rshift - 1)) & 1) != 0;
+            let sticky = (sig_a & ((1u64 << (rshift - 1)) - 1)) != 0;
+            (sig_a >> rshift, guard, sticky)
+        };
+        let inexact = guard || sticky;
+        let round_up = match rm {
+            RoundingMode::Rne => guard && (sticky || (int_part & 1) != 0),
+            RoundingMode::Rtz => false,
+            RoundingMode::Rdn => a.sign == 1 && inexact,
+            RoundingMode::Rup => a.sign == 0 && inexact,
+            RoundingMode::Rmm => guard,
+        };
+        ((int_part as u128) + u128::from(round_up), inexact)
+    };
+
+    let rounded = if a.sign == 1 {
+        -(mag as i128)
+    } else {
+        mag as i128
+    };
+    if rounded < min_val {
+        return IntResult {
+            value: min_out,
+            flags: FFLAGS_NV,
+        };
+    }
+    if rounded > max_val {
+        return IntResult {
+            value: max_out,
+            flags: FFLAGS_NV,
+        };
+    }
+
+    let raw = rounded as u64;
+    let value = if bits == 32 { sext32(raw) } else { raw };
+    IntResult {
+        value,
+        flags: if inexact { FFLAGS_NX } else { 0 },
+    }
+}
+
+pub fn fcvt_w_d(a_bits: u64, rm: RoundingMode) -> IntResult {
+    fcvt_int_d(a_bits, rm, true, 32)
+}
+
+pub fn fcvt_wu_d(a_bits: u64, rm: RoundingMode) -> IntResult {
+    fcvt_int_d(a_bits, rm, false, 32)
+}
+
+pub fn fcvt_l_d(a_bits: u64, rm: RoundingMode) -> IntResult {
+    fcvt_int_d(a_bits, rm, true, 64)
+}
+
+pub fn fcvt_lu_d(a_bits: u64, rm: RoundingMode) -> IntResult {
+    fcvt_int_d(a_bits, rm, false, 64)
+}
+
+fn fcvt_d_u64_signed(sign: u64, mag: u64, rm: RoundingMode) -> DoubleResult {
+    if mag == 0 {
+        return DoubleResult { bits: 0, flags: 0 };
+    }
+    let msb = 63 - mag.leading_zeros();
+    let exp = 1023 + msb as i32;
+    let sig_grs = if msb <= 55 {
+        mag << (55 - msb)
+    } else {
+        shift_right_jam(mag, msb - 55)
+    };
+    round_and_pack_d(sign, exp, sig_grs, rm)
+}
+
+pub fn fcvt_d_w(val: u64, rm: RoundingMode) -> DoubleResult {
+    let v = val as i32;
+    fcvt_d_u64_signed(u64::from(v < 0), v.unsigned_abs() as u64, rm)
+}
+
+pub fn fcvt_d_wu(val: u64, rm: RoundingMode) -> DoubleResult {
+    fcvt_d_u64_signed(0, (val as u32) as u64, rm)
+}
+
+pub fn fcvt_d_l(val: u64, rm: RoundingMode) -> DoubleResult {
+    let v = val as i64;
+    fcvt_d_u64_signed(u64::from(v < 0), v.unsigned_abs(), rm)
+}
+
+pub fn fcvt_d_lu(val: u64, rm: RoundingMode) -> DoubleResult {
+    fcvt_d_u64_signed(0, val, rm)
 }
 
 #[cfg(test)]
@@ -2123,6 +3168,222 @@ mod tests {
             fcvt_s_l(0, RoundingMode::Rdn),
             FloatResult {
                 bits: POS_ZERO,
+                flags: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn nan_boxing_and_unboxing_f32() {
+        assert_eq!(nan_box_f32(0x3f80_0000), 0xffff_ffff_3f80_0000);
+        assert_eq!(unbox_f32(0xffff_ffff_3f80_0000), 0x3f80_0000);
+        assert_eq!(unbox_f32(0x0000_0000_3f80_0000), CANONICAL_NAN);
+        assert_eq!(unbox_f32(0xffff_fffe_3f80_0000), CANONICAL_NAN);
+        assert_eq!(unbox_f32(0x7ff8_0000_0000_0000), CANONICAL_NAN);
+    }
+
+    #[test]
+    fn double_ops_match_hardware_f64_rne_across_edge_corpus() {
+        const D_POS_ZERO: u64 = 0x0000_0000_0000_0000;
+        const D_NEG_ZERO: u64 = 0x8000_0000_0000_0000;
+        const D_MIN_SUB: u64 = 0x0000_0000_0000_0001;
+        const D_MAX_SUB: u64 = 0x000f_ffff_ffff_ffff;
+        const D_MIN_NORM: u64 = 0x0010_0000_0000_0000;
+        const D_POS_INF: u64 = 0x7ff0_0000_0000_0000;
+        const D_NEG_INF: u64 = 0xfff0_0000_0000_0000;
+
+        let corpus: &[u64] = &[
+            D_POS_ZERO,
+            D_NEG_ZERO,
+            D_MIN_SUB,
+            D_MIN_SUB | D_NEG_ZERO,
+            D_MAX_SUB,
+            D_MAX_SUB | D_NEG_ZERO,
+            D_MIN_NORM,
+            D_MIN_NORM | D_NEG_ZERO,
+            0x0010_0000_0000_0001,
+            0x3ca0_0000_0000_0000, // 2^-53
+            0x3c90_0000_0000_0000, // 2^-54
+            0x3fef_ffff_ffff_ffff, // 1 - 2^-53
+            0x3ff0_0000_0000_0000, // 1.0
+            0x3ff0_0000_0000_0001, // 1 + 2^-52
+            0x4000_0000_0000_0000, // 2.0
+            0xbff0_0000_0000_0000, // -1.0
+            D_MAX_FINITE_MAG,
+            D_MAX_FINITE_MAG | D_NEG_ZERO,
+            D_POS_INF,
+            D_NEG_INF,
+            D_CANONICAL_NAN,
+            0x7ff0_0000_0000_0001, // sNaN
+            0xfff8_0000_0000_0042, // negative qNaN with payload
+        ];
+
+        for &a in corpus {
+            let got_sqrt = fsqrt_d(a, RoundingMode::Rne);
+            let exp_sqrt = f64::from_bits(a).sqrt();
+            if exp_sqrt.is_nan() {
+                assert_eq!(got_sqrt.bits, D_CANONICAL_NAN, "sqrt a={a:#018x}");
+            } else {
+                assert_eq!(got_sqrt.bits, exp_sqrt.to_bits(), "sqrt a={a:#018x}");
+            }
+
+            let got_sd = fcvt_s_d(a, RoundingMode::Rne);
+            let exp_sd = f64::from_bits(a) as f32;
+            if exp_sd.is_nan() {
+                assert_eq!(got_sd.bits, CANONICAL_NAN, "fcvt.s.d a={a:#018x}");
+            } else {
+                assert_eq!(got_sd.bits, exp_sd.to_bits(), "fcvt.s.d a={a:#018x}");
+            }
+
+            for &b in corpus {
+                for (name, got, expected) in [
+                    ("add", fadd_d(a, b, RoundingMode::Rne), f64::from_bits(a) + f64::from_bits(b)),
+                    ("sub", fsub_d(a, b, RoundingMode::Rne), f64::from_bits(a) - f64::from_bits(b)),
+                    ("mul", fmul_d(a, b, RoundingMode::Rne), f64::from_bits(a) * f64::from_bits(b)),
+                    ("div", fdiv_d(a, b, RoundingMode::Rne), f64::from_bits(a) / f64::from_bits(b)),
+                ] {
+                    if expected.is_nan() {
+                        assert_eq!(got.bits, D_CANONICAL_NAN, "{name} a={a:#018x} b={b:#018x}");
+                    } else {
+                        assert_eq!(
+                            got.bits,
+                            expected.to_bits(),
+                            "{name} a={a:#018x} b={b:#018x} got={:#018x} expected={:#018x}",
+                            got.bits,
+                            expected.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn double_fma_tininess_and_conversions() {
+        const D_MIN_NORM: u64 = 0x0010_0000_0000_0000;
+        const D_MAX_SUB: u64 = 0x000f_ffff_ffff_ffff;
+
+        // Tininess after rounding for binary64:
+        // (1 - 2^-53) * 2^-1022 rounds to D_MIN_NORM under RNE but is still tiny -> UF | NX.
+        assert_eq!(
+            fmul_d(0x3fef_ffff_ffff_ffff, D_MIN_NORM, RoundingMode::Rne),
+            DoubleResult {
+                bits: D_MIN_NORM,
+                flags: FFLAGS_UF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fmul_d(0x3fef_ffff_ffff_ffff, D_MIN_NORM, RoundingMode::Rtz),
+            DoubleResult {
+                bits: D_MAX_SUB,
+                flags: FFLAGS_UF | FFLAGS_NX,
+            }
+        );
+        // (1 + 2^-52) * (1 - 2^-52) * 2^-1022 rounds to 2^-1022 even with unbounded exponent -> NX only.
+        assert_eq!(
+            fmul_d(0x0010_0000_0000_0001, 0x3fef_ffff_ffff_fffe, RoundingMode::Rne),
+            DoubleResult {
+                bits: D_MIN_NORM,
+                flags: FFLAGS_NX,
+            }
+        );
+
+        // FMA exact cancellation of a 106-bit product with a distant addend:
+        // (1 + 2^-52) * (1 + 2^-52) - (1 + 2^-51) = 2^-104 (would vanish if rounded between mul & add).
+        let one_plus_ulp = 0x3ff0_0000_0000_0001u64;
+        let neg_one_plus_2ulp = 0xbff0_0000_0000_0002u64;
+        assert_eq!(
+            fmadd_d(one_plus_ulp, one_plus_ulp, neg_one_plus_2ulp, RoundingMode::Rne),
+            DoubleResult {
+                bits: (1023 - 104) << D_EXPONENT_SHIFT,
+                flags: 0,
+            }
+        );
+        // FMA 0 * Inf + qNaN must raise NV.
+        assert_eq!(
+            fmadd_d(0, D_INF_MAG, D_CANONICAL_NAN, RoundingMode::Rne),
+            DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            }
+        );
+
+        // fcvt.d.s widens subnormal single to exact normal double and preserves -0.0.
+        assert_eq!(
+            fcvt_d_s(MIN_SUBNORMAL),
+            DoubleResult {
+                bits: (1023 - 149) << D_EXPONENT_SHIFT,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fcvt_d_s(NEG_ZERO),
+            DoubleResult {
+                bits: 1u64 << D_SIGN_SHIFT,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            fcvt_d_s(0x7f80_0001), // sNaN
+            DoubleResult {
+                bits: D_CANONICAL_NAN,
+                flags: FFLAGS_NV,
+            }
+        );
+
+        // fcvt.s.d tininess after rounding:
+        // (1 - 2^-24) * 2^-126 = 2^-127 * (2 - 2^-23) -> MIN_NORMAL with UF | NX;
+        // (1 - 2^-25) * 2^-126 = 2^-127 * (2 - 2^-24) -> MIN_NORMAL with NX only.
+        let tiny_uf = f64::from_bits(((1023 - 127) << D_EXPONENT_SHIFT) | ((1u64 << 52) - (1u64 << 29)));
+        let tiny_no_uf = f64::from_bits(((1023 - 127) << D_EXPONENT_SHIFT) | ((1u64 << 52) - (1u64 << 28)));
+        assert_eq!(
+            fcvt_s_d(tiny_uf.to_bits(), RoundingMode::Rne),
+            FloatResult {
+                bits: MIN_NORMAL,
+                flags: FFLAGS_UF | FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_s_d(tiny_no_uf.to_bits(), RoundingMode::Rne),
+            FloatResult {
+                bits: MIN_NORMAL,
+                flags: FFLAGS_NX,
+            }
+        );
+
+        // fcvt.{w,wu,l,lu}.d and fcvt.d.{w,wu,l,lu}
+        assert_eq!(
+            fcvt_d_lu(u64::MAX, RoundingMode::Rne),
+            DoubleResult {
+                bits: (1023 + 64) << D_EXPONENT_SHIFT,
+                flags: FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_d_lu(u64::MAX, RoundingMode::Rtz),
+            DoubleResult {
+                bits: ((1023 + 63) << D_EXPONENT_SHIFT) | D_FRACTION_MASK,
+                flags: FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_wu_d((-0.5f64).to_bits(), RoundingMode::Rne),
+            IntResult {
+                value: 0,
+                flags: FFLAGS_NX,
+            }
+        );
+        assert_eq!(
+            fcvt_wu_d((-0.5f64).to_bits(), RoundingMode::Rmm),
+            IntResult {
+                value: 0,
+                flags: FFLAGS_NV,
+            }
+        );
+        assert_eq!(
+            fcvt_l_d((-9223372036854775808.0f64).to_bits(), RoundingMode::Rne),
+            IntResult {
+                value: i64::MIN as u64,
                 flags: 0,
             }
         );
