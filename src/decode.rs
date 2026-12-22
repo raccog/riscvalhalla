@@ -14,6 +14,11 @@ pub const OPCODE_AMO: u32 = 0b010_1111;
 pub const OPCODE_OP: u32 = 0b011_0011;
 pub const OPCODE_LUI: u32 = 0b011_0111;
 pub const OPCODE_OP_32: u32 = 0b011_1011;
+pub const OPCODE_MADD: u32 = 0b100_0011;
+pub const OPCODE_MSUB: u32 = 0b100_0111;
+pub const OPCODE_NMSUB: u32 = 0b100_1011;
+pub const OPCODE_NMADD: u32 = 0b100_1111;
+pub const OPCODE_OP_FP: u32 = 0b101_0011;
 pub const OPCODE_BRANCH: u32 = 0b110_0011;
 pub const OPCODE_JALR: u32 = 0b110_0111;
 pub const OPCODE_JAL: u32 = 0b110_1111;
@@ -124,6 +129,27 @@ pub const FUNCT3_BINV: u32 = 0b001;
 pub const FUNCT3_CZERO_EQZ: u32 = 0b101;
 pub const FUNCT3_CZERO_NEZ: u32 = 0b111;
 
+pub const FUNCT3_FLW: u32 = 0b010;
+pub const FUNCT3_FSW: u32 = 0b010;
+pub const FUNCT3_FSGNJ: u32 = 0b000;
+pub const FUNCT3_FSGNJN: u32 = 0b001;
+pub const FUNCT3_FSGNJX: u32 = 0b010;
+pub const FUNCT3_FMIN: u32 = 0b000;
+pub const FUNCT3_FMAX: u32 = 0b001;
+pub const FUNCT3_FLE: u32 = 0b000;
+pub const FUNCT3_FLT: u32 = 0b001;
+pub const FUNCT3_FEQ: u32 = 0b010;
+pub const FUNCT3_FMVXW: u32 = 0b000;
+pub const FUNCT3_FCLASS: u32 = 0b001;
+pub const FUNCT3_FMVWX: u32 = 0b000;
+
+pub const FMT_S: u32 = 0b00;
+
+pub const RS2_FCVT_W: usize = 0b00000;
+pub const RS2_FCVT_WU: usize = 0b00001;
+pub const RS2_FCVT_L: usize = 0b00010;
+pub const RS2_FCVT_LU: usize = 0b00011;
+
 pub const FUNCT3C_ADDI4SPN: u32 = 0b000;
 pub const FUNCT3C_LW: u32 = 0b010;
 pub const FUNCT3C_SW: u32 = 0b110;
@@ -210,6 +236,26 @@ pub const FUNCT7_ZICOND: u32 = 0b000_0111;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 pub const FUNCT7_SINVAL_VMA: u32 = 0b000_1011;
+
+pub const FUNCT7_FADDS: u32 = 0b000_0000;
+pub const FUNCT7_FSUBS: u32 = 0b000_0100;
+pub const FUNCT7_FMULS: u32 = 0b000_1000;
+pub const FUNCT7_FDIVS: u32 = 0b000_1100;
+pub const FUNCT7_FSGNJS: u32 = 0b001_0000;
+pub const FUNCT7_FMINMAXS: u32 = 0b001_0100;
+pub const FUNCT7_FSQRTS: u32 = 0b010_1100;
+pub const FUNCT7_FCMPS: u32 = 0b101_0000;
+pub const FUNCT7_FCVT_INT_S: u32 = 0b110_0000;
+pub const FUNCT7_FCVT_S_INT: u32 = 0b110_1000;
+pub const FUNCT7_FMVXW_FCLASS: u32 = 0b111_0000;
+pub const FUNCT7_FMVWX: u32 = 0b111_1000;
+
+pub const RM_RNE: u32 = 0b000;
+pub const RM_RTZ: u32 = 0b001;
+pub const RM_RDN: u32 = 0b010;
+pub const RM_RUP: u32 = 0b011;
+pub const RM_RMM: u32 = 0b100;
+pub const RM_DYN: u32 = 0b111;
 
 pub const FUNCT12_ECALL: u32 = 0x000;
 pub const FUNCT12_EBREAK: u32 = 0x001;
@@ -494,8 +540,23 @@ impl Instr {
     }
 
     #[inline]
+    pub const fn rs3(self) -> usize {
+        ((self.0 >> 27) & 0x1f) as usize
+    }
+
+    #[inline]
+    pub const fn fmt(self) -> u32 {
+        (self.0 >> 25) & 0b11
+    }
+
+    #[inline]
     pub const fn funct3(self) -> u32 {
         (self.0 >> 12) & 0x7
+    }
+
+    #[inline]
+    pub const fn rm(self) -> u32 {
+        self.funct3()
     }
 
     #[inline]

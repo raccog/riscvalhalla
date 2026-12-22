@@ -5,6 +5,7 @@ pub mod hart;
 pub mod memory;
 pub mod regs;
 pub mod trap;
+pub mod float;
 
 pub use elf::Elf;
 pub use hart::Hart;

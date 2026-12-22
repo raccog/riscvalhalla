@@ -23,6 +23,21 @@ impl Privilege {
     }
 }
 
+// Unprivileged floating-point CSRs
+pub const FFLAGS: u16 = 0x001;
+pub const FRM: u16 = 0x002;
+pub const FCSR: u16 = 0x003;
+
+pub const FFLAGS_NX: u64 = 1 << 0;
+pub const FFLAGS_UF: u64 = 1 << 1;
+pub const FFLAGS_OF: u64 = 1 << 2;
+pub const FFLAGS_DZ: u64 = 1 << 3;
+pub const FFLAGS_NV: u64 = 1 << 4;
+pub const FFLAGS_MASK: u64 = 0x1f;
+pub const FRM_SHIFT: u32 = 5;
+pub const FRM_MASK: u64 = 0x7;
+pub const FCSR_MASK: u64 = (FRM_MASK << FRM_SHIFT) | FFLAGS_MASK;
+
 // Machine information registers
 pub const MVENDORID: u16 = 0xf11;
 pub const MARCHID: u16 = 0xf12;
@@ -119,6 +134,12 @@ pub const MSTATUS_SPP_SHIFT: u32 = 8;
 pub const MSTATUS_SPP: u64 = 1 << MSTATUS_SPP_SHIFT;
 pub const MSTATUS_MPP_SHIFT: u32 = 11;
 pub const MSTATUS_MPP_MASK: u64 = 0b11 << MSTATUS_MPP_SHIFT;
+pub const MSTATUS_FS_SHIFT: u32 = 13;
+pub const MSTATUS_FS_MASK: u64 = 0b11 << MSTATUS_FS_SHIFT;
+pub const MSTATUS_FS_OFF: u64 = 0b00 << MSTATUS_FS_SHIFT;
+pub const MSTATUS_FS_INITIAL: u64 = 0b01 << MSTATUS_FS_SHIFT;
+pub const MSTATUS_FS_CLEAN: u64 = 0b10 << MSTATUS_FS_SHIFT;
+pub const MSTATUS_FS_DIRTY: u64 = 0b11 << MSTATUS_FS_SHIFT;
 pub const MSTATUS_MPRV_SHIFT: u32 = 17;
 pub const MSTATUS_MPRV: u64 = 1 << MSTATUS_MPRV_SHIFT;
 pub const MSTATUS_SUM_SHIFT: u32 = 18;
@@ -135,12 +156,14 @@ pub const MSTATUS_UXL_SHIFT: u32 = 32;
 pub const MSTATUS_UXL_MASK: u64 = 0b11 << MSTATUS_UXL_SHIFT;
 pub const MSTATUS_SXL_SHIFT: u32 = 34;
 pub const MSTATUS_SXL_MASK: u64 = 0b11 << MSTATUS_SXL_SHIFT;
+pub const MSTATUS_SD_SHIFT: u32 = 63;
+pub const MSTATUS_SD: u64 = 1 << MSTATUS_SD_SHIFT;
 
 // S-mode and U-mode are 64-bit only, so SXL and UXL are read-only 2.
 pub const MSTATUS_RESET: u64 = (2 << MSTATUS_SXL_SHIFT) | (2 << MSTATUS_UXL_SHIFT);
 pub const SSTATUS_WRITE_MASK: u64 =
-    MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
-pub const SSTATUS_READ_MASK: u64 = SSTATUS_WRITE_MASK | MSTATUS_UXL_MASK;
+    MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS_MASK | MSTATUS_SUM | MSTATUS_MXR;
+pub const SSTATUS_READ_MASK: u64 = SSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SD;
 pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
     | MSTATUS_MIE
     | MSTATUS_MPIE
@@ -149,7 +172,8 @@ pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
     | MSTATUS_TVM
     | MSTATUS_TW
     | MSTATUS_TSR;
-pub const MSTATUS_READ_MASK: u64 = MSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SXL_MASK;
+pub const MSTATUS_READ_MASK: u64 =
+    MSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SXL_MASK | MSTATUS_SD;
 
 // Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64im/sail.json.
 pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
@@ -164,12 +188,13 @@ pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
 pub const MISA_B: u64 = 1 << 1;
 pub const MISA_C: u64 = 1 << 2;
+pub const MISA_F: u64 = 1 << 5;
 pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
 pub const MISA_VAL: u64 =
-    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_I | MISA_M | MISA_S | MISA_U;
+    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
 
 // satp.MODE is WARL and must reject unsupported modes whole rather than
 // coercing them, because software probes for Sv39 by writing it and reading back.
@@ -268,6 +293,15 @@ impl Csrs {
             table: BTreeMap::new(),
         };
 
+        // Unprivileged floating-point CSRs (fflags and frm are sub-fields of fcsr)
+        csrs.implement(CsrEntry::new(FFLAGS, 0, FFLAGS_MASK, FFLAGS_MASK).alias(FCSR));
+        csrs.implement(
+            CsrEntry::new(FRM, 0, FRM_MASK, FRM_MASK)
+                .alias(FCSR)
+                .shift(FRM_SHIFT),
+        );
+        csrs.implement(CsrEntry::new(FCSR, 0, FCSR_MASK, FCSR_MASK));
+
         // Unprivileged read-only counters (Zicntr + Zihpm)
         csrs.implement(CsrEntry::new(CYCLE, 0, 0, u64::MAX).alias(MCYCLE));
         csrs.implement(CsrEntry::new(TIME, 0, 0, u64::MAX));
@@ -353,6 +387,18 @@ impl Csrs {
         }
     }
 
+    pub fn fp_enabled(&self) -> bool {
+        (self.regs[MSTATUS as usize] & MSTATUS_FS_MASK) != MSTATUS_FS_OFF
+    }
+
+    pub fn mark_fp_dirty(&mut self) {
+        self.regs[MSTATUS as usize] |= MSTATUS_FS_DIRTY;
+    }
+
+    fn is_fp_csr(addr: u16) -> bool {
+        matches!(addr, FFLAGS | FRM | FCSR)
+    }
+
     fn check_access(&self, addr: u16, is_write: bool) -> Result<CsrEntry, Trap> {
         let required_priv = ((addr >> 8) & 0b11) as u8;
         if (self.privilege as u8) < required_priv {
@@ -360,6 +406,11 @@ impl Csrs {
         }
         // CSRs with bits 11:10 == 0b11 are architecturally read-only.
         if is_write && ((addr >> 10) & 0b11) == 0b11 {
+            return Err(Trap::exception(Exception::IllegalInstr, 0));
+        }
+        // Accessing fflags/frm/fcsr traps with illegal instruction in all privilege
+        // modes whenever mstatus.FS is Off.
+        if Self::is_fp_csr(addr) && !self.fp_enabled() {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
         // Unprivileged counters (0xc00..=0xc1f) are visible below M only when
@@ -395,7 +446,15 @@ impl Csrs {
             Some(s) => self.regs[backing] >> s,
             None => self.regs[backing],
         };
-        Ok(shifted & entry.read_mask)
+        let mut value = shifted & entry.read_mask;
+        // SD is a read-only summary bit reflecting whether any extension context
+        // (currently only FS) is Dirty.
+        if backing == MSTATUS as usize
+            && (self.regs[MSTATUS as usize] & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY
+        {
+            value |= MSTATUS_SD & entry.read_mask;
+        }
+        Ok(value)
     }
 
     pub fn write(&mut self, addr: u16, mut value: u64) -> Result<(), Trap> {
@@ -410,6 +469,9 @@ impl Csrs {
         let shift = entry.shift.unwrap_or(0);
         let mask = entry.write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
+        if Self::is_fp_csr(addr) {
+            self.mark_fp_dirty();
+        }
         if addr == MINSTRET {
             self.instret_written = true;
         }
@@ -454,6 +516,7 @@ mod tests {
         assert_ne!(misa & MISA_A, 0);
         assert_ne!(misa & MISA_B, 0);
         assert_ne!(misa & MISA_C, 0);
+        assert_ne!(misa & MISA_F, 0);
         assert_ne!(misa & MISA_S, 0);
         assert_ne!(misa & MISA_U, 0);
         csrs.write(MISA, 0).unwrap();
@@ -485,12 +548,13 @@ mod tests {
         // SXL and UXL remain read-only 2.
         assert_eq!(mstatus & (MSTATUS_SXL_MASK | MSTATUS_UXL_MASK), MSTATUS_RESET);
 
-        // Writing through sstatus cannot modify M-only bits (e.g. MIE, MPP, MPRV).
+        // Writing through sstatus cannot modify M-only bits (e.g. MIE, MPP, MPRV),
+        // and setting FS=Dirty sets the read-only SD summary bit.
         csrs.privilege = Privilege::Supervisor;
         csrs.write(SSTATUS, u64::MAX).unwrap();
         assert_eq!(
             csrs.read(SSTATUS).unwrap(),
-            SSTATUS_WRITE_MASK | (2 << MSTATUS_UXL_SHIFT)
+            SSTATUS_WRITE_MASK | (2 << MSTATUS_UXL_SHIFT) | MSTATUS_SD
         );
         csrs.privilege = Privilege::Machine;
         assert_eq!(csrs.read(MSTATUS).unwrap() & MSTATUS_MIE, 0);
@@ -719,16 +783,96 @@ mod tests {
     }
 
     #[test]
-    fn shifted_alias_reads_and_writes_in_place() {
+    fn fp_csrs_alias_fcsr_and_respect_fs_and_sd() {
         let mut csrs = Csrs::new();
-        // Model frm (bits 7:5) aliasing fcsr (0x003) to verify shift-then-mask
-        // on reads and shifted write_mask on writes.
-        csrs.implement(CsrEntry::new(0x003, 0, 0xff, 0xff));
-        csrs.implement(CsrEntry::new(0x002, 0, 0x7, 0x7).alias(0x003).shift(5));
 
-        csrs.write(0x003, 0x15).unwrap();
-        csrs.write(0x002, 0x5).unwrap();
-        assert_eq!(csrs.read(0x002).unwrap(), 0x5);
-        assert_eq!(csrs.read(0x003).unwrap(), (0x5 << 5) | 0x15);
+        // FS resets to Off; every FP CSR access traps in M, S, and U modes.
+        assert_eq!(csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD), 0);
+        for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+            csrs.privilege = priv_mode;
+            for addr in [FFLAGS, FRM, FCSR] {
+                assert_eq!(
+                    csrs.read(addr),
+                    Err(Trap::exception(Exception::IllegalInstr, 0))
+                );
+                assert_eq!(
+                    csrs.write(addr, 0),
+                    Err(Trap::exception(Exception::IllegalInstr, 0))
+                );
+            }
+        }
+
+        // SD is read-only: writing SD=1 with non-Dirty FS still reads SD=0, while
+        // FS=Dirty sets SD=1 in both mstatus and sstatus.
+        csrs.privilege = Privilege::Machine;
+        for (fs, expect_sd) in [
+            (MSTATUS_FS_OFF, false),
+            (MSTATUS_FS_INITIAL, false),
+            (MSTATUS_FS_CLEAN, false),
+            (MSTATUS_FS_DIRTY, true),
+        ] {
+            csrs.write(MSTATUS, MSTATUS_SD | fs).unwrap();
+            let expected = fs | if expect_sd { MSTATUS_SD } else { 0 };
+            assert_eq!(
+                csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                expected
+            );
+            assert_eq!(
+                csrs.read(SSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                expected
+            );
+        }
+
+        // Enable FP via sstatus with FS=Initial; reads must not dirty FS.
+        csrs.privilege = Privilege::Supervisor;
+        csrs.write(SSTATUS, MSTATUS_FS_INITIAL).unwrap();
+        assert_eq!(csrs.read(FCSR).unwrap(), 0);
+        assert_eq!(csrs.read(FFLAGS).unwrap(), 0);
+        assert_eq!(csrs.read(FRM).unwrap(), 0);
+        assert_eq!(
+            csrs.read(SSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_INITIAL
+        );
+
+        // Writes through fflags, frm, and fcsr mask reserved upper bits, preserve
+        // sibling fields, allow all 3-bit frm encodings (including reserved 5..=7),
+        // and transition FS to Dirty (setting SD=1).
+        csrs.privilege = Privilege::User;
+        csrs.write(FFLAGS, u64::MAX).unwrap();
+        assert_eq!(csrs.read(FFLAGS).unwrap(), FFLAGS_MASK);
+        assert_eq!(csrs.read(FRM).unwrap(), 0);
+        assert_eq!(csrs.read(FCSR).unwrap(), FFLAGS_MASK);
+
+        csrs.privilege = Privilege::Machine;
+        assert_eq!(
+            csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // Reset FS to Clean; writing frm dirties FS without disturbing fflags.
+        csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+        csrs.write(FRM, 0b111).unwrap();
+        assert_eq!(csrs.read(FRM).unwrap(), 0b111);
+        assert_eq!(csrs.read(FFLAGS).unwrap(), FFLAGS_MASK);
+        assert_eq!(csrs.read(FCSR).unwrap(), FCSR_MASK);
+        assert_eq!(
+            csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // Writing fcsr updates both fields and ignores bits 63:8; writing even a
+        // same-valued 0 from Clean still marks FS Dirty.
+        csrs.write(FCSR, 0xdead_beef_0000_00a5).unwrap();
+        assert_eq!(csrs.read(FCSR).unwrap(), 0xa5);
+        assert_eq!(csrs.read(FFLAGS).unwrap(), 0x05);
+        assert_eq!(csrs.read(FRM).unwrap(), 0x5);
+
+        csrs.write(FCSR, 0).unwrap();
+        csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+        csrs.write(FCSR, 0).unwrap();
+        assert_eq!(
+            csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
     }
 }

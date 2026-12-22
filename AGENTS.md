@@ -133,12 +133,12 @@ in the same change:
 `tests/arch_tests.rs` needs no manual group list.
 
 Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo + Za64rs), B (Zba + Zbb + Zbs), C (Zca), Zicond, Zimop, Zicsr,
-Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause, Zicbop, and M/S/U mode with
-Sv39, Svbare, Svade, Svinval, and Sscounterenw. `misa` is read-only and
-currently advertises `I M A B C S U` plus `MXL=64` (matching the arch-test
-config). `FloatRegisters` and the `OPCODE_LOAD_FP`/`OPCODE_STORE_FP` constants
-exist, but no F/D instructions or FP CSRs are implemented yet.
+(Zalrsc + Zaamo + Za64rs), F, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcmop),
+Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause, Zicbop,
+and M/S/U mode with Sv39, Svbare, Svade, Svinval, and Sscounterenw. `misa` is
+read-only and currently advertises `I M A F B C S U` plus `MXL=64` (matching the
+arch-test config). D instructions are not yet implemented (so `misa` does not
+advertise `D` yet).
 
 ## Style
 

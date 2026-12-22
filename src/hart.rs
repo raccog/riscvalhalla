@@ -4,6 +4,7 @@ use crate::elf::Elf;
 use crate::memory::{Access, Memory};
 use crate::regs::{FloatRegisters, Registers};
 use crate::trap::{Exception, Interrupt, Trap};
+use crate::float::*;
 
 pub struct Hart {
     pub memory: Memory,
@@ -296,6 +297,16 @@ impl Hart {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
         Ok(paddr)
+    }
+
+    /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
+    /// when `fflags` actually changes (matching `Fflags_Dirty_Precise`).
+    fn accrue_fflags(&mut self, flags: u64) {
+        let old = self.csrs.regs[FCSR as usize];
+        self.csrs.regs[FCSR as usize] |= flags;
+        if self.csrs.regs[FCSR as usize] != old {
+            self.csrs.mark_fp_dirty();
+        }
     }
 
     pub fn decode(&self) -> Result<Instr, Trap> {
@@ -1047,6 +1058,175 @@ impl Hart {
                 },
                 _ => return illegal_instr,
             },
+            OPCODE_LOAD_FP => {
+                if !self.csrs.fp_enabled() || instr.funct3() != FUNCT3_FLW {
+                    return illegal_instr;
+                }
+                self.fregs.set(
+                    instr.rd(),
+                    self.load(rs1.wrapping_add(instr.imm_i() as u64), 4, Access::Load)?,
+                );
+                self.csrs.mark_fp_dirty();
+            }
+            OPCODE_STORE_FP => {
+                if !self.csrs.fp_enabled() || instr.funct3() != FUNCT3_FSW {
+                    return illegal_instr;
+                }
+                self.store(
+                    rs1.wrapping_add(instr.imm_s() as u64),
+                    4,
+                    self.fregs.get(instr.rs2()),
+                )?;
+            }
+            OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => {
+                if !self.csrs.fp_enabled() || instr.fmt() != FMT_S {
+                    return illegal_instr;
+                }
+                let frm = (self.csrs.regs[FCSR as usize] >> FRM_SHIFT) & FRM_MASK;
+                let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                    return illegal_instr;
+                };
+                let a = self.fregs.get(instr.rs1()) as u32;
+                let b = self.fregs.get(instr.rs2()) as u32;
+                let c = self.fregs.get(instr.rs3()) as u32;
+                let res = match instr.opcode() {
+                    OPCODE_MADD => fmadd_s(a, b, c, rm),
+                    OPCODE_MSUB => fmsub_s(a, b, c, rm),
+                    OPCODE_NMSUB => fnmsub_s(a, b, c, rm),
+                    OPCODE_NMADD => fnmadd_s(a, b, c, rm),
+                    _ => unreachable!(),
+                };
+                self.fregs.set(instr.rd(), res.bits as u64);
+                self.csrs.regs[FCSR as usize] |= res.flags;
+                self.csrs.mark_fp_dirty();
+            }
+            OPCODE_OP_FP => {
+                if !self.csrs.fp_enabled() {
+                    return illegal_instr;
+                }
+                let frm = (self.csrs.regs[FCSR as usize] >> FRM_SHIFT) & FRM_MASK;
+                match instr.funct7() {
+                    FUNCT7_FADDS | FUNCT7_FSUBS | FUNCT7_FMULS | FUNCT7_FDIVS => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let res = match instr.funct7() {
+                            FUNCT7_FADDS => fadd_s(a, b, rm),
+                            FUNCT7_FSUBS => fsub_s(a, b, rm),
+                            FUNCT7_FMULS => fmul_s(a, b, rm),
+                            FUNCT7_FDIVS => fdiv_s(a, b, rm),
+                            _ => unreachable!(),
+                        };
+                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FSQRTS => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let res = fsqrt_s(a, rm);
+                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FSGNJS => {
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let bits = match instr.funct3() {
+                            FUNCT3_FSGNJ => fsgnj_s(a, b),
+                            FUNCT3_FSGNJN => fsgnjn_s(a, b),
+                            FUNCT3_FSGNJX => fsgnjx_s(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), bits as u64);
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FMINMAXS => {
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let res = match instr.funct3() {
+                            FUNCT3_FMIN => fmin_s(a, b),
+                            FUNCT3_FMAX => fmax_s(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FCMPS => {
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let b = self.fregs.get(instr.rs2()) as u32;
+                        let res = match instr.funct3() {
+                            FUNCT3_FLE => fle_s(a, b),
+                            FUNCT3_FLT => flt_s(a, b),
+                            FUNCT3_FEQ => feq_s(a, b),
+                            _ => return illegal_instr,
+                        };
+                        self.regs.set(instr.rd(), res.value);
+                        self.accrue_fflags(res.flags);
+                    }
+                    FUNCT7_FCVT_INT_S => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let a = self.fregs.get(instr.rs1()) as u32;
+                        let res = match instr.rs2() {
+                            RS2_FCVT_W => fcvt_w_s(a, rm),
+                            RS2_FCVT_WU => fcvt_wu_s(a, rm),
+                            RS2_FCVT_L => fcvt_l_s(a, rm),
+                            RS2_FCVT_LU => fcvt_lu_s(a, rm),
+                            _ => return illegal_instr,
+                        };
+                        self.regs.set(instr.rd(), res.value);
+                        self.accrue_fflags(res.flags);
+                    }
+                    FUNCT7_FCVT_S_INT => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let res = match instr.rs2() {
+                            RS2_FCVT_W => fcvt_s_w(rs1, rm),
+                            RS2_FCVT_WU => fcvt_s_wu(rs1, rm),
+                            RS2_FCVT_L => fcvt_s_l(rs1, rm),
+                            RS2_FCVT_LU => fcvt_s_lu(rs1, rm),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), res.bits as u64);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FMVXW_FCLASS => {
+                        if instr.rs2() != 0 {
+                            return illegal_instr;
+                        }
+                        match instr.funct3() {
+                            FUNCT3_FMVXW => {
+                                self.regs.set(instr.rd(), sext32(self.fregs.get(instr.rs1())));
+                            }
+                            FUNCT3_FCLASS => {
+                                let a = self.fregs.get(instr.rs1()) as u32;
+                                self.regs.set(instr.rd(), fclass_s(a));
+                            }
+                            _ => return illegal_instr,
+                        }
+                    }
+                    FUNCT7_FMVWX => {
+                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVWX {
+                            return illegal_instr;
+                        }
+                        self.fregs.set(instr.rd(), rs1 as u32 as u64);
+                        self.csrs.mark_fp_dirty();
+                    }
+                    _ => return illegal_instr,
+                }
+            }
             OPCODE_AMO => {
                 let amo_size = || {
                     Ok(match instr.funct3() {
@@ -1829,5 +2009,284 @@ mod tests {
                 Err(Trap::exception(Exception::IllegalInstr, insn as u64))
             );
         }
+    }
+
+    #[test]
+    fn fp_csr_instructions_gate_on_fs_and_dirty_only_on_write() {
+        let encode_csr = |csr: u16, rs1: u32, funct3: u32, rd: u32| -> u32 {
+            ((csr as u32) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | OPCODE_SYSTEM
+        };
+
+        let exec = |fs: u64, insn: u32, rs1_idx: usize, rs1_val: u64, init_fcsr: u64| {
+            let mut hart = Hart::new();
+            hart.memory.add_region(0x8000_0000, 0x1000);
+            hart.memory
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.csrs.regs[FCSR as usize] = init_fcsr;
+            hart.csrs.write(MSTATUS, fs).unwrap();
+            hart.regs.set(rs1_idx, rs1_val);
+            let res = hart.execute();
+            (res, hart)
+        };
+
+        // FS=Off: reads and writes to fflags/frm/fcsr all raise IllegalInstr with tval=insn.
+        for csr in [FFLAGS, FRM, FCSR] {
+            for insn in [
+                encode_csr(csr, 0, FUNCT3_CSRRS, 1),
+                encode_csr(csr, 0, FUNCT3_CSRRW, 0),
+                encode_csr(csr, 1, FUNCT3_CSRRS, 1),
+                encode_csr(csr, 0, FUNCT3_CSRRWI, 0),
+            ] {
+                let (res, _) = exec(MSTATUS_FS_OFF, insn, 1, 0x1f, 0);
+                assert_eq!(
+                    res,
+                    Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+                );
+            }
+        }
+
+        // Pure reads (rs1=x0 / uimm=0 on CSRRS/CSRRC/CSRRSI/CSRRCI) keep FS Initial/Clean.
+        for fs in [MSTATUS_FS_INITIAL, MSTATUS_FS_CLEAN] {
+            for funct3 in [FUNCT3_CSRRS, FUNCT3_CSRRC, FUNCT3_CSRRSI, FUNCT3_CSRRCI] {
+                let insn = encode_csr(FCSR, 0, funct3, 1);
+                let (res, hart) = exec(fs, insn, 0, 0, 0x65);
+                assert_eq!(res, Ok(0x8000_0004));
+                assert_eq!(hart.regs.get(1), 0x65);
+                assert_eq!(
+                    hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                    fs
+                );
+            }
+        }
+
+        // Any CSR instruction that writes an FP CSR transitions FS to Dirty (and SD=1),
+        // even when rs1 holds 0 or the written value equals the existing CSR value.
+        for (csr, funct3, rs1_idx, rs1_val) in [
+            (FCSR, FUNCT3_CSRRW, 0, 0),
+            (FFLAGS, FUNCT3_CSRRWI, 0, 0),
+            (FRM, FUNCT3_CSRRS, 2, 0),
+            (FCSR, FUNCT3_CSRRC, 2, 0),
+            (FFLAGS, FUNCT3_CSRRSI, 1, 0),
+            (FRM, FUNCT3_CSRRCI, 1, 0),
+        ] {
+            let insn = encode_csr(csr, rs1_idx as u32, funct3, 1);
+            let (res, hart) = exec(MSTATUS_FS_CLEAN, insn, rs1_idx, rs1_val, 0);
+            assert_eq!(res, Ok(0x8000_0004));
+            assert_eq!(
+                hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                MSTATUS_FS_DIRTY | MSTATUS_SD
+            );
+        }
+    }
+
+    #[test]
+    fn fadd_s_execution_fs_gating_rounding_and_flag_accrual() {
+        let exec = |fs: u64, rm: u32, init_fcsr: u64, rd: u32, a: u32, b: u32| {
+            let mut hart = Hart::new();
+            hart.memory.add_region(0x8000_0000, 0x1000);
+            let insn = encode_r(FUNCT7_FADDS, 2, 1, rm, rd, OPCODE_OP_FP);
+            hart.memory
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.csrs.regs[FCSR as usize] = init_fcsr;
+            hart.csrs.write(MSTATUS, fs).unwrap();
+            hart.fregs.set(1, a as u64);
+            hart.fregs.set(2, b as u64);
+            hart.fregs.set(rd as usize, 0xdead_beef);
+            let res = hart.execute();
+            (res, insn, hart)
+        };
+
+        // FS=Off traps without touching fregs or fcsr.
+        let (res, insn, hart) = exec(
+            MSTATUS_FS_OFF,
+            RM_RNE,
+            0,
+            3,
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+        );
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+        assert_eq!(hart.fregs.get(3), 0xdead_beef);
+        assert_eq!(hart.csrs.regs[FCSR as usize], 0);
+
+        // Reserved static rm (5, 6) and reserved dynamic frm (5, 6, 7) trap without dirtying FS.
+        for (rm, frm) in [(5, 0), (6, 0), (RM_DYN, 5), (RM_DYN, 6), (RM_DYN, 7)] {
+            let init_fcsr = frm << FRM_SHIFT;
+            let (res, insn, hart) = exec(
+                MSTATUS_FS_CLEAN,
+                rm,
+                init_fcsr,
+                3,
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+            );
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+            assert_eq!(hart.fregs.get(3), 0xdead_beef);
+            assert_eq!(
+                hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                MSTATUS_FS_CLEAN
+            );
+        }
+
+        // Exact fadd.s into f0 writes f0 (not hardwired zero) and marks FS Dirty.
+        let (res, _, hart) = exec(
+            MSTATUS_FS_INITIAL,
+            RM_RNE,
+            0,
+            0,
+            2.5f32.to_bits(),
+            1.0f32.to_bits(),
+        );
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(0), 3.5f32.to_bits() as u64);
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // Dynamic rounding (RM_DYN) uses frm and accrues fflags without clearing prior flags.
+        let init_fcsr = ((RM_RDN as u64) << FRM_SHIFT) | FFLAGS_DZ;
+        let (res, _, hart) = exec(
+            MSTATUS_FS_CLEAN,
+            RM_DYN,
+            init_fcsr,
+            3,
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+        );
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(3), 0x8000_0000);
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ);
+        assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
+
+        // Inexact fadd.s accrues NX alongside existing flags while preserving frm.
+        let (res, _, hart) = exec(
+            MSTATUS_FS_CLEAN,
+            RM_DYN,
+            init_fcsr,
+            3,
+            (-1235.1f32).to_bits(),
+            1.1f32.to_bits(),
+        );
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(3), (-1234.0f32).to_bits() as u64);
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ | FFLAGS_NX);
+        assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
+    }
+
+    #[test]
+    fn f_extension_fs_dirty_policy_and_illegal_encodings() {
+        let exec = |fs: u64, init_fcsr: u64, insn: u32, f1: u32, f2: u32| {
+            let mut hart = Hart::new();
+            hart.memory.add_region(0x8000_0000, 0x1000);
+            hart.memory
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.csrs.regs[FCSR as usize] = init_fcsr;
+            hart.csrs.write(MSTATUS, fs).unwrap();
+            hart.fregs.set(1, f1 as u64);
+            hart.fregs.set(2, f2 as u64);
+            let res = hart.execute();
+            (res, hart)
+        };
+
+        let feq = encode_r(FUNCT7_FCMPS, 2, 1, FUNCT3_FEQ, 3, OPCODE_OP_FP);
+        let fclass = encode_r(FUNCT7_FMVXW_FCLASS, 0, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP);
+        let fmv_wx = encode_r(FUNCT7_FMVWX, 0, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP);
+        let snan = 0x7f80_0001;
+        let one = 1.0f32.to_bits();
+
+        // Fflags_Dirty_Precise: integer-writing FP ops leave FS Clean if fflags does not change.
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, feq, one, one);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 1);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+
+        // Same when NV is raised but was already set in fflags.
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, FFLAGS_NV, feq, snan, one);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 0);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+
+        // Raising a new flag transitions FS from Clean to Dirty.
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, feq, snan, one);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NV);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // fclass never dirties FS; fmv.w.x always dirties FS.
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, fclass, one, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(3), 1 << 6);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, fmv_wx, 0, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // Illegal sub-encodings must trap with IllegalInstr.
+        let bad_insns = [
+            // R4-type with fmt != 0b00 (double precision)
+            (1 << 25) | (RM_RNE << 12) | OPCODE_MADD,
+            // fsqrt.s with non-zero rs2
+            encode_r(FUNCT7_FSQRTS, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fsgnj.s with invalid funct3=3
+            encode_r(FUNCT7_FSGNJS, 2, 1, 3, 3, OPCODE_OP_FP),
+            // fmin/fmax with invalid funct3=2
+            encode_r(FUNCT7_FMINMAXS, 2, 1, 2, 3, OPCODE_OP_FP),
+            // fcmp with invalid funct3=3
+            encode_r(FUNCT7_FCMPS, 2, 1, 3, 3, OPCODE_OP_FP),
+            // fcvt.{int}.s with invalid rs2=4
+            encode_r(FUNCT7_FCVT_INT_S, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fcvt.s.{int} with invalid rs2=4
+            encode_r(FUNCT7_FCVT_S_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+            // fclass with non-zero rs2
+            encode_r(FUNCT7_FMVXW_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+            // fmv.w.x with non-zero rs2 or non-zero funct3
+            encode_r(FUNCT7_FMVWX, 1, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVWX, 0, 1, 1, 3, OPCODE_OP_FP),
+        ];
+        for insn in bad_insns {
+            let (res, _) = exec(MSTATUS_FS_CLEAN, 0, insn, one, one);
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+                "insn={insn:#010x}"
+            );
+        }
+
+        // R4-type traps when FS=Off.
+        let fmadd = (RM_RNE << 12) | OPCODE_MADD;
+        let (res, _) = exec(MSTATUS_FS_OFF, 0, fmadd, one, one);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, fmadd as u64))
+        );
     }
 }
