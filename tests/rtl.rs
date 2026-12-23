@@ -1,0 +1,99 @@
+//! ISA tests on the SystemVerilog core, each in lockstep with the simulator.
+//! `build.rs` picks the tests that the core's extensions allow.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[allow(dead_code)]
+#[path = "support/elf_discovery.rs"]
+mod elf_discovery;
+#[path = "support/random_program.rs"]
+mod random_program;
+
+use elf_discovery::{ARCH_TESTS_DIR, RISCV_TESTS_DIR};
+use random_program::{Rng, random_program};
+use riscvalhalla::platform::{CLINT_BASE, CLINT_SIZE, DRAM_BASE, DRAM_SIZE};
+use riscvalhalla::rtl::{RtlCore, RtlOptions, core_isa, run_elf};
+use riscvalhalla::{Clint, Elf, Hart};
+
+const MAX_STEPS: u64 = 500_000;
+
+/// Runs a test with memory that answers at once, and again with memory that
+/// stalls at random.
+fn run(dir: &str, name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(name);
+    let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+    for stall_seed in [None, Some(1)] {
+        let options = RtlOptions {
+            stall_seed,
+            ..RtlOptions::default()
+        };
+        if let Err(message) = run_elf(&elf, MAX_STEPS, &options, |_| {}) {
+            panic!("FAIL {name} (stall seed {stall_seed:?})\n{message}");
+        }
+    }
+}
+
+#[allow(dead_code)]
+mod riscv_tests {
+    fn run_riscv_test(name: &str) {
+        super::run(super::RISCV_TESTS_DIR, name);
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/rtl_riscv_tests_gen.rs"));
+}
+
+#[allow(dead_code)]
+mod arch_tests {
+    fn run_arch_test(rel_path: &str) {
+        super::run(super::ARCH_TESTS_DIR, rel_path);
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/rtl_arch_tests_gen.rs"));
+}
+
+/// Runs one random program and returns how often it trapped, by cause.
+fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
+    let mut system = Hart::new();
+    system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
+    system
+        .bus
+        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+    for (addr, bytes) in random_program(&mut Rng::new(seed), core_isa()) {
+        system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
+    }
+    system.pc = DRAM_BASE;
+    let options = RtlOptions {
+        stall_seed: (seed % 2 == 1).then_some(seed),
+        ..RtlOptions::default()
+    };
+    let mut core = RtlCore::new(system, &options);
+    let mut traps = BTreeMap::new();
+    while core.retired < steps {
+        match core.step() {
+            // Interrupts may all be disabled; then the program is over.
+            Ok(None) => break,
+            Ok(Some(commit)) => {
+                if let Some(trap) = commit.trap {
+                    *traps.entry((trap.interrupt, trap.cause)).or_default() += 1;
+                }
+            }
+            Err(message) => panic!("FAIL random program {seed}\n{message}"),
+        }
+    }
+    traps
+}
+
+/// RTL_SEEDS=first..last runs other programs than the usual ones.
+#[test]
+fn random_programs() {
+    let seeds = std::env::var("RTL_SEEDS").unwrap_or("0..40".to_string());
+    let (first, last) = seeds.split_once("..").expect("RTL_SEEDS=first..last");
+    let mut traps = BTreeMap::new();
+    for seed in first.parse().unwrap()..last.parse().unwrap() {
+        for (cause, count) in run_random(seed, 20_000) {
+            *traps.entry(cause).or_insert(0) += count;
+        }
+    }
+    println!("traps taken (interrupt, cause): {traps:?}");
+}

@@ -125,6 +125,19 @@ const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
     ),
 ];
 
+// What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
+// tests at all.
+const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64mi-p"];
+const RTL_ARCH_TEST_GROUPS: &[&str] = &[];
+const RTL_SKIPPED_TESTS: &[&str] = &[
+    // The simulator always has C, so it never faults on a misaligned target.
+    "rv64mi-p-ma_fetch",
+    // Fails rather than skips on a core with no trigger registers.
+    "rv64mi-p-breakpoint",
+    // Tests PMP.
+    "rv64mi-p-pmpaddr",
+];
+
 fn arch_ignore_reason(rel_path: &str) -> Option<&'static str> {
     IGNORED_ARCH_TESTS
         .iter()
@@ -153,14 +166,30 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
         );
     }
 
+    write_riscv_tests(&out_dir.join("riscv_tests_gen.rs"), &elfs, ignore_reason);
+    let rtl_elfs = elfs
+        .into_iter()
+        .filter(|name| {
+            RTL_RISCV_TEST_SUITES.contains(&split_suite_and_case(name).unwrap().0)
+                && !RTL_SKIPPED_TESTS.contains(&name.as_str())
+        })
+        .collect::<Vec<_>>();
+    write_riscv_tests(&out_dir.join("rtl_riscv_tests_gen.rs"), &rtl_elfs, |_, _| None);
+}
+
+fn write_riscv_tests(
+    path: &Path,
+    elfs: &[String],
+    ignore_reason: fn(&str, &str) -> Option<&'static str>,
+) {
     let mut suites: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for name in &elfs {
+    for name in elfs {
         let (suite, _) = split_suite_and_case(name).unwrap();
         suites.entry(suite).or_default().push(name);
     }
 
     let mut out = String::new();
-    write_generated_list(&mut out, &elfs);
+    write_generated_list(&mut out, elfs);
     for (suite, cases) in suites {
         let mod_name = sanitize_ident(suite);
         writeln!(out, "mod {mod_name} {{").unwrap();
@@ -178,7 +207,7 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
         writeln!(out, "}}").unwrap();
     }
 
-    fs::write(out_dir.join("riscv_tests_gen.rs"), out).unwrap();
+    fs::write(path, out).unwrap();
 }
 
 fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
@@ -194,8 +223,24 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
         );
     }
 
+    write_arch_tests(&out_dir.join("arch_tests_gen.rs"), &elfs, arch_ignore_reason);
+    let rtl_elfs = elfs
+        .into_iter()
+        .filter(|path| {
+            RTL_ARCH_TEST_GROUPS.contains(&path.split('/').nth(1).unwrap())
+                && !RTL_SKIPPED_TESTS.contains(&path.as_str())
+        })
+        .collect::<Vec<_>>();
+    write_arch_tests(&out_dir.join("rtl_arch_tests_gen.rs"), &rtl_elfs, |_| None);
+}
+
+fn write_arch_tests(
+    path: &Path,
+    elfs: &[String],
+    ignore_reason: fn(&str) -> Option<&'static str>,
+) {
     let mut suites: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
-    for rel_path in &elfs {
+    for rel_path in elfs {
         let mut parts = rel_path.splitn(3, '/');
         let (suite, group, file_name) = (
             parts.next().unwrap(),
@@ -211,7 +256,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     }
 
     let mut out = String::new();
-    write_generated_list(&mut out, &elfs);
+    write_generated_list(&mut out, elfs);
     for (suite, groups) in suites {
         let suite_mod = sanitize_ident(suite);
         writeln!(out, "#[allow(non_snake_case)]").unwrap();
@@ -224,7 +269,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
                 let fn_name = sanitize_ident(stem);
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();
-                if let Some(reason) = arch_ignore_reason(&rel_path) {
+                if let Some(reason) = ignore_reason(&rel_path) {
                     writeln!(out, "        #[ignore = {reason:?}]").unwrap();
                 }
                 writeln!(out, "        fn {fn_name}() {{").unwrap();
@@ -240,7 +285,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
         writeln!(out, "}}").unwrap();
     }
 
-    fs::write(out_dir.join("arch_tests_gen.rs"), out).unwrap();
+    fs::write(path, out).unwrap();
 }
 
 /// Compiles `spike_shim.cpp` and links it with libriscv, for the `spike`
@@ -291,6 +336,76 @@ fn build_spike_shim(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
+/// Verilates `rtl/`, compiles `rtl/tb/dut.cpp`, and links both, for the `rtl`
+/// feature.
+fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
+    println!("cargo::rerun-if-env-changed=VERILATOR");
+    println!("cargo::rerun-if-env-changed=CXX");
+    let rtl = manifest_dir.join("rtl");
+    println!("cargo::rerun-if-changed={}", rtl.display());
+
+    let run = |command: &mut Command| {
+        let output = command
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {command:?}: {e}"));
+        assert!(
+            output.status.success(),
+            "{command:?} failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let verilator = env::var_os("VERILATOR").unwrap_or("verilator".into());
+
+    // The package has to come first.
+    let package = rtl.join("riscv_pkg.sv");
+    let mut sources: Vec<PathBuf> = fs::read_dir(&rtl)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "sv") && *path != package)
+        .collect();
+    sources.sort();
+    sources.insert(0, package);
+    sources.push(rtl.join("tb/tb_top.sv"));
+
+    let obj = out_dir.join("rtl");
+    let _ = fs::remove_dir_all(&obj);
+    run(Command::new(&verilator)
+        .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wall"])
+        .args(["-CFLAGS", "-O2 -std=c++20"])
+        .args(["--top-module", "tb_top", "--Mdir"])
+        .arg(&obj)
+        .args(&sources));
+
+    let root = run(Command::new(&verilator).args(["--getenv", "VERILATOR_ROOT"]));
+    let include = Path::new(root.trim()).join("include");
+    let object = obj.join("dut.o");
+    run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
+        .args(["-std=c++20", "-O2", "-fPIC", "-DVM_TRACE=1", "-c"])
+        .arg("-isystem")
+        .arg(&include)
+        .arg("-isystem")
+        .arg(include.join("vltstd"))
+        .arg("-I")
+        .arg(&obj)
+        .arg(rtl.join("tb/dut.cpp"))
+        .arg("-o")
+        .arg(&object));
+    run(Command::new("ar")
+        .arg("crs")
+        .arg(obj.join("libdut.a"))
+        .arg(&object));
+
+    println!("cargo::rustc-link-search=native={}", obj.display());
+    println!("cargo::rustc-link-lib=static=dut");
+    println!("cargo::rustc-link-lib=static=Vtb_top");
+    println!("cargo::rustc-link-lib=static=verilated");
+    let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let cxx_runtime = if macos { "c++" } else { "stdc++" };
+    println!("cargo::rustc-link-lib=dylib={cxx_runtime}");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -299,5 +414,8 @@ fn main() {
     generate_arch_tests(&manifest_dir, &out_dir);
     if env::var_os("CARGO_FEATURE_SPIKE").is_some() {
         build_spike_shim(&manifest_dir, &out_dir);
+    }
+    if env::var_os("CARGO_FEATURE_RTL").is_some() {
+        build_rtl(&manifest_dir, &out_dir);
     }
 }

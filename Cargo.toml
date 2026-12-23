@@ -19,7 +19,15 @@ path = "src/bin/xv6.rs"
 name = "linux"
 path = "src/bin/linux.rs"
 
+[[bin]]
+name = "rtl"
+path = "src/bin/rtl.rs"
+required-features = ["rtl"]
+
 [features]
+# The SystemVerilog core in rtl/, run in lockstep with the simulator. Needs
+# Verilator 5 and a C++ compiler.
+rtl = []
 # Lockstep comparison against Spike. Needs Spike installed under SPIKE
 # (default ~/riscv/spike) and a C++ compiler.
 spike = []
@@ -27,6 +35,10 @@ spike = []
 [[test]]
 name = "lockstep"
 required-features = ["spike"]
+
+[[test]]
+name = "rtl"
+required-features = ["rtl"]
 
 [[bench]]
 name = "simulator"

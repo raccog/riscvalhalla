@@ -1141,6 +1141,16 @@ impl Hart {
 
     pub fn execute(&mut self) -> Result<u64, Trap> {
         let instr = self.decode()?;
+        if let Some(isa) = self.csrs.isa
+            && !isa.permits(instr)
+        {
+            let insn = if instr.is_compressed() && isa.c {
+                instr.0 & 0xffff
+            } else {
+                instr.0
+            };
+            return Err(Trap::exception(Exception::IllegalInstr, insn as u64));
+        }
         self.last_insn = instr.0;
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));

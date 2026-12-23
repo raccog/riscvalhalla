@@ -11,7 +11,7 @@ PROFILE_OUT  ?= target/profile
 SPIKE        ?= $(HOME)/riscv/spike
 LOCKSTEP_DIR := target/lockstep
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests
 
 all:
 	cargo build
@@ -160,6 +160,14 @@ clean:
 
 lint:
 	cargo clippy --all-targets
+
+rtl-lint:
+	verilator --lint-only -Wall --top-module tb_top rtl/riscv_pkg.sv \
+		$(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv)) rtl/tb/tb_top.sv
+
+# Runs the SystemVerilog core in lockstep with the simulator.
+rtl-tests: riscv-tests riscv-arch-test
+	cargo test --release --features rtl --test rtl
 
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)

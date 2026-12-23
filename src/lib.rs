@@ -7,10 +7,13 @@ pub mod elf;
 pub mod fdt;
 pub mod float;
 pub mod hart;
+pub mod isa;
 pub mod lockstep;
 pub mod platform;
 pub mod plic;
 pub mod regs;
+#[cfg(feature = "rtl")]
+pub mod rtl;
 #[cfg(feature = "spike")]
 pub mod spike;
 pub mod syscon;

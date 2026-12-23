@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::isa::IsaSubset;
 use crate::regs::{VLEN, VLEN_BYTES};
 use crate::trap::{Exception, Trap};
 
@@ -609,6 +610,8 @@ pub struct Csrs {
     pmp_regions: [PmpRegion; PMP_COUNT as usize],
     pmp_active_mask: u64,
     table: BTreeMap<u16, CsrEntry>,
+    /// Set when the hart stands in for a core without the full ISA.
+    pub isa: Option<IsaSubset>,
 }
 
 impl Default for Csrs {
@@ -630,6 +633,7 @@ impl Csrs {
             pmp_regions: [PmpRegion::default(); PMP_COUNT as usize],
             pmp_active_mask: 0,
             table: BTreeMap::new(),
+            isa: None,
         };
 
         // Unprivileged floating-point CSRs (fflags and frm are sub-fields of fcsr)
@@ -816,6 +820,72 @@ impl Csrs {
         self.table.insert(entry.addr, entry);
     }
 
+    /// Leaves only the CSRs and fields of `isa`, and resets them all.
+    pub fn narrow(&mut self, isa: IsaSubset) {
+        // cycle, time and instret; the other hpmcounters go away.
+        const COUNTERS: u64 = 0b111;
+        let mut mstatus = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV | MSTATUS_TW;
+        let mut mstatus_fixed = MSTATUS_UXL_MASK;
+        let mut interrupts = MIP_MSIP | MIP_MTIP | MIP_MEIP;
+        let s_interrupts = MIP_SSIP | MIP_STIP | MIP_SEIP;
+        let sstatus = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
+        if isa.s {
+            mstatus |= sstatus | MSTATUS_TVM | MSTATUS_TSR;
+            mstatus_fixed |= MSTATUS_SXL_MASK;
+            interrupts |= s_interrupts;
+        }
+
+        self.isa = Some(isa);
+        self.table.retain(|&addr, entry| {
+            let (write, read) = match addr {
+                MSTATUS => (mstatus, mstatus | mstatus_fixed),
+                MIE => (interrupts, interrupts),
+                MIP if isa.s => (s_interrupts, interrupts),
+                MIP => (0, interrupts),
+                MCOUNTEREN => (COUNTERS, COUNTERS),
+                MCOUNTINHIBIT => (COUNTERS & !2, COUNTERS & !2),
+                MENVCFG => (MENVCFG_FIOM, u64::MAX),
+                MHPMCOUNTER3..=MHPMCOUNTER31 | MHPMEVENT3..=MHPMEVENT31 => (0, 0),
+                CYCLE | TIME | INSTRET | MVENDORID | MARCHID | MIMPID | MHARTID | MCONFIGPTR
+                | MISA | MTVEC | MSCRATCH | MEPC | MCAUSE | MTVAL | MCYCLE | MINSTRET => {
+                    (entry.write_mask, entry.read_mask)
+                }
+                _ if !isa.s => return false,
+                SSTATUS => (sstatus, sstatus | MSTATUS_UXL_MASK),
+                SIE => (s_interrupts, s_interrupts),
+                SIP => (MIP_SSIP, s_interrupts),
+                SCOUNTEREN => (COUNTERS, COUNTERS),
+                SENVCFG => (MENVCFG_FIOM, u64::MAX),
+                MIDELEG => (s_interrupts, s_interrupts),
+                // Without H, ecall from VS-mode and the guest-page faults are gone.
+                MEDELEG => (0xb3ff, 0xb3ff),
+                STVEC | SSCRATCH | SEPC | SCAUSE | STVAL | SATP => {
+                    (entry.write_mask, entry.read_mask)
+                }
+                _ => return false,
+            };
+            (entry.write_mask, entry.read_mask) = (write, read);
+            match addr {
+                MISA => entry.reset_value = isa.misa(),
+                MIDELEG => entry.reset_value = 0,
+                MSTATUS => entry.reset_value &= mstatus_fixed,
+                _ => {}
+            }
+            true
+        });
+        if !isa.s {
+            // MPP can then hold only U and M.
+            self.table.get_mut(&MSTATUS).unwrap().legalize = Some(|old, written| {
+                if matches!(written & MSTATUS_MPP_MASK, 0 | MSTATUS_MPP_MASK) {
+                    written
+                } else {
+                    (written & !MSTATUS_MPP_MASK) | (old & MSTATUS_MPP_MASK)
+                }
+            });
+        }
+        self.reset();
+    }
+
     #[inline]
     fn pmp_cfg_byte(&self, idx: usize) -> u8 {
         let csr = PMPCFG0 as usize + (idx / 8) * 2;
@@ -880,7 +950,8 @@ impl Csrs {
     ) -> bool {
         let mut mask = self.pmp_active_mask;
         if mask == 0 {
-            return privilege == Privilege::Machine;
+            // A hart without PMP allows everything.
+            return privilege == Privilege::Machine || self.isa.is_some();
         }
         let start = paddr as u128;
         let stop = start + len as u128;
@@ -928,7 +999,11 @@ impl Csrs {
     }
 
     pub fn effective_mideleg(&self) -> u64 {
-        (self.regs[MIDELEG as usize] & S_INT_MASK) | MIDELEG_RO_ONE
+        (self.regs[MIDELEG as usize] & S_INT_MASK) | self.mideleg_ro_one()
+    }
+
+    fn mideleg_ro_one(&self) -> u64 {
+        if self.isa.is_some() { 0 } else { MIDELEG_RO_ONE }
     }
 
     pub fn reset(&mut self) {
@@ -1045,7 +1120,7 @@ impl Csrs {
         // Per Smstateen spec, mstateen0.ENVCFG gates access to xenvcfg, and bit 63 of
         // each mstateen access to the matching xstateen CSRs, from all privilege modes below M (always raising IllegalInstr,
         // even when V=1).
-        if self.privilege < Privilege::Machine {
+        if self.privilege < Privilege::Machine && self.isa.is_none() {
             if matches!(addr, SENVCFG | HENVCFG)
                 && (self.regs[MSTATEEN0 as usize] & STATEEN_ENVCFG) == 0
             {
@@ -1105,7 +1180,9 @@ impl Csrs {
             if self.v && (self.regs[HCOUNTEREN as usize] & bit) == 0 {
                 return Err(Trap::exception(Exception::VirtualInstr, 0));
             }
+            // Without S-mode there is no scounteren.
             if self.privilege < Privilege::Supervisor
+                && self.isa.is_none_or(|isa| isa.s)
                 && (self.regs[SCOUNTEREN as usize] & bit) == 0
             {
                 let cause = if self.v {
@@ -1311,7 +1388,7 @@ impl Csrs {
         let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if eff_addr == MIDELEG {
-            self.regs[MIDELEG as usize] |= MIDELEG_RO_ONE;
+            self.regs[MIDELEG as usize] |= self.mideleg_ro_one();
         }
         if let MSTATEEN0..=MSTATEEN3 = eff_addr {
             let n = eff_addr - MSTATEEN0;

@@ -1,0 +1,155 @@
+// Decodes a 32-bit instruction. Every reserved encoding must come out as
+// UNIT_ILLEGAL, because lockstep compares illegal-instruction traps too.
+module decoder
+  import riscv_pkg::*;
+(
+    input  logic [31:0] insn,
+    output ctrl_t       ctrl
+);
+  logic [6:0] opcode;
+  logic [2:0] funct3;
+  logic [6:0] funct7;
+  logic [63:0] imm_i, imm_s, imm_b, imm_u, imm_j;
+
+  assign opcode = insn[6:0];
+  assign funct3 = insn[14:12];
+  assign funct7 = insn[31:25];
+
+  assign imm_i = {{52{insn[31]}}, insn[31:20]};
+  assign imm_s = {{52{insn[31]}}, insn[31:25], insn[11:7]};
+  assign imm_b = {{51{insn[31]}}, insn[31], insn[7], insn[30:25], insn[11:8], 1'b0};
+  assign imm_u = {{32{insn[31]}}, insn[31:12], 12'b0};
+  assign imm_j = {{43{insn[31]}}, insn[31], insn[19:12], insn[20], insn[30:21], 1'b0};
+
+  always_comb begin
+    ctrl = '{
+        unit: UNIT_ILLEGAL,
+        alu_op: ALU_ADD,
+        word: 1'b0,
+        a_sel: A_RS1,
+        b_imm: 1'b1,
+        rd_we: 1'b0,
+        imm: imm_i
+    };
+
+    unique case (opcode)
+      OP_LUI: begin
+        ctrl.unit  = UNIT_ALU;
+        ctrl.a_sel = A_ZERO;
+        ctrl.imm   = imm_u;
+        ctrl.rd_we = 1'b1;
+      end
+
+      OP_AUIPC: begin
+        ctrl.unit  = UNIT_ALU;
+        ctrl.a_sel = A_PC;
+        ctrl.imm   = imm_u;
+        ctrl.rd_we = 1'b1;
+      end
+
+      // Jumps and branches use the ALU for the target address.
+      OP_JAL: begin
+        ctrl.unit  = UNIT_JAL;
+        ctrl.a_sel = A_PC;
+        ctrl.imm   = imm_j;
+        ctrl.rd_we = 1'b1;
+      end
+
+      OP_JALR:
+      if (funct3 == 3'b000) begin
+        ctrl.unit  = UNIT_JALR;
+        ctrl.rd_we = 1'b1;
+      end
+
+      OP_BRANCH:
+      if (funct3[2:1] != 2'b01) begin
+        ctrl.unit  = UNIT_BRANCH;
+        ctrl.a_sel = A_PC;
+        ctrl.imm   = imm_b;
+      end
+
+      OP_LOAD:
+      if (funct3 != 3'b111) begin
+        ctrl.unit  = UNIT_LOAD;
+        ctrl.rd_we = 1'b1;
+      end
+
+      OP_STORE:
+      if (!funct3[2]) begin
+        ctrl.unit = UNIT_STORE;
+        ctrl.imm  = imm_s;
+      end
+
+      OP_IMM, OP_IMM_32: begin
+        ctrl.unit  = UNIT_ALU;
+        ctrl.word  = opcode == OP_IMM_32;
+        ctrl.rd_we = 1'b1;
+        unique case (funct3)
+          3'b000: ctrl.alu_op = ALU_ADD;
+          3'b010: ctrl.alu_op = ALU_SLT;
+          3'b011: ctrl.alu_op = ALU_SLTU;
+          3'b100: ctrl.alu_op = ALU_XOR;
+          3'b110: ctrl.alu_op = ALU_OR;
+          3'b111: ctrl.alu_op = ALU_AND;
+          3'b001: begin
+            ctrl.alu_op = ALU_SLL;
+            if (insn[31:26] != 6'b0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          3'b101: begin
+            ctrl.alu_op = insn[30] ? ALU_SRA : ALU_SRL;
+            if ({insn[31], insn[29:26]} != 5'b0) ctrl.unit = UNIT_ILLEGAL;
+          end
+        endcase
+        // Only ADDIW, SLLIW, SRLIW and SRAIW exist, with 5-bit shift amounts.
+        if (ctrl.word) begin
+          if (!(funct3 inside {3'b000, 3'b001, 3'b101})) ctrl.unit = UNIT_ILLEGAL;
+          if (funct3 != 3'b000 && insn[25]) ctrl.unit = UNIT_ILLEGAL;
+        end
+      end
+
+      OP_REG, OP_REG_32: begin
+        ctrl.unit  = UNIT_ALU;
+        ctrl.word  = opcode == OP_REG_32;
+        ctrl.b_imm = 1'b0;
+        ctrl.rd_we = 1'b1;
+        unique case ({funct7, funct3})
+          {7'b0000000, 3'b000} : ctrl.alu_op = ALU_ADD;
+          {7'b0100000, 3'b000} : ctrl.alu_op = ALU_SUB;
+          {7'b0000000, 3'b001} : ctrl.alu_op = ALU_SLL;
+          {7'b0000000, 3'b010} : ctrl.alu_op = ALU_SLT;
+          {7'b0000000, 3'b011} : ctrl.alu_op = ALU_SLTU;
+          {7'b0000000, 3'b100} : ctrl.alu_op = ALU_XOR;
+          {7'b0000000, 3'b101} : ctrl.alu_op = ALU_SRL;
+          {7'b0100000, 3'b101} : ctrl.alu_op = ALU_SRA;
+          {7'b0000000, 3'b110} : ctrl.alu_op = ALU_OR;
+          {7'b0000000, 3'b111} : ctrl.alu_op = ALU_AND;
+          default: ctrl.unit = UNIT_ILLEGAL;
+        endcase
+        if (ctrl.word && !(funct3 inside {3'b000, 3'b001, 3'b101})) ctrl.unit = UNIT_ILLEGAL;
+      end
+
+      // FENCE and FENCE.I have nothing to order in a core that finishes each
+      // access before it starts the next and holds no instruction buffer. Their
+      // unused fields are reserved for finer-grain fences and must be ignored.
+      OP_MISC_MEM: if (funct3[2:1] == 2'b00) ctrl.unit = UNIT_ALU;
+
+      OP_SYSTEM: begin
+        if (funct3 == 3'b000) begin
+          if (insn[19:7] == 13'b0)
+            unique case (insn[31:20])
+              12'h000: ctrl.unit = UNIT_ECALL;
+              12'h001: ctrl.unit = UNIT_EBREAK;
+              12'h302: ctrl.unit = UNIT_MRET;
+              12'h105: ctrl.unit = UNIT_WFI;
+              default: ;
+            endcase
+        end else if (funct3 != 3'b100) begin
+          ctrl.unit  = UNIT_CSR;
+          ctrl.rd_we = 1'b1;
+        end
+      end
+
+      default: ;
+    endcase
+  end
+endmodule
