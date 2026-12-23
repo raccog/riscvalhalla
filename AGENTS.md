@@ -39,6 +39,8 @@ make fpga-program          # load it into the board
 make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
 make fpga-tests            # device and memory checks and riscv-tests on the board
 make board-linux           # boot the RV64IMAC images on the board, and be its console
+make board-bench           # CoreMark and Dhrystone on the board
+make soc-bench             # the same, much shorter, in simulation
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
@@ -452,6 +454,12 @@ should start at a trap condition worked out in the same cycle and stop the whole
 pipeline: that is why SYSTEM instructions spend two cycles in commit and a trap is
 entered in the cycle after it is found.
 
+A hit in the data cache starts the whole pipeline again in the same cycle, and that
+was long the slowest path. So the cache looks an access up through a read port of its
+own, with no snoop in the way; a TLB asks each entry whether it permits the access
+before it picks one; and `c_done` and `m_go` take the cache's answer last, with all else
+worked out beside it. Keep it so when you change them.
+
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.
 
@@ -495,16 +503,32 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 15,180 of 63,400 LUTs, of which LiteDRAM has 3,950 and the caches and
-their bus 1,597, and meets 48 MHz with 0.5 ns of slack. On the board a program writes
+The design uses 15,517 of 63,400 LUTs, of which LiteDRAM has 3,946 and the caches and
+their bus 1,689, and meets 48 MHz with 2.8 ns of slack. That is for `clk_mmcm` in
+`timing.rpt`: the figure for the whole design is LiteDRAM's, 1.2 ns at 75 MHz. On the board a program writes
 memory at 37 MB/s and reads it at 25 MB/s, a doubleword at a time, and a load that
 misses takes 31 cycles, or 27 if the DRAM has the row open.
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 25,348 LUTs, 8,650 for each core and 3,013 for the
-caches and their bus, and meets 48 MHz with 0.1 ns of slack, so a change to the core may
-well break that. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
+kept in `target/fpga-2`. It uses 26,374 LUTs, 9,050 for each core and 3,263 for the
+caches and their bus, and meets 48 MHz with 2.0 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
 hart other than 0, so `board.py` sends those back to the ROM before the test starts.
+
+### Benchmarks
+
+`bench/` has CoreMark (EEMBC's sources with our `core_portme.*` and `ee_printf.c`),
+Dhrystone (riscv-tests' version) and a small runtime for them. `make board-bench` runs
+them on hart 0 through `tools/bench.py`, long enough for a valid CoreMark, and
+`make soc-bench` runs short ones in simulation. With GCC 16.2 at -O2:
+
+| at 48 MHz | CoreMark/MHz | CoreMark | DMIPS/MHz | DMIPS |
+| --- | --- | --- | --- | --- |
+| this core | 2.39 | 114.7 | 0.968 | 46.5 |
+| the core on branch `aigen` | 1.90 | 91.1 | 0.759 | 36.4 |
+
+The code that is timed is the same for both, instruction for instruction: the other core
+had F, D and more, but these programs were built for RV64GC and use none of it. Do not
+build them with `-ffreestanding`, which costs Dhrystone GCC's string builtins.
 
 ### Linux on the board
 

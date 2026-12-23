@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-linux
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-linux board-bench soc-bench
 
 all:
 	cargo build
@@ -345,6 +345,40 @@ FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAM
 fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf
 	tools/board.py --port $(PORT) --timeout 300 test $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf \
 		$(SOC_TESTS) $(SOC_VM_TESTS)
+
+# CoreMark and Dhrystone on the board, or, much shorter, in the simulation of the whole
+# design; bench/ has them. -march is all that differs from how the design before this
+# one, on branch aigen, was measured, and neither program uses what it had besides.
+RTL_BENCH_DIR    := target/bench/rtl
+RTL_BENCH_ARCH   := rv64imac_zicsr_zifencei
+RTL_BENCH_CC     := $(RISCV_PREFIX)gcc -march=$(RTL_BENCH_ARCH) -mabi=lp64 -mcmodel=medany -static \
+	-O2 -ffast-math -fno-common -fno-builtin-printf -fno-tree-loop-distribute-patterns \
+	-nostdlib -nostartfiles -isystem bench/rt/include -Wl,--no-warn-rwx-segments -T tests/soc/link.ld
+RTL_BENCH_RT     := bench/rt/crt.S bench/rt/rt.c
+RTL_BENCH_DEPS   := $(RTL_BENCH_RT) $(wildcard bench/rt/include/*.h) tests/soc/link.ld
+COREMARK_SRC     := $(wildcard bench/coremark/*.c)
+DHRYSTONE_SRC    := $(wildcard bench/dhrystone/*.c) bench/rt/dhry_glue.c
+RTL_BENCH_BOARD  := $(RTL_BENCH_DIR)/coremark-1500.elf $(RTL_BENCH_DIR)/dhrystone-2000000.elf
+RTL_BENCH_SIM    := $(RTL_BENCH_DIR)/coremark-10.elf $(RTL_BENCH_DIR)/dhrystone-2000.elf
+
+# The number in a name is how many passes it makes.
+$(RTL_BENCH_DIR)/coremark-%.elf: $(COREMARK_SRC) $(wildcard bench/coremark/*.h) $(RTL_BENCH_DEPS)
+	@mkdir -p $(@D)
+	$(RTL_BENCH_CC) -Ibench/coremark -DITERATIONS=$* -DPERFORMANCE_RUN=1 \
+		'-DCOMPILER_FLAGS="-O2 -march=$(RTL_BENCH_ARCH)"' $(COREMARK_SRC) $(RTL_BENCH_RT) -o $@
+
+$(RTL_BENCH_DIR)/dhrystone-%.elf: $(DHRYSTONE_SRC) $(wildcard bench/dhrystone/*.h) $(RTL_BENCH_DEPS)
+	@mkdir -p $(@D)
+	$(RTL_BENCH_CC) -std=gnu99 -Ibench/dhrystone -DNUMBER_OF_RUNS=$* \
+		-Ddebug_printf=bench_dprintf -Dprintf=bench_printf \
+		-Wno-implicit-int -Wno-implicit-function-declaration -Wno-return-type \
+		$(DHRYSTONE_SRC) $(RTL_BENCH_RT) -o $@
+
+board-bench: $(RTL_BENCH_BOARD)
+	tools/bench.py --port $(PORT) $(RTL_BENCH_BOARD)
+
+soc-bench: $(SOC_SIM) $(RTL_BENCH_SIM)
+	tools/bench.py --sim $(SOC_SIM) $(RTL_BENCH_SIM)
 
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
