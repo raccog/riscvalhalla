@@ -80,6 +80,7 @@ pub const STVAL: u16 = 0x143;
 pub const SIP: u16 = 0x144;
 pub const STIMECMP: u16 = 0x14d;
 pub const SATP: u16 = 0x180;
+pub const SCOUNTOVF: u16 = 0xda0;
 
 // Physical Memory Protection CSRs (RV64 uses even pmpcfg0..pmpcfg14)
 pub const PMPCFG0: u16 = 0x3a0;
@@ -94,6 +95,17 @@ pub const INSTRET: u16 = 0xc02;
 pub const HPMCOUNTER3: u16 = 0xc03;
 pub const HPMCOUNTER31: u16 = 0xc1f;
 pub const HPM_COUNT: u16 = 29;
+
+pub const MHPMEVENT_OF: u64 = 1 << 63;
+pub const MHPMEVENT_MINH: u64 = 1 << 62;
+pub const MHPMEVENT_SINH: u64 = 1 << 61;
+pub const MHPMEVENT_UINH: u64 = 1 << 60;
+const MHPMEVENT_CONTROL: u64 = MHPMEVENT_OF | MHPMEVENT_MINH | MHPMEVENT_SINH | MHPMEVENT_UINH;
+// Sscofpmf leaves the low 56 bits implementation-defined. Without H,
+// VSINH and VUINH are read-only zero.
+const MHPMEVENT_SELECTOR: u64 = (1 << 56) - 1;
+pub const HPM_CYCLES: u64 = 1;
+pub const HPM_INSTRET: u64 = 2;
 
 // Debug trigger registers
 pub const TSELECT: u16 = 0x7a0;
@@ -200,10 +212,11 @@ pub const MIP_STIP: u64 = 1 << 5;
 pub const MIP_MTIP: u64 = 1 << 7;
 pub const MIP_SEIP: u64 = 1 << 9;
 pub const MIP_MEIP: u64 = 1 << 11;
-pub const S_INT_MASK: u64 = MIP_SSIP | MIP_STIP | MIP_SEIP;
+pub const MIP_LCOFIP: u64 = 1 << 13;
+pub const S_INT_MASK: u64 = MIP_SSIP | MIP_STIP | MIP_SEIP | MIP_LCOFIP;
 pub const ALL_INT_MASK: u64 = S_INT_MASK | MIP_MSIP | MIP_MTIP | MIP_MEIP;
 pub const HW_MIP_MASK: u64 = MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_MEIP;
-pub const SIP_WRITE_MASK: u64 = MIP_SSIP;
+pub const SIP_WRITE_MASK: u64 = MIP_SSIP | MIP_LCOFIP;
 // Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
@@ -231,6 +244,14 @@ pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
 pub const MISA_VAL: u64 =
     MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
+
+fn legalize_mhpmevent(_old: u64, written: u64) -> u64 {
+    let selector = written & MHPMEVENT_SELECTOR;
+    match selector {
+        HPM_CYCLES | HPM_INSTRET => (written & MHPMEVENT_CONTROL) | selector,
+        _ => written & MHPMEVENT_CONTROL,
+    }
+}
 
 // satp.MODE is WARL and must reject unsupported modes whole rather than
 // coercing them, because software probes for Sv39 by writing it and reading back.
@@ -315,6 +336,12 @@ impl CsrEntry {
     }
 }
 
+#[derive(Default)]
+struct HpmEvents {
+    cycles: u32,
+    instret: u32,
+}
+
 pub struct Csrs {
     pub regs: [u64; CSR_REGS],
     /// Hardware-driven interrupt lines (CLINT MSIP/MTIP, PLIC MEIP/SEIP), OR'd
@@ -324,6 +351,9 @@ pub struct Csrs {
     /// Set when the retiring instruction wrote minstret directly so tick_counters
     /// leaves the written value intact rather than incrementing past it.
     pub instret_written: bool,
+    // Skip unconfigured counters on the per-instruction path.
+    active_hpm: u32,
+    step_events: Option<HpmEvents>,
     table: BTreeMap<u16, CsrEntry>,
 }
 
@@ -340,6 +370,8 @@ impl Csrs {
             hw_mip: 0,
             privilege: Privilege::Machine,
             instret_written: false,
+            active_hpm: 0,
+            step_events: None,
             table: BTreeMap::new(),
         };
 
@@ -368,6 +400,7 @@ impl Csrs {
         );
         csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
+        csrs.implement(CsrEntry::new(SCOUNTOVF, 0, 0, 0xffff_fff8));
         csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(
             CsrEntry::new(SENVCFG, 0, ENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
@@ -420,8 +453,9 @@ impl Csrs {
         ));
         for i in 0..HPM_COUNT {
             csrs.implement(CsrEntry::new(MHPMCOUNTER3 + i, 0, u64::MAX, u64::MAX));
-            // Only event 0 ("no event") is implemented; WARL writes legalize to 0.
-            csrs.implement(CsrEntry::new(MHPMEVENT3 + i, 0, 0, u64::MAX));
+            csrs.implement(
+                CsrEntry::new(MHPMEVENT3 + i, 0, u64::MAX, u64::MAX).legalize(legalize_mhpmevent),
+            );
         }
         csrs.implement(CsrEntry::new(TSELECT, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(TDATA1, 0, 0, u64::MAX));
@@ -463,6 +497,8 @@ impl Csrs {
         self.hw_mip = 0;
         self.privilege = Privilege::Machine;
         self.instret_written = false;
+        self.active_hpm = 0;
+        self.step_events = None;
         for entry in self.table.values() {
             if entry.alias.is_none() {
                 self.regs[entry.addr as usize] = entry.reset_value;
@@ -557,6 +593,19 @@ impl Csrs {
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
         let raw = if backing == MIP as usize {
             self.effective_mip_raw()
+        } else if addr == SCOUNTOVF {
+            // M-mode sees every OF bit. S-mode sees zeros for counters
+            // hidden by mcounteren, even when scounteren is all ones.
+            let mut overflow = 0;
+            for i in 0..HPM_COUNT {
+                if self.regs[(MHPMEVENT3 + i) as usize] & MHPMEVENT_OF != 0 {
+                    overflow |= 1 << (i + 3);
+                }
+            }
+            if self.privilege == Privilege::Supervisor {
+                overflow &= self.regs[MCOUNTEREN as usize];
+            }
+            overflow
         } else {
             self.regs[backing]
         };
@@ -603,8 +652,25 @@ impl Csrs {
         if Self::is_fp_csr(addr) {
             self.mark_fp_dirty();
         }
-        if addr == MINSTRET {
-            self.instret_written = true;
+        match addr {
+            MINSTRET => self.instret_written = true,
+            MHPMEVENT3..=MHPMEVENT31 => {
+                let bit = 1 << (addr - MHPMEVENT3 + 3);
+                if value & MHPMEVENT_SELECTOR != 0 {
+                    self.active_hpm |= bit;
+                } else {
+                    self.active_hpm &= !bit;
+                }
+            }
+            MHPMCOUNTER3..=MHPMCOUNTER31 => {
+                // An explicit CSR write wins over the same instruction's increment.
+                if let Some(events) = &mut self.step_events {
+                    let bit = 1 << (addr - MHPMCOUNTER3 + 3);
+                    events.cycles &= !bit;
+                    events.instret &= !bit;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -634,6 +700,59 @@ impl Csrs {
         Ok(old)
     }
 
+    pub(crate) fn begin_step(&mut self) {
+        // Trap entry and xRET change privilege before retirement. Select
+        // events using the mode and configuration that began this step.
+        self.step_events = Some(self.hpm_events());
+    }
+
+    fn hpm_events(&self) -> HpmEvents {
+        let inhibit = match self.privilege {
+            Privilege::Machine => MHPMEVENT_MINH,
+            Privilege::Supervisor => MHPMEVENT_SINH,
+            Privilege::User => MHPMEVENT_UINH,
+        };
+        let mut events = HpmEvents::default();
+        let mut active = self.active_hpm & !(self.regs[MCOUNTINHIBIT as usize] as u32);
+        while active != 0 {
+            let n = active.trailing_zeros();
+            active &= active - 1;
+            let event = self.regs[MHPMEVENT3 as usize + n as usize - 3];
+            if event & inhibit == 0 {
+                match event & MHPMEVENT_SELECTOR {
+                    HPM_CYCLES => events.cycles |= 1 << n,
+                    HPM_INSTRET => events.instret |= 1 << n,
+                    _ => {}
+                }
+            }
+        }
+        events
+    }
+
+    fn tick_hpm(&mut self, retired: bool) {
+        let events = self.step_events.take().unwrap_or_else(|| self.hpm_events());
+        let mut pending = events.cycles;
+        if retired {
+            pending |= events.instret;
+        }
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize - 3;
+            pending &= pending - 1;
+            let counter = &mut self.regs[MHPMCOUNTER3 as usize + i];
+            *counter = counter.wrapping_add(1);
+            if *counter != 0 {
+                continue;
+            }
+            let event = &mut self.regs[MHPMEVENT3 as usize + i];
+            // OF suppresses further requests, but counting continues.
+            // Software acknowledges LCOFIP independently of rearming OF.
+            if *event & MHPMEVENT_OF == 0 {
+                *event |= MHPMEVENT_OF;
+                self.regs[MIP as usize] |= MIP_LCOFIP;
+            }
+        }
+    }
+
     pub fn tick_counters(&mut self, instruction_retired: bool, tick_time: bool) {
         let inhibit = self.regs[MCOUNTINHIBIT as usize];
         if inhibit & 1 == 0 {
@@ -643,8 +762,9 @@ impl Csrs {
             self.regs[MINSTRET as usize] = self.regs[MINSTRET as usize].wrapping_add(1);
         }
         self.instret_written = false;
+        self.tick_hpm(instruction_retired);
         // time tracks a real-time clock rather than retired-instruction counters,
-        // so mcountinhibit (which only gates CY and IR) never stops it.
+        // so mcountinhibit never stops it.
         if tick_time {
             self.regs[TIME as usize] = self.regs[TIME as usize].wrapping_add(1);
         }
@@ -735,7 +855,7 @@ mod tests {
         assert_eq!(csrs.read(MIE).unwrap(), ALL_INT_MASK);
         assert_eq!(csrs.read(SIE).unwrap(), S_INT_MASK);
 
-        // M-mode can write SSIP/STIP/SEIP in mip; S-mode can only write SSIP in sip.
+        // Only SSIP and LCOFIP are writable through sip.
         csrs.write(MIP, ALL_INT_MASK).unwrap();
         assert_eq!(csrs.read(MIP).unwrap(), S_INT_MASK);
         csrs.privilege = Privilege::Supervisor;
@@ -849,7 +969,7 @@ mod tests {
             let pattern = 0x1234_5678_9abc_0000u64 | (i as u64);
 
             // M-mode: mhpmcounter is 64-bit R/W and shadowed by hpmcounter;
-            // hpmcounter rejects writes; mhpmevent legalizes writes to 0.
+            // hpmcounter rejects writes; unsupported selectors leave the control bits intact.
             csrs.privilege = Privilege::Machine;
             csrs.write(mhpm, pattern).unwrap();
             assert_eq!(csrs.read(mhpm).unwrap(), pattern);
@@ -859,7 +979,7 @@ mod tests {
                 Err(Trap::exception(Exception::IllegalInstr, 0))
             );
             csrs.write(event, u64::MAX).unwrap();
-            assert_eq!(csrs.read(event).unwrap(), 0);
+            assert_eq!(csrs.read(event).unwrap(), MHPMEVENT_CONTROL);
 
             // S-mode: trapped until mcounteren[i+3] is set; M-only HPM CSRs always trap.
             csrs.write(MCOUNTEREN, 0).unwrap();
@@ -911,6 +1031,87 @@ mod tests {
                 Err(Trap::exception(Exception::IllegalInstr, 0))
             );
         }
+    }
+
+    #[test]
+    fn sscofpmf_scountovf_shadows_only_visible_counters() {
+        let mut csrs = Csrs::new();
+        let illegal = Trap::exception(Exception::IllegalInstr, 0);
+        csrs.write(MHPMEVENT3, MHPMEVENT_OF).unwrap();
+        csrs.write(MHPMEVENT31, MHPMEVENT_OF).unwrap();
+        csrs.write(MCOUNTEREN, 1 << 31).unwrap();
+        assert_eq!(csrs.read(SCOUNTOVF), Ok((1 << 31) | (1 << 3)));
+        assert_eq!(csrs.write(SCOUNTOVF, 0), Err(illegal));
+        assert_eq!(csrs.read(MIP), Ok(0));
+
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 31));
+        csrs.write(SCOUNTEREN, u64::MAX).unwrap();
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 31));
+        assert_eq!(csrs.write(SCOUNTOVF, 0), Err(illegal));
+        csrs.privilege = Privilege::User;
+        assert_eq!(csrs.read(SCOUNTOVF), Err(illegal));
+    }
+
+    #[test]
+    fn sscofpmf_filters_cycles_and_retirement_by_mode() {
+        let mut csrs = Csrs::new();
+        for (mode, filter) in [
+            (Privilege::Machine, MHPMEVENT_MINH),
+            (Privilege::Supervisor, MHPMEVENT_SINH),
+            (Privilege::User, MHPMEVENT_UINH),
+        ] {
+            csrs.reset();
+            csrs.write(MHPMEVENT3, HPM_CYCLES | filter).unwrap();
+            csrs.write(MHPMEVENT31, HPM_INSTRET | filter).unwrap();
+            for privilege in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+                csrs.privilege = privilege;
+                csrs.tick_counters(false, true);
+                csrs.tick_counters(true, true);
+                assert_eq!(
+                    csrs.regs[MHPMCOUNTER3 as usize],
+                    if privilege == mode { 0 } else { 2 }
+                );
+                assert_eq!(
+                    csrs.regs[MHPMCOUNTER31 as usize],
+                    u64::from(privilege != mode)
+                );
+                csrs.privilege = Privilege::Machine;
+                csrs.write(MHPMCOUNTER3, 0).unwrap();
+                csrs.write(MHPMCOUNTER31, 0).unwrap();
+            }
+        }
+        csrs.write(MCOUNTINHIBIT, 1 << 31).unwrap();
+        csrs.tick_counters(true, true);
+        assert_eq!(csrs.read(MHPMCOUNTER3), Ok(1));
+        assert_eq!(csrs.read(MHPMCOUNTER31), Ok(0));
+    }
+
+    #[test]
+    fn sscofpmf_overflow_acknowledgement_and_rearm_are_independent() {
+        let mut csrs = Csrs::new();
+        csrs.write(MHPMEVENT3, HPM_CYCLES).unwrap();
+        csrs.write(MHPMCOUNTER3, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MIP), Ok(0));
+        csrs.tick_counters(false, true);
+        assert_eq!(csrs.read(HPMCOUNTER3), Ok(0));
+        assert_eq!(csrs.read(MHPMEVENT3), Ok(HPM_CYCLES | MHPMEVENT_OF));
+        assert_eq!(csrs.read(MIP), Ok(MIP_LCOFIP));
+
+        csrs.bitclear(MIP, MIP_LCOFIP).unwrap();
+        csrs.write(MHPMCOUNTER3, u64::MAX).unwrap();
+        csrs.tick_counters(true, true);
+        csrs.tick_counters(true, true);
+        assert_eq!(csrs.read(HPMCOUNTER3), Ok(1));
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 3));
+        assert_eq!(csrs.read(MIP), Ok(0));
+
+        csrs.bitclear(MHPMEVENT3, MHPMEVENT_OF).unwrap();
+        csrs.write(MHPMCOUNTER3, u64::MAX).unwrap();
+        csrs.tick_counters(true, true);
+        csrs.write(MHPMEVENT3, 0).unwrap();
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(0));
+        assert_eq!(csrs.read(MIP), Ok(MIP_LCOFIP));
     }
 
     #[test]

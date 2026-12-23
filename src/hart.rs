@@ -2094,8 +2094,15 @@ impl Hart {
             return None;
         }
 
-        // Priority: MEI, MSI, MTI, SEI, SSI, STI
-        let order = [11, 3, 7, 9, 1, 5];
+        let order = [
+            Interrupt::MachineExternal,
+            Interrupt::MachineSoftware,
+            Interrupt::MachineTimer,
+            Interrupt::SupervisorExternal,
+            Interrupt::SupervisorSoftware,
+            Interrupt::SupervisorTimer,
+            Interrupt::LocalCounterOverflow,
+        ];
 
         let m_pending = pending & !self.csrs.regs[MIDELEG as usize];
         let s_pending = pending & self.csrs.regs[MIDELEG as usize];
@@ -2107,33 +2114,17 @@ impl Hart {
             || (self.csrs.privilege == Privilege::Supervisor
                 && ((self.csrs.regs[MSTATUS as usize] >> MSTATUS_SIE_SHIFT) & 1) == 1);
 
-        for bit in order {
-            if m_enabled && ((m_pending >> bit) & 1) == 1 {
-                return match bit {
-                    1 => Some(Interrupt::SupervisorSoftware),
-                    3 => Some(Interrupt::MachineSoftware),
-                    5 => Some(Interrupt::SupervisorTimer),
-                    7 => Some(Interrupt::MachineTimer),
-                    9 => Some(Interrupt::SupervisorExternal),
-                    11 => Some(Interrupt::MachineExternal),
-                    _ => None,
-                };
+        // Machine-targeted interrupts outrank all delegated interrupts.
+        for (enabled, bits) in [(m_enabled, m_pending), (s_enabled, s_pending)] {
+            if !enabled {
+                continue;
+            }
+            for irq in order {
+                if bits & (1 << irq as u64) != 0 {
+                    return Some(irq);
+                }
             }
         }
-        for bit in order {
-            if s_enabled && ((s_pending >> bit) & 1) == 1 {
-                return match bit {
-                    1 => Some(Interrupt::SupervisorSoftware),
-                    3 => Some(Interrupt::MachineSoftware),
-                    5 => Some(Interrupt::SupervisorTimer),
-                    7 => Some(Interrupt::MachineTimer),
-                    9 => Some(Interrupt::SupervisorExternal),
-                    11 => Some(Interrupt::MachineExternal),
-                    _ => None,
-                };
-            }
-        }
-
         None
     }
 
@@ -2250,8 +2241,9 @@ impl Hart {
         self.last_trap = None;
         self.sync_bus_state();
 
+        self.csrs.begin_step();
         if let Some(wait) = self.wait {
-            let irq_pending = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
+            let irq_pending: bool = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
             let (woke, max_wait) = match wait.kind {
                 WaitKind::Wfi => (irq_pending, WFI_MAX_WAIT),
                 WaitKind::WrsNto => (!self.reserve_valid || irq_pending, WFI_MAX_WAIT),
@@ -3839,7 +3831,7 @@ mod tests {
             0x8000_0200 + 4 * 7
         );
 
-        // Interrupt priority order: MEI > MSI > MTI > SEI > SSI > STI.
+        // Interrupt priority order: MEI > MSI > MTI > SEI > SSI > STI > LCOFI.
         hart.csrs.write(MIDELEG, 0).unwrap();
         hart.csrs.write(MIE, ALL_INT_MASK).unwrap();
         hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
@@ -3860,8 +3852,11 @@ mod tests {
             hart.pending_interrupt(),
             Some(Interrupt::SupervisorSoftware)
         );
-        hart.csrs.write(MIP, MIP_STIP).unwrap();
+        hart.csrs.write(MIP, MIP_STIP | MIP_LCOFIP).unwrap();
         assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+        hart.csrs.write(MIP, MIP_LCOFIP).unwrap();
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::LocalCounterOverflow));
+        hart.csrs.write(MIP, MIP_STIP).unwrap();
 
         // Delegated S-mode interrupt is masked in M-mode, gated by SIE in S-mode, always enabled in U-mode.
         hart.csrs.write(MIDELEG, S_INT_MASK).unwrap();
@@ -4749,6 +4744,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sscofpmf_delegated_overflow_vectors_to_supervisor() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0, 0x1000);
+        hart.pc = 0;
+        hart.store(0, 4, 0x13).unwrap(); // nop
+        hart.csrs.write(STVEC, 0x101).unwrap();
+        hart.csrs.write(MIDELEG, MIP_LCOFIP).unwrap();
+        hart.csrs.write(SIE, MIP_LCOFIP).unwrap();
+        hart.csrs.write(MCOUNTEREN, 1 << 31).unwrap();
+        hart.csrs.write(MHPMEVENT31, HPM_INSTRET).unwrap();
+        hart.csrs.write(MHPMCOUNTER31, u64::MAX).unwrap();
+        hart.csrs.privilege = Privilege::User;
+        hart.step();
+        assert_eq!(hart.pc, 4);
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert_eq!(hart.pc, 0x100 + 4 * 13);
+        assert_eq!(hart.csrs.read(SCAUSE), Ok((1 << 63) | 13));
+        assert_eq!(hart.csrs.read(SEPC), Ok(4));
+        assert_eq!(hart.csrs.read(HPMCOUNTER31), Ok(0));
+        assert_eq!(hart.csrs.bitclear(SIP, MIP_LCOFIP), Ok(MIP_LCOFIP));
+        assert_eq!(hart.csrs.read(SIP), Ok(0));
+        assert_eq!(hart.csrs.read(SCOUNTOVF), Ok(1 << 31));
+    }
+
+    #[test]
+    fn sscofpmf_counts_in_the_mode_that_started_the_step() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0, 0x1000);
+        hart.pc = 0;
+        let mret = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
+        hart.store(0, 4, mret as u64).unwrap();
+        hart.csrs.write(MEPC, 4).unwrap();
+        hart.csrs.write(MSTATUS, 0).unwrap();
+        hart.csrs
+            .write(MHPMEVENT3, HPM_CYCLES | MHPMEVENT_MINH)
+            .unwrap();
+        hart.csrs
+            .write(MHPMEVENT31, HPM_INSTRET | MHPMEVENT_UINH)
+            .unwrap();
+        hart.step(); // MRET retires in M-mode.
+        assert_eq!(hart.csrs.privilege, Privilege::User);
+        assert_eq!(hart.csrs.regs[MHPMCOUNTER3 as usize], 0);
+        hart.step(); // The illegal instruction in U-mode consumes a cycle.
+        assert_eq!(hart.csrs.privilege, Privilege::Machine);
+        assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(1));
+        assert_eq!(hart.csrs.read(MHPMCOUNTER31), Ok(1));
+    }
+
+    #[test]
+    fn sscofpmf_counter_write_cannot_generate_overflow() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0, 0x1000);
+        hart.pc = 0;
+        let csrw = ((MHPMCOUNTER3 as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
+        hart.store(0, 4, csrw as u64).unwrap();
+        hart.store(4, 4, 0x13).unwrap();
+        hart.regs.set(1, u64::MAX);
+        hart.csrs.write(MHPMEVENT3, HPM_INSTRET).unwrap();
+        hart.csrs.write(MIE, MIP_LCOFIP).unwrap();
+        hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+        hart.step();
+        assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(u64::MAX));
+        assert_eq!(hart.csrs.read(MIP), Ok(0));
+        hart.step();
+        assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(0));
+        hart.step();
+        assert_eq!(hart.csrs.read(MCAUSE), Ok((1 << 63) | 13));
+        assert_eq!(hart.csrs.read(MEPC), Ok(8));
     }
 
     #[test]

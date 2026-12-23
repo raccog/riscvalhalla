@@ -29,6 +29,7 @@ pub enum Interrupt {
     MachineTimer = 7,
     SupervisorExternal = 9,
     MachineExternal = 11,
+    LocalCounterOverflow = 13,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,7 @@ impl Trap {
                 7 => "machine timer interrupt",
                 9 => "supervisor external interrupt",
                 11 => "machine external interrupt",
+                13 => "local counter overflow interrupt",
                 _ => "unknown interrupt",
             }
         } else {

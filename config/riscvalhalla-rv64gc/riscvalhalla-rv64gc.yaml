@@ -55,6 +55,7 @@ implemented_extensions:
   - { name: Svnapot, version: "= 1.0.0" }
   - { name: Svpbmt, version: "= 1.0.0" }
   - { name: Ssccptr, version: "= 1.0" }
+  - { name: Sscofpmf, version: "= 1.0.0" }
   - { name: Sscounterenw, version: "= 1.0.0" }
   - { name: Sstc, version: "= 1.0.0" }
   - { name: Sstvala, version: "= 1.0" }
@@ -263,7 +264,7 @@ params:
       true,
       true,
     ]
-  HPM_EVENTS: [0]
+  HPM_EVENTS: [0, 1, 2]
   MCOUNTENABLE_EN:
     [
       true,
