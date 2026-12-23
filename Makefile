@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests fpga fpga-program fpga-run fpga-tests
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests
 
 all:
 	cargo build
@@ -185,11 +185,13 @@ CORE_SRC := rtl/riscv_pkg.sv $(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv))
 SOC_SRC  := $(CORE_SRC) $(wildcard rtl/soc/*.sv)
 
 rtl-lint:
-	for harts in 1 3; do \
+	for harts in 1 2 3; do \
 		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
 			$(CORE_SRC) rtl/tb/tb_top.sv || exit 1; \
 	done
-	verilator --lint-only -Wall --top-module soc $(SOC_SRC)
+	for harts in 1 2; do \
+		verilator --lint-only -Wall --top-module soc -GHARTS=$$harts $(SOC_SRC) || exit 1; \
+	done
 
 # Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
 # `rtl` binary, such as --commits or --vcd <file>.
@@ -245,6 +247,24 @@ soc-sim: $(SOC_SIM)
 
 soc-tests: $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
+
+# Two cores: a program for both, with the devices' second set of registers, then the
+# tests for one core, which the second sits out.
+SOC_SMP_SIM := $(SOC_DIR)/sim2/Vsoc
+
+$(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
+	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc -GHARTS=2 \
+		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
+		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
+
+soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/smp.elf
+	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_DIR)/smp.elf $(SOC_PROGRAMS) $(SOC_TESTS)
+
+# The program for two cores as tests/rtl.rs has it, so that `cargo test` needs no
+# RISC-V compiler. Rebuild it after a change to the source.
+tests/support/smp.bin: tests/soc/smp.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
+	$(MAKE) $(SOC_DIR)/smp.elf
+	$(RISCV_PREFIX)objcopy -O binary $(SOC_DIR)/smp.elf $@
 
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
 FPGA_DIR := target/fpga

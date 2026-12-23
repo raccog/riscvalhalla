@@ -6,13 +6,18 @@
 #
 #   'L' addr:8 len:4 data   write memory; the answer is 'K' and the sum of the bytes:4
 #   'R' addr:8 len:4        read memory; the answer is the data, 'K' and the sum:4
-#   'J' addr:8 a1:8         call a program, with mhartid in a0
+#   'J' addr:8 a1:8         call a program, with mhartid in a0, on every hart
 #
 # and gets '?' for any other byte. A program is called in M mode. It finishes by
 # returning, or by jumping to 0x1008 in M mode, with a status in a0. Then the ROM
 # sends 0x04 and a0:8. A trap that nothing else handles sends 0x15, mcause:8,
 # mepc:8 and mtval:8. After either, the ROM takes commands again. It uses no RAM.
+#
+# Hart 0 does all that. Any others wait here for a program, and again once it returns
+# on them. They get its address and a1 through their mtimecmp registers.
 
+    .equ CLINT, 0x02000000
+    .equ MTIMECMP, 0x4000
     .equ UART, 0x10000000
     .equ RBR, 0
     .equ THR, 0
@@ -30,6 +35,8 @@ _start:
     j     reset
     .balign 8
 exit:                           # 0x1008
+    csrr  t0, mhartid
+    bnez  t0, park
     mv    s1, a0
     jal   s11, setup
     li    a0, 0x04
@@ -39,6 +46,8 @@ exit:                           # 0x1008
     j     command
 
 reset:
+    csrr  t0, mhartid
+    bnez  t0, park
     jal   s11, setup
     la    s1, banner
 1:  lbu   a0, 0(s1)
@@ -107,10 +116,56 @@ jump:
     li    a1, 8
     jal   getn
     mv    a1, a0
-    csrr  a0, mhartid
+    li    t1, CLINT + 4
+    li    t2, CLINT + MTIMECMP + 8
+    li    t3, 1
+1:  sd    s1, 0(t2)             # what no hart has reads zero
+    ld    t0, 0(t2)
+    bne   t0, s1, 4f
+    sw    t3, 0(t1)
+2:  lw    t0, 0(t1)             # it clears its msip when it has read this
+    bnez  t0, 2b
+    sd    a1, 0(t2)
+    sw    t3, 0(t1)
+3:  lw    t0, 0(t1)
+    bnez  t0, 3b
+    addi  t1, t1, 4
+    addi  t2, t2, 8
+    j     1b
+4:  csrr  a0, mhartid
     la    ra, exit
     fence.i
     jr    s1
+
+# The other harts: t0 = mhartid.
+park:
+    csrw  mstatus, zero         # so that an interrupt ends a WFI and does no more
+    csrw  satp, zero
+    sfence.vma
+    la    t1, trap
+    csrw  mtvec, t1
+    li    t1, 1 << 3
+    csrw  mie, t1
+    li    t1, CLINT
+    slli  t2, t0, 3
+    add   t2, t2, t1
+    li    t3, MTIMECMP
+    add   t2, t2, t3            # its mtimecmp
+    slli  t0, t0, 2
+    add   t1, t1, t0            # its msip
+1:  wfi
+    lw    t0, 0(t1)
+    beqz  t0, 1b
+    ld    s1, 0(t2)
+    sw    zero, 0(t1)
+2:  lw    t0, 0(t1)
+    beqz  t0, 2b
+    ld    a1, 0(t2)
+    li    t0, -1
+    sd    t0, 0(t2)
+    csrw  mie, zero
+    sw    zero, 0(t1)
+    j     4b
 
 # Undoes what a program may have left behind. Returns to s11.
 setup:
