@@ -304,7 +304,7 @@ triggers. Misaligned loads and stores work; misaligned atomics trap.
   compressed instructions first.
 - `memory_system.sv` — the caches of any number of cores: `icache.sv`, `dcache.sv`
   and `coherent_bus.sv`, which joins them; see "Caches" below.
-- `tb/` — the Verilator top level, for one core or three, which reads the CSRs and
+- `tb/` — the Verilator top level, for one to three cores, which reads the CSRs and
   cache states by hierarchical reference, and its C interface. `src/rtl/` drives
   that with this crate's `Bus` for memory and devices, and `src/rtl.rs` makes a
   `Commit` of each retirement.
@@ -389,8 +389,49 @@ COHERENCE_SEEDS=0..4000 cargo test --release --features rtl --test coherence
 
 Then break what you changed on purpose, and see that a test fails.
 
-`HART_ID` is a parameter of the core. The testbench's interrupt lines go to hart 0
-only, since `Clint` and `Plic` know of one hart.
+### Several cores
+
+`HARTS` is a parameter of `soc.sv`, `memory_system.sv`, `clint.sv`, `plic.sv` and
+`tb_top.sv`, and 1 by default. Hart `h` has `msip` at `4*h`, `mtimecmp` at
+`0x4000 + 8*h`, and PLIC contexts `2*h` (M) and `2*h + 1` (S), in the RTL and in
+`Clint::with_harts` and `Plic::with_harts`. There is one `mtime`. The simulator itself
+has one hart; `Bus::hart_lines` is for the RTL's others.
+
+- `linux --rtl --harts 2` and `rtl --harts 2` run two cores, up to 3 (`RTL_HARTS` in
+  `build.rs`). They need the caches, and Spike cannot be their reference.
+- `make linux-rtl HARTS=2` boots `Image-smp`, which `SMP=1` makes
+  `scripts/build-linux.sh` build with `config/linux/smp.config`. The firmware and
+  initramfs are those of one hart: OpenSBI finds the harts in the device tree, where
+  `LinuxDtbConfig::harts` puts them, and has HSM, IPIs and remote fences.
+- `tests/soc/smp.c` is a program for two harts. `make soc-smp-tests` runs it on
+  `soc.sv` with two cores, then all of `soc-tests`; `two_harts` in `tests/rtl.rs` runs
+  it in lockstep, from `tests/support/smp.bin`. After a change to the source, run
+  `make tests/support/smp.bin`.
+- `random_programs_on_several_harts` has two or three run one random program, over the
+  same code, data and page tables. After a change to the core or caches, run more with
+  `RTL_SEEDS`. It meets the two differences above, 8 times in 3,500.
+
+In lockstep every core has a reference `Hart` with RAM of its own. An access takes
+effect in the cycle in which it is answered, and in that cycle `RtlCore::share_stores`
+makes it in the other references and clears their reservations; the instruction then
+retires and is checked against its own. What is checked is as with one hart: the pc,
+registers, CSRs, traps and stores, so a load must return what the last store by any
+hart left there, and an SC must fail if another hart has written to the line. After a
+store the doubleword at the physical address the core used is compared too.
+
+This much is taken from the RTL:
+
+- interrupt lines, `mtime`, and what devices return, as with one hart;
+- the order of accesses to memory, which `Machine` checks for the caches: each answer
+  has to be the last value stored;
+- that an SC failed. One may fail for no reason;
+- when each half of a load across two doublewords was made, if another hart wrote to
+  the first in between. The parts of an AMO get no such allowance;
+- which of several PTEs a translation used. If the page tables as they are do not give
+  the core's page or fault, any PTE will do that its walker has read since the hart's
+  last SFENCE.VMA (`Machine::walked`, `translate_as_hart`). An SFENCE.VMA for one address
+  ends that for its leaf PTEs, but not where it names another ASID than the current;
+- old code until FENCE.I, as with one hart.
 
 ### Speed
 
@@ -417,7 +458,7 @@ hardware from one.
 `rtl/soc/` puts devices and DRAM around the core and its caches, at the simulator's
 addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2.
 
-- `soc.sv` — the core, `memory_system`, `dram_bridge.sv` and `peripherals.sv`: the
+- `soc.sv` — the cores, `memory_system`, `dram_bridge.sv` and `peripherals.sv`: the
   boot ROM (`0x1000`), CLINT, PLIC and UART behind an address decoder. Anything else
   is an access fault. The header of `peripherals.sv` gives the port that every
   device has.
@@ -434,6 +475,8 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   after each reset. Do not edit the Verilog.
 - `fpga/bootrom.S` — loads programs over the UART at 3 Mbaud, runs them, and
   reports how they end, or the trap that ended them. Its header has the protocol.
+  Harts other than 0 wait there for an IPI, and run each program too. `start.S` sends
+  them to `other_main`, or back if there is none.
 - `tools/board.py` — the other end of that, for the board (`--port`, which needs
   pyserial) or the simulation (`--sim`). It patches riscv-tests to hand `tohost` to
   the boot ROM. Between programs the board needs no reset unless one hangs; then
