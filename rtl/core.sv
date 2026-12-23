@@ -1,6 +1,5 @@
-// A multicycle RV64I core: one instruction at a time, in the order fetch,
-// execute, memory. Each state does one thing, so that the M, A and Sv39 units
-// can be added as states without touching the others.
+// A multicycle RV64IMA core: one instruction at a time, in the order fetch,
+// execute, memory.
 //
 // Both buses carry one request at a time. The core holds `valid` and the
 // request until the cycle in which `ready` is high; read data and `err` belong
@@ -57,12 +56,14 @@ module core
     output logic [63:0] retire_mtime,
     output logic        sleeping           // waiting in WFI
 );
-  typedef enum logic [2:0] {
+  typedef enum logic [3:0] {
     S_START,  // sample the interrupt lines
     S_FETCH,
     S_EXEC,
+    S_MULDIV,
     S_MEM,    // the first or only bus access of a load or store
     S_MEM2,   // the rest of one that crosses a doubleword
+    S_AMO,    // the write of an AMO, after S_MEM has read
     S_WFI,
     S_TRAP
   } state_t;
@@ -140,6 +141,21 @@ module core
     if (funct3[0]) branch_taken = !branch_taken;
   end
 
+  logic        muldiv_start, muldiv_done;
+  logic [63:0] muldiv_result;
+
+  muldiv muldiv (
+      .clk,
+      .rst,
+      .start(muldiv_start),
+      .funct3,
+      .word(ctrl.word),
+      .a(rs1_data),
+      .b(rs2_data),
+      .done(muldiv_done),
+      .result(muldiv_result)
+  );
+
   // ----------------------------------------------------------------- CSRs
 
   logic        csr_commit, csr_illegal, trap_commit, mret_commit, done;
@@ -187,7 +203,7 @@ module core
 
   // An access is laid out over two doublewords; the second is used only when
   // the address is misaligned enough to reach it.
-  logic [63:0]  ea_q, load_low_q;
+  logic [63:0]  ea_q, load_q, store_data;
   logic [15:0]  mem_be;
   logic [127:0] mem_wdata, mem_rdata;
   logic         mem_crosses;
@@ -196,8 +212,8 @@ module core
   always_comb begin
     mem_be = 16'((16'd1 << (4'd1 << funct3[1:0])) - 16'd1) << ea_q[2:0];
     mem_crosses = mem_be[15:8] != 8'b0;
-    mem_wdata = {64'b0, rs2_data} << {ea_q[2:0], 3'b000};
-    mem_rdata = state_q == S_MEM2 ? {dmem_rdata, load_low_q} : {64'b0, dmem_rdata};
+    mem_wdata = {64'b0, store_data} << {ea_q[2:0], 3'b000};
+    mem_rdata = state_q == S_MEM2 ? {dmem_rdata, load_q} : {64'b0, dmem_rdata};
     load_data = 64'(mem_rdata >> {ea_q[2:0], 3'b000});
     unique case (funct3)
       3'b000:  load_data = {{56{load_data[7]}}, load_data[7:0]};
@@ -210,10 +226,43 @@ module core
     endcase
   end
 
-  assign dmem_valid = state_q == S_MEM || state_q == S_MEM2;
-  assign dmem_we    = ctrl.unit == UNIT_STORE;
+  // The value an AMO read is in load_q while it writes.
+  logic [63:0] amo_result;
+
+  amo_alu amo_alu (
+      .funct5(insn_q[31:27]),
+      .word(!funct3[0]),
+      .old(load_q),
+      .rs2(rs2_data),
+      .result(amo_result)
+  );
+
+  assign store_data = state_q == S_AMO ? amo_result : rs2_data;
+
+  // LR reserves the doubleword it reads from. An SC must match its size.
+  logic        reserved_q, sc_success, access_ok;
+  logic        reserved_double_q;
+  logic [60:0] reserved_addr_q;
+
+  assign sc_success = reserved_q && reserved_double_q == funct3[0] && reserved_addr_q == ea_q[63:3];
+  assign access_ok  = dmem_valid && dmem_ready && !dmem_err;
+
+  always_ff @(posedge clk) begin
+    if (rst) reserved_q <= 1'b0;
+    else if (access_ok && ctrl.unit == UNIT_LR) begin
+      reserved_q        <= 1'b1;
+      reserved_double_q <= funct3[0];
+      reserved_addr_q   <= ea_q[63:3];
+    end else if (access_ok && ctrl.unit == UNIT_SC) reserved_q <= 1'b0;
+  end
+
+  assign dmem_valid = state_q == S_MEM || state_q == S_MEM2 || state_q == S_AMO;
+  assign dmem_we    = ctrl.unit == UNIT_STORE || ctrl.unit == UNIT_SC || state_q == S_AMO;
   assign dmem_addr  = {ea_q[63:3] + 61'(state_q == S_MEM2), 3'b000};
-  assign dmem_be    = state_q == S_MEM2 ? mem_be[15:8] : mem_be[7:0];
+  // An SC without its reservation still asks, for no bytes, because it must
+  // report an access fault all the same.
+  assign dmem_be    = state_q == S_MEM2 ? mem_be[15:8]
+      : ctrl.unit == UNIT_SC && !sc_success ? 8'b0 : mem_be[7:0];
   assign dmem_wdata = state_q == S_MEM2 ? mem_wdata[127:64] : mem_wdata[63:0];
 
   assign imem_valid = state_q == S_FETCH;
@@ -235,6 +284,7 @@ module core
     csr_commit  = 1'b0;
     mret_commit = 1'b0;
     trap_commit = 1'b0;
+    muldiv_start = 1'b0;
     trap_set    = 1'b0;
     trap_cause  = EXC_ILLEGAL;
     trap_tval   = '0;
@@ -276,6 +326,20 @@ module core
             rd_we   = 1'b0;
             state_d = S_MEM;
           end
+          UNIT_LR, UNIT_SC, UNIT_AMO: begin
+            done       = 1'b0;
+            rd_we      = 1'b0;
+            state_d    = S_MEM;
+            trap_set   = alu_result[1:0] != 2'b00 || (funct3[0] && alu_result[2]);
+            trap_cause = ctrl.unit == UNIT_LR ? EXC_LOAD_MISALIGNED : EXC_STORE_MISALIGNED;
+            trap_tval  = alu_result;
+          end
+          UNIT_MULDIV: begin
+            done         = 1'b0;
+            rd_we        = 1'b0;
+            muldiv_start = 1'b1;
+            state_d      = S_MULDIV;
+          end
           UNIT_CSR: begin
             rd_data    = csr_rdata;
             csr_commit = 1'b1;
@@ -313,18 +377,30 @@ module core
         end
       end
 
-      S_MEM, S_MEM2:
+      S_MULDIV: begin
+        done    = muldiv_done;
+        rd_we   = muldiv_done;
+        rd_data = muldiv_result;
+      end
+
+      S_MEM, S_MEM2, S_AMO:
       if (dmem_ready) begin
         if (dmem_err) begin
           trap_set   = 1'b1;
-          trap_cause = ctrl.unit == UNIT_STORE ? EXC_STORE_ACCESS : EXC_LOAD_ACCESS;
+          trap_cause = ctrl.unit inside {UNIT_LOAD, UNIT_LR} ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
           trap_tval  = ea_q;
         end else if (state_q == S_MEM && mem_crosses) begin
           state_d = S_MEM2;
+        end else if (state_q == S_MEM && ctrl.unit == UNIT_AMO) begin
+          state_d = S_AMO;
         end else begin
           done    = 1'b1;
           rd_we   = ctrl.rd_we;
-          rd_data = load_data;
+          unique case (ctrl.unit)
+            UNIT_SC:  rd_data = {63'b0, !sc_success};
+            UNIT_AMO: rd_data = load_q;
+            default:  rd_data = load_data;
+          endcase
         end
       end
 
@@ -359,7 +435,9 @@ module core
     if (state_q == S_START) insn_q <= '0;
     if (state_q == S_FETCH) insn_q <= imem_err ? '0 : pc_q[2] ? imem_rdata[63:32] : imem_rdata[31:0];
     if (state_q == S_EXEC) ea_q <= alu_result;
-    if (state_q == S_MEM) load_low_q <= dmem_rdata;
+    // Kept for the second half of a crossing load, which wants the bus's
+    // doubleword, or for the write of an AMO, which wants the value.
+    if (state_q == S_MEM) load_q <= ctrl.unit == UNIT_AMO ? load_data : dmem_rdata;
 
     if (trap_set) begin
       trap_irq_q   <= state_q == S_START;
@@ -383,10 +461,10 @@ module core
     retire_rd_we      <= rd_we;
     retire_rd         <= insn_q[11:7];
     retire_rd_data    <= rd_data;
-    retire_store      <= !trap_commit && ctrl.unit == UNIT_STORE;
+    retire_store      <= dmem_valid && dmem_we && dmem_be != 8'b0;
     retire_store_addr <= ea_q;
     retire_store_len  <= 4'd1 << funct3[1:0];
-    retire_store_data <= rs2_data;
+    retire_store_data <= store_data;
     retire_irq_lines  <= irq_q;
     retire_mtime      <= mtime_q;
   end

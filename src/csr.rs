@@ -845,9 +845,11 @@ impl Csrs {
                 MCOUNTEREN => (COUNTERS, COUNTERS),
                 MCOUNTINHIBIT => (COUNTERS & !2, COUNTERS & !2),
                 MENVCFG => (MENVCFG_FIOM, u64::MAX),
+                MEPC if isa.c => (!1, u64::MAX),
+                MEPC => (!3, u64::MAX),
                 MHPMCOUNTER3..=MHPMCOUNTER31 | MHPMEVENT3..=MHPMEVENT31 => (0, 0),
                 CYCLE | TIME | INSTRET | MVENDORID | MARCHID | MIMPID | MHARTID | MCONFIGPTR
-                | MISA | MTVEC | MSCRATCH | MEPC | MCAUSE | MTVAL | MCYCLE | MINSTRET => {
+                | MISA | MTVEC | MSCRATCH | MCAUSE | MTVAL | MCYCLE | MINSTRET => {
                     (entry.write_mask, entry.read_mask)
                 }
                 _ if !isa.s => return false,

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[allow(dead_code)]
 #[path = "support/elf_discovery.rs"]
@@ -11,8 +12,8 @@ mod elf_discovery;
 mod random_program;
 
 use elf_discovery::{ARCH_TESTS_DIR, RISCV_TESTS_DIR};
-use random_program::{Rng, random_program};
-use riscvalhalla::platform::{CLINT_BASE, CLINT_SIZE, DRAM_BASE, DRAM_SIZE};
+use random_program::{CLINT_BASE, Rng, random_program};
+use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE};
 use riscvalhalla::rtl::{RtlCore, RtlOptions, core_isa, run_elf};
 use riscvalhalla::{Clint, Elf, Hart};
 
@@ -89,11 +90,30 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
 fn random_programs() {
     let seeds = std::env::var("RTL_SEEDS").unwrap_or("0..40".to_string());
     let (first, last) = seeds.split_once("..").expect("RTL_SEEDS=first..last");
-    let mut traps = BTreeMap::new();
-    for seed in first.parse().unwrap()..last.parse().unwrap() {
-        for (cause, count) in run_random(seed, 20_000) {
-            *traps.entry(cause).or_insert(0) += count;
+    let last: u64 = last.parse().unwrap();
+    let next = AtomicU64::new(first.parse().unwrap());
+    let run_some = || {
+        let mut traps = BTreeMap::new();
+        loop {
+            let seed = next.fetch_add(1, Ordering::Relaxed);
+            if seed >= last {
+                return traps;
+            }
+            for (cause, count) in run_random(seed, 20_000) {
+                *traps.entry(cause).or_insert(0) += count;
+            }
         }
-    }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut traps = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(run_some)).collect();
+        for worker in workers {
+            // The worker has already printed why it failed.
+            for (cause, count) in worker.join().expect("a random program failed") {
+                *traps.entry(cause).or_insert(0) += count;
+            }
+        }
+    });
     println!("traps taken (interrupt, cause): {traps:?}");
 }

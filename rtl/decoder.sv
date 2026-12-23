@@ -126,6 +126,22 @@ module decoder
           default: ctrl.unit = UNIT_ILLEGAL;
         endcase
         if (ctrl.word && !(funct3 inside {3'b000, 3'b001, 3'b101})) ctrl.unit = UNIT_ILLEGAL;
+        // Only the high halves of a product have no W form.
+        if (funct7 == 7'b0000001)
+          ctrl.unit = ctrl.word && funct3 inside {3'b001, 3'b010, 3'b011} ? UNIT_ILLEGAL : UNIT_MULDIV;
+      end
+
+      OP_AMO: begin
+        ctrl.rd_we = 1'b1;
+        ctrl.imm   = '0;
+        if (funct3[2:1] == 2'b01)
+          unique case (insn[31:27])
+            5'b00010: if (insn[24:20] == 5'd0) ctrl.unit = UNIT_LR;
+            5'b00011: ctrl.unit = UNIT_SC;
+            5'b00001, 5'b00000, 5'b00100, 5'b01100, 5'b01000,
+            5'b10000, 5'b10100, 5'b11000, 5'b11100: ctrl.unit = UNIT_AMO;
+            default: ;
+          endcase
       end
 
       // FENCE and FENCE.I have nothing to order in a core that finishes each

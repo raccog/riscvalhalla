@@ -37,7 +37,7 @@ module csr
     output logic [5:0] irq_cause,
     output logic       irq_wake    // WFI may finish
 );
-  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 8) | (1 << 20))};
+  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 8) | (1 << 12) | (1 << 20))};
   localparam logic [63:0] MIE_MASK = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
   // cycle, time and instret; the other hpmcounters do not exist.
   localparam logic [63:0] COUNTER_MASK = 64'h7;

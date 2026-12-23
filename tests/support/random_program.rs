@@ -6,8 +6,12 @@
 //! themselves; the lockstep reference does.
 
 use riscvalhalla::isa::IsaSubset;
-use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE};
+use riscvalhalla::platform::DRAM_BASE;
 
+/// Away from its usual place at 1 << 25, which random operands hit. The
+/// simulator lets a misaligned access reach a device whole, and the core splits
+/// it, so only the trap handler may use the CLINT.
+pub const CLINT_BASE: u64 = 0x5a5a_0000;
 const CODE: u64 = DRAM_BASE + 0x1000;
 const CODE_INSNS: usize = 3000;
 const DATA: u64 = DRAM_BASE + 0x10_0000;
@@ -186,6 +190,8 @@ fn trap_handler() -> Asm {
     a.push(i_type(200, T1, 0, T1, OP_IMM));
     a.li(T0, CLINT_BASE + 0x4000);
     a.push(s_type(0, T1, T0, 3));
+    // Leave no pointer to the CLINT behind.
+    a.push(i_type(0, 0, 0, T0, OP_IMM));
     a.push(0x3020_0073);
 
     let offset = |from: usize, to: usize| (to as i32 - from as i32) * 4;
@@ -298,7 +304,7 @@ impl Generator<'_> {
                 0x1200_0073, // sfence.vma
                 0x1050_0073, // wfi
             ]),
-            _ => match self.rng.next() as u32 | 3 {
+            _ => match (self.rng.next() as u32 & !(31 << 7)) | rd << 7 | 3 {
                 insn if !self.isa.c && matches!(insn & 0x7f, 0x63 | 0x67 | 0x6f) => u32::MAX,
                 insn => insn,
             },
@@ -311,7 +317,8 @@ impl Generator<'_> {
         let funct5 = self.rng.pick(&[0, 1, 2, 2, 2, 3, 3, 3, 4, 8, 12, 16, 20, 24, 28]);
         let rs2 = if funct5 == 2 { 0 } else { rs2 };
         let aq_rl = self.rng.below(4) as u32;
-        r_type(funct5 << 2 | aq_rl, rs2, DATA_PTR, self.rng.pick(&[2, 3]), rd, 0x2f)
+        let rs1 = if self.rng.chance(95) { DATA_PTR } else { rd };
+        r_type(funct5 << 2 | aq_rl, rs2, rs1, self.rng.pick(&[2, 3]), rd, 0x2f)
     }
 
     /// A compressed instruction, or `None` if this one would write a reserved

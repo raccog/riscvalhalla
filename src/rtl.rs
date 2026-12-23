@@ -214,7 +214,8 @@ impl RtlCore {
         let len = outputs.dmem_be.count_ones() as u64;
         let bus = &mut self.system.bus;
         let mut rdata = 0;
-        let mut error = false;
+        // No bytes means only to ask whether the address can be written.
+        let mut error = len == 0 && !bus.contains(outputs.dmem_addr, 1);
         let mut offset = first;
         while offset < first + len {
             // A device is accessed only with a size and alignment it could have

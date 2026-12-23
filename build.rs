@@ -127,7 +127,7 @@ const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
 
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
-const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64mi-p"];
+const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64um-p", "rv64ua-p", "rv64mi-p"];
 const RTL_ARCH_TEST_GROUPS: &[&str] = &[];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // The simulator always has C, so it never faults on a misaligned target.

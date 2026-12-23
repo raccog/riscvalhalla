@@ -16,6 +16,7 @@ package riscv_pkg;
   localparam logic [6:0] OP_STORE     = 7'b0100011;
   localparam logic [6:0] OP_IMM       = 7'b0010011;
   localparam logic [6:0] OP_IMM_32    = 7'b0011011;
+  localparam logic [6:0] OP_AMO       = 7'b0101111;
   localparam logic [6:0] OP_REG       = 7'b0110011;
   localparam logic [6:0] OP_REG_32    = 7'b0111011;
   localparam logic [6:0] OP_MISC_MEM  = 7'b0001111;
@@ -30,6 +31,10 @@ package riscv_pkg;
     UNIT_JALR,
     UNIT_LOAD,
     UNIT_STORE,
+    UNIT_MULDIV,
+    UNIT_LR,
+    UNIT_SC,
+    UNIT_AMO,
     UNIT_CSR,
     UNIT_ECALL,
     UNIT_EBREAK,
@@ -72,7 +77,9 @@ package riscv_pkg;
   localparam logic [5:0] EXC_INSTR_ACCESS     = 6'd1;
   localparam logic [5:0] EXC_ILLEGAL          = 6'd2;
   localparam logic [5:0] EXC_BREAKPOINT       = 6'd3;
+  localparam logic [5:0] EXC_LOAD_MISALIGNED  = 6'd4;
   localparam logic [5:0] EXC_LOAD_ACCESS      = 6'd5;
+  localparam logic [5:0] EXC_STORE_MISALIGNED = 6'd6;
   localparam logic [5:0] EXC_STORE_ACCESS     = 6'd7;
   localparam logic [5:0] EXC_ECALL_U          = 6'd8;
 
