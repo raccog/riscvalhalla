@@ -41,6 +41,8 @@ Options:
   --lockstep <reference>    Check each step against spike or self (slow)
   --rtl                     Run on the SystemVerilog core instead, which is rv64imac
                             (needs --features rtl; `self` is then the simulator)
+  --no-caches               Run it without its caches, which a --disk needs
+  --latency <cycles>        How long its memory takes to answer (default: 1)
   -h, --help                Show this help message
 
 Interactive controls (when stdin is a TTY):
@@ -64,6 +66,8 @@ struct Args {
     trace: bool,
     lockstep: Option<String>,
     rtl: bool,
+    no_caches: bool,
+    latency: u64,
 }
 
 fn unescape_input(s: &str) -> Vec<u8> {
@@ -108,6 +112,8 @@ fn parse_args() -> Result<Args, String> {
     let mut trace = false;
     let mut lockstep = None;
     let mut rtl = false;
+    let mut no_caches = false;
+    let mut latency = 1;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -201,6 +207,15 @@ fn parse_args() -> Result<Args, String> {
                 rtl = true;
                 isa = Some(IsaSubset::RV64IMAC);
             }
+            "--no-caches" => no_caches = true,
+            "--latency" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--latency requires a number".to_string())?;
+                latency = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --latency: {raw}"))?;
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
             path => {
@@ -236,6 +251,8 @@ fn parse_args() -> Result<Args, String> {
         trace,
         lockstep,
         rtl,
+        no_caches,
+        latency,
     })
 }
 
@@ -280,6 +297,8 @@ impl Machine {
         let options = RtlOptions {
             spike,
             unchecked: args.lockstep.is_none(),
+            no_caches: args.no_caches,
+            latency: args.latency,
             ..RtlOptions::default()
         };
         Ok(Self::Rtl {
@@ -293,7 +312,7 @@ impl Machine {
         match self {
             Self::Simulator { hart, .. } => hart,
             #[cfg(feature = "rtl")]
-            Self::Rtl { core, .. } => &mut core.system,
+            Self::Rtl { core, .. } => &mut core.machine.system,
         }
     }
 
@@ -303,8 +322,8 @@ impl Machine {
             eprintln!(
                 "{} steps in {} cycles, and {} asleep",
                 core.retired,
-                core.cycles - core.asleep,
-                core.asleep
+                core.cycles() - core.asleep(),
+                core.asleep()
             );
         }
     }

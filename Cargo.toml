@@ -40,6 +40,10 @@ required-features = ["spike"]
 name = "rtl"
 required-features = ["rtl"]
 
+[[test]]
+name = "coherence"
+required-features = ["rtl"]
+
 [[bench]]
 name = "simulator"
 harness = false

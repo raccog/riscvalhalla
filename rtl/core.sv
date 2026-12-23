@@ -23,9 +23,16 @@
 // speculative and so must have no side effects; up to four are under way at
 // once. The data bus has one access under way at a time, never a speculative
 // one, except that the page-table walker reads there for speculative fetches.
+//
+// Other cores may use the same memory; `dmem_req_op` tells a cache what it has to
+// know for that. An AMO's write is the next request after its read. An SC writes
+// only if the core still has the reservation and the cache has not seen another
+// core write to the line: `dmem_resp_sc_fail` says that it has.
 module core
   import riscv_pkg::*;
-(
+#(
+    parameter logic [63:0] HART_ID = 64'd0
+) (
     input logic        clk,
     input logic        rst,
     input logic [63:0] reset_pc,  // where to start, read during reset
@@ -40,12 +47,16 @@ module core
     output logic        dmem_req_valid,
     input  logic        dmem_req_ready,
     output logic        dmem_req_we,
+    output dmem_op_t    dmem_req_op,
     output logic [63:0] dmem_req_addr,
     output logic [7:0]  dmem_req_be,     // bytes read or written
     output logic [63:0] dmem_req_wdata,
     input  logic        dmem_resp_valid,  // for writes too
     input  logic [63:0] dmem_resp_rdata,
     input  logic        dmem_resp_err,
+    input  logic        dmem_resp_sc_fail,
+
+    output logic        fence_i,  // the instruction cache must forget everything
 
     input logic        irq_msi,
     input logic        irq_mti,
@@ -621,13 +632,14 @@ module core
   assign store_data = c_q.c.unit == UNIT_AMO ? amo_result : c_q.rs2_data;
   assign c_wdata    = {64'b0, store_data} << {c_q.result[2:0], 3'b000};
 
-  // LR reserves the doubleword it reads from. An SC must match its size. Both
-  // act only from commit, so this is the one place where another core's write
-  // would have to end a reservation.
-  logic        reserved_q, reserved_double_q, sc_success;
+  // LR reserves the doubleword it reads from. An SC must match its size. Whether
+  // another core has written there in between is for the cache to say, in the
+  // cycle that it makes the write.
+  logic        reserved_q, reserved_double_q, sc_allowed, sc_success;
   logic [63:3] reserved_addr_q;
 
-  assign sc_success = reserved_q && reserved_double_q == c_q.c.insn[12] && reserved_addr_q == c_pa_q;
+  assign sc_allowed = reserved_q && reserved_double_q == c_q.c.insn[12] && reserved_addr_q == c_pa_q;
+  assign sc_success = sc_allowed && !dmem_resp_sc_fail;
 
   always_ff @(posedge clk) begin
     if (rst) reserved_q <= 1'b0;
@@ -745,7 +757,9 @@ module core
   logic [2:0]  c_funct3;
   assign c_funct3 = c_q.c.insn[14:12];
 
-  csr csr (
+  csr #(
+      .HART_ID(HART_ID)
+  ) csr (
       .clk,
       .rst,
       .irq_lines(irq_q),
@@ -792,6 +806,7 @@ module core
   logic [63:0] ptw_addr;
 
   assign fence         = c_done && c_q.c.unit == UNIT_SFENCE;
+  assign fence_i       = c_done && c_q.c.unit == UNIT_FENCE_I;
   assign fence_by_va   = c_q.c.insn[19:15] != 5'd0;
   assign fence_by_asid = c_q.c.insn[24:20] != 5'd0;
 
@@ -878,13 +893,23 @@ module core
   // ------------------------------------------------------------- data bus
 
   logic dmem_busy_q, dmem_for_ptw_q, dmem_free, accepted, c_accept;
+  logic ptw_request;
+  logic amo_open;  // an AMO has not yet asked to write
+
+  // A walk between the two halves of an AMO could need a line from a core that
+  // waits for the one the AMO holds.
+  assign amo_open = c_access && c_q.c.unit == UNIT_AMO && phase_q == P_MEM;
 
   assign dmem_free      = !dmem_busy_q || dmem_resp_valid;
-  assign dmem_req_valid = dmem_free && (c_request || m_request || ptw_valid);
+  // The memory stage comes last, since whether it has a request is known only once
+  // its address is translated. Who else has one is known early, and so is the lower
+  // part of the address.
+  assign ptw_request    = ptw_valid && !amo_open;
+  assign dmem_req_valid = dmem_free && (c_request || ptw_request || m_request);
   assign accepted       = dmem_req_valid && dmem_req_ready;
   assign c_accept       = accepted && c_request;
-  assign m_accept       = accepted && !c_request && m_request;
-  assign ptw_accept     = accepted && !c_request && !m_request;
+  assign ptw_accept     = accepted && !c_request && ptw_request;
+  assign m_accept       = accepted && !c_request && !ptw_request;
   assign c_answer       = dmem_resp_valid && !dmem_for_ptw_q;
   assign ptw_answer     = dmem_resp_valid && dmem_for_ptw_q;
 
@@ -898,21 +923,28 @@ module core
   // its reservation does that, because it must report an access fault all the
   // same.
   always_comb begin
-    dmem_req_we    = 1'b0;
-    dmem_req_addr  = ptw_addr;
-    dmem_req_be    = 8'hff;
+    dmem_req_we    = m_q.c.unit == UNIT_STORE;
+    dmem_req_op    = DMEM_PLAIN;
+    dmem_req_addr  = {dtlb_pa, 3'b000};
+    dmem_req_be    = m_be[7:0];
     dmem_req_wdata = m_q.rs2_data << {m_q.result[2:0], 3'b000};
     if (c_request) begin
       dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC} || phase_q == P_AMO;
+      unique case (c_q.c.unit)
+        UNIT_LR:  dmem_req_op = DMEM_LR;
+        UNIT_SC:  dmem_req_op = DMEM_SC;
+        UNIT_AMO: dmem_req_op = DMEM_AMO;
+        default:  ;
+      endcase
       dmem_req_addr = {phase_q inside {P_PROBE2, P_MEM2} ? c_second_pa_q : c_pa_q, 3'b000};
       dmem_req_be   = phase_q == P_MEM2 ? c_be[15:8] : c_be[7:0];
-      if (phase_q inside {P_PROBE, P_PROBE2} || (c_q.c.unit == UNIT_SC && !sc_success))
+      if (phase_q inside {P_PROBE, P_PROBE2} || (c_q.c.unit == UNIT_SC && !sc_allowed))
         dmem_req_be = 8'b0;
       dmem_req_wdata = phase_q == P_MEM2 ? c_wdata[127:64] : c_wdata[63:0];
-    end else if (m_request) begin
-      dmem_req_we   = m_q.c.unit == UNIT_STORE;
-      dmem_req_addr = {dtlb_pa, 3'b000};
-      dmem_req_be   = m_be[7:0];
+    end else if (ptw_request) begin
+      dmem_req_we   = 1'b0;
+      dmem_req_addr = ptw_addr;
+      dmem_req_be   = 8'hff;
     end
   end
 

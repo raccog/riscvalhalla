@@ -13,6 +13,8 @@ Runs an ISA test on the SystemVerilog core, in lockstep with the simulator.
 Options:
   --commits        Print each step in the format of Spike's --log-commits
   --stall <seed>   Make memory answer after a random number of cycles
+  --latency <N>    Make memory answer after N cycles
+  --no-caches      Run the core without its caches
   --vcd <file>     Write a waveform
   --spike          Check against Spike instead (needs --features spike)
   --unchecked      Check against nothing
@@ -40,6 +42,8 @@ fn parse_args() -> Result<Args, String> {
             "--unchecked" => options.unchecked = true,
             "--spike" => options.spike = true,
             "--stall" => options.stall_seed = Some(number(value()?)?),
+            "--latency" => options.latency = number(value()?)?,
+            "--no-caches" => options.no_caches = true,
             "--vcd" => options.vcd = Some(value()?.into()),
             "--max-steps" => max_steps = number(value()?)?,
             "-h" | "--help" => return Err(USAGE.to_string()),

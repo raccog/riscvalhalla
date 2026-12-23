@@ -1,0 +1,266 @@
+//! The Verilated `rtl/tb/tb_top.sv`, through the C interface in `rtl/tb/dut.cpp`.
+
+use std::ffi::{CString, c_char, c_void};
+use std::path::Path;
+
+/// Ways of each data cache.
+pub const WAYS: usize = 4;
+
+/// A hart's side of the inputs: what the testbench drives of its buses, and its
+/// interrupt lines. Matches the struct in dut.cpp, as do the three below.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HartInputs {
+    pub fence_i: bool,
+    pub imem_req_valid: bool,
+    pub imem_req_ready: bool,
+    pub imem_resp_valid: bool,
+    pub imem_resp_err: bool,
+    pub dmem_req_valid: bool,
+    pub dmem_req_we: bool,
+    pub dmem_req_op: u8,
+    pub dmem_req_be: u8,
+    pub dmem_req_ready: bool,
+    pub dmem_resp_valid: bool,
+    pub dmem_resp_err: bool,
+    pub irq_msi: bool,
+    pub irq_mti: bool,
+    pub irq_mei: bool,
+    pub irq_sei: bool,
+    pub imem_req_addr: u64,
+    pub imem_resp_rdata: u64,
+    pub dmem_req_addr: u64,
+    pub dmem_req_wdata: u64,
+    pub dmem_resp_rdata: u64,
+}
+
+/// Its buses, whoever drives them, and what it has retired.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HartOutputs {
+    pub fence_i: bool,
+    pub imem_req_valid: bool,
+    pub imem_req_ready: bool,
+    pub imem_resp_valid: bool,
+    pub imem_resp_err: bool,
+    pub dmem_req_valid: bool,
+    pub dmem_req_ready: bool,
+    pub dmem_req_we: bool,
+    pub dmem_req_op: u8,
+    pub dmem_req_be: u8,
+    pub dmem_resp_valid: bool,
+    pub dmem_resp_err: bool,
+    pub dmem_resp_sc_fail: bool,
+    pub sleeping: bool,
+    pub retire_valid: bool,
+    pub retire_priv: u8,
+    pub retire_next_priv: u8,
+    pub retire_trap: bool,
+    pub retire_trap_irq: bool,
+    pub retire_trap_cause: u8,
+    pub retire_rd_we: bool,
+    pub retire_rd: u8,
+    pub retire_store: bool,
+    pub retire_store_len: u8,
+    pub retire_irq_lines: u8,
+    pub retire_insn: u32,
+    pub imem_req_addr: u64,
+    pub imem_resp_rdata: u64,
+    pub dmem_req_addr: u64,
+    pub dmem_req_wdata: u64,
+    pub dmem_resp_rdata: u64,
+    pub retire_pc: u64,
+    pub retire_next_pc: u64,
+    pub retire_trap_tval: u64,
+    pub retire_rd_data: u64,
+    pub retire_store_addr: u64,
+    pub retire_store_data: u64,
+    pub retire_mtime: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemInputs {
+    pub mem_req_ready: bool,
+    pub mem_rvalid: bool,
+    pub mem_rerr: bool,
+    pub mem_wready: bool,
+    pub io_req_ready: bool,
+    pub io_resp_valid: bool,
+    pub io_resp_err: bool,
+    pub mem_rdata: u64,
+    pub io_resp_rdata: u64,
+    pub mtime: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemOutputs {
+    pub mem_req_valid: bool,
+    pub mem_req_we: bool,
+    pub mem_wvalid: bool,
+    pub io_req_valid: bool,
+    pub io_req_fetch: bool,
+    pub io_req_we: bool,
+    pub io_req_be: u8,
+    pub idle: bool,
+    pub mem_req_addr: u64,
+    pub mem_wdata: u64,
+    pub io_req_addr: u64,
+    pub io_req_wdata: u64,
+}
+
+/// Who drives the harts' buses, and who answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The cores, and the testbench.
+    Bare,
+    /// The cores, and their caches.
+    Cached,
+    /// The testbench, and the caches.
+    Driven,
+}
+
+struct Functions {
+    new: unsafe extern "C" fn(*const c_char, u64, u32) -> *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void),
+    cycle: unsafe extern "C" fn(
+        *mut c_void,
+        *const SystemInputs,
+        *const HartInputs,
+        *mut SystemOutputs,
+        *mut HartOutputs,
+    ),
+    csr: unsafe extern "C" fn(*mut c_void, u32, u32, *mut u64) -> u32,
+    caches: unsafe extern "C" fn(*mut c_void, u32, *mut u8, *mut u32, *mut u64),
+}
+
+macro_rules! functions {
+    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident) => {{
+        unsafe extern "C" {
+            fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32) -> *mut c_void;
+            fn $free(dut: *mut c_void);
+            fn $cycle(
+                dut: *mut c_void,
+                inputs: *const SystemInputs,
+                harts_in: *const HartInputs,
+                outputs: *mut SystemOutputs,
+                harts_out: *mut HartOutputs,
+            );
+            fn $csr(dut: *mut c_void, hart: u32, index: u32, value: *mut u64) -> u32;
+            fn $caches(
+                dut: *mut c_void,
+                index: u32,
+                states: *mut u8,
+                tags: *mut u32,
+                data: *mut u64,
+            );
+        }
+        Functions {
+            new: $new,
+            free: $free,
+            cycle: $cycle,
+            csr: $csr,
+            caches: $caches,
+        }
+    }};
+}
+
+/// One way of a data cache, at some doubleword.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheWord {
+    pub hart: usize,
+    /// 0 to 3: invalid, shared, exclusive, modified.
+    pub state: u8,
+    pub addr: u64,
+    pub data: u64,
+}
+
+pub struct Model {
+    dut: *mut c_void,
+    functions: Functions,
+    pub inputs: SystemInputs,
+    pub harts_in: Vec<HartInputs>,
+    pub outputs: SystemOutputs,
+    pub harts_out: Vec<HartOutputs>,
+}
+
+impl Model {
+    /// `build.rs` builds models of one hart and of three.
+    pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
+        let functions = match harts {
+            1 => functions!(dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches),
+            3 => functions!(dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches),
+            _ => panic!("no model of {harts} harts"),
+        };
+        let vcd = vcd.map(|p| CString::new(p.to_string_lossy().as_bytes()).unwrap());
+        let path = vcd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+        Self {
+            // SAFETY: `path` is null or a C string that outlives the call.
+            dut: unsafe { (functions.new)(path, reset_pc, mode as u32) },
+            functions,
+            inputs: SystemInputs::default(),
+            harts_in: vec![HartInputs::default(); harts],
+            outputs: SystemOutputs::default(),
+            harts_out: vec![HartOutputs::default(); harts],
+        }
+    }
+
+    pub fn cycle(&mut self) {
+        // SAFETY: `dut` is live until `drop`, the structs match dut.cpp's, and there
+        // are as many as this model has harts.
+        unsafe {
+            (self.functions.cycle)(
+                self.dut,
+                &self.inputs,
+                self.harts_in.as_ptr(),
+                &mut self.outputs,
+                self.harts_out.as_mut_ptr(),
+            )
+        }
+    }
+
+    pub fn csrs(&mut self, hart: usize) -> Vec<(u16, u64)> {
+        let mut csrs = Vec::new();
+        for index in 0.. {
+            let mut value = 0;
+            // SAFETY: as in `cycle`.
+            match unsafe { (self.functions.csr)(self.dut, hart as u32, index, &mut value) } {
+                0 => break,
+                addr => csrs.push((addr as u16, value)),
+            }
+        }
+        csrs
+    }
+
+    /// What the data caches hold at an address with these bits 11:3, valid or not.
+    pub fn caches(&mut self, index: u64) -> Vec<CacheWord> {
+        let count = self.harts_in.len() * WAYS;
+        let (mut states, mut tags, mut data) = (vec![0; count], vec![0; count], vec![0; count]);
+        // SAFETY: as in `cycle`, and dut.cpp writes `count` elements of each.
+        unsafe {
+            (self.functions.caches)(
+                self.dut,
+                index as u32,
+                states.as_mut_ptr(),
+                tags.as_mut_ptr(),
+                data.as_mut_ptr(),
+            )
+        }
+        (0..count)
+            .map(|i| CacheWord {
+                hart: i / WAYS,
+                state: states[i],
+                addr: 0x8000_0000 | (tags[i] as u64) << 12 | index << 3,
+                data: data[i],
+            })
+            .collect()
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // SAFETY: `dut` came from `new` and is not used again.
+        unsafe { (self.functions.free)(self.dut) }
+    }
+}

@@ -123,6 +123,52 @@ package riscv_pkg;
     logic [63:0] target;
   } prediction_t;
 
+  // What a request on the core's data bus is part of, where that matters to a
+  // cache that has others beside it.
+  typedef enum logic [1:0] {
+    DMEM_PLAIN,
+    DMEM_LR,     // a read that makes a reservation
+    DMEM_SC,     // a write that needs it; one of no bytes only gives it up
+    DMEM_AMO     // a read and then a write, with nothing of anyone's between them
+  } dmem_op_t;
+
+  // The caches. Lines are 64 bytes and ways 4 KiB, so that a cache can look itself
+  // up with address bits that translation does not change.
+  localparam int LINE_WORDS = 8;
+  localparam int CACHE_SETS = 64;
+
+  typedef enum logic [1:0] {
+    LINE_INVALID,
+    LINE_SHARED,
+    LINE_EXCLUSIVE,  // in no other data cache, and the same as memory
+    LINE_MODIFIED    // in no other data cache, and newer than memory
+  } line_state_t;
+
+  // The transactions of the interconnect.
+  typedef enum logic [2:0] {
+    BUS_FETCH,    // read a line for an instruction cache, which nobody tracks
+    BUS_READ,     // read a line to share it, or have it alone if nobody else does
+    BUS_WRITE,    // read a line to write to it
+    BUS_UPGRADE,  // write to a line that is here in the shared state
+    BUS_IO        // one access that no cache may answer
+  } bus_op_t;
+
+  // RAM is in the 2 GiB from here. Elsewhere there may be devices.
+  localparam logic [63:31] CACHEABLE = 33'd1;
+
+  // For BUS_IO `addr` is a doubleword's, and `be` its bytes. Otherwise `addr` is
+  // in the line wanted, and if `evict` is set the sender has to get rid of the
+  // modified line `victim` to make room.
+  typedef struct packed {
+    bus_op_t      op;
+    logic [63:3]  addr;
+    logic         we;
+    logic [7:0]   be;
+    logic [63:0]  wdata;
+    logic         evict;
+    logic [30:6]  victim;
+  } bus_req_t;
+
   // Exception codes (mcause with the interrupt bit clear).
   localparam logic [5:0] EXC_INSTR_ACCESS     = 6'd1;
   localparam logic [5:0] EXC_ILLEGAL          = 6'd2;

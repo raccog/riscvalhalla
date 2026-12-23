@@ -185,7 +185,10 @@ CORE_SRC := rtl/riscv_pkg.sv $(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv))
 SOC_SRC  := $(CORE_SRC) $(wildcard rtl/soc/*.sv)
 
 rtl-lint:
-	verilator --lint-only -Wall --top-module tb_top $(CORE_SRC) rtl/tb/tb_top.sv
+	for harts in 1 3; do \
+		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
+			$(CORE_SRC) rtl/tb/tb_top.sv || exit 1; \
+	done
 	verilator --lint-only -Wall --top-module soc $(SOC_SRC)
 
 # Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
@@ -196,7 +199,7 @@ rtl:
 # The ISA tests and random programs that the core can run, in lockstep with the
 # simulator, then with Spike.
 rtl-tests: riscv-tests
-	cargo test --release --features rtl --test rtl
+	cargo test --release --features rtl --test rtl --test coherence
 
 rtl-tests-spike: riscv-tests
 	RTL_REFERENCE=spike $(LOCKSTEP_CARGO) test --release --features rtl,spike --test rtl
