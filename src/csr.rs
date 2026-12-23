@@ -706,7 +706,7 @@ impl Csrs {
             HSTATEEN0_WRITE_MASK,
         ));
         for addr in HSTATEEN1..=HSTATEEN3 {
-            csrs.implement(CsrEntry::new(addr, 0, 0, 0));
+            csrs.implement(CsrEntry::new(addr, 0, STATEEN_SE0, STATEEN_SE0));
         }
         csrs.implement(CsrEntry::new(HTVAL, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(HIP, 0, HIP_WRITE_MASK, VS_INT_MASK).alias(MIP));
@@ -769,8 +769,10 @@ impl Csrs {
             MSTATEEN0_WRITE_MASK,
             MSTATEEN0_WRITE_MASK,
         ));
+        // Bit 63 controls access to the matching hstateen and sstateen CSRs, and
+        // with H it may not be read-only zero.
         for addr in MSTATEEN1..=MSTATEEN3 {
-            csrs.implement(CsrEntry::new(addr, 0, 0, 0));
+            csrs.implement(CsrEntry::new(addr, 0, STATEEN_SE0, STATEEN_SE0));
         }
         // Physical Memory Protection (64 entries, G=0, TOR/NA4/NAPOT).
         for i in (0..16u16).step_by(2) {
@@ -907,8 +909,9 @@ impl Csrs {
         privilege == Privilege::Machine
     }
 
-    pub fn effective_hstateen0(&self) -> u64 {
-        self.regs[HSTATEEN0 as usize] & self.regs[MSTATEEN0 as usize] & HSTATEEN0_WRITE_MASK
+    /// `hstateen<n>`, whose bits are zero wherever those of `mstateen<n>` are.
+    pub fn effective_hstateen(&self, n: u16) -> u64 {
+        self.regs[(HSTATEEN0 + n) as usize] & self.regs[(MSTATEEN0 + n) as usize]
     }
 
     pub fn sstc_active(&self) -> bool {
@@ -1039,8 +1042,8 @@ impl Csrs {
         if is_write && ((addr >> 10) & 0b11) == 0b11 {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
-        // Per Smstateen spec, mstateen0.{ENVCFG, SE0} gate access to xenvcfg and
-        // xstateen CSRs from all privilege modes below M (always raising IllegalInstr,
+        // Per Smstateen spec, mstateen0.ENVCFG gates access to xenvcfg, and bit 63 of
+        // each mstateen access to the matching xstateen CSRs, from all privilege modes below M (always raising IllegalInstr,
         // even when V=1).
         if self.privilege < Privilege::Machine {
             if matches!(addr, SENVCFG | HENVCFG)
@@ -1048,8 +1051,13 @@ impl Csrs {
             {
                 return Err(Trap::exception(Exception::IllegalInstr, 0));
             }
-            if matches!(addr, SSTATEEN0..=SSTATEEN3 | HSTATEEN0..=HSTATEEN3)
-                && (self.regs[MSTATEEN0 as usize] & STATEEN_SE0) == 0
+            let stateen = match addr {
+                SSTATEEN0..=SSTATEEN3 => Some(addr - SSTATEEN0),
+                HSTATEEN0..=HSTATEEN3 => Some(addr - HSTATEEN0),
+                _ => None,
+            };
+            if let Some(n) = stateen
+                && (self.regs[(MSTATEEN0 + n) as usize] & STATEEN_SE0) == 0
             {
                 return Err(Trap::exception(Exception::IllegalInstr, 0));
             }
@@ -1108,13 +1116,13 @@ impl Csrs {
                 return Err(Trap::exception(cause, 0));
             }
         }
-        // In VS-mode, hstateen0.{ENVCFG, SE0} additionally gate senvcfg and sstateen0..3.
+        // In VS-mode, the hstateen CSRs additionally gate senvcfg and sstateen0..3.
         if self.v {
-            if addr == SENVCFG && (self.effective_hstateen0() & STATEEN_ENVCFG) == 0 {
+            if addr == SENVCFG && (self.effective_hstateen(0) & STATEEN_ENVCFG) == 0 {
                 return Err(Trap::exception(Exception::VirtualInstr, 0));
             }
             if matches!(addr, SSTATEEN0..=SSTATEEN3)
-                && (self.effective_hstateen0() & STATEEN_SE0) == 0
+                && (self.effective_hstateen(addr - SSTATEEN0) & STATEEN_SE0) == 0
             {
                 return Err(Trap::exception(Exception::VirtualInstr, 0));
             }
@@ -1191,7 +1199,7 @@ impl Csrs {
                 }
             }
             HENVCFG => self.effective_henvcfg(),
-            HSTATEEN0 => self.effective_hstateen0(),
+            HSTATEEN0..=HSTATEEN3 => self.effective_hstateen(eff_addr - HSTATEEN0),
             MIDELEG => self.effective_mideleg(),
             MIP => self.effective_mip_raw() & ALL_INT_MASK,
             SIP => self.effective_mip_raw() & S_INT_MASK & self.effective_mideleg(),
@@ -1297,16 +1305,17 @@ impl Csrs {
                 (self.regs[MENVCFG as usize] & HENVCFG_MENVCFG_DEP) | !HENVCFG_MENVCFG_DEP;
             write_mask &= dep_mask;
         }
-        if eff_addr == HSTATEEN0 {
-            write_mask &= self.regs[MSTATEEN0 as usize];
+        if let HSTATEEN0..=HSTATEEN3 = eff_addr {
+            write_mask &= self.regs[(eff_addr - HSTATEEN0 + MSTATEEN0) as usize];
         }
         let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if eff_addr == MIDELEG {
             self.regs[MIDELEG as usize] |= MIDELEG_RO_ONE;
         }
-        if eff_addr == MSTATEEN0 {
-            self.regs[HSTATEEN0 as usize] &= self.regs[MSTATEEN0 as usize];
+        if let MSTATEEN0..=MSTATEEN3 = eff_addr {
+            let n = eff_addr - MSTATEEN0;
+            self.regs[(HSTATEEN0 + n) as usize] &= self.regs[eff_addr as usize];
         }
         match eff_addr {
             PMPCFG0..=PMPCFG14 if (eff_addr - PMPCFG0).is_multiple_of(2) => {
@@ -2485,9 +2494,24 @@ mod tests {
         assert_eq!(csrs.read(MSTATEEN0), Ok(0));
         csrs.write(MSTATEEN0, u64::MAX).unwrap();
         assert_eq!(csrs.read(MSTATEEN0), Ok(STATEEN_SE0 | STATEEN_ENVCFG));
-        for addr in [MSTATEEN1, MSTATEEN2, MSTATEEN3] {
-            csrs.write(addr, u64::MAX).unwrap();
-            assert_eq!(csrs.read(addr), Ok(0));
+        csrs.write(MSTATEEN0, 0).unwrap();
+        for n in 1..=3 {
+            csrs.write(HSTATEEN0 + n, u64::MAX).unwrap();
+            assert_eq!(csrs.read(HSTATEEN0 + n), Ok(0));
+            csrs.write(MSTATEEN0 + n, u64::MAX).unwrap();
+            assert_eq!(csrs.read(MSTATEEN0 + n), Ok(STATEEN_SE0));
+            csrs.write(HSTATEEN0 + n, u64::MAX).unwrap();
+            assert_eq!(csrs.read(HSTATEEN0 + n), Ok(STATEEN_SE0));
+            // Bit 63 gates the CSRs of the same number only.
+            csrs.privilege = Privilege::Supervisor;
+            for other in 0..=3 {
+                let open = other == n;
+                assert_eq!(csrs.read(SSTATEEN0 + other).is_ok(), open);
+                assert_eq!(csrs.read(HSTATEEN0 + other).is_ok(), open);
+            }
+            csrs.privilege = Privilege::Machine;
+            csrs.write(MSTATEEN0 + n, 0).unwrap();
+            assert_eq!(csrs.read(HSTATEEN0 + n), Ok(0));
         }
         // RV32 high-half mstateen0h..3h and hstateen0h..3h are illegal on RV64.
         for addr in (0x31c..=0x31f).chain(0x61c..=0x61f) {
