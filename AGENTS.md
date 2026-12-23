@@ -33,6 +33,11 @@ make rtl <elf>             # run an ELF on the SystemVerilog core, checked again
 make rtl-tests             # riscv-tests, RV64IMAC arch tests (if built) and random programs on the core
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
+make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
+make fpga                  # build the Nexys A7-100T bitstream (needs Vivado; about 10 minutes)
+make fpga-program          # load it into the board
+make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
+make fpga-tests            # device checks and riscv-tests on the board
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -357,6 +362,39 @@ commit and a trap is entered in the cycle after it is found.
 
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.
+
+### The board
+
+`rtl/soc/` puts devices around the core, at the simulator's addresses, and
+`rtl/fpga/` puts that on a Nexys A7-100T. There is no DDR2 yet: RAM is 128 KiB of
+block RAM at `0x8000_0000`, and nothing is cached.
+
+- `soc.sv` — the core, that RAM, and `peripherals.sv`: the boot ROM (`0x1000`),
+  CLINT, PLIC and UART behind an address decoder. Anything else is an access fault.
+  The header gives the port that every device has.
+- `clint.sv`, `plic.sv`, `uart.sv` — as in `src/`, except that the PLIC has 16
+  sources, and the UART takes time to send, has FIFOs of 16 bytes and faults on
+  accesses wider than a byte. `uart_phy.sv` is the serial line.
+- `bram.sv` — read its comment before changing how it is written: the core
+  fetches from doublewords that it is storing to.
+- `fpga/nexys_a7.sv` — clock (48 MHz), reset and LEDs. `mtime` runs at 12 MHz. A
+  device tree for the board has to say so; the simulator's says 10 MHz.
+- `fpga/bootrom.S` — loads programs over the UART at 3 Mbaud, runs them, and
+  reports how they end, or the trap that ended them. Its header has the protocol.
+- `tools/board.py` — the other end of that, for the board (`--port`, which needs
+  pyserial) or the simulation (`--sim`). It patches riscv-tests to hand `tohost` to
+  the boot ROM. Between programs the board needs no reset unless one hangs; then
+  press CPU_RESET or run `make fpga-program`.
+- `tests/soc/` — programs in C: `devices.c` checks the devices, address map and
+  RAM, and `hello.c` prints. Add a check to `devices.c` with any change to a device.
+- `tb/soc_sim.cpp` — the simulated board. `make soc-tests` gives it 4 MiB of RAM,
+  so it also runs the riscv-tests with virtual memory, which do not fit on the board.
+
+No reference checks these runs, unlike `make rtl-tests`; when a program fails here,
+try it there first.
+
+The first build used 9,653 LUTs and 34 block RAMs, with 1.58 ns of slack. The
+longest path goes from a register, through the data TLB, to the RAM's write enables.
 
 ### The RV64IMAC profile
 

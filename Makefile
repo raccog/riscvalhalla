@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests fpga fpga-program fpga-run fpga-tests
 
 all:
 	cargo build
@@ -180,9 +180,13 @@ clean:
 lint:
 	cargo clippy --all-targets
 
+# The core's sources, and those of the design around it. The package comes first.
+CORE_SRC := rtl/riscv_pkg.sv $(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv))
+SOC_SRC  := $(CORE_SRC) $(wildcard rtl/soc/*.sv)
+
 rtl-lint:
-	verilator --lint-only -Wall --top-module tb_top rtl/riscv_pkg.sv \
-		$(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv)) rtl/tb/tb_top.sv
+	verilator --lint-only -Wall --top-module tb_top $(CORE_SRC) rtl/tb/tb_top.sv
+	verilator --lint-only -Wall --top-module soc $(SOC_SRC)
 
 # Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
 # `rtl` binary, such as --commits or --vcd <file>.
@@ -196,6 +200,69 @@ rtl-tests: riscv-tests
 
 rtl-tests-spike: riscv-tests
 	RTL_REFERENCE=spike $(LOCKSTEP_CARGO) test --release --features rtl,spike --test rtl
+
+# The core with its boot ROM, devices and RAM (rtl/soc), as on the board, simulated
+# from the serial line in. It has more RAM than the board: the riscv-tests that use
+# virtual memory need 2 MiB.
+SOC_DIR      := target/soc
+SOC_SIM      := $(SOC_DIR)/sim/Vsoc
+SOC_CC       := $(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
+	-nostdlib -nostartfiles -ffreestanding -static -Wl,--no-warn-rwx-segments
+SOC_PROGRAMS := $(SOC_DIR)/devices.elf $(SOC_DIR)/hello.elf
+# The riscv-tests that the core can run; those left out are as in build.rs. Set
+# RISCV_TESTS_ISA to use tests built elsewhere.
+RISCV_TESTS_ISA ?= riscv-tests/isa
+soc_tests     = $(filter-out %.dump %/rv64mi-p-breakpoint %/rv64mi-p-pmpaddr,$(wildcard \
+	$(addprefix $(RISCV_TESTS_ISA)/,$(addsuffix -*,$(1)))))
+SOC_TESTS     = $(call soc_tests,rv64ui-p rv64um-p rv64ua-p rv64uc-p rv64mi-p rv64si-p)
+SOC_VM_TESTS  = $(call soc_tests,rv64ui-v rv64um-v rv64ua-v rv64uc-v)
+
+$(SOC_DIR)/bootrom.hex: rtl/fpga/bootrom.S rtl/fpga/romhex.py
+	@mkdir -p $(@D)
+	$(RISCV_PREFIX)gcc -march=rv64i_zicsr_zifencei -mabi=lp64 -nostdlib -nostartfiles \
+		-Wl,-Ttext=0x1000 -o $(@D)/bootrom.elf $<
+	$(RISCV_PREFIX)objcopy -O binary $(@D)/bootrom.elf $(@D)/bootrom.bin
+	python3 rtl/fpga/romhex.py $(@D)/bootrom.bin > $@
+
+$(SOC_DIR)/%.elf: tests/soc/%.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
+	@mkdir -p $(@D)
+	$(SOC_CC) -O2 -Wall -T tests/soc/link.ld -o $@ tests/soc/start.S $<
+
+$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(SOC_DIR)/bootrom.hex
+	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
+		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' -GRAM_WORDS=524288 \
+		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
+
+soc-sim: $(SOC_SIM)
+
+soc-tests: $(SOC_SIM) $(SOC_PROGRAMS)
+	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_TESTS) $(SOC_VM_TESTS)
+
+# The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
+FPGA_DIR := target/fpga
+FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
+PORT     ?= /dev/ttyUSB1
+
+$(FPGA_BIT): $(SOC_SRC) rtl/fpga/nexys_a7.sv rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl $(SOC_DIR)/bootrom.hex
+	@mkdir -p $(FPGA_DIR)
+	cp $(SOC_DIR)/bootrom.hex $(FPGA_DIR)/
+	cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
+		-tclargs $(abspath $(SOC_SRC) rtl/fpga/nexys_a7.sv)
+
+fpga: $(FPGA_BIT)
+
+fpga-program: $(FPGA_BIT)
+	vivado -mode batch -nojournal -nolog -source rtl/fpga/program.tcl -tclargs $(abspath $(FPGA_BIT))
+
+# Runs a program on the board, by default the one that says hello:
+#
+#   make fpga-run PROGRAM=target/soc/devices.elf
+PROGRAM ?= $(SOC_DIR)/hello.elf
+fpga-run: $(PROGRAM)
+	tools/board.py --port $(PORT) run $(PROGRAM)
+
+fpga-tests: $(SOC_PROGRAMS)
+	tools/board.py --port $(PORT) test $(SOC_PROGRAMS) $(SOC_TESTS)
 
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
