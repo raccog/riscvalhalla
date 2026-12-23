@@ -512,15 +512,15 @@ module core
   assign m_simple  = m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} && !m_crosses;
   assign m_request = m_access && m_simple && dtlb_hit && c_ready;
 
-  logic m_accept;
+  // Whether to go is known last from the bus: from the answer that ends commit, and
+  // from the cache, which takes a request if it can answer the one before. So all else
+  // is worked out beside those.
+  logic m_sends, m_goes_alone;
 
-  always_comb begin
-    m_go = m_valid_q && c_ready;
-    if (m_access && !m_fault) begin
-      if (!dtlb_hit || (m_crosses_page && !m_second_q)) m_go = 1'b0;
-      if (m_simple && !m_accept) m_go = 1'b0;
-    end
-  end
+  assign m_sends      = m_access && m_simple && dtlb_hit && !c_request && !ptw_request;
+  assign m_goes_alone = m_valid_q && (!m_access || m_fault
+      || (!m_simple && dtlb_hit && (!m_crosses_page || m_second_q)));
+  assign m_go         = c_ready && (m_goes_alone || (m_sends && dmem_free && dmem_req_ready));
 
   logic [63:3] m_first_pa_q;
 
@@ -560,6 +560,7 @@ module core
   logic [63:3] c_pa_q, c_second_pa_q;
   logic [15:0] c_be;
   logic        c_crosses, c_crosses_page, c_access, c_load, c_request, c_answer, c_last;
+  logic        c_traps_alone, c_ends_alone;
 
   assign c_ready = !c_valid_q || c_done;
 
@@ -677,41 +678,45 @@ module core
     if (!checked_q) illegal_q <= c_illegal;
   end
 
+  // Traps and ends that no answer from the bus is needed for.
   always_comb begin
-    c_trap  = 1'b0;
-    c_cause = c_q.c.cause;
-    c_tval  = c_q.c.tval;
-    if (c_q.c.trap) c_trap = 1'b1;
+    c_traps_alone = 1'b0;
+    c_cause       = c_q.c.cause;
+    c_tval        = c_q.c.tval;
+    if (c_q.c.trap) c_traps_alone = 1'b1;
     else if (is_memory(c_q.c.unit)) begin
-      c_trap  = c_answer && dmem_resp_err;
       c_cause = c_load ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
       c_tval  = c_q.result;
       if (c_crosses_page && phase_q inside {P_PROBE2, P_MEM2})
         c_tval = {c_q.result[63:12] + 52'd1, 12'b0};
     end else if (c_q.c.unit == UNIT_ECALL) begin
-      c_trap  = 1'b1;
-      c_cause = EXC_ECALL_U | {4'b0, priv};
-      c_tval  = '0;
+      c_traps_alone = 1'b1;
+      c_cause       = EXC_ECALL_U | {4'b0, priv};
+      c_tval        = '0;
     end else if (c_q.c.unit == UNIT_EBREAK) begin
-      c_trap  = 1'b1;
-      c_cause = EXC_BREAKPOINT;
-      c_tval  = c_q.c.pc;
+      c_traps_alone = 1'b1;
+      c_cause       = EXC_BREAKPOINT;
+      c_tval        = c_q.c.pc;
     end else begin
-      c_trap  = c_q.c.unit == UNIT_ILLEGAL || (checked_q && illegal_q);
-      c_cause = EXC_ILLEGAL;
-      c_tval  = {32'b0, c_q.c.fetched};
+      c_traps_alone = c_q.c.unit == UNIT_ILLEGAL || (checked_q && illegal_q);
+      c_cause       = EXC_ILLEGAL;
+      c_tval        = {32'b0, c_q.c.fetched};
     end
-    if (!c_valid_q) c_trap = 1'b0;
+    if (!c_valid_q) c_traps_alone = 1'b0;
   end
 
   always_comb begin
-    c_done = c_valid_q && !c_trap;
-    if (c_access) c_done = c_done && c_answer && c_last;
-    if (c_q.c.serial) c_done = c_done && checked_q;
+    c_ends_alone = c_valid_q && !c_traps_alone && !c_access;
+    if (c_q.c.serial) c_ends_alone = c_ends_alone && checked_q;
     // Whoever reads the lines here sees those of the first cycle, but WFI goes
     // on watching.
-    if (c_q.c.unit == UNIT_WFI) c_done = c_done && irq_wake;
+    if (c_q.c.unit == UNIT_WFI) c_ends_alone = c_ends_alone && irq_wake;
   end
+
+  // The answer comes late, and the whole pipeline waits to hear of it.
+  assign c_trap = c_traps_alone || (c_access && c_answer && dmem_resp_err);
+  assign c_done = c_ends_alone
+      || (c_access && c_last && !dmem_for_ptw_q && dmem_resp_valid && !dmem_resp_err);
 
   always_ff @(posedge clk)
     waiting_q <= !rst && c_valid_q && !c_trap && !c_done && checked_q
@@ -909,7 +914,6 @@ module core
   assign accepted       = dmem_req_valid && dmem_req_ready;
   assign c_accept       = accepted && c_request;
   assign ptw_accept     = accepted && !c_request && ptw_request;
-  assign m_accept       = accepted && !c_request && !ptw_request;
   assign c_answer       = dmem_resp_valid && !dmem_for_ptw_q;
   assign ptw_answer     = dmem_resp_valid && dmem_for_ptw_q;
 

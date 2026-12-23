@@ -97,13 +97,16 @@ module ptw
     end
   end
 
+  // `abort` comes from an instruction in commit, which is empty during a walk for
+  // data. Keep it out of `data_fault`, which would lead it from the end of commit
+  // back to the memory stage, late in the cycle.
   logic fill, fault;
-  assign fill        = state_q == CHECK && !bad && is_leaf && !abort;
-  assign fault       = state_q == CHECK && bad && !abort;
+  assign fill        = state_q == CHECK && !bad && is_leaf;
+  assign fault       = state_q == CHECK && bad;
   assign data_fill   = fill && !for_fetch_q;
-  assign fetch_fill  = fill && for_fetch_q;
+  assign fetch_fill  = fill && for_fetch_q && !abort;
   assign data_fault  = fault && !for_fetch_q;
-  assign fetch_fault = fault && for_fetch_q && !cancelled_q;
+  assign fetch_fault = fault && for_fetch_q && !cancelled_q && !abort;
   assign fault_pte   = err_q;
   assign fill_entry  = '{asid: asid, g: pte_q[5], vpn: vpn_q, leaf: pte};
 

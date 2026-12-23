@@ -5,8 +5,7 @@
 // Accesses take effect in the cycle they are answered, with the line in a state
 // that allows it. So all accesses to a line, by all cores, have one order.
 //
-// The tags and states have one port. A snoop takes it for one cycle, and an
-// access waits. Snoops wait in turn, for a few cycles only, while
+// A snoop looks the tags and states up in one cycle, in which an access waits. Snoops wait in turn, for a few cycles only, while
 //  - a line that has just come is still to be used, or two caches could take it
 //    from each other for ever;
 //  - an AMO has read and not yet written. The core must send the write next.
@@ -99,8 +98,7 @@ module dcache
 
   logic                snoop_now, replay_q, locked_q;
   logic [SET_BITS-1:0] index, init_set_q;
-  logic [30:12]        tag;
-  logic [WAYS-1:0]     match, modified, exclusive, free;
+  logic [WAYS-1:0]     match, allowed, modified, free, snoop_match, snoop_modified;
   logic [WAYS-1:0]     victim, fill_way_q;
   logic                out_active_q;  // reading a line to send it out
   logic                send_q;        // to do that when the snoop is over
@@ -111,7 +109,6 @@ module dcache
   // nothing to do with a snoop in one of our own.
   assign snoop_now = snoop_valid && !snoop_done && !replay_q && !locked_q && !init_q;
   assign index     = init_q ? init_set_q : snoop_now ? snoop_line[11:6] : addr_q[11:6];
-  assign tag       = snoop_now ? snoop_line[30:12] : addr_q[30:12];
 
   logic [WAYS-1:0] state_we;
   line_state_t     state_next;
@@ -120,26 +117,35 @@ module dcache
   assign install = done && cacheable && !done_err;
 
   for (genvar w = 0; w < WAYS; w++) begin : g_way
-    // Two LUT RAMs. Reset clears the states, a set in each cycle.
+    // Two LUT RAMs. Reset clears the states, a set in each cycle. The access has a
+    // read port of its own, straight from its address: whether it hits decides if the
+    // whole pipeline moves, so nothing may come before the lookup.
     logic [30:12] tag_q[CACHE_SETS];
     line_state_t  line_q[CACHE_SETS];
-    line_state_t  line;
+    line_state_t  line, snoop_state;
+    logic         same_tag;
 
-    assign tags[w]      = tag_q[index];
-    assign line         = line_q[index];
-    assign match[w]     = line != LINE_INVALID && tags[w] == tag;
-    assign modified[w]  = line == LINE_MODIFIED;
-    assign exclusive[w] = line == LINE_EXCLUSIVE;
-    assign free[w]      = line == LINE_INVALID;
+    assign tags[w]     = tag_q[addr_q[11:6]];
+    assign line        = line_q[addr_q[11:6]];
+    assign same_tag    = tags[w] == addr_q[30:12];
+    assign match[w]    = line != LINE_INVALID && same_tag;
+    assign allowed[w]  = (owns ? line inside {LINE_MODIFIED, LINE_EXCLUSIVE} : line != LINE_INVALID)
+        && same_tag;
+    assign modified[w] = line == LINE_MODIFIED;
+    assign free[w]     = line == LINE_INVALID;
+
+    assign snoop_state       = line_q[index];
+    assign snoop_match[w]    = snoop_state != LINE_INVALID && tag_q[index] == snoop_line[30:12];
+    assign snoop_modified[w] = snoop_match[w] && snoop_state == LINE_MODIFIED;
 
     always_ff @(posedge clk) begin
-      if (install && fill_way_q[w]) tag_q[index] <= tag;
+      if (install && fill_way_q[w]) tag_q[index] <= addr_q[30:12];
       if (state_we[w]) line_q[index] <= state_next;
     end
   end
 
   logic hit, lookup;
-  assign hit    = match != '0 && (!owns || (match & (modified | exclusive)) != '0);
+  assign hit    = allowed != '0;
   assign lookup = state_q == LOOKUP && valid_q && !snoop_now && !out_active_q;
 
   assign answer_hit = lookup && cacheable && hit && (we_q || data_ready_q);
@@ -160,7 +166,7 @@ module dcache
     if (init_q) state_we = '1;
     else if (snoop_now) begin
       if (snoop_op == BUS_READ) state_next = LINE_SHARED;
-      if (snoop_op != BUS_FETCH) state_we = match;
+      if (snoop_op != BUS_FETCH) state_we = snoop_match;
     end else if (answer_hit && writes) begin
       state_we   = match;
       state_next = LINE_MODIFIED;
@@ -294,7 +300,7 @@ module dcache
       if (out_active_q && out_word_q == '1) out_active_q <= 1'b0;
       if (bus_grant && bus_req.evict) out_active_q <= 1'b1;
       if (send_q && !snoop_valid) out_active_q <= 1'b1;
-      if (snoop_now) send_q <= (match & modified) != '0;
+      if (snoop_now) send_q <= snoop_modified != '0;
       else if (!snoop_valid) send_q <= 1'b0;
 
       if (!snoop_valid) snoop_done <= 1'b0;
@@ -319,14 +325,14 @@ module dcache
     out_word_q <= out_active_q ? out_word_q + 3'd1 : '0;
     if (snoop_now || bus_grant) begin
       out_set_q <= index;
-      out_way_q <= snoop_now ? match : victim;
+      out_way_q <= snoop_now ? snoop_match : victim;
     end
 
     // An LR that fails leaves the reservation before it, which goes on being watched.
     if (resp_valid && !resp_err && op_q == DMEM_LR) reserved_line_q <= addr_q[31:6];
     if (snoop_now) begin
-      snoop_shared <= match != '0 || reserved_here;
-      snoop_dirty  <= (match & modified) != '0;
+      snoop_shared <= snoop_match != '0 || reserved_here;
+      snoop_dirty  <= snoop_modified != '0;
     end
   end
 endmodule

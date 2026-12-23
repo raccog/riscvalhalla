@@ -35,9 +35,11 @@ module tlb
   localparam int INDEX_BITS = $clog2(ENTRIES);
 
   tlb_entry_t            entries_q[ENTRIES];
-  logic [ENTRIES-1:0]    valid_q, match, fence_match;
+  logic [ENTRIES-1:0]    valid_q, match, usable, fence_match;
   logic [INDEX_BITS-1:0] victim_q, match_index;
+  /* verilator lint_off UNUSEDSIGNAL */  // `usable` has seen to `may`
   leaf_t                 found;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   for (genvar i = 0; i < ENTRIES; i++) begin : g_match
     logic [26:0] mask;
@@ -47,6 +49,9 @@ module tlb
     assign match[i] = valid_q[i]
         && ((entries_q[i].vpn ^ va[38:12]) & mask) == '0
         && (entries_q[i].g || entries_q[i].asid == asid);
+    // An entry that forbids the access may be out of date, so it is a miss. This is
+    // asked of every entry because there is no time to pick one first.
+    assign usable[i] = match[i] && permits(entries_q[i].leaf.may, access, priv, sum, mxr);
     assign fence_match[i] = (!fence_by_va || ((entries_q[i].vpn ^ fence_va) & mask) == '0)
         && (!fence_by_asid || (!entries_q[i].g && entries_q[i].asid == fence_asid));
   end
@@ -55,18 +60,16 @@ module tlb
   // Either will do, but only one.
   always_comb begin
     match_index = '0;
-    for (int i = 0; i < ENTRIES; i++) if (match[i]) match_index = INDEX_BITS'(i);
+    for (int i = 0; i < ENTRIES; i++) if (usable[i]) match_index = INDEX_BITS'(i);
   end
   assign found = entries_q[match_index].leaf;
 
-  logic bypass, canonical, usable;
+  logic bypass, canonical;
   assign bypass    = !sv39 || priv == PRIV_M;
   assign canonical = va[63:39] == {25{va[38]}};
-  // An entry that forbids the access may be out of date, so it is a miss.
-  assign usable    = match != '0 && permits(found.may, access, priv, sum, mxr);
 
-  assign hit   = req && (bypass || (canonical && usable));
-  assign miss  = req && !bypass && canonical && !usable;
+  assign hit   = req && (bypass || (canonical && usable != '0));
+  assign miss  = req && !bypass && canonical && usable == '0;
   assign fault = req && !bypass && !canonical;
 
   always_comb begin
