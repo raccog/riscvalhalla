@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use riscvalhalla::decode::Instr;
+use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{
     LINUX_DEFAULT_CMDLINE, LINUX_DRAM_SIZE, LinuxLoadConfig, SYSCON_BASE, load_linux,
@@ -28,6 +29,7 @@ Options:
   --disk <path>             Optional VirtIO-blk disk image
   --cmdline <text>          Kernel bootargs (default: \"console=ttyS0 earlycon=sbi\")
   --dram-mb <N>             DRAM size in MiB (default: 256)
+  --isa <name>              rva23 or rv64imac, which traps on the rest (default: rva23)
   --max-steps <N>           Stop after N instructions (default: unlimited)
   --input <text>            Scripted console input (supports \\n, \\r, \\t escapes; repeatable)
   --until <text>            Exit 0 once UART output contains <text>
@@ -49,6 +51,7 @@ struct Args {
     disk: Option<PathBuf>,
     cmdline: String,
     dram_size: u64,
+    isa: Option<IsaSubset>,
     max_steps: Option<u64>,
     input: Vec<u8>,
     until: Option<String>,
@@ -91,6 +94,7 @@ fn parse_args() -> Result<Args, String> {
     let mut disk: Option<PathBuf> = None;
     let mut cmdline = LINUX_DEFAULT_CMDLINE.to_string();
     let mut dram_size = LINUX_DRAM_SIZE;
+    let mut isa = None;
     let mut max_steps = None;
     let mut input = Vec::new();
     let mut until = None;
@@ -151,6 +155,12 @@ fn parse_args() -> Result<Args, String> {
                     .checked_mul(1024 * 1024)
                     .ok_or_else(|| "--dram-mb overflow".to_string())?;
             }
+            "--isa" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--isa requires a name".to_string())?;
+                isa = IsaSubset::from_name(&raw)?;
+            }
             "--max-steps" => {
                 let raw = iter
                     .next()
@@ -207,6 +217,7 @@ fn parse_args() -> Result<Args, String> {
         disk,
         cmdline,
         dram_size,
+        isa,
         max_steps,
         input,
         until,
@@ -402,6 +413,7 @@ fn main() -> ExitCode {
             disk: disk_opt,
             cmdline: &args.cmdline,
             dram_size: args.dram_size,
+            isa: args.isa,
         })
     };
 

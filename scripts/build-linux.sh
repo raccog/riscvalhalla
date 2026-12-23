@@ -16,10 +16,21 @@ set -euo pipefail
 #   LINUX_BUILD_BACKEND  auto | native | docker (default: auto)
 #   DOCKER_IMAGE         Builder image tag (default: riscvalhalla-linux-builder:bookworm)
 #   JOBS                 Parallel make jobs (default: host CPU count)
+#   ISA                  rva23 (default), or rv64imac for images without floating point
+#                        or later extensions, which go in target/linux/rv64imac/
 #   FORCE                Set to 1 to force rebuilding even if outputs exist
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${ROOT}/target/linux"
+ISA="${ISA:-rva23}"
+case "${ISA}" in
+    rva23)    OUT=target/linux ;;
+    rv64imac) OUT=target/linux/rv64imac ;;
+    *)
+        echo "ERROR: invalid ISA=${ISA} (expected rva23|rv64imac)" >&2
+        exit 1
+        ;;
+esac
+OUT_DIR="${ROOT}/${OUT}"
 BUILD_DIR="${OUT_DIR}/build"
 CFG_DIR="${ROOT}/config/linux"
 
@@ -89,6 +100,8 @@ run_in_docker() {
         -v "${ROOT}:/work" \
         -w /work \
         -e "JOBS=${JOBS}" \
+        -e "ISA=${ISA}" \
+        -e "OUT=${OUT}" \
         -e "LINUX_CROSS_COMPILE=${LINUX_CROSS_COMPILE}" \
         "${DOCKER_IMAGE}" \
         bash -euo pipefail -c "$1"
@@ -97,13 +110,18 @@ run_in_docker() {
 build_opensbi_cmd() {
     cat <<'EOF'
 set -euo pipefail
-mkdir -p target/linux/build/opensbi target/linux
+mkdir -p "${OUT}/build/opensbi"
+ARCH_FLAGS=()
+if [[ "${ISA}" == rv64imac ]]; then
+    ARCH_FLAGS=(PLATFORM_RISCV_ISA=rv64imac_zicsr_zifencei PLATFORM_RISCV_ABI=lp64)
+fi
 make -C opensbi \
-    O="$(pwd)/target/linux/build/opensbi" \
+    O="$(pwd)/${OUT}/build/opensbi" \
     PLATFORM=generic \
     CROSS_COMPILE="${LINUX_CROSS_COMPILE}" \
+    "${ARCH_FLAGS[@]}" \
     -j"${JOBS}"
-cp target/linux/build/opensbi/platform/generic/firmware/fw_jump.bin target/linux/fw_jump.bin
+cp ${OUT}/build/opensbi/platform/generic/firmware/fw_jump.bin ${OUT}/fw_jump.bin
 EOF
 }
 
@@ -120,7 +138,7 @@ build_opensbi() {
     else
         (
             cd "${ROOT}"
-            export JOBS LINUX_CROSS_COMPILE
+            export JOBS ISA OUT LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_opensbi_cmd)"
         )
     fi
@@ -130,24 +148,33 @@ build_opensbi() {
 build_kernel_cmd() {
     cat <<'EOF'
 set -euo pipefail
-KOUT="$(pwd)/target/linux/build/kernel"
-mkdir -p "${KOUT}" target/linux
-if [[ ! -f "${KOUT}/.config" || config/linux/linux.config -nt "${KOUT}/.config" ]]; then
+KOUT="$(pwd)/${OUT}/build/kernel"
+mkdir -p "${KOUT}" "${OUT}"
+FRAGMENTS=("$(pwd)/config/linux/linux.config")
+if [[ "${ISA}" == rv64imac ]]; then
+    FRAGMENTS+=("$(pwd)/config/linux/rv64imac.config")
+fi
+STALE=
+for fragment in "${FRAGMENTS[@]}"; do
+    [[ "${KOUT}/.config" -nt "${fragment}" ]] || STALE=1
+done
+if [[ -n "${STALE}" ]]; then
     make -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" allnoconfig
     ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" \
         linux/scripts/kconfig/merge_config.sh -m -O "${KOUT}" \
         "${KOUT}/.config" \
-        "$(pwd)/config/linux/linux.config"
+        "${FRAGMENTS[@]}"
     make -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" olddefconfig
 fi
 make -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" -j"${JOBS}" Image
-cp "${KOUT}/arch/riscv/boot/Image" target/linux/Image
+cp "${KOUT}/arch/riscv/boot/Image" ${OUT}/Image
 EOF
 }
 
 build_kernel() {
     require_submodule linux
-    if [[ -z "${FORCE:-}" && -f "${OUT_DIR}/Image" && "${OUT_DIR}/Image" -nt "${CFG_DIR}/linux.config" ]]; then
+    if [[ -z "${FORCE:-}" && -f "${OUT_DIR}/Image" && "${OUT_DIR}/Image" -nt "${CFG_DIR}/linux.config" \
+        && ( "${ISA}" != rv64imac || "${OUT_DIR}/Image" -nt "${CFG_DIR}/rv64imac.config" ) ]]; then
         echo "Up to date: ${OUT_DIR}/Image (set FORCE=1 to rebuild)"
         return
     fi
@@ -158,7 +185,7 @@ build_kernel() {
     else
         (
             cd "${ROOT}"
-            export JOBS LINUX_CROSS_COMPILE
+            export JOBS ISA OUT LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_kernel_cmd)"
         )
     fi
@@ -168,25 +195,30 @@ build_kernel() {
 build_initramfs_cmd() {
     cat <<'EOF'
 set -euo pipefail
-BB_OUT="$(pwd)/target/linux/build/busybox"
-ROOTFS="$(pwd)/target/linux/build/rootfs"
-mkdir -p "${BB_OUT}" target/linux
+BB_OUT="$(pwd)/${OUT}/build/busybox"
+ROOTFS="$(pwd)/${OUT}/build/rootfs"
+mkdir -p "${BB_OUT}" "${OUT}"
+
+BB_MAKE=(make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}")
+if [[ "${ISA}" == rv64imac ]]; then
+    BB_MAKE+=(CC="$(scripts/musl-soft-float.sh "${OUT}/build/musl")")
+fi
 
 if [[ ! -f "${BB_OUT}/.config" ]]; then
-    make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" defconfig
+    "${BB_MAKE[@]}" defconfig
     sed -i \
         -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
         -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
         -e 's/^CONFIG_FEATURE_WTMP=y/# CONFIG_FEATURE_WTMP is not set/' \
         -e 's/^CONFIG_FEATURE_UTMP=y/# CONFIG_FEATURE_UTMP is not set/' \
         "${BB_OUT}/.config"
-    make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" oldconfig </dev/null >/dev/null
+    "${BB_MAKE[@]}" oldconfig </dev/null >/dev/null
 fi
-make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" -j"${JOBS}"
+"${BB_MAKE[@]}" -j"${JOBS}"
 
 rm -rf "${ROOTFS}"
 mkdir -p "${ROOTFS}"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp,etc/init.d,root}
-make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" CONFIG_PREFIX="${ROOTFS}" install
+"${BB_MAKE[@]}" CONFIG_PREFIX="${ROOTFS}" install
 
 install -m 0755 config/linux/init "${ROOTFS}/init"
 install -m 0644 config/linux/inittab "${ROOTFS}/etc/inittab"
@@ -220,7 +252,7 @@ build_initramfs() {
     else
         (
             cd "${ROOT}"
-            export JOBS LINUX_CROSS_COMPILE
+            export JOBS ISA OUT LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_initramfs_cmd)"
         )
     fi
@@ -230,8 +262,8 @@ build_initramfs() {
 build_kvm_initramfs_cmd() {
     cat <<'EOF'
 set -euo pipefail
-KOUT="$(pwd)/target/linux/build/kernel"
-KVM_OUT="$(pwd)/target/linux/build/kvm"
+KOUT="$(pwd)/${OUT}/build/kernel"
+KVM_OUT="$(pwd)/${OUT}/build/kvm"
 OVERLAY="${KVM_OUT}/rootfs"
 FDT_SRC="$(pwd)/linux/scripts/dtc/libfdt"
 
@@ -252,7 +284,7 @@ SRC="$(pwd)/linux"
     -isystem "${KVM_OUT}/include" -isystem "${FDT_SRC}" \
     -o "${OVERLAY}/bin/kvm" \
     config/linux/kvm/vmm.c "${FDT_SRC}"/{fdt,fdt_sw,fdt_strerror}.c
-cp target/linux/Image target/linux/initramfs.cpio.gz "${OVERLAY}/guest/"
+cp ${OUT}/Image ${OUT}/initramfs.cpio.gz "${OVERLAY}/guest/"
 
 # The kernel unpacks concatenated archives in order, so the overlay only has to
 # hold what the plain initramfs lacks.
@@ -260,11 +292,15 @@ cp target/linux/Image target/linux/initramfs.cpio.gz "${OVERLAY}/guest/"
     cd "${OVERLAY}"
     find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 >../overlay.cpio.gz
 )
-cat target/linux/initramfs.cpio.gz "${KVM_OUT}/overlay.cpio.gz" >target/linux/kvm-initramfs.cpio.gz
+cat ${OUT}/initramfs.cpio.gz "${KVM_OUT}/overlay.cpio.gz" >${OUT}/kvm-initramfs.cpio.gz
 EOF
 }
 
 build_kvm_initramfs() {
+    if [[ "${ISA}" == rv64imac ]]; then
+        echo "ERROR: KVM needs the H extension, which ISA=rv64imac leaves out" >&2
+        exit 1
+    fi
     build_kernel
     build_initramfs
     local out="${OUT_DIR}/kvm-initramfs.cpio.gz"
@@ -281,7 +317,7 @@ build_kvm_initramfs() {
     else
         (
             cd "${ROOT}"
-            export JOBS LINUX_CROSS_COMPILE
+            export JOBS ISA OUT LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_kvm_initramfs_cmd)"
         )
     fi

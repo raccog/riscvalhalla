@@ -68,6 +68,13 @@ every instruction and stopping at the first difference:
     make rtl-tests                                             # riscv-tests and random programs
     make rtl-tests-spike                                       # the same, against Spike
 
+The simulator can be cut down to what the core has, with images and tests to
+match. Without `ISA`, everything is built for the full RVA23 simulator:
+
+    make linux ISA=rv64imac                # soft-float OpenSBI, Linux and BusyBox
+    make riscv-arch-test ISA=rv64imac      # then `cargo test` and `make rtl-tests` run these too
+    cargo run --bin simulate -- --isa rv64imac riscv-tests/isa/rv64ui-p-add
+
 ## Measuring simulator speed
 
     make bench                 # run all benchmarks
@@ -196,7 +203,7 @@ Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initram
     make linux
     cargo run --release --bin linux -- target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
 
-On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
+On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. With `ISA=rv64imac` a native build also needs `git` and `riscv64-unknown-elf-gcc`, for a soft-float C library. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
 
 Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).
 

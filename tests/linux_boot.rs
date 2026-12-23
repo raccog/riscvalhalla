@@ -211,6 +211,7 @@ fn linux_platform_mini_opensbi_and_kernel_boot_and_poweroff() {
         disk: None,
         cmdline: LINUX_DEFAULT_CMDLINE,
         dram_size: 4 * 1024 * 1024,
+        isa: None,
     })
     .expect("load_linux");
 
@@ -312,6 +313,7 @@ fn generated_dtb_decompiles_cleanly_with_dtc_if_installed() {
         cmdline: LINUX_DEFAULT_CMDLINE.to_string(),
         initrd: Some((0x8f00_0000, 0x8f10_0000)),
         has_virtio_blk: true,
+        isa: None,
     });
 
     let mut child = Command::new(dtc)

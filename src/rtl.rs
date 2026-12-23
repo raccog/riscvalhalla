@@ -22,12 +22,6 @@ use crate::{Access, Elf, Hart};
 /// that timer tests see about the interrupt rate the simulator gives them.
 const CYCLES_PER_TICK: u64 = 4;
 
-/// The core's ISA as Spike names it.
-#[cfg(feature = "spike")]
-const SPIKE_ISA: &str = "rv64imac_zicsr_zifencei_zicntr\
-    _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
-    _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
-
 /// A core that retires nothing for this long has hung. WFI does not count.
 const HANG_CYCLES: u64 = 10_000;
 
@@ -154,9 +148,7 @@ pub struct RtlOptions {
 
 #[cfg(feature = "spike")]
 fn spike_reference(system: &Hart) -> Result<Box<dyn Reference>, String> {
-    // The core has no PMP.
-    let spike = crate::spike::SpikeReference::with_isa(system, SPIKE_ISA, "MSU", 0)?;
-    Ok(Box::new(spike))
+    Ok(Box::new(crate::spike::SpikeReference::new(system)?))
 }
 
 #[cfg(not(feature = "spike"))]

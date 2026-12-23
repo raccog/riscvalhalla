@@ -1,5 +1,6 @@
 use crate::elf::{ET_EXEC, PT_LOAD};
 use crate::fdt::{LinuxDtbConfig, build_linux_dtb};
+use crate::isa::IsaSubset;
 use crate::{Clint, Elf, Hart, Plic, Syscon, Uart16550, VirtioBlk};
 
 pub const TOHOST_PASS: u64 = 1;
@@ -119,6 +120,8 @@ pub struct LinuxLoadConfig<'a> {
     pub cmdline: &'a str,
     /// Total contiguous DRAM size starting at `DRAM_BASE`.
     pub dram_size: u64,
+    /// Narrows the hart to part of the ISA.
+    pub isa: Option<IsaSubset>,
 }
 
 /// Configure a hart for booting OpenSBI and Linux on a QEMU-virt-compatible
@@ -163,6 +166,9 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
         .ok_or_else(|| "DRAM range overflow".to_string())?;
 
     let mut hart = Hart::new();
+    if let Some(isa) = cfg.isa {
+        hart.csrs.narrow(isa);
+    }
     hart.bus.init_dram(DRAM_BASE, cfg.dram_size);
 
     let kernel_addr = DRAM_BASE + LINUX_KERNEL_OFFSET;
@@ -278,6 +284,7 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
                 cmdline: cfg.cmdline.to_string(),
                 initrd: initrd_range,
                 has_virtio_blk,
+                isa: cfg.isa,
             });
             &generated_dtb
         }

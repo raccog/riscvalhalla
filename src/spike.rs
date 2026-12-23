@@ -7,6 +7,7 @@ use crate::commit::{Commit, IRQ_LINES, Store, reported_csrs};
 use crate::csr::*;
 use crate::decode::OPCODE_AMO;
 use crate::hart::CACHE_BLOCK_SIZE;
+use crate::isa::IsaSubset;
 use crate::lockstep::{ArchState, Reference, for_each_used_page, is_failed_sc};
 use crate::trap::Exception;
 
@@ -20,6 +21,11 @@ const ISA: &str = "rv64imafdcbvh\
     _svinval_svpbmt_svnapot_svade_svadu_sstc_sscofpmf_smstateen_ssnpm_supm\
     _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl\
     _sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
+
+/// `IsaSubset::RV64IMAC`.
+const RV64IMAC: &str = "rv64imac_zicsr_zifencei_zicntr\
+    _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
+    _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
 const CBO_ZERO: u32 = 0x0040_200f;
 /// Everything but rs1.
@@ -99,7 +105,11 @@ impl Drop for SpikeReference {
 impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
     pub fn new(hart: &Hart) -> Result<Self, String> {
-        Self::with_isa(hart, ISA, "MSU", PMP_COUNT)
+        match hart.csrs.isa {
+            None => Self::with_isa(hart, ISA, "MSU", PMP_COUNT),
+            Some(IsaSubset::RV64IMAC) => Self::with_isa(hart, RV64IMAC, "MSU", 0),
+            Some(other) => Err(format!("no Spike ISA string for {other:?}")),
+        }
     }
 
     /// Spike with fewer extensions or modes, for an RTL core that does not have

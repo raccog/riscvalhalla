@@ -18,6 +18,23 @@ pub struct IsaSubset {
 }
 
 impl IsaSubset {
+    /// What the RTL core has.
+    pub const RV64IMAC: Self = Self {
+        m: true,
+        a: true,
+        c: true,
+        s: true,
+    };
+
+    /// For `--isa`. `None` leaves the hart whole, as `rva23` asks.
+    pub fn from_name(name: &str) -> Result<Option<Self>, String> {
+        match name {
+            "rva23" => Ok(None),
+            "rv64imac" => Ok(Some(Self::RV64IMAC)),
+            _ => Err(format!("unknown ISA {name:?} (expected rva23 or rv64imac)")),
+        }
+    }
+
     pub fn from_misa(misa: u64) -> Self {
         Self {
             m: misa & MISA_M != 0,

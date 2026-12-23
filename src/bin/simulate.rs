@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use riscvalhalla::commit::Recorder;
 use riscvalhalla::decode::Instr;
+use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
@@ -13,9 +14,10 @@ const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 const USAGE: &str = "\
-Usage: simulate [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
+Usage: simulate [--isa rva23|rv64imac] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
 
 Options:
+  --isa <name>            Trap on what this ISA lacks (default: rva23)
   --trace                 Print each step
   --commits               Print each step in the format of Spike's --log-commits
   --lockstep <reference>  Repeat each step on a reference and stop at the first
@@ -24,6 +26,7 @@ Options:
 
 struct Args {
     elf: PathBuf,
+    isa: Option<IsaSubset>,
     commits: bool,
     lockstep: Option<String>,
     trace: bool,
@@ -31,6 +34,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    let mut isa = None;
     let mut trace = false;
     let mut commits = false;
     let mut lockstep = None;
@@ -40,6 +44,12 @@ fn parse_args() -> Result<Args, String> {
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--isa" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--isa requires a name".to_string())?;
+                isa = IsaSubset::from_name(&raw)?;
+            }
             "--trace" => trace = true,
             "--commits" => commits = true,
             "--lockstep" => {
@@ -75,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
     let elf = elf.ok_or_else(|| USAGE.to_string())?;
     Ok(Args {
         elf,
+        isa,
         commits,
         lockstep,
         trace,
@@ -145,6 +156,9 @@ fn main() -> ExitCode {
     let is_arch_test = elf.section(".text.rvmodel").is_some();
 
     let mut hart = Hart::new();
+    if let Some(isa) = args.isa {
+        hart.csrs.narrow(isa);
+    }
     if let Err(err) = hart.load_elf(&elf) {
         eprintln!("ERROR: {err}");
         return ExitCode::FAILURE;

@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     flex \
     gcc \
     gcc-riscv64-linux-gnu \
+    gcc-riscv64-unknown-elf \
+    git \
     gzip \
     kmod \
     libc6-dev \

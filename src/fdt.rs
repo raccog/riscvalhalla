@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::isa::IsaSubset;
 use crate::platform::{
     CLINT_BASE, CLINT_SIZE, PLIC_BASE, PLIC_SIZE, SYSCON_BASE, SYSCON_SIZE, UART_BASE, UART_IRQ,
     VIRTIO0_BASE, VIRTIO0_IRQ, VIRTIO0_SIZE,
@@ -161,6 +162,8 @@ pub struct LinuxDtbConfig {
     pub cmdline: String,
     pub initrd: Option<(u64, u64)>,
     pub has_virtio_blk: bool,
+    /// The part of the ISA the hart is narrowed to, if any.
+    pub isa: Option<IsaSubset>,
 }
 
 const ISA_STRING: &str = "rv64imafdcbvh_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_zvbb_zvkb_zvfhmin_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
@@ -210,6 +213,18 @@ const ISA_EXTENSIONS: &[&str] = &[
     "svpbmt",
 ];
 
+/// The devicetree's names for a narrowed hart: single letters, then the rest.
+fn narrowed_isa(isa: IsaSubset) -> (String, Vec<&'static str>) {
+    let letters = [(true, "i"), (isa.m, "m"), (isa.a, "a"), (isa.c, "c")];
+    let mut names: Vec<&str> = letters
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+        .collect();
+    let string = format!("rv64{}_zicntr_zicsr_zifencei", names.concat());
+    names.extend(["zicntr", "zicsr", "zifencei"]);
+    (string, names)
+}
+
 /// Builds a QEMU-virt-compatible Flattened Device Tree for booting OpenSBI and
 /// Linux on riscvalhalla.
 pub fn build_linux_dtb(cfg: &LinuxDtbConfig) -> Vec<u8> {
@@ -247,12 +262,18 @@ pub fn build_linux_dtb(cfg: &LinuxDtbConfig) -> Vec<u8> {
     fdt.prop_u32("reg", 0);
     fdt.prop_str("status", "okay");
     fdt.prop_str("compatible", "riscv");
-    fdt.prop_str("riscv,isa", ISA_STRING);
     fdt.prop_str("riscv,isa-base", "rv64i");
-    fdt.prop_str_list("riscv,isa-extensions", ISA_EXTENSIONS);
-    fdt.prop_u32("riscv,cbom-block-size", 64);
-    fdt.prop_u32("riscv,cboz-block-size", 64);
-    fdt.prop_u32("riscv,cbop-block-size", 64);
+    if let Some(isa) = cfg.isa {
+        let (string, names) = narrowed_isa(isa);
+        fdt.prop_str("riscv,isa", &string);
+        fdt.prop_str_list("riscv,isa-extensions", &names);
+    } else {
+        fdt.prop_str("riscv,isa", ISA_STRING);
+        fdt.prop_str_list("riscv,isa-extensions", ISA_EXTENSIONS);
+        fdt.prop_u32("riscv,cbom-block-size", 64);
+        fdt.prop_u32("riscv,cboz-block-size", 64);
+        fdt.prop_u32("riscv,cbop-block-size", 64);
+    }
     fdt.prop_str("mmu-type", "riscv,sv39");
 
     fdt.begin_node("interrupt-controller");
@@ -360,6 +381,7 @@ mod tests {
             timebase_freq: 10_000_000,
             cmdline: "console=ttyS0 earlycon=sbi".to_string(),
             initrd: Some((0x8f00_0000, 0x8f10_0000)),
+            isa: None,
             has_virtio_blk: true,
         });
 
@@ -402,6 +424,27 @@ mod tests {
     }
 
     #[test]
+    fn narrowed_hart_is_described_without_what_it_lacks() {
+        let isa = IsaSubset::from_name("rv64imac").unwrap();
+        assert_eq!(isa, Some(IsaSubset::RV64IMAC));
+        let dtb = build_linux_dtb(&LinuxDtbConfig {
+            dram_base: DRAM_BASE,
+            dram_size: 256 * 1024 * 1024,
+            timebase_freq: 10_000_000,
+            cmdline: String::new(),
+            initrd: None,
+            isa,
+            has_virtio_blk: false,
+        });
+        let text = String::from_utf8_lossy(&dtb);
+        assert!(text.contains("rv64imac_"));
+        assert!(text.contains("\0zifencei\0"));
+        for absent in ["\0f\0", "\0d\0", "\0v\0", "\0h\0", "\0sstc\0", "cbom-block-size"] {
+            assert!(!text.contains(absent), "{absent:?} in the device tree");
+        }
+    }
+
+    #[test]
     fn omits_optional_initrd_and_virtio_when_disabled() {
         let dtb = build_linux_dtb(&LinuxDtbConfig {
             dram_base: DRAM_BASE,
@@ -409,6 +452,7 @@ mod tests {
             timebase_freq: 10_000_000,
             cmdline: "console=ttyS0".to_string(),
             initrd: None,
+            isa: None,
             has_virtio_blk: false,
         });
         let text = String::from_utf8_lossy(&dtb);

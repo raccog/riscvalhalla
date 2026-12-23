@@ -18,16 +18,18 @@ make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
 make xv6                   # build xv6-riscv and boot it in the simulator
+make riscv-arch-test ISA=rv64imac  # the same for RV64IMAC, which the RTL core runs too
 make opensbi               # build target/linux/fw_jump.bin from opensbi/
 make linux-kernel          # build target/linux/Image from linux/
 make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
 make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
 make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
+make linux ISA=rv64imac    # same, with soft-float images and the simulator cut to RV64IMAC
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
-make rtl-tests             # riscv-tests and random programs on the core
+make rtl-tests             # riscv-tests, RV64IMAC arch tests (if built) and random programs on the core
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
 make clean                 # cargo clean
@@ -292,9 +294,7 @@ Misaligned loads and stores work; misaligned atomics trap.
   and its C interface. `src/rtl.rs` drives that with this crate's `Bus` for
   memory and devices, and makes a `Commit` of each retirement.
 - `src/isa.rs` — `IsaSubset`, read from the core's `misa`. `Hart::execute` and
-  `Csrs::narrow` use it to make the simulator lack what the core lacks. When the
-  core gains something, extend this, `SPIKE_ISA` in `src/rtl.rs`, and
-  `RTL_RISCV_TEST_SUITES` in `build.rs`.
+  `Csrs::narrow` use it to make the simulator lack what the core lacks.
 
 The core is behind the `rtl` Cargo feature, for which `build.rs` runs Verilator
 (override with `VERILATOR`). `tests/rtl.rs` runs each ISA test twice, once with
@@ -318,6 +318,25 @@ already written the first.
 
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.
+
+### The RV64IMAC profile
+
+`IsaSubset::RV64IMAC` is what the core has. The simulator takes it as
+`--isa rv64imac` (`simulate` and `linux`), and the Makefile as `ISA=rv64imac`.
+The default everywhere is the full hart, `rva23`. The profile has its own:
+
+- Linux images, in `target/linux/rv64imac/`. OpenSBI and BusyBox use the
+  soft-float ABI, and `scripts/musl-soft-float.sh` builds a C library for that,
+  since distributions have none. `config/linux/rv64imac.config` turns kernel
+  options off. The device tree lists only what the narrowed hart has.
+- Arch tests, from `config/riscvalhalla-rv64imac/`. `tests/arch_tests.rs` runs
+  them on the narrowed simulator, and `tests/rtl.rs` on the core. The ordinary
+  arch tests cannot run there, as they use floating point to start.
+- An ISA string for lockstep: `RV64IMAC` in `src/spike.rs`.
+
+When the core gains something, update all of those, `src/isa.rs`,
+`Csrs::narrow`, `ARCH_TEST_EXTENSIONS` for `ISA=rv64imac` in the `Makefile`, and
+`RTL_RISCV_TEST_SUITES` in `build.rs`.
 
 ## Keeping the arch-test config in step
 
