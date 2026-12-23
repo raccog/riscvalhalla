@@ -620,7 +620,7 @@
       }
     },
     "Zfa": {
-      "supported": false
+      "supported": true
     },
     "Zfbfmin": {
       "supported": false

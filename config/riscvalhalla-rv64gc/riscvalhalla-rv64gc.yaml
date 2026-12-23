@@ -4,13 +4,14 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAFDBC + Zawrs/Zfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, and Sstc - the riscvalhalla simulator
+description: RV64IMAFDBC + Zawrs/Zfa/Zfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, and Sstc - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
   - { name: F, version: "= 2.2.0" }
   - { name: D, version: "= 2.2.0" }
+  - { name: Zfa, version: "= 1.0.0" }
   - { name: Zfhmin, version: "= 1.0.0" }
   - { name: B, version: "= 1.0.0" }
   - { name: C, version: "= 2.0" }

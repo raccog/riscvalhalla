@@ -1,0 +1,5 @@
+[shell_environment_policy]
+inherit = "core"
+
+[shell_environment_policy.set]
+PATH = "/Users/ryan/riscv/bin:/Users/ryan/riscv/sail/sail-riscv-Mac-arm64/bin:/Users/ryan/.local/bin:/Users/ryan/.local/share/mise/shims:/Users/ryan/perl5/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/ryan/.cargo/bin:/Users/ryan/.orbstack/bin"
