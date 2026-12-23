@@ -1,25 +1,39 @@
-// The core with its boot ROM, devices and on-chip RAM. The RAM is at 0x8000_0000,
-// where DRAM will be, and answers in the next cycle; everything else is in
-// peripherals.sv. The core starts in the boot ROM.
+// The core with its caches, boot ROM and devices, and a port to DRAM. The DRAM is at
+// 0x8000_0000 and has a clock of its own; peripherals.sv has everything else. The
+// core starts in the boot ROM.
 module soc
   import riscv_pkg::*;
 #(
     parameter string BOOT_ROM        = "",
     parameter int    CLOCKS_PER_TICK = 4,
-    parameter int    RAM_WORDS       = 16384  // of 64 bits: 128 KiB
+    parameter int    DRAM_BITS       = 27  // of its size in bytes: 128 MiB
 ) (
     input  logic clk,
     input  logic rst,
     output logic uart_txd,
     input  logic uart_rxd,
-    output logic retire    // the core has finished an instruction
-);
-  localparam int INDEX_BITS = $clog2(RAM_WORDS);
-  localparam logic [63:0] RAM_BASE = 64'h8000_0000;
+    output logic retire,   // the core has finished an instruction
 
-  logic        imem_req_valid, imem_resp_valid, imem_resp_err;
+    // LiteDRAM's native port, 64 bits wide; see dram_bridge.sv. Reset has to be on in
+    // both clocks at once.
+    input  logic                 dram_clk,
+    input  logic                 dram_rst,
+    output logic                 dram_cmd_valid,
+    input  logic                 dram_cmd_ready,
+    output logic                 dram_cmd_we,
+    output logic [DRAM_BITS-1:3] dram_cmd_addr,
+    output logic                 dram_wdata_valid,
+    input  logic                 dram_wdata_ready,
+    output logic [63:0]          dram_wdata,
+    input  logic                 dram_rdata_valid,
+    input  logic [63:0]          dram_rdata
+);
+  logic        fence_i;
+  logic        imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
   logic [63:0] imem_req_addr, imem_resp_rdata;
-  logic        dmem_req_valid, dmem_req_we, dmem_resp_valid, dmem_resp_err;
+  logic        dmem_req_valid, dmem_req_ready, dmem_req_we, dmem_resp_valid, dmem_resp_err;
+  logic        dmem_resp_sc_fail;
+  dmem_op_t    dmem_req_op;
   logic [63:0] dmem_req_addr, dmem_req_wdata, dmem_resp_rdata;
   logic [7:0]  dmem_req_be;
   logic        irq_msi, irq_mti, irq_mei, irq_sei;
@@ -29,21 +43,24 @@ module soc
       .clk,
       .rst,
       .reset_pc(64'h1000),
+      .fence_i,
       .imem_req_valid,
-      .imem_req_ready(1'b1),
+      .imem_req_ready,
       .imem_req_addr,
       .imem_resp_valid,
       .imem_resp_rdata,
       .imem_resp_err,
       .dmem_req_valid,
-      .dmem_req_ready(1'b1),
+      .dmem_req_ready,
       .dmem_req_we,
+      .dmem_req_op,
       .dmem_req_addr,
       .dmem_req_be,
       .dmem_req_wdata,
       .dmem_resp_valid,
       .dmem_resp_rdata,
       .dmem_resp_err,
+      .dmem_resp_sc_fail,
       .irq_msi,
       .irq_mti,
       .irq_mei,
@@ -73,45 +90,92 @@ module soc
       /* verilator lint_on PINCONNECTEMPTY */
   );
 
-  // ----------------------------------------------------------------- RAM
+  // -------------------------------------------------------------- caches
 
-  logic        imem_at_ram, dmem_at_ram, fetch_ram_q, data_ram_q;
-  logic [63:0] ram_fetched, ram_rdata;
+  logic        mem_req_valid, mem_req_ready, mem_req_we;
+  logic        mem_rvalid, mem_rerr, mem_wvalid, mem_wready;
+  logic [63:0] mem_req_addr, mem_rdata, mem_wdata;
+  logic        io_req_valid, io_req_fetch, io_req_we, io_resp_valid, io_resp_err;
+  logic [63:0] io_req_addr, io_req_wdata, io_resp_rdata;
+  logic [7:0]  io_req_be;
 
-  assign imem_at_ram = imem_req_addr[63:INDEX_BITS+3] == RAM_BASE[63:INDEX_BITS+3];
-  assign dmem_at_ram = dmem_req_addr[63:INDEX_BITS+3] == RAM_BASE[63:INDEX_BITS+3];
-
-  bram #(
-      .WORDS(RAM_WORDS)
-  ) ram (
+  memory_system #(
+      .HARTS(1)
+  ) memory_system (
       .clk,
-      .a_en(imem_req_valid),
-      .a_addr(imem_req_addr[3+:INDEX_BITS]),
-      .a_rdata(ram_fetched),
-      .b_en(dmem_req_valid),
-      .b_we(dmem_req_be & {8{dmem_req_we && dmem_at_ram}}),
-      .b_addr(dmem_req_addr[3+:INDEX_BITS]),
-      .b_wdata(dmem_req_wdata),
-      .b_rdata(ram_rdata)
+      .rst,
+      .fence_i,
+      .imem_req_valid,
+      .imem_req_ready,
+      .imem_req_addr,
+      .imem_resp_valid,
+      .imem_resp_rdata,
+      .imem_resp_err,
+      .dmem_req_valid,
+      .dmem_req_ready,
+      .dmem_req_we,
+      .dmem_req_op,
+      .dmem_req_addr,
+      .dmem_req_be,
+      .dmem_req_wdata,
+      .dmem_resp_valid,
+      .dmem_resp_rdata,
+      .dmem_resp_err,
+      .dmem_resp_sc_fail,
+      .mem_req_valid,
+      .mem_req_ready,
+      .mem_req_we,
+      .mem_req_addr,
+      .mem_rvalid,
+      .mem_rdata,
+      .mem_rerr,
+      .mem_wvalid,
+      .mem_wready,
+      .mem_wdata,
+      .io_req_valid,
+      .io_req_ready(1'b1),
+      .io_req_fetch,
+      .io_req_we,
+      .io_req_addr,
+      .io_req_be,
+      .io_req_wdata,
+      .io_resp_valid,
+      .io_resp_rdata,
+      .io_resp_err,
+      /* verilator lint_off PINCONNECTEMPTY */
+      .idle()
+      /* verilator lint_on PINCONNECTEMPTY */
   );
 
-  always_ff @(posedge clk) begin
-    fetch_ram_q <= imem_at_ram;
-    data_ram_q  <= dmem_req_valid && dmem_at_ram && !rst;
-  end
+  // ----------------------------------------------------- DRAM and devices
 
-  // --------------------------------------------------------- the rest
-
-  logic        peripheral_imem_err, peripheral_dmem_valid, peripheral_dmem_err;
-  logic [63:0] peripheral_fetched, peripheral_rdata;
-
-  // Every fetch goes to both, since both answer in the next cycle: that keeps the
-  // answers in order. A data access goes to one, and there is only one at a time.
-  assign imem_resp_rdata = fetch_ram_q ? ram_fetched : peripheral_fetched;
-  assign imem_resp_err   = !fetch_ram_q && peripheral_imem_err;
-  assign dmem_resp_valid = data_ram_q || peripheral_dmem_valid;
-  assign dmem_resp_rdata = data_ram_q ? ram_rdata : peripheral_rdata;
-  assign dmem_resp_err   = !data_ram_q && peripheral_dmem_err;
+  dram_bridge #(
+      .SIZE_BITS(DRAM_BITS)
+  ) dram_bridge (
+      .clk,
+      .rst,
+      .mem_req_valid,
+      .mem_req_ready,
+      .mem_req_we,
+      .mem_req_line(mem_req_addr[30:6]),
+      .mem_rvalid,
+      .mem_rdata,
+      .mem_rerr,
+      .mem_wvalid,
+      .mem_wready,
+      .mem_wdata,
+      .dram_clk,
+      .dram_rst,
+      .dram_cmd_valid,
+      .dram_cmd_ready,
+      .dram_cmd_we,
+      .dram_cmd_addr,
+      .dram_wdata_valid,
+      .dram_wdata_ready,
+      .dram_wdata,
+      .dram_rdata_valid,
+      .dram_rdata
+  );
 
   peripherals #(
       .BOOT_ROM(BOOT_ROM),
@@ -119,19 +183,15 @@ module soc
   ) peripherals (
       .clk,
       .rst,
-      .imem_req_valid,
-      .imem_req_addr,
-      .imem_resp_valid,
-      .imem_resp_rdata(peripheral_fetched),
-      .imem_resp_err(peripheral_imem_err),
-      .dmem_req_valid(dmem_req_valid && !dmem_at_ram),
-      .dmem_req_we,
-      .dmem_req_addr,
-      .dmem_req_be,
-      .dmem_req_wdata,
-      .dmem_resp_valid(peripheral_dmem_valid),
-      .dmem_resp_rdata(peripheral_rdata),
-      .dmem_resp_err(peripheral_dmem_err),
+      .req_valid(io_req_valid),
+      .req_fetch(io_req_fetch),
+      .req_we(io_req_we),
+      .req_addr(io_req_addr[63:3]),
+      .req_be(io_req_be),
+      .req_wdata(io_req_wdata),
+      .resp_valid(io_resp_valid),
+      .resp_rdata(io_resp_rdata),
+      .resp_err(io_resp_err),
       .irq_msi,
       .irq_mti,
       .irq_mei,
@@ -140,4 +200,8 @@ module soc
       .uart_txd,
       .uart_rxd
   );
+
+  // The bridge gets RAM addresses only, and both buses only doublewords'.
+  logic unused;
+  assign unused = &{1'b0, mem_req_addr[63:31], mem_req_addr[5:0], io_req_addr[2:0]};
 endmodule

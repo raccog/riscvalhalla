@@ -116,6 +116,8 @@ jump:
 setup:
     csrw  mie, zero
     csrw  mstatus, zero         # MPRV above all
+    csrw  satp, zero
+    sfence.vma                  # programs may count on an empty TLB
     la    t0, trap
     csrw  mtvec, t0
     li    s0, UART

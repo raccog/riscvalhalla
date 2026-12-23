@@ -8,15 +8,80 @@ set_property -dict {PACKAGE_PIN K15 IOSTANDARD LVCMOS33} [get_ports {led[1]}]
 set_property -dict {PACKAGE_PIN J13 IOSTANDARD LVCMOS33} [get_ports {led[2]}]
 set_property -dict {PACKAGE_PIN N14 IOSTANDARD LVCMOS33} [get_ports {led[3]}]
 set_property -dict {PACKAGE_PIN R18 IOSTANDARD LVCMOS33} [get_ports {led[4]}]
+set_property -dict {PACKAGE_PIN V17 IOSTANDARD LVCMOS33} [get_ports {led[5]}]
+set_property -dict {PACKAGE_PIN U17 IOSTANDARD LVCMOS33} [get_ports {led[6]}]
+
+# The DDR2 uses some of bank 34's VREF pins for signals, so the reference is internal.
+set_property INTERNAL_VREF 0.900 [get_iobanks 34]
+set_property -dict {PACKAGE_PIN M4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[0]}]
+set_property -dict {PACKAGE_PIN P4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[1]}]
+set_property -dict {PACKAGE_PIN M6 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[2]}]
+set_property -dict {PACKAGE_PIN T1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[3]}]
+set_property -dict {PACKAGE_PIN L3 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[4]}]
+set_property -dict {PACKAGE_PIN P5 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[5]}]
+set_property -dict {PACKAGE_PIN M2 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[6]}]
+set_property -dict {PACKAGE_PIN N1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[7]}]
+set_property -dict {PACKAGE_PIN L4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[8]}]
+set_property -dict {PACKAGE_PIN N5 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[9]}]
+set_property -dict {PACKAGE_PIN R2 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[10]}]
+set_property -dict {PACKAGE_PIN K5 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[11]}]
+set_property -dict {PACKAGE_PIN N6 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[12]}]
+set_property -dict {PACKAGE_PIN P2 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_ba[0]}]
+set_property -dict {PACKAGE_PIN P3 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_ba[1]}]
+set_property -dict {PACKAGE_PIN R1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_ba[2]}]
+set_property -dict {PACKAGE_PIN N4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_ras_n}]
+set_property -dict {PACKAGE_PIN L1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_cas_n}]
+set_property -dict {PACKAGE_PIN N2 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_we_n}]
+set_property -dict {PACKAGE_PIN M1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_cke}]
+set_property -dict {PACKAGE_PIN M3 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_odt}]
+set_property -dict {PACKAGE_PIN K6 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_cs_n}]
+set_property -dict {PACKAGE_PIN T6 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_dm[0]}]
+set_property -dict {PACKAGE_PIN U1 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_dm[1]}]
+set_property -dict {PACKAGE_PIN R7 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[0]}]
+set_property -dict {PACKAGE_PIN V6 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[1]}]
+set_property -dict {PACKAGE_PIN R8 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[2]}]
+set_property -dict {PACKAGE_PIN U7 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[3]}]
+set_property -dict {PACKAGE_PIN V7 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[4]}]
+set_property -dict {PACKAGE_PIN R6 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[5]}]
+set_property -dict {PACKAGE_PIN U6 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[6]}]
+set_property -dict {PACKAGE_PIN R5 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[7]}]
+set_property -dict {PACKAGE_PIN T5 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[8]}]
+set_property -dict {PACKAGE_PIN U3 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[9]}]
+set_property -dict {PACKAGE_PIN V5 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[10]}]
+set_property -dict {PACKAGE_PIN U4 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[11]}]
+set_property -dict {PACKAGE_PIN V4 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[12]}]
+set_property -dict {PACKAGE_PIN T4 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[13]}]
+set_property -dict {PACKAGE_PIN V1 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[14]}]
+set_property -dict {PACKAGE_PIN T3 IOSTANDARD SSTL18_II SLEW FAST IN_TERM UNTUNED_SPLIT_50} [get_ports {ddram_dq[15]}]
+set_property -dict {PACKAGE_PIN U9 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_dqs_p[0]}]
+set_property -dict {PACKAGE_PIN V9 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_dqs_n[0]}]
+set_property -dict {PACKAGE_PIN U2 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_dqs_p[1]}]
+set_property -dict {PACKAGE_PIN V2 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_dqs_n[1]}]
+set_property -dict {PACKAGE_PIN L6 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_clk_p}]
+set_property -dict {PACKAGE_PIN L5 IOSTANDARD DIFF_SSTL18_II SLEW FAST} [get_ports {ddram_clk_n}]
 
 set_property CFGBVS VCCO [current_design]
 set_property CONFIG_VOLTAGE 3.3 [current_design]
 set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 
-# Vivado derives the core's clock from this.
+# Vivado derives the core's clock and LiteDRAM's from this.
 create_clock -name clk100 -period 10.0 [get_ports clk100]
 
 # Nothing times these. The inputs go through synchronizers.
 set_false_path -from [get_ports {cpu_resetn uart_txd_in}]
 set_false_path -to [get_ports {uart_rxd_out led[*]}]
 set_false_path -to [get_pins {reset_sync_q_reg[*]/PRE}]
+
+# Those two are taken as unrelated: what crosses goes through synchronizers or waits
+# for them (afifo.sv). But Gray code only works if its bits arrive within a cycle.
+set core_clk [get_clocks -of_objects [get_pins mmcm/CLKOUT0]]
+set dram_clk [get_clocks -of_objects [get_nets dram_clk]]
+set_max_delay -datapath_only 13.0 -from $core_clk -to $dram_clk
+set_max_delay -datapath_only 13.0 -from $dram_clk -to $core_clk
+
+# LiteDRAM's reset synchronizers, as its generator has them, and the start of the
+# chain that its PLL's reset goes through.
+set_false_path -quiet -through [get_nets -hierarchical -filter {mr_ff == TRUE}]
+set_false_path -quiet -to [get_pins -filter {REF_PIN_NAME == PRE} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE || ars_ff2 == TRUE}]]
+set_max_delay 2 -quiet -from [get_pins -filter {REF_PIN_NAME == C} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE}]] -to [get_pins -filter {REF_PIN_NAME == D} -of_objects [get_cells -hierarchical -filter {ars_ff2 == TRUE}]]
+set_false_path -to [get_pins litedram/FDCE/D]

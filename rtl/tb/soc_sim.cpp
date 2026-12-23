@@ -1,6 +1,7 @@
 // Runs rtl/soc/soc.sv with its serial line on standard input and output, for
 // tools/board.py, which talks to this as it does to the board. Ends when the input
-// does.
+// does. The clocks are the board's: 48 MHz, and 75 MHz for the DRAM controller, which
+// litedram_model.h stands in for.
 //
 //   soc_sim [--vcd FILE]
 //
@@ -10,12 +11,14 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
 #include "Vsoc.h"
+#include "litedram_model.h"
 #include "verilated.h"
 #include "verilated_vcd_c.h"
 
@@ -24,6 +27,7 @@ double sc_time_stamp() { return 0; }
 namespace {
 constexpr double kBit = 16 * 1.015;
 constexpr int kPollInterval = 1024;
+constexpr uint64_t kHalfClock = 10417, kHalfDramClock = 6667;  // ps
 
 // Bytes from standard input to the design.
 class Sender {
@@ -116,17 +120,34 @@ int main(int argc, char **argv) {
 
   Sender sender;
   Receiver receiver;
+  LiteDram dram;
   soc.uart_rxd = 1;
-  for (uint64_t cycle = 0; !sender.ended(); cycle++) {
-    soc.rst = cycle < 4;
-    soc.uart_rxd = sender.step(cycle);
-    for (int clk = 0; clk < 2; clk++) {
-      soc.clk = clk;
-      soc.eval();
-      if (vcd) vcd->dump(context.time());
-      context.timeInc(1);
+  soc.rst = soc.dram_rst = 1;
+  soc.clk = soc.dram_clk = 0;
+  uint64_t cycle = 0, next_edge = kHalfClock, next_dram_edge = kHalfDramClock;
+  while (!sender.ended()) {
+    uint64_t now = std::min(next_edge, next_dram_edge);
+    bool edge = now == next_edge, dram_edge = now == next_dram_edge;
+    bool rising = edge && !soc.clk, dram_rising = dram_edge && !soc.dram_clk;
+    if (dram_rising && !soc.dram_rst) dram.before_edge(soc);
+    if (edge) {
+      soc.clk = !soc.clk;
+      next_edge += kHalfClock;
     }
-    if (cycle >= 4) receiver.step(cycle, soc.uart_txd);
+    if (dram_edge) {
+      soc.dram_clk = !soc.dram_clk;
+      next_dram_edge += kHalfDramClock;
+    }
+    soc.eval();
+    if (rising) {
+      cycle++;
+      soc.rst = soc.dram_rst = cycle < 8;
+      soc.uart_rxd = sender.step(cycle);
+      if (!soc.rst) receiver.step(cycle, soc.uart_txd);
+    }
+    if (dram_rising) dram.after_edge(soc);
+    if (rising || dram_rising) soc.eval();
+    if (vcd) vcd->dump(now);
   }
   if (vcd) vcd->close();
   soc.final();

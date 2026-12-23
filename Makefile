@@ -231,26 +231,34 @@ $(SOC_DIR)/%.elf: tests/soc/%.c tests/soc/start.S tests/soc/link.ld tests/soc/so
 	@mkdir -p $(@D)
 	$(SOC_CC) -O2 -Wall -T tests/soc/link.ld -o $@ tests/soc/start.S $<
 
-$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(SOC_DIR)/bootrom.hex
+# The memory test for a simulation: 4 KiB in each MiB or so.
+$(SOC_DIR)/memory-short.elf: tests/soc/memory.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
+	@mkdir -p $(@D)
+	$(SOC_CC) -O2 -Wall -DSTRIDE=0x101000 -T tests/soc/link.ld -o $@ tests/soc/start.S $<
+
+$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
-		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' -GRAM_WORDS=524288 \
+		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
 
 soc-sim: $(SOC_SIM)
 
-soc-tests: $(SOC_SIM) $(SOC_PROGRAMS)
-	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_TESTS) $(SOC_VM_TESTS)
+soc-tests: $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
+	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
 
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
 FPGA_DIR := target/fpga
 FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
 PORT     ?= /dev/ttyUSB1
 
-$(FPGA_BIT): $(SOC_SRC) rtl/fpga/nexys_a7.sv rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl $(SOC_DIR)/bootrom.hex
+FPGA_SRC := $(SOC_SRC) rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
+FPGA_ROM := $(SOC_DIR)/bootrom.hex $(wildcard rtl/fpga/litedram/*.init)
+
+$(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
 	@mkdir -p $(FPGA_DIR)
-	cp $(SOC_DIR)/bootrom.hex $(FPGA_DIR)/
+	cp $(FPGA_ROM) $(FPGA_DIR)/
 	cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
-		-tclargs $(abspath $(SOC_SRC) rtl/fpga/nexys_a7.sv)
+		-tclargs $(abspath $(FPGA_SRC))
 
 fpga: $(FPGA_BIT)
 
@@ -264,8 +272,9 @@ PROGRAM ?= $(SOC_DIR)/hello.elf
 fpga-run: $(PROGRAM)
 	tools/board.py --port $(PORT) run $(PROGRAM)
 
-fpga-tests: $(SOC_PROGRAMS)
-	tools/board.py --port $(PORT) test $(SOC_PROGRAMS) $(SOC_TESTS)
+fpga-tests: $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf
+	tools/board.py --port $(PORT) --timeout 300 test $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf \
+		$(SOC_TESTS) $(SOC_VM_TESTS)
 
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)

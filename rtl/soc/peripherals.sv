@@ -1,5 +1,5 @@
-// The boot ROM and the devices, behind one data port and one fetch port with the
-// core's bus rules (core.sv), at the addresses in src/platform.rs:
+// The boot ROM and the devices, behind the IO port of memory_system.sv, at the
+// addresses in src/platform.rs:
 //
 //   0x0000_1000  boot ROM, 4 KiB; the only thing here to fetch from
 //   0x0200_0000  CLINT, 64 KiB
@@ -20,20 +20,15 @@ module peripherals #(
     input logic clk,
     input logic rst,
 
-    input  logic        imem_req_valid,
-    input  logic [63:0] imem_req_addr,
-    output logic        imem_resp_valid,
-    output logic [63:0] imem_resp_rdata,
-    output logic        imem_resp_err,
-
-    input  logic        dmem_req_valid,
-    input  logic        dmem_req_we,
-    input  logic [63:0] dmem_req_addr,
-    input  logic [7:0]  dmem_req_be,
-    input  logic [63:0] dmem_req_wdata,
-    output logic        dmem_resp_valid,
-    output logic [63:0] dmem_resp_rdata,
-    output logic        dmem_resp_err,
+    input  logic        req_valid,
+    input  logic        req_fetch,
+    input  logic        req_we,
+    input  logic [63:3] req_addr,
+    input  logic [7:0]  req_be,
+    input  logic [63:0] req_wdata,
+    output logic        resp_valid,
+    output logic [63:0] resp_rdata,
+    output logic        resp_err,
 
     output logic        irq_msi,
     output logic        irq_mti,
@@ -48,17 +43,18 @@ module peripherals #(
 
   // -------------------------------------------------------------- request
 
-  logic        valid_q, we_q, answer_q;
+  logic        valid_q, fetch_q, we_q, answer_q;
   logic [63:3] addr_q;
   logic [7:0]  be_q;
   logic [63:0] wdata_q;
 
   always_ff @(posedge clk) begin
-    valid_q  <= dmem_req_valid && !rst;
-    we_q     <= dmem_req_we;
-    addr_q   <= dmem_req_addr[63:3];
-    be_q     <= dmem_req_be;
-    wdata_q  <= dmem_req_wdata;
+    valid_q  <= req_valid && !rst;
+    fetch_q  <= req_fetch;
+    we_q     <= req_we;
+    addr_q   <= req_addr;
+    be_q     <= req_be;
+    wdata_q  <= req_wdata;
     answer_q <= valid_q && !rst;
   end
 
@@ -66,9 +62,9 @@ module peripherals #(
   logic rom_q, clint_q, plic_q, uart_q;
 
   assign at_rom   = addr_q[63:12] == 52'h1;
-  assign at_clint = addr_q[63:16] == 48'h200;
-  assign at_plic  = addr_q[63:22] == 42'(32'h0c00_0000 >> 22);
-  assign at_uart  = addr_q[63:12] == 52'h1_0000;
+  assign at_clint = !fetch_q && addr_q[63:16] == 48'h200;
+  assign at_plic  = !fetch_q && addr_q[63:22] == 42'(32'h0c00_0000 >> 22);
+  assign at_uart  = !fetch_q && addr_q[63:12] == 52'h1_0000;
 
   always_ff @(posedge clk) {rom_q, clint_q, plic_q, uart_q} <= {at_rom && !we_q, at_clint, at_plic, at_uart};
 
@@ -78,37 +74,19 @@ module peripherals #(
   logic        plic_err, uart_err;
 
   always_ff @(posedge clk) begin
-    dmem_resp_valid <= answer_q && !rst;
-    dmem_resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
+    resp_valid <= answer_q && !rst;
+    resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
         | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata);
-    dmem_resp_err <= !(rom_q || clint_q || (plic_q && !plic_err) || (uart_q && !uart_err));
+    resp_err <= !(rom_q || clint_q || (plic_q && !plic_err) || (uart_q && !uart_err));
   end
 
   // ------------------------------------------------------------- boot ROM
 
-  logic fetch_rom_q;
+  (* rom_style = "block" *) logic [63:0] rom[512];
 
-  bram #(
-      .WORDS(512),
-      .INIT (BOOT_ROM)
-  ) rom (
-      .clk,
-      .a_en(imem_req_valid),
-      .a_addr(imem_req_addr[11:3]),
-      .a_rdata(imem_resp_rdata),
-      .b_en(valid_q),
-      .b_we('0),
-      .b_addr(addr_q[11:3]),
-      .b_wdata('0),
-      .b_rdata(rom_rdata)
-  );
+  initial if (BOOT_ROM != "") $readmemh(BOOT_ROM, rom);
 
-  always_ff @(posedge clk) begin
-    imem_resp_valid <= imem_req_valid && !rst;
-    fetch_rom_q     <= imem_req_addr[63:12] == 52'h1;
-  end
-
-  assign imem_resp_err = !fetch_rom_q;
+  always_ff @(posedge clk) rom_rdata <= rom[addr_q[11:3]];
 
   // ------------------------------------------------------------- devices
 
@@ -196,7 +174,4 @@ module peripherals #(
       .rx_valid,
       .rx_data
   );
-
-  logic unused;
-  assign unused = &{1'b0, imem_req_addr[2:0], dmem_req_addr[2:0]};
 endmodule
