@@ -1,0 +1,12 @@
+# riscv-arch-test configuration for `make riscv-arch-test ISA=rv64imac`: what the
+# RTL core has, which is also the simulator with --isa rv64imac. Keep
+# riscvalhalla-rv64imac.yaml and sail.json in step with IsaSubset::RV64IMAC and
+# Csrs::narrow. See riscvalhalla-rv64gc for how the tests work.
+name: riscvalhalla-rv64imac
+udb_config: riscvalhalla-rv64imac.yaml
+linker_script: ../riscvalhalla-rv64gc/link.ld
+dut_include_dir: . # Directory holding this config's rvmodel_macros.h and sail.json
+compiler_exe: riscv64-unknown-elf-gcc
+objdump_exe: riscv64-unknown-elf-objdump
+ref_model_exe: sail_riscv_sim
+include_priv_tests: True

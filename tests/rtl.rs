@@ -11,7 +11,7 @@ mod elf_discovery;
 #[path = "support/random_program.rs"]
 mod random_program;
 
-use elf_discovery::RISCV_TESTS_DIR;
+use elf_discovery::{ARCH_RV64IMAC_TESTS_DIR, RISCV_TESTS_DIR};
 use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
 };
@@ -36,9 +36,9 @@ fn options(stall_seed: Option<u64>) -> RtlOptions {
 
 /// Runs a test with memory that answers at once, and again with memory that
 /// stalls at random.
-fn run(name: &str) {
+fn run(tests_dir: &str, name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(RISCV_TESTS_DIR)
+        .join(tests_dir)
         .join(name);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     for stall_seed in [None, Some(1)] {
@@ -51,10 +51,24 @@ fn run(name: &str) {
 #[allow(dead_code)]
 mod riscv_tests {
     fn run_riscv_test(name: &str) {
-        super::run(name);
+        super::run(super::RISCV_TESTS_DIR, name);
     }
 
     include!(concat!(env!("OUT_DIR"), "/rtl_riscv_tests_gen.rs"));
+}
+
+#[allow(dead_code)]
+mod arch_tests {
+    fn run_arch_test(rel_path: &str) {
+        // Writes the reserved value 2 to mstatus.MPP, which Spike turns into 0.
+        // The core keeps the old value.
+        if super::with_spike() && rel_path == "priv/Sm/Sm_mcsr_walk-00.elf" {
+            return;
+        }
+        super::run(super::ARCH_RV64IMAC_TESTS_DIR, rel_path);
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/arch_rv64imac_tests_gen.rs"));
 }
 
 /// Runs one random program and returns how often it trapped, by cause.
