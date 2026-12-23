@@ -322,7 +322,8 @@ module dcache
       out_way_q <= snoop_now ? match : victim;
     end
 
-    if (resp_valid && op_q == DMEM_LR) reserved_line_q <= addr_q[31:6];
+    // An LR that fails leaves the reservation before it, which goes on being watched.
+    if (resp_valid && !resp_err && op_q == DMEM_LR) reserved_line_q <= addr_q[31:6];
     if (snoop_now) begin
       snoop_shared <= match != '0 || reserved_here;
       snoop_dirty  <= (match & modified) != '0;
