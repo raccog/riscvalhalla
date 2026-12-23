@@ -439,3 +439,128 @@ fn zvfhmin_fp16_fp32_conversions_and_zvfh_gating() {
     illegal(&mut h, encode_v(0x12, 1, 8, 21, OPFVV, 4)); // vfncvt.rod.f.f.w
     illegal(&mut h, encode_v(0x10, 1, 8, 0, OPFVV, 4)); // vfmv.f.s
 }
+
+// Every instruction Zvkt lists, except the Zvbc ones we do not implement. No
+// arch test covers Zvkt, so this is the only check behind the claim.
+#[test]
+fn zvkt_data_independent_cycle_latency() {
+    // The forms each funct6 has, and vm=0 where v0 is a data operand.
+    const VXI: &[u32] = &[OPIVV, OPIVX, OPIVI];
+    const VX: &[u32] = &[OPIVV, OPIVX];
+    const XI: &[u32] = &[OPIVX, OPIVI];
+    const MVX: &[u32] = &[OPMVV, OPMVX];
+    let binary: &[(&[u32], &[u32])] = &[
+        // vadd, vand, vor, vxor, vrgather, vmseq, vmsne, vmsleu, vmsle, vror,
+        // vsll, vsrl, vsra, vnsrl, vnsra, vwsll
+        (
+            &[
+                0x00, 0x09, 0x0a, 0x0b, 0x0c, 0x18, 0x19, 0x1c, 0x1d, 0x14, 0x25, 0x28, 0x29, 0x2c,
+                0x2d, 0x35,
+            ],
+            VXI,
+        ),
+        // vandn, vsub, vrol, vmsltu, vmslt
+        (&[0x01, 0x02, 0x15, 0x1a, 0x1b], VX),
+        // vrsub, vslideup, vslidedown, vmsgtu, vmsgt
+        (&[0x03, 0x0e, 0x0f, 0x1e, 0x1f], XI),
+        (&[0x0e], &[OPIVV]), // vrgatherei16
+        // vmulhu, vmul, vmulhsu, vmulh, vmadd, vnmsub, vmacc, vnmsac, vwaddu,
+        // vwadd, vwsubu, vwsub (.v and .w), vwmulu, vwmulsu, vwmul, vwmaccu,
+        // vwmacc, vwmaccsu
+        (
+            &[
+                0x24, 0x25, 0x26, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35,
+                0x36, 0x37, 0x38, 0x3a, 0x3b, 0x3c, 0x3d, 0x3f,
+            ],
+            MVX,
+        ),
+        (&[0x3e], &[OPMVX]),              // vwmaccus
+        (&[0x0e, 0x0f], &[OPMVX, OPFVF]), // vslide1up/down, vfslide1up/down
+    ];
+    let mut insns = Vec::new();
+    for &(ops, forms) in binary {
+        for &op in ops {
+            for &form in forms {
+                for vm in [0, 1] {
+                    insns.push(encode_v(op, vm, 8, 12, form, 4));
+                }
+            }
+        }
+    }
+    for (op, forms) in [
+        (0x10, VXI),
+        (0x11, VXI),
+        (0x12, VX),
+        (0x13, VX),
+        (0x17, VXI),
+    ] {
+        for &form in forms {
+            insns.push(encode_v(op, 0, 8, 12, form, 4)); // v[m]adc, v[m]sbc, vmerge
+        }
+    }
+    for &form in VXI {
+        insns.push(encode_v(0x11, 1, 8, 12, form, 4)); // vmadc without carry-in
+        insns.push(encode_v(0x17, 1, 0, 12, form, 4)); // vmv.v
+    }
+    for &form in VX {
+        insns.push(encode_v(0x13, 1, 8, 12, form, 4)); // vmsbc without borrow-in
+    }
+    insns.push(encode_v(0x10, 1, 0, 12, OPMVX, 4)); // vmv.s.x
+    for n in [1, 2, 4, 8] {
+        insns.push(encode_v(0x27, 1, 8, n - 1, OPIVI, 16)); // vmv<n>r.v
+    }
+    for op in 0x18..=0x1f {
+        insns.push(encode_v(op, 1, 8, 12, OPMVV, 4)); // mask logical
+    }
+    // vzext/vsext.vf8/.vf4/.vf2, vbrev8, vrev8, vbrev, vclz, vctz, vcpop
+    for sub in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14] {
+        for vm in [0, 1] {
+            insns.push(encode_v(0x12, vm, 8, sub, OPMVV, 4));
+        }
+    }
+
+    const COUNTERS: [u16; 5] = [MCYCLE, MINSTRET, TIME, MHPMCOUNTER3, MHPMCOUNTER3 + 1];
+    let samples: &[(u64, u64)] = &[
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (u64::MAX, u64::MAX),
+        (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+        (0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa),
+    ];
+    for insn in insns {
+        // vf8 needs SEW=64, which leaves no room for the widening forms.
+        let vf8 = insn >> 26 == 0x12 && matches!((insn >> 15) & 31, 2 | 3);
+        for &(a, b) in samples {
+            let mut h = hart();
+            h.csrs
+                .write(MSTATUS, MSTATUS_VS_INITIAL | MSTATUS_FS_INITIAL)
+                .unwrap();
+            h.csrs.write(MHPMEVENT3, HPM_CYCLES).unwrap();
+            h.csrs.write(MHPMEVENT3 + 1, HPM_INSTRET).unwrap();
+            // vl=3 of VLMAX=8 (4 for vf8), so tail elements vary as well.
+            assert_eq!(setvl(&mut h, 3, if vf8 { 0x18 } else { 0x10 }), 3);
+            for i in 0..VLEN / 64 {
+                h.vregs.set(0, i, 64, a ^ b);
+                for reg in 4..32 {
+                    let value = if (12..16).contains(&reg) { b } else { a };
+                    h.vregs.set(reg, i, 64, value);
+                }
+            }
+            h.regs.set(12, b);
+            h.fregs.set(12, b);
+            h.bus.write(0, 4, insn as u64, Access::Store).unwrap();
+            h.pc = 0;
+            let before = COUNTERS.map(|c| h.csrs.regs[c as usize]);
+            h.step();
+            assert!(!h.trapped, "insn={insn:#x} unexpectedly trapped");
+            for (csr, old) in COUNTERS.into_iter().zip(before) {
+                assert_eq!(
+                    h.csrs.regs[csr as usize] - old,
+                    1,
+                    "insn={insn:#x} moved CSR {csr:#x} by a data-dependent amount for ({a:#x}, {b:#x})"
+                );
+            }
+        }
+    }
+}

@@ -198,7 +198,7 @@ in the same change:
 
 Currently implemented in the hart: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), Zawrs, F, D, H (v1.0, Sv39x4 G-stage, 14-bit VMID,
-GEILEN=0), V, Zvbb (including Zvkb), Zvfhmin, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
+GEILEN=0), V, Zvbb (including Zvkb), Zvkt, Zvfhmin, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
 C (Zca + Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei,
 Zihintntl, Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, PMP (64 entries,
 G=0, TOR/NA4/NAPOT), and M/HS/U/VS/VU modes with Sv39, Sv39x4, Svbare, Svade,
@@ -209,6 +209,16 @@ Ssnpm, Supm, and Sstc.
 because the Sail 0.13.1 reference model does not yet support H; the four `Sm`
 arch tests whose Sail signatures assert non-H `mideleg`/`mie`/`mip` masks are
 ignored via `IGNORED_ARCH_TESTS` in `build.rs`.)
+
+Zkt and Zvkt are claimed on guest-visible time only. Every `Hart::step()`
+advances `mcycle` and `time` by one tick whatever the operands hold, and the
+HPM events count only cycles and retired instructions, so a guest cannot see
+operand values in any counter. The host time an instruction takes is not
+constant and is not covered by the claim. No arch test checks either extension;
+the `zkt_`/`zvkt_data_independent_cycle_latency` unit tests do. A change that
+charges a variable cost per instruction (a cache or multiplier timing model,
+or `time` driven by the host clock) must keep the listed instructions constant
+or drop the claims, and the RTL will have to meet them in hardware.
 
 ## Style
 
