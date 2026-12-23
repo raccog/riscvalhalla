@@ -38,6 +38,7 @@ make fpga                  # build the Nexys A7-100T bitstream (needs Vivado; ab
 make fpga-program          # load it into the board
 make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
 make fpga-tests            # device and memory checks and riscv-tests on the board
+make board-linux           # boot the RV64IMAC images on the board, and be its console
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -497,6 +498,45 @@ The design uses 15,180 of 63,400 LUTs, of which LiteDRAM has 3,950 and the cache
 their bus 1,597, and meets 48 MHz with 0.5 ns of slack. On the board a program writes
 memory at 37 MB/s and reads it at 25 MB/s, a doubleword at a time, and a load that
 misses takes 31 cycles, or 27 if the DRAM has the row open.
+
+### Linux on the board
+
+```
+make fpga-program          # or CPU_RESET, to stop what is running
+make board-linux
+make board-linux BOARD_ARGS='--times --input cpi --until asleep'
+```
+
+`tools/board.py boot` loads the images through the boot ROM (18 s, which is the serial
+line's speed), starts them, and is the console until Ctrl-]. `--input` types a line at
+each shell prompt, `--until` ends the run, and `--times` stamps the lines. The
+console stays at the ROM's 3 Mbaud, so another terminal program has to be set to that.
+
+The kernel is the simulator's, from `make linux-images ISA=rv64imac`. `config/linux/board/`
+has the rest:
+
+- `nexys-a7.dts` — the device tree. A change to a device, a clock or the core's
+  extensions has to be made here as well as in `src/fdt.rs`. The Makefile fills in
+  where the initramfs is.
+- `shim.S` — goes where OpenSBI expects the kernel, and the kernel 2 MiB further on. It
+  zeroes the cycle and instruction counters before OpenSBI, and lets U mode read them.
+- `cpi.c` — `cpi` at the shell prints the counts since the boot began, and
+  `cpi COMMAND` those of a command.
+
+The board has no device that resets it, so after `poweroff` or `reboot` it needs the
+button or `make fpga-program`.
+
+The prompt comes 2.5 s after OpenSBI starts. Cycles per instruction, in all modes and
+without those asleep, on the board at 48 MHz:
+
+| | |
+| --- | --- |
+| boot, to the first command | 1.755 |
+| `md5sum` of 16 MiB | 1.20 |
+| `gunzip` of 3 MiB | 1.32 |
+| `sort` of BusyBox's binary | 1.52 |
+| 300 times fork, exec and exit | 2.37 |
+| `gzip` of 3 MiB | 2.86 |
 
 ### The RV64IMAC profile
 
