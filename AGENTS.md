@@ -18,6 +18,11 @@ make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
 make xv6                   # build xv6-riscv and boot it in the simulator
+make opensbi               # build target/linux/fw_jump.bin from opensbi/
+make linux-kernel          # build target/linux/Image from linux/
+make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
+make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
+make linux                 # build images and boot OpenSBI + Linux in the simulator
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -46,6 +51,14 @@ Boot an xv6-riscv kernel and disk image with the `xv6` binary target (or `make x
 make xv6-riscv
 make xv6
 cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
+```
+
+Boot OpenSBI and Linux with the `linux` binary target (or `make linux`):
+
+```
+make linux-images
+make linux
+cargo run --release --bin linux -- target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
 ```
 
 When a failing test does not say enough to localize itself, diff our PC stream
@@ -149,15 +162,20 @@ dependencies). RTL is intended but not yet present.
 - `src/virtio.rs` — minimal VirtIO 1.1+ MMIO block device (`virtio-blk`)
   with a single virtqueue, DMA reads/writes against guest RAM, capacity config
   space, and interrupt status/ack.
+- `src/syscon.rs` — SiFive Test / Finisher syscon device (`sifive,test1`) at
+  `0x0010_0000` for OpenSBI SRST poweroff and reboot.
+- `src/fdt.rs` — zero-dependency Flattened Device Tree (FDT v17) serializer
+  generating the QEMU-virt-compatible DTB for OpenSBI and Linux.
 - `src/trap.rs` — `Exception`, `Interrupt`, and `Trap` types plus display
   formatting for trace output.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
 - `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`,
-  `setup_xv6_platform`, `load_xv6`) and memory-map constants (DRAM at
-  `0x8000_0000`, CLINT at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at
-  `0x1000_0000` on PLIC IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1,
-  HTIF `TOHOST_PASS`) shared by `simulate`, `xv6`, and the test harnesses.
+  `setup_xv6_platform`, `load_xv6`, `setup_linux_platform`, `load_linux`) and
+  memory-map constants (DRAM at `0x8000_0000`, Syscon at `0x0010_0000`, CLINT
+  at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC
+  IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1, HTIF `TOHOST_PASS`) shared
+  by `simulate`, `xv6`, `linux`, and the test harnesses.
 - `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
@@ -167,6 +185,11 @@ dependencies). RTL is intended but not yet present.
   console (interactive TTY with `Ctrl-A x` exit or scripted `--input`/`--until`),
   VirtIO-blk disk image (in-memory by default, `--persist` to write back),
   Sstc (`stimecmp`), PMP CSRs, and hardware PTE A/D bit updates.
+- `src/bin/linux.rs` — CLI runner (`linux [OPTIONS] <opensbi> <kernel> [initrd]`)
+  that boots OpenSBI (`fw_jump.bin`/`.elf`) and a Linux `Image` (at
+  `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
+  `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`, SiFive syscon
+  poweroff/reboot, interactive TTY (`Ctrl-A x`), and scripted `--input`/`--until`.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test

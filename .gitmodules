@@ -10,9 +10,12 @@
 [submodule "opensbi"]
 	path = opensbi
 	url = https://github.com/riscv-software-src/opensbi.git
+	shallow = true
 [submodule "busybox"]
 	path = busybox
 	url = https://github.com/mirror/busybox.git
+	shallow = true
 [submodule "linux"]
 	path = linux
 	url = https://github.com/torvalds/linux.git
+	shallow = true

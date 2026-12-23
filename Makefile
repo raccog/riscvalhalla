@@ -3,11 +3,12 @@ BENCH_CC     ?= riscv64-unknown-elf-gcc
 BENCH_SRC    := $(CURDIR)/riscv-tests/benchmarks
 SIM_BIN      := target/debug/simulate
 XV6_BIN      := target/release/xv6
+LINUX_BIN    := target/release/linux
 PROFILE_SECS ?= 5
 PROFILER     ?= auto
 PROFILE_OUT  ?= target/profile
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images sail saildiff riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
@@ -54,6 +55,21 @@ sim: riscv-tests riscv-arch-test
 xv6: xv6-riscv
 	@cargo build --quiet --release --bin xv6
 	./$(XV6_BIN) $(XV6_ARGS) xv6-riscv/kernel/kernel xv6-riscv/fs.img
+
+opensbi:
+	@scripts/build-linux.sh opensbi
+
+linux-kernel:
+	@scripts/build-linux.sh kernel
+
+linux-initramfs:
+	@scripts/build-linux.sh initramfs
+
+linux-images: opensbi linux-kernel linux-initramfs
+
+linux: linux-images
+	@cargo build --quiet --release --bin linux
+	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add

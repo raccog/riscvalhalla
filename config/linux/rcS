@@ -1,0 +1,6 @@
+#!/bin/sh
+hostname riscvalhalla
+echo ""
+echo "Welcome to riscvalhalla Linux ($(uname -r) $(uname -m))"
+echo "Type 'poweroff' or press Ctrl-A x to exit."
+echo ""

@@ -17,9 +17,9 @@ suite needs a little more:
 
 ## Setup
 
-Initialize `riscv-tests`, `riscv-arch-test`, and `xv6-riscv`:
+Initialize `riscv-tests`, `riscv-arch-test`, `xv6-riscv`, `opensbi`, `linux`, and `busybox`:
 
-    git submodule update --init --recursive
+    git submodule update --init --recursive --recommend-shallow
 
 ## Building & Testing
 
@@ -165,3 +165,15 @@ Build the `xv6-riscv` kernel and filesystem image and boot it (`Ctrl-A x` exits 
     cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
 
 Pass `--help` for scripted/headless options (`--input`, `--until`, `--max-steps`, `--persist`, `--dram-mb`, `--trace`), or pass them through `XV6_ARGS` (e.g. `make xv6 XV6_ARGS="--until 'init: starting sh'"`).
+
+## Booting OpenSBI and Linux
+
+Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initramfs (`busybox/`) into `target/linux/` and boot them (`Ctrl-A x` or `poweroff` exits):
+
+    make linux-images
+    make linux
+    cargo run --release --bin linux -- target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
+
+On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
+
+Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).

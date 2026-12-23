@@ -1090,6 +1090,28 @@ impl Bus {
         Ok(())
     }
 
+    /// Allocates a contiguous zero-initialized DRAM window `[base, base + size)`
+    /// on the fast-path DRAM slot.
+    pub fn init_dram(&mut self, base: u64, size: u64) {
+        self.dram = Some((base, Ram::new(size)));
+    }
+
+    /// Copies a flat binary image into the contiguous DRAM window at `paddr`.
+    pub fn load_bytes_into_dram(&mut self, paddr: u64, data: &[u8]) -> Result<(), &'static str> {
+        let Some((base, ref mut ram)) = self.dram else {
+            return Err("DRAM not initialized");
+        };
+        let len = data.len() as u64;
+        let end = paddr.checked_add(len).ok_or("image range overflow")?;
+        let dram_end = base.checked_add(ram.len()).ok_or("DRAM range overflow")?;
+        if paddr < base || end > dram_end {
+            return Err("image outside DRAM range");
+        }
+        let off = (paddr - base) as usize;
+        ram.data[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
     /// Loads an ELF's `PT_LOAD` segments into a single contiguous DRAM window
     /// `[dram_base, dram_base + dram_size)` so accesses spanning segment ends
     /// or DMA buffers never cross separate `Ram` regions.
