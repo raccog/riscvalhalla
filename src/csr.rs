@@ -126,7 +126,14 @@ pub const PTE_U: u64 = 1 << 4;
 pub const PTE_G: u64 = 1 << 5;
 pub const PTE_A: u64 = 1 << 6;
 pub const PTE_D: u64 = 1 << 7;
-pub const PTE_RESERVED_MASK: u64 = 0xffc0000000000000;
+pub const PTE_PBMT_SHIFT: u32 = 61;
+pub const PTE_PBMT_MASK: u64 = 0b11 << PTE_PBMT_SHIFT;
+pub const PTE_PBMT_PMA: u64 = 0b00;
+pub const PTE_PBMT_NC: u64 = 0b01;
+pub const PTE_PBMT_IO: u64 = 0b10;
+pub const PTE_PBMT_RESERVED: u64 = 0b11;
+// Bit 63 (Svnapot, unimplemented) and bits 60:54 are always reserved.
+pub const PTE_RESERVED_MASK: u64 = 0x9fc0_0000_0000_0000;
 pub const PTE_PPN_SHIFT: u64 = 10;
 pub const PTE_PPN_MASK: u64 = 0xfffffffffff;
 
@@ -206,8 +213,9 @@ pub const ENVCFG_CBCFE: u64 = 1 << 6;
 pub const ENVCFG_CBZE: u64 = 1 << 7;
 pub const ENVCFG_WRITE_MASK: u64 = MENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
 pub const MENVCFG_ADUE: u64 = 1 << 61;
+pub const MENVCFG_PBMTE: u64 = 1 << 62;
 pub const MENVCFG_STCE: u64 = 1 << 63;
-pub const MENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | MENVCFG_STCE;
+pub const MENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -1241,7 +1249,7 @@ mod tests {
         assert_eq!(csrs.read(SENVCFG).unwrap(), 0);
 
         for (csr, expected_mask) in [(MENVCFG, MENVCFG_WRITE_MASK), (SENVCFG, ENVCFG_WRITE_MASK)] {
-            // menvcfg exposes FIOM, CBIE, CBCFE, CBZE, and STCE; senvcfg omits STCE.
+            // menvcfg exposes FIOM, CBIE, CBCFE, CBZE, PBMTE, and STCE; senvcfg omits PBMTE/STCE.
             csrs.write(csr, u64::MAX).unwrap();
             assert_eq!(csrs.read(csr).unwrap(), expected_mask);
 
@@ -1289,17 +1297,17 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        // Sstc/ADUE bits remain writable alongside CBIE legalization on menvcfg.
+        // Sstc/Svpbmt/ADUE bits remain writable alongside CBIE legalization on menvcfg.
         csrs.privilege = Privilege::Machine;
         csrs.enable_adue_bit();
         csrs.write(
             MENVCFG,
-            MENVCFG_STCE | MENVCFG_ADUE | (0b10 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBZE,
+            MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | (0b10 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBZE,
         )
         .unwrap();
         assert_eq!(
             csrs.read(MENVCFG).unwrap(),
-            MENVCFG_STCE | MENVCFG_ADUE | ENVCFG_CBZE
+            MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | ENVCFG_CBZE
         );
     }
 }

@@ -192,12 +192,20 @@ impl Hart {
 
             // Neither R nor X means this PTE points to the next level
             if !readable && (pte & PTE_X) == 0 {
-                // D/A/U are reserved here
-                if (pte & (PTE_D | PTE_A | PTE_U)) != 0 {
+                // D/A/U and PBMT (bits 62:61) are reserved on non-leaf PTEs even when PBMTE=1.
+                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK)) != 0 {
                     return Err(self.page_fault(vaddr, access));
                 }
                 root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
                 continue;
+            }
+
+            // Svpbmt: leaf PTE PBMT bits are reserved (must be 0) while menvcfg.PBMTE=0,
+            // and encoding 0b11 is always reserved.
+            let pbmt = (pte & PTE_PBMT_MASK) >> PTE_PBMT_SHIFT;
+            let pbmte = (self.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE) != 0;
+            if pbmt != PTE_PBMT_PMA && (!pbmte || pbmt == PTE_PBMT_RESERVED) {
+                return Err(self.page_fault(vaddr, access));
             }
 
             let ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
@@ -4996,5 +5004,172 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sv39_svpbmt_leaf_nonleaf_and_pbmte_control() {
+        let mut hart = Hart::new();
+        // 4 MiB RAM at 0x8000_0000 so L2 (1 GiB aligned at 0x8000_0000),
+        // L1 (2 MiB aligned at 0x8020_0000), and L0 (4 KiB at 0x8000_3000) are all mapped.
+        hart.bus.add_ram(0x8000_0000, 0x40_0000);
+        let root_pt = 0x8000_0000u64;
+        let l1_pt = 0x8000_1000u64;
+        let l0_pt = 0x8000_2000u64;
+        let l0_page = 0x8000_3000u64;
+        let l1_page = 0x8020_0000u64;
+        let l2_page = 0x8000_0000u64;
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+
+        let va = 0x1000u64; // VPN[2]=0, VPN[1]=0, VPN[0]=1
+        let accesses = [
+            (Access::Fetch, Exception::InstrPage),
+            (Access::Load, Exception::LoadPage),
+            (Access::Store, Exception::StorePage),
+        ];
+
+        // 1. Leaf PTEs at L2 (1 GiB), L1 (2 MiB), and L0 (4 KiB) across S/U modes and PBMTE=0/1.
+        for level in [2usize, 1, 0] {
+            let (leaf_pte_addr, expected_pa) = match level {
+                2 => (root_pt, l2_page | va),
+                1 => {
+                    hart.bus
+                        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+                        .unwrap();
+                    (l1_pt, l1_page | va)
+                }
+                0 => {
+                    hart.bus
+                        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+                        .unwrap();
+                    hart.bus
+                        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+                        .unwrap();
+                    (l0_pt + 8, l0_page)
+                }
+                _ => unreachable!(),
+            };
+            let leaf_base_pa = match level {
+                2 => l2_page,
+                1 => l1_page,
+                _ => l0_page,
+            };
+
+            for (priv_mode, u_bit) in [(Privilege::Supervisor, 0), (Privilege::User, PTE_U)] {
+                hart.csrs.privilege = priv_mode;
+                for pbmte in [false, true] {
+                    hart.csrs.regs[MENVCFG as usize] = if pbmte { MENVCFG_PBMTE } else { 0 };
+                    for pbmt in [PTE_PBMT_PMA, PTE_PBMT_NC, PTE_PBMT_IO, PTE_PBMT_RESERVED] {
+                        let pte = make_sv39_pte(
+                            leaf_base_pa,
+                            PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D | u_bit,
+                        ) | (pbmt << PTE_PBMT_SHIFT);
+                        hart.tlb.flush_all();
+                        hart.bus
+                            .write(leaf_pte_addr, 8, pte, Access::Store)
+                            .unwrap();
+
+                        let legal =
+                            pbmt == PTE_PBMT_PMA || (pbmte && pbmt != PTE_PBMT_RESERVED);
+                        for (access, fault) in accesses {
+                            if legal {
+                                assert_eq!(
+                                    hart.translate(va, access),
+                                    Ok(expected_pa),
+                                    "level={level} priv={priv_mode:?} pbmte={pbmte} pbmt={pbmt} access={access:?}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    hart.translate(va, access),
+                                    Err(Trap::exception(fault, va)),
+                                    "level={level} priv={priv_mode:?} pbmte={pbmte} pbmt={pbmt} access={access:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Non-leaf PTEs (at L2 and L1) with non-zero PBMT always fault, even with PBMTE=1.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.regs[MENVCFG as usize] = MENVCFG_PBMTE;
+        hart.bus
+            .write(
+                l0_pt + 8,
+                8,
+                make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+                Access::Store,
+            )
+            .unwrap();
+        for pbmt in [PTE_PBMT_NC, PTE_PBMT_IO, PTE_PBMT_RESERVED] {
+            // Non-leaf L2 with PBMT != 0
+            hart.tlb.flush_all();
+            hart.bus
+                .write(
+                    root_pt,
+                    8,
+                    make_sv39_pte(l1_pt, PTE_V) | (pbmt << PTE_PBMT_SHIFT),
+                    Access::Store,
+                )
+                .unwrap();
+            hart.bus
+                .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+                .unwrap();
+            for (access, fault) in accesses {
+                assert_eq!(hart.translate(va, access), Err(Trap::exception(fault, va)));
+            }
+
+            // Non-leaf L1 with PBMT != 0
+            hart.tlb.flush_all();
+            hart.bus
+                .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+                .unwrap();
+            hart.bus
+                .write(
+                    l1_pt,
+                    8,
+                    make_sv39_pte(l0_pt, PTE_V) | (pbmt << PTE_PBMT_SHIFT),
+                    Access::Store,
+                )
+                .unwrap();
+            for (access, fault) in accesses {
+                assert_eq!(hart.translate(va, access), Err(Trap::exception(fault, va)));
+            }
+        }
+
+        // 3. Bit 63 (Svnapot, unimplemented) and bits 60:54 remain reserved even when PBMTE=1,
+        //    and an illegal PBMT fault never triggers hw_ad_update in memory.
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        for reserved_bit in [54u32, 60, 63] {
+            hart.tlb.flush_all();
+            let pte = make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+                | (1u64 << reserved_bit);
+            hart.bus.write(l0_pt + 8, 8, pte, Access::Store).unwrap();
+            assert_eq!(
+                hart.translate(va, Access::Load),
+                Err(Trap::exception(Exception::LoadPage, va))
+            );
+        }
+
+        hart.hw_ad_update = true;
+        hart.tlb.flush_all();
+        let reserved_pbmt_pte =
+            make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W) | (PTE_PBMT_RESERVED << PTE_PBMT_SHIFT);
+        hart.bus
+            .write(l0_pt + 8, 8, reserved_pbmt_pte, Access::Store)
+            .unwrap();
+        assert_eq!(
+            hart.translate(va, Access::Store),
+            Err(Trap::exception(Exception::StorePage, va))
+        );
+        assert_eq!(
+            hart.bus.read(l0_pt + 8, 8, Access::Load).unwrap(),
+            reserved_pbmt_pte
+        );
     }
 }

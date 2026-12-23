@@ -4,7 +4,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAFDBC + Zawrs/Zfa/Zfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, and Sstc - the riscvalhalla simulator
+description: RV64IMAFDBC + Zawrs/Zfa/Zfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, Sv39, Svpbmt, and Sstc - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
@@ -52,6 +52,7 @@ implemented_extensions:
   - { name: Svade, version: "= 1.0" }
   - { name: Svbare, version: "= 1.0" }
   - { name: Svinval, version: "= 1.0.0" }
+  - { name: Svpbmt, version: "= 1.0.0" }
   - { name: Ssccptr, version: "= 1.0" }
   - { name: Sscounterenw, version: "= 1.0.0" }
   - { name: Sstc, version: "= 1.0.0" }
