@@ -7,3 +7,12 @@
 [submodule "xv6-riscv"]
 	path = xv6-riscv
 	url = https://github.com/mit-pdos/xv6-riscv.git
+[submodule "opensbi"]
+	path = opensbi
+	url = https://github.com/riscv-software-src/opensbi.git
+[submodule "busybox"]
+	path = busybox
+	url = https://github.com/mirror/busybox.git
+[submodule "linux"]
+	path = linux
+	url = https://github.com/torvalds/linux.git
