@@ -69,6 +69,22 @@ first `$ ` prompt. It then separately times `cat README | grep xv6 | wc`
 through the next prompt and checks the line, word and byte counts.
 The disk runs in memory. Neither measurement requires interactive input.
 
+### Profiling
+
+    make profile               # profile CPU and xv6 benchmarks
+    make profile-cpu           # profile Berkeley qsort and mm (or PROFILE_BENCH=qsort|mm)
+    make profile-xv6           # profile xv6 boot and pipeline
+
+Profiling builds the benchmark binary with the `profiling` Cargo profile
+(release optimizations plus debug info and frame pointers), loops the workload
+for at least `PROFILE_SECS` seconds (default `5`; set `0` for a single run),
+prints the top functions by self time, and writes the full demangled report
+under `target/profile/`.
+
+On macOS it defaults to the built-in `sample` tool (no Xcode or `sudo`
+required); on Linux it defaults to `perf`. Override the backend with
+`PROFILER=sample|perf|samply|xctrace`.
+
 ## Running Single ELFs & Debugging
 
 Run a single ELF directly (with optional instruction tracing):

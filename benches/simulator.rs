@@ -108,15 +108,58 @@ fn bench_xv6() {
 
 fn main() {
     // cargo test --all-targets also invokes harness-free benchmarks.
-    if !env::args().any(|arg| arg == "--bench") {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if !raw_args.iter().any(|arg| arg == "--bench") {
         return;
     }
-    let filter = env::args().skip(1).find(|arg| arg != "--bench");
-    if filter.is_none() || filter.as_deref() == Some("cpu") {
-        bench_cpu("qsort", "Quicksort");
-        bench_cpu("mm", "Double-precision matrix multiply");
+
+    let mut filter: Option<&str> = None;
+    let mut min_duration: Option<Duration> = None;
+    let mut args = raw_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--bench" => {}
+            "--min-secs" => {
+                let raw = args.next().expect("--min-secs requires a value");
+                let secs: f64 = raw.parse().expect("invalid --min-secs value");
+                assert!(
+                    secs.is_finite() && secs >= 0.0,
+                    "invalid --min-secs value: {raw}"
+                );
+                if secs > 0.0 {
+                    min_duration = Some(Duration::from_secs_f64(secs));
+                }
+            }
+            other if other.starts_with('-') => panic!("unknown option: {other}"),
+            name => {
+                assert!(filter.is_none(), "unexpected argument: {name}");
+                filter = Some(name);
+            }
+        }
     }
-    if filter.is_none() || filter.as_deref() == Some("xv6") {
-        bench_xv6();
+
+    let run_qsort = matches!(filter, None | Some("cpu" | "qsort"));
+    let run_mm = matches!(filter, None | Some("cpu" | "mm"));
+    let run_xv6 = matches!(filter, None | Some("xv6"));
+    assert!(
+        run_qsort || run_mm || run_xv6,
+        "unknown benchmark {:?} (expected cpu, qsort, mm, or xv6)",
+        filter.unwrap_or("")
+    );
+
+    let start = Instant::now();
+    loop {
+        if run_qsort {
+            bench_cpu("qsort", "Quicksort");
+        }
+        if run_mm {
+            bench_cpu("mm", "Double-precision matrix multiply");
+        }
+        if run_xv6 {
+            bench_xv6();
+        }
+        if min_duration.is_none_or(|d| start.elapsed() >= d) {
+            break;
+        }
     }
 }

@@ -18,3 +18,7 @@ path = "src/bin/xv6.rs"
 [[bench]]
 name = "simulator"
 harness = false
+
+[profile.profiling]
+inherits = "release"
+debug = true

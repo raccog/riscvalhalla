@@ -3,8 +3,11 @@ BENCH_CC     ?= riscv64-unknown-elf-gcc
 BENCH_SRC    := $(CURDIR)/riscv-tests/benchmarks
 SIM_BIN      := target/debug/simulate
 XV6_BIN      := target/release/xv6
+PROFILE_SECS ?= 5
+PROFILER     ?= auto
+PROFILE_OUT  ?= target/profile
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
@@ -21,6 +24,17 @@ bench-cpu: bench-elfs
 
 bench-xv6: xv6-riscv
 	@cargo bench --quiet --bench simulator -- xv6
+
+# Keep profiled runs sequential even under make -j.
+profile: bench-elfs xv6-riscv
+	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench cpu
+	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench xv6
+
+profile-cpu: bench-elfs
+	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench $(or $(PROFILE_BENCH),cpu)
+
+profile-xv6: xv6-riscv
+	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench xv6
 
 # The Berkeley benchmarks need C headers but supply their own runtime.
 # Preserve the declaration order of tohost and fromhost in common/syscalls.c.
