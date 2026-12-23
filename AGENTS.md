@@ -547,9 +547,9 @@ without those asleep, on the board at 48 MHz:
 | 300 times fork, exec and exit | 2.37 |
 | `gzip` of 3 MiB | 2.86 |
 
-With two cores the prompt comes after 2.9 s. Two `md5sum`s at once take 1.94 times less
-time than one after the other, but one `gzip | gunzip | cmp` only 1.12, as `gzip` has
-most of the work.
+With two cores the prompt comes after 2.9 s. Two `md5sum`s at once finish 1.94 times as
+fast as one after the other. One `gzip | gunzip | cmp` is only 1.12 times as fast as with
+one core, as `gzip` has most of the work.
 
 ### The RV64IMAC profile
 
