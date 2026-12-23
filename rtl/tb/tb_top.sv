@@ -1,93 +1,293 @@
-// The core as the lockstep testbench sees it: its ports, plus the CSRs, which
-// are read by hierarchical reference so that the core carries no debug logic.
+// What the testbenches run: a core or several, with caches or without. The CSRs
+// and cache states are read by hierarchical reference, so that the design carries
+// no debug logic.
+//
+// `hart_mode` says who is on each side of a core's two buses:
+//   BARE (0)    the core and the testbench, which is its memory; no caches
+//   CACHED (1)  the core and its caches
+//   DRIVEN (2)  the testbench, in place of the core, and the caches
+// The testbench sees the buses in every mode.
 module tb_top
   import riscv_pkg::*;
-(
+#(
+    parameter int HARTS = 1,
+    localparam int WAYS = 4
+) (
     input logic        clk,
     input logic        rst,
     input logic [63:0] reset_pc,
+    input logic [1:0]  hart_mode,
 
-    output logic        imem_req_valid,
-    input  logic        imem_req_ready,
-    output logic [63:0] imem_req_addr,
-    input  logic        imem_resp_valid,
-    input  logic [63:0] imem_resp_rdata,
-    input  logic        imem_resp_err,
+    // From the testbench: requests if DRIVEN, answers if BARE.
+    input logic        tb_fence_i[HARTS],
+    input logic        tb_imem_req_valid[HARTS],
+    input logic [63:0] tb_imem_req_addr[HARTS],
+    input logic        tb_imem_req_ready[HARTS],
+    input logic        tb_imem_resp_valid[HARTS],
+    input logic [63:0] tb_imem_resp_rdata[HARTS],
+    input logic        tb_imem_resp_err[HARTS],
+    input logic        tb_dmem_req_valid[HARTS],
+    input logic        tb_dmem_req_we[HARTS],
+    input logic [1:0]  tb_dmem_req_op[HARTS],
+    input logic [63:0] tb_dmem_req_addr[HARTS],
+    input logic [7:0]  tb_dmem_req_be[HARTS],
+    input logic [63:0] tb_dmem_req_wdata[HARTS],
+    input logic        tb_dmem_req_ready[HARTS],
+    input logic        tb_dmem_resp_valid[HARTS],
+    input logic [63:0] tb_dmem_resp_rdata[HARTS],
+    input logic        tb_dmem_resp_err[HARTS],
 
-    output logic        dmem_req_valid,
-    input  logic        dmem_req_ready,
-    output logic        dmem_req_we,
-    output logic [63:0] dmem_req_addr,
-    output logic [7:0]  dmem_req_be,
-    output logic [63:0] dmem_req_wdata,
-    input  logic        dmem_resp_valid,
-    input  logic [63:0] dmem_resp_rdata,
-    input  logic        dmem_resp_err,
+    // The buses, whoever drives them.
+    output logic        imem_req_valid[HARTS],
+    output logic        imem_req_ready[HARTS],
+    output logic [63:0] imem_req_addr[HARTS],
+    output logic        imem_resp_valid[HARTS],
+    output logic [63:0] imem_resp_rdata[HARTS],
+    output logic        imem_resp_err[HARTS],
+    output logic        dmem_req_valid[HARTS],
+    output logic        dmem_req_ready[HARTS],
+    output logic        dmem_req_we[HARTS],
+    output logic [1:0]  dmem_req_op[HARTS],
+    output logic [63:0] dmem_req_addr[HARTS],
+    output logic [7:0]  dmem_req_be[HARTS],
+    output logic [63:0] dmem_req_wdata[HARTS],
+    output logic        dmem_resp_valid[HARTS],
+    output logic [63:0] dmem_resp_rdata[HARTS],
+    output logic        dmem_resp_err[HARTS],
+    output logic        dmem_resp_sc_fail[HARTS],
+    output logic        fence_i[HARTS],
 
-    input logic        irq_msi,
-    input logic        irq_mti,
-    input logic        irq_mei,
-    input logic        irq_sei,
+    input logic        irq_msi[HARTS],
+    input logic        irq_mti[HARTS],
+    input logic        irq_mei[HARTS],
+    input logic        irq_sei[HARTS],
     input logic [63:0] mtime,
 
-    output logic        retire_valid,
-    output logic [63:0] retire_pc,
-    output logic [63:0] retire_next_pc,
-    output logic [31:0] retire_insn,
-    output logic [1:0]  retire_priv,
-    output logic [1:0]  retire_next_priv,
-    output logic        retire_trap,
-    output logic        retire_trap_irq,
-    output logic [5:0]  retire_trap_cause,
-    output logic [63:0] retire_trap_tval,
-    output logic        retire_rd_we,
-    output logic [4:0]  retire_rd,
-    output logic [63:0] retire_rd_data,
-    output logic        retire_store,
-    output logic [63:0] retire_store_addr,
-    output logic [3:0]  retire_store_len,
-    output logic [63:0] retire_store_data,
+    output logic         retire_valid[HARTS],
+    output logic [63:0] retire_pc[HARTS],
+    output logic [63:0] retire_next_pc[HARTS],
+    output logic [31:0] retire_insn[HARTS],
+    output logic [1:0]  retire_priv[HARTS],
+    output logic [1:0]  retire_next_priv[HARTS],
+    output logic         retire_trap[HARTS],
+    output logic         retire_trap_irq[HARTS],
+    output logic [5:0]  retire_trap_cause[HARTS],
+    output logic [63:0] retire_trap_tval[HARTS],
+    output logic         retire_rd_we[HARTS],
+    output logic [4:0]  retire_rd[HARTS],
+    output logic [63:0] retire_rd_data[HARTS],
+    output logic         retire_store[HARTS],
+    output logic [63:0] retire_store_addr[HARTS],
+    output logic [3:0]  retire_store_len[HARTS],
+    output logic [63:0] retire_store_data[HARTS],
+    output logic [3:0]  retire_irq_lines[HARTS],
+    output logic [63:0] retire_mtime[HARTS],
+    output logic        sleeping[HARTS],
 
-    output logic [3:0]  retire_irq_lines,
-    output logic [63:0] retire_mtime,
-    output logic        sleeping,
+    output logic        mem_req_valid,
+    input  logic        mem_req_ready,
+    output logic        mem_req_we,
+    output logic [63:0] mem_req_addr,
+    input  logic        mem_rvalid,
+    input  logic [63:0] mem_rdata,
+    input  logic        mem_rerr,
+    output logic        mem_wvalid,
+    input  logic        mem_wready,
+    output logic [63:0] mem_wdata,
+    output logic        io_req_valid,
+    input  logic        io_req_ready,
+    output logic        io_req_fetch,
+    output logic        io_req_we,
+    output logic [63:0] io_req_addr,
+    output logic [7:0]  io_req_be,
+    output logic [63:0] io_req_wdata,
+    input  logic        io_resp_valid,
+    input  logic [63:0] io_resp_rdata,
+    input  logic        io_resp_err,
+    output logic        idle,
 
     // Selects a CSR for the testbench to read. `csr_addr` is 0 past the end.
     input  logic [5:0]  csr_index,
-    output logic [11:0] csr_addr,
-    output logic [63:0] csr_value
-);
-  core core (.*);
+    output logic [11:0] csr_addr[HARTS],
+    output logic [63:0] csr_value[HARTS],
 
-  always_comb begin
-    csr_addr  = '0;
-    csr_value = '0;
-    case (csr_index)
-      0: {csr_addr, csr_value} = {CSR_MISA, core.csr.MISA};
-      1: {csr_addr, csr_value} = {CSR_MSTATUS, core.csr.mstatus};
-      2: {csr_addr, csr_value} = {CSR_MIE, core.csr.mie_reg_q};
-      3: {csr_addr, csr_value} = {CSR_MTVEC, core.csr.mtvec_q};
-      4: {csr_addr, csr_value} = {CSR_MCOUNTEREN, core.csr.mcounteren_q};
-      5: {csr_addr, csr_value} = {CSR_MENVCFG, core.csr.menvcfg};
-      6: {csr_addr, csr_value} = {CSR_MCOUNTINHIBIT, core.csr.mcountinhibit_q};
-      7: {csr_addr, csr_value} = {CSR_MSCRATCH, core.csr.mscratch_q};
-      8: {csr_addr, csr_value} = {CSR_MEPC, core.csr.mepc_q};
-      9: {csr_addr, csr_value} = {CSR_MCAUSE, core.csr.mcause_q};
-      10: {csr_addr, csr_value} = {CSR_MTVAL, core.csr.mtval_q};
-      11: {csr_addr, csr_value} = {CSR_MINSTRET, core.csr.minstret_q};
-      12: {csr_addr, csr_value} = {CSR_SSTATUS, core.csr.sstatus};
-      13: {csr_addr, csr_value} = {CSR_STVEC, core.csr.stvec_q};
-      14: {csr_addr, csr_value} = {CSR_SCOUNTEREN, core.csr.scounteren_q};
-      15: {csr_addr, csr_value} = {CSR_SENVCFG, core.csr.senvcfg};
-      16: {csr_addr, csr_value} = {CSR_SSCRATCH, core.csr.sscratch_q};
-      17: {csr_addr, csr_value} = {CSR_SEPC, core.csr.sepc_q};
-      18: {csr_addr, csr_value} = {CSR_SCAUSE, core.csr.scause_q};
-      19: {csr_addr, csr_value} = {CSR_STVAL, core.csr.stval_q};
-      20: {csr_addr, csr_value} = {CSR_SATP, core.csr.satp};
-      21: {csr_addr, csr_value} = {CSR_MEDELEG, core.csr.medeleg_q};
-      22: {csr_addr, csr_value} = {CSR_MIDELEG, core.csr.mideleg_q};
-      23: {csr_addr, csr_value} = {CSR_MIP, core.csr.mip_stored};
-      default: ;
-    endcase
+    // Selects a doubleword of every way of the data caches, by address bits 11:3.
+    input  logic [8:0]   cache_index,
+    output logic [1:0]   cache_state[HARTS*WAYS],
+    output logic [30:12] cache_tag[HARTS*WAYS],
+    output logic [63:0]  cache_data[HARTS*WAYS]
+);
+  localparam logic [1:0] BARE = 2'd0;
+  localparam logic [1:0] DRIVEN = 2'd2;
+
+  logic     [HARTS-1:0]       c_fence_i;
+  logic     [HARTS-1:0]       ci_req_valid, ci_req_ready, ci_resp_valid, ci_resp_err;
+  logic     [HARTS-1:0][63:0] ci_req_addr, ci_resp_rdata;
+  logic     [HARTS-1:0]       cd_req_valid, cd_req_ready, cd_req_we;
+  logic     [HARTS-1:0]       cd_resp_valid, cd_resp_err, cd_resp_sc_fail;
+  dmem_op_t [HARTS-1:0]       cd_req_op;
+  logic     [HARTS-1:0][63:0] cd_req_addr, cd_req_wdata, cd_resp_rdata;
+  logic     [HARTS-1:0][7:0]  cd_req_be;
+
+  memory_system #(
+      .HARTS(HARTS),
+      .WAYS(WAYS)
+  ) memory (
+      .clk,
+      .rst,
+      .fence_i(c_fence_i),
+      .imem_req_valid(ci_req_valid),
+      .imem_req_ready(ci_req_ready),
+      .imem_req_addr(ci_req_addr),
+      .imem_resp_valid(ci_resp_valid),
+      .imem_resp_rdata(ci_resp_rdata),
+      .imem_resp_err(ci_resp_err),
+      .dmem_req_valid(cd_req_valid),
+      .dmem_req_ready(cd_req_ready),
+      .dmem_req_we(cd_req_we),
+      .dmem_req_op(cd_req_op),
+      .dmem_req_addr(cd_req_addr),
+      .dmem_req_be(cd_req_be),
+      .dmem_req_wdata(cd_req_wdata),
+      .dmem_resp_valid(cd_resp_valid),
+      .dmem_resp_rdata(cd_resp_rdata),
+      .dmem_resp_err(cd_resp_err),
+      .dmem_resp_sc_fail(cd_resp_sc_fail),
+      .*
+  );
+
+  for (genvar h = 0; h < HARTS; h++) begin : g_hart
+    logic        core_fence_i, core_imem_valid, core_dmem_valid, core_dmem_we;
+    logic [63:0] core_imem_addr, core_dmem_addr, core_dmem_wdata;
+    logic [7:0]  core_dmem_be;
+    dmem_op_t    core_dmem_op;
+    logic        bare, driven;
+
+    assign bare   = hart_mode == BARE;
+    assign driven = hart_mode == DRIVEN;
+
+    core #(
+        .HART_ID(64'(h))
+    ) core (
+        .clk,
+        .rst(rst || driven),
+        .reset_pc,
+        .fence_i(core_fence_i),
+        .imem_req_valid(core_imem_valid),
+        .imem_req_ready(imem_req_ready[h]),
+        .imem_req_addr(core_imem_addr),
+        .imem_resp_valid(imem_resp_valid[h]),
+        .imem_resp_rdata(imem_resp_rdata[h]),
+        .imem_resp_err(imem_resp_err[h]),
+        .dmem_req_valid(core_dmem_valid),
+        .dmem_req_ready(dmem_req_ready[h]),
+        .dmem_req_we(core_dmem_we),
+        .dmem_req_op(core_dmem_op),
+        .dmem_req_addr(core_dmem_addr),
+        .dmem_req_be(core_dmem_be),
+        .dmem_req_wdata(core_dmem_wdata),
+        .dmem_resp_valid(dmem_resp_valid[h]),
+        .dmem_resp_rdata(dmem_resp_rdata[h]),
+        .dmem_resp_err(dmem_resp_err[h]),
+        .dmem_resp_sc_fail(dmem_resp_sc_fail[h]),
+        .irq_msi(irq_msi[h]),
+        .irq_mti(irq_mti[h]),
+        .irq_mei(irq_mei[h]),
+        .irq_sei(irq_sei[h]),
+        .mtime,
+        .retire_valid(retire_valid[h]),
+        .retire_pc(retire_pc[h]),
+        .retire_next_pc(retire_next_pc[h]),
+        .retire_insn(retire_insn[h]),
+        .retire_priv(retire_priv[h]),
+        .retire_next_priv(retire_next_priv[h]),
+        .retire_trap(retire_trap[h]),
+        .retire_trap_irq(retire_trap_irq[h]),
+        .retire_trap_cause(retire_trap_cause[h]),
+        .retire_trap_tval(retire_trap_tval[h]),
+        .retire_rd_we(retire_rd_we[h]),
+        .retire_rd(retire_rd[h]),
+        .retire_rd_data(retire_rd_data[h]),
+        .retire_store(retire_store[h]),
+        .retire_store_addr(retire_store_addr[h]),
+        .retire_store_len(retire_store_len[h]),
+        .retire_store_data(retire_store_data[h]),
+        .retire_irq_lines(retire_irq_lines[h]),
+        .retire_mtime(retire_mtime[h]),
+        .sleeping(sleeping[h])
+    );
+
+    assign imem_req_valid[h] = driven ? tb_imem_req_valid[h] : core_imem_valid;
+    assign imem_req_addr[h]  = driven ? tb_imem_req_addr[h] : core_imem_addr;
+    assign dmem_req_valid[h] = driven ? tb_dmem_req_valid[h] : core_dmem_valid;
+    assign dmem_req_we[h]    = driven ? tb_dmem_req_we[h] : core_dmem_we;
+    assign dmem_req_op[h]    = driven ? tb_dmem_req_op[h] : core_dmem_op;
+    assign dmem_req_addr[h]  = driven ? tb_dmem_req_addr[h] : core_dmem_addr;
+    assign dmem_req_be[h]    = driven ? tb_dmem_req_be[h] : core_dmem_be;
+    assign dmem_req_wdata[h] = driven ? tb_dmem_req_wdata[h] : core_dmem_wdata;
+
+    assign fence_i[h]      = driven ? tb_fence_i[h] : core_fence_i;
+    assign c_fence_i[h]    = fence_i[h];
+    assign ci_req_valid[h] = !bare && imem_req_valid[h];
+    assign ci_req_addr[h]  = imem_req_addr[h];
+    assign cd_req_valid[h] = !bare && dmem_req_valid[h];
+    assign cd_req_we[h]    = dmem_req_we[h];
+    assign cd_req_op[h]    = dmem_op_t'(dmem_req_op[h]);
+    assign cd_req_addr[h]  = dmem_req_addr[h];
+    assign cd_req_be[h]    = dmem_req_be[h];
+    assign cd_req_wdata[h] = dmem_req_wdata[h];
+
+    assign imem_req_ready[h]    = bare ? tb_imem_req_ready[h] : ci_req_ready[h];
+    assign imem_resp_valid[h]   = bare ? tb_imem_resp_valid[h] : ci_resp_valid[h];
+    assign imem_resp_rdata[h]   = bare ? tb_imem_resp_rdata[h] : ci_resp_rdata[h];
+    assign imem_resp_err[h]     = bare ? tb_imem_resp_err[h] : ci_resp_err[h];
+    assign dmem_req_ready[h]    = bare ? tb_dmem_req_ready[h] : cd_req_ready[h];
+    assign dmem_resp_valid[h]   = bare ? tb_dmem_resp_valid[h] : cd_resp_valid[h];
+    assign dmem_resp_rdata[h]   = bare ? tb_dmem_resp_rdata[h] : cd_resp_rdata[h];
+    assign dmem_resp_err[h]     = bare ? tb_dmem_resp_err[h] : cd_resp_err[h];
+    assign dmem_resp_sc_fail[h] = !bare && cd_resp_sc_fail[h];
+
+    logic [11:0] addr;
+    logic [63:0] value;
+    assign csr_addr[h]  = addr;
+    assign csr_value[h] = value;
+
+    always_comb begin
+      addr  = '0;
+      value = '0;
+      case (csr_index)
+        0: {addr, value} = {CSR_MISA, core.csr.MISA};
+        1: {addr, value} = {CSR_MSTATUS, core.csr.mstatus};
+        2: {addr, value} = {CSR_MIE, core.csr.mie_reg_q};
+        3: {addr, value} = {CSR_MTVEC, core.csr.mtvec_q};
+        4: {addr, value} = {CSR_MCOUNTEREN, core.csr.mcounteren_q};
+        5: {addr, value} = {CSR_MENVCFG, core.csr.menvcfg};
+        6: {addr, value} = {CSR_MCOUNTINHIBIT, core.csr.mcountinhibit_q};
+        7: {addr, value} = {CSR_MSCRATCH, core.csr.mscratch_q};
+        8: {addr, value} = {CSR_MEPC, core.csr.mepc_q};
+        9: {addr, value} = {CSR_MCAUSE, core.csr.mcause_q};
+        10: {addr, value} = {CSR_MTVAL, core.csr.mtval_q};
+        11: {addr, value} = {CSR_MINSTRET, core.csr.minstret_q};
+        12: {addr, value} = {CSR_SSTATUS, core.csr.sstatus};
+        13: {addr, value} = {CSR_STVEC, core.csr.stvec_q};
+        14: {addr, value} = {CSR_SCOUNTEREN, core.csr.scounteren_q};
+        15: {addr, value} = {CSR_SENVCFG, core.csr.senvcfg};
+        16: {addr, value} = {CSR_SSCRATCH, core.csr.sscratch_q};
+        17: {addr, value} = {CSR_SEPC, core.csr.sepc_q};
+        18: {addr, value} = {CSR_SCAUSE, core.csr.scause_q};
+        19: {addr, value} = {CSR_STVAL, core.csr.stval_q};
+        20: {addr, value} = {CSR_SATP, core.csr.satp};
+        21: {addr, value} = {CSR_MEDELEG, core.csr.medeleg_q};
+        22: {addr, value} = {CSR_MIDELEG, core.csr.mideleg_q};
+        23: {addr, value} = {CSR_MIP, core.csr.mip_stored};
+        default: ;
+      endcase
+    end
+
+    for (genvar w = 0; w < WAYS; w++) begin : g_way
+      assign cache_state[h*WAYS+w] = memory.g_hart[h].dcache.g_way[w].line_q[cache_index[8:3]];
+      assign cache_tag[h*WAYS+w]   = memory.g_hart[h].dcache.g_way[w].tag_q[cache_index[8:3]];
+      assign cache_data[h*WAYS+w]  = memory.g_hart[h].dcache.g_data[w].ram.mem_q[cache_index];
+    end
   end
 endmodule

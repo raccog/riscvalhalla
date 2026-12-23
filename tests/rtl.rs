@@ -26,24 +26,30 @@ fn with_spike() -> bool {
     std::env::var("RTL_REFERENCE").is_ok_and(|name| name == "spike")
 }
 
-fn options(stall_seed: Option<u64>) -> RtlOptions {
+fn options(no_caches: bool, stall_seed: Option<u64>) -> RtlOptions {
     RtlOptions {
+        no_caches,
         stall_seed,
         spike: with_spike(),
         ..RtlOptions::default()
     }
 }
 
-/// Runs a test with memory that answers at once, and again with memory that
-/// stalls at random.
+/// Runs a test with caches and without, each with memory that answers at once and
+/// with memory that stalls at random.
 fn run(tests_dir: &str, name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(tests_dir)
         .join(name);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
-    for stall_seed in [None, Some(1)] {
-        if let Err(message) = run_elf(&elf, MAX_STEPS, &options(stall_seed), |_| {}) {
-            panic!("FAIL {name} (stall seed {stall_seed:?})\n{message}");
+    for no_caches in [false, true] {
+        for stall_seed in [None, Some(1)] {
+            let options = options(no_caches, stall_seed);
+            if let Err(message) = run_elf(&elf, MAX_STEPS, &options, |_| {}) {
+                panic!(
+                    "FAIL {name} (no caches: {no_caches}, stall seed {stall_seed:?})\n{message}"
+                );
+            }
         }
     }
 }
@@ -80,7 +86,7 @@ fn boot_rom_enters_firmware_with_its_arguments() {
     system.pc = FIRMWARE;
     system.regs.set(11, DEVICE_TREE);
     add_boot_rom(&mut system);
-    let mut core = RtlCore::new(system, &options(Some(1))).unwrap();
+    let mut core = RtlCore::new(system, &options(false, Some(1))).unwrap();
     let mut x = [None; 32];
     for _ in 0..8 {
         let commit = core.step().unwrap().expect("asleep in the boot ROM");
@@ -97,13 +103,14 @@ fn boot_rom_enters_firmware_with_its_arguments() {
 }
 
 /// Runs a program from the start of DRAM, in lockstep, with memory that answers
-/// at once and that stalls in various ways. `memory` is 64-bit words to load
-/// beside it. Returns the last value each register was given.
+/// at once and that stalls in various ways, with caches and without. `memory` is
+/// 64-bit words to load beside it. Returns the last value each register was given.
 fn run_program(code: &[u32], memory: &[(u64, u64)], steps: u64) -> [u64; 32] {
     let mut x = [0; 32];
     // Some faults show only when the stalls fall just so.
-    for seed in 0..64 {
-        let stall_seed = (seed != 0).then_some(2 * seed + 1);
+    for seed in 0..128 {
+        let no_caches = seed % 2 == 1;
+        let stall_seed = (seed > 1).then_some(seed | 1);
         let mut system = Hart::new();
         system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
         let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -113,7 +120,7 @@ fn run_program(code: &[u32], memory: &[(u64, u64)], steps: u64) -> [u64; 32] {
             system.bus.load_bytes_into_dram(*addr, &bytes).unwrap();
         }
         system.pc = DRAM_BASE;
-        let mut core = RtlCore::new(system, &options(stall_seed)).unwrap();
+        let mut core = RtlCore::new(system, &options(no_caches, stall_seed)).unwrap();
         for _ in 0..steps {
             let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
             for (rd, value) in commit.expect("asleep").x_writes {
@@ -202,7 +209,7 @@ fn store_that_faults_on_its_second_page_writes_nothing() {
 }
 
 /// Runs one random program and returns how often it trapped, by cause.
-fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
+fn run_random(seed: u64, no_caches: bool, steps: u64) -> BTreeMap<(bool, u64), u64> {
     let mut system = Hart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system
@@ -220,7 +227,7 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
         system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
     }
     system.pc = DRAM_BASE;
-    let options = options((seed % 2 == 1).then_some(seed));
+    let options = options(no_caches, (seed % 2 == 1).then_some(seed));
     let mut core = RtlCore::new(system, &options).unwrap_or_else(|message| panic!("{message}"));
     let mut traps = BTreeMap::new();
     while core.retired < steps {
@@ -235,7 +242,9 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
                     }
                 }
             }
-            Err(message) => panic!("FAIL random program {seed}\n{message}"),
+            Err(message) => {
+                panic!("FAIL random program {seed} (no caches: {no_caches})\n{message}")
+            }
         }
     }
     traps
@@ -255,8 +264,10 @@ fn random_programs() {
             if seed >= last {
                 return traps;
             }
-            for (cause, count) in run_random(seed, 100_000) {
-                *traps.entry(cause).or_insert(0) += count;
+            for no_caches in [false, true] {
+                for (cause, count) in run_random(seed, no_caches, 100_000) {
+                    *traps.entry(cause).or_insert(0) += count;
+                }
             }
         }
     };

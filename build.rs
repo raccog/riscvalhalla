@@ -374,6 +374,9 @@ fn build_spike_shim(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
+/// The sizes of machine to build: one core, and enough to test coherence with.
+const RTL_HARTS: [u32; 2] = [1, 3];
+
 /// Verilates `rtl/`, compiles `rtl/tb/dut.cpp`, and links both, for the `rtl`
 /// feature.
 fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
@@ -407,37 +410,44 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
     sources.insert(0, package);
     sources.push(rtl.join("tb/tb_top.sv"));
 
-    let obj = out_dir.join("rtl");
-    let _ = fs::remove_dir_all(&obj);
-    run(Command::new(&verilator)
-        .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wno-fatal"])
-        .args(["-CFLAGS", "-O2 -std=c++20"])
-        .args(["--top-module", "tb_top", "--Mdir"])
-        .arg(&obj)
-        .args(&sources));
-
     let root = run(Command::new(&verilator).args(["--getenv", "VERILATOR_ROOT"]));
     let include = Path::new(root.trim()).join("include");
-    let object = obj.join("dut.o");
-    run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
-        .args(["-std=c++20", "-O2", "-fPIC", "-DVM_TRACE=1", "-c"])
-        .arg("-isystem")
-        .arg(&include)
-        .arg("-isystem")
-        .arg(include.join("vltstd"))
-        .arg("-I")
-        .arg(&obj)
-        .arg(rtl.join("tb/dut.cpp"))
-        .arg("-o")
-        .arg(&object));
-    run(Command::new("ar")
-        .arg("crs")
-        .arg(obj.join("libdut.a"))
-        .arg(&object));
+    for harts in RTL_HARTS {
+        let obj = out_dir.join(format!("rtl{harts}"));
+        let _ = fs::remove_dir_all(&obj);
+        let model = format!("Vtb_top{harts}");
+        run(Command::new(&verilator)
+            .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wno-fatal"])
+            .args(["-CFLAGS", "-O2 -std=c++20"])
+            .args(["--top-module", "tb_top", "--prefix", &model, "--Mdir"])
+            .arg(&obj)
+            .arg(format!("-GHARTS={harts}"))
+            .args(&sources));
 
-    println!("cargo::rustc-link-search=native={}", obj.display());
-    println!("cargo::rustc-link-lib=static=dut");
-    println!("cargo::rustc-link-lib=static=Vtb_top");
+        let object = obj.join("dut.o");
+        run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
+            .args(["-std=c++20", "-O2", "-fPIC", "-DVM_TRACE=1", "-c"])
+            .arg(format!("-DHARTS={harts}"))
+            .arg(format!("-DMODEL={model}"))
+            .arg(format!("-DHEADER=\"{model}.h\""))
+            .arg("-isystem")
+            .arg(&include)
+            .arg("-isystem")
+            .arg(include.join("vltstd"))
+            .arg("-I")
+            .arg(&obj)
+            .arg(rtl.join("tb/dut.cpp"))
+            .arg("-o")
+            .arg(&object));
+        run(Command::new("ar")
+            .arg("crs")
+            .arg(obj.join(format!("libdut{harts}.a")))
+            .arg(&object));
+
+        println!("cargo::rustc-link-search=native={}", obj.display());
+        println!("cargo::rustc-link-lib=static=dut{harts}");
+        println!("cargo::rustc-link-lib=static={model}");
+    }
     println!("cargo::rustc-link-lib=static=verilated");
     let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
     let cxx_runtime = if macos { "c++" } else { "stdc++" };

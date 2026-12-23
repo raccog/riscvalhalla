@@ -1,7 +1,9 @@
 // CSRs, trap entry and return, and the choice of which interrupt to take.
 module csr
   import riscv_pkg::*;
-(
+#(
+    parameter logic [63:0] HART_ID = 64'd0
+) (
     input logic clk,
     input logic rst,
 
@@ -137,7 +139,8 @@ module csr
       CSR_CYCLE, CSR_MCYCLE:     rdata = mcycle_q;
       CSR_TIME:                  rdata = mtime;
       CSR_INSTRET, CSR_MINSTRET: rdata = minstret_q;
-      CSR_MVENDORID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR: rdata = '0;
+      CSR_MVENDORID, CSR_MIMPID, CSR_MCONFIGPTR: rdata = '0;
+      CSR_MHARTID: rdata = HART_ID;
       CSR_MARCHID:               rdata = 64'd1;
       CSR_SSTATUS:               rdata = sstatus;
       CSR_SIE:                   rdata = mie_reg_q & mideleg_q;

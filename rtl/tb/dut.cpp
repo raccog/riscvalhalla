@@ -1,42 +1,61 @@
-// A C interface to the Verilated core, for src/rtl.rs. The structs must match
-// the ones there.
+// A C interface to the Verilated tb_top.sv, for src/rtl/model.rs. The structs must
+// match the ones there. This is compiled once for each number of HARTS, and the
+// functions have that number in their names.
 #include <cstdint>
 #include <memory>
 
-#include "Vtb_top.h"
+#include HEADER
 #include "verilated.h"
 #if VM_TRACE
 #include "verilated_vcd_c.h"
 #endif
 
-// Verilator's runtime asks for this when it is not driven by SystemC.
-double sc_time_stamp() { return 0; }
+// Verilator's runtime asks for this when it is not driven by SystemC. Weak, since
+// every copy of this file has it.
+__attribute__((weak)) double sc_time_stamp() { return 0; }
 
-struct DutInputs {
-  uint8_t imem_req_ready, imem_resp_valid, imem_resp_err;
-  uint8_t dmem_req_ready, dmem_resp_valid, dmem_resp_err;
-  uint8_t irq_msi, irq_mti, irq_mei, irq_sei;
-  uint64_t imem_resp_rdata, dmem_resp_rdata, mtime;
+#define JOIN2(a, b, c) a##b##_##c
+#define JOIN(a, b, c) JOIN2(a, b, c)
+#define NAME(name) JOIN(dut, HARTS, name)
+
+namespace {
+
+struct HartInputs {
+  uint8_t fence_i, imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
+  uint8_t dmem_req_valid, dmem_req_we, dmem_req_op, dmem_req_be, dmem_req_ready;
+  uint8_t dmem_resp_valid, dmem_resp_err, irq_msi, irq_mti, irq_mei, irq_sei;
+  uint64_t imem_req_addr, imem_resp_rdata, dmem_req_addr, dmem_req_wdata;
+  uint64_t dmem_resp_rdata;
 };
 
-struct DutOutputs {
-  uint8_t imem_req_valid;
-  uint8_t dmem_req_valid, dmem_req_we, dmem_req_be;
-  uint8_t sleeping;
-  uint8_t retire_valid, retire_priv, retire_next_priv;
-  uint8_t retire_trap, retire_trap_irq, retire_trap_cause;
-  uint8_t retire_rd_we, retire_rd;
-  uint8_t retire_store, retire_store_len;
+struct HartOutputs {
+  uint8_t fence_i, imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
+  uint8_t dmem_req_valid, dmem_req_ready, dmem_req_we, dmem_req_op, dmem_req_be;
+  uint8_t dmem_resp_valid, dmem_resp_err, dmem_resp_sc_fail, sleeping, retire_valid;
+  uint8_t retire_priv, retire_next_priv, retire_trap, retire_trap_irq;
+  uint8_t retire_trap_cause, retire_rd_we, retire_rd, retire_store, retire_store_len;
   uint8_t retire_irq_lines;
   uint32_t retire_insn;
-  uint64_t imem_req_addr, dmem_req_addr, dmem_req_wdata;
-  uint64_t retire_pc, retire_next_pc, retire_trap_tval, retire_rd_data;
-  uint64_t retire_store_addr, retire_store_data, retire_mtime;
+  uint64_t imem_req_addr, imem_resp_rdata, dmem_req_addr, dmem_req_wdata;
+  uint64_t dmem_resp_rdata, retire_pc, retire_next_pc, retire_trap_tval;
+  uint64_t retire_rd_data, retire_store_addr, retire_store_data, retire_mtime;
+};
+
+struct SystemInputs {
+  uint8_t mem_req_ready, mem_rvalid, mem_rerr, mem_wready, io_req_ready;
+  uint8_t io_resp_valid, io_resp_err;
+  uint64_t mem_rdata, io_resp_rdata, mtime;
+};
+
+struct SystemOutputs {
+  uint8_t mem_req_valid, mem_req_we, mem_wvalid, io_req_valid, io_req_fetch;
+  uint8_t io_req_we, io_req_be, idle;
+  uint64_t mem_req_addr, mem_wdata, io_req_addr, io_req_wdata;
 };
 
 struct Dut {
   VerilatedContext context;
-  std::unique_ptr<Vtb_top> top;
+  std::unique_ptr<MODEL> top;
 #if VM_TRACE
   std::unique_ptr<VerilatedVcdC> vcd;
 #endif
@@ -51,12 +70,14 @@ struct Dut {
   }
 };
 
+}  // namespace
+
 extern "C" {
 
-Dut *dut_new(const char *vcd_path, uint64_t reset_pc) {
+void *NAME(new)(const char *vcd_path, uint64_t reset_pc, uint32_t mode) {
   auto *dut = new Dut;
   dut->context.traceEverOn(vcd_path != nullptr);
-  dut->top = std::make_unique<Vtb_top>(&dut->context);
+  dut->top = std::make_unique<MODEL>(&dut->context);
 #if VM_TRACE
   if (vcd_path) {
     dut->vcd = std::make_unique<VerilatedVcdC>();
@@ -66,6 +87,7 @@ Dut *dut_new(const char *vcd_path, uint64_t reset_pc) {
 #endif
   dut->top->rst = 1;
   dut->top->reset_pc = reset_pc;
+  dut->top->hart_mode = mode;
   for (int i = 0; i < 2; i++) {
     dut->eval(false);
     dut->eval(true);
@@ -75,7 +97,8 @@ Dut *dut_new(const char *vcd_path, uint64_t reset_pc) {
   return dut;
 }
 
-void dut_free(Dut *dut) {
+void NAME(free)(void *handle) {
+  auto *dut = static_cast<Dut *>(handle);
 #if VM_TRACE
   if (dut->vcd) dut->vcd->close();
 #endif
@@ -83,61 +106,126 @@ void dut_free(Dut *dut) {
   delete dut;
 }
 
-// Applies the inputs and runs one clock cycle. The requests are those the core
-// makes in that cycle, which may depend on the inputs; the rest is what the
-// registers show after it.
-void dut_cycle(Dut *dut, const DutInputs *in, DutOutputs *out) {
-  Vtb_top &t = *dut->top;
-  t.imem_req_ready = in->imem_req_ready;
-  t.imem_resp_valid = in->imem_resp_valid;
-  t.imem_resp_err = in->imem_resp_err;
-  t.imem_resp_rdata = in->imem_resp_rdata;
-  t.dmem_req_ready = in->dmem_req_ready;
-  t.dmem_resp_valid = in->dmem_resp_valid;
-  t.dmem_resp_err = in->dmem_resp_err;
-  t.dmem_resp_rdata = in->dmem_resp_rdata;
-  t.irq_msi = in->irq_msi;
-  t.irq_mti = in->irq_mti;
-  t.irq_mei = in->irq_mei;
-  t.irq_sei = in->irq_sei;
+// Applies the inputs and runs one clock cycle. The buses are as they are in that
+// cycle, which may depend on the inputs; the rest is what the registers show
+// after it.
+void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_in,
+                 SystemOutputs *out, HartOutputs *harts_out) {
+  auto *dut = static_cast<Dut *>(handle);
+  MODEL &t = *dut->top;
+  t.mem_req_ready = in->mem_req_ready;
+  t.mem_rvalid = in->mem_rvalid;
+  t.mem_rerr = in->mem_rerr;
+  t.mem_wready = in->mem_wready;
+  t.io_req_ready = in->io_req_ready;
+  t.io_resp_valid = in->io_resp_valid;
+  t.io_resp_err = in->io_resp_err;
+  t.mem_rdata = in->mem_rdata;
+  t.io_resp_rdata = in->io_resp_rdata;
   t.mtime = in->mtime;
+  for (int h = 0; h < HARTS; h++) {
+    const HartInputs &i = harts_in[h];
+    t.tb_fence_i[h] = i.fence_i;
+    t.tb_imem_req_valid[h] = i.imem_req_valid;
+    t.tb_imem_req_ready[h] = i.imem_req_ready;
+    t.tb_imem_resp_valid[h] = i.imem_resp_valid;
+    t.tb_imem_resp_err[h] = i.imem_resp_err;
+    t.tb_dmem_req_valid[h] = i.dmem_req_valid;
+    t.tb_dmem_req_we[h] = i.dmem_req_we;
+    t.tb_dmem_req_op[h] = i.dmem_req_op;
+    t.tb_dmem_req_be[h] = i.dmem_req_be;
+    t.tb_dmem_req_ready[h] = i.dmem_req_ready;
+    t.tb_dmem_resp_valid[h] = i.dmem_resp_valid;
+    t.tb_dmem_resp_err[h] = i.dmem_resp_err;
+    t.irq_msi[h] = i.irq_msi;
+    t.irq_mti[h] = i.irq_mti;
+    t.irq_mei[h] = i.irq_mei;
+    t.irq_sei[h] = i.irq_sei;
+    t.tb_imem_req_addr[h] = i.imem_req_addr;
+    t.tb_imem_resp_rdata[h] = i.imem_resp_rdata;
+    t.tb_dmem_req_addr[h] = i.dmem_req_addr;
+    t.tb_dmem_req_wdata[h] = i.dmem_req_wdata;
+    t.tb_dmem_resp_rdata[h] = i.dmem_resp_rdata;
+  }
   dut->eval(false);
-  out->imem_req_valid = t.imem_req_valid;
-  out->imem_req_addr = t.imem_req_addr;
-  out->dmem_req_valid = t.dmem_req_valid;
-  out->dmem_req_we = t.dmem_req_we;
-  out->dmem_req_be = t.dmem_req_be;
-  out->dmem_req_addr = t.dmem_req_addr;
-  out->dmem_req_wdata = t.dmem_req_wdata;
+  out->mem_req_valid = t.mem_req_valid;
+  out->mem_req_we = t.mem_req_we;
+  out->mem_wvalid = t.mem_wvalid;
+  out->io_req_valid = t.io_req_valid;
+  out->io_req_fetch = t.io_req_fetch;
+  out->io_req_we = t.io_req_we;
+  out->io_req_be = t.io_req_be;
+  out->idle = t.idle;
+  out->mem_req_addr = t.mem_req_addr;
+  out->mem_wdata = t.mem_wdata;
+  out->io_req_addr = t.io_req_addr;
+  out->io_req_wdata = t.io_req_wdata;
+  for (int h = 0; h < HARTS; h++) {
+    HartOutputs &o = harts_out[h];
+    o.fence_i = t.fence_i[h];
+    o.imem_req_valid = t.imem_req_valid[h];
+    o.imem_req_ready = t.imem_req_ready[h];
+    o.imem_resp_valid = t.imem_resp_valid[h];
+    o.imem_resp_err = t.imem_resp_err[h];
+    o.dmem_req_valid = t.dmem_req_valid[h];
+    o.dmem_req_ready = t.dmem_req_ready[h];
+    o.dmem_req_we = t.dmem_req_we[h];
+    o.dmem_req_op = t.dmem_req_op[h];
+    o.dmem_req_be = t.dmem_req_be[h];
+    o.dmem_resp_valid = t.dmem_resp_valid[h];
+    o.dmem_resp_err = t.dmem_resp_err[h];
+    o.dmem_resp_sc_fail = t.dmem_resp_sc_fail[h];
+    o.imem_req_addr = t.imem_req_addr[h];
+    o.imem_resp_rdata = t.imem_resp_rdata[h];
+    o.dmem_req_addr = t.dmem_req_addr[h];
+    o.dmem_req_wdata = t.dmem_req_wdata[h];
+    o.dmem_resp_rdata = t.dmem_resp_rdata[h];
+  }
   dut->eval(true);
-  out->sleeping = t.sleeping;
-  out->retire_valid = t.retire_valid;
-  out->retire_priv = t.retire_priv;
-  out->retire_next_priv = t.retire_next_priv;
-  out->retire_trap = t.retire_trap;
-  out->retire_trap_irq = t.retire_trap_irq;
-  out->retire_trap_cause = t.retire_trap_cause;
-  out->retire_trap_tval = t.retire_trap_tval;
-  out->retire_rd_we = t.retire_rd_we;
-  out->retire_rd = t.retire_rd;
-  out->retire_rd_data = t.retire_rd_data;
-  out->retire_store = t.retire_store;
-  out->retire_store_len = t.retire_store_len;
-  out->retire_store_addr = t.retire_store_addr;
-  out->retire_store_data = t.retire_store_data;
-  out->retire_irq_lines = t.retire_irq_lines;
-  out->retire_insn = t.retire_insn;
-  out->retire_pc = t.retire_pc;
-  out->retire_next_pc = t.retire_next_pc;
-  out->retire_mtime = t.retire_mtime;
+  for (int h = 0; h < HARTS; h++) {
+    HartOutputs &o = harts_out[h];
+    o.sleeping = t.sleeping[h];
+    o.retire_valid = t.retire_valid[h];
+    o.retire_priv = t.retire_priv[h];
+    o.retire_next_priv = t.retire_next_priv[h];
+    o.retire_trap = t.retire_trap[h];
+    o.retire_trap_irq = t.retire_trap_irq[h];
+    o.retire_trap_cause = t.retire_trap_cause[h];
+    o.retire_rd_we = t.retire_rd_we[h];
+    o.retire_rd = t.retire_rd[h];
+    o.retire_store = t.retire_store[h];
+    o.retire_store_len = t.retire_store_len[h];
+    o.retire_irq_lines = t.retire_irq_lines[h];
+    o.retire_insn = t.retire_insn[h];
+    o.retire_pc = t.retire_pc[h];
+    o.retire_next_pc = t.retire_next_pc[h];
+    o.retire_trap_tval = t.retire_trap_tval[h];
+    o.retire_rd_data = t.retire_rd_data[h];
+    o.retire_store_addr = t.retire_store_addr[h];
+    o.retire_store_data = t.retire_store_data[h];
+    o.retire_mtime = t.retire_mtime[h];
+  }
 }
 
 // Reads the CSR at `index` in the list in tb_top.sv. Returns its address, or 0
 // past the end of the list.
-uint32_t dut_csr(Dut *dut, uint32_t index, uint64_t *value) {
-  dut->top->csr_index = index;
-  dut->top->eval();
-  *value = dut->top->csr_value;
-  return dut->top->csr_addr;
+uint32_t NAME(csr)(void *handle, uint32_t hart, uint32_t index, uint64_t *value) {
+  MODEL &t = *static_cast<Dut *>(handle)->top;
+  t.csr_index = index;
+  t.eval();
+  *value = t.csr_value[hart];
+  return t.csr_addr[hart];
+}
+
+// Reads doubleword `index` (address bits 11:3) of all ways of all data caches.
+void NAME(caches)(void *handle, uint32_t index, uint8_t *states, uint32_t *tags, uint64_t *data) {
+  MODEL &t = *static_cast<Dut *>(handle)->top;
+  t.cache_index = index;
+  t.eval();
+  for (int i = 0; i < HARTS * 4; i++) {
+    states[i] = t.cache_state[i];
+    tags[i] = t.cache_tag[i];
+    data[i] = t.cache_data[i];
+  }
 }
 }

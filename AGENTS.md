@@ -30,7 +30,7 @@ make linux-rtl             # boot those images on the SystemVerilog core (a few 
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
-make rtl-tests             # riscv-tests, RV64IMAC arch tests (if built) and random programs on the core
+make rtl-tests             # riscv-tests, RV64IMAC arch tests (if built), random programs and cache coherence
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
 make clean                 # cargo clean
@@ -297,15 +297,19 @@ triggers. Misaligned loads and stores work; misaligned atomics trap.
 - `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
   every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
   compressed instructions first.
-- `tb/` — the Verilator top level, which reads the CSRs by hierarchical reference,
-  and its C interface. `src/rtl.rs` drives that with this crate's `Bus` for
-  memory and devices, and makes a `Commit` of each retirement.
+- `memory_system.sv` — the caches of any number of cores: `icache.sv`, `dcache.sv`
+  and `coherent_bus.sv`, which joins them; see "Caches" below.
+- `tb/` — the Verilator top level, for one core or three, which reads the CSRs and
+  cache states by hierarchical reference, and its C interface. `src/rtl/` drives
+  that with this crate's `Bus` for memory and devices, and `src/rtl.rs` makes a
+  `Commit` of each retirement.
 - `src/isa.rs` — `IsaSubset`, read from the core's `misa`. `Hart::execute` and
   `Csrs::narrow` use it to make the simulator lack what the core lacks.
 
 The core is behind the `rtl` Cargo feature, for which `build.rs` runs Verilator
-(override with `VERILATOR`). `tests/rtl.rs` runs each ISA test twice, once with
-memory that stalls at random, and then `random_programs`. Those come from
+(override with `VERILATOR`). `tests/rtl.rs` runs each ISA test with the caches and
+without, each with memory that answers at once and that stalls at random, and
+then `random_programs`. Those come from
 `tests/support/random_program.rs`: random code in all modes, whose trap handler
 switches address spaces, damages PTEs and raises interrupts. After a change to
 the core, run more of them:
@@ -319,9 +323,10 @@ teach the generator about it, then break the feature on purpose and see that a
 test fails.
 
 Runs of thousands of programs meet two differences that are not bugs. About once in
-500 there is a `device:` mismatch, described next. More rarely, a program
-overwrites the instruction it is about to run, and that instruction loads the
-doubleword it is in: the reference is given the old code to run, and so loads it.
+500 there is a `device:` mismatch, described next. As often with caches, and more
+rarely without, a program runs an instruction that it has overwritten, and that
+instruction loads the doubleword it is in: the reference is given the old code to
+run, and so loads it. The hart's value is then the right one.
 
 The core and the simulator differ, and the tests avoid it, when a misaligned
 access to a device crosses a doubleword: the core makes two accesses. With Spike
@@ -335,25 +340,69 @@ ID and device tree in a0 and a1. The boot takes a few minutes and has no
 reference. If one fails, add `--lockstep self`, which stops at the first wrong
 step but is slower.
 
-The core is meant to go behind coherent caches, with others like it:
+### Caches
 
-- Fetches are speculative and never seen by the rest of the machine. The core
-  does not notice stores to code it has fetched, its own included, until
-  FENCE.I; `RtlCore::stale_code` shows the reference the old code when that happens.
-- The data bus has one access under way at a time, and none is speculative but the
-  walker's reads. So the core is stricter than RVWMO, and FENCE has nothing to do.
-- LR, SC and AMOs make their accesses from the commit stage. An AMO is a read and
-  then a write, with nothing of this core's between them. Nothing yet keeps
-  another core out: a cache will have to hold the line from the read to the
-  write, and a write by another core will have to clear `reserved_q`.
-- `mhartid` is fixed at 0.
+Each core has an instruction cache and a write-back data cache, of 16 KiB in four
+ways of 4 KiB, with 64-byte lines. A way's data is one block RAM. Bits 11:0 of an
+address are not translated, so both can be looked up before the TLB has answered.
+2 GiB from `0x8000_0000` are cached (`CACHEABLE`), and all else goes to a port for
+devices, one access for each of the core's.
 
-With memory that answers in one cycle, the Linux boot takes 1.2 cycles per
-instruction, not counting those asleep in WFI. A load's result can be used three instructions later without
-waiting, a mispredicted branch costs three cycles, and a CSR instruction about
-four. No path should start at a trap condition worked out in the same cycle and
-stop the whole pipeline: that is why SYSTEM instructions spend two cycles in
-commit and a trap is entered in the cycle after it is found.
+- `coherent_bus.sv` carries out one transaction at a time, for the requesters in
+  turn. The data caches keep MESI states and snoop it. Its header has the steps,
+  and its ports the rules for memory and devices.
+- A data cache makes an access in the cycle it answers it, with the line in a state
+  that allows it, and the core has one access under way at a time, none speculative
+  but the walker's reads. So the memory order is sequentially consistent, and
+  FENCE has nothing to do.
+- An AMO is a read and then a write from the commit stage. The cache holds snoops
+  off in between, so nothing of this core's may come there that could need the bus:
+  a page-table walk did, and could deadlock.
+- The core compares an SC's address and size with the LR's, and the cache knows
+  whether another hart has written to the line since, even if the line has left
+  the cache. It decides in the cycle of the write. A failed SC asks for the line
+  only to read, or it could make another hart's fail for ever.
+- A line that has just come is used once before it can be snooped away.
+- The instruction cache is not coherent. FENCE.I empties it, and its refills get
+  modified lines from any data cache. `RtlCore::stale_code` shows the reference the
+  old code when the core runs some.
+- `dmem_req_ready` and the RAMs' addresses must not depend on the TLB, which is
+  the core's slowest path.
+
+DMA is not coherent: nothing snoops for a device that writes to memory. The
+testbench refuses a virtio disk unless the caches are off (`--no-caches`). AMOs and
+reservations are not atomic between harts on devices.
+
+`src/rtl/machine.rs` keeps RAM as programs see it apart from what the caches have
+written back, and compares every answer of every cache with the last store by any
+hart. `tests/coherence.rs` has three harts do that to each other: random traffic
+in place of the cores, and programs on real ones. After a change, run more:
+
+```
+COHERENCE_SEEDS=0..4000 cargo test --release --features rtl --test coherence
+```
+
+Then break what you changed on purpose, and see that a test fails.
+
+`HART_ID` is a parameter of the core. The testbench's interrupt lines go to hart 0
+only, since `Clint` and `Plic` know of one hart.
+
+### Speed
+
+The Linux boot takes, in cycles per instruction, not counting those asleep in
+WFI, and with memory that answers after so many cycles (`--latency`; a line then
+comes in 8 more):
+
+| memory | caches | none |
+| --- | --- | --- |
+| 1 cycle | 1.51 | 1.21 |
+| 16 cycles, a guess at DDR2 at 62.5 MHz | 1.94 | 6.59 |
+
+A load's result can be used three instructions later without waiting, a
+mispredicted branch costs three cycles, and a CSR instruction about four. No path
+should start at a trap condition worked out in the same cycle and stop the whole
+pipeline: that is why SYSTEM instructions spend two cycles in commit and a trap is
+entered in the cycle after it is found.
 
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.
