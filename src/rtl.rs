@@ -362,9 +362,11 @@ impl RtlCore {
             checker.write_memory(old.addr, &old.data.to_le_bytes());
             restore.push(old.addr);
         }
-        // Nor does it make an access in two parts, between which others can write.
+        // Nor does it make an access in two parts, between which others can write. They
+        // must not do that to an AMO, so that gets nothing but what is in memory.
         for made in self.machine.made(hart) {
-            if made.overwritten && !made.request.write && !made.response.error {
+            let is_load = !made.request.write && made.request.op == DMEM_PLAIN;
+            if made.overwritten && is_load && !made.response.error {
                 checker.write_memory(made.request.addr, &made.response.data.to_le_bytes());
                 restore.push(made.request.addr);
             }

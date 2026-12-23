@@ -75,7 +75,7 @@ opensbi:
 	@ISA=$(ISA) scripts/build-linux.sh opensbi
 
 linux-kernel:
-	@ISA=$(ISA) scripts/build-linux.sh kernel
+	@ISA=$(ISA) SMP=$(SMP) scripts/build-linux.sh kernel
 
 linux-initramfs:
 	@ISA=$(ISA) scripts/build-linux.sh initramfs
@@ -94,11 +94,15 @@ linux-kvm: linux-images
 	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/kvm-initramfs.cpio.gz
 
 # The RV64IMAC images on the SystemVerilog core in rtl/. It takes minutes, so
-# script the console with LINUX_ARGS='--input "..."' if you will not wait.
+# script the console with LINUX_ARGS='--input "..."' if you will not wait. HARTS=2
+# boots a kernel built for several harts on that many cores.
+HARTS ?= 1
+linux-rtl: LINUX_SMP = $(if $(filter-out 1,$(HARTS)),1)
 linux-rtl:
-	@$(MAKE) linux-images ISA=rv64imac
+	@$(MAKE) linux-images ISA=rv64imac SMP=$(LINUX_SMP)
 	@cargo build --quiet --release --features rtl --bin linux
-	./$(LINUX_BIN) --rtl $(LINUX_ARGS) $(addprefix target/linux/rv64imac/,fw_jump.bin Image initramfs.cpio.gz)
+	./$(LINUX_BIN) --rtl --harts $(HARTS) $(LINUX_ARGS) $(addprefix target/linux/rv64imac/,\
+		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add

@@ -18,6 +18,8 @@ set -euo pipefail
 #   JOBS                 Parallel make jobs (default: host CPU count)
 #   ISA                  rva23 (default), or rv64imac for images without floating point
 #                        or later extensions, which go in target/linux/rv64imac/
+#   SMP                  Set to 1 to build the kernel for several harts, as Image-smp
+#                        beside the usual Image. The other images serve both
 #   FORCE                Set to 1 to force rebuilding even if outputs exist
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +35,8 @@ esac
 OUT_DIR="${ROOT}/${OUT}"
 BUILD_DIR="${OUT_DIR}/build"
 CFG_DIR="${ROOT}/config/linux"
+SMP="${SMP:-}"
+KERNEL_SUFFIX="${SMP:+-smp}"
 
 TARGET="${1:-all}"
 LINUX_CROSS_COMPILE="${LINUX_CROSS_COMPILE:-riscv64-linux-gnu-}"
@@ -102,6 +106,7 @@ run_in_docker() {
         -e "JOBS=${JOBS}" \
         -e "ISA=${ISA}" \
         -e "OUT=${OUT}" \
+        -e "KERNEL_SUFFIX=${KERNEL_SUFFIX}" \
         -e "LINUX_CROSS_COMPILE=${LINUX_CROSS_COMPILE}" \
         "${DOCKER_IMAGE}" \
         bash -euo pipefail -c "$1"
@@ -138,7 +143,7 @@ build_opensbi() {
     else
         (
             cd "${ROOT}"
-            export JOBS ISA OUT LINUX_CROSS_COMPILE
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_opensbi_cmd)"
         )
     fi
@@ -148,11 +153,14 @@ build_opensbi() {
 build_kernel_cmd() {
     cat <<'EOF'
 set -euo pipefail
-KOUT="$(pwd)/${OUT}/build/kernel"
+KOUT="$(pwd)/${OUT}/build/kernel${KERNEL_SUFFIX}"
 mkdir -p "${KOUT}" "${OUT}"
 FRAGMENTS=("$(pwd)/config/linux/linux.config")
 if [[ "${ISA}" == rv64imac ]]; then
     FRAGMENTS+=("$(pwd)/config/linux/rv64imac.config")
+fi
+if [[ -n "${KERNEL_SUFFIX}" ]]; then
+    FRAGMENTS+=("$(pwd)/config/linux/smp.config")
 fi
 STALE=
 for fragment in "${FRAGMENTS[@]}"; do
@@ -167,29 +175,31 @@ if [[ -n "${STALE}" ]]; then
     make -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" olddefconfig
 fi
 make -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" -j"${JOBS}" Image
-cp "${KOUT}/arch/riscv/boot/Image" ${OUT}/Image
+cp "${KOUT}/arch/riscv/boot/Image" "${OUT}/Image${KERNEL_SUFFIX}"
 EOF
 }
 
 build_kernel() {
     require_submodule linux
-    if [[ -z "${FORCE:-}" && -f "${OUT_DIR}/Image" && "${OUT_DIR}/Image" -nt "${CFG_DIR}/linux.config" \
-        && ( "${ISA}" != rv64imac || "${OUT_DIR}/Image" -nt "${CFG_DIR}/rv64imac.config" ) ]]; then
-        echo "Up to date: ${OUT_DIR}/Image (set FORCE=1 to rebuild)"
+    local image="${OUT_DIR}/Image${KERNEL_SUFFIX}"
+    if [[ -z "${FORCE:-}" && -f "${image}" && "${image}" -nt "${CFG_DIR}/linux.config" \
+        && ( "${ISA}" != rv64imac || "${image}" -nt "${CFG_DIR}/rv64imac.config" ) \
+        && ( -z "${SMP}" || "${image}" -nt "${CFG_DIR}/smp.config" ) ]]; then
+        echo "Up to date: ${image} (set FORCE=1 to rebuild)"
         return
     fi
-    mkdir -p "${BUILD_DIR}/kernel" "${OUT_DIR}"
+    mkdir -p "${BUILD_DIR}/kernel${KERNEL_SUFFIX}" "${OUT_DIR}"
 
     if use_docker_for_linux; then
         run_in_docker "$(build_kernel_cmd)"
     else
         (
             cd "${ROOT}"
-            export JOBS ISA OUT LINUX_CROSS_COMPILE
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_kernel_cmd)"
         )
     fi
-    echo "Built ${OUT_DIR}/Image"
+    echo "Built ${image}"
 }
 
 build_initramfs_cmd() {
@@ -253,7 +263,7 @@ build_initramfs() {
     else
         (
             cd "${ROOT}"
-            export JOBS ISA OUT LINUX_CROSS_COMPILE
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_initramfs_cmd)"
         )
     fi
@@ -318,7 +328,7 @@ build_kvm_initramfs() {
     else
         (
             cd "${ROOT}"
-            export JOBS ISA OUT LINUX_CROSS_COMPILE
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
             bash -euo pipefail -c "$(build_kvm_initramfs_cmd)"
         )
     fi
