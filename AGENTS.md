@@ -589,6 +589,9 @@ about 3 s. It adds up each file and starts nothing if a sum is wrong. A byte fro
 stops it, so `tools/board.py` can still load programs if it comes in those seconds; once
 Linux is up, type `reboot` or press CPU_RESET first.
 
+Linux reads the card at only 0.2 MB/s, as the CPU moves every byte and checks its CRC. The
+prompt comes 3.0 s after OpenSBI starts with two cores, in simulation.
+
 This has only run in simulation. Not checked: the pins, the real cards' timing, the reset of
 the DDR2 by a program, and the design's timing in Vivado.
 

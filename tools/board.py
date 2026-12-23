@@ -38,6 +38,8 @@ class Error(Exception):
 
 
 class SerialLine:
+    pause = 0.002  # for Linux to read 8 bytes
+
     def __init__(self, port):
         import serial
         self.port = serial.Serial(port, LOADER_BAUD, timeout=0, exclusive=True)
@@ -51,6 +53,8 @@ class SerialLine:
 
 
 class SimLine:
+    pause = 0.2  # it runs some 30 to 100 times slower
+
     def __init__(self, command):
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, bufsize=0)
@@ -336,7 +340,7 @@ def type_in(board, keys):
     """At 3 Mbaud a paste would overrun the UART's 16 bytes before Linux reads them."""
     for at in range(0, len(keys), 8):
         board.line.write(keys[at:at + 8])
-        time.sleep(0.002)
+        time.sleep(board.line.pause)
 
 
 def test(board, path):
