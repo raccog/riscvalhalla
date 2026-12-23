@@ -41,6 +41,8 @@ Options:
   --lockstep <reference>    Check each step against spike or self (slow)
   --rtl                     Run on the SystemVerilog core instead, which is rv64imac
                             (needs --features rtl; `self` is then the simulator)
+  --harts <N>               With --rtl, how many cores (default: 1); the kernel has to
+                            be one built with SMP=1 to use the others
   --no-caches               Run it without its caches, which a --disk needs
   --latency <cycles>        How long its memory takes to answer (default: 1)
   -h, --help                Show this help message
@@ -66,6 +68,7 @@ struct Args {
     trace: bool,
     lockstep: Option<String>,
     rtl: bool,
+    harts: usize,
     no_caches: bool,
     latency: u64,
 }
@@ -112,6 +115,7 @@ fn parse_args() -> Result<Args, String> {
     let mut trace = false;
     let mut lockstep = None;
     let mut rtl = false;
+    let mut harts = 1;
     let mut no_caches = false;
     let mut latency = 1;
 
@@ -207,6 +211,16 @@ fn parse_args() -> Result<Args, String> {
                 rtl = true;
                 isa = Some(IsaSubset::RV64IMAC);
             }
+            "--harts" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--harts requires a number".to_string())?;
+                harts = raw
+                    .parse()
+                    .ok()
+                    .filter(|harts| (1..=3).contains(harts))
+                    .ok_or_else(|| format!("invalid --harts: {raw} (expected 1 to 3)"))?;
+            }
             "--no-caches" => no_caches = true,
             "--latency" => {
                 let raw = iter
@@ -234,6 +248,9 @@ fn parse_args() -> Result<Args, String> {
 
     let opensbi = opensbi.ok_or_else(|| USAGE.to_string())?;
     let kernel = kernel.ok_or_else(|| USAGE.to_string())?;
+    if harts > 1 && !rtl {
+        return Err("--harts needs --rtl: the simulator has one hart".to_string());
+    }
     Ok(Args {
         opensbi,
         kernel,
@@ -251,6 +268,7 @@ fn parse_args() -> Result<Args, String> {
         trace,
         lockstep,
         rtl,
+        harts,
         no_caches,
         latency,
     })
@@ -299,6 +317,7 @@ impl Machine {
             unchecked: args.lockstep.is_none(),
             no_caches: args.no_caches,
             latency: args.latency,
+            harts: args.harts,
             ..RtlOptions::default()
         };
         Ok(Self::Rtl {
@@ -325,6 +344,9 @@ impl Machine {
                 core.cycles() - core.asleep(),
                 core.asleep()
             );
+            for hart in 0..core.harts() {
+                eprintln!("  core {hart}: {} steps", core.retired_by(hart));
+            }
         }
     }
 
@@ -551,6 +573,7 @@ fn main() -> ExitCode {
             cmdline: &args.cmdline,
             dram_size: args.dram_size,
             isa: args.isa,
+            harts: args.harts,
         })
     };
 

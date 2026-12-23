@@ -51,6 +51,7 @@ pub struct HartOutputs {
     pub dmem_resp_valid: bool,
     pub dmem_resp_err: bool,
     pub dmem_resp_sc_fail: bool,
+    pub dmem_resp_walk: bool,
     pub sleeping: bool,
     pub retire_valid: bool,
     pub retire_priv: u8,
@@ -186,10 +187,11 @@ pub struct Model {
 }
 
 impl Model {
-    /// `build.rs` builds models of one hart and of three.
+    /// `build.rs` builds models of one, two and three harts.
     pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
         let functions = match harts {
             1 => functions!(dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches),
+            2 => functions!(dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches),
             3 => functions!(dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches),
             _ => panic!("no model of {harts} harts"),
         };

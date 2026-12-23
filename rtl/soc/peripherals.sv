@@ -15,7 +15,8 @@
 module peripherals #(
     parameter string BOOT_ROM = "",
     // Of the core's clock, for each tick of mtime.
-    parameter int CLOCKS_PER_TICK = 4
+    parameter int CLOCKS_PER_TICK = 4,
+    parameter int HARTS = 1
 ) (
     input logic clk,
     input logic rst,
@@ -30,11 +31,11 @@ module peripherals #(
     output logic [63:0] resp_rdata,
     output logic        resp_err,
 
-    output logic        irq_msi,
-    output logic        irq_mti,
-    output logic        irq_mei,
-    output logic        irq_sei,
-    output logic [63:0] mtime,
+    output logic [HARTS-1:0] irq_msi,
+    output logic [HARTS-1:0] irq_mti,
+    output logic [HARTS-1:0] irq_mei,
+    output logic [HARTS-1:0] irq_sei,
+    output logic [63:0]      mtime,
 
     output logic uart_txd,
     input  logic uart_rxd
@@ -97,7 +98,9 @@ module peripherals #(
   assign tick = tick_q == TICK_BITS'(CLOCKS_PER_TICK - 1);
   always_ff @(posedge clk) tick_q <= rst || tick ? '0 : tick_q + 1'b1;
 
-  clint clint (
+  clint #(
+      .HARTS(HARTS)
+  ) clint (
       .clk,
       .rst,
       .tick,
@@ -121,7 +124,8 @@ module peripherals #(
   end
 
   plic #(
-      .SOURCES(16)
+      .SOURCES(16),
+      .HARTS(HARTS)
   ) plic (
       .clk,
       .rst,

@@ -15,9 +15,9 @@ use elf_discovery::{ARCH_RV64IMAC_TESTS_DIR, RISCV_TESTS_DIR};
 use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
 };
-use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
+use riscvalhalla::platform::{self, CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
 use riscvalhalla::rtl::{RtlCore, RtlOptions, add_boot_rom, run_elf};
-use riscvalhalla::{Clint, Elf, Hart, Plic, Uart16550};
+use riscvalhalla::{Access, Clint, Elf, Hart, Plic, Uart16550};
 
 const MAX_STEPS: u64 = 500_000;
 
@@ -209,25 +209,28 @@ fn store_that_faults_on_its_second_page_writes_nothing() {
 }
 
 /// Runs one random program and returns how often it trapped, by cause.
-fn run_random(seed: u64, no_caches: bool, steps: u64) -> BTreeMap<(bool, u64), u64> {
+fn run_random(seed: u64, no_caches: bool, harts: usize, steps: u64) -> BTreeMap<(bool, u64), u64> {
     let mut system = Hart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system
         .bus
-        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::with_harts(harts)));
     system
         .bus
-        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
+        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::with_harts(harts)));
     system
         .bus
         .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
     // A store that faults on its second page has already written the first in
     // Spike, and changes nothing here. The ISA allows either.
-    for (addr, bytes) in random_program(&mut Rng::new(seed), !with_spike()) {
+    for (addr, bytes) in random_program(&mut Rng::new(seed), !with_spike(), harts as u64) {
         system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
     }
     system.pc = DRAM_BASE;
-    let options = options(no_caches, (seed % 2 == 1).then_some(seed));
+    let options = RtlOptions {
+        harts,
+        ..options(no_caches, (seed % 2 == 1).then_some(seed))
+    };
     let mut core = RtlCore::new(system, &options).unwrap_or_else(|message| panic!("{message}"));
     let mut traps = BTreeMap::new();
     while core.retired < steps {
@@ -243,7 +246,9 @@ fn run_random(seed: u64, no_caches: bool, steps: u64) -> BTreeMap<(bool, u64), u
                 }
             }
             Err(message) => {
-                panic!("FAIL random program {seed} (no caches: {no_caches})\n{message}")
+                panic!(
+                    "FAIL random program {seed} (no caches: {no_caches}, harts: {harts})\n{message}"
+                )
             }
         }
     }
@@ -253,6 +258,32 @@ fn run_random(seed: u64, no_caches: bool, steps: u64) -> BTreeMap<(bool, u64), u
 /// RTL_SEEDS=first..last runs other programs than the usual ones.
 #[test]
 fn random_programs() {
+    for_random_programs(|seed, traps| {
+        for no_caches in [false, true] {
+            for (cause, count) in run_random(seed, no_caches, 1, 100_000) {
+                *traps.entry(cause).or_insert(0) += count;
+            }
+        }
+    });
+}
+
+/// The harts overwrite each other's code, data and page tables.
+#[test]
+fn random_programs_on_several_harts() {
+    if with_spike() {
+        return;
+    }
+    for_random_programs(|seed, traps| {
+        let harts = if seed % 4 == 3 { 3 } else { 2 };
+        for (cause, count) in run_random(seed, false, harts, 200_000) {
+            *traps.entry(cause).or_insert(0) += count;
+        }
+    });
+}
+
+type Traps = BTreeMap<(bool, u64), u64>;
+
+fn for_random_programs(run: impl Fn(u64, &mut Traps) + Sync) {
     let seeds = std::env::var("RTL_SEEDS").unwrap_or("0..40".to_string());
     let (first, last) = seeds.split_once("..").expect("RTL_SEEDS=first..last");
     let last: u64 = last.parse().unwrap();
@@ -264,11 +295,7 @@ fn random_programs() {
             if seed >= last {
                 return traps;
             }
-            for no_caches in [false, true] {
-                for (cause, count) in run_random(seed, no_caches, 100_000) {
-                    *traps.entry(cause).or_insert(0) += count;
-                }
-            }
+            run(seed, &mut traps);
         }
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -283,4 +310,53 @@ fn random_programs() {
         }
     });
     println!("traps taken (interrupt, cause): {traps:?}");
+}
+
+/// `tests/soc/smp.c` on two harts, with memory of different speeds.
+#[test]
+fn two_harts() {
+    if with_spike() {
+        return;
+    }
+    const PROGRAM: &[u8] = include_bytes!("support/smp.bin");
+    /// Where start.S leaves 1 more than the number of failures.
+    const RESULT: u64 = DRAM_BASE + 8;
+    let run = |seed: u64| {
+        let mut system = Hart::new();
+        let bus = &mut system.bus;
+        bus.init_dram(DRAM_BASE, DRAM_SIZE);
+        let clint = Box::new(Clint::with_harts(2));
+        bus.attach(platform::CLINT_BASE, CLINT_SIZE, clint);
+        let plic = Box::new(Plic::with_harts(2));
+        bus.attach(platform::PLIC_BASE, PLIC_SIZE, plic);
+        let uart = Box::new(Uart16550::new());
+        bus.attach_with_irq(platform::UART_BASE, UART_SIZE, UART_IRQ, uart);
+        bus.load_bytes_into_dram(DRAM_BASE, PROGRAM).unwrap();
+        system.pc = DRAM_BASE;
+        let options = RtlOptions {
+            harts: 2,
+            latency: 7 * seed,
+            ..options(false, (seed != 0).then_some(seed))
+        };
+        let mut core = RtlCore::new(system, &options).unwrap();
+        loop {
+            let commit = core
+                .step()
+                .unwrap_or_else(|message| panic!("{seed}: {message}"));
+            let commit = commit.unwrap_or_else(|| panic!("{seed}: both harts sleep"));
+            if commit.stores.iter().any(|store| store.vaddr == RESULT) {
+                break;
+            }
+            assert!(core.retired < 10_000_000, "{seed}: this does not end");
+        }
+        let bus = &mut core.machine.system.bus;
+        let failures = bus.read(RESULT, 8, Access::Load).unwrap() - 1;
+        let output = bus.uart().map_or(String::new(), |uart| uart.tx_string());
+        assert_eq!(failures, 0, "{seed}: {output}");
+    };
+    std::thread::scope(|scope| {
+        for seed in 0..4 {
+            scope.spawn(move || run(seed));
+        }
+    });
 }

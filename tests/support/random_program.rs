@@ -10,6 +10,10 @@
 //! spaces, or none. When it traps, a handler moves it on and now and then
 //! changes what it runs under. Delegated traps go to an S-mode handler that asks
 //! the M-mode one to do the same.
+//!
+//! Several harts can run one program. They share everything but what the handler keeps
+//! in `SCRATCH`, so they overwrite each other's data, code and page tables, with no more
+//! fences than one hart would need.
 
 use std::collections::HashMap;
 
@@ -36,8 +40,16 @@ const DATA_POINTER: u64 = DATA + PAGE;
 const S_HANDLER: u64 = DATA + 2 * PAGE;
 /// Where the S-mode handler returns; it fills the space before that with ecalls.
 const S_RETURN: u64 = S_HANDLER + 0x800;
-/// The random state and saved registers of the M-mode handler, then its tables.
+/// The random state and saved registers of the M-mode handler, for each hart, then its
+/// tables.
 const SCRATCH: u64 = DATA + 3 * PAGE;
+const SCRATCH_BITS: u32 = 7;
+/// After the registers, the addresses of the hart's own msip, mtimecmp and first PLIC
+/// enables, and of the msip that it sets, which is another hart's if there is one.
+const MSIP: i32 = 0x40;
+const MTIMECMP: i32 = 0x48;
+const ENABLES: i32 = 0x50;
+const MSIP_TO_SET: i32 = 0x58;
 const TABLES: u64 = DATA + 4 * PAGE;
 /// Off a superpage boundary, so that no pointer to one makes a valid superpage.
 const PAGE_TABLES: u64 = DRAM_BASE + 0x20_1000;
@@ -307,8 +319,8 @@ fn trap_handler() -> Asm {
     a.label("s_interrupt");
     a.li(3, 0x222);
     a.push(csr(CSRRC, 0x344, 3, 0));
-    a.li(3, PLIC_BASE + 0x2080);
-    a.push(s_type(0, 0, 3, 2));
+    a.ld(3, ENABLES, T0);
+    a.push(s_type(0x80, 0, 3, 2));
     a.jump(0, "s_return");
 
     a.label("direct");
@@ -349,17 +361,17 @@ fn trap_handler() -> Asm {
     a.label("interrupt");
     a.li(1, 0x222);
     a.push(csr(CSRRC, 0x344, 1, 0));
-    a.li(1, PLIC_BASE + 0x2000);
+    a.ld(1, ENABLES, T0);
     a.push(s_type(0, 0, 1, 2));
     a.push(s_type(0x80, 0, 1, 2));
-    a.li(1, CLINT_BASE);
+    a.ld(1, MSIP, T0);
     a.push(s_type(0, 0, 1, 2));
     a.li(1, CLINT_BASE + 0xbff8);
     a.ld(2, 0, 1);
     a.field(3, RANDOM, 40, 9);
     a.op(ADD, 2, 2, 3);
     a.op_imm(ADD, 2, 2, 50);
-    a.li(1, CLINT_BASE + 0x4000);
+    a.ld(1, MTIMECMP, T0);
     a.sd(2, 0, 1);
     a.jump(0, "out");
 
@@ -434,14 +446,14 @@ fn trap_handler() -> Asm {
     a.li(1, 0x222);
     a.op(AND, 1, 1, RANDOM);
     a.push(csr(CSRRS, 0x344, 1, 0));
-    a.li(4, PLIC_BASE + 0x2000);
+    a.ld(4, ENABLES, T0);
     a.li(3, 1 << UART_IRQ);
     a.op(AND, 1, RANDOM, 3);
     a.push(s_type(0, 1, 4, 2));
     a.op_imm(SRL, 1, RANDOM, 32);
     a.op(AND, 1, 1, 3);
     a.push(s_type(0x80, 1, 4, 2));
-    a.li(4, CLINT_BASE);
+    a.ld(4, MSIP_TO_SET, T0);
     a.field(1, RANDOM, 40, 1);
     a.push(s_type(0, 1, 4, 2));
     a.ret(LINK);
@@ -926,10 +938,22 @@ impl Generator<'_> {
 
 /// The program as (address, bytes) pieces. It starts at `DRAM_BASE` and never
 /// ends. `cross_pages` allows deliberate accesses to both data pages at once.
-pub fn random_program(rng: &mut Rng, cross_pages: bool) -> Vec<(u64, Vec<u8>)> {
+pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64, Vec<u8>)> {
     let (page_tables, spaces, slots) = address_spaces(rng);
     let tables = handler_tables(rng, &spaces, &slots);
-    let mut scratch = vec![rng.next() | 1];
+    let seed = rng.next();
+    let mut scratch = Vec::new();
+    for hart in 0..harts {
+        scratch.push(seed.rotate_left(17 * hart as u32) | 1);
+        scratch.resize(scratch.len() + 7, 0);
+        scratch.extend([
+            CLINT_BASE + 4 * hart,
+            CLINT_BASE + 0x4000 + 8 * hart,
+            PLIC_BASE + 0x2000 + 0x100 * hart,
+            CLINT_BASE + 4 * ((hart + 1) % harts),
+        ]);
+        scratch.resize((hart as usize + 1) << (SCRATCH_BITS - 3), 0);
+    }
 
     let mut start = Asm::default();
     // Interrupts vectored or not.
@@ -937,7 +961,10 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool) -> Vec<(u64, Vec<u8>)> {
     start.push(csr(CSRRW, 0x305, T0, 0));
     start.li(T0, S_HANDLER + rng.below(2));
     start.push(csr(CSRRW, 0x105, T0, 0));
+    start.csrr(T1, 0xf14);
+    start.op_imm(SLL, T1, T1, 3);
     start.li(T0, CLINT_BASE + 0x4000);
+    start.op(ADD, T0, T0, T1);
     start.op_imm(ADD, T1, 0, 500);
     start.sd(T1, 0, T0);
     // The UART's transmit interrupt, and its priority.
@@ -956,6 +983,10 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool) -> Vec<(u64, Vec<u8>)> {
     }
     start.li(DATA_PTR, DATA_POINTER);
     start.li(T0, SCRATCH);
+    start.csrr(T1, 0xf14);
+    start.op_imm(SLL, T1, T1, SCRATCH_BITS as i32);
+    start.op(ADD, T0, T0, T1);
+    start.op_imm(ADD, T1, 0, -1);
     start.push(MRET);
 
     let mut s_handler = Asm::default();
@@ -976,7 +1007,6 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool) -> Vec<(u64, Vec<u8>)> {
     assert!(handler.len() as u64 <= CODE - HANDLER);
     assert!(code.len() as u64 <= CODE_PAGES * PAGE);
     let data: Vec<u64> = (0..2 * PAGE / 8).map(|_| rng.operand()).collect();
-    scratch.resize(8, 0);
     let bytes = |words: Vec<u64>| words.iter().flat_map(|w| w.to_le_bytes()).collect();
     vec![
         (DRAM_BASE, start.finish()),

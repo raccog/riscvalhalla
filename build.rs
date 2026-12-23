@@ -374,8 +374,8 @@ fn build_spike_shim(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
-/// The sizes of machine to build: one core, and enough to test coherence with.
-const RTL_HARTS: [u32; 2] = [1, 3];
+/// The sizes of machine to build: one core, two, and enough to test coherence with.
+const RTL_HARTS: [u32; 3] = [1, 2, 3];
 
 /// Verilates `rtl/`, compiles `rtl/tb/dut.cpp`, and links both, for the `rtl`
 /// feature.

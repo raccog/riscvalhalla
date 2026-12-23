@@ -91,7 +91,9 @@ pub struct CommitTrap {
 
 #[derive(Debug, Clone, Default)]
 pub struct Commit {
-    /// Commits before this one.
+    /// Which hart of the machine it was.
+    pub hart: usize,
+    /// Commits of this hart before this one.
     pub order: u64,
     pub pc: u64,
     pub next_pc: u64,
@@ -165,7 +167,7 @@ impl Commit {
 /// logs nothing for a trap; here it gets a line of its own.
 impl fmt::Display for Commit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "core   0: ")?;
+        write!(f, "core{:>4}: ", self.hart)?;
         if let Some(trap) = self.trap {
             let kind = if trap.interrupt {
                 "interrupt"

@@ -1,13 +1,14 @@
 // The PLIC, laid out as SiFive's and src/plic.rs are: a priority per source from
 // 0x0, pending bits at 0x1000, enable bits per context from 0x2000 (0x80 apart),
 // and a threshold and claim register per context from 0x200000 (0x1000 apart).
-// Priorities have 3 bits. Context 0 is M mode and context 1 is S mode. Offsets that
-// name nothing read zero and ignore writes.
+// Priorities have 3 bits. Hart h has context 2h for M mode and 2h+1 for S mode. Offsets
+// that name nothing read zero and ignore writes.
 //
 // Sources are level-triggered. A request stays pending if its line falls, and a
 // claimed source makes no other until its handler completes it.
 module plic #(
-    parameter int SOURCES = 16  // up to 32; source 0 does not exist
+    parameter int SOURCES = 16,  // up to 32; source 0 does not exist
+    parameter int HARTS   = 1
 ) (
     input logic clk,
     input logic rst,
@@ -23,28 +24,31 @@ module plic #(
     output logic [63:0] rdata,
     output logic        err,
 
-    output logic irq_mei,
-    output logic irq_sei
+    output logic [HARTS-1:0] irq_mei,
+    output logic [HARTS-1:0] irq_sei
 );
   localparam int ID_BITS = $clog2(SOURCES);
   typedef logic [ID_BITS-1:0] id_t;
+  localparam int CONTEXTS = 2 * HARTS;
+  localparam int CONTEXT_BITS = $clog2(CONTEXTS);
 
   logic [2:0]         priority_q [SOURCES];
-  logic [SOURCES-1:0] enable_q   [2];
-  logic [2:0]         threshold_q[2];
+  logic [SOURCES-1:0] enable_q   [CONTEXTS];
+  logic [2:0]         threshold_q[CONTEXTS];
   logic [SOURCES-1:0] pending_q, claimed_q;
 
   // The source each context would claim, or 0.
-  id_t best[2], best_q[2];
+  id_t best[CONTEXTS], best_q[CONTEXTS];
 
   // --------------------------------------------------------------- decode
 
   logic [21:0] offset;
   logic [31:0] value;
-  logic        ok, write, context_id;
+  logic        ok, write;
   logic        at_priority, at_pending, at_enable, at_threshold, at_claim;
   logic        claim, complete;
   id_t         source, claim_id;
+  logic [CONTEXT_BITS-1:0] context_id;
 
   assign ok     = be inside {8'h0f, 8'hf0} || (we && be == 8'h00);
   assign offset = {addr, be[4], 2'b00};
@@ -54,10 +58,17 @@ module plic #(
 
   assign at_priority  = offset < 22'(4 * SOURCES);
   assign at_pending   = offset == 22'h1000;
-  assign at_enable    = offset == 22'h2000 || offset == 22'h2080;
-  assign at_threshold = offset == 22'h200000 || offset == 22'h201000;
-  assign at_claim     = offset == 22'h200004 || offset == 22'h201004;
-  assign context_id   = at_enable ? offset[7] : offset[12];
+  always_comb begin
+    at_enable    = 1'b0;
+    at_threshold = 1'b0;
+    at_claim     = 1'b0;
+    for (int c = 0; c < CONTEXTS; c++) begin
+      if (offset == 22'h2000 + 22'(c * 'h80)) at_enable = 1'b1;
+      if (offset == 22'h200000 + 22'(c * 'h1000)) at_threshold = 1'b1;
+      if (offset == 22'h200004 + 22'(c * 'h1000)) at_claim = 1'b1;
+    end
+  end
+  assign context_id = at_enable ? offset[7+:CONTEXT_BITS] : offset[12+:CONTEXT_BITS];
 
   assign claim_id = best_q[context_id];
   assign claim    = req && !we && ok && at_claim;
@@ -84,7 +95,7 @@ module plic #(
       pending_q <= '0;
       claimed_q <= '0;
       for (int i = 0; i < SOURCES; i++) priority_q[i] <= '0;
-      for (int i = 0; i < 2; i++) begin
+      for (int i = 0; i < CONTEXTS; i++) begin
         enable_q[i]    <= '0;
         threshold_q[i] <= '0;
       end
@@ -103,7 +114,7 @@ module plic #(
 
   // The highest priority above the threshold, and of those the lowest source.
   always_comb
-    for (int c = 0; c < 2; c++) begin
+    for (int c = 0; c < CONTEXTS; c++) begin
       logic [2:0] level;
       best[c] = '0;
       level   = threshold_q[c];
@@ -117,8 +128,12 @@ module plic #(
   // The choice is a cycle behind, and after a claim it would still name the source
   // just claimed. So it is dropped for that cycle, and the handler cannot return
   // into the same interrupt. No other access can come before it is right again.
-  always_ff @(posedge clk) for (int c = 0; c < 2; c++) best_q[c] <= rst || claim ? '0 : best[c];
+  always_ff @(posedge clk)
+    for (int c = 0; c < CONTEXTS; c++) best_q[c] <= rst || claim ? '0 : best[c];
 
-  assign irq_mei = best_q[0] != '0;
-  assign irq_sei = best_q[1] != '0;
+  always_comb
+    for (int h = 0; h < HARTS; h++) begin
+      irq_mei[h] = best_q[2*h] != '0;
+      irq_sei[h] = best_q[2*h+1] != '0;
+    end
 endmodule

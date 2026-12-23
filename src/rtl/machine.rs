@@ -10,7 +10,10 @@ use std::path::Path;
 
 use super::memory::LineMemory;
 use super::model::{HartInputs, HartOutputs, Mode, Model};
+use crate::bus::DeviceLog;
+use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::*;
+use crate::platform::MAX_HARTS;
 use crate::{Access, Hart};
 
 /// Clock cycles per device tick. The simulator ticks once a step. This is between
@@ -55,7 +58,32 @@ pub struct DataResponse {
     pub data: u64,
     pub error: bool,
     pub sc_fail: bool,
+    /// It was the page-table walker that asked.
+    pub walk: bool,
 }
+
+/// An access that a hart has made for an instruction not yet retired.
+#[derive(Clone, Copy, Debug)]
+pub struct Made {
+    pub request: DataRequest,
+    pub response: DataResponse,
+    /// Another hart has written to the doubleword since. Only an instruction that
+    /// crosses a doubleword can see this, as others retire with their last access.
+    pub overwritten: bool,
+}
+
+impl Made {
+    /// Whether it changed anything.
+    pub fn is_store(&self) -> bool {
+        self.request.write
+            && self.request.bytes != 0
+            && !self.response.error
+            && !self.response.sc_fail
+    }
+}
+
+/// What a hart's page-table walker has read since its last SFENCE.VMA, by address.
+pub type Walked = HashMap<u64, Vec<u64>>;
 
 struct Fetch {
     addr: u64,
@@ -88,6 +116,10 @@ struct HartState {
     fetched: VecDeque<Fetched>,
     history: CodeHistory,
     asleep: u64,
+    /// For the instruction that is not yet retired, or has been in this cycle.
+    made: Vec<Made>,
+    device_accesses: Vec<DeviceAccess>,
+    walked: Walked,
 }
 
 pub struct MachineOptions<'a> {
@@ -110,6 +142,11 @@ pub struct Machine {
     check_code: bool,
     pub memory: Option<LineMemory>,
     io_request: Option<(DataRequest, bool)>,
+    /// What the last access outside the caches did to a device, until it is known
+    /// whose it was.
+    io_log: Vec<DeviceAccess>,
+    /// The stores made in the last cycle, and by whom.
+    stores: Vec<(usize, DataRequest)>,
     harts: Vec<HartState>,
     mtime: u64,
     pub cycles: u64,
@@ -172,7 +209,8 @@ fn byte_mask(bytes: u8) -> u64 {
 
 impl Machine {
     /// Uses the RAM and devices of `system`, and starts the cores at its `pc`.
-    pub fn new(system: Hart, options: &MachineOptions) -> Result<Self, String> {
+    pub fn new(mut system: Hart, options: &MachineOptions) -> Result<Self, String> {
+        assert!(options.harts <= MAX_HARTS);
         let cached = options.mode != Mode::Bare;
         if cached && system.bus.virtio().is_some() {
             return Err(
@@ -181,6 +219,7 @@ impl Machine {
                     .into(),
             );
         }
+        system.bus.device_log = Some(Box::new(DeviceLog::default()));
         Ok(Self {
             model: Model::new(options.harts, options.mode, options.vcd, system.pc),
             mode: options.mode,
@@ -189,6 +228,8 @@ impl Machine {
             check_code: options.check_code && cached,
             memory: cached.then(|| LineMemory::new(&system.bus, options.latency)),
             io_request: None,
+            io_log: Vec::new(),
+            stores: Vec::new(),
             harts: (0..options.harts).map(|_| HartState::default()).collect(),
             mtime: 0,
             cycles: 0,
@@ -218,6 +259,34 @@ impl Machine {
     /// What the hart has fetched lately and may still run.
     pub fn fetched(&self, hart: usize) -> &VecDeque<Fetched> {
         &self.harts[hart].fetched
+    }
+
+    /// The accesses of the instruction that a hart retired in the last cycle, oldest
+    /// first.
+    pub fn made(&self, hart: usize) -> &[Made] {
+        &self.harts[hart].made
+    }
+
+    /// What it exchanged with devices.
+    pub fn take_device_accesses(&mut self, hart: usize) -> Vec<DeviceAccess> {
+        std::mem::take(&mut self.harts[hart].device_accesses)
+    }
+
+    /// What devices have written to RAM since this was last asked.
+    pub fn take_dma(&mut self) -> Vec<DmaWrite> {
+        let log = self.system.bus.device_log.as_mut();
+        log.map_or(Vec::new(), |log| std::mem::take(&mut log.dma))
+    }
+
+    /// The stores made in the last cycle, and by whom.
+    pub fn stores(&self) -> &[(usize, DataRequest)] {
+        &self.stores
+    }
+
+    /// What a hart may still take the page tables to say. Kept only where another
+    /// hart can change them, and with `check_code`.
+    pub fn walked(&mut self, hart: usize) -> &mut Walked {
+        &mut self.harts[hart].walked
     }
 
     /// Whether a bus makes the core wait this cycle: xorshift, one in two.
@@ -288,6 +357,7 @@ impl Machine {
         if dmem_answers {
             let request = self.harts[hart].data_request.unwrap();
             let data = self.access(&request);
+            self.log_device_accesses();
             let inputs = &mut self.model.harts_in[hart];
             inputs.dmem_resp_err = data.is_none();
             inputs.dmem_resp_rdata = data.unwrap_or(0);
@@ -316,15 +386,30 @@ impl Machine {
                 fetch(&self.system, request.addr)
             } else {
                 self.io_accesses += 1;
-                access(&mut self.system, &request)
+                let data = access(&mut self.system, &request);
+                self.log_device_accesses();
+                data
             };
             self.model.inputs.io_resp_err = data.is_none();
             self.model.inputs.io_resp_rdata = data.unwrap_or(0);
         }
     }
 
+    fn log_device_accesses(&mut self) {
+        if let Some(log) = &mut self.system.bus.device_log {
+            self.io_log.append(&mut log.io);
+        }
+    }
+
     pub fn cycle(&mut self) -> Result<(), String> {
         self.cycles += 1;
+        self.stores.clear();
+        for (state, out) in self.harts.iter_mut().zip(&self.model.harts_out) {
+            if out.retire_valid {
+                state.made.clear();
+                state.device_accesses.clear();
+            }
+        }
         if self.mode == Mode::Bare {
             for hart in 0..self.harts.len() {
                 self.drive_bare(hart);
@@ -339,12 +424,16 @@ impl Machine {
         }
         let state = self.system.bus.poll_irqs();
         self.mtime = state.mtime.unwrap_or(self.mtime);
-        // The devices know of one hart.
-        let inputs = &mut self.model.harts_in[0];
-        inputs.irq_msi = state.mip & MIP_MSIP != 0;
-        inputs.irq_mti = state.mip & MIP_MTIP != 0;
-        inputs.irq_mei = state.mip & MIP_MEIP != 0;
-        inputs.irq_sei = state.mip & MIP_SEIP != 0;
+        for (hart, inputs) in self.model.harts_in.iter_mut().enumerate() {
+            let lines = match hart {
+                0 => state.mip,
+                _ => self.system.bus.hart_lines(hart),
+            };
+            inputs.irq_msi = lines & MIP_MSIP != 0;
+            inputs.irq_mti = lines & MIP_MTIP != 0;
+            inputs.irq_mei = lines & MIP_MEIP != 0;
+            inputs.irq_sei = lines & MIP_SEIP != 0;
+        }
         self.model.inputs.mtime = self.mtime;
         self.model.cycle();
 
@@ -399,8 +488,12 @@ impl Machine {
             data: bus.dmem_resp_rdata,
             error: bus.dmem_resp_err,
             sc_fail: bus.dmem_resp_sc_fail,
+            walk: bus.dmem_resp_walk,
         };
         state.answered = Some((request, response));
+        if self.mode != Mode::Driven {
+            self.note(hart, request, response);
+        }
         if self.mode == Mode::Bare || !is_cacheable(request.addr) {
             return Ok(());
         }
@@ -422,6 +515,39 @@ impl Machine {
             ));
         }
         Ok(())
+    }
+
+    /// Keeps what a lockstep check of the hart, and of the others, will need.
+    fn note(&mut self, hart: usize, request: DataRequest, response: DataResponse) {
+        let several = self.harts.len() > 1;
+        let state = &mut self.harts[hart];
+        if self.mode == Mode::Bare || !is_cacheable(request.addr) {
+            // One such access is made at a time, so what is in the log is this one's.
+            state.device_accesses.append(&mut self.io_log);
+        }
+        if response.walk {
+            if several && self.check_code && !response.error {
+                let values = state.walked.entry(request.addr).or_default();
+                if !values.contains(&response.data) {
+                    values.push(response.data);
+                }
+            }
+            return;
+        }
+        let made = Made {
+            request,
+            response,
+            overwritten: false,
+        };
+        state.made.push(made);
+        if made.is_store() && !self.system.bus.is_mmio(request.addr) {
+            self.stores.push((hart, request));
+            for (other, state) in self.harts.iter_mut().enumerate() {
+                for earlier in state.made.iter_mut().filter(|_| other != hart) {
+                    earlier.overwritten |= earlier.request.addr == request.addr;
+                }
+            }
+        }
     }
 
     fn watch_fetches(&mut self, hart: usize) -> Result<(), String> {

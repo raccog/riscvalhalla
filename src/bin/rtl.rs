@@ -8,12 +8,14 @@ use riscvalhalla::rtl::{RtlOptions, run_elf};
 const USAGE: &str = "\
 Usage: rtl [OPTIONS] <elf>
 
-Runs an ISA test on the SystemVerilog core, in lockstep with the simulator.
+Runs an ISA test on the SystemVerilog core, in lockstep with the simulator. With
+several cores the first to write tohost ends it.
 
 Options:
   --commits        Print each step in the format of Spike's --log-commits
   --stall <seed>   Make memory answer after a random number of cycles
   --latency <N>    Make memory answer after N cycles
+  --harts <N>      Run it on up to 3 cores
   --no-caches      Run the core without its caches
   --vcd <file>     Write a waveform
   --spike          Check against Spike instead (needs --features spike)
@@ -42,6 +44,7 @@ fn parse_args() -> Result<Args, String> {
             "--unchecked" => options.unchecked = true,
             "--spike" => options.spike = true,
             "--stall" => options.stall_seed = Some(number(value()?)?),
+            "--harts" => options.harts = number(value()?)? as usize,
             "--latency" => options.latency = number(value()?)?,
             "--no-caches" => options.no_caches = true,
             "--vcd" => options.vcd = Some(value()?.into()),

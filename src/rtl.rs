@@ -10,20 +10,19 @@ mod machine;
 mod memory;
 mod model;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use crate::bus::DeviceLog;
 use crate::commit::{Commit, CommitTrap, Store};
 use crate::csr::*;
 use crate::elf::PT_LOAD;
 use crate::isa::IsaSubset;
-use crate::lockstep::{ArchState, Checker, HartReference, Reference};
+use crate::lockstep::{ArchState, Checker, HartReference, Outcome, Reference, Translation};
 use crate::platform::{DRAM_BASE, DRAM_SIZE, TOHOST_PASS, setup_arch_platform};
 use crate::{Access, Elf, Hart};
 
 pub use machine::{
     DMEM_AMO, DMEM_LR, DMEM_PLAIN, DMEM_SC, DataRequest, DataResponse, Fetched, Machine,
-    MachineOptions, is_cacheable,
+    MachineOptions, Made, is_cacheable,
 };
 pub use model::{HartInputs, HartOutputs, Mode};
 
@@ -49,6 +48,8 @@ pub struct RtlOptions {
     pub spike: bool,
     /// Runs the core without a reference.
     pub unchecked: bool,
+    /// Cores: 1 at least, and if this is 0. More than one need their caches.
+    pub harts: usize,
 }
 
 const BOOT_ROM_BASE: u64 = 0x1000;
@@ -86,22 +87,51 @@ fn spike_reference(_: &Hart) -> Result<Box<dyn Reference>, String> {
     Err("built without Spike: add --features spike".into())
 }
 
-/// The RTL core with its memory, devices, and reference.
-pub struct RtlCore {
-    pub machine: Machine,
+/// One of the cores, and what checks it.
+struct Core {
     checker: Option<Checker>,
     csrs: BTreeMap<u16, u64>,
+    retired: u64,
+    /// The last cycle in which it retired something or slept.
+    active: u64,
+}
+
+/// The RTL cores with their memory, devices, and references.
+///
+/// Each core has a reference of its own, with its own RAM, and is checked as it
+/// retires. All but the accesses that cross a doubleword retire in the very cycle in
+/// which the caches make their last access, and the caches make those that conflict
+/// one after another. So the order of retirement is an order of memory: every store of
+/// one core is made in the others' references in the cycle it is made, and what a load
+/// or AMO then finds there is what the core must have got.
+pub struct RtlCore {
+    pub machine: Machine,
+    cores: Vec<Core>,
+    /// Of all the cores.
     pub retired: u64,
+    /// Checked, but not yet returned by `step`: cores can retire in the same cycle.
+    done: VecDeque<Commit>,
+}
+
+fn page(addr: u64) -> u64 {
+    addr & !(PAGE_SIZE - 1)
 }
 
 impl RtlCore {
-    /// Loads the core with the RAM and devices of `system`, and starts it at
+    /// Loads the cores with the RAM and devices of `system`, and starts them at
     /// that hart's `pc`. Its registers do not carry over; see `add_boot_rom`.
     pub fn new(system: Hart, options: &RtlOptions) -> Result<Self, String> {
+        let harts = options.harts.max(1);
+        if harts > 1 && options.no_caches {
+            return Err("without caches there is nothing to settle LR/SC between cores".into());
+        }
+        if harts > 1 && options.spike && !options.unchecked {
+            return Err("Spike can only be the reference for one core".into());
+        }
         let mut machine = Machine::new(
             system,
             &MachineOptions {
-                harts: 1,
+                harts,
                 mode: if options.no_caches {
                     Mode::Bare
                 } else {
@@ -113,34 +143,66 @@ impl RtlCore {
                 vcd: options.vcd.as_deref(),
             },
         )?;
-        let csrs: BTreeMap<u16, u64> = machine.model.csrs(0).into_iter().collect();
-        let system = &mut machine.system;
-        system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
-        let checker = if options.unchecked {
-            None
-        } else {
-            let reference: Box<dyn Reference> = if options.spike {
-                spike_reference(system)?
+        let mut cores = Vec::new();
+        for hart in 0..harts {
+            let csrs: BTreeMap<u16, u64> = machine.model.csrs(hart).into_iter().collect();
+            let system = &mut machine.system;
+            system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
+            system.csrs.regs[MHARTID as usize] = hart as u64;
+            let checker = if options.unchecked {
+                None
             } else {
-                Box::new(HartReference::new(system))
+                let reference: Box<dyn Reference> = if options.spike {
+                    spike_reference(system)?
+                } else {
+                    Box::new(HartReference::new(system))
+                };
+                Some(Checker::new(ArchState::of(system), csrs.clone(), reference))
             };
-            Some(Checker::new(ArchState::of(system), csrs.clone(), reference))
-        };
+            cores.push(Core {
+                checker,
+                csrs,
+                retired: 0,
+                active: 0,
+            });
+        }
         Ok(Self {
             machine,
-            checker,
-            csrs,
+            cores,
             retired: 0,
+            done: VecDeque::new(),
         })
     }
 
-    /// Clock cycles so far, and those of them spent waiting in WFI.
+    /// Clock cycles so far, and those of them that the cores spent waiting in WFI, on
+    /// average.
     pub fn cycles(&self) -> u64 {
         self.machine.cycles
     }
 
     pub fn asleep(&self) -> u64 {
-        self.machine.asleep(0)
+        let harts = self.cores.len();
+        (0..harts).map(|h| self.machine.asleep(h)).sum::<u64>() / harts as u64
+    }
+
+    pub fn harts(&self) -> usize {
+        self.cores.len()
+    }
+
+    /// How many instructions a core has retired.
+    pub fn retired_by(&self, hart: usize) -> u64 {
+        self.cores[hart].retired
+    }
+
+    /// The doublewords that a half of this instruction may have come from.
+    fn fetched_from(&self, commit: &Commit, half: u64) -> impl Iterator<Item = Fetched> + '_ {
+        let pc = commit.pc.wrapping_add(2 * half);
+        let ran = (commit.insn >> (16 * half)) as u16;
+        // Pages keep the lower 12 bits of an address.
+        let fetched = self.machine.fetched(commit.hart).iter().copied();
+        fetched.filter(move |fetched| {
+            (pc ^ fetched.addr) & 0xff8 == 0 && (fetched.data >> (8 * (pc & 6))) as u16 == ran
+        })
     }
 
     /// The doublewords that this instruction came from, where the core runs what was
@@ -150,80 +212,255 @@ impl RtlCore {
         let bus = &self.machine.system.bus;
         let halves = if commit.insn & 3 == 3 { 2 } else { 1 };
         let came_from = |half: u64| {
-            let pc = commit.pc.wrapping_add(2 * half);
+            let at = commit.pc.wrapping_add(2 * half) & 6;
             let ran = (commit.insn >> (16 * half)) as u16;
-            self.machine.fetched(0).iter().copied().find(|fetched| {
-                // Pages keep the lower 12 bits of an address.
-                let now = bus.fetch_half(fetched.addr + (pc & 6));
-                (pc ^ fetched.addr) & 0xff8 == 0
-                    && (fetched.data >> (8 * (pc & 6))) as u16 == ran
-                    && now.is_ok_and(|now| now != ran)
+            self.fetched_from(commit, half).find(|fetched| {
+                let now = bus.fetch_half(fetched.addr + at);
+                now.is_ok_and(|now| now != ran)
             })
         };
         (0..halves).filter_map(came_from).collect()
     }
 
+    /// What the core got from the page tables for this instruction, as far as it can be
+    /// seen from outside.
+    fn translations(&self, commit: &Commit) -> Vec<Translation> {
+        let mut all = Vec::new();
+        let mut add = |vaddr: u64, access: Access, outcome: Outcome| {
+            all.push(Translation {
+                vaddr,
+                access,
+                outcome,
+            });
+        };
+        let next_page = |vaddr: u64| page(vaddr).wrapping_add(PAGE_SIZE);
+
+        // An `insn` of 0 can also be an illegal instruction that was fetched.
+        let fetched = commit
+            .trap
+            .is_none_or(|trap| !trap.interrupt && !matches!(trap.cause, 1 | 12));
+        if fetched {
+            // The rest of an instruction may be on another page.
+            let crosses =
+                commit.insn & 3 == 3 && page(commit.pc.wrapping_add(2)) != page(commit.pc);
+            for half in 0..=crosses as u64 {
+                let pages = self
+                    .fetched_from(commit, half)
+                    .map(|f| page(f.addr))
+                    .collect();
+                add(
+                    commit.pc.wrapping_add(2 * half),
+                    Access::Fetch,
+                    Outcome::Page(pages),
+                );
+            }
+        }
+
+        let addr = self.machine.harts_out(commit.hart).retire_store_addr;
+        if let Some(trap) = commit.trap {
+            let (access, outcome) = match trap.cause {
+                _ if trap.interrupt => return Vec::new(),
+                1 => (Access::Fetch, Outcome::AccessFault),
+                5 => (Access::Load, Outcome::AccessFault),
+                7 => (Access::Store, Outcome::AccessFault),
+                12 => (Access::Fetch, Outcome::PageFault),
+                13 => (Access::Load, Outcome::PageFault),
+                15 => (Access::Store, Outcome::PageFault),
+                _ => return all,
+            };
+            // It got further than the first page if that is not where it stopped.
+            let start = match access {
+                Access::Fetch => commit.pc,
+                _ => addr,
+            };
+            if page(start) != page(trap.tval) {
+                add(start, access, Outcome::Mapped);
+            }
+            add(trap.tval, access, outcome);
+            return all;
+        }
+
+        let made = self.machine.made(commit.hart);
+        if let (Some(first), Some(last)) = (made.first(), made.last()) {
+            let writes = |m: &Made| m.request.write || m.request.op == DMEM_AMO;
+            let access = if made.iter().any(writes) {
+                Access::Store
+            } else {
+                Access::Load
+            };
+            let page_of = |m: &Made| Outcome::Page(vec![page(m.request.addr)]);
+            add(addr, access, page_of(first));
+            // Of two doublewords, the second begins the next page.
+            let is_atomic = first.request.op != DMEM_PLAIN;
+            if !is_atomic
+                && made.len() > 1
+                && page(addr | 7).wrapping_add(PAGE_SIZE) == (addr | 7) + 1
+            {
+                add(next_page(addr), access, page_of(last));
+            }
+        }
+        all
+    }
+
+    /// An SFENCE.VMA that a core is about to retire: from here on it must not go by PTEs
+    /// that it read before.
+    fn sfence(&mut self, commit: &Commit) {
+        let core = &mut self.cores[commit.hart];
+        let Some(checker) = &mut core.checker else {
+            return;
+        };
+        let walked = self.machine.walked(commit.hart);
+        let (rs1, rs2) = (commit.insn >> 15 & 31, commit.insn >> 20 & 31);
+        if rs1 == 0 && rs2 == 0 {
+            walked.clear();
+        } else if rs1 != 0 {
+            // Only leaves, and with an ASID only those of that address space. What this
+            // does not see fenced it goes on tolerating.
+            let satp = core.csrs[&SATP];
+            let same_space = checker.x(rs2 as usize) & 0xffff == satp >> 44 & 0xffff;
+            let vaddr = checker.x(rs1 as usize);
+            const GLOBAL: u64 = 1 << 5;
+            for (pte, value) in checker.reference().leaf_ptes(vaddr, walked) {
+                // It may have been a pointer too, which other addresses still go by.
+                if (rs2 == 0 || (same_space && value & GLOBAL == 0))
+                    && let Some(values) = walked.get_mut(&pte)
+                {
+                    values.retain(|&old| old != value);
+                }
+            }
+        }
+    }
+
     fn check(&mut self, commit: &Commit) -> Result<(), String> {
+        let hart = commit.hart;
         let stale = self.stale_code(commit);
+        let several = self.cores.len() > 1;
+        let translations = if several {
+            self.translations(commit)
+        } else {
+            Vec::new()
+        };
         // This comes after the search, since the FENCE.I may itself be old code.
         const FENCE_I: u32 = 0x100f;
         if commit.insn & 0x707f == FENCE_I && commit.trap.is_none() {
-            self.machine.fence_i(0);
+            self.machine.fence_i(hart);
         }
-        let Some(checker) = &mut self.checker else {
+        let Some(checker) = &mut self.cores[hart].checker else {
             return Ok(());
         };
-        // The reference has no fetch queue, so it gets the old code for one step.
-        // That is wrong in one rare case: an instruction that loads the very
-        // doubleword it is in.
+
+        if several {
+            let walked = self.machine.walked(hart);
+            checker.reference().translate_as_hart(&translations, walked);
+        }
+        // What the reference must find for this step only. Afterwards it gets what is in
+        // memory now.
+        let mut restore: Vec<u64> = Vec::new();
+        // The reference has no fetch queue, so it gets the old code. That is wrong in one
+        // rare case: an instruction that loads the very doubleword it is in.
         for old in &stale {
             checker.write_memory(old.addr, &old.data.to_le_bytes());
+            restore.push(old.addr);
+        }
+        // Nor does it make an access in two parts, between which others can write.
+        for made in self.machine.made(hart) {
+            if made.overwritten && !made.request.write && !made.response.error {
+                checker.write_memory(made.request.addr, &made.response.data.to_le_bytes());
+                restore.push(made.request.addr);
+            }
         }
         checker.check(commit).map_err(|d| d.to_string())?;
-        for old in &stale {
-            let now = self.machine.system.bus.read(old.addr, 8, Access::Load);
+
+        const SFENCE_VMA: u32 = 0x1200_0073;
+        if several && commit.insn & 0xfe00_7fff == SFENCE_VMA && commit.trap.is_none() {
+            self.sfence(commit);
+        }
+
+        let made: Vec<Made> = self.machine.made(hart).to_vec();
+        let bus = &mut self.machine.system.bus;
+        let checker = self.cores[hart].checker.as_mut().unwrap();
+        for made in made.iter().filter(|m| m.is_store()) {
+            let addr = made.request.addr;
+            if made.overwritten {
+                // The reference has only now made a store that others came after.
+                restore.push(addr);
+            } else if !restore.contains(&addr)
+                && let Some(reference) = checker.reference().read_memory(addr)
+            {
+                let now = bus.read(addr, 8, Access::Load).map_err(|t| t.to_string())?;
+                if now != reference {
+                    return Err(format!(
+                        "after a store to {addr:#x} it holds {now:#x}, but in the reference \
+                         {reference:#x}: {commit}"
+                    ));
+                }
+            }
+        }
+        for addr in restore {
+            let now = bus.read(addr, 8, Access::Load);
             let now = now.map_err(|t| t.to_string())?;
-            checker.write_memory(old.addr, &now.to_le_bytes());
+            checker.write_memory(addr, &now.to_le_bytes());
         }
         Ok(())
     }
 
-    /// Runs the core to its next retirement and checks it. `Ok(None)` means the
-    /// core is still asleep in WFI after a while.
-    pub fn step(&mut self) -> Result<Option<Commit>, String> {
-        self.machine.system.bus.device_log = Some(Box::new(DeviceLog::default()));
-        let start = self.cycles();
-        loop {
-            self.machine.cycle()?;
-            if self.machine.harts_out(0).retire_valid {
-                break;
-            }
-            if self.cycles() - start > HANG_CYCLES {
-                if self.machine.harts_out(0).sleeping {
-                    return Ok(None);
+    /// Makes the stores of this cycle in the references of the other cores.
+    fn share_stores(&mut self) {
+        for &(hart, store) in self.machine.stores() {
+            for (other, core) in self.cores.iter_mut().enumerate() {
+                if other != hart
+                    && let Some(checker) = &mut core.checker
+                {
+                    let reference = checker.reference();
+                    reference.write_from_other_hart(store.addr, store.bytes, store.data);
                 }
-                return Err(format!(
-                    "the core has retired nothing for {HANG_CYCLES} cycles, after {} steps",
-                    self.retired
-                ));
             }
         }
-        let commit = self.commit();
-        self.retired += 1;
-        self.check(&commit)?;
-        Ok(Some(commit))
     }
 
-    fn commit(&mut self) -> Commit {
+    /// Runs the machine until a core retires something, and checks it. `Ok(None)`
+    /// means that they are all still asleep in WFI after a while.
+    pub fn step(&mut self) -> Result<Option<Commit>, String> {
+        let start = self.cycles();
+        while self.done.is_empty() {
+            self.machine.cycle()?;
+            self.share_stores();
+            let now = self.cycles();
+            let mut all_asleep = true;
+            for hart in 0..self.cores.len() {
+                let out = self.machine.harts_out(hart);
+                let core = &mut self.cores[hart];
+                all_asleep &= out.sleeping;
+                if out.sleeping || out.retire_valid {
+                    core.active = now;
+                }
+                if now - core.active > HANG_CYCLES {
+                    return Err(format!(
+                        "core {hart} has retired nothing for {HANG_CYCLES} cycles, after {} steps",
+                        core.retired
+                    ));
+                }
+                if out.retire_valid {
+                    let commit = self.commit(hart);
+                    self.retired += 1;
+                    self.check(&commit)
+                        .map_err(|e| format!("hart {hart}, cycle {now}: {e}"))?;
+                    self.done.push_back(commit);
+                }
+            }
+            if self.done.is_empty() && all_asleep && now - start > HANG_CYCLES {
+                return Ok(None);
+            }
+        }
+        Ok(self.done.pop_front())
+    }
+
+    fn commit(&mut self, hart: usize) -> Commit {
         const OPCODE_SYSTEM: u32 = 0x73;
-        let log = self
-            .machine
-            .system
-            .bus
-            .device_log
-            .take()
-            .unwrap_or_default();
-        let out = self.machine.harts_out(0);
+        let io = self.machine.take_device_accesses(hart);
+        let dma = self.machine.take_dma();
+        let core = &mut self.cores[hart];
+        let out = self.machine.harts_out(hart);
         let line = |bit: u32, mip: u64| {
             if out.retire_irq_lines >> bit & 1 != 0 {
                 mip
@@ -232,7 +469,8 @@ impl RtlCore {
             }
         };
         let mut commit = Commit {
-            order: self.retired,
+            hart,
+            order: core.retired,
             pc: out.retire_pc,
             next_pc: out.retire_next_pc,
             insn: out.retire_insn,
@@ -245,8 +483,8 @@ impl RtlCore {
             }),
             irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP) | line(3, MIP_SEIP),
             time: out.retire_mtime,
-            io: log.io,
-            dma: log.dma,
+            io,
+            dma,
             ..Commit::default()
         };
         if out.retire_rd_we && out.retire_rd != 0 {
@@ -262,19 +500,20 @@ impl RtlCore {
 
         if commit.trap.is_some()
             || commit.insn & 0x7f == OPCODE_SYSTEM
-            || self.retired.is_multiple_of(CSR_SCAN_INTERVAL)
+            || core.retired.is_multiple_of(CSR_SCAN_INTERVAL)
         {
-            for (addr, value) in self.machine.model.csrs(0) {
-                if self.csrs.insert(addr, value) != Some(value) {
+            for (addr, value) in self.machine.model.csrs(hart) {
+                if core.csrs.insert(addr, value) != Some(value) {
                     commit.csr_writes.push((addr, value));
                 }
             }
-        } else if commit.trap.is_none() && self.csrs[&MCOUNTINHIBIT] & 4 == 0 {
+        } else if commit.trap.is_none() && core.csrs[&MCOUNTINHIBIT] & 4 == 0 {
             // The checker looks at minstret on every step.
-            let minstret = self.csrs.get_mut(&MINSTRET).unwrap();
+            let minstret = core.csrs.get_mut(&MINSTRET).unwrap();
             *minstret = minstret.wrapping_add(1);
             commit.csr_writes.push((MINSTRET, *minstret));
         }
+        core.retired += 1;
         commit
     }
 }

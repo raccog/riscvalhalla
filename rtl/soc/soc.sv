@@ -1,18 +1,19 @@
-// The core with its caches, boot ROM and devices, and a port to DRAM. The DRAM is at
-// 0x8000_0000 and has a clock of its own; peripherals.sv has everything else. The
-// core starts in the boot ROM.
+// One core or more with their caches, boot ROM and devices, and a port to DRAM. The DRAM
+// is at 0x8000_0000 and has a clock of its own; peripherals.sv has everything else. The
+// cores all start in the boot ROM.
 module soc
   import riscv_pkg::*;
 #(
     parameter string BOOT_ROM        = "",
     parameter int    CLOCKS_PER_TICK = 4,
-    parameter int    DRAM_BITS       = 27  // of its size in bytes: 128 MiB
+    parameter int    DRAM_BITS       = 27,  // of its size in bytes: 128 MiB
+    parameter int    HARTS           = 1
 ) (
     input  logic clk,
     input  logic rst,
     output logic uart_txd,
     input  logic uart_rxd,
-    output logic retire,   // the core has finished an instruction
+    output logic retire,   // a core has finished an instruction
 
     // LiteDRAM's native port, 64 bits wide; see dram_bridge.sv. Reset has to be on in
     // both clocks at once.
@@ -28,67 +29,73 @@ module soc
     input  logic                 dram_rdata_valid,
     input  logic [63:0]          dram_rdata
 );
-  logic        fence_i;
-  logic        imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
-  logic [63:0] imem_req_addr, imem_resp_rdata;
-  logic        dmem_req_valid, dmem_req_ready, dmem_req_we, dmem_resp_valid, dmem_resp_err;
-  logic        dmem_resp_sc_fail;
-  dmem_op_t    dmem_req_op;
-  logic [63:0] dmem_req_addr, dmem_req_wdata, dmem_resp_rdata;
-  logic [7:0]  dmem_req_be;
-  logic        irq_msi, irq_mti, irq_mei, irq_sei;
-  logic [63:0] mtime;
+  logic     [HARTS-1:0]       fence_i, retire_valid;
+  logic     [HARTS-1:0]       imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
+  logic     [HARTS-1:0][63:0] imem_req_addr, imem_resp_rdata;
+  logic     [HARTS-1:0]       dmem_req_valid, dmem_req_ready, dmem_req_we;
+  logic     [HARTS-1:0]       dmem_resp_valid, dmem_resp_err, dmem_resp_sc_fail;
+  dmem_op_t [HARTS-1:0]       dmem_req_op;
+  logic     [HARTS-1:0][63:0] dmem_req_addr, dmem_req_wdata, dmem_resp_rdata;
+  logic     [HARTS-1:0][7:0]  dmem_req_be;
+  logic     [HARTS-1:0]       irq_msi, irq_mti, irq_mei, irq_sei;
+  logic     [63:0]            mtime;
 
-  core core (
-      .clk,
-      .rst,
-      .reset_pc(64'h1000),
-      .fence_i,
-      .imem_req_valid,
-      .imem_req_ready,
-      .imem_req_addr,
-      .imem_resp_valid,
-      .imem_resp_rdata,
-      .imem_resp_err,
-      .dmem_req_valid,
-      .dmem_req_ready,
-      .dmem_req_we,
-      .dmem_req_op,
-      .dmem_req_addr,
-      .dmem_req_be,
-      .dmem_req_wdata,
-      .dmem_resp_valid,
-      .dmem_resp_rdata,
-      .dmem_resp_err,
-      .dmem_resp_sc_fail,
-      .irq_msi,
-      .irq_mti,
-      .irq_mei,
-      .irq_sei,
-      .mtime,
-      .retire_valid(retire),
-      /* verilator lint_off PINCONNECTEMPTY */
-      .retire_pc(),
-      .retire_next_pc(),
-      .retire_insn(),
-      .retire_priv(),
-      .retire_next_priv(),
-      .retire_trap(),
-      .retire_trap_irq(),
-      .retire_trap_cause(),
-      .retire_trap_tval(),
-      .retire_rd_we(),
-      .retire_rd(),
-      .retire_rd_data(),
-      .retire_store(),
-      .retire_store_addr(),
-      .retire_store_len(),
-      .retire_store_data(),
-      .retire_irq_lines(),
-      .retire_mtime(),
-      .sleeping()
-      /* verilator lint_on PINCONNECTEMPTY */
-  );
+  assign retire = |retire_valid;
+
+  for (genvar h = 0; h < HARTS; h++) begin : g_hart
+    core #(
+        .HART_ID(64'(h))
+    ) core (
+        .clk,
+        .rst,
+        .reset_pc(64'h1000),
+        .fence_i(fence_i[h]),
+        .imem_req_valid(imem_req_valid[h]),
+        .imem_req_ready(imem_req_ready[h]),
+        .imem_req_addr(imem_req_addr[h]),
+        .imem_resp_valid(imem_resp_valid[h]),
+        .imem_resp_rdata(imem_resp_rdata[h]),
+        .imem_resp_err(imem_resp_err[h]),
+        .dmem_req_valid(dmem_req_valid[h]),
+        .dmem_req_ready(dmem_req_ready[h]),
+        .dmem_req_we(dmem_req_we[h]),
+        .dmem_req_op(dmem_req_op[h]),
+        .dmem_req_addr(dmem_req_addr[h]),
+        .dmem_req_be(dmem_req_be[h]),
+        .dmem_req_wdata(dmem_req_wdata[h]),
+        .dmem_resp_valid(dmem_resp_valid[h]),
+        .dmem_resp_rdata(dmem_resp_rdata[h]),
+        .dmem_resp_err(dmem_resp_err[h]),
+        .dmem_resp_sc_fail(dmem_resp_sc_fail[h]),
+        .irq_msi(irq_msi[h]),
+        .irq_mti(irq_mti[h]),
+        .irq_mei(irq_mei[h]),
+        .irq_sei(irq_sei[h]),
+        .mtime,
+        .retire_valid(retire_valid[h]),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .retire_pc(),
+        .retire_next_pc(),
+        .retire_insn(),
+        .retire_priv(),
+        .retire_next_priv(),
+        .retire_trap(),
+        .retire_trap_irq(),
+        .retire_trap_cause(),
+        .retire_trap_tval(),
+        .retire_rd_we(),
+        .retire_rd(),
+        .retire_rd_data(),
+        .retire_store(),
+        .retire_store_addr(),
+        .retire_store_len(),
+        .retire_store_data(),
+        .retire_irq_lines(),
+        .retire_mtime(),
+        .sleeping()
+        /* verilator lint_on PINCONNECTEMPTY */
+    );
+  end
 
   // -------------------------------------------------------------- caches
 
@@ -100,7 +107,7 @@ module soc
   logic [7:0]  io_req_be;
 
   memory_system #(
-      .HARTS(1)
+      .HARTS(HARTS)
   ) memory_system (
       .clk,
       .rst,
@@ -179,7 +186,8 @@ module soc
 
   peripherals #(
       .BOOT_ROM(BOOT_ROM),
-      .CLOCKS_PER_TICK(CLOCKS_PER_TICK)
+      .CLOCKS_PER_TICK(CLOCKS_PER_TICK),
+      .HARTS(HARTS)
   ) peripherals (
       .clk,
       .rst,

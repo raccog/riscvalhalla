@@ -55,6 +55,7 @@ module tb_top
     output logic [63:0] dmem_resp_rdata[HARTS],
     output logic        dmem_resp_err[HARTS],
     output logic        dmem_resp_sc_fail[HARTS],
+    output logic        dmem_resp_walk[HARTS],     // for the page-table walker
     output logic        fence_i[HARTS],
 
     input logic        irq_msi[HARTS],
@@ -246,6 +247,7 @@ module tb_top
     assign dmem_resp_rdata[h]   = bare ? tb_dmem_resp_rdata[h] : cd_resp_rdata[h];
     assign dmem_resp_err[h]     = bare ? tb_dmem_resp_err[h] : cd_resp_err[h];
     assign dmem_resp_sc_fail[h] = !bare && cd_resp_sc_fail[h];
+    assign dmem_resp_walk[h]    = core.dmem_for_ptw_q;
 
     logic [11:0] addr;
     logic [63:0] value;

@@ -10,7 +10,7 @@
 //! out for itself.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
@@ -20,7 +20,9 @@ use crate::commit::{
     is_free_running, reported_csrs, reported_value,
 };
 use crate::csr::*;
+use crate::hart::Pinned;
 use crate::regs::{NUM_REGS, VLEN_BYTES};
+use crate::trap::{Exception, Trap};
 use crate::{Access, Hart};
 
 /// How many steps to show before a divergence.
@@ -86,6 +88,25 @@ impl ArchState {
     }
 }
 
+/// What a hart got from the page tables for an address.
+#[derive(Debug)]
+pub enum Outcome {
+    /// One of these pages.
+    Page(Vec<u64>),
+    /// Some page, whether or not anything is there.
+    Mapped,
+    PageFault,
+    /// From reading a PTE or from the access itself.
+    AccessFault,
+}
+
+#[derive(Debug)]
+pub struct Translation {
+    pub vaddr: u64,
+    pub access: Access,
+    pub outcome: Outcome,
+}
+
 /// The model a hart is checked against.
 pub trait Reference {
     /// Runs one step with the inputs in `commit`: `irq`, `time`, and `io`. A
@@ -106,6 +127,28 @@ pub trait Reference {
 
     /// Writes RAM behind the hart's back, as a device or a test harness does.
     fn write_memory(&mut self, paddr: u64, data: &[u8]);
+
+    /// A doubleword of RAM.
+    fn read_memory(&mut self, _paddr: u64) -> Option<u64> {
+        None
+    }
+
+    /// Another hart has written `data`, at the bytes set in `bytes`, to a doubleword of
+    /// RAM. An SC to that line must then fail.
+    fn write_from_other_hart(&mut self, _paddr: u64, _bytes: u8, _data: u64) {
+        unimplemented!("this reference is for one hart");
+    }
+
+    /// Makes the reference translate addresses in the next step as the hart did. A hart
+    /// may go by a PTE that has since changed until it executes an SFENCE.VMA, so where
+    /// the page tables as they are now do not do, PTEs may have any of the values in
+    /// `walked`. If nothing does, the next step will differ.
+    fn translate_as_hart(&mut self, _made: &[Translation], _walked: &HashMap<u64, Vec<u64>>) {}
+
+    /// The PTE that maps an address, by each walk that `translate_as_hart` could make.
+    fn leaf_ptes(&mut self, _vaddr: u64, _walked: &HashMap<u64, Vec<u64>>) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
 
     /// Bits of a CSR in which the two may differ without either being wrong.
     /// The reference then takes the hart's value.
@@ -204,6 +247,16 @@ impl Checker {
     /// Tells the reference about a write to RAM made outside the hart.
     pub fn write_memory(&mut self, paddr: u64, data: &[u8]) {
         self.reference.write_memory(paddr, data);
+    }
+
+    /// The model itself, for what a machine of several harts has to tell it.
+    pub fn reference(&mut self) -> &mut dyn Reference {
+        self.reference.as_mut()
+    }
+
+    /// A register of the hart, after the commits so far.
+    pub fn x(&self, reg: usize) -> u64 {
+        self.hart.x[reg]
     }
 
     pub fn check(&mut self, commit: &Commit) -> Result<(), Box<Divergence>> {
@@ -689,6 +742,69 @@ impl HartReference {
     }
 }
 
+impl HartReference {
+    /// The page or fault that the page tables give, if that is what the hart got.
+    fn gives(&mut self, made: &Translation) -> Option<Result<u64, Trap>> {
+        const ACCESS_FAULTS: [Exception; 3] = [
+            Exception::InstrAccess,
+            Exception::LoadAccess,
+            Exception::StoreAccess,
+        ];
+        const PAGE_FAULTS: [Exception; 3] = [
+            Exception::InstrPage,
+            Exception::LoadPage,
+            Exception::StorePage,
+        ];
+        let one_of =
+            |trap: &Trap, faults: [Exception; 3]| faults.iter().any(|&f| trap.code == f as u64);
+        let result = self.hart.translate(made.vaddr, made.access);
+        let exists = result.is_ok_and(|paddr| self.hart.bus.contains(paddr, 1));
+        let result = result.map(|paddr| paddr & !(PAGE_SIZE - 1));
+        let agrees = match (&made.outcome, &result) {
+            (Outcome::Page(pages), Ok(page)) => pages.contains(page),
+            (Outcome::Mapped, Ok(_)) => true,
+            (Outcome::AccessFault, Ok(_)) => !exists,
+            (Outcome::AccessFault, Err(trap)) => one_of(trap, ACCESS_FAULTS),
+            (Outcome::PageFault, Err(trap)) => one_of(trap, PAGE_FAULTS),
+            _ => false,
+        };
+        agrees.then_some(result)
+    }
+
+    /// The walks for an address, each a list of PTEs and their values, that a hart could
+    /// make if every PTE has either its present value or one in `walked`. The first is
+    /// the one that memory gives now.
+    fn paths(&mut self, vaddr: u64, walked: &HashMap<u64, Vec<u64>>) -> Vec<Vec<(u64, u64)>> {
+        const PPN: u64 = (1 << 44) - 1;
+        let satp = self.hart.csrs.regs[SATP as usize];
+        let mut done = Vec::new();
+        let mut open = vec![(Vec::new(), (satp & PPN) << 12)];
+        for level in (0..3).rev() {
+            for (path, table) in std::mem::take(&mut open) {
+                let pte = table + (vaddr >> (12 + 9 * level) & 0x1ff) * 8;
+                let Some(now) = self.read_memory(pte) else {
+                    done.push(path);
+                    continue;
+                };
+                let old = walked.get(&pte).into_iter().flatten().copied();
+                let mut values = vec![now];
+                values.extend(old.filter(|&value| value != now));
+                for value in values {
+                    let mut path: Vec<(u64, u64)> = path.clone();
+                    path.push((pte, value));
+                    // Valid, and neither readable, writable nor executable.
+                    if value & 0xf == 1 && level > 0 {
+                        open.push((path, (value >> 10 & PPN) << 12));
+                    } else {
+                        done.push(path);
+                    }
+                }
+            }
+        }
+        done
+    }
+}
+
 /// An SC that failed without trapping. It may do so for reasons only the hart
 /// knows, so the reference's must fail too.
 pub(crate) fn is_failed_sc(commit: &Commit) -> bool {
@@ -719,6 +835,7 @@ impl Reference for HartReference {
         }
 
         let own = self.recorder.step_without_waiting(&mut self.hart);
+        self.hart.pinned.clear();
         self.csr_writes.clear();
         self.csr_writes.extend(own.csr_writes.iter().map(|w| w.0));
         self.stores.clone_from(&own.stores);
@@ -771,6 +888,64 @@ impl Reference for HartReference {
                 .bus
                 .write(paddr + i as u64, 1, byte as u64, Access::Store);
         }
+    }
+
+    fn read_memory(&mut self, paddr: u64) -> Option<u64> {
+        if !self.hart.bus.is_ram_range(paddr, 8) {
+            return None;
+        }
+        self.hart.bus.read(paddr, 8, Access::Load).ok()
+    }
+
+    fn write_from_other_hart(&mut self, paddr: u64, bytes: u8, data: u64) {
+        const LINE: u64 = 64;
+        for i in (0..8).filter(|i| bytes >> i & 1 != 0) {
+            self.write_memory(paddr + i, &[(data >> (8 * i)) as u8]);
+        }
+        if self.hart.reserve_addr & !(LINE - 1) == paddr & !(LINE - 1) {
+            self.hart.reserve_valid = false;
+        }
+    }
+
+    fn translate_as_hart(&mut self, made: &[Translation], walked: &HashMap<u64, Vec<u64>>) {
+        // Twice, since the walk for one can replace the TLB entry that another used.
+        if (0..2).all(|_| made.iter().all(|made| self.gives(made).is_some())) {
+            return;
+        }
+        // The TLB may be what is out of date.
+        self.hart.tlb.flush_all();
+        let mut pinned = Vec::new();
+        for translation in made {
+            for path in self.paths(translation.vaddr, walked) {
+                let mut old = Vec::new();
+                for (pte, value) in path {
+                    old.extend(self.read_memory(pte).map(|now| (pte, now)));
+                    self.write_memory(pte, &value.to_le_bytes());
+                }
+                let result = self.gives(translation);
+                for (pte, value) in old.into_iter().rev() {
+                    self.write_memory(pte, &value.to_le_bytes());
+                }
+                self.hart.tlb.flush_all();
+                if let Some(result) = result {
+                    pinned.push(Pinned {
+                        vaddr: translation.vaddr,
+                        access: translation.access,
+                        result,
+                    });
+                    break;
+                }
+            }
+        }
+        self.hart.pinned = pinned;
+    }
+
+    fn leaf_ptes(&mut self, vaddr: u64, walked: &HashMap<u64, Vec<u64>>) -> Vec<(u64, u64)> {
+        let paths = self.paths(vaddr, walked);
+        paths
+            .iter()
+            .filter_map(|path| path.last().copied())
+            .collect()
     }
 
     fn tolerated(&self, addr: u16, _hart: u64, _reference: u64) -> u64 {

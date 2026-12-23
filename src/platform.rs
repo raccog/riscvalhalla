@@ -5,6 +5,10 @@ use crate::{Clint, Elf, Hart, Plic, Syscon, Uart16550, VirtioBlk};
 
 pub const TOHOST_PASS: u64 = 1;
 
+/// The most harts that the CLINT and PLIC models can serve. The simulator itself has
+/// one; the others are RTL cores.
+pub const MAX_HARTS: usize = 4;
+
 pub const DRAM_BASE: u64 = 0x8000_0000;
 // rv64ssvnapot places its 64 KiB test region 2 MiB above DRAM_BASE.
 pub const DRAM_SIZE: u64 = 0x0040_0000;
@@ -122,18 +126,21 @@ pub struct LinuxLoadConfig<'a> {
     pub dram_size: u64,
     /// Narrows the hart to part of the ISA.
     pub isa: Option<IsaSubset>,
+    /// Harts that the devices serve and the generated DTB describes. The `Hart` that
+    /// comes back is the first of them.
+    pub harts: usize,
 }
 
 /// Configure a hart for booting OpenSBI and Linux on a QEMU-virt-compatible
 /// memory map: SiFive test syscon, CLINT, PLIC, 16550 UART (IRQ 10), and
-/// optional VirtIO-blk MMIO v2 (IRQ 1).
-pub fn setup_linux_platform(hart: &mut Hart, disk: Option<Vec<u8>>) {
+/// optional VirtIO-blk MMIO v2 (IRQ 1). The CLINT and PLIC serve `harts` harts.
+pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>) {
     hart.bus
         .attach(SYSCON_BASE, SYSCON_SIZE, Box::new(Syscon::new()));
     hart.bus
-        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::with_harts(harts)));
     hart.bus
-        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
+        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::with_harts(harts)));
     hart.bus.attach_with_irq(
         UART_BASE,
         UART_SIZE,
@@ -285,6 +292,7 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
                 initrd: initrd_range,
                 has_virtio_blk,
                 isa: cfg.isa,
+                harts: cfg.harts,
             });
             &generated_dtb
         }
@@ -296,7 +304,7 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
         .load_bytes_into_dram(dtb_addr, dtb_bytes)
         .map_err(|e| format!("failed to load DTB: {e}"))?;
 
-    setup_linux_platform(&mut hart, cfg.disk);
+    setup_linux_platform(&mut hart, cfg.harts, cfg.disk);
     hart.tlb.flush_all();
     hart.vs_tlb.flush_all();
     hart.g_tlb.flush_all();

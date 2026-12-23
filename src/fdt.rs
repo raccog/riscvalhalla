@@ -19,9 +19,13 @@ const HEADER_SIZE: usize = 40;
 // Empty memory reservation block: one 16-byte {address=0, size=0} terminator.
 const RSVMAP_SIZE: usize = 16;
 
-const PHANDLE_CPU0_INTC: u32 = 1;
 const PHANDLE_PLIC: u32 = 2;
 const PHANDLE_SYSCON: u32 = 3;
+
+/// The phandle of a hart's interrupt controller.
+fn cpu_intc_phandle(hart: usize) -> u32 {
+    if hart == 0 { 1 } else { 3 + hart as u32 }
+}
 
 /// Minimal Devicetree Blob (FDT v17) serializer.
 #[derive(Debug, Default)]
@@ -164,6 +168,7 @@ pub struct LinuxDtbConfig {
     pub has_virtio_blk: bool,
     /// The part of the ISA the hart is narrowed to, if any.
     pub isa: Option<IsaSubset>,
+    pub harts: usize,
 }
 
 const ISA_STRING: &str = "rv64imafdcbvh_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_zvbb_zvkb_zvfhmin_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
@@ -257,33 +262,35 @@ pub fn build_linux_dtb(cfg: &LinuxDtbConfig) -> Vec<u8> {
     fdt.prop_u32("#size-cells", 0);
     fdt.prop_u32("timebase-frequency", cfg.timebase_freq);
 
-    fdt.begin_node("cpu@0");
-    fdt.prop_str("device_type", "cpu");
-    fdt.prop_u32("reg", 0);
-    fdt.prop_str("status", "okay");
-    fdt.prop_str("compatible", "riscv");
-    fdt.prop_str("riscv,isa-base", "rv64i");
-    if let Some(isa) = cfg.isa {
-        let (string, names) = narrowed_isa(isa);
-        fdt.prop_str("riscv,isa", &string);
-        fdt.prop_str_list("riscv,isa-extensions", &names);
-    } else {
-        fdt.prop_str("riscv,isa", ISA_STRING);
-        fdt.prop_str_list("riscv,isa-extensions", ISA_EXTENSIONS);
-        fdt.prop_u32("riscv,cbom-block-size", 64);
-        fdt.prop_u32("riscv,cboz-block-size", 64);
-        fdt.prop_u32("riscv,cbop-block-size", 64);
+    for hart in 0..cfg.harts {
+        fdt.begin_node(&format!("cpu@{hart:x}"));
+        fdt.prop_str("device_type", "cpu");
+        fdt.prop_u32("reg", hart as u32);
+        fdt.prop_str("status", "okay");
+        fdt.prop_str("compatible", "riscv");
+        fdt.prop_str("riscv,isa-base", "rv64i");
+        if let Some(isa) = cfg.isa {
+            let (string, names) = narrowed_isa(isa);
+            fdt.prop_str("riscv,isa", &string);
+            fdt.prop_str_list("riscv,isa-extensions", &names);
+        } else {
+            fdt.prop_str("riscv,isa", ISA_STRING);
+            fdt.prop_str_list("riscv,isa-extensions", ISA_EXTENSIONS);
+            fdt.prop_u32("riscv,cbom-block-size", 64);
+            fdt.prop_u32("riscv,cboz-block-size", 64);
+            fdt.prop_u32("riscv,cbop-block-size", 64);
+        }
+        fdt.prop_str("mmu-type", "riscv,sv39");
+
+        fdt.begin_node("interrupt-controller");
+        fdt.prop_u32("#interrupt-cells", 1);
+        fdt.prop_empty("interrupt-controller");
+        fdt.prop_str("compatible", "riscv,cpu-intc");
+        fdt.prop_u32("phandle", cpu_intc_phandle(hart));
+        fdt.end_node();
+
+        fdt.end_node(); // cpu
     }
-    fdt.prop_str("mmu-type", "riscv,sv39");
-
-    fdt.begin_node("interrupt-controller");
-    fdt.prop_u32("#interrupt-cells", 1);
-    fdt.prop_empty("interrupt-controller");
-    fdt.prop_str("compatible", "riscv,cpu-intc");
-    fdt.prop_u32("phandle", PHANDLE_CPU0_INTC);
-    fdt.end_node();
-
-    fdt.end_node(); // cpu@0
     fdt.end_node(); // cpus
 
     // /soc
@@ -316,25 +323,27 @@ pub fn build_linux_dtb(cfg: &LinuxDtbConfig) -> Vec<u8> {
     fdt.prop_u32("value", crate::syscon::FINISHER_RESET);
     fdt.end_node();
 
-    // SiFive CLINT (M-mode software IRQ 3 and M-mode timer IRQ 7 on hart 0).
+    // Two interrupts of each hart, in order of hart.
+    let hart_irqs = |first: u32, second: u32| -> Vec<u32> {
+        (0..cfg.harts)
+            .map(cpu_intc_phandle)
+            .flat_map(|intc| [intc, first, intc, second])
+            .collect()
+    };
+
+    // SiFive CLINT (M-mode software IRQ 3 and M-mode timer IRQ 7).
     fdt.begin_node(&format!("clint@{CLINT_BASE:x}"));
     fdt.prop_str_list("compatible", &["sifive,clint0", "riscv,clint0"]);
     fdt.prop_reg64("reg", CLINT_BASE, CLINT_SIZE);
-    fdt.prop_u32_array(
-        "interrupts-extended",
-        &[PHANDLE_CPU0_INTC, 3, PHANDLE_CPU0_INTC, 7],
-    );
+    fdt.prop_u32_array("interrupts-extended", &hart_irqs(3, 7));
     fdt.end_node();
 
-    // SiFive PLIC (context 0 = M-external IRQ 11, context 1 = S-external IRQ 9).
+    // SiFive PLIC (contexts in this order: M-external IRQ 11, then S-external IRQ 9).
     fdt.begin_node(&format!("plic@{PLIC_BASE:x}"));
     fdt.prop_u32("phandle", PHANDLE_PLIC);
     fdt.prop_u32("riscv,ndev", 63);
     fdt.prop_reg64("reg", PLIC_BASE, PLIC_SIZE);
-    fdt.prop_u32_array(
-        "interrupts-extended",
-        &[PHANDLE_CPU0_INTC, 11, PHANDLE_CPU0_INTC, 9],
-    );
+    fdt.prop_u32_array("interrupts-extended", &hart_irqs(11, 9));
     fdt.prop_empty("interrupt-controller");
     fdt.prop_str_list("compatible", &["sifive,plic-1.0.0", "riscv,plic0"]);
     fdt.prop_u32("#interrupt-cells", 1);
@@ -382,6 +391,7 @@ mod tests {
             cmdline: "console=ttyS0 earlycon=sbi".to_string(),
             initrd: Some((0x8f00_0000, 0x8f10_0000)),
             isa: None,
+            harts: 1,
             has_virtio_blk: true,
         });
 
@@ -434,6 +444,7 @@ mod tests {
             cmdline: String::new(),
             initrd: None,
             isa,
+            harts: 1,
             has_virtio_blk: false,
         });
         let text = String::from_utf8_lossy(&dtb);
@@ -453,6 +464,7 @@ mod tests {
             cmdline: "console=ttyS0".to_string(),
             initrd: None,
             isa: None,
+            harts: 1,
             has_virtio_blk: false,
         });
         let text = String::from_utf8_lossy(&dtb);

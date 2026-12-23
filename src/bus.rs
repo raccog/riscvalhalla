@@ -5,7 +5,7 @@ use crate::clint::Clint;
 use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::{MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP};
 use crate::elf::{ET_EXEC, Elf, PT_LOAD};
-use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, PLIC_NUM_SOURCES, Plic};
+use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, PLIC_HART_CONTEXTS, PLIC_NUM_SOURCES, Plic};
 use crate::trap::{Exception, Trap};
 use crate::uart::Uart16550;
 use crate::virtio::VirtioBlk;
@@ -923,7 +923,7 @@ impl Bus {
             // `poll_irqs` on its cached fast path.
             if !self.irq_dirty {
                 self.cached_irq_state.mtime = Some(clint.mtime());
-                if clint.mtip() {
+                if clint.mtip(0) {
                     self.cached_irq_state.mip |= MIP_MTIP;
                 } else {
                     self.cached_irq_state.mip &= !MIP_MTIP;
@@ -954,7 +954,8 @@ impl Bus {
     }
 
     /// Propagate external device interrupt lines into the PLIC and sample the
-    /// hardware-driven `mip` bits (`MSIP`, `MTIP`, `SEIP`, `MEIP`) and `mtime`.
+    /// hardware-driven `mip` bits (`MSIP`, `MTIP`, `SEIP`, `MEIP`) of hart 0, and
+    /// `mtime`. `hart_lines` has the others' bits.
     #[inline]
     pub fn poll_irqs(&mut self) -> BusIrqState {
         if !self.irq_dirty {
@@ -965,8 +966,6 @@ impl Bus {
 
     #[inline(never)]
     fn poll_irqs_slow(&mut self) -> BusIrqState {
-        let mut mip = 0u64;
-
         if let Some(ref mut plic_slot) = self.plic {
             let plic = &mut plic_slot.device;
             if let Some(ref uart_slot) = self.uart
@@ -994,35 +993,42 @@ impl Bus {
                     }
                 }
             }
-            if plic.has_pending() {
-                if plic.context_irq(PLIC_CONTEXT_M) {
-                    mip |= MIP_MEIP;
-                }
-                if plic.context_irq(PLIC_CONTEXT_S) {
-                    mip |= MIP_SEIP;
-                }
-            }
         }
 
-        let mtime = if let Some(ref clint_slot) = self.clint {
-            let clint = &clint_slot.device;
-            if clint.msip() {
-                mip |= MIP_MSIP;
-            }
-            if clint.mtip() {
-                mip |= MIP_MTIP;
-            }
-            Some(clint.mtime())
-        } else {
-            None
+        let state = BusIrqState {
+            mip: self.hart_lines(0),
+            mtime: self.clint.as_ref().map(|slot| slot.device.mtime()),
         };
-
-        let state = BusIrqState { mip, mtime };
         self.cached_irq_state = state;
         // Custom/extra devices could change `irq_pending()` via interior
         // mutability, so keep polling whenever any are attached.
         self.irq_dirty = !self.extra_irq_devices.is_empty();
         state
+    }
+
+    /// The `mip` bits that the CLINT and PLIC drive for a hart, as of the last
+    /// `poll_irqs`.
+    pub fn hart_lines(&self, hart: usize) -> u64 {
+        let mut mip = 0;
+        if let Some(plic) = self.plic()
+            && plic.has_pending()
+        {
+            if plic.context_irq(PLIC_HART_CONTEXTS * hart + PLIC_CONTEXT_M) {
+                mip |= MIP_MEIP;
+            }
+            if plic.context_irq(PLIC_HART_CONTEXTS * hart + PLIC_CONTEXT_S) {
+                mip |= MIP_SEIP;
+            }
+        }
+        if let Some(clint) = self.clint() {
+            if clint.msip(hart) {
+                mip |= MIP_MSIP;
+            }
+            if clint.mtip(hart) {
+                mip |= MIP_MTIP;
+            }
+        }
+        mip
     }
 
     pub fn device<T: Device + 'static>(&self, base: u64) -> Option<&T> {

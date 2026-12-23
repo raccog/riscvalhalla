@@ -50,6 +50,20 @@ enum MemMode {
 /// in `sail.json`).
 pub const CACHE_BLOCK_SIZE: u64 = 64;
 
+/// The page that an address is on, or the fault that it gives.
+#[derive(Clone, Copy, Debug)]
+pub struct Pinned {
+    pub vaddr: u64,
+    pub access: Access,
+    pub result: Result<u64, Trap>,
+}
+
+impl Pinned {
+    fn is_for(&self, vaddr: u64, access: Access) -> bool {
+        (self.vaddr ^ vaddr) & !(PAGE_SIZE - 1) == 0 && self.access == access
+    }
+}
+
 pub struct Hart {
     pub bus: Bus,
     pub pc: u64,
@@ -58,6 +72,9 @@ pub struct Hart {
     pub vregs: VectorRegisters,
     pub csrs: Csrs,
     pub tlb: Tlb,
+    /// Translations to use instead of a page-table walk, for a lockstep reference whose
+    /// hart goes by PTEs that are no longer in memory. Not looked at on a TLB hit.
+    pub pinned: Vec<Pinned>,
     pub vs_tlb: VsTlb,
     pub g_tlb: GTlb,
     pub halted: bool,
@@ -97,6 +114,7 @@ impl Hart {
             csrs: Csrs::new(),
             tlb: Tlb::new(),
             vs_tlb: VsTlb::new(),
+            pinned: Vec::new(),
             g_tlb: GTlb::new(),
             halted: false,
             reserve_valid: false,
@@ -662,6 +680,12 @@ impl Hart {
             .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
         {
             return Ok((vaddr, paddr, privilege, false));
+        }
+        if let Some(pinned) = self.pinned.iter().find(|p| p.is_for(vaddr, access)) {
+            return pinned
+                .result
+                .map(|page| (vaddr, page | vaddr & (PAGE_SIZE - 1), privilege, false))
+                .map_err(|trap| Trap { val: vaddr, ..trap });
         }
 
         let mut root = satp_ppn << PAGE_SHIFT;
