@@ -261,8 +261,9 @@ $(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
 
-soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/smp.elf
-	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_DIR)/smp.elf $(SOC_PROGRAMS) $(SOC_TESTS)
+soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_DIR)/smp.elf
+	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_DIR)/smp.elf $(SOC_PROGRAMS) \
+		$(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
 
 # The program for two cores as tests/rtl.rs has it, so that `cargo test` needs no
 # RISC-V compiler. Rebuild it after a change to the source.
