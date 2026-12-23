@@ -132,8 +132,10 @@ pub const PTE_PBMT_PMA: u64 = 0b00;
 pub const PTE_PBMT_NC: u64 = 0b01;
 pub const PTE_PBMT_IO: u64 = 0b10;
 pub const PTE_PBMT_RESERVED: u64 = 0b11;
-// Bit 63 (Svnapot, unimplemented) and bits 60:54 are always reserved.
-pub const PTE_RESERVED_MASK: u64 = 0x9fc0_0000_0000_0000;
+pub const PTE_N: u64 = 1 << 63;
+pub const PTE_RESERVED_MASK: u64 = 0x1fc0_0000_0000_0000; // bits 60:54
+pub const NAPOT_64K_PPN_MASK: u64 = 0b1111;
+pub const NAPOT_64K_PPN_ENCODING: u64 = 0b1000;
 pub const PTE_PPN_SHIFT: u64 = 10;
 pub const PTE_PPN_MASK: u64 = 0xfffffffffff;
 

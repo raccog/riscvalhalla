@@ -3,7 +3,8 @@ use crate::{Clint, Elf, Hart, Plic, Uart16550, VirtioBlk};
 pub const TOHOST_PASS: u64 = 1;
 
 pub const DRAM_BASE: u64 = 0x8000_0000;
-pub const DRAM_SIZE: u64 = 0x0020_0000;
+// rv64ssvnapot places its 64 KiB test region 2 MiB above DRAM_BASE.
+pub const DRAM_SIZE: u64 = 0x0040_0000;
 pub const XV6_DRAM_SIZE: u64 = 128 * 1024 * 1024;
 
 pub const CLINT_BASE: u64 = 0x0200_0000;

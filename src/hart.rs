@@ -192,8 +192,8 @@ impl Hart {
 
             // Neither R nor X means this PTE points to the next level
             if !readable && (pte & PTE_X) == 0 {
-                // D/A/U and PBMT (bits 62:61) are reserved on non-leaf PTEs even when PBMTE=1.
-                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK)) != 0 {
+                // N and PBMT are reserved on non-leaves even with both extensions enabled.
+                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) != 0 {
                     return Err(self.page_fault(vaddr, access));
                 }
                 root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
@@ -208,7 +208,16 @@ impl Hart {
                 return Err(self.page_fault(vaddr, access));
             }
 
-            let ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+            let mut ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+            if pte & PTE_N != 0 {
+                // Svnapot 1.0 defines only 64 KiB regions at level 0.
+                if i != 0 || ppn & NAPOT_64K_PPN_MASK != NAPOT_64K_PPN_ENCODING {
+                    return Err(self.page_fault(vaddr, access));
+                }
+                // Cache just this 4 KiB translation. A/D writes must preserve
+                // the NAPOT encoding in the original PTE.
+                ppn = (ppn & !NAPOT_64K_PPN_MASK) | (vpn & NAPOT_64K_PPN_MASK);
+            }
             let low = (1 << (PAGE_VPN_BITS * i)) - 1;
             if (ppn & low) != 0 {
                 return Err(self.page_fault(vaddr, access));
@@ -5006,6 +5015,102 @@ mod tests {
         }
     }
 
+    fn svnapot_hart() -> (Hart, u64, u64) {
+        let mut hart = Hart::new();
+        let (root, l1, l0) = (0x8000_0000, 0x8000_1000, 0x8000_2000);
+        hart.bus.add_ram(root, 3 * PAGE_SIZE);
+        for (addr, next) in [(root, l1), (l1, l0)] {
+            hart.bus
+                .write(addr, PTE_SIZE, make_sv39_pte(next, PTE_V), Access::Store)
+                .unwrap();
+        }
+        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root >> PAGE_SHIFT);
+        hart.csrs.privilege = Privilege::Supervisor;
+        (hart, l1, l0)
+    }
+
+    #[test]
+    fn svnapot_translates_each_subpage_and_preserves_encoding_on_ad_updates() {
+        let (mut hart, _, l0) = svnapot_hart();
+        let pte = make_sv39_pte(0x8123_8000, PTE_N | PTE_V | PTE_R | PTE_W | PTE_X);
+        for page in 0..16 {
+            hart.bus
+                .write(l0 + page * PTE_SIZE, PTE_SIZE, pte, Access::Store)
+                .unwrap();
+        }
+
+        assert_eq!(
+            hart.translate(0, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0))
+        );
+        hart.hw_ad_update = true;
+        for page in 0..16 {
+            let va = page * PAGE_SIZE + 0xabc;
+            let pa = 0x8123_0000 + va;
+            let addr = l0 + page * PTE_SIZE;
+            assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte));
+            assert_eq!(hart.translate(va, Access::Fetch), Ok(pa));
+            assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte | PTE_A));
+            assert_eq!(hart.translate(va, Access::Store), Ok(pa));
+            assert_eq!(
+                hart.bus.read(addr, PTE_SIZE, Access::Load),
+                Ok(pte | PTE_A | PTE_D)
+            );
+        }
+
+        let hits = hart.tlb.hits;
+        for page in 0..16 {
+            let va = page * PAGE_SIZE;
+            assert_eq!(hart.translate(va, Access::Load), Ok(0x8123_0000 + va));
+        }
+        assert_eq!(hart.tlb.hits, hits + 16);
+        hart.bus.write(l0, PTE_SIZE, 0, Access::Store).unwrap();
+        hart.tlb.flush_vaddr(0);
+        assert_eq!(
+            hart.translate(0, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0))
+        );
+    }
+
+    #[test]
+    fn svnapot_reserved_encodings_fault_before_ad_updates() {
+        let (mut hart, l1, l0) = svnapot_hart();
+        hart.hw_ad_update = true;
+        let flags = PTE_N | PTE_V | PTE_R | PTE_W | PTE_X;
+        for nibble in 0..16 {
+            if nibble == 8 {
+                continue;
+            }
+            let pte = make_sv39_pte(0x8123_0000 + nibble * PAGE_SIZE, flags);
+            hart.bus.write(l0, PTE_SIZE, pte, Access::Store).unwrap();
+            for (access, fault) in [
+                (Access::Fetch, Exception::InstrPage),
+                (Access::Load, Exception::LoadPage),
+                (Access::Store, Exception::StorePage),
+            ] {
+                assert_eq!(
+                    hart.translate(0xabc, access),
+                    Err(Trap::exception(fault, 0xabc))
+                );
+            }
+            assert_eq!(hart.bus.read(l0, PTE_SIZE, Access::Load), Ok(pte));
+        }
+
+        // A valid leaf below the pointer makes ignoring N on a non-leaf observable.
+        let leaf = make_sv39_pte(0x8123_8000, flags);
+        hart.bus.write(l0, PTE_SIZE, leaf, Access::Store).unwrap();
+        for pte in [
+            make_sv39_pte(l0, PTE_V | PTE_N),
+            make_sv39_pte(0x8000_0000, flags),
+        ] {
+            hart.bus.write(l1, PTE_SIZE, pte, Access::Store).unwrap();
+            assert_eq!(
+                hart.translate(0, Access::Load),
+                Err(Trap::exception(Exception::LoadPage, 0))
+            );
+        }
+    }
+
     #[test]
     fn sv39_svpbmt_leaf_nonleaf_and_pbmte_control() {
         let mut hart = Hart::new();
@@ -5137,7 +5242,7 @@ mod tests {
             }
         }
 
-        // 3. Bit 63 (Svnapot, unimplemented) and bits 60:54 remain reserved even when PBMTE=1,
+        // 3. Bits 60:54 remain reserved even when PBMTE=1,
         //    and an illegal PBMT fault never triggers hw_ad_update in memory.
         hart.bus
             .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
@@ -5145,7 +5250,7 @@ mod tests {
         hart.bus
             .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
             .unwrap();
-        for reserved_bit in [54u32, 60, 63] {
+        for reserved_bit in [54u32, 60] {
             hart.tlb.flush_all();
             let pte = make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
                 | (1u64 << reserved_bit);

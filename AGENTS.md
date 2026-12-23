@@ -86,8 +86,8 @@ dependencies). RTL is intended but not yet present.
   `Hart::translate` consults the software TLB (`src/tlb.rs`) before performing
   an Sv39 walk: it is the identity in M-mode and whenever `satp.MODE` is Bare,
   and on a TLB miss (or permission/D-bit mismatch) walks three levels, enforcing
-  `Svpbmt` (`menvcfg.PBMTE` + leaf `PBMT` bits 62:61) and faulting on reserved
-  PTE bits (`PTE_RESERVED_MASK`, including unimplemented Svnapot bit 63). A fault
+  `Svpbmt` (`menvcfg.PBMTE` + leaf `PBMT` bits 62:61) and `Svnapot` (leaf bit
+  63 for 64 KiB regions cached as individual 4 KiB translations). A fault
   reading a PTE keeps the cause the walk raised while reporting
   the original virtual address, not the PTE address.
 - `src/tlb.rs` — set-associative Sv39 software TLB with separate tables for
@@ -179,7 +179,7 @@ Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), Zawrs, F, D, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca +
 Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl,
 Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39,
-Svbare, Svade, Svinval, Svpbmt, Sscounterenw, and Sstc.
+Svbare, Svade, Svinval, Svnapot, Svpbmt, Sscounterenw, and Sstc.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus `MXL=64`
 (matching the arch-test config).
 
