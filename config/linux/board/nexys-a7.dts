@@ -1,0 +1,89 @@
+// The Nexys A7 with one core (rtl/fpga/nexys_a7.sv), for OpenSBI and Linux. `make
+// board-linux` runs this through cpp, with INITRD_START and INITRD_END defined, and dtc.
+//
+// It differs from the tree that src/fdt.rs makes for the simulator in its clocks, its
+// size of memory, and in having no device that turns the board off or resets it.
+
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "riscvalhalla,nexys-a7";
+	model = "riscvalhalla on Nexys A7-100T";
+
+	chosen {
+		// At the boot ROM's rate, so that the host never changes its own.
+		bootargs = "console=ttyS0,3000000 earlycon=sbi";
+		stdout-path = "/soc/serial@10000000:3000000";
+		linux,initrd-start = /bits/ 64 <INITRD_START>;
+		linux,initrd-end = /bits/ 64 <INITRD_END>;
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x08000000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <12000000>;
+
+		cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			clock-frequency = <48000000>;
+			riscv,isa-base = "rv64i";
+			riscv,isa = "rv64imac_zicntr_zicsr_zifencei";
+			riscv,isa-extensions = "i", "m", "a", "c", "zicntr", "zicsr", "zifencei";
+			mmu-type = "riscv,sv39";
+			i-cache-size = <0x4000>;
+			i-cache-sets = <64>;
+			i-cache-block-size = <64>;
+			d-cache-size = <0x4000>;
+			d-cache-sets = <64>;
+			d-cache-block-size = <64>;
+
+			intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		compatible = "simple-bus";
+		ranges;
+
+		clint@2000000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0x0 0x02000000 0x0 0x10000>;
+			interrupts-extended = <&intc 3>, <&intc 7>;
+		};
+
+		plic: interrupt-controller@c000000 {
+			compatible = "sifive,plic-1.0.0", "riscv,plic0";
+			reg = <0x0 0x0c000000 0x0 0x400000>;
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+			interrupt-controller;
+			interrupts-extended = <&intc 11>, <&intc 9>;
+			riscv,ndev = <15>;
+		};
+
+		serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x10000000 0x0 0x100>;
+			interrupt-parent = <&plic>;
+			interrupts = <10>;
+			clock-frequency = <48000000>;
+			current-speed = <3000000>;
+		};
+	};
+};

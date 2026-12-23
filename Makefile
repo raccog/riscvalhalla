@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests fpga fpga-program fpga-run fpga-tests
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests fpga fpga-program fpga-run fpga-tests board-linux
 
 all:
 	cargo build
@@ -271,6 +271,46 @@ fpga-program: $(FPGA_BIT)
 PROGRAM ?= $(SOC_DIR)/hello.elf
 fpga-run: $(PROGRAM)
 	tools/board.py --port $(PORT) run $(PROGRAM)
+
+# Boots the RV64IMAC images on the board, and stays on as its console. Reset the
+# board first, with `make fpga-program` or CPU_RESET, if Linux is running on it.
+#
+#   make board-linux BOARD_ARGS='--times --input cpi'
+#
+# To the images it adds a device tree, a shim that turns the counters on, and `cpi`,
+# which reads them.
+DTC          ?= dtc
+BOARD_SRC    := config/linux/board
+BOARD_IMAGES := target/linux/rv64imac
+BOARD_DIR    := $(BOARD_IMAGES)/board
+BOARD_INITRD := 0x87a00000
+BOARD_DTB    := 0x87e00000
+
+$(BOARD_DIR)/shim.bin: $(BOARD_SRC)/shim.S
+	@mkdir -p $(@D)
+	$(RISCV_PREFIX)gcc -march=rv64i_zicsr -mabi=lp64 -nostdlib -nostartfiles \
+		-Wl,-Ttext=0x80200000 -o $(@D)/shim.elf $<
+	$(RISCV_PREFIX)objcopy -O binary $(@D)/shim.elf $@
+
+# The kernel unpacks archives that follow one another.
+$(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz
+	@mkdir -p $(@D)/root/bin
+	$$(scripts/musl-soft-float.sh $(BOARD_IMAGES)/build/musl) -static -s -O2 -Wall -o $(@D)/root/bin/cpi $<
+	(cd $(@D)/root && echo bin/cpi | cpio -o --format=newc --quiet | gzip -9) > $(@D)/cpi.cpio.gz
+	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz > $@
+
+$(BOARD_DIR)/nexys-a7.dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
+	$(RISCV_PREFIX)cpp -nostdinc -undef -x assembler-with-cpp -P -DINITRD_START=$(BOARD_INITRD) \
+		-DINITRD_END="($(BOARD_INITRD) + $$(wc -c < $(BOARD_DIR)/initramfs.cpio.gz))" $< \
+		| $(DTC) -q -I dts -O dtb -o $@ -
+
+board-linux:
+	@$(MAKE) linux-images ISA=rv64imac
+	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7.dtb
+	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) boot \
+		$(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x80000000 \
+		$(BOARD_IMAGES)/Image@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
+		$(BOARD_DIR)/nexys-a7.dtb@$(BOARD_DTB)
 
 fpga-tests: $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf
 	tools/board.py --port $(PORT) --timeout 300 test $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf \

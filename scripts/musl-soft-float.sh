@@ -45,6 +45,9 @@ if [[ ! -f "${OUT}/.complete" ]]; then
     touch "${OUT}/.complete"
 fi
 
+# GCC 16 links with this, which has only a hard-float version. Nothing here needs it.
+[[ -f "${PREFIX}/lib/libatomic_asneeded.a" ]] || "${CROSS}ar" rc "${PREFIX}/lib/libatomic_asneeded.a"
+
 LIBGCC="$(riscv64-unknown-elf-gcc -march=rv64imac -mabi=lp64 -print-libgcc-file-name)"
 cat >"${OUT}/musl.specs" <<SPECS
 %rename cpp_options old_cpp_options
