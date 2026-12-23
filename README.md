@@ -57,6 +57,17 @@ has to be installed under `~/riscv/spike` (override with `SPIKE`):
 
     ../configure --prefix=$HOME/riscv/spike && make install   # in riscv-isa-sim/build
 
+## The SystemVerilog core
+
+`rtl/` is an RV64IMAC core with M, S and U modes and Sv39. It runs in
+[Verilator](https://www.veripool.org/verilator/), with the simulator repeating
+every instruction and stopping at the first difference:
+
+    make rtl riscv-tests/isa/rv64ui-p-add                      # one ELF
+    make rtl RTL_ARGS="--vcd add.vcd" riscv-tests/isa/rv64ui-p-add
+    make rtl-tests                                             # riscv-tests and random programs
+    make rtl-tests-spike                                       # the same, against Spike
+
 ## Measuring simulator speed
 
     make bench                 # run all benchmarks

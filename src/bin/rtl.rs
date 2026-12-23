@@ -14,7 +14,8 @@ Options:
   --commits        Print each step in the format of Spike's --log-commits
   --stall <seed>   Make memory answer after a random number of cycles
   --vcd <file>     Write a waveform
-  --unchecked      Run without the simulator
+  --spike          Check against Spike instead (needs --features spike)
+  --unchecked      Check against nothing
   --max-steps <N>  Give up after N steps";
 
 struct Args {
@@ -37,6 +38,7 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--commits" => commits = true,
             "--unchecked" => options.unchecked = true,
+            "--spike" => options.spike = true,
             "--stall" => options.stall_seed = Some(number(value()?)?),
             "--vcd" => options.vcd = Some(value()?.into()),
             "--max-steps" => max_steps = number(value()?)?,

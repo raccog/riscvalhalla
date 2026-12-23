@@ -26,6 +26,10 @@ make linux                 # build images and boot OpenSBI + Linux in the simula
 make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
+make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
+make rtl-tests             # riscv-tests and random programs on the core
+make rtl-tests-spike       # the same, checked against Spike
+make rtl-lint              # Verilator's lint, which must stay clean
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -101,7 +105,8 @@ Submodules must be initialized first: `git submodule update --init --recursive`.
 ## Architecture
 
 An RV64 interpreting simulator in Rust (2024 edition, zero external crate
-dependencies). RTL is intended but not yet present.
+dependencies), and a smaller SystemVerilog core, checked against it; see "RTL"
+below.
 
 - `src/hart.rs` — the hart (`Hart`). `Hart::step()` is the single entry point:
   it takes a pending interrupt if there is one, otherwise calls `execute()`
@@ -249,9 +254,9 @@ the run with a report: what differed, the step, and the twelve before it.
 To check an RTL core, fill a `Commit` at each retirement and pass it to
 `Checker::check`. Writes that leave a value unchanged may be listed or not.
 Until the core reports CSR writes, call `Checker::ignore_csr_writes`; the cause
-and value of a trap are still compared. While the core lacks extensions or
-modes, use `SpikeReference::with_isa` with the ones it has: a `Hart` cannot be
-narrowed.
+and value of a trap are still compared. For a core that lacks extensions,
+narrow the reference to the ones it has: `Csrs::narrow` for a `Hart`,
+`SpikeReference::with_isa` for Spike.
 
 Spike is behind the `spike` Cargo feature. It needs a C++ compiler and
 riscv-isa-sim installed under `SPIKE` (default `~/riscv/spike`): run its
@@ -269,6 +274,50 @@ value and Spike writes 0 (`Sm_mcsr_walk-00`, which is ignored for other reasons)
 Lockstep runs at about 4% of normal speed: under a minute for the ISA suites,
 but about three for a Linux boot. To check a boot, run it normally, and use lockstep
 to find where a failure starts.
+
+## RTL
+
+`rtl/` holds a multicycle RV64IMAC core with Zicsr, Zicntr and Zifencei, M, S
+and U modes, and Sv39 (Svade, 16-bit ASIDs). It has no PMP, FPU, Sstc or triggers.
+Misaligned loads and stores work; misaligned atomics trap.
+
+- `core.sv` — the state machine, the buses and the retirement port. An
+  instruction samples the interrupt lines and time once, when it begins.
+- `mmu.sv` — a 16-entry fully associative TLB for all page sizes, and the walker,
+  which borrows the data bus.
+- `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
+  every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
+  compressed instructions first. `muldiv.sv` takes the same time for any operands.
+- `tb/` — the Verilator top level, which reads the CSRs by hierarchical reference,
+  and its C interface. `src/rtl.rs` drives that with this crate's `Bus` for
+  memory and devices, and makes a `Commit` of each retirement.
+- `src/isa.rs` — `IsaSubset`, read from the core's `misa`. `Hart::execute` and
+  `Csrs::narrow` use it to make the simulator lack what the core lacks. When the
+  core gains something, extend this, `SPIKE_ISA` in `src/rtl.rs`, and
+  `RTL_RISCV_TEST_SUITES` in `build.rs`.
+
+The core is behind the `rtl` Cargo feature, for which `build.rs` runs Verilator
+(override with `VERILATOR`). `tests/rtl.rs` runs each ISA test twice, once with
+memory that stalls at random, and then `random_programs`. Those come from
+`tests/support/random_program.rs`: random code in all modes, whose trap handler
+switches address spaces, damages PTEs and raises interrupts. After a change to
+the core, run more of them:
+
+```
+RTL_SEEDS=0..1000 cargo test --release --features rtl --test rtl random
+```
+
+A failure names the seed; `RTL_SEEDS=7..8` repeats it alone. If you add a feature,
+teach the generator about it, then break the feature on purpose and see that a
+test fails.
+
+The core and the simulator differ, and the tests avoid it, when a misaligned
+access to a device crosses a doubleword: the core makes two accesses. With Spike
+the tests also avoid stores that fault on their second page, which there have
+already written the first.
+
+Do not write functions that index module-level arrays. Vivado has built wrong
+hardware from one.
 
 ## Keeping the arch-test config in step
 

@@ -11,7 +11,7 @@ mod elf_discovery;
 #[path = "support/random_program.rs"]
 mod random_program;
 
-use elf_discovery::{ARCH_TESTS_DIR, RISCV_TESTS_DIR};
+use elf_discovery::RISCV_TESTS_DIR;
 use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
 };
@@ -21,17 +21,28 @@ use riscvalhalla::{Clint, Elf, Hart, Plic, Uart16550};
 
 const MAX_STEPS: u64 = 500_000;
 
+/// RTL_REFERENCE=spike checks against Spike instead of the simulator.
+fn with_spike() -> bool {
+    std::env::var("RTL_REFERENCE").is_ok_and(|name| name == "spike")
+}
+
+fn options(stall_seed: Option<u64>) -> RtlOptions {
+    RtlOptions {
+        stall_seed,
+        spike: with_spike(),
+        ..RtlOptions::default()
+    }
+}
+
 /// Runs a test with memory that answers at once, and again with memory that
 /// stalls at random.
-fn run(dir: &str, name: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(name);
+fn run(name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(RISCV_TESTS_DIR)
+        .join(name);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     for stall_seed in [None, Some(1)] {
-        let options = RtlOptions {
-            stall_seed,
-            ..RtlOptions::default()
-        };
-        if let Err(message) = run_elf(&elf, MAX_STEPS, &options, |_| {}) {
+        if let Err(message) = run_elf(&elf, MAX_STEPS, &options(stall_seed), |_| {}) {
             panic!("FAIL {name} (stall seed {stall_seed:?})\n{message}");
         }
     }
@@ -40,19 +51,10 @@ fn run(dir: &str, name: &str) {
 #[allow(dead_code)]
 mod riscv_tests {
     fn run_riscv_test(name: &str) {
-        super::run(super::RISCV_TESTS_DIR, name);
+        super::run(name);
     }
 
     include!(concat!(env!("OUT_DIR"), "/rtl_riscv_tests_gen.rs"));
-}
-
-#[allow(dead_code)]
-mod arch_tests {
-    fn run_arch_test(rel_path: &str) {
-        super::run(super::ARCH_TESTS_DIR, rel_path);
-    }
-
-    include!(concat!(env!("OUT_DIR"), "/rtl_arch_tests_gen.rs"));
 }
 
 /// Runs one random program and returns how often it trapped, by cause.
@@ -68,15 +70,14 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
     system
         .bus
         .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
-    for (addr, bytes) in random_program(&mut Rng::new(seed)) {
+    // A store that faults on its second page has already written the first in
+    // Spike, and changes nothing here. The ISA allows either.
+    for (addr, bytes) in random_program(&mut Rng::new(seed), !with_spike()) {
         system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
     }
     system.pc = DRAM_BASE;
-    let options = RtlOptions {
-        stall_seed: (seed % 2 == 1).then_some(seed),
-        ..RtlOptions::default()
-    };
-    let mut core = RtlCore::new(system, &options);
+    let options = options((seed % 2 == 1).then_some(seed));
+    let mut core = RtlCore::new(system, &options).unwrap_or_else(|message| panic!("{message}"));
     let mut traps = BTreeMap::new();
     while core.retired < steps {
         match core.step() {

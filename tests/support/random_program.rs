@@ -90,7 +90,7 @@ impl Rng {
             2 => value & 0xf,
             3 => (value & 0xf).wrapping_neg(),
             4 => (1u64 << (value & 63)).wrapping_sub(value >> 63),
-            _ => (i64::MIN as u64) >> (value & 1) * 32,
+            _ => (i64::MIN as u64) >> ((value & 1) * 32),
         }
     }
 }
@@ -245,10 +245,10 @@ const MIDELEGS: i32 = 0x80;
 const MIES: i32 = 0xc0;
 /// Data pointers for U-mode, then as many for S-mode.
 const POINTERS: i32 = 0x100;
-/// Defects to give a PTE: for 4 KiB leaves, then for the others. Half are none.
+/// Defects to give a PTE, for each kind. Half are none.
 const FLIPS: i32 = 0x200;
 /// PTEs to change, each a `Slot`.
-const SLOTS: i32 = 0x400;
+const SLOTS: i32 = 0x600;
 const SLOT_COUNT: usize = 64;
 
 /// Steps past the instruction that trapped, or disarms the interrupt. An ecall,
@@ -328,6 +328,12 @@ fn trap_handler() -> Asm {
     a.field(3, 3, 11, 2);
     a.jump(LINK, "rebase");
     a.push(csr(CSRRW, 0x341, 2, 0));
+    // Sometimes let M-mode run with MPRV.
+    a.op_imm(ADD, 3, 3, -3);
+    a.branch(BNE, 3, 0, "out");
+    a.field(3, RANDOM, 58, 1);
+    a.op_imm(SLL, 3, 3, 17);
+    a.push(csr(CSRRS, 0x300, 3, 0));
     a.label("out");
     for reg in 1..8 {
         a.ld(reg, 8 * reg as i32, T0);
@@ -457,7 +463,6 @@ fn trap_handler() -> Asm {
     a.op(ADD, 3, 3, TABLE);
     a.op_imm(ADD, 3, 3, SLOTS);
     a.ld(4, 24, 3);
-    a.op(SLTU, 4, 0, 4);
     a.op_imm(SLL, 4, 4, 5);
     a.field(1, RANDOM, 40, 5);
     a.op(ADD, 4, 4, 1);
@@ -504,48 +509,68 @@ const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 const PTE_RSW: u64 = 1 << 8;
 const PTE_PPN_0: u64 = 1 << 10;
+const PTE_PPN_9: u64 = 1 << 19;
+/// Takes an address in DRAM to one where there is nothing.
+const PTE_NOWHERE: u64 = 1 << 28;
 const PTE_RESERVED: u64 = 1 << 54;
 const PTE_PBMT: u64 = 1 << 61;
 const PTE_N: u64 = 1 << 63;
 
-/// Superpages keep A and D, without which they could turn into a pointer to
-/// memory that the random code writes.
-const SUPERPAGE_FLIPS: &[u64] = &[
+const PAGE_FLIPS: [u64; 16] = [
     PTE_V,
     PTE_R,
     PTE_R,
     PTE_W,
     PTE_W,
     PTE_X,
-    PTE_X,
     PTE_U,
     PTE_U,
     PTE_R | PTE_W,
     PTE_PPN_0,
+    PTE_A,
+    PTE_D,
+    PTE_D,
+    PTE_N,
+    PTE_RSW,
+    PTE_NOWHERE,
+];
+const SUPERPAGE_FLIPS: [u64; 16] = [
+    PTE_V,
+    PTE_R,
+    PTE_W,
+    PTE_W,
+    PTE_X,
+    PTE_X,
+    PTE_U,
+    PTE_U,
+    PTE_A,
+    PTE_D,
+    PTE_PPN_0,
+    PTE_PPN_9,
+    PTE_RESERVED,
+    PTE_PBMT,
+    PTE_N,
+    PTE_NOWHERE,
+];
+const POINTER_FLIPS: [u64; 16] = [
+    PTE_V,
+    PTE_V,
+    PTE_W,
+    PTE_R,
+    PTE_X,
+    PTE_U,
+    PTE_U,
+    PTE_A,
+    PTE_A,
+    PTE_D,
+    PTE_D,
     PTE_RESERVED,
     PTE_PBMT,
     PTE_N,
     PTE_RSW,
-    PTE_RSW,
+    PTE_NOWHERE,
 ];
-const PAGE_FLIPS: &[u64] = &[
-    PTE_V,
-    PTE_R,
-    PTE_R,
-    PTE_W,
-    PTE_W,
-    PTE_X,
-    PTE_U,
-    PTE_U,
-    PTE_R | PTE_W,
-    PTE_PPN_0,
-    PTE_A,
-    PTE_A,
-    PTE_D,
-    PTE_D,
-    PTE_N,
-    PTE_RSW,
-];
+const ALL_FLIPS: [[u64; 16]; 3] = [PAGE_FLIPS, SUPERPAGE_FLIPS, POINTER_FLIPS];
 
 /// A PTE that may change.
 struct Slot {
@@ -630,11 +655,7 @@ fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
     // Some are wrong from the start.
     for slot in &slots {
         if rng.chance(10) {
-            let flips = if slot.kind == 0 {
-                PAGE_FLIPS
-            } else {
-                SUPERPAGE_FLIPS
-            };
+            let flips = &ALL_FLIPS[slot.kind as usize];
             memory[((slot.pte - PAGE_TABLES) / 8) as usize] ^= rng.pick(flips);
         }
     }
@@ -676,7 +697,9 @@ fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
             &[&[pointer; 8], &others[..]].concat(),
         );
     }
-    put(FLIPS, &[PAGE_FLIPS, &[0; 16], SUPERPAGE_FLIPS].concat());
+    for (kind, flips) in ALL_FLIPS.iter().enumerate() {
+        put(FLIPS + 256 * kind as i32, flips);
+    }
     for _ in 0..SLOT_COUNT {
         let slot = &slots[rng.below(slots.len() as u64) as usize];
         tables.extend([slot.pte, slot.va, slot.asid, slot.kind, slot.value, 0, 0, 0]);
@@ -702,6 +725,7 @@ const HANDLER_CSRS: &[u16] = &[0x180, 0x180, 0x302, 0x303];
 
 struct Generator<'a> {
     rng: &'a mut Rng,
+    cross_pages: bool,
 }
 
 impl Generator<'_> {
@@ -725,11 +749,15 @@ impl Generator<'_> {
     /// An offset that keeps an access of any size inside the data area, whose
     /// pointer is at its middle.
     fn data_offset(&mut self) -> i32 {
-        // Across the page boundary there.
-        if self.rng.chance(8) {
-            return -(self.rng.below(8) as i32);
+        // Often across the page boundary there.
+        let offset = if self.rng.chance(8) {
+            -(self.rng.below(8) as i32)
+        } else {
+            self.rng.below(2 * 0x3f8) as i32 - 0x3f8
+        };
+        if !self.cross_pages && offset >> 3 == -1 {
+            return -8;
         }
-        let offset = self.rng.below(2 * 0x3f8) as i32 - 0x3f8;
         // Mostly aligned, as programs are.
         if self.rng.chance(70) {
             offset & !7
@@ -889,8 +917,8 @@ impl Generator<'_> {
 }
 
 /// The program as (address, bytes) pieces. It starts at `DRAM_BASE` and never
-/// ends.
-pub fn random_program(rng: &mut Rng) -> Vec<(u64, Vec<u8>)> {
+/// ends. `cross_pages` allows deliberate accesses to both data pages at once.
+pub fn random_program(rng: &mut Rng, cross_pages: bool) -> Vec<(u64, Vec<u8>)> {
     let (page_tables, spaces, slots) = address_spaces(rng);
     let tables = handler_tables(rng, &spaces, &slots);
     let mut scratch = vec![rng.next() | 1];
@@ -928,7 +956,7 @@ pub fn random_program(rng: &mut Rng) -> Vec<(u64, Vec<u8>)> {
     }
     s_handler.push(SRET);
 
-    let mut code = Generator { rng }.code();
+    let mut code = Generator { rng, cross_pages }.code();
     code.resize(code.len().next_multiple_of(4), 0xff);
     // Forward jumps near the end may pass the jump back; they land here.
     let landing = [0xff; 64];

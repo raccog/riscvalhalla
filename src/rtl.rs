@@ -14,13 +14,19 @@ use crate::bus::DeviceLog;
 use crate::commit::{Commit, CommitTrap, Store};
 use crate::csr::*;
 use crate::isa::IsaSubset;
-use crate::lockstep::{ArchState, Checker, HartReference};
+use crate::lockstep::{ArchState, Checker, HartReference, Reference};
 use crate::platform::{DRAM_BASE, TOHOST_PASS, add_dram, setup_arch_platform};
 use crate::{Access, Elf, Hart};
 
 /// Clock cycles per device tick, close to the core's cycles per instruction so
 /// that timer tests see about the interrupt rate the simulator gives them.
 const CYCLES_PER_TICK: u64 = 4;
+
+/// The core's ISA as Spike names it.
+#[cfg(feature = "spike")]
+const SPIKE_ISA: &str = "rv64imac_zicsr_zifencei_zicntr\
+    _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
+    _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
 /// A core that retires nothing for this long has hung. WFI does not count.
 const HANG_CYCLES: u64 = 10_000;
@@ -140,14 +146,22 @@ pub struct RtlOptions {
     /// Without it they answer in the cycle that asks.
     pub stall_seed: Option<u64>,
     pub vcd: Option<std::path::PathBuf>,
+    /// Checks the core against Spike rather than the simulator.
+    pub spike: bool,
     /// Runs the core without a reference.
     pub unchecked: bool,
 }
 
-/// The part of the ISA the core has, as its `misa` says.
-pub fn core_isa() -> IsaSubset {
-    let csrs: BTreeMap<u16, u64> = Model::new(None).csrs().into_iter().collect();
-    IsaSubset::from_misa(csrs[&MISA])
+#[cfg(feature = "spike")]
+fn spike_reference(system: &Hart) -> Result<Box<dyn Reference>, String> {
+    // The core has no PMP.
+    let spike = crate::spike::SpikeReference::with_isa(system, SPIKE_ISA, "MSU", 0)?;
+    Ok(Box::new(spike))
+}
+
+#[cfg(not(feature = "spike"))]
+fn spike_reference(_: &Hart) -> Result<Box<dyn Reference>, String> {
+    Err("built without Spike: add --features spike".into())
 }
 
 /// The RTL core with its memory, devices, and reference.
@@ -166,19 +180,26 @@ pub struct RtlCore {
 impl RtlCore {
     /// Loads the core with the RAM and devices of `system`, whose `pc` must be
     /// the core's reset address.
-    pub fn new(mut system: Hart, options: &RtlOptions) -> Self {
+    pub fn new(mut system: Hart, options: &RtlOptions) -> Result<Self, String> {
         assert_eq!(system.pc, DRAM_BASE, "the core resets to {DRAM_BASE:#x}");
         let mut model = Model::new(options.vcd.as_deref());
         let csrs: BTreeMap<u16, u64> = model.csrs().into_iter().collect();
         system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
-        let checker = (!options.unchecked).then(|| {
-            Checker::new(
+        let checker = if options.unchecked {
+            None
+        } else {
+            let reference: Box<dyn Reference> = if options.spike {
+                spike_reference(&system)?
+            } else {
+                Box::new(HartReference::new(&system))
+            };
+            Some(Checker::new(
                 ArchState::of(&system),
                 csrs.clone(),
-                Box::new(HartReference::new(&system)),
-            )
-        });
-        Self {
+                reference,
+            ))
+        };
+        Ok(Self {
             model,
             system,
             checker,
@@ -187,7 +208,7 @@ impl RtlCore {
             mtime: 0,
             cycles: 0,
             retired: 0,
-        }
+        })
     }
 
     /// Whether a bus makes the core wait this cycle: xorshift, three in four.
@@ -386,7 +407,7 @@ pub fn run_elf(
         add_dram(&mut system);
     }
 
-    let mut core = RtlCore::new(system, options);
+    let mut core = RtlCore::new(system, options)?;
     while core.retired < max_steps {
         let Some(commit) = core.step()? else {
             return Err(format!("asleep in WFI after {} steps", core.retired));

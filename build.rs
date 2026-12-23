@@ -131,7 +131,6 @@ const RTL_RISCV_TEST_SUITES: &[&str] = &[
     "rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uc-p", "rv64mi-p", "rv64si-p", "rv64ui-v", "rv64um-v",
     "rv64ua-v", "rv64uc-v",
 ];
-const RTL_ARCH_TEST_GROUPS: &[&str] = &[];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.
     "rv64mi-p-breakpoint",
@@ -228,24 +227,8 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
         );
     }
 
-    write_arch_tests(
-        &out_dir.join("arch_tests_gen.rs"),
-        &elfs,
-        arch_ignore_reason,
-    );
-    let rtl_elfs = elfs
-        .into_iter()
-        .filter(|path| {
-            RTL_ARCH_TEST_GROUPS.contains(&path.split('/').nth(1).unwrap())
-                && !RTL_SKIPPED_TESTS.contains(&path.as_str())
-        })
-        .collect::<Vec<_>>();
-    write_arch_tests(&out_dir.join("rtl_arch_tests_gen.rs"), &rtl_elfs, |_| None);
-}
-
-fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Option<&'static str>) {
     let mut suites: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
-    for rel_path in elfs {
+    for rel_path in &elfs {
         let mut parts = rel_path.splitn(3, '/');
         let (suite, group, file_name) = (
             parts.next().unwrap(),
@@ -261,7 +244,7 @@ fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Opt
     }
 
     let mut out = String::new();
-    write_generated_list(&mut out, elfs);
+    write_generated_list(&mut out, &elfs);
     for (suite, groups) in suites {
         let suite_mod = sanitize_ident(suite);
         writeln!(out, "#[allow(non_snake_case)]").unwrap();
@@ -274,7 +257,7 @@ fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Opt
                 let fn_name = sanitize_ident(stem);
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();
-                if let Some(reason) = ignore_reason(&rel_path) {
+                if let Some(reason) = arch_ignore_reason(&rel_path) {
                     writeln!(out, "        #[ignore = {reason:?}]").unwrap();
                 }
                 writeln!(out, "        fn {fn_name}() {{").unwrap();
@@ -290,7 +273,7 @@ fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Opt
         writeln!(out, "}}").unwrap();
     }
 
-    fs::write(path, out).unwrap();
+    fs::write(out_dir.join("arch_tests_gen.rs"), out).unwrap();
 }
 
 /// Compiles `spike_shim.cpp` and links it with libriscv, for the `spike`

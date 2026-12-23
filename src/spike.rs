@@ -69,12 +69,8 @@ unsafe extern "C" {
     ) -> bool;
     fn spike_csr_writes(spike: *mut Handle, out: *mut u16, capacity: usize) -> usize;
     fn spike_stores(spike: *mut Handle, out: *mut Access, capacity: usize) -> usize;
-    fn spike_disassemble(
-        spike: *mut Handle,
-        insn: u32,
-        out: *mut c_char,
-        capacity: usize,
-    ) -> usize;
+    fn spike_disassemble(spike: *mut Handle, insn: u32, out: *mut c_char, capacity: usize)
+    -> usize;
 }
 
 /// The most stores one instruction can make: a whole register group of bytes.
@@ -87,6 +83,8 @@ pub struct SpikeReference {
     hw_ad_update: bool,
     /// The block that a CBO.ZERO wrote in the last step. Spike does not log it.
     zeroed_block: Option<u64>,
+    /// The hart is a core with part of the ISA, and so without F.
+    narrowed: bool,
 }
 
 impl Drop for SpikeReference {
@@ -101,20 +99,25 @@ impl Drop for SpikeReference {
 impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
     pub fn new(hart: &Hart) -> Result<Self, String> {
-        Self::with_isa(hart, ISA, "MSU")
+        Self::with_isa(hart, ISA, "MSU", PMP_COUNT)
     }
 
     /// Spike with fewer extensions or modes, for an RTL core that does not have
     /// them all yet: for example `rv64i_zicsr_zifencei` and `M`. CSRs that this
     /// Spike lacks are not compared.
-    pub fn with_isa(hart: &Hart, isa: &str, privileges: &str) -> Result<Self, String> {
+    pub fn with_isa(
+        hart: &Hart,
+        isa: &str,
+        privileges: &str,
+        pmp_regions: u16,
+    ) -> Result<Self, String> {
         let c_string = |s: &str| CString::new(s).map_err(|e| e.to_string());
         let (isa, privileges) = (c_string(isa)?, c_string(privileges)?);
         let spike = unsafe {
             spike_new(
                 isa.as_ptr(),
                 privileges.as_ptr(),
-                PMP_COUNT as c_uint,
+                pmp_regions as c_uint,
                 CACHE_BLOCK_SIZE as c_uint,
             )
         };
@@ -125,6 +128,7 @@ impl SpikeReference {
             spike,
             hw_ad_update: hart.hw_ad_update,
             zeroed_block: None,
+            narrowed: hart.csrs.isa.is_some(),
         };
         for (base, size) in hart.bus.ram_ranges() {
             unsafe { spike_add_ram(spike, base, size) };
@@ -245,7 +249,11 @@ impl Reference for SpikeReference {
     fn set_csr(&mut self, addr: u16, value: u64) {
         match addr {
             VL | VTYPE => {
-                let vl = if addr == VL { Some(value) } else { self.csr(VL) };
+                let vl = if addr == VL {
+                    Some(value)
+                } else {
+                    self.csr(VL)
+                };
                 let vtype = if addr == VTYPE {
                     Some(value)
                 } else {
@@ -293,6 +301,8 @@ impl Reference for SpikeReference {
             // The hart lets software delegate instruction-address-misaligned,
             // which cannot happen with C, and software-check, which has no use
             // without Zicfilp or Zicfiss.
+            // A smaller core has no hardware-error exception either.
+            MEDELEG if self.narrowed => 1 << 19 | 1 << 18 | 1,
             MEDELEG => 1 << 18 | 1,
             // On a write of a reserved mode the hart keeps the old mode, and
             // Spike clears bit 1.
@@ -306,6 +316,8 @@ impl Reference for SpikeReference {
             // Plain storage on the hart. Spike has no triggers.
             TDATA2 => u64::MAX,
             MENVCFG if self.hw_ad_update => MENVCFG_ADUE,
+            // Without F, a hart with S-mode may keep FS or hold it at zero.
+            MSTATUS | SSTATUS if self.narrowed => MSTATUS_FS_MASK | MSTATUS_SD,
             // The hart marks the FP state Dirty when fflags changes, and Spike
             // when it could have changed.
             MSTATUS | SSTATUS | VSSTATUS
@@ -326,6 +338,24 @@ impl Reference for SpikeReference {
             Some(MCOUNTINHIBIT) => return true,
             _ => {}
         }
+        // An access that faults on the second page it touches. Spike makes the
+        // access to the first page before it looks at the second, so it may
+        // find another fault first.
+        if self.narrowed
+            && let Some(trap) = commit.trap
+            && !trap.interrupt
+            && [
+                Exception::LoadAccess,
+                Exception::StoreAccess,
+                Exception::LoadPage,
+                Exception::StorePage,
+            ]
+            .into_iter()
+            .any(|cause| trap.cause == cause as u64)
+            && trap.tval.is_multiple_of(PAGE_SIZE)
+        {
+            return true;
+        }
         // A misaligned atomic may raise either exception. The hart checks the
         // address first; Spike translates it and raises an access fault.
         commit.insn & 0x7f == OPCODE_AMO
@@ -341,9 +371,8 @@ impl Reference for SpikeReference {
             return None;
         }
         let mut text = [0u8; 128];
-        let len = unsafe {
-            spike_disassemble(self.spike, insn, text.as_mut_ptr().cast(), text.len())
-        };
+        let len =
+            unsafe { spike_disassemble(self.spike, insn, text.as_mut_ptr().cast(), text.len()) };
         Some(String::from_utf8_lossy(&text[..len]).into_owned())
     }
 }
@@ -366,7 +395,7 @@ mod tests {
                 .unwrap();
         }
         hart.pc = ENTRY;
-        let reference = SpikeReference::with_isa(&hart, isa, privileges)?;
+        let reference = SpikeReference::with_isa(&hart, isa, privileges, PMP_COUNT)?;
         let mut lockstep = Lockstep::new(&hart, Box::new(reference));
         // This hart is no partial core: its misa and mstatus say so.
         lockstep.checker().ignore_csr_writes();

@@ -11,7 +11,7 @@ PROFILE_OUT  ?= target/profile
 SPIKE        ?= $(HOME)/riscv/spike
 LOCKSTEP_DIR := target/lockstep
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike
 
 all:
 	cargo build
@@ -165,9 +165,18 @@ rtl-lint:
 	verilator --lint-only -Wall --top-module tb_top rtl/riscv_pkg.sv \
 		$(filter-out rtl/riscv_pkg.sv,$(wildcard rtl/*.sv)) rtl/tb/tb_top.sv
 
-# Runs the SystemVerilog core in lockstep with the simulator.
-rtl-tests: riscv-tests riscv-arch-test
+# Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
+# `rtl` binary, such as --commits or --vcd <file>.
+rtl:
+	cargo run --release --features rtl --bin rtl -- $(RTL_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+
+# The ISA tests and random programs that the core can run, in lockstep with the
+# simulator, then with Spike.
+rtl-tests: riscv-tests
 	cargo test --release --features rtl --test rtl
+
+rtl-tests-spike: riscv-tests
+	RTL_REFERENCE=spike $(LOCKSTEP_CARGO) test --release --features rtl,spike --test rtl
 
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
