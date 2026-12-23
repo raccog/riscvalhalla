@@ -83,13 +83,16 @@ dependencies). RTL is intended but not yet present.
   Each carries an `Access` (`Fetch`/`Load`/`Store`) down to `Bus` so a miss
   names the right cause, and the AMOs read with `Access::Store` since an AMO
   reports a store/AMO fault for both halves of its read-modify-write.
-  `Hart::translate` consults the software TLB (`src/tlb.rs`) before performing
-  an Sv39 walk: it is the identity in M-mode and whenever `satp.MODE` is Bare,
-  and on a TLB miss (or permission/D-bit mismatch) walks three levels, enforcing
+  `Hart::data_address` applies Ssnpm/Supm pointer masking (`senvcfg.PMM`) to
+  effective U-mode data accesses when MXR is clear. `Hart::translate_access`
+  keeps the transformed address for faults and bypasses paging in effective
+  M-mode or Bare mode. For Sv39 it checks canonicality and consults the
+  software TLB (`src/tlb.rs`). On a miss or permission/D-bit mismatch it
+  walks three levels, enforcing
   `Svpbmt` (`menvcfg.PBMTE` + leaf `PBMT` bits 62:61) and `Svnapot` (leaf bit
   63 for 64 KiB regions cached as individual 4 KiB translations). A fault
-  reading a PTE keeps the cause the walk raised while reporting
-  the original virtual address, not the PTE address.
+  reading a PTE keeps the cause the walk raised and reports the virtual
+  address that started the walk.
 - `src/tlb.rs` — set-associative Sv39 software TLB with separate tables for
   4 KiB, 2 MiB, and 1 GiB pages, ASID/global tagging, dynamic `pte_permits`
   checking against current privilege and `mstatus.{SUM,MXR}`, and
@@ -179,7 +182,8 @@ Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), Zawrs, F, D, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca +
 Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl,
 Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39,
-Svbare, Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, and Sstc.
+Svbare, Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, Ssnpm, Supm,
+and Sstc.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus `MXL=64`
 (matching the arch-test config).
 

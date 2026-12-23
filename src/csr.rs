@@ -227,6 +227,12 @@ pub const ENVCFG_CBIE_RESERVED: u64 = 0b10;
 pub const ENVCFG_CBCFE: u64 = 1 << 6;
 pub const ENVCFG_CBZE: u64 = 1 << 7;
 pub const ENVCFG_WRITE_MASK: u64 = MENVCFG_FIOM | ENVCFG_CBIE_MASK | ENVCFG_CBCFE | ENVCFG_CBZE;
+pub const SENVCFG_PMM_SHIFT: u32 = 32;
+pub const SENVCFG_PMM_MASK: u64 = 0b11 << SENVCFG_PMM_SHIFT;
+pub const SENVCFG_PMM_RESERVED: u64 = 0b01 << SENVCFG_PMM_SHIFT;
+pub const SENVCFG_PMM_7: u64 = 0b10 << SENVCFG_PMM_SHIFT;
+pub const SENVCFG_PMM_16: u64 = 0b11 << SENVCFG_PMM_SHIFT;
+pub const SENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | SENVCFG_PMM_MASK;
 pub const MENVCFG_ADUE: u64 = 1 << 61;
 pub const MENVCFG_PBMTE: u64 = 1 << 62;
 pub const MENVCFG_STCE: u64 = 1 << 63;
@@ -289,6 +295,16 @@ fn legalize_tvec(old: u64, written: u64) -> u64 {
 fn legalize_envcfg(_old: u64, written: u64) -> u64 {
     if ((written & ENVCFG_CBIE_MASK) >> ENVCFG_CBIE_SHIFT) == ENVCFG_CBIE_RESERVED {
         written & !ENVCFG_CBIE_MASK
+    } else {
+        written
+    }
+}
+
+fn legalize_senvcfg(old: u64, written: u64) -> u64 {
+    let written = legalize_envcfg(old, written);
+    // Sail retains the previous PMM for reserved encoding 01.
+    if written & SENVCFG_PMM_MASK == SENVCFG_PMM_RESERVED {
+        (written & !SENVCFG_PMM_MASK) | (old & SENVCFG_PMM_MASK)
     } else {
         written
     }
@@ -403,7 +419,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(SCOUNTOVF, 0, 0, 0xffff_fff8));
         csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(
-            CsrEntry::new(SENVCFG, 0, ENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
+            CsrEntry::new(SENVCFG, 0, SENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_senvcfg),
         );
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(SEPC, 0, !1, u64::MAX));
@@ -1446,13 +1462,33 @@ mod tests {
     }
 
     #[test]
+    fn ssnpm_pmm_warl_is_local_to_senvcfg() {
+        let mut csrs = Csrs::new();
+        csrs.write(MENVCFG, SENVCFG_PMM_MASK).unwrap();
+        assert_eq!(csrs.read(MENVCFG), Ok(0));
+
+        csrs.privilege = Privilege::Supervisor;
+        for pmm in [0, 0b10 << 32, 0b11 << 32] {
+            csrs.write(SENVCFG, pmm).unwrap();
+            assert_eq!(csrs.read(SENVCFG), Ok(pmm));
+            // PMM and CBIE can both receive reserved values in the same write.
+            let reserved = (0b01 << 32) | (0b10 << ENVCFG_CBIE_SHIFT);
+            csrs.write(SENVCFG, reserved | ENVCFG_CBZE).unwrap();
+            assert_eq!(csrs.read(SENVCFG), Ok(pmm | ENVCFG_CBZE));
+        }
+        csrs.bitclear(SENVCFG, 0b10 << 32).unwrap();
+        assert_eq!(csrs.read(SENVCFG), Ok(SENVCFG_PMM_16 | ENVCFG_CBZE));
+        csrs.reset();
+        assert_eq!(csrs.read(SENVCFG), Ok(0));
+    }
+
+    #[test]
     fn envcfg_cbo_fields_cbie_warl_and_privilege_checks() {
         let mut csrs = Csrs::new();
         assert_eq!(csrs.read(MENVCFG).unwrap(), 0);
         assert_eq!(csrs.read(SENVCFG).unwrap(), 0);
 
-        for (csr, expected_mask) in [(MENVCFG, MENVCFG_WRITE_MASK), (SENVCFG, ENVCFG_WRITE_MASK)] {
-            // menvcfg exposes FIOM, CBIE, CBCFE, CBZE, PBMTE, and STCE; senvcfg omits PBMTE/STCE.
+        for (csr, expected_mask) in [(MENVCFG, MENVCFG_WRITE_MASK), (SENVCFG, SENVCFG_WRITE_MASK)] {
             csrs.write(csr, u64::MAX).unwrap();
             assert_eq!(csrs.read(csr).unwrap(), expected_mask);
 

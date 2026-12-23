@@ -98,7 +98,7 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Sstvala,Sstvecd,Ssu64xl
+ARCH_TEST_EXTENSIONS := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \

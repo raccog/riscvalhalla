@@ -70,7 +70,7 @@ fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NU
     if !hart.trapped
         && let Some(st) = instr.store_info()
     {
-        let addr = before[st.base].wrapping_add(st.offset as u64);
+        let (addr, _) = hart.data_address(before[st.base].wrapping_add(st.offset as u64));
         let mut val = before[st.src];
         if st.len < 8 {
             val &= (1u64 << (8 * st.len)) - 1;

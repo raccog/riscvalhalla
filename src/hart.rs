@@ -141,22 +141,53 @@ impl Hart {
         }
     }
 
-    pub fn translate(&mut self, vaddr: u64, access: Access) -> Result<u64, Trap> {
-        let satp = self.csrs.regs[SATP as usize];
-        let mode = satp >> SATP_MODE_SHIFT;
+    /// Return the masked address and effective privilege for an explicit data
+    /// access. MPRV selects the privilege for both masking and translation.
+    pub fn data_address(&self, addr: u64) -> (u64, Privilege) {
         let mstatus = self.csrs.regs[MSTATUS as usize];
-        let privilege = if access != Access::Fetch && (mstatus & MSTATUS_MPRV) != 0 {
-            match (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
-                0 => Privilege::User,
-                1 => Privilege::Supervisor,
-                3 => Privilege::Machine,
-                _ => Privilege::User,
-            }
+        let privilege = if mstatus & MSTATUS_MPRV != 0 {
+            Privilege::from_bits(mstatus >> MSTATUS_MPP_SHIFT).unwrap_or(Privilege::User)
         } else {
             self.csrs.privilege
         };
+
+        // Ssnpm controls only U-mode data accesses. MXR suppresses masking
+        // even in Bare mode, where it has no effect on page permissions.
+        if privilege != Privilege::User || mstatus & MSTATUS_MXR != 0 {
+            return (addr, privilege);
+        }
+        let pmlen = match self.csrs.regs[SENVCFG as usize] & SENVCFG_PMM_MASK {
+            SENVCFG_PMM_7 => 7,
+            SENVCFG_PMM_16 => 16,
+            _ => return (addr, privilege),
+        };
+        let vaddr = if self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT == SATP_MODE_BARE {
+            addr & (u64::MAX >> pmlen)
+        } else {
+            // Only the tag bits are replaced. Sv39 still checks the remaining
+            // high bits for a canonical address before consulting the TLB.
+            sext(addr, 64 - pmlen) as u64
+        };
+        (vaddr, privilege)
+    }
+
+    pub fn translate(&mut self, addr: u64, access: Access) -> Result<u64, Trap> {
+        self.translate_access(addr, access).map(|(_, paddr)| paddr)
+    }
+
+    /// Return both the address reported in `mtval`/`stval` on a bus fault and the
+    /// physical address. Instruction fetches bypass MPRV and pointer masking.
+    fn translate_access(&mut self, addr: u64, access: Access) -> Result<(u64, u64), Trap> {
+        let (vaddr, privilege) = if access == Access::Fetch {
+            (addr, self.csrs.privilege)
+        } else {
+            self.data_address(addr)
+        };
+        let satp = self.csrs.regs[SATP as usize];
+        let mode = satp >> SATP_MODE_SHIFT;
+        let mstatus = self.csrs.regs[MSTATUS as usize];
         if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
-            return Ok(vaddr);
+            return Ok((vaddr, vaddr));
         }
 
         if sext(vaddr, 39) != (vaddr as i64) {
@@ -169,7 +200,7 @@ impl Hart {
             .tlb
             .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
         {
-            return Ok(paddr);
+            return Ok((vaddr, paddr));
         }
 
         let mut root = satp_ppn << PAGE_SHIFT;
@@ -250,7 +281,7 @@ impl Hart {
                 .insert(i as u8, vaddr, pa_base, satp_ppn, asid, flags);
 
             let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
-            return Ok(pa_base | (vaddr & offset_mask));
+            return Ok((vaddr, pa_base | (vaddr & offset_mask)));
         }
 
         Err(self.page_fault(vaddr, access))
@@ -291,11 +322,10 @@ impl Hart {
     }
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
-    pub fn load(&mut self, vaddr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+    pub fn load(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+        let (vaddr, paddr) = self.translate_access(addr, access)?;
         let offset = vaddr & (PAGE_SIZE - 1);
-        // Load does not cross page boundaries
         if offset + len <= PAGE_SIZE {
-            let paddr = self.translate(vaddr, access)?;
             let val = self.bus.read(paddr, len, access).map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
@@ -306,23 +336,21 @@ impl Hart {
             return Ok(val);
         }
 
-        // Load crosses page boundaries
+        // Each half is masked independently, including a carry into the tag.
         let low_len = PAGE_SIZE - offset;
-        let high_va = vaddr.wrapping_add(low_len);
-        let low_pa = self.translate(vaddr, access)?;
-        let high_pa = self.translate(high_va, access)?;
+        let (high_va, high_pa) = self.translate_access(addr.wrapping_add(low_len), access)?;
         let fault_cause = match access {
             Access::Fetch => Exception::InstrAccess,
             Access::Load => Exception::LoadAccess,
             Access::Store => Exception::StoreAccess,
         };
-        if !self.bus.contains(low_pa, low_len) {
+        if !self.bus.contains(paddr, low_len) {
             return Err(Trap::exception(fault_cause, vaddr));
         }
         if !self.bus.contains(high_pa, len - low_len) {
             return Err(Trap::exception(fault_cause, high_va));
         }
-        let low = self.bus.read(low_pa, low_len, access).map_err(|mut trap| {
+        let low = self.bus.read(paddr, low_len, access).map_err(|mut trap| {
             trap.val = vaddr;
             trap
         })?;
@@ -333,7 +361,7 @@ impl Hart {
                 trap.val = high_va;
                 trap
             })?;
-        if self.bus.is_mmio(low_pa) || self.bus.is_mmio(high_pa) {
+        if self.bus.is_mmio(paddr) || self.bus.is_mmio(high_pa) {
             self.sync_bus_state();
         }
 
@@ -349,11 +377,10 @@ impl Hart {
         self.sync_bus_state();
     }
 
-    pub fn store(&mut self, vaddr: u64, len: u64, value: u64) -> Result<(), Trap> {
+    pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         let offset = vaddr & (PAGE_SIZE - 1);
-        // Store does not cross page boundaries
         if offset + len <= PAGE_SIZE {
-            let paddr = self.translate(vaddr, Access::Store)?;
             self.bus
                 .write(paddr, len, value, Access::Store)
                 .map_err(|mut trap| {
@@ -366,32 +393,35 @@ impl Hart {
             return Ok(());
         }
 
-        // Store crosses page boundaries
         let low_len = PAGE_SIZE - offset;
-        let high_va = vaddr.wrapping_add(low_len);
-        let low = self.translate(vaddr, Access::Store)?;
-        let high = self.translate(high_va, Access::Store)?;
+        let (high_va, high_pa) =
+            self.translate_access(addr.wrapping_add(low_len), Access::Store)?;
         // Check both physical halves before writing either so a fault on the
         // second page never leaves a partial store in memory.
-        if !self.bus.contains(low, low_len) {
+        if !self.bus.contains(paddr, low_len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
-        if !self.bus.contains(high, len - low_len) {
+        if !self.bus.contains(high_pa, len - low_len) {
             return Err(Trap::exception(Exception::StoreAccess, high_va));
         }
         self.bus
-            .write(low, low_len, value, Access::Store)
+            .write(paddr, low_len, value, Access::Store)
             .map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
             })?;
         self.bus
-            .write(high, len - low_len, value >> (low_len * 8), Access::Store)
+            .write(
+                high_pa,
+                len - low_len,
+                value >> (low_len * 8),
+                Access::Store,
+            )
             .map_err(|mut trap| {
                 trap.val = high_va;
                 trap
             })?;
-        if self.bus.is_mmio(low) || self.bus.is_mmio(high) {
+        if self.bus.is_mmio(paddr) || self.bus.is_mmio(high_pa) {
             self.sync_bus_state();
         }
 
@@ -401,8 +431,8 @@ impl Hart {
     /// Validates store translation and backing memory for a naturally aligned
     /// access without writing, returning the translated physical address. Used
     /// by SC so a failing store-conditional still raises page/access faults.
-    pub fn check_store(&mut self, vaddr: u64, len: u64) -> Result<u64, Trap> {
-        let paddr = self.translate(vaddr, Access::Store)?;
+    pub fn check_store(&mut self, addr: u64, len: u64) -> Result<u64, Trap> {
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         if !self.bus.contains(paddr, len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
@@ -425,16 +455,18 @@ impl Hart {
     /// Translates and validates physical backing for Zicbom (`cbo.inval`,
     /// `cbo.clean`, `cbo.flush`). Per CMO spec, management ops are permitted
     /// whenever load or store is permitted (checking A but not D), and any
-    /// fault reports a Store/AMO cause with the raw `rs1` effective address.
-    fn exec_cbo_manage(&mut self, vaddr: u64) -> Result<(), Trap> {
-        let paddr = self.translate(vaddr, Access::Load).map_err(|mut trap| {
-            trap.code = match trap.code {
-                c if c == Exception::LoadPage as u64 => Exception::StorePage as u64,
-                c if c == Exception::LoadAccess as u64 => Exception::StoreAccess as u64,
-                other => other,
-            };
-            trap
-        })?;
+    /// fault reports a Store/AMO cause with the masked address before block alignment.
+    fn exec_cbo_manage(&mut self, addr: u64) -> Result<(), Trap> {
+        let (vaddr, paddr) = self
+            .translate_access(addr, Access::Load)
+            .map_err(|mut trap| {
+                trap.code = match trap.code {
+                    c if c == Exception::LoadPage as u64 => Exception::StorePage as u64,
+                    c if c == Exception::LoadAccess as u64 => Exception::StoreAccess as u64,
+                    other => other,
+                };
+                trap
+            })?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         if !self.bus.contains_range(block_paddr, CACHE_BLOCK_SIZE) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
@@ -442,11 +474,11 @@ impl Hart {
         Ok(())
     }
 
-    /// Translates and zeroes the cache block containing `vaddr` for Zicboz
+    /// Translates and zeroes the cache block containing `addr` for Zicboz
     /// (`cbo.zero`). Requires store permission (W, A, D) and writable RAM
     /// backing across the whole block (matching `supports_cbo_zero` in sail.json).
-    fn exec_cbo_zero(&mut self, vaddr: u64) -> Result<(), Trap> {
-        let paddr = self.translate(vaddr, Access::Store)?;
+    fn exec_cbo_zero(&mut self, addr: u64) -> Result<(), Trap> {
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         self.bus
             .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
@@ -1598,6 +1630,12 @@ impl Hart {
                 }
             }
             OPCODE_AMO => {
+                // Alignment faults precede translation, but still report the
+                // transformed address in mtval/stval.
+                let misaligned = |cause| {
+                    let (vaddr, _) = self.data_address(rs1);
+                    Err(Trap::exception(cause, vaddr))
+                };
                 let amo_size = || {
                     Ok(match instr.funct3() {
                         FUNCT3_AMO_32 => 4,
@@ -1612,7 +1650,7 @@ impl Hart {
                         }
                         let size = amo_size()?;
                         if !rs1.is_multiple_of(size) {
-                            return Err(Trap::exception(Exception::LoadMisalign, rs1));
+                            return misaligned(Exception::LoadMisalign);
                         }
                         let val = self.load(rs1, size, Access::Load)?;
                         let paddr = self.translate(rs1, Access::Load)?;
@@ -1625,7 +1663,7 @@ impl Hart {
                     FUNCT5_SC => {
                         let size = amo_size()?;
                         if !rs1.is_multiple_of(size) {
-                            return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                            return misaligned(Exception::StoreMisalign);
                         }
                         // Check translation and physical mapping before testing
                         // the reservation so a failing SC still reports page
@@ -1664,7 +1702,7 @@ impl Hart {
                             return illegal_instr;
                         }
                         if !rs1.is_multiple_of(size) {
-                            return Err(Trap::exception(Exception::StoreMisalign, rs1));
+                            return misaligned(Exception::StoreMisalign);
                         }
                         match funct5 {
                             FUNCT5_AMO_ADD => {
@@ -3494,6 +3532,204 @@ mod tests {
 
     fn make_sv39_pte(pa: u64, flags: u64) -> u64 {
         ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags
+    }
+
+    #[test]
+    fn ssnpm_bare_uses_effective_privilege_and_zero_extends() {
+        let mut hart = Hart::new();
+        // Bits 56 and 47 are both set, distinguishing zero from sign extension.
+        let addr = 0xff11_8000_0000_1000;
+        for (pmm, masked) in [
+            (0, addr),
+            (SENVCFG_PMM_7, 0x0111_8000_0000_1000),
+            (SENVCFG_PMM_16, 0x0000_8000_0000_1000),
+        ] {
+            hart.csrs.privilege = Privilege::Machine;
+            hart.csrs.write(SENVCFG, pmm).unwrap();
+            for (privilege, status, expected) in [
+                (Privilege::User, 0, masked),
+                (Privilege::User, MSTATUS_MXR, addr),
+                (Privilege::Supervisor, MSTATUS_SUM, addr),
+                (Privilege::Machine, 0, addr),
+                (Privilege::Machine, MSTATUS_MPRV, masked),
+                (Privilege::Machine, MSTATUS_MPRV | MSTATUS_MXR, addr),
+                (
+                    Privilege::Machine,
+                    MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT),
+                    addr,
+                ),
+            ] {
+                hart.csrs.privilege = privilege;
+                hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | status;
+                assert_eq!(hart.translate(addr, Access::Load), Ok(expected));
+                assert_eq!(hart.translate(addr, Access::Store), Ok(expected));
+                assert_eq!(hart.translate(addr, Access::Fetch), Ok(addr));
+            }
+        }
+    }
+
+    #[test]
+    fn ssnpm_sv39_masks_before_canonicality_and_tlb_lookup() {
+        let mut hart = Hart::new();
+        // Both physical addresses would lose a bit if masking reached the
+        // implicit PTE read or was applied again after translation.
+        let root = 1 << 49;
+        let page = 1 << 48;
+        hart.bus.add_ram(root, PAGE_SIZE);
+        hart.bus.add_ram(page, PAGE_SIZE);
+        let pte = make_sv39_pte(page, PTE_V | PTE_U | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D);
+        for vpn in [0, 511] {
+            hart.bus
+                .write(root + vpn * PTE_SIZE, 8, pte, Access::Store)
+                .unwrap();
+        }
+        let satp = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root >> PAGE_SHIFT);
+        hart.csrs.write(SATP, satp).unwrap();
+        hart.csrs.write(SENVCFG, SENVCFG_PMM_16).unwrap();
+        hart.csrs.privilege = Privilege::User;
+
+        let low = 0xabcd_0000_0000_0100;
+        let high = 0x1234_ffff_c000_0100;
+        hart.store(low, 8, 42).unwrap();
+        assert_eq!(hart.load(high, 8, Access::Load), Ok(42));
+        let hits = hart.tlb.hits;
+        assert_eq!(
+            hart.translate(high ^ (1 << 63), Access::Load),
+            Ok(page + 0x100)
+        );
+        assert_eq!(hart.tlb.hits, hits + 1);
+        assert_eq!(
+            hart.fetch_instr(low),
+            Err(Trap::exception(Exception::InstrPage, low))
+        );
+        // A mismatch below the tag still faults, even with a matching VPN cached.
+        assert_eq!(
+            hart.store(low | (1 << 47), 8, 0),
+            Err(Trap::exception(Exception::StorePage, 0xffff_8000_0000_0100))
+        );
+        assert_eq!(
+            hart.load(high + PAGE_SIZE, 8, Access::Load),
+            Err(Trap::exception(
+                Exception::LoadAccess,
+                0xffff_ffff_c000_1100
+            ))
+        );
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
+        hart.csrs.privilege = Privilege::User;
+        let tagged = 0x01ff_ffff_c000_0100;
+        assert_eq!(hart.load(tagged, 8, Access::Load), Ok(42));
+        assert_eq!(
+            hart.load(low, 8, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0xffcd_0000_0000_0100))
+        );
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_MXR;
+        assert_eq!(
+            hart.load(tagged, 8, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, tagged))
+        );
+    }
+
+    #[test]
+    fn ssnpm_split_access_masks_each_half() {
+        let mut hart = Hart::new();
+        let end = 1 << 48;
+        let addr = 0xabcd_ffff_ffff_fffc;
+        let value = 0x1122_3344_5566_7788;
+        hart.bus.add_ram(end - PAGE_SIZE, PAGE_SIZE);
+        hart.csrs.write(SENVCFG, SENVCFG_PMM_16).unwrap();
+        hart.csrs.privilege = Privilege::User;
+        assert_eq!(
+            hart.store(addr, 8, value),
+            Err(Trap::exception(Exception::StoreAccess, 0))
+        );
+        assert_eq!(hart.bus.read(end - 4, 4, Access::Load), Ok(0));
+        assert_eq!(
+            hart.load(addr, 8, Access::Load),
+            Err(Trap::exception(Exception::LoadAccess, 0))
+        );
+
+        hart.bus.add_ram(0, PAGE_SIZE);
+        hart.store(addr, 8, value).unwrap();
+        assert_eq!(hart.bus.read(0, 4, Access::Load), Ok(value >> 32));
+        assert_eq!(hart.load(addr, 8, Access::Load), Ok(value));
+    }
+
+    #[test]
+    fn ssnpm_atomics_and_cache_blocks_use_masked_addresses() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0, PAGE_SIZE);
+        let cbo = ENVCFG_CBZE | ENVCFG_CBCFE;
+        hart.csrs.write(MENVCFG, cbo).unwrap();
+        hart.csrs.write(SENVCFG, SENVCFG_PMM_16 | cbo).unwrap();
+        hart.csrs.privilege = Privilege::User;
+        let run = |hart: &mut Hart, insn: u32| {
+            hart.pc = 0;
+            hart.bus.write(0, 4, insn as u64, Access::Store).unwrap();
+            hart.execute()
+        };
+        let lr = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let sc = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let add = encode_r(FUNCT5_AMO_ADD << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+        let clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+        let zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+
+        hart.regs.set(1, 0xabcd_0000_0000_0100);
+        hart.regs.set(2, 5);
+        run(&mut hart, lr).unwrap();
+        assert_eq!(hart.reserve_addr, 0x100);
+        hart.regs.set(1, 0x1234_0000_0000_0100);
+        run(&mut hart, sc).unwrap();
+        assert_eq!(hart.regs.get(3), 0);
+        run(&mut hart, add).unwrap();
+        assert_eq!(hart.regs.get(3), 5);
+        assert_eq!(hart.bus.read(0x100, 4, Access::Load), Ok(10));
+
+        hart.regs.set(1, 0xabcd_0000_0000_0101);
+        assert_eq!(
+            run(&mut hart, lr),
+            Err(Trap::exception(Exception::LoadMisalign, 0x101))
+        );
+        for insn in [sc, add] {
+            assert_eq!(
+                run(&mut hart, insn),
+                Err(Trap::exception(Exception::StoreMisalign, 0x101))
+            );
+        }
+        run(&mut hart, clean).unwrap();
+        run(&mut hart, zero).unwrap();
+        assert_eq!(hart.bus.read(0x100, 4, Access::Load), Ok(0));
+
+        hart.regs.set(1, 0xabcd_0000_0000_2004);
+        for insn in [sc, add, clean, zero] {
+            assert_eq!(
+                run(&mut hart, insn),
+                Err(Trap::exception(Exception::StoreAccess, 0x2004))
+            );
+        }
+    }
+
+    #[test]
+    fn ssnpm_trap_reports_transformed_address_after_offset() {
+        for (deleg, tval) in [(0, MTVAL), (1 << Exception::LoadAccess as u64, STVAL)] {
+            let mut hart = Hart::new();
+            hart.bus.add_ram(0, PAGE_SIZE);
+            hart.csrs.write(MEDELEG, deleg).unwrap();
+            hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
+            hart.csrs.privilege = Privilege::User;
+            let ld = encode_i(-8, 1, FUNCT3_LD, 2, OPCODE_LOAD);
+            hart.bus.write(0, 4, ld as u64, Access::Store).unwrap();
+            hart.regs.set(1, 0x8000_0000_0000_0000);
+            hart.step();
+            // The subtraction borrows from the tag before the top seven bits are cleared.
+            let addr = 0x01ff_ffff_ffff_fff8;
+            assert_eq!(
+                hart.last_trap,
+                Some(Trap::exception(Exception::LoadAccess, addr))
+            );
+            assert_eq!(hart.csrs.read(tval), Ok(addr));
+        }
     }
 
     #[test]

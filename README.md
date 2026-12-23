@@ -56,6 +56,18 @@ Compare against the Sail reference model:
     make sail riscv-tests/isa/rv64ui-p-add
     make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 
+## User-mode pointer masking
+
+With Ssnpm and Supm, supervisor software can use `senvcfg.PMM` (bits 33–32)
+to select how many high bits U-mode data pointers can use for tags. Write
+`00` to disable masking (the reset value), `10` for 7 bits, or `11` for 16.
+Writing `01` preserves the previous setting.
+
+Bare mode clears the tag bits. Sv39 sign-extends the remaining address
+before checking that it is canonical. Data faults report the transformed
+address. `MPRV` selects the effective privilege and `MXR` disables masking
+even in Bare mode. Instruction fetches always use the full address.
+
 ## Performance monitoring
 
 All 29 RV64 HPM counters support Sscofpmf. In the low 56 bits of
