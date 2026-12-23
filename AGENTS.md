@@ -89,20 +89,28 @@ dependencies). RTL is intended but not yet present.
   Each carries an `Access` (`Fetch`/`Load`/`Store`) down to `Bus` so a miss
   names the right cause, and the AMOs read with `Access::Store` since an AMO
   reports a store/AMO fault for both halves of its read-modify-write.
-  `Hart::data_address` applies Ssnpm/Supm pointer masking (`senvcfg.PMM`) to
-  effective U-mode data accesses when MXR is clear. `Hart::translate_access`
-  keeps the transformed address for faults and bypasses paging in effective
-  M-mode or Bare mode. For Sv39 it checks canonicality and consults the
-  software TLB (`src/tlb.rs`). On a miss or permission/D-bit mismatch it
-  walks three levels, enforcing
-  `Svpbmt` (`menvcfg.PBMTE` + leaf `PBMT` bits 62:61) and `Svnapot` (leaf bit
-  63 for 64 KiB regions cached as individual 4 KiB translations). A fault
-  reading a PTE keeps the cause the walk raised and reports the virtual
-  address that started the walk.
-- `src/tlb.rs` — set-associative Sv39 software TLB with separate tables for
-  4 KiB, 2 MiB, and 1 GiB pages, ASID/global tagging, dynamic `pte_permits`
-  checking against current privilege and `mstatus.{SUM,MXR}`, and
-  `sfence.vma`/`sinval.vma` invalidation.
+  `Hart::data_address_mode` (wrapped by `Hart::data_address`) applies
+  Ssnpm/Supm/H pointer masking (`senvcfg.PMM`, `henvcfg.PMM`, and
+  `hstatus.HUPMM` for U-mode `HLV`/`HSV` with `SPVP=0`) when `MXR` is clear
+  and the access is not `HLVX`. `Hart::translate_access_mode` keeps the
+  transformed address and `GVA` flag for faults, bypasses paging in effective
+  M-mode or Bare mode, and handles both single-stage HS/U Sv39 and two-stage
+  VS/VU (plus `HLV`/`HLVX`/`HSV` and `MPRV=1 && MPV=1`) Sv39 + Sv39x4
+  translation (`Hart::translate_gstage`, 41-bit GPA, 16 KiB root table,
+  14-bit `VMID`). Both stages consult dedicated software TLBs (`src/tlb.rs`),
+  enforce `Svpbmt` (`menvcfg.PBMTE` for G-stage, `menvcfg.PBMTE & henvcfg.PBMTE`
+  for VS-stage) and `Svnapot` (64 KiB regions cached as individual 4 KiB
+  translations), and report transformed pseudoinstructions (`0x3000`/`0x3020`
+  in `mtinst`/`htinst`) plus `gpa >> 2` in `mtval2`/`htval` on guest-page
+  faults. A fault reading a PTE keeps the cause the walk raised and reports
+  the virtual address that started the walk.
+- `src/tlb.rs` — set-associative software TLBs: `Tlb` (HS/U Sv39), `VsTlb`
+  (VS-stage Sv39 tagged by VMID/ASID/vsatp_ppn with per-VMID global pages),
+  and `GTlb` (G-stage Sv39x4 tagged by VMID/hgatp_ppn over 29-bit GPNs,
+  ignoring `PTE_G`), each with separate 4 KiB, 2 MiB, and 1 GiB tables,
+  dynamic permission checking (`SUM`/`MXR`/`HLVX`), and
+  `sfence.vma`/`sinval.vma`/`hfence.vvma`/`hinval.vvma`/`hfence.gvma`/`hinval.gvma`
+  invalidation.
 - `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
@@ -189,13 +197,16 @@ in the same change:
 `tests/arch_tests.rs` needs no manual group list.
 
 Currently implemented in the hart: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, V, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca +
-Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl,
-Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39,
-Svbare, Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, Ssnpm, Supm,
-and Sstc.
-`misa` is read-only and currently advertises `I M A F D B C V S U` plus `MXL=64`
-(matching the arch-test config).
+(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, H (v1.0, Sv39x4 G-stage, 14-bit VMID,
+GEILEN=0), V, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcd + Zcmop),
+Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause, Zic64b,
+Zicbom, Zicbop, Zicboz, Zkt, and M/HS/U/VS/VU modes with Sv39, Sv39x4, Svbare,
+Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, Ssnpm, Supm, and Sstc.
+`misa` is read-only and currently advertises `I M A F D H B C V S U` plus
+`MXL=64`. (`H` is omitted from `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
+because the Sail 0.13.1 reference model does not yet support H; the four `Sm`
+arch tests whose Sail signatures assert non-H `mideleg`/`mie`/`mip` masks are
+ignored via `IGNORED_ARCH_TESTS` in `build.rs`.)
 
 ## Style
 

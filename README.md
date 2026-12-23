@@ -97,6 +97,27 @@ Compare against the Sail reference model:
     make sail riscv-tests/isa/rv64ui-p-add
     make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 
+## Hypervisor extension
+
+The hart implements the RISC-V Hypervisor (`H` v1.0) extension alongside M/HS/U
+and virtualized VS/VU execution modes (`misa.H` is advertised).
+
+- **Two-stage address translation**: VS-stage supports `Bare` and `Sv39`
+  (`vsatp`); G-stage supports `Bare` and `Sv39x4` (`hgatp`, 41-bit guest
+  physical addresses, 16 KiB-aligned root table, 14-bit `VMID`), with dedicated
+  VS and G-stage TLBs, `Svnapot`, `Svpbmt` (`henvcfg.PBMTE` gated by
+  `menvcfg.PBMTE`), and `Svade`/`Svadu`.
+- **Instructions**: `HLV.{B,BU,H,HU,W,WU,D}`, `HLVX.{HU,WU}`, `HSV.{B,H,W,D}`,
+  `HFENCE.VVMA`, `HFENCE.GVMA`, plus Svinval `HINVAL.VVMA` and `HINVAL.GVMA`.
+- **CSRs and traps**: Full M/H/VS CSRs (`mtval2`, `mtinst`, `hstatus`,
+  `hedeleg`, `hideleg`, `hie`, `htimedelta`, `hcounteren`, `hgeie`, `henvcfg`,
+  `htval`, `hip`, `hvip`, `htinst`, `hgatp`, `hgeip`, `vsstatus`, `vsie`,
+  `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`, `vsip`, `vstimecmp`,
+  `vsatp`), `GEILEN=0` (`hgeip`/`hgeie`/`hstatus.VGEIN` read-only zero),
+  three-level trap and interrupt delegation, `VirtualInstr` vs `IllegalInstr`
+  checks, `vstimecmp` + `htimedelta` Sstc timers, `mhpmevent.{VSINH,VUINH}`,
+  and `henvcfg.PMM`/`hstatus.HUPMM` pointer masking.
+
 ## Vector extension
 
 The hart implements RVV 1.0 with 32 vector registers, VLEN=256 and ELEN=64.
