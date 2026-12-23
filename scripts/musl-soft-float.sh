@@ -22,7 +22,7 @@ CROSS="${LINUX_CROSS_COMPILE:-riscv64-linux-gnu-}"
 ARCH_FLAGS="-march=rv64imac_zicsr_zifencei -mabi=lp64"
 PREFIX="${OUT}/sysroot"
 
-if [[ ! -d "${PREFIX}/include/asm" ]]; then
+if [[ ! -f "${OUT}/.complete" ]]; then
     rm -rf "${OUT}/src" "${PREFIX}"
     git -c advice.detachedHead=false clone -q --depth 1 --branch "${MUSL_TAG}" "${MUSL_URL}" "${OUT}/src" >&2
     if [[ "$(git -C "${OUT}/src" rev-parse HEAD)" != "${MUSL_COMMIT}" ]]; then
@@ -34,13 +34,15 @@ if [[ ! -d "${PREFIX}/include/asm" ]]; then
         CC="${CROSS}gcc ${ARCH_FLAGS}" LIBCC=" " \
             ./configure --target=riscv64 --prefix="${PREFIX}" --disable-shared --disable-wrapper
         make -j"${JOBS:-4}" install AR="${CROSS}ar" RANLIB="${CROSS}ranlib"
-        # The kernel's headers do not depend on the ABI. Copied last, asm/ marks
-        # this as finished.
+        # The kernel's headers do not depend on the ABI. Some netfilter ones have
+        # names that differ only in case, which macOS cannot store.
         kernel_headers="/usr/${CROSS%-}/include"
         [[ -d "${kernel_headers}/asm" ]] \
             || kernel_headers="$("${CROSS}gcc" -print-sysroot)/usr/include"
-        cp -R "${kernel_headers}"/{linux,asm-generic,mtd,asm} "${PREFIX}/include/"
+        tar -C "${kernel_headers}" --exclude='linux/netfilter*' -cf - linux asm asm-generic mtd \
+            | tar -C "${PREFIX}/include" -xf -
     ) >&2
+    touch "${OUT}/.complete"
 fi
 
 LIBGCC="$(riscv64-unknown-elf-gcc -march=rv64imac -mabi=lp64 -print-libgcc-file-name)"

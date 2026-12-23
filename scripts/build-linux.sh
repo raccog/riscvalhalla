@@ -201,7 +201,8 @@ mkdir -p "${BB_OUT}" "${OUT}"
 
 BB_MAKE=(make -C busybox O="${BB_OUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}")
 if [[ "${ISA}" == rv64imac ]]; then
-    BB_MAKE+=(CC="$(scripts/musl-soft-float.sh "${OUT}/build/musl")")
+    MUSL_CC="$(scripts/musl-soft-float.sh "${OUT}/build/musl")"
+    BB_MAKE+=(CC="${MUSL_CC}")
 fi
 
 if [[ ! -f "${BB_OUT}/.config" ]]; then
