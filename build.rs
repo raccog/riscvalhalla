@@ -61,7 +61,7 @@ fn discover_tests(isa_dir: &Path) -> BTreeMap<String, Vec<String>> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("rv64") {
+        if !name.starts_with("rv64") && !name.starts_with("hypervisor-") {
             continue;
         }
         if let Some((suite, _)) = split_suite_and_case(name) {
@@ -160,11 +160,39 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
     "rv64ssvnapot-p",
     "rv64mi-p",
     "rv64mzicbo-p",
+    "hypervisor-p",
 ];
 
 // Individual tests within an enabled suite that depend on optional features
 // not yet implemented.
 const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
+
+// Arch tests whose golden signatures come from Sail 0.13.1, which does not
+// implement the H extension and therefore expects non-H mideleg/mie/mip masks.
+const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
+    (
+        "priv/Sm/Sm_mcsr_access-00.elf",
+        "Sail 0.13.1 reference lacks H extension (mideleg/mie/mip masks)",
+    ),
+    (
+        "priv/Sm/Sm_mcsr_walk-00.elf",
+        "Sail 0.13.1 reference lacks H extension (mideleg mask)",
+    ),
+    (
+        "priv/Sm/Sm_mcsr_walk-01.elf",
+        "Sail 0.13.1 reference lacks H extension (mie mask)",
+    ),
+    (
+        "priv/Sm/Sm_mcsr_walk-02.elf",
+        "Sail 0.13.1 reference lacks H extension (mip mask)",
+    ),
+];
+
+fn arch_ignore_reason(rel_path: &str) -> Option<&'static str> {
+    IGNORED_ARCH_TESTS
+        .iter()
+        .find_map(|&(test, reason)| (test == rel_path).then_some(reason))
+}
 
 fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
     if !ENABLED_RISCV_TEST_SUITES.contains(&suite) {
@@ -233,6 +261,9 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
                 let fn_name = sanitize_ident(stem);
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();
+                if let Some(reason) = arch_ignore_reason(&rel_path) {
+                    writeln!(out, "        #[ignore = {reason:?}]").unwrap();
+                }
                 writeln!(out, "        fn {fn_name}() {{").unwrap();
                 writeln!(
                     out,

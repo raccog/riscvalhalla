@@ -19,7 +19,7 @@ pub use clint::Clint;
 pub use elf::Elf;
 pub use hart::Hart;
 pub use plic::Plic;
-pub use tlb::Tlb;
+pub use tlb::{GTlb, Tlb, VsTlb};
 pub use trap::{Exception, Interrupt, Trap};
 pub use uart::Uart16550;
 pub use virtio::VirtioBlk;

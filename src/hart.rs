@@ -4,7 +4,7 @@ use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers, VectorRegisters};
-use crate::tlb::{Tlb, pte_permits_rwx};
+use crate::tlb::{GTlb, Tlb, VsTlb, g_pte_permits_rwx, pte_permits_rwx, vs_pte_permits_rwx};
 use crate::trap::{Exception, Interrupt, Trap};
 
 /// Upper bound on cycles spent stalled inside WFI or WRS.NTO before retiring
@@ -28,6 +28,14 @@ struct WaitState {
     waited: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemMode {
+    Normal,
+    Hlv,
+    Hlvx,
+    Hsv,
+}
+
 /// Architectural cache block size for Zic64b/Zicbom/Zicboz (matches
 /// `CACHE_BLOCK_SIZE` in `riscvalhalla-rv64gc.yaml` and `cache_block_size_exp: 6`
 /// in `sail.json`).
@@ -41,6 +49,8 @@ pub struct Hart {
     pub vregs: VectorRegisters,
     pub csrs: Csrs,
     pub tlb: Tlb,
+    pub vs_tlb: VsTlb,
+    pub g_tlb: GTlb,
     pub halted: bool,
 
     pub reserve_valid: bool,
@@ -72,6 +82,8 @@ impl Hart {
             vregs: VectorRegisters::default(),
             csrs: Csrs::new(),
             tlb: Tlb::new(),
+            vs_tlb: VsTlb::new(),
+            g_tlb: GTlb::new(),
             halted: false,
             reserve_valid: false,
             reserve_addr: 0,
@@ -86,6 +98,8 @@ impl Hart {
     pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
         self.bus.load_elf(elf)?;
         self.tlb.flush_all();
+        self.vs_tlb.flush_all();
+        self.g_tlb.flush_all();
         self.pc = elf.header.entry;
         Ok(())
     }
@@ -98,6 +112,8 @@ impl Hart {
     ) -> Result<(), &'static str> {
         self.bus.load_elf_into_ram(elf, dram_base, dram_size)?;
         self.tlb.flush_all();
+        self.vs_tlb.flush_all();
+        self.g_tlb.flush_all();
         self.pc = elf.header.entry;
         Ok(())
     }
@@ -117,6 +133,8 @@ impl Hart {
         self.vregs.clear();
         self.csrs.reset();
         self.tlb.reset();
+        self.vs_tlb.reset();
+        self.g_tlb.reset();
         self.bus.reset_devices();
         self.halted = false;
         self.reserve_valid = false;
@@ -136,65 +154,395 @@ impl Hart {
         }
     }
 
-    fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
-        match access {
-            Access::Fetch => Trap::exception(Exception::InstrPage, vaddr),
-            Access::Load => Trap::exception(Exception::LoadPage, vaddr),
-            Access::Store => Trap::exception(Exception::StorePage, vaddr),
+    fn page_fault(&self, vaddr: u64, access: Access, gva: bool) -> Trap {
+        let cause = match access {
+            Access::Fetch => Exception::InstrPage,
+            Access::Load => Exception::LoadPage,
+            Access::Store => Exception::StorePage,
+        };
+        Trap::guest_exception(cause, vaddr, gva)
+    }
+
+    fn guest_page_fault(&self, gva: u64, gpa: u64, access: Access, inst: u64) -> Trap {
+        let cause = match access {
+            Access::Fetch => Exception::InstrGuestPage,
+            Access::Load => Exception::LoadGuestPage,
+            Access::Store => Exception::StoreGuestPage,
+        };
+        Trap::guest_page_fault(cause, gva, gpa, inst)
+    }
+
+    fn effective_vmid(&self) -> u16 {
+        let hgatp = self.csrs.regs[HGATP as usize];
+        if hgatp >> HGATP_MODE_SHIFT == HGATP_MODE_BARE {
+            0
+        } else {
+            ((hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT) as u16
         }
     }
 
-    /// Return the masked address and effective privilege for an explicit data
-    /// access. MPRV selects the privilege for both masking and translation.
-    pub fn data_address(&self, addr: u64) -> (u64, Privilege) {
+    fn data_address_mode(&self, addr: u64, mode: MemMode) -> (u64, Privilege, bool) {
         let mstatus = self.csrs.regs[MSTATUS as usize];
-        let privilege = if mstatus & MSTATUS_MPRV != 0 {
-            Privilege::from_bits(mstatus >> MSTATUS_MPP_SHIFT).unwrap_or(Privilege::User)
-        } else {
-            self.csrs.privilege
+        let (privilege, virt) = match mode {
+            MemMode::Hlv | MemMode::Hlvx | MemMode::Hsv => {
+                let priv_eff = if (self.csrs.regs[HSTATUS as usize] & HSTATUS_SPVP) != 0 {
+                    Privilege::Supervisor
+                } else {
+                    Privilege::User
+                };
+                (priv_eff, true)
+            }
+            MemMode::Normal => {
+                if self.csrs.privilege == Privilege::Machine && (mstatus & MSTATUS_MPRV) != 0 {
+                    let priv_eff = Privilege::from_bits(mstatus >> MSTATUS_MPP_SHIFT)
+                        .unwrap_or(Privilege::User);
+                    let v_eff = priv_eff != Privilege::Machine && (mstatus & MSTATUS_MPV) != 0;
+                    (priv_eff, v_eff)
+                } else {
+                    (self.csrs.privilege, self.csrs.v)
+                }
+            }
         };
 
-        // Ssnpm controls only U-mode data accesses. MXR suppresses masking
-        // even in Bare mode, where it has no effect on page permissions.
-        if privilege != Privilege::User || mstatus & MSTATUS_MXR != 0 {
-            return (addr, privilege);
+        // HLVX is an execute-like read and bypasses pointer masking; M-mode has no Smmpm.
+        if mode == MemMode::Hlvx || privilege == Privilege::Machine {
+            return (addr, privilege, virt);
         }
-        let pmlen = match self.csrs.regs[SENVCFG as usize] & SENVCFG_PMM_MASK {
-            SENVCFG_PMM_7 => 7,
-            SENVCFG_PMM_16 => 16,
-            _ => return (addr, privilege),
+        let vsstatus = self.csrs.regs[VSSTATUS as usize];
+        let mxr = (mstatus & MSTATUS_MXR) != 0 || (virt && (vsstatus & MSTATUS_MXR) != 0);
+        if mxr {
+            return (addr, privilege, virt);
+        }
+        // Ssnpm + Supm + H: henvcfg.PMM governs VS-mode, hstatus.HUPMM governs U-mode
+        // HLV/HSV with SPVP=0, and senvcfg.PMM governs U/VU-mode (and M/HS HLV/HSV SPVP=0).
+        let pmlen = if !virt && privilege == Privilege::Supervisor {
+            return (addr, privilege, virt);
+        } else if virt && privilege == Privilege::Supervisor {
+            match self.csrs.effective_henvcfg() & SENVCFG_PMM_MASK {
+                SENVCFG_PMM_7 => 7,
+                SENVCFG_PMM_16 => 16,
+                _ => return (addr, privilege, virt),
+            }
+        } else if self.csrs.privilege == Privilege::User
+            && !self.csrs.v
+            && mode != MemMode::Normal
+        {
+            match self.csrs.regs[HSTATUS as usize] & HSTATUS_HUPMM_MASK {
+                HSTATUS_HUPMM_7 => 7,
+                HSTATUS_HUPMM_16 => 16,
+                _ => return (addr, privilege, virt),
+            }
+        } else {
+            match self.csrs.regs[SENVCFG as usize] & SENVCFG_PMM_MASK {
+                SENVCFG_PMM_7 => 7,
+                SENVCFG_PMM_16 => 16,
+                _ => return (addr, privilege, virt),
+            }
         };
-        let vaddr = if self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT == SATP_MODE_BARE {
+
+        let satp = self.csrs.regs[if virt { VSATP } else { SATP } as usize];
+        let vaddr = if satp >> SATP_MODE_SHIFT == SATP_MODE_BARE {
             addr & (u64::MAX >> pmlen)
         } else {
             // Only the tag bits are replaced. Sv39 still checks the remaining
             // high bits for a canonical address before consulting the TLB.
             sext(addr, 64 - pmlen) as u64
         };
+        (vaddr, privilege, virt)
+    }
+
+    /// Return the masked address and effective privilege for an explicit data
+    /// access. MPRV selects the privilege (and MPV virtualization) for both
+    /// masking and translation.
+    pub fn data_address(&self, addr: u64) -> (u64, Privilege) {
+        let (vaddr, privilege, _) = self.data_address_mode(addr, MemMode::Normal);
         (vaddr, privilege)
     }
 
     pub fn translate(&mut self, addr: u64, access: Access) -> Result<u64, Trap> {
-        self.translate_access(addr, access).map(|(_, paddr)| paddr)
+        self.translate_access_mode(addr, access, MemMode::Normal)
+            .map(|(_, paddr, _)| paddr)
     }
 
-    /// Return both the address reported in `mtval`/`stval` on a bus fault and the
-    /// physical address. Instruction fetches bypass MPRV and pointer masking.
-    fn translate_access(&mut self, addr: u64, access: Access) -> Result<(u64, u64), Trap> {
-        let (vaddr, privilege) = if access == Access::Fetch {
-            (addr, self.csrs.privilege)
+    /// G-stage Sv39x4 translation (`gpa -> spa`). Used both for final guest
+    /// physical addresses (`is_for_vs_pt = false`) and implicit VS-stage PTE
+    /// reads/writes (`is_for_vs_pt = true`, which report pseudoinstruction
+    /// `0x3000`/`0x3020` in `mtinst`/`htinst` and ignore `MXR`/`HLVX`).
+    fn translate_gstage(
+        &mut self,
+        gpa: u64,
+        access: Access,
+        trap_access: Access,
+        gva: u64,
+        hlvx: bool,
+        is_for_vs_pt: bool,
+    ) -> Result<u64, Trap> {
+        let hgatp = self.csrs.regs[HGATP as usize];
+        if hgatp >> HGATP_MODE_SHIFT == HGATP_MODE_BARE {
+            return Ok(gpa);
+        }
+
+        let tinst = if !is_for_vs_pt {
+            0
+        } else if access == Access::Store {
+            0x3020
         } else {
-            self.data_address(addr)
+            0x3000
         };
+        let gpf = self.guest_page_fault(gva, gpa, trap_access, tinst);
+
+        if (gpa >> SV39X4_GPA_BITS) != 0 {
+            return Err(gpf);
+        }
+
+        let vmid = ((hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT) as u16;
+        let hgatp_ppn = hgatp & HGATP_PPN_MASK;
+        let mxr = !is_for_vs_pt && (self.csrs.regs[MSTATUS as usize] & MSTATUS_MXR) != 0;
+        let eff_hlvx = !is_for_vs_pt && hlvx;
+
+        if let Some(spa) = self
+            .g_tlb
+            .lookup(gpa, vmid, hgatp_ppn, access, eff_hlvx, mxr)
+        {
+            return Ok(spa);
+        }
+
+        let mut root = hgatp_ppn << PAGE_SHIFT;
+        let menvcfg = self.csrs.regs[MENVCFG as usize];
+        let pbmte = (menvcfg & MENVCFG_PBMTE) != 0;
+        let g_hw_ad = self.hw_ad_update || (menvcfg & MENVCFG_ADUE) != 0;
+
+        for i in (0..PAGE_LEVELS).rev() {
+            let vpn_mask = if i == PAGE_LEVELS - 1 {
+                SV39X4_ROOT_VPN_MASK
+            } else {
+                PAGE_VPN_MASK
+            };
+            let vpn = (gpa >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & vpn_mask;
+            let pte_addr = root + vpn * PTE_SIZE;
+            let mut pte = self
+                .bus
+                .read(pte_addr, PTE_SIZE, trap_access)
+                .map_err(|mut trap| {
+                    trap.val = gva;
+                    trap.gva = true;
+                    trap
+                })?;
+
+            let readable = (pte & PTE_R) != 0;
+            let writeable = (pte & PTE_W) != 0;
+            if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0 {
+                return Err(gpf);
+            }
+
+            if !readable && (pte & PTE_X) == 0 {
+                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) != 0 {
+                    return Err(gpf);
+                }
+                root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
+                continue;
+            }
+
+            let pbmt = (pte & PTE_PBMT_MASK) >> PTE_PBMT_SHIFT;
+            if pbmt != PTE_PBMT_PMA && (!pbmte || pbmt == PTE_PBMT_RESERVED) {
+                return Err(gpf);
+            }
+
+            let mut ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+            if pte & PTE_N != 0 {
+                if i != 0 || ppn & NAPOT_64K_PPN_MASK != NAPOT_64K_PPN_ENCODING {
+                    return Err(gpf);
+                }
+                ppn = (ppn & !NAPOT_64K_PPN_MASK) | (vpn & NAPOT_64K_PPN_MASK);
+            }
+            let low = (1 << (PAGE_VPN_BITS * i)) - 1;
+            if (ppn & low) != 0 {
+                return Err(gpf);
+            }
+
+            let mut flags = (pte & 0xff) as u8;
+            if !g_pte_permits_rwx(flags, access, eff_hlvx, mxr) {
+                return Err(gpf);
+            }
+
+            let need_a = (pte & PTE_A) == 0;
+            let need_d = access == Access::Store && (pte & PTE_D) == 0;
+            if need_a || need_d {
+                if g_hw_ad {
+                    pte |= PTE_A | if access == Access::Store { PTE_D } else { 0 };
+                    self.bus
+                        .write(pte_addr, PTE_SIZE, pte, trap_access)
+                        .map_err(|mut trap| {
+                            trap.val = gva;
+                            trap.gva = true;
+                            trap
+                        })?;
+                    flags = (pte & 0xff) as u8;
+                } else {
+                    return Err(gpf);
+                }
+            }
+
+            let spa_base = ppn << PAGE_SHIFT;
+            self.g_tlb
+                .insert(i as u8, gpa, spa_base, vmid, hgatp_ppn, flags);
+
+            let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
+            return Ok(spa_base | (gpa & offset_mask));
+        }
+
+        Err(gpf)
+    }
+
+    /// Return the transformed address reported in `mtval`/`stval`, the physical
+    /// address, and whether the access targets guest virtual space (`GVA`).
+    /// Instruction fetches bypass MPRV/MPV and pointer masking.
+    fn translate_access_mode(
+        &mut self,
+        addr: u64,
+        access: Access,
+        mode: MemMode,
+    ) -> Result<(u64, u64, bool), Trap> {
+        let (vaddr, privilege, virt) = if access == Access::Fetch {
+            (addr, self.csrs.privilege, self.csrs.v)
+        } else {
+            self.data_address_mode(addr, mode)
+        };
+        if privilege == Privilege::Machine {
+            return Ok((vaddr, vaddr, false));
+        }
+
+        if virt {
+            let hlvx = mode == MemMode::Hlvx;
+            let vsatp = self.csrs.regs[VSATP as usize];
+            if vsatp >> SATP_MODE_SHIFT == SATP_MODE_BARE {
+                let spa = self.translate_gstage(vaddr, access, access, vaddr, hlvx, false)?;
+                return Ok((vaddr, spa, true));
+            }
+
+            if sext(vaddr, 39) != (vaddr as i64) {
+                return Err(self.page_fault(vaddr, access, true));
+            }
+
+            let vmid = self.effective_vmid();
+            let asid = ((vsatp & SATP_ASID_MASK) >> SATP_ASID_SHIFT) as u16;
+            let vsatp_ppn = vsatp & SATP_PPN_MASK;
+            let vsstatus = self.csrs.regs[VSSTATUS as usize];
+            let sum = (vsstatus & MSTATUS_SUM) != 0;
+            let vs_mxr = ((self.csrs.regs[MSTATUS as usize] | vsstatus) & MSTATUS_MXR) != 0;
+
+            if let Some(gpa) = self.vs_tlb.lookup(
+                vaddr, vmid, asid, vsatp_ppn, access, hlvx, privilege, sum, vs_mxr,
+            ) {
+                let spa = self.translate_gstage(gpa, access, access, vaddr, hlvx, false)?;
+                return Ok((vaddr, spa, true));
+            }
+
+            let mut root = vsatp_ppn << PAGE_SHIFT;
+            let henvcfg = self.csrs.effective_henvcfg();
+            let pbmte = (henvcfg & MENVCFG_PBMTE) != 0;
+            let vs_hw_ad = self.hw_ad_update || (henvcfg & MENVCFG_ADUE) != 0;
+
+            for i in (0..PAGE_LEVELS).rev() {
+                let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
+                let pte_gpa = root + vpn * PTE_SIZE;
+                let pte_spa =
+                    self.translate_gstage(pte_gpa, Access::Load, access, vaddr, false, true)?;
+                let mut pte = self
+                    .bus
+                    .read(pte_spa, PTE_SIZE, access)
+                    .map_err(|mut trap| {
+                        trap.val = vaddr;
+                        trap.gva = true;
+                        trap
+                    })?;
+
+                let readable = (pte & PTE_R) != 0;
+                let writeable = (pte & PTE_W) != 0;
+                if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0
+                {
+                    return Err(self.page_fault(vaddr, access, true));
+                }
+
+                if !readable && (pte & PTE_X) == 0 {
+                    if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) != 0 {
+                        return Err(self.page_fault(vaddr, access, true));
+                    }
+                    root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
+                    continue;
+                }
+
+                let pbmt = (pte & PTE_PBMT_MASK) >> PTE_PBMT_SHIFT;
+                if pbmt != PTE_PBMT_PMA && (!pbmte || pbmt == PTE_PBMT_RESERVED) {
+                    return Err(self.page_fault(vaddr, access, true));
+                }
+
+                let mut ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
+                if pte & PTE_N != 0 {
+                    if i != 0 || ppn & NAPOT_64K_PPN_MASK != NAPOT_64K_PPN_ENCODING {
+                        return Err(self.page_fault(vaddr, access, true));
+                    }
+                    ppn = (ppn & !NAPOT_64K_PPN_MASK) | (vpn & NAPOT_64K_PPN_MASK);
+                }
+                let low = (1 << (PAGE_VPN_BITS * i)) - 1;
+                if (ppn & low) != 0 {
+                    return Err(self.page_fault(vaddr, access, true));
+                }
+
+                let mut flags = (pte & 0xff) as u8;
+                if !vs_pte_permits_rwx(flags, access, hlvx, privilege, sum, vs_mxr) {
+                    return Err(self.page_fault(vaddr, access, true));
+                }
+
+                let need_a = (pte & PTE_A) == 0;
+                let need_d = access == Access::Store && (pte & PTE_D) == 0;
+                if need_a || need_d {
+                    if vs_hw_ad {
+                        // Updating VS-stage PTE A/D bits performs an implicit store through G-stage.
+                        let pte_spa_w = self.translate_gstage(
+                            pte_gpa,
+                            Access::Store,
+                            access,
+                            vaddr,
+                            false,
+                            true,
+                        )?;
+                        pte |= PTE_A | if access == Access::Store { PTE_D } else { 0 };
+                        self.bus
+                            .write(pte_spa_w, PTE_SIZE, pte, access)
+                            .map_err(|mut trap| {
+                                trap.val = vaddr;
+                                trap.gva = true;
+                                trap
+                            })?;
+                        flags = (pte & 0xff) as u8;
+                    } else {
+                        return Err(self.page_fault(vaddr, access, true));
+                    }
+                }
+
+                let gpa_base = ppn << PAGE_SHIFT;
+                self.vs_tlb
+                    .insert(i as u8, vaddr, gpa_base, vmid, vsatp_ppn, asid, flags);
+
+                let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
+                let gpa = gpa_base | (vaddr & offset_mask);
+                let spa = self.translate_gstage(gpa, access, access, vaddr, hlvx, false)?;
+                return Ok((vaddr, spa, true));
+            }
+
+            return Err(self.page_fault(vaddr, access, true));
+        }
+
         let satp = self.csrs.regs[SATP as usize];
-        let mode = satp >> SATP_MODE_SHIFT;
+        let satp_mode = satp >> SATP_MODE_SHIFT;
         let mstatus = self.csrs.regs[MSTATUS as usize];
-        if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
-            return Ok((vaddr, vaddr));
+        if satp_mode == SATP_MODE_BARE {
+            return Ok((vaddr, vaddr, false));
         }
 
         if sext(vaddr, 39) != (vaddr as i64) {
-            return Err(self.page_fault(vaddr, access));
+            return Err(self.page_fault(vaddr, access, false));
         }
 
         let asid = ((satp & SATP_ASID_MASK) >> SATP_ASID_SHIFT) as u16;
@@ -203,10 +551,13 @@ impl Hart {
             .tlb
             .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
         {
-            return Ok((vaddr, paddr));
+            return Ok((vaddr, paddr, false));
         }
 
         let mut root = satp_ppn << PAGE_SHIFT;
+        let menvcfg = self.csrs.regs[MENVCFG as usize];
+        let pbmte = (menvcfg & MENVCFG_PBMTE) != 0;
+        let hw_ad = self.hw_ad_update || (menvcfg & MENVCFG_ADUE) != 0;
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte_addr = root + vpn * PTE_SIZE;
@@ -221,14 +572,14 @@ impl Hart {
             let writeable = (pte & PTE_W) != 0;
             // Write-without-read is reserved
             if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0 {
-                return Err(self.page_fault(vaddr, access));
+                return Err(self.page_fault(vaddr, access, false));
             }
 
             // Neither R nor X means this PTE points to the next level
             if !readable && (pte & PTE_X) == 0 {
                 // N and PBMT are reserved on non-leaves even with both extensions enabled.
                 if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) != 0 {
-                    return Err(self.page_fault(vaddr, access));
+                    return Err(self.page_fault(vaddr, access, false));
                 }
                 root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
                 continue;
@@ -237,16 +588,15 @@ impl Hart {
             // Svpbmt: leaf PTE PBMT bits are reserved (must be 0) while menvcfg.PBMTE=0,
             // and encoding 0b11 is always reserved.
             let pbmt = (pte & PTE_PBMT_MASK) >> PTE_PBMT_SHIFT;
-            let pbmte = (self.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE) != 0;
             if pbmt != PTE_PBMT_PMA && (!pbmte || pbmt == PTE_PBMT_RESERVED) {
-                return Err(self.page_fault(vaddr, access));
+                return Err(self.page_fault(vaddr, access, false));
             }
 
             let mut ppn = (pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK;
             if pte & PTE_N != 0 {
                 // Svnapot 1.0 defines only 64 KiB regions at level 0.
                 if i != 0 || ppn & NAPOT_64K_PPN_MASK != NAPOT_64K_PPN_ENCODING {
-                    return Err(self.page_fault(vaddr, access));
+                    return Err(self.page_fault(vaddr, access, false));
                 }
                 // Cache just this 4 KiB translation. A/D writes must preserve
                 // the NAPOT encoding in the original PTE.
@@ -254,18 +604,18 @@ impl Hart {
             }
             let low = (1 << (PAGE_VPN_BITS * i)) - 1;
             if (ppn & low) != 0 {
-                return Err(self.page_fault(vaddr, access));
+                return Err(self.page_fault(vaddr, access, false));
             }
 
             let mut flags = (pte & 0xff) as u8;
             if !pte_permits_rwx(flags, access, privilege, mstatus) {
-                return Err(self.page_fault(vaddr, access));
+                return Err(self.page_fault(vaddr, access, false));
             }
 
             let need_a = (pte & PTE_A) == 0;
             let need_d = access == Access::Store && (pte & PTE_D) == 0;
             if need_a || need_d {
-                if self.hw_ad_update {
+                if hw_ad {
                     pte |= PTE_A | if access == Access::Store { PTE_D } else { 0 };
                     self.bus
                         .write(pte_addr, PTE_SIZE, pte, access)
@@ -275,7 +625,7 @@ impl Hart {
                         })?;
                     flags = (pte & 0xff) as u8;
                 } else {
-                    return Err(self.page_fault(vaddr, access));
+                    return Err(self.page_fault(vaddr, access, false));
                 }
             }
 
@@ -284,21 +634,23 @@ impl Hart {
                 .insert(i as u8, vaddr, pa_base, satp_ppn, asid, flags);
 
             let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
-            return Ok((vaddr, pa_base | (vaddr & offset_mask)));
+            return Ok((vaddr, pa_base | (vaddr & offset_mask), false));
         }
 
-        Err(self.page_fault(vaddr, access))
+        Err(self.page_fault(vaddr, access, false))
     }
 
     pub fn fetch_instr(&mut self, vaddr: u64) -> Result<u32, Trap> {
+        let gva = self.csrs.v;
         if (vaddr & 0b1) != 0 {
-            return Err(Trap::exception(Exception::InstrMisalign, vaddr));
+            return Err(Trap::guest_exception(Exception::InstrMisalign, vaddr, gva));
         }
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset <= PAGE_SIZE - 4 {
             let paddr = self.translate(vaddr, Access::Fetch)?;
             return self.bus.fetch(paddr).map_err(|mut trap| {
                 trap.val = vaddr.wrapping_add(trap.val.wrapping_sub(paddr));
+                trap.gva = gva;
                 trap
             });
         }
@@ -306,6 +658,7 @@ impl Hart {
         let low_pa = self.translate(vaddr, Access::Fetch)?;
         let low = self.bus.fetch_half(low_pa).map_err(|mut trap| {
             trap.val = vaddr;
+            trap.gva = gva;
             trap
         })?;
         // A 16-bit compressed instruction at the last two bytes of a page must
@@ -318,19 +671,26 @@ impl Hart {
         let high_pa = self.translate(high_va, Access::Fetch)?;
         let high = self.bus.fetch_half(high_pa).map_err(|mut trap| {
             trap.val = high_va;
+            trap.gva = gva;
             trap
         })?;
 
         Ok((low as u32) | ((high as u32) << 16))
     }
 
-    /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
-    pub fn load(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
-        let (vaddr, paddr) = self.translate_access(addr, access)?;
+    fn load_mem(
+        &mut self,
+        addr: u64,
+        len: u64,
+        access: Access,
+        mode: MemMode,
+    ) -> Result<u64, Trap> {
+        let (vaddr, paddr, gva) = self.translate_access_mode(addr, access, mode)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
             let val = self.bus.read(paddr, len, access).map_err(|mut trap| {
                 trap.val = vaddr;
+                trap.gva = gva;
                 trap
             })?;
             if self.bus.is_mmio(paddr) {
@@ -341,20 +701,22 @@ impl Hart {
 
         // Each half is masked independently, including a carry into the tag.
         let low_len = PAGE_SIZE - offset;
-        let (high_va, high_pa) = self.translate_access(addr.wrapping_add(low_len), access)?;
+        let (high_va, high_pa, high_gva) =
+            self.translate_access_mode(addr.wrapping_add(low_len), access, mode)?;
         let fault_cause = match access {
             Access::Fetch => Exception::InstrAccess,
             Access::Load => Exception::LoadAccess,
             Access::Store => Exception::StoreAccess,
         };
         if !self.bus.contains(paddr, low_len) {
-            return Err(Trap::exception(fault_cause, vaddr));
+            return Err(Trap::guest_exception(fault_cause, vaddr, gva));
         }
         if !self.bus.contains(high_pa, len - low_len) {
-            return Err(Trap::exception(fault_cause, high_va));
+            return Err(Trap::guest_exception(fault_cause, high_va, high_gva));
         }
         let low = self.bus.read(paddr, low_len, access).map_err(|mut trap| {
             trap.val = vaddr;
+            trap.gva = gva;
             trap
         })?;
         let high = self
@@ -362,6 +724,7 @@ impl Hart {
             .read(high_pa, len - low_len, access)
             .map_err(|mut trap| {
                 trap.val = high_va;
+                trap.gva = high_gva;
                 trap
             })?;
         if self.bus.is_mmio(paddr) || self.bus.is_mmio(high_pa) {
@@ -369,6 +732,11 @@ impl Hart {
         }
 
         Ok(low | (high << (8 * low_len)))
+    }
+
+    /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
+    pub fn load(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+        self.load_mem(addr, len, access, MemMode::Normal)
     }
 
     fn tick_counters(&mut self, instruction_retired: bool) {
@@ -380,14 +748,15 @@ impl Hart {
         self.sync_bus_state();
     }
 
-    pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
-        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
+    fn store_mem(&mut self, addr: u64, len: u64, value: u64, mode: MemMode) -> Result<(), Trap> {
+        let (vaddr, paddr, gva) = self.translate_access_mode(addr, Access::Store, mode)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
             self.bus
                 .write(paddr, len, value, Access::Store)
                 .map_err(|mut trap| {
                     trap.val = vaddr;
+                    trap.gva = gva;
                     trap
                 })?;
             if self.bus.is_mmio(paddr) {
@@ -397,20 +766,25 @@ impl Hart {
         }
 
         let low_len = PAGE_SIZE - offset;
-        let (high_va, high_pa) =
-            self.translate_access(addr.wrapping_add(low_len), Access::Store)?;
+        let (high_va, high_pa, high_gva) =
+            self.translate_access_mode(addr.wrapping_add(low_len), Access::Store, mode)?;
         // Check both physical halves before writing either so a fault on the
         // second page never leaves a partial store in memory.
         if !self.bus.contains(paddr, low_len) {
-            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+            return Err(Trap::guest_exception(Exception::StoreAccess, vaddr, gva));
         }
         if !self.bus.contains(high_pa, len - low_len) {
-            return Err(Trap::exception(Exception::StoreAccess, high_va));
+            return Err(Trap::guest_exception(
+                Exception::StoreAccess,
+                high_va,
+                high_gva,
+            ));
         }
         self.bus
             .write(paddr, low_len, value, Access::Store)
             .map_err(|mut trap| {
                 trap.val = vaddr;
+                trap.gva = gva;
                 trap
             })?;
         self.bus
@@ -422,6 +796,7 @@ impl Hart {
             )
             .map_err(|mut trap| {
                 trap.val = high_va;
+                trap.gva = high_gva;
                 trap
             })?;
         if self.bus.is_mmio(paddr) || self.bus.is_mmio(high_pa) {
@@ -431,28 +806,39 @@ impl Hart {
         Ok(())
     }
 
+    pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
+        self.store_mem(addr, len, value, MemMode::Normal)
+    }
+
     /// Validates store translation and backing memory for a naturally aligned
     /// access without writing, returning the translated physical address. Used
     /// by SC so a failing store-conditional still raises page/access faults.
     pub fn check_store(&mut self, addr: u64, len: u64) -> Result<u64, Trap> {
-        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
+        let (vaddr, paddr, gva) =
+            self.translate_access_mode(addr, Access::Store, MemMode::Normal)?;
         if !self.bus.contains(paddr, len) {
-            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+            return Err(Trap::guest_exception(Exception::StoreAccess, vaddr, gva));
         }
         Ok(paddr)
     }
 
-    /// Checks whether the current privilege mode is allowed to execute a CBO
-    /// instruction gated by `mask` in `menvcfg`/`senvcfg`.
-    fn cbo_permitted(&self, mask: u64) -> bool {
-        match self.csrs.privilege {
-            Privilege::Machine => true,
-            Privilege::Supervisor => (self.csrs.regs[MENVCFG as usize] & mask) != 0,
-            Privilege::User => {
-                (self.csrs.regs[MENVCFG as usize] & mask) != 0
-                    && (self.csrs.regs[SENVCFG as usize] & mask) != 0
-            }
+    /// Checks whether the current privilege/virtualization mode may execute a
+    /// CBO instruction gated by `mask` in `menvcfg`/`henvcfg`/`senvcfg`.
+    fn check_cbo_permitted(&self, mask: u64, raw_instr: u64) -> Result<(), Trap> {
+        let menvcfg = self.csrs.regs[MENVCFG as usize];
+        let senvcfg = self.csrs.regs[SENVCFG as usize];
+        if (self.csrs.privilege != Privilege::Machine && (menvcfg & mask) == 0)
+            || (!self.csrs.v && self.csrs.privilege == Privilege::User && (senvcfg & mask) == 0)
+        {
+            return Err(Trap::exception(Exception::IllegalInstr, raw_instr));
         }
+        if self.csrs.v
+            && ((self.csrs.effective_henvcfg() & mask) == 0
+                || (self.csrs.privilege == Privilege::User && (senvcfg & mask) == 0))
+        {
+            return Err(Trap::exception(Exception::VirtualInstr, raw_instr));
+        }
+        Ok(())
     }
 
     /// Translates and validates physical backing for Zicbom (`cbo.inval`,
@@ -460,19 +846,20 @@ impl Hart {
     /// whenever load or store is permitted (checking A but not D), and any
     /// fault reports a Store/AMO cause with the masked address before block alignment.
     fn exec_cbo_manage(&mut self, addr: u64) -> Result<(), Trap> {
-        let (vaddr, paddr) = self
-            .translate_access(addr, Access::Load)
+        let (vaddr, paddr, gva) = self
+            .translate_access_mode(addr, Access::Load, MemMode::Normal)
             .map_err(|mut trap| {
                 trap.code = match trap.code {
                     c if c == Exception::LoadPage as u64 => Exception::StorePage as u64,
                     c if c == Exception::LoadAccess as u64 => Exception::StoreAccess as u64,
+                    c if c == Exception::LoadGuestPage as u64 => Exception::StoreGuestPage as u64,
                     other => other,
                 };
                 trap
             })?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         if !self.bus.contains_range(block_paddr, CACHE_BLOCK_SIZE) {
-            return Err(Trap::exception(Exception::StoreAccess, vaddr));
+            return Err(Trap::guest_exception(Exception::StoreAccess, vaddr, gva));
         }
         Ok(())
     }
@@ -481,11 +868,12 @@ impl Hart {
     /// (`cbo.zero`). Requires store permission (W, A, D) and writable RAM
     /// backing across the whole block (matching `supports_cbo_zero` in sail.json).
     fn exec_cbo_zero(&mut self, addr: u64) -> Result<(), Trap> {
-        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
+        let (vaddr, paddr, gva) =
+            self.translate_access_mode(addr, Access::Store, MemMode::Normal)?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         self.bus
             .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
-            .map_err(|_| Trap::exception(Exception::StoreAccess, vaddr))
+            .map_err(|_| Trap::guest_exception(Exception::StoreAccess, vaddr, gva))
     }
 
     /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
@@ -506,6 +894,8 @@ impl Hart {
         let instr = self.decode()?;
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
+        let virtual_instr: Result<u64, Trap> =
+            Err(Trap::exception(Exception::VirtualInstr, instr.0 as u64));
         let with_tval = |mut t: Trap| {
             t.val = instr.0 as u64;
             t
@@ -764,7 +1154,11 @@ impl Hart {
                                     self.regs.set(1, self.pc.wrapping_add(2));
                                     return Ok(target);
                                 } else {
-                                    return Err(Trap::exception(Exception::Breakpoint, self.pc));
+                                    return Err(Trap::guest_exception(
+                                        Exception::Breakpoint,
+                                        self.pc,
+                                        self.csrs.v,
+                                    ));
                                 }
                             }
                         }
@@ -785,7 +1179,11 @@ impl Hart {
             OPCODE_JAL => {
                 let dest = (self.pc as i64).wrapping_add(instr.imm_j()) as u64;
                 if dest & 0b1 != 0 {
-                    return Err(Trap::exception(Exception::InstrMisalign, dest));
+                    return Err(Trap::guest_exception(
+                        Exception::InstrMisalign,
+                        dest,
+                        self.csrs.v,
+                    ));
                 }
                 self.regs.set(instr.rd(), self.pc.wrapping_add(4));
                 self.pc = dest;
@@ -797,7 +1195,11 @@ impl Hart {
                 }
                 let dest = (rs1 as i64).wrapping_add(instr.imm_i()) as u64 & !1;
                 if dest & 0b1 != 0 {
-                    return Err(Trap::exception(Exception::InstrMisalign, dest));
+                    return Err(Trap::guest_exception(
+                        Exception::InstrMisalign,
+                        dest,
+                        self.csrs.v,
+                    ));
                 }
                 self.regs.set(instr.rd(), self.pc.wrapping_add(4));
                 self.pc = dest;
@@ -808,7 +1210,11 @@ impl Hart {
                     if rs1 == rs2 {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -818,7 +1224,11 @@ impl Hart {
                     if rs1 != rs2 {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -828,7 +1238,11 @@ impl Hart {
                     if (rs1 as i64) < (rs2 as i64) {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -838,7 +1252,11 @@ impl Hart {
                     if (rs1 as i64) >= (rs2 as i64) {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -848,7 +1266,11 @@ impl Hart {
                     if rs1 < rs2 {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -858,7 +1280,11 @@ impl Hart {
                     if rs1 >= rs2 {
                         let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
                         if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
+                            return Err(Trap::guest_exception(
+                                Exception::InstrMisalign,
+                                dest,
+                                self.csrs.v,
+                            ));
                         }
                         self.pc = dest;
                         return Ok(self.pc);
@@ -1638,10 +2064,10 @@ impl Hart {
             }
             OPCODE_AMO => {
                 // Alignment faults precede translation, but still report the
-                // transformed address in mtval/stval.
+                // transformed address in mtval/stval (with GVA when targeting V=1).
                 let misaligned = |cause| {
-                    let (vaddr, _) = self.data_address(rs1);
-                    Err(Trap::exception(cause, vaddr))
+                    let (vaddr, _, gva) = self.data_address_mode(rs1, MemMode::Normal);
+                    Err(Trap::guest_exception(cause, vaddr, gva))
                 };
                 let amo_size = || {
                     Ok(match instr.funct3() {
@@ -1894,31 +2320,46 @@ impl Hart {
                         if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
                         }
-                        return Err(Trap::exception(Exception::Breakpoint, self.pc));
+                        return Err(Trap::guest_exception(
+                            Exception::Breakpoint,
+                            self.pc,
+                            self.csrs.v,
+                        ));
                     }
                     FUNCT12_ECALL => {
                         if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
                         }
-                        match self.csrs.privilege {
-                            Privilege::Machine => return Err(Trap::exception(Exception::MEcall, 0)),
-                            Privilege::Supervisor => {
-                                return Err(Trap::exception(Exception::SEcall, 0));
-                            }
-                            Privilege::User => return Err(Trap::exception(Exception::UEcall, 0)),
-                        }
+                        let cause = match (self.csrs.privilege, self.csrs.v) {
+                            (Privilege::Machine, _) => Exception::MEcall,
+                            (Privilege::Supervisor, false) => Exception::SEcall,
+                            (Privilege::Supervisor, true) => Exception::VSEcall,
+                            (Privilege::User, _) => Exception::UEcall,
+                        };
+                        return Err(Trap::exception(cause, 0));
                     }
                     FUNCT12_SRET => {
                         if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
                         }
+                        if self.csrs.v {
+                            // In VU-mode or in VS-mode with hstatus.VTSR=1, SRET raises
+                            // VirtualInstr; mstatus.TSR has no effect when V=1.
+                            if self.csrs.privilege == Privilege::User
+                                || (self.csrs.regs[HSTATUS as usize] & HSTATUS_VTSR) != 0
+                            {
+                                return virtual_instr;
+                            }
+                            self.trap_exit_vs();
+                            return Ok(self.pc);
+                        }
                         if self.csrs.privilege == Privilege::User {
                             return illegal_instr;
                         }
-                        // mstatus.TSR keeps S-mode from returning on its own, so that
+                        // mstatus.TSR keeps HS-mode from returning on its own, so that
                         // M-mode software can step in on every sret.
                         if self.csrs.privilege == Privilege::Supervisor
-                            && ((self.csrs.regs[MSTATUS as usize] & MSTATUS_TSR) >> 22) == 1
+                            && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TSR) != 0
                         {
                             return illegal_instr;
                         }
@@ -1944,12 +2385,17 @@ impl Hart {
                         let woke =
                             (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
                         if self.reserve_valid && !woke {
-                            // mstatus.TW=1 in any mode below M traps WRS.NTO if it does not
-                            // complete within a bounded time limit (0 cycles here, matching WFI).
+                            // mstatus.TW=1 in any mode below M traps WRS.NTO with IllegalInstr;
+                            // otherwise hstatus.VTW=1 in VS/VU-mode traps with VirtualInstr.
                             if self.csrs.privilege < Privilege::Machine
                                 && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
                             {
                                 return illegal_instr;
+                            }
+                            if self.csrs.v
+                                && (self.csrs.regs[HSTATUS as usize] & HSTATUS_VTW) != 0
+                            {
+                                return virtual_instr;
                             }
                             self.wait = Some(WaitState {
                                 kind: WaitKind::WrsNto,
@@ -1963,7 +2409,7 @@ impl Hart {
                             return illegal_instr;
                         }
                         // WRS.STO has a short implementation-defined timeout and is
-                        // unaffected by mstatus.TW.
+                        // unaffected by mstatus.TW or hstatus.VTW.
                         let woke =
                             (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
                         if self.reserve_valid && !woke {
@@ -1978,19 +2424,29 @@ impl Hart {
                         if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
                         }
-                        // When S-mode is implemented, WFI is unavailable in U-mode
+                        let tw = (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0;
+                        // When S-mode is implemented, WFI is unavailable in U/VU-mode
                         // (matches `wfi_available_to_user_mode: false` in sail.json).
+                        // In VU-mode, mstatus.TW=1 traps IllegalInstr; otherwise VirtualInstr.
                         if self.csrs.privilege == Privilege::User {
-                            return illegal_instr;
+                            return if self.csrs.v && !tw {
+                                virtual_instr
+                            } else {
+                                illegal_instr
+                            };
                         }
                         let woke =
                             (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
                         if !woke {
-                            // With mstatus.TW=1 in S-mode, use a 0-cycle wait limit.
-                            if self.csrs.privilege == Privilege::Supervisor
-                                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
-                            {
+                            // With mstatus.TW=1 below M-mode, use a 0-cycle wait limit
+                            // (takes precedence over hstatus.VTW in VS-mode).
+                            if self.csrs.privilege == Privilege::Supervisor && tw {
                                 return illegal_instr;
+                            }
+                            if self.csrs.v
+                                && (self.csrs.regs[HSTATUS as usize] & HSTATUS_VTW) != 0
+                            {
+                                return virtual_instr;
                             }
                             self.wait = Some(WaitState {
                                 kind: WaitKind::Wfi,
@@ -2001,25 +2457,79 @@ impl Hart {
                     }
                     FUNCT12_SFENCE_W_INVAL | FUNCT12_SFENCE_INVAL_IR => {
                         // Supervisor-only ordering fences for Svinval; unlike sinval.vma
-                        // and sfence.vma, these do not trap on mstatus.TVM in S-mode.
-                        if instr.rs1() != 0
-                            || instr.rd() != 0
-                            || self.csrs.privilege < Privilege::Supervisor
-                        {
+                        // and sfence.vma, these do not trap on mstatus.TVM or hstatus.VTVM.
+                        if instr.rs1() != 0 || instr.rd() != 0 {
                             return illegal_instr;
+                        }
+                        if self.csrs.privilege < Privilege::Supervisor {
+                            return if self.csrs.v {
+                                virtual_instr
+                            } else {
+                                illegal_instr
+                            };
                         }
                     }
                     _ => match instr.funct7() {
                         FUNCT7_SFENCE_VMA | FUNCT7_SINVAL_VMA => {
-                            // Illegal in U-mode, or in S-mode when mstatus.TVM=1.
-                            if instr.rd() != 0
-                                || self.csrs.privilege < Privilege::Supervisor
+                            if instr.rd() != 0 {
+                                return illegal_instr;
+                            }
+                            if self.csrs.v {
+                                // In VS/VU-mode, sfence.vma/sinval.vma act on VS-stage
+                                // translations for the current VMID; VU-mode or
+                                // hstatus.VTVM=1 traps VirtualInstr.
+                                if self.csrs.privilege == Privilege::User
+                                    || (self.csrs.regs[HSTATUS as usize] & HSTATUS_VTVM) != 0
+                                {
+                                    return virtual_instr;
+                                }
+                                let vmid = self.effective_vmid();
+                                self.vs_tlb.fence(vmid, instr.rs1(), rs1, instr.rs2(), rs2);
+                            } else {
+                                if self.csrs.privilege < Privilege::Supervisor
+                                    || (self.csrs.privilege == Privilege::Supervisor
+                                        && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TVM) != 0)
+                                {
+                                    return illegal_instr;
+                                }
+                                self.tlb.fence(instr.rs1(), rs1, instr.rs2(), rs2);
+                            }
+                        }
+                        FUNCT7_HFENCE_VVMA | FUNCT7_HINVAL_VVMA => {
+                            if instr.rd() != 0 {
+                                return illegal_instr;
+                            }
+                            if self.csrs.v {
+                                return virtual_instr;
+                            }
+                            if self.csrs.privilege < Privilege::Supervisor {
+                                return illegal_instr;
+                            }
+                            let vmid = self.effective_vmid();
+                            self.vs_tlb.fence(vmid, instr.rs1(), rs1, instr.rs2(), rs2);
+                        }
+                        FUNCT7_HFENCE_GVMA | FUNCT7_HINVAL_GVMA => {
+                            if instr.rd() != 0 {
+                                return illegal_instr;
+                            }
+                            if self.csrs.v {
+                                return virtual_instr;
+                            }
+                            if self.csrs.privilege < Privilege::Supervisor
                                 || (self.csrs.privilege == Privilege::Supervisor
                                     && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TVM) != 0)
                             {
                                 return illegal_instr;
                             }
-                            self.tlb.fence(instr.rs1(), rs1, instr.rs2(), rs2);
+                            if self.g_tlb.fence(instr.rs1(), rs1, instr.rs2(), rs2) {
+                                // Invalidating G-stage mappings may affect cached VS-stage
+                                // page-table walks for that VMID, so flush VS-TLB too.
+                                if instr.rs2() == 0 {
+                                    self.vs_tlb.flush_all();
+                                } else {
+                                    self.vs_tlb.flush_vmid((rs2 & 0x3fff) as u16);
+                                }
+                            }
                         }
                         _ => return illegal_instr,
                     },
@@ -2090,10 +2600,93 @@ impl Hart {
                     let is_mop_r = (instr.funct12() & ZIMOP_R_FUNCT12_MASK) == ZIMOP_R_FUNCT12_MATCH;
                     let is_mop_rr =
                         (instr.funct7() & ZIMOP_RR_FUNCT7_MASK) == ZIMOP_RR_FUNCT7_MATCH;
-                    if !is_mop_r && !is_mop_rr {
-                        return illegal_instr;
+                    if is_mop_r || is_mop_rr {
+                        self.regs.set(instr.rd(), 0);
+                    } else {
+                        // Hypervisor virtual-machine loads (HLV.*/HLVX.*) and stores (HSV.*)
+                        // share SYSTEM funct3=0b100 with Zimop (disjoint in bit 31).
+                        let check_hlsv_priv = || -> Result<(), Trap> {
+                            if self.csrs.v {
+                                return Err(Trap::exception(
+                                    Exception::VirtualInstr,
+                                    instr.0 as u64,
+                                ));
+                            }
+                            if self.csrs.privilege == Privilege::User
+                                && (self.csrs.regs[HSTATUS as usize] & HSTATUS_HU) == 0
+                            {
+                                return Err(Trap::exception(
+                                    Exception::IllegalInstr,
+                                    instr.0 as u64,
+                                ));
+                            }
+                            Ok(())
+                        };
+                        match instr.funct12() {
+                            FUNCT12_HLV_B => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 1, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), sext(v, 8) as u64);
+                            }
+                            FUNCT12_HLV_BU => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 1, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            FUNCT12_HLV_H => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 2, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), sext(v, 16) as u64);
+                            }
+                            FUNCT12_HLV_HU => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 2, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            FUNCT12_HLVX_HU => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 2, Access::Load, MemMode::Hlvx)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            FUNCT12_HLV_W => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 4, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), sext(v, 32) as u64);
+                            }
+                            FUNCT12_HLV_WU => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 4, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            FUNCT12_HLVX_WU => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 4, Access::Load, MemMode::Hlvx)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            FUNCT12_HLV_D => {
+                                check_hlsv_priv()?;
+                                let v = self.load_mem(rs1, 8, Access::Load, MemMode::Hlv)?;
+                                self.regs.set(instr.rd(), v);
+                            }
+                            _ => match instr.funct7() {
+                                FUNCT7_HSV_B | FUNCT7_HSV_H | FUNCT7_HSV_W | FUNCT7_HSV_D => {
+                                    if instr.rd() != 0 {
+                                        return illegal_instr;
+                                    }
+                                    check_hlsv_priv()?;
+                                    let len = match instr.funct7() {
+                                        FUNCT7_HSV_B => 1,
+                                        FUNCT7_HSV_H => 2,
+                                        FUNCT7_HSV_W => 4,
+                                        FUNCT7_HSV_D => 8,
+                                        _ => unreachable!(),
+                                    };
+                                    self.store_mem(rs1, len, rs2, MemMode::Hsv)?;
+                                }
+                                _ => return illegal_instr,
+                            },
+                        }
                     }
-                    self.regs.set(instr.rd(), 0);
                 }
                 _ => return illegal_instr,
             },
@@ -2105,21 +2698,15 @@ impl Hart {
                     }
                     match instr.funct12() {
                         FUNCT12_CBO_INVAL => {
-                            if !self.cbo_permitted(ENVCFG_CBIE_MASK) {
-                                return illegal_instr;
-                            }
+                            self.check_cbo_permitted(ENVCFG_CBIE_MASK, instr.0 as u64)?;
                             self.exec_cbo_manage(rs1)?;
                         }
                         FUNCT12_CBO_CLEAN | FUNCT12_CBO_FLUSH => {
-                            if !self.cbo_permitted(ENVCFG_CBCFE) {
-                                return illegal_instr;
-                            }
+                            self.check_cbo_permitted(ENVCFG_CBCFE, instr.0 as u64)?;
                             self.exec_cbo_manage(rs1)?;
                         }
                         FUNCT12_CBO_ZERO => {
-                            if !self.cbo_permitted(ENVCFG_CBZE) {
-                                return illegal_instr;
-                            }
+                            self.check_cbo_permitted(ENVCFG_CBZE, instr.0 as u64)?;
                             self.exec_cbo_zero(rs1)?;
                         }
                         _ => return illegal_instr,
@@ -2139,6 +2726,7 @@ impl Hart {
             return None;
         }
 
+        // Standard priority order within the same target privilege mode (Priv Spec + H + Sscofpmf).
         let order = [
             Interrupt::MachineExternal,
             Interrupt::MachineSoftware,
@@ -2146,21 +2734,37 @@ impl Hart {
             Interrupt::SupervisorExternal,
             Interrupt::SupervisorSoftware,
             Interrupt::SupervisorTimer,
+            Interrupt::SupervisorGuestExternal,
+            Interrupt::VirtualSupervisorExternal,
+            Interrupt::VirtualSupervisorSoftware,
+            Interrupt::VirtualSupervisorTimer,
             Interrupt::LocalCounterOverflow,
         ];
 
-        let m_pending = pending & !self.csrs.regs[MIDELEG as usize];
-        let s_pending = pending & self.csrs.regs[MIDELEG as usize];
+        let mideleg = self.csrs.effective_mideleg();
+        let hideleg = self.csrs.regs[HIDELEG as usize];
+        let m_pending = pending & !mideleg;
+        let hs_pending = pending & mideleg & !hideleg;
+        let vs_pending = pending & mideleg & hideleg;
 
         let m_enabled = self.csrs.privilege < Privilege::Machine
-            || (self.csrs.privilege == Privilege::Machine
-                && ((self.csrs.regs[MSTATUS as usize] >> MSTATUS_MIE_SHIFT) & 1) == 1);
-        let s_enabled = self.csrs.privilege < Privilege::Supervisor
+            || (self.csrs.regs[MSTATUS as usize] & MSTATUS_MIE) != 0;
+        // HS-targeted interrupts are always globally enabled when V=1.
+        let hs_enabled = self.csrs.v
+            || self.csrs.privilege < Privilege::Supervisor
             || (self.csrs.privilege == Privilege::Supervisor
-                && ((self.csrs.regs[MSTATUS as usize] >> MSTATUS_SIE_SHIFT) & 1) == 1);
+                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_SIE) != 0);
+        // VS-targeted interrupts are never taken while V=0.
+        let vs_enabled = self.csrs.v
+            && (self.csrs.privilege < Privilege::Supervisor
+                || (self.csrs.regs[VSSTATUS as usize] & MSTATUS_SIE) != 0);
 
-        // Machine-targeted interrupts outrank all delegated interrupts.
-        for (enabled, bits) in [(m_enabled, m_pending), (s_enabled, s_pending)] {
+        // Higher-privilege targets outrank lower-privilege targets: M > HS > VS.
+        for (enabled, bits) in [
+            (m_enabled, m_pending),
+            (hs_enabled, hs_pending),
+            (vs_enabled, vs_pending),
+        ] {
             if !enabled {
                 continue;
             }
@@ -2183,45 +2787,111 @@ impl Hart {
     }
 
     pub fn trap_entry(&mut self, trap: Trap) {
-        let deleg = if trap.interrupt {
-            self.csrs.regs[MIDELEG as usize]
+        let code = trap.code & 0x3f;
+        let prev_priv = self.csrs.privilege;
+        let prev_v = self.csrs.v;
+
+        let deleg_m = if trap.interrupt {
+            self.csrs.effective_mideleg()
         } else {
             self.csrs.regs[MEDELEG as usize]
         };
-        if self.csrs.privilege <= Privilege::Supervisor && ((deleg >> (trap.code & 0x3f)) & 1) != 0
-        {
+        let deleg_h = if trap.interrupt {
+            self.csrs.regs[HIDELEG as usize]
+        } else {
+            self.csrs.regs[HEDELEG as usize]
+        };
+
+        let to_s = prev_priv <= Privilege::Supervisor && ((deleg_m >> code) & 1) != 0;
+        let to_vs = to_s && prev_v && ((deleg_h >> code) & 1) != 0;
+
+        if to_vs {
+            // VS-level interrupts (2, 6, 10) report standard S-level cause numbers
+            // (1, 5, 9) in vscause and vstvec vectored dispatch.
+            let vs_code = if trap.interrupt && matches!(code, 2 | 6 | 10) {
+                code - 1
+            } else {
+                code
+            };
+            self.csrs.regs[VSEPC as usize] = self.pc;
+            self.csrs.regs[VSCAUSE as usize] =
+                vs_code | if trap.interrupt { 1 << 63 } else { 0 };
+            self.csrs.regs[VSTVAL as usize] = trap.val;
+
+            let mut vsstatus = self.csrs.regs[VSSTATUS as usize];
+            vsstatus = (vsstatus & !MSTATUS_SPP)
+                | (if prev_priv == Privilege::Supervisor {
+                    MSTATUS_SPP
+                } else {
+                    0
+                });
+            vsstatus = (vsstatus & !MSTATUS_SPIE)
+                | (((vsstatus >> MSTATUS_SIE_SHIFT) & 1) << MSTATUS_SPIE_SHIFT);
+            vsstatus &= !MSTATUS_SIE;
+            self.csrs.regs[VSSTATUS as usize] = vsstatus;
+
+            self.csrs.privilege = Privilege::Supervisor;
+            self.csrs.v = true;
+            self.pc = self.trap_vector(
+                VSTVEC,
+                Trap {
+                    code: vs_code,
+                    ..trap
+                },
+            );
+            return;
+        }
+
+        if to_s {
             self.csrs.regs[SEPC as usize] = self.pc;
-            self.csrs.regs[SCAUSE as usize] =
-                (trap.code & 0x3f) | (if trap.interrupt { 1 } else { 0 } << 63);
+            self.csrs.regs[SCAUSE as usize] = code | if trap.interrupt { 1 << 63 } else { 0 };
             self.csrs.regs[STVAL as usize] = trap.val;
+            self.csrs.regs[HTVAL as usize] = trap.val2;
+            self.csrs.regs[HTINST as usize] = trap.inst;
 
             let mut mstatus = self.csrs.regs[MSTATUS as usize];
             mstatus = (mstatus & !MSTATUS_SPP)
-                | ((match self.csrs.privilege {
-                    Privilege::Machine => 3,
-                    Privilege::Supervisor => 1,
-                    Privilege::User => 0,
-                } & 1)
-                    << MSTATUS_SPP_SHIFT);
+                | (if prev_priv == Privilege::Supervisor {
+                    MSTATUS_SPP
+                } else {
+                    0
+                });
             mstatus = (mstatus & !MSTATUS_SPIE)
                 | (((mstatus >> MSTATUS_SIE_SHIFT) & 1) << MSTATUS_SPIE_SHIFT);
             mstatus &= !MSTATUS_SIE;
             self.csrs.regs[MSTATUS as usize] = mstatus;
 
+            let mut hstatus = self.csrs.regs[HSTATUS as usize];
+            hstatus = (hstatus & !HSTATUS_SPV) | if prev_v { HSTATUS_SPV } else { 0 };
+            // SPVP is updated on trap into HS-mode only when trapping from V=1.
+            if prev_v {
+                hstatus = (hstatus & !HSTATUS_SPVP)
+                    | if prev_priv == Privilege::Supervisor {
+                        HSTATUS_SPVP
+                    } else {
+                        0
+                    };
+            }
+            hstatus = (hstatus & !HSTATUS_GVA) | if trap.gva { HSTATUS_GVA } else { 0 };
+            self.csrs.regs[HSTATUS as usize] = hstatus;
+
             self.csrs.privilege = Privilege::Supervisor;
+            self.csrs.v = false;
             self.pc = self.trap_vector(STVEC, trap);
             return;
         }
 
         self.csrs.regs[MEPC as usize] = self.pc;
-        self.csrs.regs[MCAUSE as usize] =
-            (trap.code & 0x3f) | if trap.interrupt { 1 << 63 } else { 0 };
+        self.csrs.regs[MCAUSE as usize] = code | if trap.interrupt { 1 << 63 } else { 0 };
         self.csrs.regs[MTVAL as usize] = trap.val;
+        self.csrs.regs[MTVAL2 as usize] = trap.val2;
+        self.csrs.regs[MTINST as usize] = trap.inst;
 
         let mut mstatus = self.csrs.regs[MSTATUS as usize];
-        // Save privilege
-        mstatus =
-            (mstatus & !MSTATUS_MPP_MASK) | ((self.csrs.privilege as u64) << MSTATUS_MPP_SHIFT);
+        // Save privilege, virtualization mode, and GVA
+        mstatus = (mstatus & !MSTATUS_MPP_MASK) | ((prev_priv as u64) << MSTATUS_MPP_SHIFT);
+        mstatus = (mstatus & !MSTATUS_MPV) | if prev_v { MSTATUS_MPV } else { 0 };
+        mstatus = (mstatus & !MSTATUS_GVA) | if trap.gva { MSTATUS_GVA } else { 0 };
         // Save interrupt enable bit
         mstatus = (mstatus & !MSTATUS_MPIE)
             | (((mstatus >> MSTATUS_MIE_SHIFT) & 1) << MSTATUS_MPIE_SHIFT);
@@ -2230,7 +2900,27 @@ impl Hart {
         self.csrs.regs[MSTATUS as usize] = mstatus;
 
         self.csrs.privilege = Privilege::Machine;
+        self.csrs.v = false;
         self.pc = self.trap_vector(MTVEC, trap);
+    }
+
+    pub fn trap_exit_vs(&mut self) {
+        let mut vsstatus = self.csrs.regs[VSSTATUS as usize];
+        vsstatus &= !MSTATUS_SIE;
+        vsstatus |= ((vsstatus >> MSTATUS_SPIE_SHIFT) & 1) << MSTATUS_SIE_SHIFT;
+        vsstatus |= MSTATUS_SPIE;
+
+        self.csrs.privilege = if (vsstatus & MSTATUS_SPP) != 0 {
+            Privilege::Supervisor
+        } else {
+            Privilege::User
+        };
+        vsstatus &= !MSTATUS_SPP;
+        self.csrs.regs[VSSTATUS as usize] = vsstatus;
+        self.csrs.regs[MSTATUS as usize] &= !MSTATUS_MPRV;
+        self.csrs.v = true;
+
+        self.pc = self.csrs.regs[VSEPC as usize];
     }
 
     pub fn trap_exit(&mut self, from: Privilege) {
@@ -2253,29 +2943,37 @@ impl Hart {
             mstatus &= !MSTATUS_SPP;
             self.csrs.regs[MSTATUS as usize] = mstatus;
 
+            // Restore V from hstatus.SPV and clear hstatus.SPV.
+            let mut hstatus = self.csrs.regs[HSTATUS as usize];
+            self.csrs.v = (hstatus & HSTATUS_SPV) != 0;
+            hstatus &= !HSTATUS_SPV;
+            self.csrs.regs[HSTATUS as usize] = hstatus;
+
             self.pc = self.csrs.regs[SEPC as usize];
             return;
         }
 
         // Restore interrupts
-        let mut mstatus = self.csrs.regs[MSTATUS as usize] & !MSTATUS_MIE;
-        mstatus |= ((mstatus >> MSTATUS_MPIE_SHIFT) & 1) << MSTATUS_MIE_SHIFT;
-        mstatus |= MSTATUS_MPIE;
-        self.csrs.regs[MSTATUS as usize] = mstatus;
-
-        let privilege = (mstatus >> MSTATUS_MPP_SHIFT) & 0b11;
-        let privilege = match privilege {
+        let mut mstatus = self.csrs.regs[MSTATUS as usize];
+        let mpv = (mstatus & MSTATUS_MPV) != 0;
+        let privilege = match (mstatus >> MSTATUS_MPP_SHIFT) & 0b11 {
             0 => Privilege::User,
             1 => Privilege::Supervisor,
             3 => Privilege::Machine,
             _ => Privilege::User,
         };
+        mstatus &= !MSTATUS_MIE;
+        mstatus |= ((mstatus >> MSTATUS_MPIE_SHIFT) & 1) << MSTATUS_MIE_SHIFT;
+        mstatus |= MSTATUS_MPIE;
         if privilege != Privilege::Machine {
-            self.csrs.bitclear(MSTATUS, MSTATUS_MPRV).unwrap();
+            mstatus &= !MSTATUS_MPRV;
         }
+        mstatus &= !(MSTATUS_MPP_MASK | MSTATUS_MPV);
+        self.csrs.regs[MSTATUS as usize] = mstatus;
+
         self.csrs.privilege = privilege;
-        // Clear MPP
-        self.csrs.regs[MSTATUS as usize] &= !MSTATUS_MPP_MASK;
+        // Returning to M-mode always clears V regardless of mstatus.MPV.
+        self.csrs.v = privilege != Privilege::Machine && mpv;
 
         // Jump to return address
         self.pc = self.csrs.regs[MEPC as usize];
@@ -5585,6 +6283,700 @@ mod tests {
         assert_eq!(
             hart.bus.read(l0_pt + 8, 8, Access::Load).unwrap(),
             reserved_pbmt_pte
+        );
+    }
+
+    #[test]
+    fn h_extension_two_stage_translation_superpages_napot_pbmt_and_svadu() {
+        let mut hart = Hart::new();
+        // Map 1 MiB DRAM at 0x8000_0000 and an extra 4 KiB page at 0x8010_0000.
+        hart.bus.add_ram(0x8000_0000, 0x20_0000);
+        let write_pte = |hart: &mut Hart, addr: u64, target: u64, flags: u64| {
+            let pte = ((target >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
+            hart.bus.write(addr, 8, pte, Access::Store).unwrap();
+        };
+
+        // G-stage Sv39x4 root table (16 KiB aligned at 0x8001_0000).
+        let g_root = 0x8001_0000u64;
+        let g_l1 = 0x8001_4000u64;
+        let g_l0 = 0x8001_5000u64;
+        // VS-stage Sv39 tables placed in guest physical memory at GPA 0x0002_0000..0x0002_3000,
+        // backed by host physical memory 0x8002_0000..0x8002_3000.
+        let vs_root_gpa = 0x0002_0000u64;
+        let vs_l1_gpa = 0x0002_1000u64;
+        let vs_l0_gpa = 0x0002_2000u64;
+        let vs_root_spa = 0x8002_0000u64;
+        let vs_l1_spa = 0x8002_1000u64;
+        let vs_l0_spa = 0x8002_2000u64;
+        let data_gpa = 0x0003_0000u64;
+        let data_spa = 0x8004_0000u64;
+
+        // Wire G-stage: GPA 0x0000_0000..0x0020_0000 via g_root[0] -> g_l1[0] -> g_l0.
+        write_pte(&mut hart, g_root, g_l1, PTE_V);
+        write_pte(&mut hart, g_l1, g_l0, PTE_V);
+        let g_rw = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+        let g_ro = PTE_V | PTE_R | PTE_U | PTE_A;
+        write_pte(&mut hart, g_l0 + (vs_root_gpa >> 12) * 8, vs_root_spa, g_rw);
+        write_pte(&mut hart, g_l0 + (vs_l1_gpa >> 12) * 8, vs_l1_spa, g_rw);
+        write_pte(&mut hart, g_l0 + (vs_l0_gpa >> 12) * 8, vs_l0_spa, g_rw);
+        write_pte(&mut hart, g_l0 + (data_gpa >> 12) * 8, data_spa, g_rw);
+        // Also map high 41-bit GPA 0x1ff_c000_0000 (root index 2047) as a 1 GiB G-stage gigapage -> 0x8000_0000.
+        write_pte(&mut hart, g_root + 2047 * 8, 0x8000_0000, g_rw);
+
+        // Wire VS-stage: GVA 0x0000_1000 -> GPA data_gpa (0x0003_0000).
+        write_pte(&mut hart, vs_root_spa, vs_l1_gpa, PTE_V);
+        write_pte(&mut hart, vs_l1_spa, vs_l0_gpa, PTE_V);
+        let vs_rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+        write_pte(&mut hart, vs_l0_spa + 8, data_gpa, vs_rw);
+
+        hart.csrs
+            .write(
+                HGATP,
+                (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) | (5 << HGATP_VMID_SHIFT) | (g_root >> 12),
+            )
+            .unwrap();
+        hart.csrs
+            .write(
+                VSATP,
+                (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (1 << SATP_ASID_SHIFT) | (vs_root_gpa >> 12),
+            )
+            .unwrap();
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.bus
+            .write(data_spa + 0x10, 8, 0xcafe_babe_1234_5678, Access::Store)
+            .unwrap();
+
+        // 1. Two-stage 4 KiB translation succeeds.
+        assert_eq!(hart.load(0x1010, 8, Access::Load), Ok(0xcafe_babe_1234_5678));
+
+        // 2. Bare VS-stage + Sv39x4 G-stage reaches top of 41-bit GPA space and faults at bit 41.
+        hart.csrs.regs[VSATP as usize] = 0;
+        let top_gpa = 0x0000_01ff_c004_0010_u64;
+        assert_eq!(
+            hart.load(top_gpa, 8, Access::Load),
+            Ok(0xcafe_babe_1234_5678)
+        );
+        let oob_gpa = 1u64 << 41;
+        assert_eq!(
+            hart.load(oob_gpa, 8, Access::Load),
+            Err(Trap::guest_page_fault(
+                Exception::LoadGuestPage,
+                oob_gpa,
+                oob_gpa,
+                0
+            ))
+        );
+
+        // 3. Implicit VS-stage PTE load G-stage fault reports tinst=0x3000 and val2=pte_gpa>>2.
+        hart.csrs.regs[VSATP as usize] =
+            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (1 << SATP_ASID_SHIFT) | (vs_root_gpa >> 12);
+        write_pte(&mut hart, g_l0 + (vs_l0_gpa >> 12) * 8, 0, 0);
+        hart.vs_tlb.flush_all();
+        hart.g_tlb.flush_all();
+        let err = hart.load(0x1010, 8, Access::Load).unwrap_err();
+        assert_eq!(
+            err,
+            Trap::guest_page_fault(Exception::LoadGuestPage, 0x1010, vs_l0_gpa + 8, 0x3000)
+        );
+
+        // 4. Svadu implicit VS-stage PTE store G-stage fault reports tinst=0x3020.
+        hart.csrs.enable_adue_bit();
+        hart.csrs.regs[MENVCFG as usize] |= MENVCFG_ADUE;
+        hart.csrs.regs[HENVCFG as usize] |= MENVCFG_ADUE;
+        // Make G-stage mapping of vs_l0_gpa read-only, and clear A on VS leaf PTE.
+        write_pte(&mut hart, g_l0 + (vs_l0_gpa >> 12) * 8, vs_l0_spa, g_ro);
+        write_pte(&mut hart, vs_l0_spa + 8, data_gpa, PTE_V | PTE_R | PTE_W);
+        hart.vs_tlb.flush_all();
+        hart.g_tlb.flush_all();
+        let err = hart.load(0x1010, 8, Access::Load).unwrap_err();
+        assert_eq!(
+            err,
+            Trap::guest_page_fault(Exception::LoadGuestPage, 0x1010, vs_l0_gpa + 8, 0x3020)
+        );
+        // Making G-stage writable lets Svadu set A on load and D on store in VS leaf PTE.
+        write_pte(&mut hart, g_l0 + (vs_l0_gpa >> 12) * 8, vs_l0_spa, g_rw);
+        hart.g_tlb.flush_all();
+        assert_eq!(hart.load(0x1010, 8, Access::Load), Ok(0xcafe_babe_1234_5678));
+        assert_eq!(
+            hart.bus.read(vs_l0_spa + 8, 8, Access::Load).unwrap() & (PTE_A | PTE_D),
+            PTE_A
+        );
+        hart.store(0x1010, 8, 0xdead_beef).unwrap();
+        assert_eq!(
+            hart.bus.read(vs_l0_spa + 8, 8, Access::Load).unwrap() & (PTE_A | PTE_D),
+            PTE_A | PTE_D
+        );
+
+        // 5. Svpbmt in VS-stage requires both menvcfg.PBMTE and henvcfg.PBMTE;
+        //    G-stage Svpbmt requires menvcfg.PBMTE (independent of henvcfg.PBMTE).
+        write_pte(
+            &mut hart,
+            vs_l0_spa + 8,
+            data_gpa,
+            vs_rw | (PTE_PBMT_NC << PTE_PBMT_SHIFT),
+        );
+        hart.vs_tlb.flush_all();
+        assert_eq!(
+            hart.load(0x1010, 8, Access::Load),
+            Err(Trap::guest_exception(Exception::LoadPage, 0x1010, true))
+        );
+        hart.csrs.regs[MENVCFG as usize] |= MENVCFG_PBMTE;
+        assert_eq!(
+            hart.load(0x1010, 8, Access::Load),
+            Err(Trap::guest_exception(Exception::LoadPage, 0x1010, true))
+        );
+        hart.csrs.regs[HENVCFG as usize] |= MENVCFG_PBMTE;
+        assert_eq!(hart.load(0x1010, 8, Access::Load), Ok(0xdead_beef));
+
+        // 6. Svnapot 64 KiB region in G-stage translates subpage offsets cleanly.
+        let napot_gpa = 0x0008_0000u64; // 64 KiB aligned
+        let napot_spa = 0x8008_0000u64;
+        for sub in 0..16u64 {
+            let pte = (((napot_spa >> 12) | NAPOT_64K_PPN_ENCODING) << PTE_PPN_SHIFT) | g_rw | PTE_N;
+            hart.bus
+                .write(g_l0 + ((napot_gpa >> 12) + sub) * 8, 8, pte, Access::Store)
+                .unwrap();
+        }
+        hart.bus
+            .write(napot_spa + 0x3020, 8, 0xfeed_face, Access::Store)
+            .unwrap();
+        hart.csrs.regs[VSATP as usize] = 0;
+        hart.g_tlb.flush_all();
+        assert_eq!(
+            hart.load(napot_gpa + 0x3020, 8, Access::Load),
+            Ok(0xfeed_face)
+        );
+    }
+
+    #[test]
+    fn h_extension_hlv_hlvx_hsv_and_hfence_hinval() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x4_0000);
+
+        let write_pte = |hart: &mut Hart, addr: u64, target: u64, flags: u64| {
+            let pte = ((target >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
+            hart.bus.write(addr, 8, pte, Access::Store).unwrap();
+        };
+
+        // G-stage root at 0x8001_0000 (16 KiB), VS-stage identity maps 2 pages:
+        // page 0x1000 -> RW data page (0x8002_0000), page 0x2000 -> X-only U page (0x8002_1000),
+        // page 0x3000 -> RW data page (0x8002_2000) adjacent to 0x1000? Let's make 0x1000 & 0x2000 RW and 0x3000 X-only U.
+        let g_root = 0x8001_0000u64;
+        let g_l1 = 0x8001_4000u64;
+        let g_l0 = 0x8001_5000u64;
+        let vs_root = 0x8001_6000u64;
+        let vs_l1 = 0x8001_7000u64;
+        let vs_l0 = 0x8001_8000u64;
+        let page_a = 0x8002_0000u64;
+        let page_b = 0x8002_1000u64;
+        let page_x = 0x8002_2000u64;
+
+        let g_rwx = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+        let g_xonly = PTE_V | PTE_X | PTE_U | PTE_A;
+        // Identity-map 0x8000_0000..0x8003_0000 in G-stage (root idx 2 -> g_l1[0] -> g_l0).
+        write_pte(&mut hart, g_root + 2 * 8, g_l1, PTE_V);
+        write_pte(&mut hart, g_l1, g_l0, PTE_V);
+        for p in [vs_root, vs_l1, vs_l0, page_a, page_b] {
+            let idx = (p - 0x8000_0000) >> 12;
+            write_pte(&mut hart, g_l0 + idx * 8, p, g_rwx);
+        }
+        write_pte(&mut hart, g_l0 + ((page_x - 0x8000_0000) >> 12) * 8, page_x, g_xonly);
+
+        // VS-stage maps GVA 0x1000 -> page_a (RW, S), GVA 0x2000 -> page_b (RW, S), GVA 0x3000 -> page_x (X-only, U).
+        write_pte(&mut hart, vs_root, vs_l1, PTE_V);
+        write_pte(&mut hart, vs_l1, vs_l0, PTE_V);
+        write_pte(&mut hart, vs_l0 + 8, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+        write_pte(&mut hart, vs_l0 + 2 * 8, page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+        write_pte(&mut hart, vs_l0 + 3 * 8, page_x, PTE_V | PTE_X | PTE_U | PTE_A);
+
+        hart.csrs
+            .write(
+                HGATP,
+                (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) | (2 << HGATP_VMID_SHIFT) | (g_root >> 12),
+            )
+            .unwrap();
+        hart.csrs
+            .write(
+                VSATP,
+                (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (vs_root >> 12),
+            )
+            .unwrap();
+
+        let enc_hlv = |funct12: u32, rs1: u32, rd: u32| -> u32 {
+            (funct12 << 20) | (rs1 << 15) | (FUNCT3_ZIMOP << 12) | (rd << 7) | OPCODE_SYSTEM
+        };
+        let enc_hsv = |funct7: u32, rs2: u32, rs1: u32, rd: u32| -> u32 {
+            (funct7 << 25)
+                | (rs2 << 20)
+                | (rs1 << 15)
+                | (FUNCT3_ZIMOP << 12)
+                | (rd << 7)
+                | OPCODE_SYSTEM
+        };
+        let run_insn = |hart: &mut Hart, insn: u32| -> Result<u64, Trap> {
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.execute()
+        };
+
+        // HS-mode with SPVP=1: HSV/HLV signed & unsigned roundtrip + cross-page misaligned HSV.D/HLV.D.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = false;
+        hart.csrs.regs[HSTATUS as usize] = HSTATUS_RESET | HSTATUS_SPVP;
+        hart.regs.set(1, 0x1000);
+        hart.regs.set(2, 0x80ff_8080_8000_80ff);
+        run_insn(&mut hart, enc_hsv(FUNCT7_HSV_D, 2, 1, 0)).unwrap();
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_D, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0x80ff_8080_8000_80ff);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_B, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), u64::MAX);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_BU, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0xff);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_H, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0xffff_ffff_ffff_80ff);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_HU, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0x80ff);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_W, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0xffff_ffff_8000_80ff);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_WU, 1, 3)).unwrap();
+        assert_eq!(hart.regs.get(3), 0x8000_80ff);
+
+        // Cross-page HSV.D / HLV.D straddling 0x1ffc..0x2004.
+        hart.regs.set(1, 0x1ffc);
+        hart.regs.set(2, 0x1122_3344_5566_7788);
+        run_insn(&mut hart, enc_hsv(FUNCT7_HSV_D, 2, 1, 0)).unwrap();
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_D, 1, 4)).unwrap();
+        assert_eq!(hart.regs.get(4), 0x1122_3344_5566_7788);
+
+        // HLVX.HU / HLVX.WU on execute-only U page: fails with SPVP=1 & SUM=0 (LoadPage, GVA=true),
+        // succeeds when SPVP=0 (VU) or vsstatus.SUM=1.
+        hart.bus
+            .write(page_x, 4, 0xabcd_1234, Access::Store)
+            .unwrap();
+        hart.regs.set(1, 0x3000);
+        assert_eq!(
+            run_insn(&mut hart, enc_hlv(FUNCT12_HLVX_WU, 1, 5)),
+            Err(Trap::guest_exception(Exception::LoadPage, 0x3000, true))
+        );
+        hart.csrs.regs[HSTATUS as usize] &= !HSTATUS_SPVP;
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLVX_WU, 1, 5)).unwrap();
+        assert_eq!(hart.regs.get(5), 0xabcd_1234);
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLVX_HU, 1, 5)).unwrap();
+        assert_eq!(hart.regs.get(5), 0x1234);
+        // HLVX on non-exec RW page faults LoadPage even when MXR=1.
+        hart.csrs.regs[HSTATUS as usize] |= HSTATUS_SPVP;
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_MXR;
+        hart.regs.set(1, 0x1000);
+        assert_eq!(
+            run_insn(&mut hart, enc_hlv(FUNCT12_HLVX_WU, 1, 5)),
+            Err(Trap::guest_exception(Exception::LoadPage, 0x1000, true))
+        );
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_MXR;
+
+        // U-mode HU gating, VS-mode VirtualInstr, and HSV rd!=0 IllegalInstr priority.
+        hart.csrs.privilege = Privilege::User;
+        hart.csrs.v = false;
+        assert_eq!(
+            run_insn(&mut hart, enc_hlv(FUNCT12_HLV_D, 1, 5)),
+            Err(Trap::exception(
+                Exception::IllegalInstr,
+                enc_hlv(FUNCT12_HLV_D, 1, 5) as u64
+            ))
+        );
+        hart.csrs.regs[HSTATUS as usize] |= HSTATUS_HU;
+        run_insn(&mut hart, enc_hlv(FUNCT12_HLV_D, 1, 5)).unwrap();
+        assert_eq!(hart.regs.get(5), 0x80ff_8080_8000_80ff);
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        // Fetch at 0x8000_0000 uses vsatp=Bare + G-stage identity mapping.
+        hart.csrs.regs[VSATP as usize] = 0;
+        write_pte(&mut hart, g_l0, 0x8000_0000, g_rwx);
+        hart.g_tlb.flush_all();
+        // For HSV with rd != 0, malformed encoding raises IllegalInstr even in VS-mode.
+        let bad_hsv = enc_hsv(FUNCT7_HSV_D, 2, 1, 3);
+        assert_eq!(
+            run_insn(&mut hart, bad_hsv),
+            Err(Trap::exception(Exception::IllegalInstr, bad_hsv as u64))
+        );
+        // Valid HLV/HSV in VS-mode raises VirtualInstr.
+        let hlv_d = enc_hlv(FUNCT12_HLV_D, 1, 5);
+        assert_eq!(
+            run_insn(&mut hart, hlv_d),
+            Err(Trap::exception(Exception::VirtualInstr, hlv_d as u64))
+        );
+
+        // HFENCE.VVMA / HINVAL.VVMA / HFENCE.GVMA / HINVAL.GVMA & TVM/VTVM rules.
+        let hfence_vvma = encode_r(FUNCT7_HFENCE_VVMA, 0, 0, 0, 0, OPCODE_SYSTEM);
+        let hinval_vvma = encode_r(FUNCT7_HINVAL_VVMA, 0, 0, 0, 0, OPCODE_SYSTEM);
+        let hfence_gvma = encode_r(FUNCT7_HFENCE_GVMA, 0, 0, 0, 0, OPCODE_SYSTEM);
+        let hinval_gvma = encode_r(FUNCT7_HINVAL_GVMA, 0, 0, 0, 0, OPCODE_SYSTEM);
+        let sfence_vma = encode_r(FUNCT7_SFENCE_VMA, 0, 0, 0, 0, OPCODE_SYSTEM);
+        let sinval_w = (FUNCT12_SFENCE_W_INVAL << 20) | OPCODE_SYSTEM;
+
+        // In VS-mode: hfence.*/hinval.* raise VirtualInstr; sfence.vma respects VTVM;
+        // sfence.w.inval succeeds in VS even with VTVM=1, but raises VirtualInstr in VU.
+        for insn in [hfence_vvma, hinval_vvma, hfence_gvma, hinval_gvma] {
+            assert_eq!(
+                run_insn(&mut hart, insn),
+                Err(Trap::exception(Exception::VirtualInstr, insn as u64))
+            );
+        }
+        hart.csrs.regs[HSTATUS as usize] |= HSTATUS_VTVM;
+        assert_eq!(
+            run_insn(&mut hart, sfence_vma),
+            Err(Trap::exception(Exception::VirtualInstr, sfence_vma as u64))
+        );
+        assert!(run_insn(&mut hart, sinval_w).is_ok());
+        hart.csrs.privilege = Privilege::User;
+        assert_eq!(
+            run_insn(&mut hart, sinval_w),
+            Err(Trap::exception(Exception::VirtualInstr, sinval_w as u64))
+        );
+
+        // In HS-mode with mstatus.TVM=1: hfence.gvma/hinval.gvma trap IllegalInstr,
+        // while hfence.vvma/hinval.vvma succeed.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = false;
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TVM;
+        for insn in [hfence_gvma, hinval_gvma] {
+            assert_eq!(
+                run_insn(&mut hart, insn),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+        }
+        assert!(run_insn(&mut hart, hfence_vvma).is_ok());
+        assert!(run_insn(&mut hart, hinval_vvma).is_ok());
+
+        // Clearing TVM: hfence.gvma flushes both g_tlb and vs_tlb for the target VMID.
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_TVM;
+        hart.vs_tlb
+            .insert(0, 0x1000, page_a, 2, vs_root >> 12, 0, (PTE_V | PTE_R | PTE_A) as u8);
+        hart.g_tlb
+            .insert(0, page_a, page_a, 2, g_root >> 12, (PTE_V | PTE_R | PTE_U | PTE_A) as u8);
+        run_insn(&mut hart, hfence_gvma).unwrap();
+        assert_eq!(
+            hart.g_tlb
+                .lookup(page_a, 2, g_root >> 12, Access::Load, false, false),
+            None
+        );
+        assert_eq!(
+            hart.vs_tlb.lookup(
+                0x1000,
+                2,
+                0,
+                vs_root >> 12,
+                Access::Load,
+                false,
+                Privilege::Supervisor,
+                false,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn h_extension_traps_delegation_xret_and_interrupt_priority() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x2000);
+        let ecall: u32 = (FUNCT12_ECALL << 20) | OPCODE_SYSTEM;
+        let sret: u32 = (FUNCT12_SRET << 20) | OPCODE_SYSTEM;
+        let mret: u32 = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
+        let ebreak: u32 = (FUNCT12_EBREAK << 20) | OPCODE_SYSTEM;
+
+        hart.csrs.write(MTVEC, 0x8000_0400).unwrap();
+        hart.csrs.write(STVEC, 0x8000_0800).unwrap();
+        hart.csrs.write(VSTVEC, 0x8000_0c01).unwrap(); // vectored
+
+        // 1. VSEcall (cause 10) from VS-mode delegated to HS updates SPV=1, SPVP=1, GVA=0.
+        hart.csrs.write(MEDELEG, 1 << Exception::VSEcall as u64).unwrap();
+        hart.bus
+            .write(0x8000_0000, 4, ecall as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert!(!hart.csrs.v);
+        assert_eq!(hart.pc, 0x8000_0800);
+        assert_eq!(hart.csrs.regs[SCAUSE as usize], Exception::VSEcall as u64);
+        assert_ne!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_SPV, 0);
+        assert_ne!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_SPVP, 0);
+        assert_eq!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_GVA, 0);
+
+        // 2. Trap from HS (V=0) into HS must NOT modify hstatus.SPVP, and clears SPV.
+        hart.csrs.regs[MEDELEG as usize] =
+            (1 << Exception::VSEcall as u64) | (1 << Exception::Breakpoint as u64);
+        hart.bus
+            .write(0x8000_0800, 4, ebreak as u64, Access::Store)
+            .unwrap();
+        hart.step();
+        assert_eq!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_SPV, 0);
+        assert_ne!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_SPVP, 0);
+        assert_eq!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_GVA, 0);
+
+        // 3. HS SRET restores V from SPV and clears SPV; VS SRET uses vsstatus/vsepc and checks VTSR.
+        hart.csrs.regs[HSTATUS as usize] |= HSTATUS_SPV;
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SPP;
+        hart.csrs.regs[SEPC as usize] = 0x8000_0100;
+        hart.bus
+            .write(0x8000_0800, 4, sret as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0800;
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert!(hart.csrs.v);
+        assert_eq!(hart.pc, 0x8000_0100);
+        assert_eq!(hart.csrs.regs[HSTATUS as usize] & HSTATUS_SPV, 0);
+
+        // VS SRET with mstatus.TSR=1 succeeds, while hstatus.VTSR=1 raises VirtualInstr.
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TSR;
+        hart.csrs.regs[VSSTATUS as usize] &= !MSTATUS_SPP;
+        hart.csrs.regs[VSEPC as usize] = 0x8000_0120;
+        hart.bus
+            .write(0x8000_0100, 4, sret as u64, Access::Store)
+            .unwrap();
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::User);
+        assert!(hart.csrs.v);
+        assert_eq!(hart.pc, 0x8000_0120);
+
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.regs[HSTATUS as usize] |= HSTATUS_VTSR;
+        hart.pc = 0x8000_0100;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::VirtualInstr, sret as u64))
+        );
+        hart.csrs.regs[HSTATUS as usize] &= !HSTATUS_VTSR;
+
+        // MRET in VS-mode raises IllegalInstr (not VirtualInstr); MRET in M-mode with MPP=M forces V=0.
+        hart.bus
+            .write(0x8000_0100, 4, mret as u64, Access::Store)
+            .unwrap();
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, mret as u64))
+        );
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.v = false;
+        hart.csrs.regs[MSTATUS as usize] =
+            MSTATUS_RESET | (Privilege::Machine as u64) << MSTATUS_MPP_SHIFT | MSTATUS_MPV;
+        hart.csrs.regs[MEPC as usize] = 0x8000_0200;
+        hart.pc = 0x8000_0100;
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Machine);
+        assert!(!hart.csrs.v);
+        assert_eq!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPV, 0);
+        assert_eq!(hart.pc, 0x8000_0200);
+
+        // 4. 3-level delegation: UEcall from VU with medeleg & hedeleg goes directly to VS-mode.
+        hart.csrs.regs[MEDELEG as usize] = 1 << Exception::UEcall as u64;
+        hart.csrs.regs[HEDELEG as usize] = 1 << Exception::UEcall as u64;
+        hart.bus
+            .write(0x8000_0120, 4, ecall as u64, Access::Store)
+            .unwrap();
+        hart.csrs.privilege = Privilege::User;
+        hart.csrs.v = true;
+        hart.pc = 0x8000_0120;
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert!(hart.csrs.v);
+        assert_eq!(hart.pc, 0x8000_0c00);
+        assert_eq!(hart.csrs.regs[VSCAUSE as usize], Exception::UEcall as u64);
+        assert_eq!(hart.csrs.regs[VSEPC as usize], 0x8000_0120);
+
+        // 5. Interrupt priority: VS interrupts never fire when V=0; HS interrupts preempt VS
+        //    even when mstatus.SIE=0 and vsstatus.SIE=0; delegated VSTI vectors to code 5.
+        hart.csrs.regs[MIDELEG as usize] = S_INT_MASK | MIDELEG_RO_ONE;
+        hart.csrs.regs[HIDELEG as usize] = MIP_VSTIP;
+        hart.csrs.regs[MIE as usize] = MIP_SSIP | MIP_VSTIP;
+        hart.csrs.regs[HVIP as usize] = MIP_VSTIP;
+        hart.csrs.regs[MSTATUS as usize] &= !(MSTATUS_MIE | MSTATUS_SIE);
+        hart.csrs.regs[VSSTATUS as usize] &= !MSTATUS_SIE;
+        hart.csrs.privilege = Privilege::User;
+        hart.csrs.v = false;
+        assert_eq!(hart.pending_interrupt(), None);
+
+        // In VS-mode with both SIEs clear: HS SSIP preempts VS immediately.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.csrs.regs[MIP as usize] = MIP_SSIP;
+        assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorSoftware));
+
+        // Clear SSIP and enable vsstatus.SIE: VSTI (6) traps to VS-mode with vscause=5 and vstvec+4*5.
+        hart.csrs.regs[MIP as usize] = 0;
+        hart.csrs.regs[VSSTATUS as usize] |= MSTATUS_SIE;
+        hart.pc = 0x8000_0140;
+        hart.step();
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert!(hart.csrs.v);
+        assert_eq!(hart.csrs.regs[VSCAUSE as usize], (1u64 << 63) | 5);
+        assert_eq!(hart.pc, 0x8000_0c00 + 4 * 5);
+    }
+
+    #[test]
+    fn h_extension_wfi_zawrs_cbo_ssnpm_fp_and_vector() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x2_0000);
+        let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+        let wrs_nto: u32 = (FUNCT12_WRS_NTO << 20) | OPCODE_SYSTEM;
+        let cbo_inval: u32 =
+            (FUNCT12_CBO_INVAL << 20) | (1 << 15) | (FUNCT3_CBO << 12) | OPCODE_MISC_MEM;
+        let run_insn = |hart: &mut Hart, insn: u32| -> Result<u64, Trap> {
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.execute()
+        };
+
+        // 1. WFI & WRS.NTO: mstatus.TW (IllegalInstr) takes precedence over hstatus.VTW (VirtualInstr).
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.csrs.regs[HSTATUS as usize] = HSTATUS_RESET | HSTATUS_VTW;
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET;
+        assert_eq!(
+            run_insn(&mut hart, wfi),
+            Err(Trap::exception(Exception::VirtualInstr, wfi as u64))
+        );
+        hart.reserve_valid = true;
+        assert_eq!(
+            run_insn(&mut hart, wrs_nto),
+            Err(Trap::exception(Exception::VirtualInstr, wrs_nto as u64))
+        );
+        hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TW;
+        assert_eq!(
+            run_insn(&mut hart, wfi),
+            Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
+        );
+        assert_eq!(
+            run_insn(&mut hart, wrs_nto),
+            Err(Trap::exception(Exception::IllegalInstr, wrs_nto as u64))
+        );
+        // VU-mode WFI: VirtualInstr when TW=0, IllegalInstr when TW=1.
+        hart.csrs.privilege = Privilege::User;
+        assert_eq!(
+            run_insn(&mut hart, wfi),
+            Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
+        );
+        hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_TW;
+        assert_eq!(
+            run_insn(&mut hart, wfi),
+            Err(Trap::exception(Exception::VirtualInstr, wfi as u64))
+        );
+        hart.reserve_valid = false;
+
+        // 2. CBO in VS/VU: menvcfg=0 -> IllegalInstr, henvcfg/senvcfg=0 -> VirtualInstr,
+        //    and LoadGuestPage converts to StoreGuestPage while preserving tinst/val2/GVA.
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.regs.set(1, 0x8000_0800);
+        assert_eq!(
+            run_insn(&mut hart, cbo_inval),
+            Err(Trap::exception(Exception::IllegalInstr, cbo_inval as u64))
+        );
+        hart.csrs.regs[MENVCFG as usize] |= 0b01 << ENVCFG_CBIE_SHIFT;
+        assert_eq!(
+            run_insn(&mut hart, cbo_inval),
+            Err(Trap::exception(Exception::VirtualInstr, cbo_inval as u64))
+        );
+        hart.csrs.regs[HENVCFG as usize] |= 0b01 << ENVCFG_CBIE_SHIFT;
+        assert!(run_insn(&mut hart, cbo_inval).is_ok());
+        // Enable G-stage with a 16 KiB-aligned root so cbo.inval triggers StoreGuestPage (not LoadGuestPage).
+        let g_root = 0x8001_0000u64;
+        hart.csrs.regs[HGATP as usize] =
+            (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) | (g_root >> 12);
+        // Map 0x8000_0000 in G-stage as a 1 GiB gigapage (index 2) so fetch succeeds, leave index 0 unmapped.
+        let pte_code = ((0x8000_0000u64 >> 12) << PTE_PPN_SHIFT)
+            | PTE_V
+            | PTE_R
+            | PTE_X
+            | PTE_U
+            | PTE_A;
+        hart.bus
+            .write(g_root + 2 * 8, 8, pte_code, Access::Store)
+            .unwrap();
+        hart.g_tlb.flush_all();
+        hart.regs.set(1, 0x0000_1000);
+        assert_eq!(
+            run_insn(&mut hart, cbo_inval),
+            Err(Trap::guest_page_fault(
+                Exception::StoreGuestPage,
+                0x0000_1000,
+                0x0000_1000,
+                0
+            ))
+        );
+        hart.csrs.regs[HGATP as usize] = 0;
+
+        // 3. Ssnpm + Supm + H pointer masking: henvcfg.PMM (VS), senvcfg.PMM (VU/HS-HLV),
+        //    hstatus.HUPMM (U-mode HLV with HU=1, SPVP=0), and HLVX/MXR disabling masking.
+        hart.csrs.regs[VSATP as usize] = 0; // Bare -> zero-extend masked bits
+        hart.csrs.regs[HENVCFG as usize] = SENVCFG_PMM_7;
+        hart.csrs.regs[SENVCFG as usize] = SENVCFG_PMM_16;
+        hart.csrs.regs[HSTATUS as usize] = HSTATUS_RESET | HSTATUS_HU | HSTATUS_HUPMM_7;
+        let tagged = 0xfeff_0000_8000_0500_u64;
+        // VS-mode uses henvcfg.PMM (7 bits cleared).
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        assert_eq!(hart.data_address(tagged).0, tagged & (u64::MAX >> 7));
+        // VU-mode uses senvcfg.PMM (16 bits cleared).
+        hart.csrs.privilege = Privilege::User;
+        assert_eq!(hart.data_address(tagged).0, tagged & (u64::MAX >> 16));
+        // U-mode HLV with SPVP=0 uses hstatus.HUPMM (7 bits cleared); HLVX disables masking.
+        hart.csrs.v = false;
+        assert_eq!(
+            hart.data_address_mode(tagged, MemMode::Hlv).0,
+            tagged & (u64::MAX >> 7)
+        );
+        assert_eq!(hart.data_address_mode(tagged, MemMode::Hlvx).0, tagged);
+        // HS-mode HLV with SPVP=0 uses senvcfg.PMM (16 bits cleared).
+        hart.csrs.privilege = Privilege::Supervisor;
+        assert_eq!(
+            hart.data_address_mode(tagged, MemMode::Hlv).0,
+            tagged & (u64::MAX >> 16)
+        );
+
+        // 4. FP and Vector execution in VS-mode gate on both mstatus and vsstatus, dirtying both.
+        let fmv_w_x = encode_r(FUNCT7_FMVWX, 0, 1, FUNCT3_FMVWX, 1, OPCODE_OP_FP);
+        let vsetivli = (0b11u32 << 30) | (1 << 15) | (0b111 << 12) | (1 << 7) | OPCODE_VECTOR;
+        hart.csrs.privilege = Privilege::Supervisor;
+        hart.csrs.v = true;
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_FS_CLEAN | MSTATUS_VS_CLEAN;
+        hart.csrs.regs[VSSTATUS as usize] = 0; // FS=Off, VS=Off
+        assert_eq!(
+            run_insn(&mut hart, fmv_w_x),
+            Err(Trap::exception(Exception::IllegalInstr, fmv_w_x as u64))
+        );
+        assert_eq!(
+            run_insn(&mut hart, vsetivli),
+            Err(Trap::exception(Exception::IllegalInstr, vsetivli as u64))
+        );
+        hart.csrs.regs[VSSTATUS as usize] = MSTATUS_FS_CLEAN | MSTATUS_VS_CLEAN;
+        run_insn(&mut hart, fmv_w_x).unwrap();
+        assert_eq!(
+            hart.csrs.regs[MSTATUS as usize] & MSTATUS_FS_MASK,
+            MSTATUS_FS_DIRTY
+        );
+        assert_eq!(
+            hart.csrs.regs[VSSTATUS as usize] & MSTATUS_FS_MASK,
+            MSTATUS_FS_DIRTY
+        );
+        run_insn(&mut hart, vsetivli).unwrap();
+        assert_eq!(
+            hart.csrs.regs[MSTATUS as usize] & MSTATUS_VS_MASK,
+            MSTATUS_VS_DIRTY
+        );
+        assert_eq!(
+            hart.csrs.regs[VSSTATUS as usize] & MSTATUS_VS_MASK,
+            MSTATUS_VS_DIRTY
         );
     }
 }

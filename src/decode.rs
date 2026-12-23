@@ -276,6 +276,27 @@ pub const FUNCT7_ZICOND: u32 = 0b000_0111;
 
 pub const FUNCT7_SFENCE_VMA: u32 = 0b000_1001;
 pub const FUNCT7_SINVAL_VMA: u32 = 0b000_1011;
+pub const FUNCT7_HFENCE_VVMA: u32 = 0b001_0001;
+pub const FUNCT7_HINVAL_VVMA: u32 = 0b001_0011;
+pub const FUNCT7_HFENCE_GVMA: u32 = 0b011_0001;
+pub const FUNCT7_HINVAL_GVMA: u32 = 0b011_0011;
+
+// Hypervisor virtual-machine store encodings within SYSTEM (funct3 = 0b100, rd = 0)
+pub const FUNCT7_HSV_B: u32 = 0b011_0001;
+pub const FUNCT7_HSV_H: u32 = 0b011_0011;
+pub const FUNCT7_HSV_W: u32 = 0b011_0101;
+pub const FUNCT7_HSV_D: u32 = 0b011_0111;
+
+// Hypervisor virtual-machine load encodings within SYSTEM (funct3 = 0b100)
+pub const FUNCT12_HLV_B: u32 = 0x600;
+pub const FUNCT12_HLV_BU: u32 = 0x601;
+pub const FUNCT12_HLV_H: u32 = 0x640;
+pub const FUNCT12_HLV_HU: u32 = 0x641;
+pub const FUNCT12_HLVX_HU: u32 = 0x643;
+pub const FUNCT12_HLV_W: u32 = 0x680;
+pub const FUNCT12_HLV_WU: u32 = 0x681;
+pub const FUNCT12_HLVX_WU: u32 = 0x683;
+pub const FUNCT12_HLV_D: u32 = 0x6c0;
 
 pub const FUNCT7_FADDS: u32 = 0b000_0000;
 pub const FUNCT7_FADDD: u32 = 0b000_0001;

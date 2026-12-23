@@ -73,10 +73,40 @@ pub const MEPC: u16 = 0x341;
 pub const MCAUSE: u16 = 0x342;
 pub const MTVAL: u16 = 0x343;
 pub const MIP: u16 = 0x344;
+pub const MTINST: u16 = 0x34a;
+pub const MTVAL2: u16 = 0x34b;
 pub const MCYCLE: u16 = 0xb00;
 pub const MINSTRET: u16 = 0xb02;
 pub const MHPMCOUNTER3: u16 = 0xb03;
 pub const MHPMCOUNTER31: u16 = 0xb1f;
+
+// Hypervisor trap setup, handling, configuration & G-stage translation
+pub const HSTATUS: u16 = 0x600;
+pub const HEDELEG: u16 = 0x602;
+pub const HIDELEG: u16 = 0x603;
+pub const HIE: u16 = 0x604;
+pub const HTIMEDELTA: u16 = 0x605;
+pub const HCOUNTEREN: u16 = 0x606;
+pub const HGEIE: u16 = 0x607;
+pub const HENVCFG: u16 = 0x60a;
+pub const HTVAL: u16 = 0x643;
+pub const HIP: u16 = 0x644;
+pub const HVIP: u16 = 0x645;
+pub const HTINST: u16 = 0x64a;
+pub const HGATP: u16 = 0x680;
+pub const HGEIP: u16 = 0xe12;
+
+// Virtual supervisor trap setup, handling & VS-stage translation
+pub const VSSTATUS: u16 = 0x200;
+pub const VSIE: u16 = 0x204;
+pub const VSTVEC: u16 = 0x205;
+pub const VSSCRATCH: u16 = 0x240;
+pub const VSEPC: u16 = 0x241;
+pub const VSCAUSE: u16 = 0x242;
+pub const VSTVAL: u16 = 0x243;
+pub const VSIP: u16 = 0x244;
+pub const VSTIMECMP: u16 = 0x24d;
+pub const VSATP: u16 = 0x280;
 
 // Supervisor trap setup, handling & translation
 pub const SSTATUS: u16 = 0x100;
@@ -111,9 +141,15 @@ pub const MHPMEVENT_OF: u64 = 1 << 63;
 pub const MHPMEVENT_MINH: u64 = 1 << 62;
 pub const MHPMEVENT_SINH: u64 = 1 << 61;
 pub const MHPMEVENT_UINH: u64 = 1 << 60;
-const MHPMEVENT_CONTROL: u64 = MHPMEVENT_OF | MHPMEVENT_MINH | MHPMEVENT_SINH | MHPMEVENT_UINH;
-// Sscofpmf leaves the low 56 bits implementation-defined. Without H,
-// VSINH and VUINH are read-only zero.
+pub const MHPMEVENT_VSINH: u64 = 1 << 59;
+pub const MHPMEVENT_VUINH: u64 = 1 << 58;
+const MHPMEVENT_CONTROL: u64 = MHPMEVENT_OF
+    | MHPMEVENT_MINH
+    | MHPMEVENT_SINH
+    | MHPMEVENT_UINH
+    | MHPMEVENT_VSINH
+    | MHPMEVENT_VUINH;
+// Sscofpmf leaves the low 56 bits implementation-defined.
 const MHPMEVENT_SELECTOR: u64 = (1 << 56) - 1;
 pub const HPM_CYCLES: u64 = 1;
 pub const HPM_INSTRET: u64 = 2;
@@ -131,6 +167,18 @@ pub const SATP_ASID_MASK: u64 = 0xffff << SATP_ASID_SHIFT;
 pub const SATP_PPN_MASK: u64 = 0x0fff_ffff_ffff;
 // 16-bit ASID matches sail_riscv_sim and tags non-global TLB entries.
 pub const SATP_WRITE_MASK: u64 = (0xf << SATP_MODE_SHIFT) | SATP_ASID_MASK | SATP_PPN_MASK;
+
+// G-stage translation (hgatp): Bare or Sv39x4, 14-bit VMID, 16 KiB aligned root (PPN[1:0]=0).
+pub const HGATP_MODE_SHIFT: u32 = 60;
+pub const HGATP_MODE_BARE: u64 = 0;
+pub const HGATP_MODE_SV39X4: u64 = 8;
+pub const HGATP_VMID_SHIFT: u32 = 44;
+pub const HGATP_VMID_MASK: u64 = 0x3fff << HGATP_VMID_SHIFT;
+pub const HGATP_PPN_MASK: u64 = 0x0fff_ffff_fffc;
+pub const HGATP_WRITE_MASK: u64 = (0xf << HGATP_MODE_SHIFT) | HGATP_VMID_MASK | HGATP_PPN_MASK;
+pub const SV39X4_GPA_BITS: u32 = 41;
+pub const SV39X4_ROOT_VPN_BITS: u64 = 11;
+pub const SV39X4_ROOT_VPN_MASK: u64 = (1 << SV39X4_ROOT_VPN_BITS) - 1;
 
 // Sv39 parameters
 pub const PAGE_SHIFT: u32 = 12;
@@ -202,11 +250,16 @@ pub const MSTATUS_UXL_SHIFT: u32 = 32;
 pub const MSTATUS_UXL_MASK: u64 = 0b11 << MSTATUS_UXL_SHIFT;
 pub const MSTATUS_SXL_SHIFT: u32 = 34;
 pub const MSTATUS_SXL_MASK: u64 = 0b11 << MSTATUS_SXL_SHIFT;
+pub const MSTATUS_GVA_SHIFT: u32 = 38;
+pub const MSTATUS_GVA: u64 = 1 << MSTATUS_GVA_SHIFT;
+pub const MSTATUS_MPV_SHIFT: u32 = 39;
+pub const MSTATUS_MPV: u64 = 1 << MSTATUS_MPV_SHIFT;
 pub const MSTATUS_SD_SHIFT: u32 = 63;
 pub const MSTATUS_SD: u64 = 1 << MSTATUS_SD_SHIFT;
 
 // S-mode and U-mode are 64-bit only, so SXL and UXL are read-only 2.
 pub const MSTATUS_RESET: u64 = (2 << MSTATUS_SXL_SHIFT) | (2 << MSTATUS_UXL_SHIFT);
+pub const VSSTATUS_RESET: u64 = 2 << MSTATUS_UXL_SHIFT;
 pub const SSTATUS_WRITE_MASK: u64 = MSTATUS_SIE
     | MSTATUS_SPIE
     | MSTATUS_SPP
@@ -222,23 +275,75 @@ pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
     | MSTATUS_MPRV
     | MSTATUS_TVM
     | MSTATUS_TW
-    | MSTATUS_TSR;
+    | MSTATUS_TSR
+    | MSTATUS_GVA
+    | MSTATUS_MPV;
 pub const MSTATUS_READ_MASK: u64 =
     MSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SXL_MASK | MSTATUS_SD;
 
-// Bit 11 (MEcall) is never delegatable to S-mode; mask matches config/riscvalhalla-rv64gc/sail.json.
-pub const MEDELEG_MASK: u64 = 0x0000_0000_000c_b3ff;
+// hstatus fields (RV64, little-endian only, GEILEN=0 -> VSBE=0, VGEIN=0, VSXL=2).
+pub const HSTATUS_GVA_SHIFT: u32 = 6;
+pub const HSTATUS_GVA: u64 = 1 << HSTATUS_GVA_SHIFT;
+pub const HSTATUS_SPV_SHIFT: u32 = 7;
+pub const HSTATUS_SPV: u64 = 1 << HSTATUS_SPV_SHIFT;
+pub const HSTATUS_SPVP_SHIFT: u32 = 8;
+pub const HSTATUS_SPVP: u64 = 1 << HSTATUS_SPVP_SHIFT;
+pub const HSTATUS_HU_SHIFT: u32 = 9;
+pub const HSTATUS_HU: u64 = 1 << HSTATUS_HU_SHIFT;
+pub const HSTATUS_VTVM_SHIFT: u32 = 20;
+pub const HSTATUS_VTVM: u64 = 1 << HSTATUS_VTVM_SHIFT;
+pub const HSTATUS_VTW_SHIFT: u32 = 21;
+pub const HSTATUS_VTW: u64 = 1 << HSTATUS_VTW_SHIFT;
+pub const HSTATUS_VTSR_SHIFT: u32 = 22;
+pub const HSTATUS_VTSR: u64 = 1 << HSTATUS_VTSR_SHIFT;
+pub const HSTATUS_VSXL_SHIFT: u32 = 32;
+pub const HSTATUS_VSXL_MASK: u64 = 0b11 << HSTATUS_VSXL_SHIFT;
+pub const HSTATUS_HUPMM_SHIFT: u32 = 48;
+pub const HSTATUS_HUPMM_MASK: u64 = 0b11 << HSTATUS_HUPMM_SHIFT;
+pub const HSTATUS_HUPMM_RESERVED: u64 = 0b01 << HSTATUS_HUPMM_SHIFT;
+pub const HSTATUS_HUPMM_7: u64 = 0b10 << HSTATUS_HUPMM_SHIFT;
+pub const HSTATUS_HUPMM_16: u64 = 0b11 << HSTATUS_HUPMM_SHIFT;
+pub const HSTATUS_RESET: u64 = 2 << HSTATUS_VSXL_SHIFT;
+pub const HSTATUS_WRITE_MASK: u64 = HSTATUS_GVA
+    | HSTATUS_SPV
+    | HSTATUS_SPVP
+    | HSTATUS_HU
+    | HSTATUS_VTVM
+    | HSTATUS_VTW
+    | HSTATUS_VTSR
+    | HSTATUS_HUPMM_MASK;
+pub const HSTATUS_READ_MASK: u64 = HSTATUS_WRITE_MASK | HSTATUS_VSXL_MASK;
+
+// Bit 11 (MEcall) is never delegatable to S/HS-mode; with H, bits 10 (VSEcall)
+// and 20..=23 (guest-page faults and virtual instruction) are also delegatable.
+pub const MEDELEG_MASK: u64 = 0x0000_0000_00fc_b7ff;
+// Hypervisor exception delegation to VS-mode: bits 9, 10, 11, and 20..=23 are
+// never delegatable to VS-mode (Priv Spec 21.2.2).
+pub const HEDELEG_MASK: u64 = 0x0000_0000_0000_b1ff;
 pub const MIP_SSIP: u64 = 1 << 1;
+pub const MIP_VSSIP: u64 = 1 << 2;
 pub const MIP_MSIP: u64 = 1 << 3;
 pub const MIP_STIP: u64 = 1 << 5;
+pub const MIP_VSTIP: u64 = 1 << 6;
 pub const MIP_MTIP: u64 = 1 << 7;
 pub const MIP_SEIP: u64 = 1 << 9;
+pub const MIP_VSEIP: u64 = 1 << 10;
 pub const MIP_MEIP: u64 = 1 << 11;
+pub const MIP_SGEIP: u64 = 1 << 12;
 pub const MIP_LCOFIP: u64 = 1 << 13;
 pub const S_INT_MASK: u64 = MIP_SSIP | MIP_STIP | MIP_SEIP | MIP_LCOFIP;
-pub const ALL_INT_MASK: u64 = S_INT_MASK | MIP_MSIP | MIP_MTIP | MIP_MEIP;
+pub const VS_INT_MASK: u64 = MIP_VSSIP | MIP_VSTIP | MIP_VSEIP;
+// With H and GEILEN=0, VS-level interrupts (bits 10, 6, 2) are read-only 1 in
+// mideleg while SGEI (bit 12) is read-only 0.
+pub const MIDELEG_RO_ONE: u64 = VS_INT_MASK;
+pub const MIDELEG_READ_MASK: u64 = S_INT_MASK | MIDELEG_RO_ONE;
+pub const ALL_INT_MASK: u64 = S_INT_MASK | VS_INT_MASK | MIP_MSIP | MIP_MTIP | MIP_MEIP;
 pub const HW_MIP_MASK: u64 = MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_MEIP;
+// Only SSIP/STIP/SEIP/LCOFIP and VSSIP are software-writable via mip; VSTIP and
+// VSEIP are read-only in mip/hip and written through hvip.
+pub const MIP_WRITE_MASK: u64 = S_INT_MASK | MIP_VSSIP;
 pub const SIP_WRITE_MASK: u64 = MIP_SSIP | MIP_LCOFIP;
+pub const HIP_WRITE_MASK: u64 = MIP_VSSIP;
 // Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
 pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
 pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
@@ -259,6 +364,8 @@ pub const MENVCFG_ADUE: u64 = 1 << 61;
 pub const MENVCFG_PBMTE: u64 = 1 << 62;
 pub const MENVCFG_STCE: u64 = 1 << 63;
 pub const MENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
+pub const HENVCFG_MENVCFG_DEP: u64 = MENVCFG_ADUE | MENVCFG_PBMTE | MENVCFG_STCE;
+pub const HENVCFG_WRITE_MASK: u64 = SENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -266,6 +373,7 @@ pub const MISA_B: u64 = 1 << 1;
 pub const MISA_C: u64 = 1 << 2;
 pub const MISA_D: u64 = 1 << 3;
 pub const MISA_F: u64 = 1 << 5;
+pub const MISA_H: u64 = 1 << 7;
 pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
@@ -277,6 +385,7 @@ pub const MISA_VAL: u64 = MISA_64
     | MISA_C
     | MISA_D
     | MISA_F
+    | MISA_H
     | MISA_I
     | MISA_M
     | MISA_S
@@ -291,12 +400,31 @@ fn legalize_mhpmevent(_old: u64, written: u64) -> u64 {
     }
 }
 
-// satp.MODE is WARL and must reject unsupported modes whole rather than
+// satp/vsatp.MODE is WARL and rejects unsupported modes whole rather than
 // coercing them, because software probes for Sv39 by writing it and reading back.
 fn legalize_satp(old: u64, written: u64) -> u64 {
     let mode = written >> SATP_MODE_SHIFT;
     if mode != SATP_MODE_BARE && mode != SATP_MODE_SV39 {
         old
+    } else {
+        written
+    }
+}
+
+// Per Priv Spec 21.2.12, an unsupported hgatp.MODE retains the previous MODE
+// field while still updating VMID and PPN[43:2] (standard WARL behavior).
+fn legalize_hgatp(old: u64, written: u64) -> u64 {
+    let mode = written >> HGATP_MODE_SHIFT;
+    if mode != HGATP_MODE_BARE && mode != HGATP_MODE_SV39X4 {
+        (written & !(0xf << HGATP_MODE_SHIFT)) | (old & (0xf << HGATP_MODE_SHIFT))
+    } else {
+        written
+    }
+}
+
+fn legalize_hstatus(old: u64, written: u64) -> u64 {
+    if written & HSTATUS_HUPMM_MASK == HSTATUS_HUPMM_RESERVED {
+        (written & !HSTATUS_HUPMM_MASK) | (old & HSTATUS_HUPMM_MASK)
     } else {
         written
     }
@@ -396,6 +524,8 @@ pub struct Csrs {
     /// into reads of `mip`/`sip` without latching into software-writable bits.
     pub hw_mip: u64,
     pub privilege: Privilege,
+    /// Virtualization mode V (false = M/HS/U, true = VS/VU). Always false in M-mode.
+    pub v: bool,
     /// Set when the retiring instruction wrote minstret directly so tick_counters
     /// leaves the written value intact rather than incrementing past it.
     pub instret_written: bool,
@@ -417,6 +547,7 @@ impl Csrs {
             regs: [0; CSR_REGS],
             hw_mip: 0,
             privilege: Privilege::Machine,
+            v: false,
             instret_written: false,
             active_hpm: 0,
             step_events: None,
@@ -464,12 +595,56 @@ impl Csrs {
         csrs.implement(CsrEntry::new(SEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(SCAUSE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(STVAL, 0, u64::MAX, u64::MAX));
-        // Only SSIP is writable through sip; STIP and SEIP are read-only in S-mode.
+        // Only SSIP and LCOFIP are writable through sip; STIP and SEIP are read-only in S-mode.
         csrs.implement(CsrEntry::new(SIP, 0, SIP_WRITE_MASK, S_INT_MASK).alias(MIP));
         // Reset stimecmp to u64::MAX so enabling menvcfg.STCE never fires a spurious STIP.
         csrs.implement(CsrEntry::new(STIMECMP, u64::MAX, u64::MAX, u64::MAX));
         csrs.implement(
             CsrEntry::new(SATP, 0, SATP_WRITE_MASK, u64::MAX).legalize(legalize_satp),
+        );
+
+        // Hypervisor trap setup, handling, configuration & G-stage translation
+        csrs.implement(
+            CsrEntry::new(HSTATUS, HSTATUS_RESET, HSTATUS_WRITE_MASK, HSTATUS_READ_MASK)
+                .legalize(legalize_hstatus),
+        );
+        csrs.implement(CsrEntry::new(HEDELEG, 0, HEDELEG_MASK, HEDELEG_MASK));
+        csrs.implement(CsrEntry::new(HIDELEG, 0, VS_INT_MASK, VS_INT_MASK));
+        csrs.implement(CsrEntry::new(HIE, 0, VS_INT_MASK, VS_INT_MASK).alias(MIE));
+        csrs.implement(CsrEntry::new(HTIMEDELTA, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(HCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
+        // GEILEN = 0: hgeie and hgeip exist as read-only zero CSRs.
+        csrs.implement(CsrEntry::new(HGEIE, 0, 0, 0));
+        csrs.implement(
+            CsrEntry::new(HENVCFG, 0, HENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_senvcfg),
+        );
+        csrs.implement(CsrEntry::new(HTVAL, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(HIP, 0, HIP_WRITE_MASK, VS_INT_MASK).alias(MIP));
+        csrs.implement(CsrEntry::new(HVIP, 0, VS_INT_MASK, VS_INT_MASK));
+        csrs.implement(CsrEntry::new(HTINST, 0, u64::MAX, u64::MAX));
+        csrs.implement(
+            CsrEntry::new(HGATP, 0, HGATP_WRITE_MASK, HGATP_WRITE_MASK).legalize(legalize_hgatp),
+        );
+        csrs.implement(CsrEntry::new(HGEIP, 0, 0, 0));
+
+        // Virtual supervisor trap setup, handling & VS-stage translation
+        csrs.implement(CsrEntry::new(
+            VSSTATUS,
+            VSSTATUS_RESET,
+            SSTATUS_WRITE_MASK,
+            SSTATUS_READ_MASK,
+        ));
+        csrs.implement(CsrEntry::new(VSIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
+        csrs.implement(CsrEntry::new(VSTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
+        csrs.implement(CsrEntry::new(VSSCRATCH, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(VSEPC, 0, !1, u64::MAX));
+        csrs.implement(CsrEntry::new(VSCAUSE, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(VSTVAL, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(VSIP, 0, MIP_SSIP, S_INT_MASK).alias(MIP));
+        // Reset vstimecmp to u64::MAX so enabling henvcfg.STCE never fires a spurious VSTIP.
+        csrs.implement(CsrEntry::new(VSTIMECMP, u64::MAX, u64::MAX, u64::MAX));
+        csrs.implement(
+            CsrEntry::new(VSATP, 0, SATP_WRITE_MASK, u64::MAX).legalize(legalize_satp),
         );
 
         // Machine information, trap setup & handling
@@ -485,11 +660,16 @@ impl Csrs {
                 .legalize(legalize_mstatus),
         );
         csrs.implement(CsrEntry::new(MEDELEG, 0, MEDELEG_MASK, MEDELEG_MASK));
-        csrs.implement(CsrEntry::new(MIDELEG, 0, S_INT_MASK, S_INT_MASK));
+        csrs.implement(CsrEntry::new(
+            MIDELEG,
+            MIDELEG_RO_ONE,
+            S_INT_MASK,
+            MIDELEG_READ_MASK,
+        ));
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
-        // FIOM, Zicbom (CBIE, CBCFE), Zicboz (CBZE), and Sstc (STCE) control fields.
+        // FIOM, Zicbom (CBIE, CBCFE), Zicboz (CBZE), Svpbmt (PBMTE), and Sstc (STCE).
         csrs.implement(
             CsrEntry::new(MENVCFG, 0, MENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
         );
@@ -497,7 +677,9 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MTVAL, 0, u64::MAX, u64::MAX));
-        csrs.implement(CsrEntry::new(MIP, 0, S_INT_MASK, ALL_INT_MASK));
+        csrs.implement(CsrEntry::new(MIP, 0, MIP_WRITE_MASK, ALL_INT_MASK));
+        csrs.implement(CsrEntry::new(MTINST, 0, u64::MAX, u64::MAX));
+        csrs.implement(CsrEntry::new(MTVAL2, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MCYCLE, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MINSTRET, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(
@@ -524,9 +706,12 @@ impl Csrs {
         self.table.insert(entry.addr, entry);
     }
 
-    /// Expose `menvcfg.ADUE` (Svadu control bit) as writable.
+    /// Expose `menvcfg.ADUE` and `henvcfg.ADUE` (Svadu control bits) as writable.
     pub fn enable_adue_bit(&mut self) {
         if let Some(entry) = self.table.get_mut(&MENVCFG) {
+            entry.write_mask |= MENVCFG_ADUE;
+        }
+        if let Some(entry) = self.table.get_mut(&HENVCFG) {
             entry.write_mask |= MENVCFG_ADUE;
         }
     }
@@ -547,10 +732,24 @@ impl Csrs {
         (self.regs[MENVCFG as usize] & MENVCFG_STCE) != 0
     }
 
+    pub fn effective_henvcfg(&self) -> u64 {
+        let mask = (self.regs[MENVCFG as usize] & HENVCFG_MENVCFG_DEP) | !HENVCFG_MENVCFG_DEP;
+        self.regs[HENVCFG as usize] & mask
+    }
+
+    pub fn vs_sstc_active(&self) -> bool {
+        (self.effective_henvcfg() & MENVCFG_STCE) != 0
+    }
+
+    pub fn effective_mideleg(&self) -> u64 {
+        (self.regs[MIDELEG as usize] & S_INT_MASK) | MIDELEG_RO_ONE
+    }
+
     pub fn reset(&mut self) {
         self.regs.fill(0);
         self.hw_mip = 0;
         self.privilege = Privilege::Machine;
+        self.v = false;
         self.instret_written = false;
         self.active_hpm = 0;
         self.step_events = None;
@@ -566,13 +765,23 @@ impl Csrs {
     }
 
     fn effective_mip_raw(&self) -> u64 {
-        let mut raw = self.regs[MIP as usize] | self.hw_mip;
+        let mut raw = self.regs[MIP as usize]
+            | (self.regs[HVIP as usize] & (MIP_VSTIP | MIP_VSEIP))
+            | self.hw_mip;
         // Per Sstc spec, when menvcfg.STCE=1, mip.STIP is driven exclusively by
         // the `time >= stimecmp` comparator rather than software writes to mip.
         if self.sstc_active() {
             raw &= !MIP_STIP;
             if self.regs[TIME as usize] >= self.regs[STIMECMP as usize] {
                 raw |= MIP_STIP;
+            }
+        }
+        // Per Sstc + H spec, when menvcfg.STCE=1 and henvcfg.STCE=1, VSTIP in
+        // mip/hip/vsip is the OR of hvip.VSTIP and `(time + htimedelta) >= vstimecmp`.
+        if self.vs_sstc_active() {
+            let vtime = self.regs[TIME as usize].wrapping_add(self.regs[HTIMEDELTA as usize]);
+            if vtime >= self.regs[VSTIMECMP as usize] {
+                raw |= MIP_VSTIP;
             }
         }
         raw
@@ -584,10 +793,14 @@ impl Csrs {
 
     pub fn fp_enabled(&self) -> bool {
         (self.regs[MSTATUS as usize] & MSTATUS_FS_MASK) != MSTATUS_FS_OFF
+            && (!self.v || (self.regs[VSSTATUS as usize] & MSTATUS_FS_MASK) != MSTATUS_FS_OFF)
     }
 
     pub fn mark_fp_dirty(&mut self) {
         self.regs[MSTATUS as usize] |= MSTATUS_FS_DIRTY;
+        if self.v {
+            self.regs[VSSTATUS as usize] |= MSTATUS_FS_DIRTY;
+        }
     }
 
     fn is_fp_csr(addr: u16) -> bool {
@@ -596,139 +809,264 @@ impl Csrs {
 
     pub fn vector_enabled(&self) -> bool {
         self.regs[MSTATUS as usize] & MSTATUS_VS_MASK != MSTATUS_VS_OFF
+            && (!self.v || self.regs[VSSTATUS as usize] & MSTATUS_VS_MASK != MSTATUS_VS_OFF)
     }
 
     pub fn mark_vector_dirty(&mut self) {
         self.regs[MSTATUS as usize] |= MSTATUS_VS_DIRTY;
+        if self.v {
+            self.regs[VSSTATUS as usize] |= MSTATUS_VS_DIRTY;
+        }
     }
 
     fn is_vector_csr(addr: u16) -> bool {
         matches!(addr, VSTART | VXSAT | VXRM | VCSR | VL | VTYPE | VLENB)
     }
 
-    fn check_access(&self, addr: u16, is_write: bool) -> Result<CsrEntry, Trap> {
-        let required_priv = ((addr >> 8) & 0b11) as u8;
-        if (self.privilege as u8) < required_priv {
+    /// Maps S-level CSR addresses to their VS counterparts when executing with V=1.
+    fn effective_addr(&self, addr: u16) -> u16 {
+        if self.v {
+            match addr {
+                SSTATUS => VSSTATUS,
+                SIE => VSIE,
+                STVEC => VSTVEC,
+                SSCRATCH => VSSCRATCH,
+                SEPC => VSEPC,
+                SCAUSE => VSCAUSE,
+                STVAL => VSTVAL,
+                SIP => VSIP,
+                STIMECMP => VSTIMECMP,
+                SATP => VSATP,
+                _ => addr,
+            }
+        } else {
+            addr
+        }
+    }
+
+    fn check_access(&self, addr: u16, is_write: bool) -> Result<(CsrEntry, u16), Trap> {
+        // Unimplemented CSRs always raise IllegalInstr, never VirtualInstr.
+        if !self.table.contains_key(&addr) {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
-        // CSRs with bits 11:10 == 0b11 are architecturally read-only.
+        // CSRs with bits 11:10 == 0b11 are architecturally read-only; writing them
+        // always raises IllegalInstr, even in VS/VU mode.
         if is_write && ((addr >> 10) & 0b11) == 0b11 {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
-        // Accessing fflags/frm/fcsr traps with illegal instruction in all privilege
-        // modes whenever mstatus.FS is Off.
+        // Per Sstc spec, below M-mode stimecmp/vstimecmp fail with IllegalInstr
+        // whenever menvcfg.STCE=0 or mcounteren.TM=0 (not HS-qualified).
+        if matches!(addr, STIMECMP | VSTIMECMP)
+            && self.privilege < Privilege::Machine
+            && ((self.regs[MENVCFG as usize] & MENVCFG_STCE) == 0
+                || (self.regs[MCOUNTEREN as usize] & (1 << 1)) == 0)
+        {
+            return Err(Trap::exception(Exception::IllegalInstr, 0));
+        }
+        let required_priv = ((addr >> 8) & 0b11) as u8;
+        let effective_priv = if self.privilege == Privilege::Supervisor && !self.v {
+            0b10
+        } else {
+            self.privilege as u8
+        };
+        if effective_priv < required_priv {
+            // Per Priv Spec 21.6.1, accessing an S/HS/VS CSR (priv <= 0b10) with
+            // insufficient privilege while V=1 raises VirtualInstr; M CSRs raise IllegalInstr.
+            let cause = if self.v && required_priv <= 0b10 {
+                Exception::VirtualInstr
+            } else {
+                Exception::IllegalInstr
+            };
+            return Err(Trap::exception(cause, 0));
+        }
+        // Accessing fflags/frm/fcsr traps with IllegalInstr whenever FS is Off
+        // (in mstatus, or in vsstatus when V=1).
         if Self::is_fp_csr(addr) && !self.fp_enabled() {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
         if Self::is_vector_csr(addr) && !self.vector_enabled() {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
-        // Unprivileged counters (0xc00..=0xc1f) are visible below M only when
-        // mcounteren enables the bit, and below S only when scounteren does too.
+        // Unprivileged counters (0xc00..=0xc1f) check mcounteren (IllegalInstr),
+        // then hcounteren when V=1 (VirtualInstr), then scounteren in U/VU mode.
         if (addr & !0x1f) == 0xc00 {
             let bit = 1u64 << (addr & 0x1f);
             if self.privilege < Privilege::Machine && (self.regs[MCOUNTEREN as usize] & bit) == 0 {
                 return Err(Trap::exception(Exception::IllegalInstr, 0));
             }
+            if self.v && (self.regs[HCOUNTEREN as usize] & bit) == 0 {
+                return Err(Trap::exception(Exception::VirtualInstr, 0));
+            }
             if self.privilege < Privilege::Supervisor
                 && (self.regs[SCOUNTEREN as usize] & bit) == 0
             {
-                return Err(Trap::exception(Exception::IllegalInstr, 0));
+                let cause = if self.v {
+                    Exception::VirtualInstr
+                } else {
+                    Exception::IllegalInstr
+                };
+                return Err(Trap::exception(cause, 0));
             }
         }
-        // Per Sstc spec, S-mode access to stimecmp traps unless both
-        // menvcfg.STCE and mcounteren.TM (bit 1) are set.
+        // In VS-mode, stimecmp (aliased to vstimecmp) additionally requires
+        // henvcfg.STCE and hcounteren.TM.
         if addr == STIMECMP
-            && self.privilege == Privilege::Supervisor
-            && ((self.regs[MENVCFG as usize] & MENVCFG_STCE) == 0
-                || (self.regs[MCOUNTEREN as usize] & (1 << 1)) == 0)
+            && self.v
+            && ((self.effective_henvcfg() & MENVCFG_STCE) == 0
+                || (self.regs[HCOUNTEREN as usize] & (1 << 1)) == 0)
         {
-            return Err(Trap::exception(Exception::IllegalInstr, 0));
+            return Err(Trap::exception(Exception::VirtualInstr, 0));
         }
-        // mstatus.TVM traps satp reads and writes from S-mode, not other S CSRs.
-        if addr == SATP
+        // mstatus.TVM traps satp and hgatp in HS-mode (no effect when V=1);
+        // hstatus.VTVM traps satp (vsatp) in VS-mode with VirtualInstr.
+        if !self.v
             && self.privilege == Privilege::Supervisor
+            && matches!(addr, SATP | HGATP)
             && (self.regs[MSTATUS as usize] & MSTATUS_TVM) != 0
         {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
-        self.table
-            .get(&addr)
+        if self.v && addr == SATP && (self.regs[HSTATUS as usize] & HSTATUS_VTVM) != 0 {
+            return Err(Trap::exception(Exception::VirtualInstr, 0));
+        }
+        let eff_addr = self.effective_addr(addr);
+        let entry = self
+            .table
+            .get(&eff_addr)
             .copied()
-            .ok_or_else(|| Trap::exception(Exception::IllegalInstr, 0))
+            .ok_or_else(|| Trap::exception(Exception::IllegalInstr, 0))?;
+        Ok((entry, eff_addr))
     }
 
     pub fn read(&self, addr: u16) -> Result<u64, Trap> {
-        let entry = self.check_access(addr, false)?;
-        let backing = entry.alias.unwrap_or(entry.addr) as usize;
-        let raw = if backing == MIP as usize {
-            self.effective_mip_raw()
-        } else if addr == SCOUNTOVF {
-            // M-mode sees every OF bit. S-mode sees zeros for counters
-            // hidden by mcounteren, even when scounteren is all ones.
-            let mut overflow = 0;
-            for i in 0..HPM_COUNT {
-                if self.regs[(MHPMEVENT3 + i) as usize] & MHPMEVENT_OF != 0 {
-                    overflow |= 1 << (i + 3);
+        let (entry, eff_addr) = self.check_access(addr, false)?;
+        let value = match eff_addr {
+            TIME => {
+                if self.v {
+                    self.regs[TIME as usize].wrapping_add(self.regs[HTIMEDELTA as usize])
+                } else {
+                    self.regs[TIME as usize]
                 }
             }
-            if self.privilege == Privilege::Supervisor {
-                overflow &= self.regs[MCOUNTEREN as usize];
+            HENVCFG => self.effective_henvcfg(),
+            MIDELEG => self.effective_mideleg(),
+            MIP => self.effective_mip_raw() & ALL_INT_MASK,
+            SIP => self.effective_mip_raw() & S_INT_MASK & self.effective_mideleg(),
+            HIP => self.effective_mip_raw() & VS_INT_MASK,
+            HVIP => {
+                (self.regs[HVIP as usize] & (MIP_VSTIP | MIP_VSEIP))
+                    | (self.regs[MIP as usize] & MIP_VSSIP)
             }
-            overflow
-        } else {
-            self.regs[backing]
+            VSIP => (self.effective_mip_raw() & self.regs[HIDELEG as usize] & VS_INT_MASK) >> 1,
+            SIE => self.regs[MIE as usize] & S_INT_MASK & self.effective_mideleg(),
+            HIE => self.regs[MIE as usize] & VS_INT_MASK,
+            VSIE => (self.regs[MIE as usize] & self.regs[HIDELEG as usize] & VS_INT_MASK) >> 1,
+            SCOUNTOVF => {
+                // M-mode sees every OF bit. HS-mode masks by mcounteren; VS-mode
+                // masks by both mcounteren and hcounteren.
+                let mut overflow = 0;
+                for i in 0..HPM_COUNT {
+                    if self.regs[(MHPMEVENT3 + i) as usize] & MHPMEVENT_OF != 0 {
+                        overflow |= 1 << (i + 3);
+                    }
+                }
+                if self.privilege < Privilege::Machine {
+                    overflow &= self.regs[MCOUNTEREN as usize];
+                }
+                if self.v {
+                    overflow &= self.regs[HCOUNTEREN as usize];
+                }
+                overflow
+            }
+            _ => {
+                let backing = entry.alias.unwrap_or(entry.addr) as usize;
+                let raw = self.regs[backing];
+                let shifted = match entry.shift {
+                    Some(s) => raw >> s,
+                    None => raw,
+                };
+                let mut value = shifted & entry.read_mask;
+                // SD summarizes all extension contexts in mstatus, sstatus, and vsstatus.
+                if (backing == MSTATUS as usize || backing == VSSTATUS as usize)
+                    && (raw & MSTATUS_FS_MASK == MSTATUS_FS_DIRTY
+                        || raw & MSTATUS_VS_MASK == MSTATUS_VS_DIRTY)
+                {
+                    value |= MSTATUS_SD & entry.read_mask;
+                }
+                value
+            }
         };
-        let shifted = match entry.shift {
-            Some(s) => raw >> s,
-            None => raw,
-        };
-        let mut value = shifted & entry.read_mask;
-        // Interrupts not delegated in mideleg read as zero in sie and sip.
-        if matches!(addr, SIE | SIP) {
-            value &= self.regs[MIDELEG as usize];
-        }
-        // SD summarizes all extension contexts in both status views.
-        if backing == MSTATUS as usize
-            && (raw & MSTATUS_FS_MASK == MSTATUS_FS_DIRTY
-                || raw & MSTATUS_VS_MASK == MSTATUS_VS_DIRTY)
-        {
-            value |= MSTATUS_SD & entry.read_mask;
-        }
         Ok(value)
     }
 
     pub fn write(&mut self, addr: u16, mut value: u64) -> Result<(), Trap> {
-        let entry = self.check_access(addr, true)?;
+        let (entry, eff_addr) = self.check_access(addr, true)?;
+        match eff_addr {
+            HVIP => {
+                self.regs[MIP as usize] =
+                    (self.regs[MIP as usize] & !MIP_VSSIP) | (value & MIP_VSSIP);
+                self.regs[HVIP as usize] = value & (MIP_VSTIP | MIP_VSEIP);
+                return Ok(());
+            }
+            VSIP => {
+                if (self.regs[HIDELEG as usize] & MIP_VSSIP) != 0 {
+                    self.regs[MIP as usize] =
+                        (self.regs[MIP as usize] & !MIP_VSSIP) | ((value << 1) & MIP_VSSIP);
+                }
+                return Ok(());
+            }
+            VSIE => {
+                let mask = self.regs[HIDELEG as usize] & VS_INT_MASK;
+                self.regs[MIE as usize] =
+                    ((value << 1) & mask) | (self.regs[MIE as usize] & !mask);
+                return Ok(());
+            }
+            _ => {}
+        }
+
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
         let old = self.regs[backing];
         // A legalizer sees the raw written value and the register it replaces so
         // an illegal WARL write can return `old` unchanged; write_mask still applies.
         if let Some(legalize) = entry.legalize {
-            value = legalize(old, value);
+            let old_for_legalize = if eff_addr == HENVCFG {
+                self.effective_henvcfg()
+            } else {
+                old
+            };
+            value = legalize(old_for_legalize, value);
         }
         let shift = entry.shift.unwrap_or(0);
         let mut write_mask = entry.write_mask;
-        // Interrupts not delegated in mideleg are read-only zero in sie and sip.
-        if matches!(addr, SIE | SIP) {
-            write_mask &= self.regs[MIDELEG as usize];
+        // Interrupts not delegated in mideleg are read-only zero in HS sie and sip.
+        if matches!(eff_addr, SIE | SIP) {
+            write_mask &= self.effective_mideleg();
         }
         // Per Sstc spec, mip.STIP is read-only when menvcfg.STCE=1.
         if backing == MIP as usize && self.sstc_active() {
             write_mask &= !MIP_STIP;
         }
+        // henvcfg.{ADUE, PBMTE, STCE} are read-only 0 whenever their menvcfg bit is 0.
+        if eff_addr == HENVCFG {
+            let dep_mask =
+                (self.regs[MENVCFG as usize] & HENVCFG_MENVCFG_DEP) | !HENVCFG_MENVCFG_DEP;
+            write_mask &= dep_mask;
+        }
         let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
-        if Self::is_fp_csr(addr) {
+        if eff_addr == MIDELEG {
+            self.regs[MIDELEG as usize] |= MIDELEG_RO_ONE;
+        }
+        if Self::is_fp_csr(eff_addr) {
             self.mark_fp_dirty();
         }
-        if Self::is_vector_csr(addr) {
+        if Self::is_vector_csr(eff_addr) {
             self.mark_vector_dirty();
         }
-        match addr {
+        match eff_addr {
             MINSTRET => self.instret_written = true,
             MHPMEVENT3..=MHPMEVENT31 => {
-                let bit = 1 << (addr - MHPMEVENT3 + 3);
+                let bit = 1 << (eff_addr - MHPMEVENT3 + 3);
                 if value & MHPMEVENT_SELECTOR != 0 {
                     self.active_hpm |= bit;
                 } else {
@@ -738,7 +1076,7 @@ impl Csrs {
             MHPMCOUNTER3..=MHPMCOUNTER31 => {
                 // An explicit CSR write wins over the same instruction's increment.
                 if let Some(events) = &mut self.step_events {
-                    let bit = 1 << (addr - MHPMCOUNTER3 + 3);
+                    let bit = 1 << (eff_addr - MHPMCOUNTER3 + 3);
                     events.cycles &= !bit;
                     events.instret &= !bit;
                 }
@@ -750,13 +1088,14 @@ impl Csrs {
 
     pub fn bitset(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        // Per Priv Spec 3.1.9, CSRRS/CSRRC on mip/sip return the OR of the
-        // software-writable bit and external interrupt signals (e.g. PLIC SEIP),
-        // but the writeback only modifies the software-writable register.
-        let base = if matches!(addr, MIP | SIP) {
-            self.regs[MIP as usize]
-        } else {
-            old
+        // Per Priv Spec 3.1.9, CSRRS/CSRRC on mip/sip/hip/vsip return the OR of
+        // software-writable bits and hardware/hvip/Sstc signals, but the writeback
+        // only modifies the software-writable bits.
+        let eff_addr = self.effective_addr(addr);
+        let base = match eff_addr {
+            MIP | SIP | HIP => self.regs[MIP as usize],
+            VSIP => (self.regs[MIP as usize] & MIP_VSSIP) >> 1,
+            _ => old,
         };
         self.write(addr, base | mask)?;
         Ok(old)
@@ -764,10 +1103,11 @@ impl Csrs {
 
     pub fn bitclear(&mut self, addr: u16, mask: u64) -> Result<u64, Trap> {
         let old = self.read(addr)?;
-        let base = if matches!(addr, MIP | SIP) {
-            self.regs[MIP as usize]
-        } else {
-            old
+        let eff_addr = self.effective_addr(addr);
+        let base = match eff_addr {
+            MIP | SIP | HIP => self.regs[MIP as usize],
+            VSIP => (self.regs[MIP as usize] & MIP_VSSIP) >> 1,
+            _ => old,
         };
         self.write(addr, base & !mask)?;
         Ok(old)
@@ -780,10 +1120,12 @@ impl Csrs {
     }
 
     fn hpm_events(&self) -> HpmEvents {
-        let inhibit = match self.privilege {
-            Privilege::Machine => MHPMEVENT_MINH,
-            Privilege::Supervisor => MHPMEVENT_SINH,
-            Privilege::User => MHPMEVENT_UINH,
+        let inhibit = match (self.privilege, self.v) {
+            (Privilege::Machine, _) => MHPMEVENT_MINH,
+            (Privilege::Supervisor, false) => MHPMEVENT_SINH,
+            (Privilege::User, false) => MHPMEVENT_UINH,
+            (Privilege::Supervisor, true) => MHPMEVENT_VSINH,
+            (Privilege::User, true) => MHPMEVENT_VUINH,
         };
         let mut events = HpmEvents::default();
         let mut active = self.active_hpm & !(self.regs[MCOUNTINHIBIT as usize] as u32);
@@ -857,6 +1199,7 @@ mod tests {
         assert_ne!(misa & MISA_C, 0);
         assert_ne!(misa & MISA_D, 0);
         assert_ne!(misa & MISA_F, 0);
+        assert_ne!(misa & MISA_H, 0);
         assert_ne!(misa & MISA_S, 0);
         assert_ne!(misa & MISA_U, 0);
         csrs.write(MISA, 0).unwrap();
@@ -922,15 +1265,15 @@ mod tests {
         assert_eq!(csrs.read(SIP).unwrap(), 0);
 
         csrs.write(MIDELEG, u64::MAX).unwrap();
-        assert_eq!(csrs.read(MIDELEG).unwrap(), S_INT_MASK);
+        assert_eq!(csrs.read(MIDELEG).unwrap(), S_INT_MASK | MIDELEG_RO_ONE);
 
         csrs.write(MIE, u64::MAX).unwrap();
         assert_eq!(csrs.read(MIE).unwrap(), ALL_INT_MASK);
         assert_eq!(csrs.read(SIE).unwrap(), S_INT_MASK);
 
-        // Only SSIP and LCOFIP are writable through sip.
+        // Only SSIP, LCOFIP, and VSSIP are writable through mip (SSIP and LCOFIP through sip).
         csrs.write(MIP, ALL_INT_MASK).unwrap();
-        assert_eq!(csrs.read(MIP).unwrap(), S_INT_MASK);
+        assert_eq!(csrs.read(MIP).unwrap(), S_INT_MASK | MIP_VSSIP);
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(csrs.read(SIP).unwrap(), S_INT_MASK);
         csrs.write(SIP, 0).unwrap();
@@ -1605,5 +1948,246 @@ mod tests {
             csrs.read(MENVCFG).unwrap(),
             MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | ENVCFG_CBZE
         );
+    }
+
+    #[test]
+    fn h_extension_csrs_warl_and_aliases() {
+        let mut csrs = Csrs::new();
+        assert_ne!(csrs.read(MISA).unwrap() & MISA_H, 0);
+
+        // hstatus resets with VSXL=2, GEILEN=0 keeps VGEIN RO-0, and HUPMM is WARL.
+        assert_eq!(csrs.read(HSTATUS).unwrap(), HSTATUS_RESET);
+        csrs.write(HSTATUS, u64::MAX).unwrap();
+        assert_eq!(
+            csrs.read(HSTATUS).unwrap(),
+            HSTATUS_WRITE_MASK | HSTATUS_RESET
+        );
+        // Writing reserved HUPMM=0b01 retains previous HUPMM (0b11) while updating other bits.
+        csrs.write(HSTATUS, HSTATUS_HUPMM_RESERVED | HSTATUS_HU)
+            .unwrap();
+        assert_eq!(
+            csrs.read(HSTATUS).unwrap(),
+            HSTATUS_RESET | HSTATUS_HUPMM_16 | HSTATUS_HU
+        );
+
+        // GEILEN=0: hgeip and hgeie are read-only 0; writing hgeip traps IllegalInstr.
+        assert_eq!(csrs.read(HGEIP).unwrap(), 0);
+        assert_eq!(
+            csrs.write(HGEIP, u64::MAX),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.write(HGEIE, u64::MAX).unwrap();
+        assert_eq!(csrs.read(HGEIE).unwrap(), 0);
+
+        // hgatp: Bare/Sv39x4, 14-bit VMID, PPN[1:0] hardwired 0; unsupported mode
+        // retains previous MODE while updating VMID and PPN[43:2] (unlike satp/vsatp).
+        let sv39x4 = (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) | (0x1234 << HGATP_VMID_SHIFT) | 0x8_000f;
+        csrs.write(HGATP, sv39x4).unwrap();
+        assert_eq!(csrs.read(HGATP).unwrap(), sv39x4 & !0b11);
+        let sv48x4 = (9 << HGATP_MODE_SHIFT) | (0x2abc << HGATP_VMID_SHIFT) | 0x4_0007;
+        csrs.write(HGATP, sv48x4).unwrap();
+        assert_eq!(
+            csrs.read(HGATP).unwrap(),
+            (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) | (0x2abc << HGATP_VMID_SHIFT) | 0x4_0004
+        );
+        // vsatp rejects unsupported mode whole, matching satp.
+        let vs_sv39 = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x0042 << SATP_ASID_SHIFT) | 0x8_0001;
+        csrs.write(VSATP, vs_sv39).unwrap();
+        csrs.write(VSATP, (9 << SATP_MODE_SHIFT) | 0x9_9999).unwrap();
+        assert_eq!(csrs.read(VSATP).unwrap(), vs_sv39);
+
+        // hedeleg/hideleg/mideleg masks; mideleg bits 10, 6, 2 are RO-1 and bit 12 is RO-0.
+        csrs.write(HEDELEG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(HEDELEG).unwrap(), HEDELEG_MASK);
+        assert_eq!(csrs.read(HEDELEG).unwrap() & ((1 << 10) | (1 << 11) | (0xf << 20)), 0);
+        csrs.write(MIDELEG, 0).unwrap();
+        assert_eq!(csrs.read(MIDELEG).unwrap(), MIDELEG_RO_ONE);
+        csrs.write(MIDELEG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MIDELEG).unwrap(), S_INT_MASK | MIDELEG_RO_ONE);
+        csrs.write(HIDELEG, u64::MAX).unwrap();
+        assert_eq!(csrs.read(HIDELEG).unwrap(), VS_INT_MASK);
+
+        // mip/hip/hvip/vsip and mie/hie/vsie aliasing and non-latching RMW.
+        csrs.write(MIE, 0).unwrap();
+        csrs.write(VSIE, u64::MAX).unwrap();
+        assert_eq!(csrs.read(VSIE).unwrap(), VS_INT_MASK >> 1);
+        assert_eq!(csrs.read(HIE).unwrap(), VS_INT_MASK);
+        assert_eq!(csrs.read(MIE).unwrap(), VS_INT_MASK);
+        // Clearing hideleg bit 6 hides VSTIE/VSTIP from vsie/vsip without altering hie.
+        csrs.write(HIDELEG, MIP_VSSIP | MIP_VSEIP).unwrap();
+        assert_eq!(csrs.read(VSIE).unwrap(), (MIP_VSSIP | MIP_VSEIP) >> 1);
+
+        csrs.write(HIDELEG, VS_INT_MASK).unwrap();
+        csrs.write(HVIP, MIP_VSTIP | MIP_VSEIP).unwrap();
+        assert_eq!(csrs.read(HIP).unwrap(), MIP_VSTIP | MIP_VSEIP);
+        assert_eq!(csrs.read(VSIP).unwrap(), (MIP_VSTIP | MIP_VSEIP) >> 1);
+        // CSRRS on vsip/hip must not latch hvip.VSTIP/VSEIP into mip.
+        csrs.bitset(VSIP, MIP_SSIP).unwrap();
+        assert_eq!(csrs.read(HVIP).unwrap(), VS_INT_MASK);
+        csrs.bitclear(HIP, MIP_VSSIP).unwrap();
+        assert_eq!(csrs.read(HVIP).unwrap(), MIP_VSTIP | MIP_VSEIP);
+        assert_eq!(csrs.regs[MIP as usize] & (MIP_VSTIP | MIP_VSEIP), 0);
+
+        // henvcfg gates PBMTE/STCE/ADUE on menvcfg and enforces CBIE/PMM WARL.
+        csrs.enable_adue_bit();
+        csrs.write(MENVCFG, 0).unwrap();
+        csrs.write(
+            HENVCFG,
+            MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | ENVCFG_CBZE | SENVCFG_PMM_7,
+        )
+        .unwrap();
+        assert_eq!(csrs.read(HENVCFG).unwrap(), ENVCFG_CBZE | SENVCFG_PMM_7);
+        csrs.write(MENVCFG, MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE)
+            .unwrap();
+        csrs.write(
+            HENVCFG,
+            MENVCFG_STCE
+                | MENVCFG_PBMTE
+                | MENVCFG_ADUE
+                | (ENVCFG_CBIE_RESERVED << ENVCFG_CBIE_SHIFT)
+                | SENVCFG_PMM_RESERVED,
+        )
+        .unwrap();
+        assert_eq!(
+            csrs.read(HENVCFG).unwrap(),
+            MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | SENVCFG_PMM_7
+        );
+    }
+
+    #[test]
+    fn h_extension_vs_swapping_priv_checks_sstc_and_hpm() {
+        let mut csrs = Csrs::new();
+        csrs.write(SSCRATCH, 0x1111).unwrap();
+        csrs.write(VSSCRATCH, 0x2222).unwrap();
+        csrs.write(HTIMEDELTA, 100).unwrap();
+        csrs.regs[TIME as usize] = 50;
+
+        // VS-mode swaps S CSRs to VS CSRs, shifts time by htimedelta, and raises
+        // VirtualInstr for HS/VS-direct CSRs while keeping IllegalInstr for M/RO/unimpl.
+        csrs.privilege = Privilege::Supervisor;
+        csrs.v = true;
+        assert_eq!(csrs.read(SSCRATCH), Ok(0x2222));
+        csrs.write(SSCRATCH, 0x3333).unwrap();
+        assert_eq!(csrs.regs[SSCRATCH as usize], 0x1111);
+        assert_eq!(csrs.regs[VSSCRATCH as usize], 0x3333);
+
+        assert_eq!(
+            csrs.read(HSTATUS),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(VSSTATUS),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(MSTATUS),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.write(HGEIP, 0),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(0x2ff),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+
+        // Counter gating: mcounteren (IllegalInstr) -> hcounteren (VirtualInstr) -> scounteren.
+        assert_eq!(
+            csrs.read(TIME),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.regs[MCOUNTEREN as usize] = 1 << 1;
+        assert_eq!(
+            csrs.read(TIME),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+        csrs.regs[HCOUNTEREN as usize] = 1 << 1;
+        assert_eq!(csrs.read(TIME), Ok(150));
+        csrs.privilege = Privilege::User;
+        assert_eq!(
+            csrs.read(TIME),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+        csrs.regs[SCOUNTEREN as usize] = 1 << 1;
+        assert_eq!(csrs.read(TIME), Ok(150));
+
+        // TVM traps HS satp/hgatp (IllegalInstr) but has no effect in VS; VTVM traps VS satp (VirtualInstr).
+        csrs.regs[MSTATUS as usize] |= MSTATUS_TVM;
+        csrs.privilege = Privilege::Supervisor;
+        csrs.v = false;
+        assert_eq!(
+            csrs.read(HGATP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        assert_eq!(
+            csrs.read(SATP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.v = true;
+        assert!(csrs.read(SATP).is_ok());
+        csrs.regs[HSTATUS as usize] |= HSTATUS_VTVM;
+        assert_eq!(
+            csrs.read(SATP),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+
+        // Sstc + H: stimecmp in VS-mode requires menvcfg.STCE/mcounteren.TM (IllegalInstr)
+        // and henvcfg.STCE/hcounteren.TM (VirtualInstr), and drives VSTIP via time + htimedelta.
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.regs[MENVCFG as usize] |= MENVCFG_STCE;
+        assert_eq!(
+            csrs.read(STIMECMP),
+            Err(Trap::exception(Exception::VirtualInstr, 0))
+        );
+        csrs.regs[HENVCFG as usize] |= MENVCFG_STCE;
+        csrs.write(STIMECMP, 150).unwrap();
+        assert_eq!(csrs.regs[VSTIMECMP as usize], 150);
+        csrs.regs[HIDELEG as usize] = VS_INT_MASK;
+        assert_ne!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+        csrs.write(STIMECMP, 151).unwrap();
+        assert_eq!(csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+        // scountovf masks by mcounteren & hcounteren in VS-mode; VSINH/VUINH filter HPM events.
+        csrs.privilege = Privilege::Machine;
+        csrs.v = false;
+        csrs.write(MHPMEVENT3, MHPMEVENT_OF | MHPMEVENT_VSINH | HPM_CYCLES)
+            .unwrap();
+        csrs.write(MHPMEVENT3 + 1, MHPMEVENT_OF | MHPMEVENT_VUINH | HPM_CYCLES)
+            .unwrap();
+        csrs.write(MCOUNTEREN, (1 << 3) | (1 << 4)).unwrap();
+        csrs.write(HCOUNTEREN, 1 << 3).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        csrs.v = true;
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 3));
+        csrs.begin_step();
+        csrs.tick_counters(true, false);
+        assert_eq!(csrs.regs[MHPMCOUNTER3 as usize], 0);
+        assert_eq!(csrs.regs[(MHPMCOUNTER3 + 1) as usize], 1);
+        csrs.privilege = Privilege::User;
+        csrs.begin_step();
+        csrs.tick_counters(true, false);
+        assert_eq!(csrs.regs[MHPMCOUNTER3 as usize], 1);
+        assert_eq!(csrs.regs[(MHPMCOUNTER3 + 1) as usize], 1);
+
+        // FP/V gating and dirtying require both mstatus and vsstatus when V=1.
+        csrs.privilege = Privilege::Supervisor;
+        csrs.v = true;
+        csrs.regs[MSTATUS as usize] = (csrs.regs[MSTATUS as usize] & !MSTATUS_FS_MASK) | MSTATUS_FS_CLEAN;
+        csrs.regs[VSSTATUS as usize] &= !MSTATUS_FS_MASK;
+        assert!(!csrs.fp_enabled());
+        assert_eq!(
+            csrs.read(FCSR),
+            Err(Trap::exception(Exception::IllegalInstr, 0))
+        );
+        csrs.regs[VSSTATUS as usize] |= MSTATUS_FS_CLEAN;
+        assert!(csrs.fp_enabled());
+        csrs.write(FFLAGS, 1).unwrap();
+        assert_eq!(csrs.regs[MSTATUS as usize] & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
+        assert_eq!(csrs.regs[VSSTATUS as usize] & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
+        assert_ne!(csrs.read(SSTATUS).unwrap() & MSTATUS_SD, 0);
     }
 }
