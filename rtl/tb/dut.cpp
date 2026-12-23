@@ -53,7 +53,7 @@ struct Dut {
 
 extern "C" {
 
-Dut *dut_new(const char *vcd_path) {
+Dut *dut_new(const char *vcd_path, uint64_t reset_pc) {
   auto *dut = new Dut;
   dut->context.traceEverOn(vcd_path != nullptr);
   dut->top = std::make_unique<Vtb_top>(&dut->context);
@@ -65,6 +65,7 @@ Dut *dut_new(const char *vcd_path) {
   }
 #endif
   dut->top->rst = 1;
+  dut->top->reset_pc = reset_pc;
   for (int i = 0; i < 2; i++) {
     dut->eval(false);
     dut->eval(true);

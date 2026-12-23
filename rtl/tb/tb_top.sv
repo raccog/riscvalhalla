@@ -3,8 +3,9 @@
 module tb_top
   import riscv_pkg::*;
 (
-    input logic clk,
-    input logic rst,
+    input logic        clk,
+    input logic        rst,
+    input logic [63:0] reset_pc,
 
     output logic        imem_valid,
     output logic [63:0] imem_addr,

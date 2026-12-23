@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike
 
 all:
 	cargo build
@@ -92,6 +92,13 @@ linux-kvm: linux-images
 	@ISA=$(ISA) scripts/build-linux.sh kvm-initramfs
 	@cargo build --quiet --release --bin linux
 	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/kvm-initramfs.cpio.gz
+
+# The RV64IMAC images on the SystemVerilog core in rtl/. It takes minutes, so
+# script the console with LINUX_ARGS='--input "..."' if you will not wait.
+linux-rtl:
+	@$(MAKE) linux-images ISA=rv64imac
+	@cargo build --quiet --release --features rtl --bin linux
+	./$(LINUX_BIN) --rtl $(LINUX_ARGS) $(addprefix target/linux/rv64imac/,fw_jump.bin Image initramfs.cpio.gz)
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add

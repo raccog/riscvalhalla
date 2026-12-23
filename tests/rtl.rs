@@ -16,7 +16,7 @@ use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
 };
 use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
-use riscvalhalla::rtl::{RtlCore, RtlOptions, run_elf};
+use riscvalhalla::rtl::{RtlCore, RtlOptions, add_boot_rom, run_elf};
 use riscvalhalla::{Clint, Elf, Hart, Plic, Uart16550};
 
 const MAX_STEPS: u64 = 500_000;
@@ -69,6 +69,31 @@ mod arch_tests {
     }
 
     include!(concat!(env!("OUT_DIR"), "/arch_rv64imac_tests_gen.rs"));
+}
+
+#[test]
+fn boot_rom_enters_firmware_with_its_arguments() {
+    const FIRMWARE: u64 = DRAM_BASE + 0x100;
+    const DEVICE_TREE: u64 = DRAM_BASE + 0x20_0000;
+    let mut system = Hart::new();
+    system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
+    system.pc = FIRMWARE;
+    system.regs.set(11, DEVICE_TREE);
+    add_boot_rom(&mut system);
+    let mut core = RtlCore::new(system, &options(Some(1))).unwrap();
+    let mut x = [None; 32];
+    for _ in 0..8 {
+        let commit = core.step().unwrap().expect("asleep in the boot ROM");
+        assert!(commit.trap.is_none(), "{commit}");
+        for (rd, value) in commit.x_writes {
+            x[rd as usize] = Some(value);
+        }
+        if commit.next_pc == FIRMWARE {
+            assert_eq!((x[10], x[11]), (Some(0), Some(DEVICE_TREE)));
+            return;
+        }
+    }
+    panic!("the boot ROM did not reach the firmware");
 }
 
 /// Runs one random program and returns how often it trapped, by cause.

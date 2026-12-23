@@ -6,11 +6,10 @@
 // to that same cycle. Addresses are of aligned doublewords.
 module core
   import riscv_pkg::*;
-#(
-    parameter logic [63:0] RESET_PC = 64'h8000_0000
-) (
-    input logic clk,
-    input logic rst,
+(
+    input logic        clk,
+    input logic        rst,
+    input logic [63:0] reset_pc,  // where to start, read during reset
 
     output logic        imem_valid,
     output logic [63:0] imem_addr,
@@ -568,7 +567,7 @@ module core
   always_ff @(posedge clk) begin
     if (rst) begin
       state_q <= S_START;
-      pc_q    <= RESET_PC;
+      pc_q    <= reset_pc;
     end else begin
       state_q <= state_d;
       if (done) pc_q <= next_pc;

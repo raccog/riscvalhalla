@@ -14,6 +14,8 @@ use riscvalhalla::platform::{
     LINUX_DEFAULT_CMDLINE, LINUX_DRAM_SIZE, LinuxLoadConfig, SYSCON_BASE, load_linux,
 };
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
+#[cfg(feature = "rtl")]
+use riscvalhalla::rtl::{RtlCore, RtlOptions, add_boot_rom};
 use riscvalhalla::{Hart, Syscon, SysconAction, Uart16550};
 
 const INPUT_POLL_INTERVAL: u64 = 4096;
@@ -37,6 +39,8 @@ Options:
   --no-reboot               Exit 0 instead of rebooting on SBI/syscon reboot
   --trace                   Print instruction trace to stderr
   --lockstep <reference>    Check each step against spike or self (slow)
+  --rtl                     Run on the SystemVerilog core instead, which is rv64imac
+                            (needs --features rtl; `self` is then the simulator)
   -h, --help                Show this help message
 
 Interactive controls (when stdin is a TTY):
@@ -59,6 +63,7 @@ struct Args {
     no_reboot: bool,
     trace: bool,
     lockstep: Option<String>,
+    rtl: bool,
 }
 
 fn unescape_input(s: &str) -> Vec<u8> {
@@ -102,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
     let mut no_reboot = false;
     let mut trace = false;
     let mut lockstep = None;
+    let mut rtl = false;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -191,6 +197,10 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--lockstep requires spike or self".to_string())?;
                 lockstep = Some(raw);
             }
+            "--rtl" => {
+                rtl = true;
+                isa = Some(IsaSubset::RV64IMAC);
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
             path => {
@@ -225,7 +235,110 @@ fn parse_args() -> Result<Args, String> {
         no_reboot,
         trace,
         lockstep,
+        rtl,
     })
+}
+
+/// What runs the guest.
+enum Machine {
+    Simulator {
+        hart: Box<Hart>,
+        lockstep: Option<Box<Lockstep>>,
+        trace: bool,
+        steps: u64,
+    },
+    #[cfg(feature = "rtl")]
+    Rtl { core: Box<RtlCore>, trace: bool },
+}
+
+impl Machine {
+    fn new(hart: Hart, args: &Args) -> Result<Self, String> {
+        if args.rtl {
+            return Self::new_rtl(hart, args);
+        }
+        Ok(Self::Simulator {
+            lockstep: Lockstep::from_option(args.lockstep.as_deref(), &hart)?.map(Box::new),
+            hart: Box::new(hart),
+            trace: args.trace,
+            steps: 0,
+        })
+    }
+
+    #[cfg(not(feature = "rtl"))]
+    fn new_rtl(_: Hart, _: &Args) -> Result<Self, String> {
+        Err("built without the RTL core: add --features rtl, or use make linux-rtl".into())
+    }
+
+    #[cfg(feature = "rtl")]
+    fn new_rtl(mut hart: Hart, args: &Args) -> Result<Self, String> {
+        let spike = match args.lockstep.as_deref() {
+            None | Some("self") => false,
+            Some("spike") => true,
+            Some(name) => return Err(format!("unknown reference {name:?}")),
+        };
+        add_boot_rom(&mut hart);
+        let options = RtlOptions {
+            spike,
+            unchecked: args.lockstep.is_none(),
+            ..RtlOptions::default()
+        };
+        Ok(Self::Rtl {
+            core: Box::new(RtlCore::new(hart, &options)?),
+            trace: args.trace,
+        })
+    }
+
+    /// The hart, or for the RTL core one that has only its memory and devices.
+    fn system(&mut self) -> &mut Hart {
+        match self {
+            Self::Simulator { hart, .. } => hart,
+            #[cfg(feature = "rtl")]
+            Self::Rtl { core, .. } => &mut core.system,
+        }
+    }
+
+    fn print_summary(&self) {
+        #[cfg(feature = "rtl")]
+        if let Self::Rtl { core, .. } = self {
+            eprintln!("{} steps in {} cycles", core.retired, core.cycles);
+        }
+    }
+
+    /// Runs one step. Returns false if the machine has slept for a while
+    /// instead.
+    fn step(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Simulator {
+                hart,
+                lockstep,
+                trace,
+                steps,
+            } => {
+                *steps += 1;
+                let before = trace.then(|| {
+                    let raw = hart.fetch_instr(hart.pc).unwrap_or(0);
+                    (hart.pc, raw, hart.regs.snapshot())
+                });
+                if let Some(lockstep) = lockstep {
+                    lockstep.step(hart).map_err(|d| d.to_string())?;
+                } else {
+                    hart.step();
+                }
+                if let Some((pc, raw, regs)) = before {
+                    print_trace_line(hart, *steps, pc, raw, &regs);
+                }
+                Ok(true)
+            }
+            #[cfg(feature = "rtl")]
+            Self::Rtl { core, trace } => {
+                let commit = core.step()?;
+                if let Some(commit) = commit.as_ref().filter(|_| *trace) {
+                    eprintln!("{commit}");
+                }
+                Ok(commit.is_some())
+            }
+        }
+    }
 }
 
 /// Switches a Unix TTY into unbuffered no-echo mode while preserving output
@@ -417,16 +530,13 @@ fn main() -> ExitCode {
         })
     };
 
-    let (mut hart, _dtb_addr) = match build_hart(initial_disk) {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("ERROR: {err}");
-            return ExitCode::FAILURE;
-        }
+    let build_machine = |disk: Option<Vec<u8>>| {
+        let (hart, _dtb_addr) = build_hart(disk)?;
+        Machine::new(hart, &args)
     };
 
-    let mut lockstep = match Lockstep::from_option(args.lockstep.as_deref(), &hart) {
-        Ok(lockstep) => lockstep,
+    let mut machine = match build_machine(initial_disk) {
+        Ok(machine) => machine,
         Err(err) => {
             eprintln!("ERROR: {err}");
             return ExitCode::FAILURE;
@@ -445,7 +555,7 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let mut pending_input: VecDeque<u8> = args.input.into_iter().collect();
+    let mut pending_input: VecDeque<u8> = args.input.iter().copied().collect();
     let mut ctrl_a_armed = false;
 
     let mut stdout = io::stdout();
@@ -458,9 +568,8 @@ fn main() -> ExitCode {
         {
             if args.until.is_some() {
                 eprintln!(
-                    "TIMEOUT after {limit} steps waiting for {:?} (pc={:#x})",
-                    args.until.as_deref().unwrap_or(""),
-                    hart.pc
+                    "TIMEOUT after {limit} steps waiting for {:?}",
+                    args.until.as_deref().unwrap_or("")
                 );
                 break ExitCode::FAILURE;
             }
@@ -468,30 +577,14 @@ fn main() -> ExitCode {
         }
         step += 1;
 
-        let pc = hart.pc;
-        let raw = if args.trace {
-            hart.fetch_instr(pc).unwrap_or(0)
-        } else {
-            0
-        };
-        let before = if args.trace {
-            hart.regs.snapshot()
-        } else {
-            [0; NUM_REGS]
-        };
-
-        if let Some(lockstep) = &mut lockstep {
-            if let Err(divergence) = lockstep.step(&mut hart) {
-                eprint!("\n{divergence}");
+        let awake = match machine.step() {
+            Ok(awake) => awake,
+            Err(message) => {
+                eprintln!("\n{message}");
                 break ExitCode::FAILURE;
             }
-        } else {
-            hart.step();
-        }
-
-        if args.trace {
-            print_trace_line(&hart, step, pc, raw, &before);
-        }
+        };
+        let hart = machine.system();
 
         if hart.bus.uart().is_some_and(Uart16550::has_tx)
             && let Some(uart) = hart.bus.uart_mut()
@@ -523,17 +616,10 @@ fn main() -> ExitCode {
                         break ExitCode::SUCCESS;
                     }
                     let current_disk = hart.bus.virtio().map(|v| v.disk().to_vec());
-                    match build_hart(current_disk) {
-                        Ok((new_hart, _)) => {
-                            hart = new_hart;
-                            lockstep = match Lockstep::from_option(args.lockstep.as_deref(), &hart)
-                            {
-                                Ok(lockstep) => lockstep,
-                                Err(err) => {
-                                    eprintln!("ERROR: {err}");
-                                    break ExitCode::FAILURE;
-                                }
-                            };
+                    match build_machine(current_disk) {
+                        Ok(new_machine) => {
+                            machine = new_machine;
+                            continue;
                         }
                         Err(err) => {
                             eprintln!("ERROR: reboot failed: {err}");
@@ -544,7 +630,7 @@ fn main() -> ExitCode {
             }
         }
 
-        if step.is_multiple_of(INPUT_POLL_INTERVAL) {
+        if step.is_multiple_of(INPUT_POLL_INTERVAL) || !awake {
             let mut should_exit = false;
             if let Some(ref rx) = stdin_rx {
                 while let Ok(b) = rx.try_recv() {
@@ -585,8 +671,9 @@ fn main() -> ExitCode {
     };
 
     drop(_raw_guard);
+    machine.print_summary();
     if args.persist
-        && let Err(msg) = persist_disk(&hart, &args.disk)
+        && let Err(msg) = persist_disk(machine.system(), &args.disk)
     {
         eprintln!("ERROR: {msg}");
         return ExitCode::FAILURE;

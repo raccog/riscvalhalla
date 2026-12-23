@@ -26,6 +26,7 @@ make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
 make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
 make linux ISA=rv64imac    # same, with soft-float images and the simulator cut to RV64IMAC
+make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
@@ -315,6 +316,13 @@ The core and the simulator differ, and the tests avoid it, when a misaligned
 access to a device crosses a doubleword: the core makes two accesses. With Spike
 the tests also avoid stores that fault on their second page, which there have
 already written the first.
+
+`make linux-rtl` boots the RV64IMAC images on the core: `linux --rtl`, with the
+devices, console and options of the simulator's boot. The core starts at
+`reset_pc`, in a boot ROM made by `rtl::add_boot_rom` that gives OpenSBI the hart
+ID and device tree in a0 and a1. The boot takes a few minutes and has no
+reference. If one fails, add `--lockstep self`, which stops at the first wrong
+step but is slower.
 
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.

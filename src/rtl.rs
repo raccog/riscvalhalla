@@ -15,7 +15,7 @@ use crate::commit::{Commit, CommitTrap, Store};
 use crate::csr::*;
 use crate::isa::IsaSubset;
 use crate::lockstep::{ArchState, Checker, HartReference, Reference};
-use crate::platform::{DRAM_BASE, TOHOST_PASS, add_dram, setup_arch_platform};
+use crate::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use crate::{Access, Elf, Hart};
 
 /// Clock cycles per device tick, close to the core's cycles per instruction so
@@ -83,7 +83,7 @@ struct Dut {
 }
 
 unsafe extern "C" {
-    fn dut_new(vcd_path: *const c_char) -> *mut Dut;
+    fn dut_new(vcd_path: *const c_char, reset_pc: u64) -> *mut Dut;
     fn dut_free(dut: *mut Dut);
     fn dut_cycle(dut: *mut Dut, inputs: *const DutInputs, outputs: *mut DutOutputs);
     fn dut_csr(dut: *mut Dut, index: u32, value: *mut u64) -> u32;
@@ -97,12 +97,12 @@ struct Model {
 }
 
 impl Model {
-    fn new(vcd: Option<&Path>) -> Self {
+    fn new(vcd: Option<&Path>, reset_pc: u64) -> Self {
         let vcd = vcd.map(|p| CString::new(p.to_string_lossy().as_bytes()).unwrap());
         let path = vcd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
         Self {
             // SAFETY: `path` is null or a C string that outlives the call.
-            dut: unsafe { dut_new(path) },
+            dut: unsafe { dut_new(path, reset_pc) },
             inputs: DutInputs::default(),
             outputs: DutOutputs::default(),
         }
@@ -146,6 +146,31 @@ pub struct RtlOptions {
     pub unchecked: bool,
 }
 
+const BOOT_ROM_BASE: u64 = 0x1000;
+const BOOT_ROM_SIZE: u64 = 0x1000;
+
+/// Firmware wants the hart ID in a0 and the address of the device tree in a1,
+/// which the core cannot be reset with. This moves `system.pc` to a small ROM
+/// that sets a1 to its present value and jumps to the present `pc`.
+pub fn add_boot_rom(system: &mut Hart) {
+    const CODE: [u32; 6] = [
+        0x0000_0297, // auipc t0, 0
+        0xf140_2573, // csrr  a0, mhartid
+        0x0202_b583, // ld    a1, 32(t0)
+        0x0182_b283, // ld    t0, 24(t0)
+        0x0002_8067, // jr    t0
+        0,           // aligns the data
+    ];
+    let mut rom: Vec<u8> = CODE.iter().flat_map(|word| word.to_le_bytes()).collect();
+    rom.extend(system.pc.to_le_bytes());
+    rom.extend(system.regs.get(11).to_le_bytes());
+    rom.resize(BOOT_ROM_SIZE as usize, 0);
+    system.bus.insert_ram(BOOT_ROM_BASE, rom);
+    system.pc = BOOT_ROM_BASE;
+    system.regs.set(10, 0);
+    system.regs.set(11, 0);
+}
+
 #[cfg(feature = "spike")]
 fn spike_reference(system: &Hart) -> Result<Box<dyn Reference>, String> {
     Ok(Box::new(crate::spike::SpikeReference::new(system)?))
@@ -170,11 +195,10 @@ pub struct RtlCore {
 }
 
 impl RtlCore {
-    /// Loads the core with the RAM and devices of `system`, whose `pc` must be
-    /// the core's reset address.
+    /// Loads the core with the RAM and devices of `system`, and starts it at
+    /// that hart's `pc`. Its registers do not carry over; see `add_boot_rom`.
     pub fn new(mut system: Hart, options: &RtlOptions) -> Result<Self, String> {
-        assert_eq!(system.pc, DRAM_BASE, "the core resets to {DRAM_BASE:#x}");
-        let mut model = Model::new(options.vcd.as_deref());
+        let mut model = Model::new(options.vcd.as_deref(), system.pc);
         let csrs: BTreeMap<u16, u64> = model.csrs().into_iter().collect();
         system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
         let checker = if options.unchecked {
