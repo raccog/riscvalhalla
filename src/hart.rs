@@ -1183,6 +1183,7 @@ impl Hart {
                 }
                 let addr = rs1.wrapping_add(instr.imm_i() as u64);
                 let val = match instr.funct3() {
+                    FUNCT3_FLH => nan_box_f16(self.load(addr, 2, Access::Load)? as u16),
                     FUNCT3_FLW => nan_box_f32(self.load(addr, 4, Access::Load)? as u32),
                     FUNCT3_FLD => self.load(addr, 8, Access::Load)?,
                     _ => return illegal_instr,
@@ -1196,6 +1197,7 @@ impl Hart {
                 }
                 let addr = rs1.wrapping_add(instr.imm_s() as u64);
                 let len = match instr.funct3() {
+                    FUNCT3_FSH => 2,
                     FUNCT3_FSW => 4,
                     FUNCT3_FSD => 8,
                     _ => return illegal_instr,
@@ -1361,30 +1363,44 @@ impl Hart {
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
-                    FUNCT7_FCVT_S_D => {
-                        if instr.rs2() != RS2_FCVT_D {
-                            return illegal_instr;
-                        }
+                    FUNCT7_FCVT_S_FP => {
                         let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
                             return illegal_instr;
                         };
-                        let a = self.fregs.get(instr.rs1());
-                        let res = fcvt_s_d(a, rm);
+                        let res = match instr.rs2() {
+                            RS2_FCVT_D => fcvt_s_d(self.fregs.get(instr.rs1()), rm),
+                            // Widening f16 -> f32 is always exact, but reserved rm still traps.
+                            RS2_FCVT_H => fcvt_s_h(unbox_f16(self.fregs.get(instr.rs1()))),
+                            _ => return illegal_instr,
+                        };
                         self.fregs.set(instr.rd(), nan_box_f32(res.bits));
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
-                    FUNCT7_FCVT_D_S => {
-                        if instr.rs2() != RS2_FCVT_S {
-                            return illegal_instr;
-                        }
-                        // Widening f32 -> f64 is always exact, but reserved rm still traps.
+                    FUNCT7_FCVT_D_FP => {
+                        // Widening to f64 is always exact, but reserved rm still traps.
                         if RoundingMode::resolve(instr.rm(), frm).is_none() {
                             return illegal_instr;
                         }
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let res = fcvt_d_s(a);
+                        let res = match instr.rs2() {
+                            RS2_FCVT_S => fcvt_d_s(unbox_f32(self.fregs.get(instr.rs1()))),
+                            RS2_FCVT_H => fcvt_d_h(unbox_f16(self.fregs.get(instr.rs1()))),
+                            _ => return illegal_instr,
+                        };
                         self.fregs.set(instr.rd(), res.bits);
+                        self.csrs.regs[FCSR as usize] |= res.flags;
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FCVT_H_FP => {
+                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
+                            return illegal_instr;
+                        };
+                        let res = match instr.rs2() {
+                            RS2_FCVT_S => fcvt_h_s(unbox_f32(self.fregs.get(instr.rs1())), rm),
+                            RS2_FCVT_D => fcvt_h_d(self.fregs.get(instr.rs1()), rm),
+                            _ => return illegal_instr,
+                        };
+                        self.fregs.set(instr.rd(), nan_box_f16(res.bits));
                         self.csrs.regs[FCSR as usize] |= res.flags;
                         self.csrs.mark_fp_dirty();
                     }
@@ -1502,6 +1518,14 @@ impl Hart {
                             _ => return illegal_instr,
                         }
                     }
+                    FUNCT7_FMVXH => {
+                        // Zfhmin implements FMV.X.H only; FCLASS.H (funct3 = 0b001) requires full Zfh.
+                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVXH {
+                            return illegal_instr;
+                        }
+                        self.regs
+                            .set(instr.rd(), sext16(self.fregs.get(instr.rs1())));
+                    }
                     FUNCT7_FMVWX => {
                         if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVWX {
                             return illegal_instr;
@@ -1514,6 +1538,13 @@ impl Hart {
                             return illegal_instr;
                         }
                         self.fregs.set(instr.rd(), rs1);
+                        self.csrs.mark_fp_dirty();
+                    }
+                    FUNCT7_FMVHX => {
+                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVHX {
+                            return illegal_instr;
+                        }
+                        self.fregs.set(instr.rd(), nan_box_f16(rs1 as u16));
                         self.csrs.mark_fp_dirty();
                     }
                     _ => return illegal_instr,
@@ -2698,10 +2729,22 @@ mod tests {
             // fmin/fmax with invalid funct3=2
             encode_r(FUNCT7_FMINMAXS, 2, 1, 2, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMINMAXD, 2, 1, 2, 3, OPCODE_OP_FP),
-            // fcvt.s.d / fcvt.d.s with invalid rs2 or reserved rm
-            encode_r(FUNCT7_FCVT_S_D, 0, 1, RM_RNE, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_D_S, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_D_S, 0, 1, 5, 3, OPCODE_OP_FP),
+            // fcvt.{s,d,h}.{fp} with invalid rs2 or reserved rm
+            encode_r(FUNCT7_FCVT_S_FP, 0, 1, RM_RNE, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_D_FP, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_D_FP, 0, 1, 5, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_S_FP, RS2_FCVT_H as u32, 1, 5, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_D_FP, RS2_FCVT_H as u32, 1, 6, 3, OPCODE_OP_FP),
+            encode_r(
+                FUNCT7_FCVT_H_FP,
+                RS2_FCVT_H as u32,
+                1,
+                RM_RNE,
+                3,
+                OPCODE_OP_FP,
+            ),
+            encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_S as u32, 1, 5, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_D as u32, 1, 6, 3, OPCODE_OP_FP),
             // fcmp with invalid funct3=3
             encode_r(FUNCT7_FCMPS, 2, 1, 3, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCMPD, 2, 1, 3, 3, OPCODE_OP_FP),
@@ -2711,14 +2754,18 @@ mod tests {
             // fcvt.{s,d}.{int} with invalid rs2=4
             encode_r(FUNCT7_FCVT_S_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCVT_D_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
-            // fclass.{s,d} with non-zero rs2
+            // fclass.{s,d} with non-zero rs2, and fclass.h / bad fmv.x.h (Zfhmin omits fclass.h)
             encode_r(FUNCT7_FMVXW_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVXD_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
-            // fmv.{w,d}.x with non-zero rs2 or non-zero funct3
+            encode_r(FUNCT7_FMVXH, 0, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVXH, 1, 1, FUNCT3_FMVXH, 3, OPCODE_OP_FP),
+            // fmv.{w,d,h}.x with non-zero rs2 or non-zero funct3
             encode_r(FUNCT7_FMVWX, 1, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVWX, 0, 1, 1, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVDX, 1, 1, FUNCT3_FMVDX, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVDX, 0, 1, 1, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVHX, 1, 1, FUNCT3_FMVHX, 3, OPCODE_OP_FP),
+            encode_r(FUNCT7_FMVHX, 0, 1, 1, 3, OPCODE_OP_FP),
         ];
         for insn in bad_insns {
             let (res, _) = exec(MSTATUS_FS_CLEAN, 0, insn, one, one);
@@ -2791,6 +2838,169 @@ mod tests {
             hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
             MSTATUS_FS_DIRTY | MSTATUS_SD
         );
+    }
+
+    #[test]
+    fn zfhmin_loads_stores_moves_converts_and_gating() {
+        let mut hart = Hart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+
+        let run = |hart: &mut Hart, insn: u32| {
+            hart.bus
+                .write(0x8000_0000, 4, insn as u64, Access::Store)
+                .unwrap();
+            hart.pc = 0x8000_0000;
+            hart.execute()
+        };
+
+        // flh NaN-boxes the loaded 16-bit half and dirties FS; supports misaligned addresses.
+        hart.bus
+            .write(0x8000_0101, 2, 0xbc00, Access::Store) // -1.0 in f16 at odd address
+            .unwrap();
+        hart.regs.set(10, 0x8000_0101);
+        let flh = encode_i(0, 10, FUNCT3_FLH, 1, OPCODE_LOAD_FP);
+        assert_eq!(run(&mut hart, flh), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(1), nan_box_f16(0xbc00));
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // fsh writes the raw low 16 bits without checking NaN-boxing and does not dirty FS.
+        hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+        hart.fregs.set(2, 0x1234_5678_9abc_be00); // unboxed, low 16 bits = -1.5 in f16
+        let fsh = encode_s(4, 2, 10, FUNCT3_FSH, OPCODE_STORE_FP);
+        assert_eq!(run(&mut hart, fsh), Ok(0x8000_0004));
+        assert_eq!(hart.bus.read(0x8000_0105, 2, Access::Load), Ok(0xbe00));
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+
+        // fmv.x.h sign-extends bit 15 of raw low 16 bits regardless of NaN-boxing and leaves FS Clean.
+        let fmv_xh = encode_r(FUNCT7_FMVXH, 0, 2, FUNCT3_FMVXH, 11, OPCODE_OP_FP);
+        assert_eq!(run(&mut hart, fmv_xh), Ok(0x8000_0004));
+        assert_eq!(hart.regs.get(11), 0xffff_ffff_ffff_be00);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+
+        // fmv.h.x NaN-boxes the lower 16 bits of rs1 and dirties FS.
+        hart.regs.set(12, 0xdead_beef_0000_3e00); // +1.5 in f16
+        let fmv_hx = encode_r(FUNCT7_FMVHX, 0, 12, FUNCT3_FMVHX, 3, OPCODE_OP_FP);
+        assert_eq!(run(&mut hart, fmv_hx), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(3), nan_box_f16(0x3e00));
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+
+        // fcvt.s.h / fcvt.h.s / fcvt.d.h / fcvt.h.d with proper and broken NaN-boxing.
+        let fcvt_sh = encode_r(
+            FUNCT7_FCVT_S_FP,
+            RS2_FCVT_H as u32,
+            3,
+            RM_RNE,
+            4,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_sh), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(4), nan_box_f32(1.5f32.to_bits()));
+
+        let fcvt_dh = encode_r(
+            FUNCT7_FCVT_D_FP,
+            RS2_FCVT_H as u32,
+            3,
+            RM_RNE,
+            5,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_dh), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(5), 1.5f64.to_bits());
+
+        // Unboxed f16 input to fcvt.s.h and fcvt.d.h must produce canonical qNaN without NV.
+        hart.csrs.regs[FCSR as usize] = 0;
+        let fcvt_sh_bad = encode_r(
+            FUNCT7_FCVT_S_FP,
+            RS2_FCVT_H as u32,
+            2,
+            RM_RNE,
+            6,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_sh_bad), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(6), nan_box_f32(CANONICAL_NAN));
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+
+        let fcvt_dh_bad = encode_r(
+            FUNCT7_FCVT_D_FP,
+            RS2_FCVT_H as u32,
+            2,
+            RM_RNE,
+            7,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_dh_bad), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(7), D_CANONICAL_NAN);
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+
+        // fcvt.h.s and fcvt.h.d using dynamic rounding mode (RDN).
+        hart.csrs.write(FRM, RM_RDN as u64).unwrap();
+        hart.csrs.write(FFLAGS, 0).unwrap();
+        hart.fregs.set(8, nan_box_f32(core::f32::consts::PI.to_bits()));
+        let fcvt_hs = encode_r(
+            FUNCT7_FCVT_H_FP,
+            RS2_FCVT_S as u32,
+            8,
+            RM_DYN,
+            9,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_hs), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(9), nan_box_f16(0x4248)); // 3.140625
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NX);
+
+        hart.csrs.write(FRM, RM_RUP as u64).unwrap();
+        hart.csrs.write(FFLAGS, 0).unwrap();
+        hart.fregs.set(10, core::f64::consts::PI.to_bits());
+        let fcvt_hd = encode_r(
+            FUNCT7_FCVT_H_FP,
+            RS2_FCVT_D as u32,
+            10,
+            RM_DYN,
+            11,
+            OPCODE_OP_FP,
+        );
+        assert_eq!(run(&mut hart, fcvt_hd), Ok(0x8000_0004));
+        assert_eq!(hart.fregs.get(11), nan_box_f16(0x4249)); // 3.142578125
+        assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NX);
+
+        // Full-Zfh instructions not in Zfhmin (e.g. fadd.h, fcvt.w.h, fcvt.h.w, fclass.h) still trap.
+        let non_zfhmin = [
+            encode_r(0b000_0010, 1, 3, RM_RNE, 4, OPCODE_OP_FP), // fadd.h
+            encode_r(0b110_0010, RS2_FCVT_W as u32, 3, RM_RNE, 4, OPCODE_OP_FP), // fcvt.w.h
+            encode_r(0b110_1010, RS2_FCVT_W as u32, 12, RM_RNE, 4, OPCODE_OP_FP), // fcvt.h.w
+            encode_r(FUNCT7_FMVXH, 0, 3, FUNCT3_FCLASS, 4, OPCODE_OP_FP), // fclass.h
+        ];
+        for insn in non_zfhmin {
+            assert_eq!(
+                run(&mut hart, insn),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+                "insn={insn:#010x}"
+            );
+        }
+
+        // FS=Off traps all Zfhmin instructions.
+        hart.csrs.write(MSTATUS, MSTATUS_FS_OFF).unwrap();
+        for insn in [flh, fsh, fmv_xh, fmv_hx, fcvt_sh, fcvt_hs, fcvt_dh, fcvt_hd] {
+            assert_eq!(
+                run(&mut hart, insn),
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+                "FS=Off insn={insn:#010x}"
+            );
+        }
     }
 
     #[test]
@@ -3090,6 +3300,11 @@ mod tests {
 
     fn encode_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
         (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    }
+
+    fn encode_s(imm: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
+        let u = (imm as u32) & 0xfff;
+        ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((u & 0x1f) << 7) | opcode
     }
 
     fn make_sv39_pte(pa: u64, flags: u64) -> u64 {

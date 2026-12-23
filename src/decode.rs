@@ -141,8 +141,10 @@ pub const FUNCT3_BINV: u32 = 0b001;
 pub const FUNCT3_CZERO_EQZ: u32 = 0b101;
 pub const FUNCT3_CZERO_NEZ: u32 = 0b111;
 
+pub const FUNCT3_FLH: u32 = 0b001;
 pub const FUNCT3_FLW: u32 = 0b010;
 pub const FUNCT3_FLD: u32 = 0b011;
+pub const FUNCT3_FSH: u32 = 0b001;
 pub const FUNCT3_FSW: u32 = 0b010;
 pub const FUNCT3_FSD: u32 = 0b011;
 pub const FUNCT3_FSGNJ: u32 = 0b000;
@@ -155,15 +157,19 @@ pub const FUNCT3_FLT: u32 = 0b001;
 pub const FUNCT3_FEQ: u32 = 0b010;
 pub const FUNCT3_FMVXW: u32 = 0b000;
 pub const FUNCT3_FMVXD: u32 = 0b000;
+pub const FUNCT3_FMVXH: u32 = 0b000;
 pub const FUNCT3_FCLASS: u32 = 0b001;
 pub const FUNCT3_FMVWX: u32 = 0b000;
 pub const FUNCT3_FMVDX: u32 = 0b000;
+pub const FUNCT3_FMVHX: u32 = 0b000;
 
 pub const FMT_S: u32 = 0b00;
 pub const FMT_D: u32 = 0b01;
+pub const FMT_H: u32 = 0b10;
 
 pub const RS2_FCVT_S: usize = 0b00000;
 pub const RS2_FCVT_D: usize = 0b00001;
+pub const RS2_FCVT_H: usize = 0b00010;
 pub const RS2_FCVT_W: usize = 0b00000;
 pub const RS2_FCVT_WU: usize = 0b00001;
 pub const RS2_FCVT_L: usize = 0b00010;
@@ -272,8 +278,9 @@ pub const FUNCT7_FSGNJS: u32 = 0b001_0000;
 pub const FUNCT7_FSGNJD: u32 = 0b001_0001;
 pub const FUNCT7_FMINMAXS: u32 = 0b001_0100;
 pub const FUNCT7_FMINMAXD: u32 = 0b001_0101;
-pub const FUNCT7_FCVT_S_D: u32 = 0b010_0000;
-pub const FUNCT7_FCVT_D_S: u32 = 0b010_0001;
+pub const FUNCT7_FCVT_S_FP: u32 = 0b010_0000;
+pub const FUNCT7_FCVT_D_FP: u32 = 0b010_0001;
+pub const FUNCT7_FCVT_H_FP: u32 = 0b010_0010;
 pub const FUNCT7_FSQRTS: u32 = 0b010_1100;
 pub const FUNCT7_FSQRTD: u32 = 0b010_1101;
 pub const FUNCT7_FCMPS: u32 = 0b101_0000;
@@ -284,8 +291,10 @@ pub const FUNCT7_FCVT_S_INT: u32 = 0b110_1000;
 pub const FUNCT7_FCVT_D_INT: u32 = 0b110_1001;
 pub const FUNCT7_FMVXW_FCLASS: u32 = 0b111_0000;
 pub const FUNCT7_FMVXD_FCLASS: u32 = 0b111_0001;
+pub const FUNCT7_FMVXH: u32 = 0b111_0010;
 pub const FUNCT7_FMVWX: u32 = 0b111_1000;
 pub const FUNCT7_FMVDX: u32 = 0b111_1001;
+pub const FUNCT7_FMVHX: u32 = 0b111_1010;
 
 pub const RM_RNE: u32 = 0b000;
 pub const RM_RTZ: u32 = 0b001;
@@ -315,6 +324,11 @@ pub const fn sext(value: u64, bits: u32) -> i64 {
     debug_assert!(bits > 0 && bits < 64);
     let shift = 64 - bits;
     ((value << shift) as i64) >> shift
+}
+
+#[inline]
+pub const fn sext16(value: u64) -> u64 {
+    (value as i16) as i64 as u64
 }
 
 #[inline]

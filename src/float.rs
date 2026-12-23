@@ -23,7 +23,37 @@ pub const D_CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 pub const D_INF_MAG: u64 = 0x7ff0_0000_0000_0000;
 pub const D_MAX_FINITE_MAG: u64 = 0x7fef_ffff_ffff_ffff;
 
+pub const H_SIGN_SHIFT: u32 = 15;
+pub const H_SIGN_MASK: u16 = 1;
+pub const H_EXPONENT_SHIFT: u32 = 10;
+pub const H_EXPONENT_MASK: u16 = 0x1f;
+pub const H_FRACTION_MASK: u16 = 0x3ff;
+pub const H_QNAN_BIT: u16 = 1 << 9;
+pub const H_IMPLICIT_BIT: u16 = 1 << 10;
+pub const H_CANONICAL_NAN: u16 = 0x7e00;
+pub const H_INF_MAG: u16 = 0x7c00;
+pub const H_MAX_FINITE_MAG: u16 = 0x7bff;
+
+pub const NAN_BOX_F16_MASK: u64 = 0xffff_ffff_ffff_0000;
 pub const NAN_BOX_F32_MASK: u64 = 0xffff_ffff_0000_0000;
+
+/// NaN-boxes a half-precision value into an FLEN=64 floating-point register
+/// by setting bits 63..16 to all 1s.
+#[inline]
+pub const fn nan_box_f16(bits: u16) -> u64 {
+    NAN_BOX_F16_MASK | (bits as u64)
+}
+
+/// Unboxes a half-precision value from an FLEN=64 floating-point register;
+/// values whose upper 48 bits are not all 1s are treated as the canonical qNaN.
+#[inline]
+pub const fn unbox_f16(raw: u64) -> u16 {
+    if (raw & NAN_BOX_F16_MASK) == NAN_BOX_F16_MASK {
+        raw as u16
+    } else {
+        H_CANONICAL_NAN
+    }
+}
 
 /// NaN-boxes a single-precision value into an FLEN=64 floating-point register
 /// by setting bits 63..32 to all 1s.
@@ -1999,6 +2029,291 @@ pub fn fcvt_d_lu(val: u64, rm: RoundingMode) -> DoubleResult {
     fcvt_d_u64_signed(0, val, rm)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Half {
+    pub sign: u16,
+    pub exponent: i32,
+    pub fraction: u16,
+}
+
+impl Half {
+    pub fn pack(self) -> u16 {
+        ((self.sign & H_SIGN_MASK) << H_SIGN_SHIFT)
+            | ((self.exponent as u16 & H_EXPONENT_MASK) << H_EXPONENT_SHIFT)
+            | (self.fraction & H_FRACTION_MASK)
+    }
+
+    pub const fn is_nan(self) -> bool {
+        self.exponent == 0x1f && self.fraction != 0
+    }
+
+    pub const fn is_snan(self) -> bool {
+        self.is_nan() && (self.fraction & H_QNAN_BIT) == 0
+    }
+
+    pub const fn is_inf(self) -> bool {
+        self.exponent == 0x1f && self.fraction == 0
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.exponent == 0 && self.fraction == 0
+    }
+
+    /// Normalizes a finite non-zero half so bit 10 of `sig` is set
+    /// (`1 << 10 <= sig < 1 << 11`), returning `(exp, sig)` where
+    /// value = `(-1)^sign * sig * 2^(exp - 25)`.
+    const fn normalized_exp_sig(self) -> (i32, u64) {
+        if self.exponent == 0 {
+            let lz = self.fraction.leading_zeros() - 5;
+            (1 - lz as i32, (self.fraction << lz) as u64)
+        } else {
+            (self.exponent, (H_IMPLICIT_BIT | self.fraction) as u64)
+        }
+    }
+}
+
+pub fn unpack_half(f: u16) -> Half {
+    let sign = f >> H_SIGN_SHIFT;
+    let exponent = ((f >> H_EXPONENT_SHIFT) & H_EXPONENT_MASK) as i32;
+    let fraction = f & H_FRACTION_MASK;
+    Half {
+        sign,
+        exponent,
+        fraction,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalfResult {
+    pub bits: u16,
+    pub flags: u64,
+}
+
+/// Rounds and packs a non-zero half significand positioned with 3 GRS bits in
+/// bits 2..0 (so a normal 11-bit significand sits in bits 13..3, and a subnormal
+/// has `exp == 1` with bit 13 clear).
+fn round_and_pack_h(sign: u16, mut exp: i32, sig_grs: u64, rm: RoundingMode) -> HalfResult {
+    let mut mant = (sig_grs >> 3) as u16;
+    let guard = ((sig_grs >> 2) & 1) != 0;
+    let round_bit = ((sig_grs >> 1) & 1) != 0;
+    let sticky_bit = (sig_grs & 1) != 0;
+    let sticky = round_bit || sticky_bit;
+    let inexact = guard || sticky;
+
+    // IEEE 754-2008 §7.5 (tininess after rounding, required by RISC-V):
+    // a result is tiny iff its rounded magnitude computed with an unbounded
+    // exponent range lies strictly below 2^-14.
+    let is_tiny = if mant < H_FRACTION_MASK {
+        true
+    } else if mant == H_FRACTION_MASK {
+        let unbounded_inexact = round_bit || sticky_bit;
+        let unbounded_round_up = match rm {
+            RoundingMode::Rne => round_bit,
+            RoundingMode::Rtz => false,
+            RoundingMode::Rdn => sign == 1 && unbounded_inexact,
+            RoundingMode::Rup => sign == 0 && unbounded_inexact,
+            RoundingMode::Rmm => round_bit,
+        };
+        !(guard && unbounded_round_up)
+    } else {
+        false
+    };
+
+    let round_up = match rm {
+        RoundingMode::Rne => guard && (sticky || (mant & 1) != 0),
+        RoundingMode::Rtz => false,
+        RoundingMode::Rdn => sign == 1 && inexact,
+        RoundingMode::Rup => sign == 0 && inexact,
+        RoundingMode::Rmm => guard,
+    };
+
+    if round_up {
+        mant += 1;
+        if mant == (1 << 11) {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+
+    if exp >= 0x1f {
+        let overflow_to_inf = match rm {
+            RoundingMode::Rne | RoundingMode::Rmm => true,
+            RoundingMode::Rtz => false,
+            RoundingMode::Rdn => sign == 1,
+            RoundingMode::Rup => sign == 0,
+        };
+        let mag = if overflow_to_inf {
+            H_INF_MAG
+        } else {
+            H_MAX_FINITE_MAG
+        };
+        return HalfResult {
+            bits: (sign << H_SIGN_SHIFT) | mag,
+            flags: FFLAGS_OF | FFLAGS_NX,
+        };
+    }
+
+    let uf = if is_tiny && inexact { FFLAGS_UF } else { 0 };
+    let nx = if inexact { FFLAGS_NX } else { 0 };
+
+    if mant < H_IMPLICIT_BIT {
+        return HalfResult {
+            bits: (sign << H_SIGN_SHIFT) | (mant & H_FRACTION_MASK),
+            flags: uf | nx,
+        };
+    }
+
+    HalfResult {
+        bits: Half {
+            sign,
+            exponent: exp,
+            fraction: mant & H_FRACTION_MASK,
+        }
+        .pack(),
+        flags: uf | nx,
+    }
+}
+
+pub fn fcvt_s_h(a_bits: u16) -> FloatResult {
+    let a = unpack_half(a_bits);
+    if a.is_nan() {
+        return FloatResult {
+            bits: CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return FloatResult {
+            bits: ((a.sign as u32) << SIGN_SHIFT) | INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return FloatResult {
+            bits: (a.sign as u32) << SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    // Every finite non-zero half (including subnormals) is an exact normal single.
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let s_exp = exp_a + (127 - 15);
+    let s_frac = ((sig_a as u32) & (H_FRACTION_MASK as u32)) << (EXPONENT_SHIFT - H_EXPONENT_SHIFT);
+    FloatResult {
+        bits: Float {
+            sign: a.sign as u32,
+            exponent: s_exp,
+            fraction: s_frac,
+        }
+        .pack(),
+        flags: 0,
+    }
+}
+
+pub fn fcvt_h_s(a_bits: u32, rm: RoundingMode) -> HalfResult {
+    let a = unpack_float(a_bits);
+    if a.is_nan() {
+        return HalfResult {
+            bits: H_CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return HalfResult {
+            bits: ((a.sign as u16) << H_SIGN_SHIFT) | H_INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return HalfResult {
+            bits: (a.sign as u16) << H_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let mut res_exp = exp_a - (127 - 15);
+    // Align bit 23 of sig_a to bit 13 (11-bit half significand + 3 GRS bits).
+    let sig_grs = if res_exp < 1 {
+        let extra = (1 - res_exp) as u32;
+        res_exp = 1;
+        shift_right_jam(sig_a, 10 + extra)
+    } else {
+        shift_right_jam(sig_a, 10)
+    };
+    round_and_pack_h(a.sign as u16, res_exp, sig_grs, rm)
+}
+
+pub fn fcvt_d_h(a_bits: u16) -> DoubleResult {
+    let a = unpack_half(a_bits);
+    if a.is_nan() {
+        return DoubleResult {
+            bits: D_CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return DoubleResult {
+            bits: ((a.sign as u64) << D_SIGN_SHIFT) | D_INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return DoubleResult {
+            bits: (a.sign as u64) << D_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    // Every finite non-zero half (including subnormals) is an exact normal double.
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let d_exp = exp_a + (1023 - 15);
+    let d_frac = (sig_a & (H_FRACTION_MASK as u64)) << (D_EXPONENT_SHIFT - H_EXPONENT_SHIFT);
+    DoubleResult {
+        bits: Double {
+            sign: a.sign as u64,
+            exponent: d_exp,
+            fraction: d_frac,
+        }
+        .pack(),
+        flags: 0,
+    }
+}
+
+pub fn fcvt_h_d(a_bits: u64, rm: RoundingMode) -> HalfResult {
+    let a = unpack_double(a_bits);
+    if a.is_nan() {
+        return HalfResult {
+            bits: H_CANONICAL_NAN,
+            flags: if a.is_snan() { FFLAGS_NV } else { 0 },
+        };
+    }
+    if a.is_inf() {
+        return HalfResult {
+            bits: ((a.sign as u16) << H_SIGN_SHIFT) | H_INF_MAG,
+            flags: 0,
+        };
+    }
+    if a.is_zero() {
+        return HalfResult {
+            bits: (a.sign as u16) << H_SIGN_SHIFT,
+            flags: 0,
+        };
+    }
+
+    let (exp_a, sig_a) = a.normalized_exp_sig();
+    let mut res_exp = exp_a - (1023 - 15);
+    // Align bit 52 of sig_a to bit 13 (11-bit half significand + 3 GRS bits).
+    let sig_grs = if res_exp < 1 {
+        let extra = (1 - res_exp) as u32;
+        res_exp = 1;
+        shift_right_jam(sig_a, 39 + extra)
+    } else {
+        shift_right_jam(sig_a, 39)
+    };
+    round_and_pack_h(a.sign as u16, res_exp, sig_grs, rm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3616,6 +3931,163 @@ mod tests {
                 bits: D_POS_ZERO,
                 flags: 0,
             }
+        );
+    }
+
+    #[test]
+    fn half_nan_boxing_and_exhaustive_roundtrip() {
+        assert_eq!(nan_box_f16(0x3c00), 0xffff_ffff_ffff_3c00);
+        assert_eq!(unbox_f16(0xffff_ffff_ffff_3c00), 0x3c00);
+        assert_eq!(unbox_f16(0xffff_ffff_fffe_3c00), H_CANONICAL_NAN);
+        assert_eq!(unbox_f16(0x0000_0000_ffff_3c00), H_CANONICAL_NAN);
+
+        // Exhaustively verify all 65,536 binary16 encodings:
+        // - fcvt_d_h agrees with fcvt_d_s(fcvt_s_h(h))
+        // - Every non-NaN value round-trips bit-identically through both f32 and f64 under all RMs
+        // - Every NaN canonicalizes and raises NV iff signaling
+        for h in 0u16..=u16::MAX {
+            let s = fcvt_s_h(h);
+            let d = fcvt_d_h(h);
+            let ds = fcvt_d_s(s.bits);
+            assert_eq!(d.bits, ds.bits, "h={h:#06x}");
+
+            let half = unpack_half(h);
+            if half.is_nan() {
+                let expected_flags = if half.is_snan() { FFLAGS_NV } else { 0 };
+                assert_eq!(s, FloatResult { bits: CANONICAL_NAN, flags: expected_flags });
+                assert_eq!(d, DoubleResult { bits: D_CANONICAL_NAN, flags: expected_flags });
+            } else {
+                assert_eq!(s.flags, 0, "h={h:#06x}");
+                assert_eq!(d.flags, 0, "h={h:#06x}");
+                for rm in ALL_RMS {
+                    assert_eq!(
+                        fcvt_h_s(s.bits, rm),
+                        HalfResult { bits: h, flags: 0 },
+                        "f32 roundtrip h={h:#06x} rm={rm:?}"
+                    );
+                    assert_eq!(
+                        fcvt_h_d(d.bits, rm),
+                        HalfResult { bits: h, flags: 0 },
+                        "f64 roundtrip h={h:#06x} rm={rm:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_narrowing_rounding_overflow_and_tininess() {
+        const H_POS_ZERO: u16 = 0x0000;
+        const H_NEG_ZERO: u16 = 0x8000;
+        const H_POS_INF: u16 = 0x7c00;
+        const H_NEG_INF: u16 = 0xfc00;
+        const H_MIN_SUB: u16 = 0x0001;
+        const H_MAX_SUB: u16 = 0x03ff;
+        const H_MIN_NORM: u16 = 0x0400;
+        const H_MAX_FIN: u16 = 0x7bff;
+
+        // NaNs (sNaN sets NV; qNaN does not) and infinities / zeros.
+        for rm in ALL_RMS {
+            assert_eq!(
+                fcvt_h_s(0x7f80_0001, rm),
+                HalfResult { bits: H_CANONICAL_NAN, flags: FFLAGS_NV }
+            );
+            assert_eq!(
+                fcvt_h_s(0xffc0_0042, rm),
+                HalfResult { bits: H_CANONICAL_NAN, flags: 0 }
+            );
+            assert_eq!(
+                fcvt_h_d(0x7ff0_0000_0000_0001, rm),
+                HalfResult { bits: H_CANONICAL_NAN, flags: FFLAGS_NV }
+            );
+            assert_eq!(
+                fcvt_h_d(0xfff8_0000_0000_0042, rm),
+                HalfResult { bits: H_CANONICAL_NAN, flags: 0 }
+            );
+        }
+
+        // Tininess after rounding (IEEE 754-2008 §7.5):
+        // 0x387f_f000 = (2 - 2^-11) * 2^-15 rounds to 2^-14 even with unbounded exponent -> NX only.
+        assert_eq!(
+            fcvt_h_s(0x387f_f000, RoundingMode::Rne),
+            HalfResult { bits: H_MIN_NORM, flags: FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_d(fcvt_d_s(0x387f_f000).bits, RoundingMode::Rne),
+            HalfResult { bits: H_MIN_NORM, flags: FFLAGS_NX }
+        );
+        // 0x387f_e800 = (2 - 2^-10 - 2^-12) * 2^-15 rounds to 2^-14 in subnormal range under RNE,
+        // but with unbounded exponent rounds to (2 - 2^-10) * 2^-15 < 2^-14 -> UF | NX.
+        assert_eq!(
+            fcvt_h_s(0x387f_e800, RoundingMode::Rne),
+            HalfResult { bits: H_MIN_NORM, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_d(fcvt_d_s(0x387f_e800).bits, RoundingMode::Rne),
+            HalfResult { bits: H_MIN_NORM, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s(0x387f_f000, RoundingMode::Rtz),
+            HalfResult { bits: H_MAX_SUB, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+
+        // Overflow boundary: 65520.0 = (2 - 2^-11) * 2^15 overflows under RNE/RMM/RUP,
+        // rounds to H_MAX_FIN without OF under RTZ/RDN.
+        assert_eq!(
+            fcvt_h_s(65520.0f32.to_bits(), RoundingMode::Rne),
+            HalfResult { bits: H_POS_INF, flags: FFLAGS_OF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s(65520.0f32.to_bits(), RoundingMode::Rtz),
+            HalfResult { bits: H_MAX_FIN, flags: FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s(65536.0f32.to_bits(), RoundingMode::Rtz),
+            HalfResult { bits: H_MAX_FIN, flags: FFLAGS_OF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s((-65520.0f32).to_bits(), RoundingMode::Rdn),
+            HalfResult { bits: H_NEG_INF, flags: FFLAGS_OF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s((-65520.0f32).to_bits(), RoundingMode::Rup),
+            HalfResult { bits: H_MAX_FIN | H_NEG_ZERO, flags: FFLAGS_NX }
+        );
+
+        // Extreme underflow: smallest f32/f64 subnormals preserve sign and round away from 0 under RUP/RDN.
+        assert_eq!(
+            fcvt_h_s(MIN_SUBNORMAL, RoundingMode::Rne),
+            HalfResult { bits: H_POS_ZERO, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_s(MIN_SUBNORMAL, RoundingMode::Rup),
+            HalfResult { bits: H_MIN_SUB, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_d(1u64 | (1u64 << D_SIGN_SHIFT), RoundingMode::Rne),
+            HalfResult { bits: H_NEG_ZERO, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_d(1u64 | (1u64 << D_SIGN_SHIFT), RoundingMode::Rdn),
+            HalfResult { bits: H_MIN_SUB | H_NEG_ZERO, flags: FFLAGS_UF | FFLAGS_NX }
+        );
+
+        // No double rounding in fcvt_h_d: 1.0 + 2^-11 + 2^-52 is strictly above the midpoint
+        // between 0x3c00 (1.0) and 0x3c01 (1.0 + 2^-10); converting via f32 would drop 2^-52
+        // and wrongly tie-to-even back to 0x3c00.
+        let just_above_mid = 0x3ff0_0200_0000_0001u64;
+        assert_eq!(
+            fcvt_h_d(just_above_mid, RoundingMode::Rne),
+            HalfResult { bits: 0x3c01, flags: FFLAGS_NX }
+        );
+        let exact_mid = 0x3ff0_0200_0000_0000u64;
+        assert_eq!(
+            fcvt_h_d(exact_mid, RoundingMode::Rne),
+            HalfResult { bits: 0x3c00, flags: FFLAGS_NX }
+        );
+        assert_eq!(
+            fcvt_h_d(exact_mid, RoundingMode::Rmm),
+            HalfResult { bits: 0x3c01, flags: FFLAGS_NX }
         );
     }
 }
