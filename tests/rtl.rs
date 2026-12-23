@@ -12,10 +12,12 @@ mod elf_discovery;
 mod random_program;
 
 use elf_discovery::{ARCH_TESTS_DIR, RISCV_TESTS_DIR};
-use random_program::{CLINT_BASE, Rng, random_program};
-use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE};
-use riscvalhalla::rtl::{RtlCore, RtlOptions, core_isa, run_elf};
-use riscvalhalla::{Clint, Elf, Hart};
+use random_program::{
+    CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
+};
+use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
+use riscvalhalla::rtl::{RtlCore, RtlOptions, run_elf};
+use riscvalhalla::{Clint, Elf, Hart, Plic, Uart16550};
 
 const MAX_STEPS: u64 = 500_000;
 
@@ -60,7 +62,13 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
     system
         .bus
         .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
-    for (addr, bytes) in random_program(&mut Rng::new(seed), core_isa()) {
+    system
+        .bus
+        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
+    system
+        .bus
+        .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
+    for (addr, bytes) in random_program(&mut Rng::new(seed)) {
         system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
     }
     system.pc = DRAM_BASE;
@@ -77,6 +85,9 @@ fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
             Ok(Some(commit)) => {
                 if let Some(trap) = commit.trap {
                     *traps.entry((trap.interrupt, trap.cause)).or_default() += 1;
+                    if (HANDLER..CODE).contains(&commit.pc) {
+                        break;
+                    }
                 }
             }
             Err(message) => panic!("FAIL random program {seed}\n{message}"),
@@ -99,7 +110,7 @@ fn random_programs() {
             if seed >= last {
                 return traps;
             }
-            for (cause, count) in run_random(seed, 20_000) {
+            for (cause, count) in run_random(seed, 100_000) {
                 *traps.entry(cause).or_insert(0) += count;
             }
         }

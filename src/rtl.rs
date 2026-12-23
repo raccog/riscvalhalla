@@ -39,6 +39,7 @@ struct DutInputs {
     irq_msi: bool,
     irq_mti: bool,
     irq_mei: bool,
+    irq_sei: bool,
     imem_rdata: u64,
     dmem_rdata: u64,
     mtime: u64,
@@ -218,11 +219,15 @@ impl RtlCore {
         let mut error = len == 0 && !bus.contains(outputs.dmem_addr, 1);
         let mut offset = first;
         while offset < first + len {
-            // A device is accessed only with a size and alignment it could have
-            // been given by an instruction.
-            let mut chunk = 1 << offset.trailing_zeros().min(3);
-            while offset + chunk > first + len {
-                chunk /= 2;
+            // A whole load or store goes to a device as one access, even if
+            // misaligned, as in the simulator. Part of one that crosses a
+            // doubleword goes in aligned pieces.
+            let mut chunk = len;
+            if !len.is_power_of_two() {
+                chunk = 1 << offset.trailing_zeros().min(3);
+                while offset + chunk > first + len {
+                    chunk /= 2;
+                }
             }
             let addr = outputs.dmem_addr + offset;
             if outputs.dmem_we {
@@ -263,6 +268,7 @@ impl RtlCore {
         inputs.irq_msi = state.mip & MIP_MSIP != 0;
         inputs.irq_mti = state.mip & MIP_MTIP != 0;
         inputs.irq_mei = state.mip & MIP_MEIP != 0;
+        inputs.irq_sei = state.mip & MIP_SEIP != 0;
         inputs.mtime = self.mtime;
         self.model.cycle();
     }
@@ -300,7 +306,11 @@ impl RtlCore {
         let log = self.system.bus.device_log.take().unwrap_or_default();
         let out = &self.model.outputs;
         let line = |bit: u32, mip: u64| {
-            if out.retire_irq_lines >> bit & 1 != 0 { mip } else { 0 }
+            if out.retire_irq_lines >> bit & 1 != 0 {
+                mip
+            } else {
+                0
+            }
         };
         let mut commit = Commit {
             order: self.retired,
@@ -314,7 +324,7 @@ impl RtlCore {
                 cause: out.retire_trap_cause as u64,
                 tval: out.retire_trap_tval,
             }),
-            irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP),
+            irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP) | line(3, MIP_SEIP),
             time: out.retire_mtime,
             io: log.io,
             dma: log.dma,

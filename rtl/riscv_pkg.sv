@@ -7,6 +7,12 @@ package riscv_pkg;
     PRIV_M = 2'b11
   } priv_t;
 
+  typedef enum logic [1:0] {
+    ACCESS_FETCH,
+    ACCESS_LOAD,
+    ACCESS_STORE  // and AMOs, even for their read
+  } access_t;
+
   localparam logic [6:0] OP_LUI       = 7'b0110111;
   localparam logic [6:0] OP_AUIPC     = 7'b0010111;
   localparam logic [6:0] OP_JAL       = 7'b1101111;
@@ -24,7 +30,7 @@ package riscv_pkg;
 
   // What the core's state machine has to do with an instruction. Anything that
   // only needs the ALU and a register write is UNIT_ALU.
-  typedef enum logic [3:0] {
+  typedef enum logic [4:0] {
     UNIT_ALU,
     UNIT_BRANCH,
     UNIT_JAL,
@@ -39,6 +45,8 @@ package riscv_pkg;
     UNIT_ECALL,
     UNIT_EBREAK,
     UNIT_MRET,
+    UNIT_SRET,
+    UNIT_SFENCE,
     UNIT_WFI,
     UNIT_ILLEGAL
   } unit_t;
@@ -81,10 +89,16 @@ package riscv_pkg;
   localparam logic [5:0] EXC_STORE_MISALIGNED = 6'd6;
   localparam logic [5:0] EXC_STORE_ACCESS     = 6'd7;
   localparam logic [5:0] EXC_ECALL_U          = 6'd8;
+  localparam logic [5:0] EXC_INSTR_PAGE       = 6'd12;
+  localparam logic [5:0] EXC_LOAD_PAGE        = 6'd13;
+  localparam logic [5:0] EXC_STORE_PAGE       = 6'd15;
 
   // Interrupt bit positions in mip and mie, which are also their cause codes.
+  localparam int IRQ_SSI = 1;
   localparam int IRQ_MSI = 3;
+  localparam int IRQ_STI = 5;
   localparam int IRQ_MTI = 7;
+  localparam int IRQ_SEI = 9;
   localparam int IRQ_MEI = 11;
 
   localparam logic [11:0] CSR_CYCLE         = 12'hc00;
@@ -95,8 +109,21 @@ package riscv_pkg;
   localparam logic [11:0] CSR_MIMPID        = 12'hf13;
   localparam logic [11:0] CSR_MHARTID       = 12'hf14;
   localparam logic [11:0] CSR_MCONFIGPTR    = 12'hf15;
+  localparam logic [11:0] CSR_SSTATUS       = 12'h100;
+  localparam logic [11:0] CSR_SIE           = 12'h104;
+  localparam logic [11:0] CSR_STVEC         = 12'h105;
+  localparam logic [11:0] CSR_SCOUNTEREN    = 12'h106;
+  localparam logic [11:0] CSR_SENVCFG       = 12'h10a;
+  localparam logic [11:0] CSR_SSCRATCH      = 12'h140;
+  localparam logic [11:0] CSR_SEPC          = 12'h141;
+  localparam logic [11:0] CSR_SCAUSE        = 12'h142;
+  localparam logic [11:0] CSR_STVAL         = 12'h143;
+  localparam logic [11:0] CSR_SIP           = 12'h144;
+  localparam logic [11:0] CSR_SATP          = 12'h180;
   localparam logic [11:0] CSR_MSTATUS       = 12'h300;
   localparam logic [11:0] CSR_MISA          = 12'h301;
+  localparam logic [11:0] CSR_MEDELEG       = 12'h302;
+  localparam logic [11:0] CSR_MIDELEG       = 12'h303;
   localparam logic [11:0] CSR_MIE           = 12'h304;
   localparam logic [11:0] CSR_MTVEC         = 12'h305;
   localparam logic [11:0] CSR_MCOUNTEREN    = 12'h306;

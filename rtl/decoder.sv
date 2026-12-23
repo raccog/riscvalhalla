@@ -151,10 +151,12 @@ module decoder
 
       OP_SYSTEM: begin
         if (funct3 == 3'b000) begin
+          if (insn[31:25] == 7'b0001001 && insn[11:7] == 5'b0) ctrl.unit = UNIT_SFENCE;
           if (insn[19:7] == 13'b0)
             unique case (insn[31:20])
               12'h000: ctrl.unit = UNIT_ECALL;
               12'h001: ctrl.unit = UNIT_EBREAK;
+              12'h102: ctrl.unit = UNIT_SRET;
               12'h302: ctrl.unit = UNIT_MRET;
               12'h105: ctrl.unit = UNIT_WFI;
               default: ;

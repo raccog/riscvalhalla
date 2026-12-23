@@ -9,6 +9,7 @@ module csr
     input logic        irq_msi,
     input logic        irq_mti,
     input logic        irq_mei,
+    input logic        irq_sei,
     input logic [63:0] mtime,
 
     // One Zicsr access. `illegal` is valid whenever `valid` is; the write
@@ -28,53 +29,102 @@ module csr
     input  logic [63:0] trap_tval,
     input  logic [63:0] trap_pc,
     input  logic        mret,
+    input  logic        sret,
     input  logic        retire,
     output logic [63:0] trap_vector,
-    output logic [63:0] epc,
+    output logic [63:0] epc,        // where MRET or, with `sret`, SRET goes
 
     output priv_t      privilege,
     output logic       irq_valid,  // an interrupt must be taken now
     output logic [5:0] irq_cause,
-    output logic       irq_wake    // WFI may finish
+    output logic       irq_wake,   // WFI may finish
+
+    output logic       tvm,
+    output logic       tw,
+    output logic       tsr,
+    output priv_t      data_priv,  // the mode loads and stores are made in
+    output logic       sum,
+    output logic       mxr,
+    output logic       satp_sv39,
+    output logic [15:0] satp_asid,
+    output logic [43:0] satp_ppn
 );
-  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 20))};
-  localparam logic [63:0] MIE_MASK = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
+  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
+  localparam logic [63:0] S_IRQS = (1 << IRQ_SSI) | (1 << IRQ_STI) | (1 << IRQ_SEI);
+  localparam logic [63:0] M_IRQS = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
+  // Every cause up to 15 but the reserved ones and ecall from M-mode.
+  localparam logic [63:0] MEDELEG_MASK = 64'hb3ff;
   // cycle, time and instret; the other hpmcounters do not exist.
   localparam logic [63:0] COUNTER_MASK = 64'h7;
   localparam logic [63:0] INHIBIT_MASK = 64'h5;
 
   priv_t       priv_q;
-  logic        mie_q, mpie_q, mprv_q, tw_q;
+  logic        mie_q, mpie_q, mprv_q, tw_q, tvm_q, tsr_q;
+  logic        sie_q, spie_q, spp_q, sum_q, mxr_q;
   logic [1:0]  mpp_q;
   logic [63:0] mie_reg_q, mtvec_q, mscratch_q, mepc_q, mcause_q, mtval_q;
   logic [63:0] mcounteren_q, mcountinhibit_q;
-  logic        menvcfg_fiom_q;
+  logic [63:0] medeleg_q, mideleg_q;
+  logic [63:0] stvec_q, sscratch_q, sepc_q, scause_q, stval_q, scounteren_q;
+  // The bits of mip that software sets. SEIP is the OR of its bit and the line.
+  logic        ssip_q, stip_q, seip_q;
+  logic        menvcfg_fiom_q, senvcfg_fiom_q;
+  logic        satp_sv39_q;
+  logic [15:0] satp_asid_q;
+  logic [43:0] satp_ppn_q;
   logic [63:0] mcycle_q, minstret_q;
 
   assign privilege = priv_q;
+  assign tvm       = tvm_q;
+  assign tw        = tw_q;
+  assign tsr       = tsr_q;
+  assign data_priv = priv_q == PRIV_M && mprv_q ? priv_t'(mpp_q) : priv_q;
+  assign sum       = sum_q;
+  assign mxr       = mxr_q;
+  assign satp_sv39 = satp_sv39_q;
+  assign satp_asid = satp_asid_q;
+  assign satp_ppn  = satp_ppn_q;
 
   // ------------------------------------------------------------ read side
 
-  logic [63:0] mstatus, mip, menvcfg;
+  logic [63:0] mstatus, sstatus, mip, mip_stored, menvcfg, senvcfg, satp;
 
   always_comb begin
-    mstatus = '0;
+    sstatus = '0;
+    sstatus[1] = sie_q;
+    sstatus[5] = spie_q;
+    sstatus[8] = spp_q;
+    sstatus[18] = sum_q;
+    sstatus[19] = mxr_q;
+    sstatus[33:32] = 2'd2;  // UXL
+
+    mstatus = sstatus;
     mstatus[3] = mie_q;
     mstatus[7] = mpie_q;
     mstatus[12:11] = mpp_q;
     mstatus[17] = mprv_q;
+    mstatus[20] = tvm_q;
     mstatus[21] = tw_q;
-    mstatus[33:32] = 2'd2;  // UXL
+    mstatus[22] = tsr_q;
+    mstatus[35:34] = 2'd2;  // SXL
   end
 
   always_comb begin
-    mip = '0;
+    mip_stored = '0;
+    mip_stored[IRQ_SSI] = ssip_q;
+    mip_stored[IRQ_STI] = stip_q;
+    mip_stored[IRQ_SEI] = seip_q;
+
+    mip = mip_stored;
+    if (irq_sei) mip[IRQ_SEI] = 1'b1;
     mip[IRQ_MSI] = irq_msi;
     mip[IRQ_MTI] = irq_mti;
     mip[IRQ_MEI] = irq_mei;
   end
 
   assign menvcfg = {63'b0, menvcfg_fiom_q};
+  assign senvcfg = {63'b0, senvcfg_fiom_q};
+  assign satp    = {satp_sv39_q, 3'b0, satp_asid_q, satp_ppn_q};
 
   logic exists;
 
@@ -87,7 +137,20 @@ module csr
       CSR_INSTRET, CSR_MINSTRET: rdata = minstret_q;
       CSR_MVENDORID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR: rdata = '0;
       CSR_MARCHID:               rdata = 64'd1;
+      CSR_SSTATUS:               rdata = sstatus;
+      CSR_SIE:                   rdata = mie_reg_q & mideleg_q;
+      CSR_STVEC:                 rdata = stvec_q;
+      CSR_SCOUNTEREN:            rdata = scounteren_q;
+      CSR_SENVCFG:               rdata = senvcfg;
+      CSR_SSCRATCH:              rdata = sscratch_q;
+      CSR_SEPC:                  rdata = sepc_q;
+      CSR_SCAUSE:                rdata = scause_q;
+      CSR_STVAL:                 rdata = stval_q;
+      CSR_SIP:                   rdata = mip & mideleg_q;
+      CSR_SATP:                  rdata = satp;
       CSR_MSTATUS:               rdata = mstatus;
+      CSR_MEDELEG:               rdata = medeleg_q;
+      CSR_MIDELEG:               rdata = mideleg_q;
       CSR_MISA:                  rdata = MISA;
       CSR_MIE:                   rdata = mie_reg_q;
       CSR_MTVEC:                 rdata = mtvec_q;
@@ -108,23 +171,29 @@ module csr
 
   logic counter_denied;
   assign counter_denied = addr inside {CSR_CYCLE, CSR_TIME, CSR_INSTRET}
-      && priv_q != PRIV_M && !mcounteren_q[addr[5:0]];
+      && ((priv_q != PRIV_M && !mcounteren_q[addr[5:0]])
+          || (priv_q == PRIV_U && !scounteren_q[addr[5:0]]));
 
   assign illegal = valid && (!exists
       || priv_q < priv_t'(addr[9:8])
       || (writes && addr[11:10] == 2'b11)
+      || (addr == CSR_SATP && priv_q == PRIV_S && tvm_q)
       || counter_denied);
 
   // ----------------------------------------------------------- write side
 
   logic we;
-  logic [63:0] wdata;
+  logic [63:0] wdata, set_base;
   assign we = commit && writes && !illegal;
+
+  // Setting or clearing a bit of mip must not latch the PLIC's line into the
+  // stored SEIP, so the write starts from the stored bits.
+  assign set_base = addr inside {CSR_MIP, CSR_SIP} ? mip_stored : rdata;
 
   always_comb begin
     unique case (op)
-      2'b10:   wdata = rdata | operand;
-      2'b11:   wdata = rdata & ~operand;
+      2'b10:   wdata = set_base | operand;
+      2'b11:   wdata = set_base & ~operand;
       default: wdata = operand;
     endcase
   end
@@ -139,6 +208,11 @@ module csr
   assign {inhibit_instret, inhibit_cycle} = we && addr == CSR_MCOUNTINHIBIT
       ? {wdata[2], wdata[0]} : {mcountinhibit_q[2], mcountinhibit_q[0]};
 
+  // Traps from S and U go to S-mode if delegated.
+  logic trap_to_s;
+  assign trap_to_s = priv_q != PRIV_M
+      && (trap_irq ? mideleg_q[trap_cause] : medeleg_q[trap_cause]);
+
   always_ff @(posedge clk) begin
     if (rst) begin
       priv_q          <= PRIV_M;
@@ -147,6 +221,28 @@ module csr
       mpp_q           <= PRIV_U;
       mprv_q          <= 1'b0;
       tw_q            <= 1'b0;
+      tvm_q           <= 1'b0;
+      tsr_q           <= 1'b0;
+      sie_q           <= 1'b0;
+      spie_q          <= 1'b0;
+      spp_q           <= 1'b0;
+      sum_q           <= 1'b0;
+      mxr_q           <= 1'b0;
+      medeleg_q       <= '0;
+      mideleg_q       <= '0;
+      stvec_q         <= '0;
+      sscratch_q      <= '0;
+      sepc_q          <= '0;
+      scause_q        <= '0;
+      stval_q         <= '0;
+      scounteren_q    <= '0;
+      ssip_q          <= 1'b0;
+      stip_q          <= 1'b0;
+      seip_q          <= 1'b0;
+      senvcfg_fiom_q  <= 1'b0;
+      satp_sv39_q     <= 1'b0;
+      satp_asid_q     <= '0;
+      satp_ppn_q      <= '0;
       mie_reg_q       <= '0;
       mtvec_q         <= '0;
       mscratch_q      <= '0;
@@ -165,14 +261,42 @@ module csr
       // Later assignments win, so a write to a counter replaces its increment.
       if (we)
         unique case (addr)
-          CSR_MSTATUS: begin
-            mie_q  <= wdata[3];
-            mpie_q <= wdata[7];
-            if (wdata[12:11] inside {PRIV_U, PRIV_M}) mpp_q <= wdata[12:11];
-            mprv_q <= wdata[17];
-            tw_q   <= wdata[21];
+          CSR_SSTATUS, CSR_MSTATUS: begin
+            sie_q  <= wdata[1];
+            spie_q <= wdata[5];
+            spp_q  <= wdata[8];
+            sum_q  <= wdata[18];
+            mxr_q  <= wdata[19];
+            if (addr == CSR_MSTATUS) begin
+              mie_q  <= wdata[3];
+              mpie_q <= wdata[7];
+              if (wdata[12:11] != 2'b10) mpp_q <= wdata[12:11];
+              mprv_q <= wdata[17];
+              tvm_q  <= wdata[20];
+              tw_q   <= wdata[21];
+              tsr_q  <= wdata[22];
+            end
           end
-          CSR_MIE:           mie_reg_q <= wdata & MIE_MASK;
+          CSR_SIE:           mie_reg_q <= (mie_reg_q & ~mideleg_q) | (wdata & mideleg_q);
+          CSR_STVEC:         stvec_q <= legal_tvec(stvec_q[1:0], wdata);
+          CSR_SCOUNTEREN:    scounteren_q <= wdata & COUNTER_MASK;
+          CSR_SENVCFG:       senvcfg_fiom_q <= wdata[0];
+          CSR_SSCRATCH:      sscratch_q <= wdata;
+          CSR_SEPC:          sepc_q <= {wdata[63:1], 1'b0};
+          CSR_SCAUSE:        scause_q <= wdata;
+          CSR_STVAL:         stval_q <= wdata;
+          CSR_SIP:           if (mideleg_q[IRQ_SSI]) ssip_q <= wdata[IRQ_SSI];
+          // A write with an unsupported mode has no effect at all.
+          CSR_SATP:
+          if (wdata[62:60] == 3'b0) {satp_sv39_q, satp_asid_q, satp_ppn_q} <= {wdata[63], wdata[59:0]};
+          CSR_MEDELEG:       medeleg_q <= wdata & MEDELEG_MASK;
+          CSR_MIDELEG:       mideleg_q <= wdata & S_IRQS;
+          CSR_MIP: begin
+            ssip_q <= wdata[IRQ_SSI];
+            stip_q <= wdata[IRQ_STI];
+            seip_q <= wdata[IRQ_SEI];
+          end
+          CSR_MIE:           mie_reg_q <= wdata & (S_IRQS | M_IRQS);
           CSR_MTVEC:         mtvec_q <= legal_tvec(mtvec_q[1:0], wdata);
           CSR_MCOUNTEREN:    mcounteren_q <= wdata & COUNTER_MASK;
           CSR_MENVCFG:       menvcfg_fiom_q <= wdata[0];
@@ -186,7 +310,15 @@ module csr
           default: ;
         endcase
 
-      if (trap) begin
+      if (trap && trap_to_s) begin
+        sepc_q   <= trap_pc;
+        scause_q <= {trap_irq, 57'b0, trap_cause};
+        stval_q  <= trap_tval;
+        spp_q    <= priv_q == PRIV_S;
+        spie_q   <= sie_q;
+        sie_q    <= 1'b0;
+        priv_q   <= PRIV_S;
+      end else if (trap) begin
         mepc_q   <= trap_pc;
         mcause_q <= {trap_irq, 57'b0, trap_cause};
         mtval_q  <= trap_tval;
@@ -203,23 +335,43 @@ module csr
         mpp_q  <= PRIV_U;
         if (mpp_q != PRIV_M) mprv_q <= 1'b0;
       end
+
+      if (sret) begin
+        priv_q <= spp_q ? PRIV_S : PRIV_U;
+        sie_q  <= spie_q;
+        spie_q <= 1'b1;
+        spp_q  <= 1'b0;
+        mprv_q <= 1'b0;
+      end
     end
   end
 
-  assign epc = mepc_q;
-  assign trap_vector = {mtvec_q[63:2], 2'b00}
-      + (trap_irq && mtvec_q[0] ? {56'b0, trap_cause, 2'b00} : '0);
+  logic [63:2] tvec_base;
+  logic        tvec_vectored;
+  assign epc = sret ? sepc_q : mepc_q;
+  assign tvec_base     = trap_to_s ? stvec_q[63:2] : mtvec_q[63:2];
+  assign tvec_vectored = trap_to_s ? stvec_q[0] : mtvec_q[0];
+  assign trap_vector = {tvec_base, 2'b00}
+      + (trap_irq && tvec_vectored ? {56'b0, trap_cause, 2'b00} : '0);
 
   // ---------------------------------------------------------- interrupts
 
-  logic [63:0] pending;
+  logic [63:0] pending, to_m, to_s, taken;
   assign pending  = mip & mie_reg_q;
   assign irq_wake = pending != '0;
 
+  // An interrupt for M-mode beats any for S-mode.
+  assign to_m = priv_q != PRIV_M || mie_q ? pending & ~mideleg_q : '0;
+  assign to_s = priv_q == PRIV_U || (priv_q == PRIV_S && sie_q) ? pending & mideleg_q : '0;
+  assign taken = to_m != '0 ? to_m : to_s;
+  assign irq_valid = taken != '0;
+
   always_comb begin
-    irq_valid = irq_wake && (priv_q != PRIV_M || mie_q);
-    if (pending[IRQ_MEI]) irq_cause = 6'(IRQ_MEI);
-    else if (pending[IRQ_MSI]) irq_cause = 6'(IRQ_MSI);
-    else irq_cause = 6'(IRQ_MTI);
+    if (taken[IRQ_MEI]) irq_cause = 6'(IRQ_MEI);
+    else if (taken[IRQ_MSI]) irq_cause = 6'(IRQ_MSI);
+    else if (taken[IRQ_MTI]) irq_cause = 6'(IRQ_MTI);
+    else if (taken[IRQ_SEI]) irq_cause = 6'(IRQ_SEI);
+    else if (taken[IRQ_SSI]) irq_cause = 6'(IRQ_SSI);
+    else irq_cause = 6'(IRQ_STI);
   end
 endmodule

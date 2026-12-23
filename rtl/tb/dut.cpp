@@ -15,7 +15,7 @@ double sc_time_stamp() { return 0; }
 struct DutInputs {
   uint8_t imem_ready, imem_err;
   uint8_t dmem_ready, dmem_err;
-  uint8_t irq_msi, irq_mti, irq_mei;
+  uint8_t irq_msi, irq_mti, irq_mei, irq_sei;
   uint64_t imem_rdata, dmem_rdata, mtime;
 };
 
@@ -95,6 +95,7 @@ void dut_cycle(Dut *dut, const DutInputs *in, DutOutputs *out) {
   t.irq_msi = in->irq_msi;
   t.irq_mti = in->irq_mti;
   t.irq_mei = in->irq_mei;
+  t.irq_sei = in->irq_sei;
   t.mtime = in->mtime;
   dut->eval(false);
   dut->eval(true);

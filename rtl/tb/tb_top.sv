@@ -24,6 +24,7 @@ module tb_top
     input logic        irq_msi,
     input logic        irq_mti,
     input logic        irq_mei,
+    input logic        irq_sei,
     input logic [63:0] mtime,
 
     output logic        retire_valid,
@@ -44,7 +45,7 @@ module tb_top
     output logic [3:0]  retire_store_len,
     output logic [63:0] retire_store_data,
 
-    output logic [2:0]  retire_irq_lines,
+    output logic [3:0]  retire_irq_lines,
     output logic [63:0] retire_mtime,
     output logic        sleeping,
 
@@ -71,6 +72,18 @@ module tb_top
       9: {csr_addr, csr_value} = {CSR_MCAUSE, core.csr.mcause_q};
       10: {csr_addr, csr_value} = {CSR_MTVAL, core.csr.mtval_q};
       11: {csr_addr, csr_value} = {CSR_MINSTRET, core.csr.minstret_q};
+      12: {csr_addr, csr_value} = {CSR_SSTATUS, core.csr.sstatus};
+      13: {csr_addr, csr_value} = {CSR_STVEC, core.csr.stvec_q};
+      14: {csr_addr, csr_value} = {CSR_SCOUNTEREN, core.csr.scounteren_q};
+      15: {csr_addr, csr_value} = {CSR_SENVCFG, core.csr.senvcfg};
+      16: {csr_addr, csr_value} = {CSR_SSCRATCH, core.csr.sscratch_q};
+      17: {csr_addr, csr_value} = {CSR_SEPC, core.csr.sepc_q};
+      18: {csr_addr, csr_value} = {CSR_SCAUSE, core.csr.scause_q};
+      19: {csr_addr, csr_value} = {CSR_STVAL, core.csr.stval_q};
+      20: {csr_addr, csr_value} = {CSR_SATP, core.csr.satp};
+      21: {csr_addr, csr_value} = {CSR_MEDELEG, core.csr.medeleg_q};
+      22: {csr_addr, csr_value} = {CSR_MIDELEG, core.csr.mideleg_q};
+      23: {csr_addr, csr_value} = {CSR_MIP, core.csr.mip_stored};
       default: ;
     endcase
   end

@@ -2,20 +2,50 @@
 //!
 //! The ISA suites check each instruction on chosen operands. These programs
 //! look for what the suites do not: sequences, odd operands, reserved
-//! encodings, and traps and interrupts at any point. They check nothing
-//! themselves; the lockstep reference does.
+//! encodings, traps and interrupts at any point, and page tables that change
+//! under the program. They check nothing themselves; the lockstep reference
+//! does.
+//!
+//! The random code runs in any mode and at any time under one of four address
+//! spaces, or none. When it traps, a handler moves it on and now and then
+//! changes what it runs under. Delegated traps go to an S-mode handler that asks
+//! the M-mode one to do the same.
 
-use riscvalhalla::isa::IsaSubset;
+use std::collections::HashMap;
+
 use riscvalhalla::platform::DRAM_BASE;
 
-/// Away from its usual place at 1 << 25, which random operands hit. The
+/// The devices are away from where random operands are likely to reach. The
 /// simulator lets a misaligned access reach a device whole, and the core splits
-/// it, so only the trap handler may use the CLINT.
+/// it, so only the trap handler may use them.
 pub const CLINT_BASE: u64 = 0x5a5a_0000;
-const CODE: u64 = DRAM_BASE + 0x1000;
+pub const PLIC_BASE: u64 = 0x5c00_0000;
+/// Its transmitter is always ready, which raises the PLIC's inputs.
+pub const UART_BASE: u64 = 0x5b5b_0000;
+pub const UART_IRQ: u32 = 10;
+
+/// Up to `CODE`. A trap in here means that the program has destroyed it.
+pub const HANDLER: u64 = DRAM_BASE + 0x400;
+/// On an even page, so that a PTE off by one page still points into the code.
+pub const CODE: u64 = DRAM_BASE + 0x2000;
 const CODE_INSNS: usize = 3000;
+const CODE_PAGES: u64 = 4;
+/// Two pages. The data pointer is at the boundary.
 const DATA: u64 = DRAM_BASE + 0x10_0000;
-const DATA_SIZE: u64 = 0x1000;
+const DATA_POINTER: u64 = DATA + PAGE;
+const S_HANDLER: u64 = DATA + 2 * PAGE;
+/// Where the S-mode handler returns; it fills the space before that with ecalls.
+const S_RETURN: u64 = S_HANDLER + 0x800;
+/// The random state and saved registers of the M-mode handler, then its tables.
+const SCRATCH: u64 = DATA + 3 * PAGE;
+const TABLES: u64 = DATA + 4 * PAGE;
+/// Off a superpage boundary, so that no pointer to one makes a valid superpage.
+const PAGE_TABLES: u64 = DRAM_BASE + 0x20_1000;
+const PAGE: u64 = 0x1000;
+
+/// U-mode has its own window on the same memory, since S-mode cannot run its
+/// pages.
+const USER_WINDOW: u64 = 0x4000_0000;
 
 /// Registers random code reads but never writes: a pointer into the data area,
 /// and what the trap handler keeps for itself.
@@ -108,113 +138,570 @@ const CSRRW: u32 = 1;
 const CSRRS: u32 = 2;
 const CSRRC: u32 = 3;
 
-/// Code under construction. Branches to labels are avoided by writing the
-/// handler in a fixed shape and patching offsets where it is built.
-struct Asm(Vec<u32>);
+const LOAD: u32 = 0x03;
+const OP_IMM: u32 = 0x13;
+const OP: u32 = 0x33;
+const ADD: u32 = 0;
+const SLL: u32 = 1;
+const SLTU: u32 = 3;
+const XOR: u32 = 4;
+const SRL: u32 = 5;
+const OR: u32 = 6;
+const AND: u32 = 7;
+const BEQ: u32 = 0;
+const BNE: u32 = 1;
+const BLT: u32 = 4;
+const ECALL: u32 = 0x0000_0073;
+const SRET: u32 = 0x1020_0073;
+const MRET: u32 = 0x3020_0073;
+const SFENCE_VMA: u32 = 0x1200_0073;
+
+/// Code under construction.
+#[derive(Default)]
+struct Asm {
+    code: Vec<u32>,
+    labels: HashMap<&'static str, usize>,
+    /// Branches and jumps to give their offsets at the end.
+    fixups: Vec<(usize, &'static str)>,
+}
 
 impl Asm {
     fn push(&mut self, insn: u32) {
-        self.0.push(insn);
+        self.code.push(insn);
     }
 
-    /// Loads an address in the low 2 GiB or in DRAM, zero-extended.
+    fn label(&mut self, name: &'static str) {
+        assert!(self.labels.insert(name, self.code.len()).is_none());
+    }
+
+    fn branch(&mut self, funct3: u32, rs1: u32, rs2: u32, to: &'static str) {
+        self.fixups.push((self.code.len(), to));
+        self.push(b_type(0, rs2, rs1, funct3));
+    }
+
+    fn jump(&mut self, link: u32, to: &'static str) {
+        self.fixups.push((self.code.len(), to));
+        self.push(jal(0, link));
+    }
+
+    fn ret(&mut self, link: u32) {
+        self.push(i_type(0, link, 0, 0, 0x67));
+    }
+
+    fn op(&mut self, funct3: u32, rd: u32, rs1: u32, rs2: u32) {
+        self.push(r_type(0, rs2, rs1, funct3, rd, OP));
+    }
+
+    fn op_imm(&mut self, funct3: u32, rd: u32, rs1: u32, imm: i32) {
+        self.push(i_type(imm, rs1, funct3, rd, OP_IMM));
+    }
+
+    fn ld(&mut self, rd: u32, offset: i32, rs1: u32) {
+        self.push(i_type(offset, rs1, 3, rd, LOAD));
+    }
+
+    fn sd(&mut self, rs2: u32, offset: i32, rs1: u32) {
+        self.push(s_type(offset, rs2, rs1, 3));
+    }
+
+    fn csrr(&mut self, rd: u32, addr: u16) {
+        self.push(csr(CSRRS, addr, 0, rd));
+    }
+
+    /// `rd` = bits `[low, low + width)` of `rs1`.
+    fn field(&mut self, rd: u32, rs1: u32, low: i32, width: u32) {
+        self.op_imm(SLL, rd, rs1, 64 - width as i32 - low);
+        self.op_imm(SRL, rd, rd, 64 - width as i32);
+    }
+
+    /// Loads a 32-bit value, zero-extended.
     fn li(&mut self, rd: u32, value: u64) {
         assert!(value <= u32::MAX as u64);
         let low = (value as i32) << 20 >> 20;
         let high = (value as u32).wrapping_sub(low as u32);
         self.push(high & 0xffff_f000 | rd << 7 | 0x37);
         self.push(i_type(low, rd, 0, rd, 0x1b));
-        // Clear the sign extension.
-        self.push(r_type(0, 32 & 31, rd, 1, rd, 0x13) | 1 << 25);
-        self.push(r_type(0, 32 & 31, rd, 5, rd, 0x13) | 1 << 25);
+        self.field(rd, rd, 0, 32);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, to) in self.fixups {
+            let offset = (self.labels[to] as i32 - at as i32) * 4;
+            let insn = self.code[at];
+            self.code[at] |= if insn & 0x7f == 0x63 {
+                b_type(offset, 0, 0, 0)
+            } else {
+                jal(offset, 0)
+            };
+        }
+        self.code.iter().flat_map(|i| i.to_le_bytes()).collect()
     }
 }
 
-/// Steps past the instruction that trapped, or disarms the interrupt. After an
-/// ecall it returns in a mode taken from the caller's x10.
+// The handler's tables, by offset from `TABLES`.
+const SATPS: i32 = 0;
+const MEDELEGS: i32 = 0x40;
+const MIDELEGS: i32 = 0x80;
+const MIES: i32 = 0xc0;
+/// Data pointers for U-mode, then as many for S-mode.
+const POINTERS: i32 = 0x100;
+/// Defects to give a PTE: for 4 KiB leaves, then for the others. Half are none.
+const FLIPS: i32 = 0x200;
+/// PTEs to change, each a `Slot`.
+const SLOTS: i32 = 0x400;
+const SLOT_COUNT: usize = 64;
+
+/// Steps past the instruction that trapped, or disarms the interrupt. An ecall,
+/// and now and then another trap, returns in a random mode. Each trap may also change address space, delegation,
+/// a PTE, or what interrupts are pending.
 fn trap_handler() -> Asm {
-    const LOAD: u32 = 0x03;
-    const OP_IMM: u32 = 0x13;
-    let mut a = Asm(Vec::new());
+    // x1 to x7 are saved. These two hold the same thing throughout.
+    const RANDOM: u32 = 5;
+    const TABLE: u32 = 7;
+    const LINK: u32 = 6;
+    let mut a = Asm::default();
+    // The table for vectored interrupts.
+    for _ in 0..32 {
+        a.jump(0, "main");
+    }
+    a.label("main");
+    for reg in 1..8 {
+        a.sd(reg, 8 * reg as i32, T0);
+    }
     // MPRV would redirect the handler's own accesses.
-    a.li(T0, 1 << 17);
-    a.push(csr(CSRRC, 0x300, T0, 0));
-    a.push(csr(CSRRS, 0x342, 0, T0));
+    a.li(1, 1 << 17);
+    a.push(csr(CSRRC, 0x300, 1, 0));
+    a.ld(RANDOM, 0, T0);
+    for (shift, by) in [(SLL, 13), (SRL, 7), (SLL, 17)] {
+        a.op_imm(shift, 1, RANDOM, by);
+        a.op(XOR, RANDOM, RANDOM, 1);
+    }
+    a.sd(RANDOM, 0, T0);
+    a.li(TABLE, TABLES);
 
-    // if (mcause < 0) goto interrupt
-    let to_interrupt = a.0.len();
-    a.push(0);
-    // if (mcause == 1 || mcause == 12) goto restart: there is no instruction
-    a.push(i_type(-1, T0, 0, T1, OP_IMM));
-    let to_restart_1 = a.0.len();
-    a.push(0);
-    a.push(i_type(-12, T0, 0, T1, OP_IMM));
-    let to_restart_2 = a.0.len();
-    a.push(0);
+    a.csrr(1, 0x342);
+    a.csrr(2, 0x341);
+    a.branch(BLT, 1, 0, "interrupt");
+    // An ecall from the S-mode handler?
+    a.op_imm(ADD, 4, 1, -9);
+    a.branch(BNE, 4, 0, "direct");
+    a.li(3, S_HANDLER);
+    a.op(XOR, 4, 2, 3);
+    a.op_imm(SRL, 4, 4, 11);
+    a.branch(BNE, 4, 0, "direct");
 
-    // mepc += the instruction's length
-    a.push(csr(CSRRS, 0x341, 0, T0));
-    a.push(i_type(0, T0, 5, T1, LOAD));
-    a.push(i_type(3, T1, 7, T1, OP_IMM));
-    a.push(i_type(3, T1, 3, T1, OP_IMM)); // 1 if compressed
-    a.push(i_type(1, T1, 1, T1, OP_IMM));
-    a.push(i_type(4, T0, 0, T0, OP_IMM));
-    a.push(r_type(0x20, T1, T0, 0, T0, 0x33));
-    a.push(csr(CSRRW, 0x341, T0, 0));
+    a.csrr(1, 0x142);
+    a.csrr(2, 0x141);
+    a.branch(BLT, 1, 0, "s_interrupt");
+    a.jump(LINK, "advance");
+    a.jump(LINK, "act");
+    a.csrr(3, 0x100);
+    a.field(3, 3, 8, 1);
+    a.jump(LINK, "rebase");
+    a.push(csr(CSRRW, 0x141, 2, 0));
+    a.label("s_return");
+    a.li(3, S_RETURN);
+    a.push(csr(CSRRW, 0x341, 3, 0));
+    a.jump(0, "out");
+    a.label("s_interrupt");
+    a.li(3, 0x222);
+    a.push(csr(CSRRC, 0x344, 3, 0));
+    a.li(3, PLIC_BASE + 0x2080);
+    a.push(s_type(0, 0, 3, 2));
+    a.jump(0, "s_return");
 
-    // if (mcause is an ecall) mstatus.MPP = x10
-    a.push(csr(CSRRS, 0x342, 0, T0));
-    a.push(i_type(-8, T0, 0, T0, OP_IMM));
-    a.push(i_type(4, T0, 3, T0, OP_IMM));
-    let past_mode = a.0.len();
-    a.push(0);
-    a.li(T0, 0x1800);
-    a.push(csr(CSRRC, 0x300, T0, 0));
-    a.push(i_type(11, 10, 1, T1, OP_IMM));
-    a.push(r_type(0, T1, T0, 7, T1, 0x33));
-    a.push(csr(CSRRS, 0x300, T1, 0));
-    let out = a.0.len();
-    a.push(0x3020_0073);
+    a.label("direct");
+    a.jump(LINK, "advance");
+    a.op_imm(ADD, 4, 1, -8);
+    a.op_imm(SLTU, 4, 4, 4);
+    a.branch(BNE, 4, 0, "new_mode");
+    a.field(4, RANDOM, 56, 2);
+    a.branch(BNE, 4, 0, "same_mode");
+    a.label("new_mode");
+    a.li(3, 0x1800);
+    a.push(csr(CSRRC, 0x300, 3, 0));
+    a.op(AND, 3, 3, RANDOM);
+    a.push(csr(CSRRS, 0x300, 3, 0));
+    a.label("same_mode");
+    a.jump(LINK, "act");
+    a.csrr(3, 0x300);
+    a.field(3, 3, 11, 2);
+    a.jump(LINK, "rebase");
+    a.push(csr(CSRRW, 0x341, 2, 0));
+    a.label("out");
+    for reg in 1..8 {
+        a.ld(reg, 8 * reg as i32, T0);
+    }
+    a.push(MRET);
 
-    let restart = a.0.len();
-    a.li(T0, CODE);
-    a.push(csr(CSRRW, 0x341, T0, 0));
-    a.push(0x3020_0073);
+    // Quiet every source, and set the timer a little ahead.
+    a.label("interrupt");
+    a.li(1, 0x222);
+    a.push(csr(CSRRC, 0x344, 1, 0));
+    a.li(1, PLIC_BASE + 0x2000);
+    a.push(s_type(0, 0, 1, 2));
+    a.push(s_type(0x80, 0, 1, 2));
+    a.li(1, CLINT_BASE);
+    a.push(s_type(0, 0, 1, 2));
+    a.li(1, CLINT_BASE + 0xbff8);
+    a.ld(2, 0, 1);
+    a.field(3, RANDOM, 40, 9);
+    a.op(ADD, 2, 2, 3);
+    a.op_imm(ADD, 2, 2, 50);
+    a.li(1, CLINT_BASE + 0x4000);
+    a.sd(2, 0, 1);
+    a.jump(0, "out");
 
-    // Clear msip and set the timer a little ahead.
-    let interrupt = a.0.len();
-    a.li(T0, CLINT_BASE);
-    a.push(s_type(0, 0, T0, 2));
-    a.li(T0, CLINT_BASE + 0xbff8);
-    a.push(i_type(0, T0, 3, T1, LOAD));
-    a.push(i_type(200, T1, 0, T1, OP_IMM));
-    a.li(T0, CLINT_BASE + 0x4000);
-    a.push(s_type(0, T1, T0, 3));
-    // Leave no pointer to the CLINT behind.
-    a.push(i_type(0, 0, 0, T0, OP_IMM));
-    a.push(0x3020_0073);
+    // Given a cause in x1 and pc in x2, makes x2 the physical address of the
+    // next instruction to run.
+    a.label("advance");
+    a.field(2, 2, 0, 24);
+    a.li(3, DRAM_BASE);
+    a.op(OR, 2, 2, 3);
+    // There is no instruction after a fetch fault, nor in the S-mode handler,
+    // whose sret can trap. Start again somewhere.
+    for cause in [1, 12] {
+        a.op_imm(ADD, 3, 1, -cause);
+        a.branch(BEQ, 3, 0, "restart");
+    }
+    a.li(3, S_HANDLER);
+    a.op(XOR, 3, 3, 2);
+    a.op_imm(SRL, 3, 3, 12);
+    a.branch(BEQ, 3, 0, "restart");
+    a.push(i_type(0, 2, 5, 3, LOAD));
+    a.op_imm(AND, 3, 3, 3);
+    a.op_imm(SLTU, 3, 3, 3); // 1 if compressed
+    a.op_imm(SLL, 3, 3, 1);
+    a.op_imm(ADD, 2, 2, 4);
+    a.push(r_type(0x20, 3, 2, 0, 2, OP));
+    a.ret(LINK);
+    a.label("restart");
+    a.li(2, 1 << 22); // TSR
+    a.push(csr(CSRRC, 0x300, 2, 0));
+    a.li(2, CODE);
+    a.field(3, RANDOM, 33, 11);
+    a.op_imm(SLL, 3, 3, 2);
+    a.op(ADD, 2, 2, 3);
+    a.ret(LINK);
 
-    let offset = |from: usize, to: usize| (to as i32 - from as i32) * 4;
-    a.0[to_interrupt] = b_type(offset(to_interrupt, interrupt), 0, T0, 4);
-    a.0[to_restart_1] = b_type(offset(to_restart_1, restart), 0, T1, 0);
-    a.0[to_restart_2] = b_type(offset(to_restart_2, restart), 0, T1, 0);
-    a.0[past_mode] = b_type(offset(past_mode, out), 0, T0, 0);
+    // Given a mode in x3 and a physical pc in x2, moves the pc to that mode's
+    // window, and chooses the data pointer.
+    a.label("rebase");
+    a.li(DATA_PTR, DATA_POINTER);
+    a.csrr(4, 0x180);
+    a.branch(BEQ, 4, 0, "rebased");
+    a.op_imm(ADD, 4, 3, -3);
+    a.branch(BEQ, 4, 0, "rebased");
+    a.field(4, RANDOM, 20, 4);
+    a.op_imm(SLL, 1, 3, 4);
+    a.op(ADD, 4, 4, 1);
+    a.op_imm(SLL, 4, 4, 3);
+    a.op(ADD, 4, 4, TABLE);
+    a.ld(DATA_PTR, POINTERS, 4);
+    a.branch(BNE, 3, 0, "rebased");
+    a.li(4, DRAM_BASE ^ USER_WINDOW);
+    a.op(XOR, 2, 2, 4);
+    a.label("rebased");
+    a.ret(LINK);
+
+    // Keeps x2.
+    a.label("act");
+    a.field(3, RANDOM, 24, 3);
+    a.field(4, RANDOM, 27, 3);
+    a.op_imm(SLL, 4, 4, 3);
+    a.op(ADD, 4, 4, TABLE);
+    a.op_imm(ADD, 3, 3, -2);
+    a.branch(BLT, 3, 0, "acted");
+    a.op_imm(ADD, 3, 3, -2);
+    a.branch(BLT, 3, 0, "new_space");
+    a.op_imm(ADD, 3, 3, -1);
+    a.branch(BLT, 3, 0, "delegate");
+    a.op_imm(ADD, 3, 3, -2);
+    a.branch(BLT, 3, 0, "flip");
+
+    // Raise some interrupts.
+    a.li(1, 0x222);
+    a.op(AND, 1, 1, RANDOM);
+    a.push(csr(CSRRS, 0x344, 1, 0));
+    a.li(4, PLIC_BASE + 0x2000);
+    a.li(3, 1 << UART_IRQ);
+    a.op(AND, 1, RANDOM, 3);
+    a.push(s_type(0, 1, 4, 2));
+    a.op_imm(SRL, 1, RANDOM, 32);
+    a.op(AND, 1, 1, 3);
+    a.push(s_type(0x80, 1, 4, 2));
+    a.li(4, CLINT_BASE);
+    a.field(1, RANDOM, 40, 1);
+    a.push(s_type(0, 1, 4, 2));
+    a.ret(LINK);
+
+    // The spaces have ASIDs of their own, so this needs no fence.
+    a.label("new_space");
+    a.ld(1, SATPS, 4);
+    a.push(csr(CSRRW, 0x180, 1, 0));
+    a.label("acted");
+    a.ret(LINK);
+
+    a.label("delegate");
+    a.ld(1, MEDELEGS, 4);
+    a.push(csr(CSRRW, 0x302, 1, 0));
+    a.ld(1, MIDELEGS, 4);
+    a.push(csr(CSRRW, 0x303, 1, 0));
+    a.ld(1, MIES, 4);
+    a.push(csr(CSRRW, 0x304, 1, 0));
+    a.ret(LINK);
+
+    a.label("flip");
+    a.field(3, RANDOM, 30, SLOT_COUNT.ilog2());
+    a.op_imm(SLL, 3, 3, 6);
+    a.op(ADD, 3, 3, TABLE);
+    a.op_imm(ADD, 3, 3, SLOTS);
+    a.ld(4, 24, 3);
+    a.op(SLTU, 4, 0, 4);
+    a.op_imm(SLL, 4, 4, 5);
+    a.field(1, RANDOM, 40, 5);
+    a.op(ADD, 4, 4, 1);
+    a.op_imm(SLL, 4, 4, 3);
+    a.op(ADD, 4, 4, TABLE);
+    a.ld(1, FLIPS, 4);
+    a.ld(4, 0, 3);
+    a.ld(T1, 32, 3);
+    a.op(XOR, T1, T1, 1);
+    a.sd(T1, 0, 4);
+    // Fence with or without the ASID, and with or without the address. A change
+    // to a pointer needs a fence of every address.
+    a.ld(4, 24, 3);
+    a.field(1, RANDOM, 50, 1);
+    a.op_imm(SRL, 4, 4, 1);
+    a.op(OR, 1, 1, 4);
+    a.ld(4, 8, 3);
+    a.ld(3, 16, 3);
+    a.field(T1, RANDOM, 51, 1);
+    a.branch(BNE, 1, 0, "all_addresses");
+    a.branch(BNE, T1, 0, "address_and_asid");
+    a.push(SFENCE_VMA | 4 << 15);
+    a.ret(LINK);
+    a.label("address_and_asid");
+    a.push(SFENCE_VMA | 3 << 20 | 4 << 15);
+    a.ret(LINK);
+    a.label("all_addresses");
+    a.branch(BNE, T1, 0, "asid");
+    a.push(SFENCE_VMA);
+    a.ret(LINK);
+    a.label("asid");
+    a.push(SFENCE_VMA | 3 << 20);
+    a.ret(LINK);
     a
+}
+
+const PTE_V: u64 = 1 << 0;
+const PTE_R: u64 = 1 << 1;
+const PTE_W: u64 = 1 << 2;
+const PTE_X: u64 = 1 << 3;
+const PTE_U: u64 = 1 << 4;
+const PTE_G: u64 = 1 << 5;
+const PTE_A: u64 = 1 << 6;
+const PTE_D: u64 = 1 << 7;
+const PTE_RSW: u64 = 1 << 8;
+const PTE_PPN_0: u64 = 1 << 10;
+const PTE_RESERVED: u64 = 1 << 54;
+const PTE_PBMT: u64 = 1 << 61;
+const PTE_N: u64 = 1 << 63;
+
+/// Superpages keep A and D, without which they could turn into a pointer to
+/// memory that the random code writes.
+const SUPERPAGE_FLIPS: &[u64] = &[
+    PTE_V,
+    PTE_R,
+    PTE_R,
+    PTE_W,
+    PTE_W,
+    PTE_X,
+    PTE_X,
+    PTE_U,
+    PTE_U,
+    PTE_R | PTE_W,
+    PTE_PPN_0,
+    PTE_RESERVED,
+    PTE_PBMT,
+    PTE_N,
+    PTE_RSW,
+    PTE_RSW,
+];
+const PAGE_FLIPS: &[u64] = &[
+    PTE_V,
+    PTE_R,
+    PTE_R,
+    PTE_W,
+    PTE_W,
+    PTE_X,
+    PTE_U,
+    PTE_U,
+    PTE_R | PTE_W,
+    PTE_PPN_0,
+    PTE_A,
+    PTE_A,
+    PTE_D,
+    PTE_D,
+    PTE_N,
+    PTE_RSW,
+];
+
+/// A PTE that may change.
+struct Slot {
+    pte: u64,
+    /// An address it maps.
+    va: u64,
+    asid: u64,
+    /// 0 for a 4 KiB leaf, 1 for a superpage, 2 for a pointer.
+    kind: u64,
+    /// What it holds when nothing is wrong with it.
+    value: u64,
+}
+
+/// Four address spaces with the same layout and different permissions, defects,
+/// and order of the data pages. Returns the pages, their satps, and the PTEs
+/// that may change.
+fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
+    const TABLES_PER_SPACE: usize = 5;
+    const ENTRIES: usize = 512;
+    const LEAF: u64 = PTE_V | PTE_R | PTE_A | PTE_D;
+    const DATA_PAGE: usize = ((DATA - DRAM_BASE) / PAGE) as usize;
+    let pte = |address: u64, flags: u64| address >> 12 << 10 | flags;
+    let mut memory = Vec::new();
+    let mut satps = Vec::new();
+    let mut slots = Vec::new();
+    for (space, asid) in [0, 1, 0x8001, 0xffff].into_iter().enumerate() {
+        let base = PAGE_TABLES + (space * TABLES_PER_SPACE) as u64 * PAGE;
+        let table = |n: usize| base + n as u64 * PAGE;
+        satps.push(8 << 60 | asid << 44 | base >> 12);
+        let mut tables = vec![0; TABLES_PER_SPACE * ENTRIES];
+        let mut set = |table_index: usize, entry: usize, value: u64, va: u64, kind: u64| {
+            tables[table_index * ENTRIES + entry] = value;
+            slots.push(Slot {
+                pte: table(table_index) + 8 * entry as u64,
+                va,
+                asid,
+                kind,
+                value,
+            });
+        };
+        for (window, middle, low, user) in [(DRAM_BASE, 1, 2, 0), (USER_WINDOW, 3, 4, PTE_U)] {
+            for page in 0..CODE_PAGES {
+                let offset = CODE - DRAM_BASE + page * PAGE;
+                let flags = LEAF | PTE_X | rng.pick(&[0, PTE_W]) | user;
+                let entry = (offset / PAGE) as usize;
+                set(
+                    low,
+                    entry,
+                    pte(DRAM_BASE + offset, flags),
+                    window + offset,
+                    0,
+                );
+            }
+            let swap = rng.below(2);
+            for page in 0..2 {
+                let offset = DATA - DRAM_BASE + page * PAGE;
+                let flags = LEAF | rng.pick(&[PTE_W, PTE_W, PTE_W | PTE_X, PTE_X]) | user;
+                let entry = DATA_PAGE + page as usize;
+                set(
+                    low,
+                    entry,
+                    pte(DATA + (page ^ swap) * PAGE, flags),
+                    window + offset,
+                    0,
+                );
+            }
+            // The same memory again, as superpages.
+            let flags = LEAF | PTE_W | rng.pick(&[0, PTE_X]) | user;
+            set(middle, 2, pte(DRAM_BASE, flags), window + 0x40_0000, 1);
+            let (giga, va) = [(3, 0xc000_0000), (511, 0xffff_ffff_c000_0000)][(user == 0) as usize];
+            set(0, giga, pte(DRAM_BASE, flags), va, 1);
+        }
+        set(3, 0, pte(table(4), PTE_V), USER_WINDOW, 2);
+        set(0, 1, pte(table(3), PTE_V), USER_WINDOW, 2);
+        // Without these there would be no way back.
+        let s_handler = pte(S_HANDLER, LEAF | PTE_X | PTE_G);
+        tables[2 * ENTRIES + DATA_PAGE + 2] = s_handler;
+        tables[ENTRIES] = pte(table(2), PTE_V);
+        tables[2] = pte(table(1), PTE_V);
+        memory.extend(tables);
+    }
+    // Some are wrong from the start.
+    for slot in &slots {
+        if rng.chance(10) {
+            let flips = if slot.kind == 0 {
+                PAGE_FLIPS
+            } else {
+                SUPERPAGE_FLIPS
+            };
+            memory[((slot.pte - PAGE_TABLES) / 8) as usize] ^= rng.pick(flips);
+        }
+    }
+    (memory, satps, slots)
+}
+
+fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
+    let mut tables = vec![0; SLOTS as usize / 8];
+    let mut put = |offset: i32, values: &[u64]| {
+        tables[offset as usize / 8..][..values.len()].copy_from_slice(values);
+    };
+    // Bare, and modes that do not exist.
+    let odd = [0, 0, 9 << 60 | spaces[0] & !(8 << 60), 1 << 60];
+    put(SATPS, &[spaces, &odd].concat());
+    // The S-mode handler's own ecall has to reach M-mode.
+    let medelegs: Vec<u64> = (0..8).map(|_| rng.next() & !(1 << 9)).collect();
+    put(MEDELEGS, &medelegs);
+    let midelegs: Vec<u64> = (0..8).map(|_| rng.next()).collect();
+    put(MIDELEGS, &midelegs);
+    let mies: Vec<u64> = (0..8).map(|_| rng.next() | rng.next()).collect();
+    put(MIES, &mies);
+
+    let offset = DATA_POINTER - DRAM_BASE;
+    let own = [USER_WINDOW + offset, DRAM_BASE + offset];
+    for (mode, &pointer) in own.iter().enumerate() {
+        let others = [
+            own[1 - mode],
+            pointer + 0x40_0000,
+            pointer + 0x40_0000,
+            own[1 - mode] + 0x40_0000,
+            0xc000_0000 + offset,
+            0xffff_ffff_c000_0000 + offset,
+            // Not canonical.
+            pointer | 1 << 39,
+            1 << 38,
+        ];
+        put(
+            POINTERS + 128 * mode as i32,
+            &[&[pointer; 8], &others[..]].concat(),
+        );
+    }
+    put(FLIPS, &[PAGE_FLIPS, &[0; 16], SUPERPAGE_FLIPS].concat());
+    for _ in 0..SLOT_COUNT {
+        let slot = &slots[rng.below(slots.len() as u64) as usize];
+        tables.extend([slot.pte, slot.va, slot.asid, slot.kind, slot.value, 0, 0, 0]);
+    }
+    tables
 }
 
 /// CSRs random code may write without losing control of the program.
 const WRITABLE_CSRS: &[u16] = &[
-    0x300, 0x304, 0x306, 0x30a, 0x320, 0x340, 0x342, 0x343, 0x344, 0xb00, 0xb02,
+    0x300, 0x300, 0x304, 0x304, 0x306, 0x30a, 0x320, 0x340, 0x341, 0x342, 0x343, 0x344, 0xb00,
+    0xb02, 0x100, 0x100, 0x104, 0x104, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144,
 ];
 
-const READABLE_CSRS: &[u16] = &[
-    0x301, 0x305, 0xb03, 0x323, 0xc00, 0xc01, 0xc02, 0xc03, 0xf11, 0xf12, 0xf13, 0xf14, 0xf15,
-    0x3a0, 0x7a0, 0x100, 0x180, 0x001, 0x600,
+/// CSRs that are read-only or do not exist, so writing them only traps.
+const READ_ONLY_CSRS: &[u16] = &[
+    0x301, 0xb03, 0x323, 0xc00, 0xc01, 0xc02, 0xc03, 0xf11, 0xf12, 0xf13, 0xf14, 0xf15, 0x3a0,
+    0x7a0, 0x001, 0x600, 0x10c, 0x14d, 0xda0,
 ];
+
+/// CSRs whose value the handler has to be able to rely on. The trap vectors are
+/// not among them, because a store through one would destroy the handler.
+const HANDLER_CSRS: &[u16] = &[0x180, 0x180, 0x302, 0x303];
 
 struct Generator<'a> {
     rng: &'a mut Rng,
-    isa: IsaSubset,
 }
 
 impl Generator<'_> {
@@ -238,9 +725,17 @@ impl Generator<'_> {
     /// An offset that keeps an access of any size inside the data area, whose
     /// pointer is at its middle.
     fn data_offset(&mut self) -> i32 {
+        // Across the page boundary there.
+        if self.rng.chance(8) {
+            return -(self.rng.below(8) as i32);
+        }
         let offset = self.rng.below(2 * 0x3f8) as i32 - 0x3f8;
         // Mostly aligned, as programs are.
-        if self.rng.chance(70) { offset & !7 } else { offset }
+        if self.rng.chance(70) {
+            offset & !7
+        } else {
+            offset
+        }
     }
 
     /// A short distance ahead, in whole instructions.
@@ -254,11 +749,18 @@ impl Generator<'_> {
         match self.rng.below(100) {
             0..=24 => {
                 let opcode = self.rng.pick(&[0x33, 0x33, 0x3b]);
-                let funct7 = match self.rng.below(10) {
-                    0..=3 => 0,
-                    4..=5 => 0x20,
-                    6..=8 => 1,
+                let funct7 = match self.rng.below(100) {
+                    0..=39 => 0,
+                    40..=59 => 0x20,
+                    60..=98 => 1,
                     _ => self.rng.below(128) as u32,
+                };
+                // Not all have a W form.
+                let funct3 = match (opcode, funct7) {
+                    (0x3b, 0) if self.rng.chance(95) => self.rng.pick(&[0, 1, 5]),
+                    (0x3b, 1) if self.rng.chance(95) => self.rng.pick(&[0, 4, 5, 6, 7]),
+                    (_, 0x20) if self.rng.chance(95) => self.rng.pick(&[0, 5]),
+                    _ => funct3,
                 };
                 r_type(funct7, rs2, rs1, funct3, rd, opcode)
             }
@@ -270,19 +772,24 @@ impl Generator<'_> {
                     }
                     _ => self.imm(),
                 };
-                i_type(imm, rs1, funct3, rd, self.rng.pick(&[0x13, 0x13, 0x1b]))
+                let opcode = match funct3 {
+                    0 | 1 | 5 => self.rng.pick(&[0x13, 0x1b]),
+                    _ => 0x13,
+                };
+                i_type(imm, rs1, funct3, rd, opcode)
             }
-            45..=48 => (self.rng.next() as u32 & 0xffff_f000) | rd << 7 | self.rng.pick(&[0x37, 0x17]),
-            49..=58 => i_type(self.data_offset(), DATA_PTR, funct3, rd, 0x03),
+            45..=48 | 97..=98 => {
+                (self.rng.next() as u32 & 0xffff_f000) | rd << 7 | self.rng.pick(&[0x37, 0x17])
+            }
+            49..=58 => i_type(self.data_offset(), DATA_PTR, funct3 % 7, rd, 0x03),
             59..=68 => s_type(self.data_offset(), rs2, DATA_PTR, funct3 & 3),
             69 => s_type(self.data_offset(), rs2, DATA_PTR, funct3),
             70 => i_type(self.imm(), rs1, funct3, rd, 0x03),
             71..=78 => b_type(self.forward(), rs2, rs1, funct3),
             79..=80 => jal(self.forward(), rd),
-            // The reference does not fault on targets that only C aligns.
-            81 if self.isa.c => i_type(self.imm(), rs1, 0, rd, 0x67),
-            81..=86 => self.amo(rd, rs2),
-            87..=92 => csr(
+            81 => i_type(self.imm(), rs1, 0, rd, 0x67),
+            82..=88 => self.amo(rd, rs2),
+            89..=92 => csr(
                 self.rng.pick(&[1, 2, 3, 5, 6, 7]),
                 self.rng.pick(WRITABLE_CSRS),
                 rs1,
@@ -290,35 +797,48 @@ impl Generator<'_> {
             ),
             93 => csr(
                 self.rng.pick(&[2, 3, 6, 7]),
-                self.rng.pick(READABLE_CSRS),
+                self.rng.pick(READ_ONLY_CSRS),
                 self.rng.pick(&[0, 0, 0, rs1]),
                 rd,
             ),
-            94..=95 => 0x0000_0073,
+            94 => csr(
+                self.rng.pick(&[2, 3, 6, 7]),
+                self.rng.pick(HANDLER_CSRS),
+                0,
+                rd,
+            ),
+            95 => ECALL,
             96 => self.rng.pick(&[
                 0x0010_0073, // ebreak
                 0x0000_100f, // fence.i
                 0x0ff0_000f, // fence
-                0x3020_0073, // mret
-                0x1020_0073, // sret
-                0x1200_0073, // sfence.vma
+                MRET,
+                SRET,
+                SRET,
+                SFENCE_VMA | rs2 << 20 | rs1 << 15,
                 0x1050_0073, // wfi
             ]),
-            _ => match (self.rng.next() as u32 & !(31 << 7)) | rd << 7 | 3 {
-                insn if !self.isa.c && matches!(insn & 0x7f, 0x63 | 0x67 | 0x6f) => u32::MAX,
-                insn => insn,
-            },
+            _ => (self.rng.next() as u32 & !(31 << 7)) | rd << 7 | 3,
         }
     }
 
     fn amo(&mut self, rd: u32, rs2: u32) -> u32 {
         // The address has no offset, so all AMOs contend for one doubleword.
         // That is what makes some SCs succeed.
-        let funct5 = self.rng.pick(&[0, 1, 2, 2, 2, 3, 3, 3, 4, 8, 12, 16, 20, 24, 28]);
+        let funct5 = self
+            .rng
+            .pick(&[0, 1, 2, 2, 2, 3, 3, 3, 4, 8, 12, 16, 20, 24, 28]);
         let rs2 = if funct5 == 2 { 0 } else { rs2 };
         let aq_rl = self.rng.below(4) as u32;
         let rs1 = if self.rng.chance(95) { DATA_PTR } else { rd };
-        r_type(funct5 << 2 | aq_rl, rs2, rs1, self.rng.pick(&[2, 3]), rd, 0x2f)
+        r_type(
+            funct5 << 2 | aq_rl,
+            rs2,
+            rs1,
+            self.rng.pick(&[2, 3]),
+            rd,
+            0x2f,
+        )
     }
 
     /// A compressed instruction, or `None` if this one would write a reserved
@@ -331,6 +851,8 @@ impl Generator<'_> {
         let reserved = |r: u32| matches!(r, DATA_PTR | T0 | T1);
         match (quadrant, funct3) {
             (3, _) => None,
+            // FP loads and stores, and a reserved row.
+            (0, 1 | 4 | 5) | (2, 1 | 5) if self.rng.chance(95) => None,
             // Loads and stores: make x8, the data pointer, their base.
             (0, 1..) => (raw >> 2 & 7 != 0 || funct3 >= 4).then_some(raw & !(7 << 7)),
             (0, _) => (raw >> 2 & 7 != 0).then_some(raw),
@@ -348,7 +870,7 @@ impl Generator<'_> {
         for _ in 0..CODE_INSNS {
             // In pairs, so that branches in units of four bytes mostly land on
             // instructions. Sometimes not, to misalign what follows.
-            if self.isa.c && self.rng.chance(40) {
+            if self.rng.chance(40) {
                 let count = if self.rng.chance(90) { 2 } else { 1 };
                 for _ in 0..count {
                     let insn = loop {
@@ -368,24 +890,45 @@ impl Generator<'_> {
 
 /// The program as (address, bytes) pieces. It starts at `DRAM_BASE` and never
 /// ends.
-pub fn random_program(rng: &mut Rng, isa: IsaSubset) -> Vec<(u64, Vec<u8>)> {
-    const HANDLER: u64 = DRAM_BASE + 0x400;
-    let mut start = Asm(Vec::new());
-    start.li(T0, HANDLER);
+pub fn random_program(rng: &mut Rng) -> Vec<(u64, Vec<u8>)> {
+    let (page_tables, spaces, slots) = address_spaces(rng);
+    let tables = handler_tables(rng, &spaces, &slots);
+    let mut scratch = vec![rng.next() | 1];
+
+    let mut start = Asm::default();
+    // Interrupts vectored or not.
+    start.li(T0, HANDLER + rng.below(2));
     start.push(csr(CSRRW, 0x305, T0, 0));
+    start.li(T0, S_HANDLER + rng.below(2));
+    start.push(csr(CSRRW, 0x105, T0, 0));
     start.li(T0, CLINT_BASE + 0x4000);
-    start.push(i_type(500, 0, 0, T1, 0x13));
-    start.push(s_type(0, T1, T0, 3));
+    start.op_imm(ADD, T1, 0, 500);
+    start.sd(T1, 0, T0);
+    // The UART's transmit interrupt, and its priority.
+    start.op_imm(ADD, T1, 0, 2);
+    start.li(T0, UART_BASE);
+    start.push(s_type(1, T1, T0, 0));
+    start.li(T0, PLIC_BASE);
+    start.push(s_type(4 * UART_IRQ as i32, T1, T0, 2));
+    start.op_imm(ADD, T1, 0, -1);
+    start.push(csr(CSRRW, 0x304, T1, 0));
     start.li(T0, CODE);
     start.push(csr(CSRRW, 0x341, T0, 0));
     start.li(DATA_PTR, DATA);
     for reg in (1..30).filter(|&r| r != DATA_PTR) {
-        start.push(i_type(8 * reg as i32, DATA_PTR, 3, reg, 0x03));
+        start.ld(reg, 8 * reg as i32, DATA_PTR);
     }
-    start.li(DATA_PTR, DATA + DATA_SIZE / 2);
-    start.push(0x3020_0073);
+    start.li(DATA_PTR, DATA_POINTER);
+    start.li(T0, SCRATCH);
+    start.push(MRET);
 
-    let mut code = Generator { rng, isa }.code();
+    let mut s_handler = Asm::default();
+    while (s_handler.code.len() as u64) < (S_RETURN - S_HANDLER) / 4 {
+        s_handler.push(ECALL);
+    }
+    s_handler.push(SRET);
+
+    let mut code = Generator { rng }.code();
     code.resize(code.len().next_multiple_of(4), 0xff);
     // Forward jumps near the end may pass the jump back; they land here.
     let landing = [0xff; 64];
@@ -393,12 +936,20 @@ pub fn random_program(rng: &mut Rng, isa: IsaSubset) -> Vec<(u64, Vec<u8>)> {
     code.extend(jal((CODE as i64 - end as i64) as i32, 0).to_le_bytes());
     code.extend(landing);
 
-    let data = (0..DATA_SIZE / 8).flat_map(|_| rng.operand().to_le_bytes()).collect();
-    let bytes = |a: Asm| a.0.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
+    let handler = trap_handler().finish();
+    assert!(handler.len() as u64 <= CODE - HANDLER);
+    assert!(code.len() as u64 <= CODE_PAGES * PAGE);
+    let data: Vec<u64> = (0..2 * PAGE / 8).map(|_| rng.operand()).collect();
+    scratch.resize(8, 0);
+    let bytes = |words: Vec<u64>| words.iter().flat_map(|w| w.to_le_bytes()).collect();
     vec![
-        (DRAM_BASE, bytes(start)),
-        (HANDLER, bytes(trap_handler())),
+        (DRAM_BASE, start.finish()),
+        (HANDLER, handler),
         (CODE, code),
-        (DATA, data),
+        (DATA, bytes(data)),
+        (S_HANDLER, s_handler.finish()),
+        (SCRATCH, bytes(scratch)),
+        (TABLES, bytes(tables)),
+        (PAGE_TABLES, bytes(page_tables)),
     ]
 }

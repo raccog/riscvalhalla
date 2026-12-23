@@ -127,7 +127,10 @@ const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
 
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
-const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uc-p", "rv64mi-p"];
+const RTL_RISCV_TEST_SUITES: &[&str] = &[
+    "rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uc-p", "rv64mi-p", "rv64si-p", "rv64ui-v", "rv64um-v",
+    "rv64ua-v", "rv64uc-v",
+];
 const RTL_ARCH_TEST_GROUPS: &[&str] = &[];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.
@@ -172,7 +175,11 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
                 && !RTL_SKIPPED_TESTS.contains(&name.as_str())
         })
         .collect::<Vec<_>>();
-    write_riscv_tests(&out_dir.join("rtl_riscv_tests_gen.rs"), &rtl_elfs, |_, _| None);
+    write_riscv_tests(
+        &out_dir.join("rtl_riscv_tests_gen.rs"),
+        &rtl_elfs,
+        |_, _| None,
+    );
 }
 
 fn write_riscv_tests(
@@ -221,7 +228,11 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
         );
     }
 
-    write_arch_tests(&out_dir.join("arch_tests_gen.rs"), &elfs, arch_ignore_reason);
+    write_arch_tests(
+        &out_dir.join("arch_tests_gen.rs"),
+        &elfs,
+        arch_ignore_reason,
+    );
     let rtl_elfs = elfs
         .into_iter()
         .filter(|path| {
@@ -232,11 +243,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     write_arch_tests(&out_dir.join("rtl_arch_tests_gen.rs"), &rtl_elfs, |_| None);
 }
 
-fn write_arch_tests(
-    path: &Path,
-    elfs: &[String],
-    ignore_reason: fn(&str) -> Option<&'static str>,
-) {
+fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Option<&'static str>) {
     let mut suites: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     for rel_path in elfs {
         let mut parts = rel_path.splitn(3, '/');

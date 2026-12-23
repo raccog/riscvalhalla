@@ -695,6 +695,10 @@ impl Hart {
             if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0 {
                 return Err(self.page_fault(vaddr, access, false));
             }
+            // A narrowed hart has no Svnapot.
+            if pte & PTE_N != 0 && self.csrs.isa.is_some() {
+                return Err(self.page_fault(vaddr, access, false));
+            }
 
             // Neither R nor X means this PTE points to the next level
             if !readable && (pte & PTE_X) == 0 {
