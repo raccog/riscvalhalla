@@ -7,8 +7,11 @@ LINUX_BIN    := target/release/linux
 PROFILE_SECS ?= 5
 PROFILER     ?= auto
 PROFILE_OUT  ?= target/profile
+# Where riscv-isa-sim is installed (its configure --prefix), for lockstep.
+SPIKE        ?= $(HOME)/riscv/spike
+LOCKSTEP_DIR := target/lockstep
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images sail saildiff riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
@@ -125,6 +128,25 @@ saildiff: riscv-tests riscv-arch-test
 	    n=$$(awk -F'[,acd]' '/^[0-9]/ { print $$1; exit }' $$out/pc.diff); \
 	    sed -n "$$((n - 2)),$$((n + 2))p" $$out/ours.trace; \
 	  fi
+
+# Runs an ELF with every step repeated on Spike, and stops at the first step
+# where the two differ:
+#
+#   make lockstep riscv-tests/isa/rv64ui-p-add
+#
+# The binaries are kept apart from the usual ones, which are built without
+# Spike. To check a boot: target/lockstep/release/linux --lockstep spike ...
+LOCKSTEP_CARGO := SPIKE="$(SPIKE)" CARGO_TARGET_DIR=$(LOCKSTEP_DIR) cargo
+
+lockstep-bins:
+	@$(LOCKSTEP_CARGO) build --quiet --release --features spike --bins
+
+lockstep: lockstep-bins
+	./$(LOCKSTEP_DIR)/release/simulate --lockstep spike $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
+
+# Both ISA suites in lockstep, and the checker's own tests.
+lockstep-tests: riscv-tests riscv-arch-test
+	$(LOCKSTEP_CARGO) test --release --features spike --lib --test lockstep
 
 clean:
 	cargo clean

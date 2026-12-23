@@ -176,7 +176,7 @@ const MHPMEVENT_CONTROL: u64 = MHPMEVENT_OF
     | MHPMEVENT_VSINH
     | MHPMEVENT_VUINH;
 // Sscofpmf leaves the low 56 bits implementation-defined.
-const MHPMEVENT_SELECTOR: u64 = (1 << 56) - 1;
+pub const MHPMEVENT_SELECTOR: u64 = (1 << 56) - 1;
 pub const HPM_CYCLES: u64 = 1;
 pub const HPM_INSTRET: u64 = 2;
 
@@ -584,12 +584,13 @@ impl CsrEntry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HpmEvents {
     cycles: u32,
     instret: u32,
 }
 
+#[derive(Clone)]
 pub struct Csrs {
     pub regs: [u64; CSR_REGS],
     /// Hardware-driven interrupt lines (CLINT MSIP/MTIP, PLIC MEIP/SEIP), OR'd
@@ -1150,7 +1151,38 @@ impl Csrs {
 
     pub fn read(&self, addr: u16) -> Result<u64, Trap> {
         let (entry, eff_addr) = self.check_access(addr, false)?;
-        let value = match eff_addr {
+        Ok(self.value(&entry, eff_addr))
+    }
+
+    /// The value an M-mode read returns, whatever the current mode, or `None`
+    /// for an unimplemented CSR.
+    pub fn peek(&self, addr: u16) -> Option<u64> {
+        let entry = self.table.get(&addr)?;
+        Some(match addr {
+            TIME => self.regs[TIME as usize],
+            SCOUNTOVF => self.overflow_bits(),
+            _ => self.value(entry, addr),
+        })
+    }
+
+    /// Every implemented CSR, in address order.
+    pub fn addresses(&self) -> impl Iterator<Item = u16> + '_ {
+        self.table.keys().copied()
+    }
+
+    /// Whether `addr` is a view of another CSR rather than state of its own.
+    pub fn is_alias(&self, addr: u16) -> bool {
+        self.table.get(&addr).is_some_and(|e| e.alias.is_some())
+    }
+
+    fn overflow_bits(&self) -> u64 {
+        (0..HPM_COUNT)
+            .filter(|i| self.regs[(MHPMEVENT3 + i) as usize] & MHPMEVENT_OF != 0)
+            .fold(0, |bits, i| bits | 1 << (i + 3))
+    }
+
+    fn value(&self, entry: &CsrEntry, eff_addr: u16) -> u64 {
+        match eff_addr {
             TIME => {
                 if self.v {
                     self.regs[TIME as usize].wrapping_add(self.regs[HTIMEDELTA as usize])
@@ -1175,12 +1207,7 @@ impl Csrs {
             SCOUNTOVF => {
                 // M-mode sees every OF bit. HS-mode masks by mcounteren; VS-mode
                 // masks by both mcounteren and hcounteren.
-                let mut overflow = 0;
-                for i in 0..HPM_COUNT {
-                    if self.regs[(MHPMEVENT3 + i) as usize] & MHPMEVENT_OF != 0 {
-                        overflow |= 1 << (i + 3);
-                    }
-                }
+                let mut overflow = self.overflow_bits();
                 if self.privilege < Privilege::Machine {
                     overflow &= self.regs[MCOUNTEREN as usize];
                 }
@@ -1206,8 +1233,7 @@ impl Csrs {
                 }
                 value
             }
-        };
-        Ok(value)
+        }
     }
 
     pub fn write(&mut self, addr: u16, mut value: u64) -> Result<(), Trap> {

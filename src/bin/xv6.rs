@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use riscvalhalla::decode::Instr;
+use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{XV6_DRAM_SIZE, load_xv6};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
 use riscvalhalla::{Elf, Hart, Uart16550};
@@ -27,6 +28,7 @@ Options:
   --until <text>      Exit 0 once UART output contains <text>
   --persist           Write modified disk image back to the disk file on exit
   --trace             Print instruction trace to stderr
+  --lockstep <reference> Check each step against spike or self (slow)
   -h, --help          Show this help message
 
 Interactive controls (when stdin is a TTY):
@@ -42,6 +44,7 @@ struct Args {
     until: Option<String>,
     persist: bool,
     trace: bool,
+    lockstep: Option<String>,
 }
 
 fn unescape_input(s: &str) -> Vec<u8> {
@@ -78,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
     let mut until = None;
     let mut persist = false;
     let mut trace = false;
+    let mut lockstep = None;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -131,6 +135,12 @@ fn parse_args() -> Result<Args, String> {
             }
             "--persist" => persist = true,
             "--trace" => trace = true,
+            "--lockstep" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--lockstep requires spike or self".to_string())?;
+                lockstep = Some(raw);
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
             path => {
@@ -155,6 +165,7 @@ fn parse_args() -> Result<Args, String> {
         until,
         persist,
         trace,
+        lockstep,
     })
 }
 
@@ -318,6 +329,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut lockstep = match Lockstep::from_option(args.lockstep.as_deref(), &hart) {
+        Ok(lockstep) => lockstep,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let is_tty = io::stdin().is_terminal() && args.input.is_empty();
     let _raw_guard = if is_tty {
         Some(RawTerminal::enter())
@@ -365,7 +384,14 @@ fn main() -> ExitCode {
             [0; NUM_REGS]
         };
 
-        hart.step();
+        if let Some(lockstep) = &mut lockstep {
+            if let Err(divergence) = lockstep.step(&mut hart) {
+                eprint!("\n{divergence}");
+                break ExitCode::FAILURE;
+            }
+        } else {
+            hart.step();
+        }
 
         if args.trace {
             print_trace_line(&hart, step, pc, raw, &before);

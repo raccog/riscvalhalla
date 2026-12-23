@@ -55,6 +55,10 @@ impl FloatRegisters {
     pub fn set(&mut self, index: usize, value: u64) {
         self.regs[index] = value;
     }
+
+    pub fn snapshot(&self) -> [u64; NUM_REGS] {
+        self.regs
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +69,14 @@ pub struct VectorRegisters {
 impl VectorRegisters {
     pub fn clear(&mut self) {
         self.regs.fill([0; VLEN_BYTES]);
+    }
+
+    pub fn bytes(&self) -> &[[u8; VLEN_BYTES]; NUM_REGS] {
+        &self.regs
+    }
+
+    pub(crate) fn set_bytes(&mut self, bytes: &[[u8; VLEN_BYTES]; NUM_REGS]) {
+        self.regs = *bytes;
     }
 
     // Groups extend into consecutive registers. Mask bit i is always bit i

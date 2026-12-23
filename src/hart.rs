@@ -1,4 +1,5 @@
 use crate::bus::{Access, Bus};
+use crate::commit::Store;
 use crate::csr::*;
 use crate::decode::*;
 use crate::elf::Elf;
@@ -71,6 +72,11 @@ pub struct Hart {
     /// bits in memory instead of raising Svade page faults (required by xv6-riscv).
     pub hw_ad_update: bool,
 
+    /// The last instruction fetched, 16 or 32 bits wide.
+    pub(crate) last_insn: u32,
+    /// Where stores are logged while a `Recorder` watches a step.
+    pub(crate) store_log: Option<Vec<Store>>,
+
     wait: Option<WaitState>,
 }
 
@@ -99,6 +105,8 @@ impl Hart {
             trapped: false,
             last_trap: None,
             hw_ad_update: false,
+            last_insn: 0,
+            store_log: None,
             wait: None,
         }
     }
@@ -132,6 +140,15 @@ impl Hart {
 
     pub fn is_waiting(&self) -> bool {
         self.wait.is_some()
+    }
+
+    /// Retires a stalled WFI or WRS now. A lockstep reference sees only that
+    /// the instruction retired, not how long it waited.
+    pub(crate) fn finish_wait(&mut self) {
+        if self.wait.take().is_some() {
+            self.pc = self.pc.wrapping_add(4);
+            self.csrs.tick_counters(true, false);
+        }
     }
 
     pub fn reset(&mut self, entry: u64) {
@@ -934,6 +951,7 @@ impl Hart {
             if self.bus.is_mmio(paddr) {
                 self.sync_bus_state();
             }
+            self.log_store(vaddr, len, value);
             return Ok(());
         }
 
@@ -982,8 +1000,17 @@ impl Hart {
         if self.bus.is_mmio(paddr) || self.bus.is_mmio(high_pa) {
             self.sync_bus_state();
         }
+        self.log_store(vaddr, low_len, value);
+        self.log_store(high_va, len - low_len, value >> (low_len * 8));
 
         Ok(())
+    }
+
+    #[inline]
+    fn log_store(&mut self, vaddr: u64, len: u64, data: u64) {
+        if let Some(log) = &mut self.store_log {
+            log.push(Store::new(vaddr, len, data));
+        }
     }
 
     pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
@@ -1088,7 +1115,14 @@ impl Hart {
         )?;
         self.bus
             .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
-            .map_err(|_| Trap::guest_exception(Exception::StoreAccess, vaddr, gva))
+            .map_err(|_| Trap::guest_exception(Exception::StoreAccess, vaddr, gva))?;
+        if self.store_log.is_some() {
+            let block = vaddr & !(CACHE_BLOCK_SIZE - 1);
+            for offset in (0..CACHE_BLOCK_SIZE).step_by(8) {
+                self.log_store(block + offset, 8, 0);
+            }
+        }
+        Ok(())
     }
 
     /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
@@ -1107,6 +1141,7 @@ impl Hart {
 
     pub fn execute(&mut self) -> Result<u64, Trap> {
         let instr = self.decode()?;
+        self.last_insn = instr.0;
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
         let virtual_instr: Result<u64, Trap> =

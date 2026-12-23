@@ -2,7 +2,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use riscvalhalla::commit::Recorder;
 use riscvalhalla::decode::Instr;
+use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
 use riscvalhalla::{Access, Elf, Hart};
@@ -10,14 +12,28 @@ use riscvalhalla::{Access, Elf, Hart};
 const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
+const USAGE: &str = "\
+Usage: simulate [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
+
+Options:
+  --trace                 Print each step
+  --commits               Print each step in the format of Spike's --log-commits
+  --lockstep <reference>  Repeat each step on a reference and stop at the first
+                          difference (spike needs a build with --features spike)
+  --max-steps <N>         Give up after N steps";
+
 struct Args {
     elf: PathBuf,
+    commits: bool,
+    lockstep: Option<String>,
     trace: bool,
     max_steps: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut trace = false;
+    let mut commits = false;
+    let mut lockstep = None;
     let mut max_steps = None;
     let mut elf = None;
 
@@ -25,6 +41,13 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--trace" => trace = true,
+            "--commits" => commits = true,
+            "--lockstep" => {
+                lockstep = Some(
+                    iter.next()
+                        .ok_or_else(|| "--lockstep requires spike or self".to_string())?,
+                );
+            }
             "--max-steps" => {
                 let raw = iter
                     .next()
@@ -35,7 +58,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "-h" | "--help" => {
-                return Err("Usage: simulate [--trace] [--max-steps N] <elf>".to_string());
+                return Err(USAGE.to_string());
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -49,9 +72,11 @@ fn parse_args() -> Result<Args, String> {
         }
     }
 
-    let elf = elf.ok_or_else(|| "Usage: simulate [--trace] [--max-steps N] <elf>".to_string())?;
+    let elf = elf.ok_or_else(|| USAGE.to_string())?;
     Ok(Args {
         elf,
+        commits,
+        lockstep,
         trace,
         max_steps,
     })
@@ -134,6 +159,15 @@ fn main() -> ExitCode {
         .max_steps
         .unwrap_or(if is_arch_test { DEFAULT_ARCH_MAX_STEPS } else { DEFAULT_MAX_STEPS });
 
+    let mut lockstep = match Lockstep::from_option(args.lockstep.as_deref(), &hart) {
+        Ok(lockstep) => lockstep,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut recorder = args.commits.then(|| Recorder::new(&hart));
+
     if args.trace {
         println!("  step  pc                instr     effect");
     }
@@ -151,7 +185,22 @@ fn main() -> ExitCode {
             [0; NUM_REGS]
         };
 
-        hart.step();
+        if let Some(lockstep) = &mut lockstep {
+            match lockstep.step(&mut hart) {
+                Ok(Some(commit)) if args.commits => println!("{commit}"),
+                Ok(_) => {}
+                Err(divergence) => {
+                    eprint!("{divergence}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if let Some(recorder) = &mut recorder {
+            if let Some(commit) = recorder.step(&mut hart) {
+                println!("{commit}");
+            }
+        } else {
+            hart.step();
+        }
 
         if args.trace {
             print_trace_line(&hart, step, pc, raw, &before);

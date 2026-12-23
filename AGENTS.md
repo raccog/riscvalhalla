@@ -23,6 +23,8 @@ make linux-kernel          # build target/linux/Image from linux/
 make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
 make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
+make lockstep <elf>        # run an ELF with each step checked against Spike
+make lockstep-tests        # both ISA suites with each step checked against Spike
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -73,6 +75,18 @@ own trace, and leaves both traces in `target/saildiff`. Two caveats: it
 compares PCs only; and a divergence is not by itself a
 bug, since sail runs from `sail.json`, a separate description of the hart that
 can legitimately disagree with the DUT yaml.
+
+To compare more than PCs, or to test H (which this Sail lacks), run the ELF in
+lockstep with Spike; see "Lockstep" below:
+
+```
+make lockstep riscv-tests/isa/rv64ui-p-add
+make lockstep-tests
+target/lockstep/release/linux --lockstep spike <the usual arguments>
+```
+
+`simulate --commits` prints each step in the format of Spike's
+`--log-commits`, and needs no Spike.
 
 Toolchain: the Makefile drives `riscv64-elf-*` (`RISCV_PREFIX`), while
 `config/riscvalhalla-rv64gc/test_config.yaml` hardcodes `riscv64-unknown-elf-gcc`
@@ -176,7 +190,10 @@ dependencies). RTL is intended but not yet present.
   at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC
   IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1, HTIF `TOHOST_PASS`) shared
   by `simulate`, `xv6`, `linux`, and the test harnesses.
-- `src/bin/simulate.rs` — standalone CLI runner (`simulate [--trace] [--max-steps N] <elf>`)
+- `src/commit.rs`, `src/lockstep.rs`, `src/spike.rs`, `src/spike_shim.cpp`,
+  `tests/lockstep.rs` — lockstep comparison; see "Lockstep" below.
+- `src/bin/simulate.rs` — standalone CLI runner
+  (`simulate [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
@@ -202,6 +219,50 @@ dependencies). RTL is intended but not yet present.
   `every_built_elf_has_a_test` test, which fails if the ELFs on disk are not the
   ones tests were generated for; `touch build.rs` fixes that.
 
+## Lockstep
+
+Every step of a hart is repeated by a reference, and the first difference stops
+the run with a report: what differed, the step, and the twelve before it.
+
+- `Commit` (`src/commit.rs`) describes one step: PC, instruction, mode, trap,
+  the x/f/v registers and CSRs written, and the stores. It also carries what the
+  reference cannot know: the interrupt lines and time the step sampled, what
+  devices answered, and what they wrote to RAM. An interrupt is a commit of its
+  own with no instruction. WFI makes one commit, when it retires.
+- `Recorder` steps a `Hart` and fills a `Commit`. The hooks for it in
+  `Hart` and `Bus` do nothing unless a recorder is stepping the hart.
+- `Checker` (`src/lockstep.rs`) compares commits with a `Reference`. It never
+  sees the hart under test, only its commits, and keeps its own copy of the
+  registers and CSRs from them. `Lockstep` joins a `Recorder` and a `Checker`.
+- There are two references. `SpikeReference` (`src/spike.rs`) checks this
+  simulator. `HartReference` is this simulator, for checking RTL;
+  `--lockstep self` runs the simulator against it, which tests only the
+  lockstep code.
+
+To check an RTL core, fill a `Commit` at each retirement and pass it to
+`Checker::check`. Writes that leave a value unchanged may be listed or not.
+Until the core reports CSR writes, call `Checker::ignore_csr_writes`; the cause
+and value of a trap are still compared. While the core lacks extensions or
+modes, use `SpikeReference::with_isa` with the ones it has: a `Hart` cannot be
+narrowed.
+
+Spike is behind the `spike` Cargo feature. It needs a C++ compiler and
+riscv-isa-sim installed under `SPIKE` (default `~/riscv/spike`): run its
+`configure --prefix=$HOME/riscv/spike`, then `make install`. Cargo's other
+builds do not need it. `tests/lockstep.rs` runs the same generated test list as
+the other two suites.
+
+When the hart gains an extension, add it to `ISA` in `src/spike.rs`, or Spike
+will trap on it. Where Spike and the hart may both be right, `tolerated` names
+the CSR bits that may differ and `may_differ` the instructions. Add an entry only
+for a difference the spec allows, and say why. One such difference is not
+covered: on a write of the reserved value 2 to `mstatus.MPP` the hart keeps the old
+value and Spike writes 0 (`Sm_mcsr_walk-00`, which is ignored for other reasons).
+
+Lockstep runs at about 4% of normal speed: under a minute for the ISA suites,
+but about three for a Linux boot. To check a boot, run it normally, and use lockstep
+to find where a failure starts.
+
 ## Keeping the arch-test config in step
 
 `riscv-arch-test` generates its tests against the DUT description in
@@ -217,6 +278,7 @@ in the same change:
 2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
 3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if
    `riscv-tests` has ELFs for the extension
+4. `ISA` in `src/spike.rs`, for lockstep
 
 `build.rs` automatically discovers every generated `.elf` under
 `riscv-arch-test/work/riscvalhalla-rv64gc/elfs/{rv64i,priv}/`, so

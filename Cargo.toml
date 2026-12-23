@@ -19,6 +19,15 @@ path = "src/bin/xv6.rs"
 name = "linux"
 path = "src/bin/linux.rs"
 
+[features]
+# Lockstep comparison against Spike. Needs Spike installed under SPIKE
+# (default ~/riscv/spike) and a C++ compiler.
+spike = []
+
+[[test]]
+name = "lockstep"
+required-features = ["spike"]
+
 [[bench]]
 name = "simulator"
 harness = false

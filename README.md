@@ -46,6 +46,17 @@ both suites:
     execute: claiming an extension the hart does not have fails every test in
     the preamble, and dropping one that it does have leaves it untested.
 
+### Checking against Spike
+
+    make lockstep riscv-tests/isa/rv64ui-p-add   # one ELF
+    make lockstep-tests                          # both ISA suites
+
+These repeat every step on [Spike](https://github.com/riscv-software-src/riscv-isa-sim)
+and stop at the first difference in PC, registers, CSRs, stores or traps. Spike
+has to be installed under `~/riscv/spike` (override with `SPIKE`):
+
+    ../configure --prefix=$HOME/riscv/spike && make install   # in riscv-isa-sim/build
+
 ## Measuring simulator speed
 
     make bench                 # run all benchmarks

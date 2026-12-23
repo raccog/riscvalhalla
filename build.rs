@@ -3,6 +3,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[allow(dead_code)]
 #[path = "tests/support/elf_discovery.rs"]
@@ -242,10 +243,61 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     fs::write(out_dir.join("arch_tests_gen.rs"), out).unwrap();
 }
 
+/// Compiles `spike_shim.cpp` and links it with libriscv, for the `spike`
+/// feature.
+fn build_spike_shim(manifest_dir: &Path, out_dir: &Path) {
+    println!("cargo::rerun-if-env-changed=SPIKE");
+    println!("cargo::rerun-if-env-changed=CXX");
+    let source = manifest_dir.join("src/spike_shim.cpp");
+    println!("cargo::rerun-if-changed={}", source.display());
+
+    let spike = env::var_os("SPIKE").map_or_else(
+        || PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("riscv/spike"),
+        PathBuf::from,
+    );
+    let header = spike.join("include/riscv/processor.h");
+    assert!(
+        header.exists(),
+        "{} not found: set SPIKE to where riscv-isa-sim is installed",
+        header.display()
+    );
+    println!("cargo::rerun-if-changed={}", header.display());
+
+    let run = |command: &mut Command| {
+        let status = command
+            .status()
+            .unwrap_or_else(|e| panic!("cannot run {command:?}: {e}"));
+        assert!(status.success(), "{command:?} failed");
+    };
+    let object = out_dir.join("spike_shim.o");
+    let library = out_dir.join("libspike_shim.a");
+    run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
+        .args(["-std=c++20", "-O2", "-fPIC", "-c", "-isystem"])
+        .arg(spike.join("include"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&object));
+    let _ = fs::remove_file(&library);
+    run(Command::new("ar").arg("crs").arg(&library).arg(&object));
+
+    let lib_dir = spike.join("lib");
+    println!("cargo::rustc-link-search=native={}", out_dir.display());
+    println!("cargo::rustc-link-search=native={}", lib_dir.display());
+    println!("cargo::rustc-link-lib=static=spike_shim");
+    println!("cargo::rustc-link-lib=dylib=riscv");
+    let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let cxx_runtime = if macos { "c++" } else { "stdc++" };
+    println!("cargo::rustc-link-lib=dylib={cxx_runtime}");
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     generate_riscv_tests(&manifest_dir, &out_dir);
     generate_arch_tests(&manifest_dir, &out_dir);
+    if env::var_os("CARGO_FEATURE_SPIKE").is_some() {
+        build_spike_shim(&manifest_dir, &out_dir);
+    }
 }

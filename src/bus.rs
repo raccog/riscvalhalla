@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use crate::clint::Clint;
+use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::{MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP};
 use crate::elf::{ET_EXEC, Elf, PT_LOAD};
 use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, PLIC_NUM_SOURCES, Plic};
@@ -216,6 +217,14 @@ pub struct BusIrqState {
     pub mtime: Option<u64>,
 }
 
+/// What a step exchanged with the devices, which a lockstep reference has to
+/// be told because it has no devices of its own.
+#[derive(Default)]
+pub(crate) struct DeviceLog {
+    pub io: Vec<DeviceAccess>,
+    pub dma: Vec<DmaWrite>,
+}
+
 #[derive(Default)]
 pub struct Bus {
     /// Dedicated fast-path contiguous DRAM window (populated by
@@ -234,6 +243,9 @@ pub struct Bus {
     virtio: Option<MappedSlot<VirtioBlk>>,
     devices: BTreeMap<u64, MappedDevice>,
     extra_irq_devices: Vec<(u64, u32)>,
+    /// Filled only while a `Recorder` watches a step. RAM accesses never look
+    /// at it.
+    pub(crate) device_log: Option<Box<DeviceLog>>,
 }
 
 impl Bus {
@@ -379,6 +391,35 @@ impl Bus {
             ranges.sort_by_key(|&(b, _)| b);
         }
         ranges
+    }
+
+    /// The windows of everything on the bus that is not RAM.
+    pub fn device_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .devices
+            .values()
+            .filter(|m| !m.is_ram)
+            .map(|m| (m.base, m.size))
+            .collect();
+        ranges.extend(self.clint.as_ref().map(|s| (s.base, s.size)));
+        ranges.extend(self.plic.as_ref().map(|s| (s.base, s.size)));
+        ranges.extend(self.uart.as_ref().map(|s| (s.base, s.size)));
+        ranges.extend(self.virtio.as_ref().map(|s| (s.base, s.size)));
+        ranges.sort_unstable();
+        ranges
+    }
+
+    /// Sets the interrupt lines and `mtime` for the next step, for a hart whose
+    /// devices are modelled elsewhere.
+    pub(crate) fn drive_irqs(&mut self, state: BusIrqState) {
+        self.cached_irq_state = state;
+        self.irq_dirty = false;
+    }
+
+    fn log_device_access(&mut self, paddr: u64, len: u64, data: u64, store: bool) {
+        if let Some(log) = &mut self.device_log {
+            log.io.push(DeviceAccess::new(paddr, len, data, store));
+        }
     }
 
     #[inline]
@@ -651,7 +692,11 @@ impl Bus {
                 .read_fast(addr - base, len)
                 .map_err(|_| access_fault(access, addr));
         }
-        self.read_slow(addr, len, access)
+        let value = self.read_slow(addr, len, access)?;
+        if self.device_log.is_some() && self.is_mmio(addr) {
+            self.log_device_access(addr, len, value, false);
+        }
+        Ok(value)
     }
 
     fn read_slow(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
@@ -722,7 +767,11 @@ impl Bus {
                 .write_fast(addr - base, len, value)
                 .map_err(|_| access_fault(access, addr));
         }
-        self.write_slow(addr, len, value, access)
+        self.write_slow(addr, len, value, access)?;
+        if self.device_log.is_some() && self.is_mmio(addr) {
+            self.log_device_access(addr, len, value, true);
+        }
+        Ok(())
     }
 
     fn write_slow(&mut self, addr: u64, len: u64, value: u64, access: Access) -> Result<(), Trap> {
@@ -835,6 +884,12 @@ impl Bus {
     pub fn dma_write_bytes(&mut self, paddr: u64, buf: &[u8]) -> Result<(), BusError> {
         if buf.is_empty() {
             return Ok(());
+        }
+        if let Some(log) = &mut self.device_log {
+            log.dma.push(DmaWrite {
+                paddr,
+                data: buf.to_vec(),
+            });
         }
         let len = buf.len() as u64;
         if let Some((base, ref mut ram)) = self.dram
