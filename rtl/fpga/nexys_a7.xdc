@@ -11,6 +11,15 @@ set_property -dict {PACKAGE_PIN R18 IOSTANDARD LVCMOS33} [get_ports {led[4]}]
 set_property -dict {PACKAGE_PIN V17 IOSTANDARD LVCMOS33} [get_ports {led[5]}]
 set_property -dict {PACKAGE_PIN U17 IOSTANDARD LVCMOS33} [get_ports {led[6]}]
 
+# The microSD slot. The pull-ups keep the lines of an absent card high.
+set_property -dict {PACKAGE_PIN E2 IOSTANDARD LVCMOS33} [get_ports sd_reset]
+set_property -dict {PACKAGE_PIN B1 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports sd_sck]
+set_property -dict {PACKAGE_PIN C1 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports sd_cmd]
+set_property -dict {PACKAGE_PIN C2 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports {sd_dat[0]}]
+set_property -dict {PACKAGE_PIN E1 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports {sd_dat[1]}]
+set_property -dict {PACKAGE_PIN F1 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports {sd_dat[2]}]
+set_property -dict {PACKAGE_PIN D2 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports sd_dat3]
+
 # The DDR2 uses some of bank 34's VREF pins for signals, so the reference is internal.
 set_property INTERNAL_VREF 0.900 [get_iobanks 34]
 set_property -dict {PACKAGE_PIN M4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[0]}]
@@ -71,6 +80,12 @@ create_clock -name clk100 -period 10.0 [get_ports clk100]
 set_false_path -from [get_ports {cpu_resetn uart_txd_in}]
 set_false_path -to [get_ports {uart_rxd_out led[*]}]
 set_false_path -to [get_pins {reset_sync_q_reg[*]/PRE}]
+
+# The card's clock is made by a register beside those of its data, all of them in the
+# pins, so what matters is the same from build to build: at 24 MHz a bit has 41.7 ns to
+# go out as a clock and come back as data, of which a card may take 14.
+set_false_path -to [get_ports {sd_reset sd_sck sd_cmd sd_dat3}]
+set_false_path -from [get_ports {sd_dat[*]}]
 
 # Those two are taken as unrelated: what crosses goes through synchronizers or waits
 # for them (afifo.sv). But Gray code only works if its bits arrive within a cycle.

@@ -3,7 +3,7 @@
 // defined, and dtc.
 //
 // It differs from the tree that src/fdt.rs makes for the simulator in its clocks, its
-// size of memory, and in having no device that turns the board off or resets it.
+// size of memory, and in having an SD card.
 
 /dts-v1/;
 
@@ -87,6 +87,26 @@
 		compatible = "simple-bus";
 		ranges;
 
+		power: test@100000 {
+			compatible = "sifive,test1", "sifive,test0", "syscon";
+			reg = <0x0 0x00100000 0x0 0x1000>;
+		};
+
+		// The board has no switch for its power, so this holds it in reset.
+		poweroff {
+			compatible = "syscon-poweroff";
+			regmap = <&power>;
+			offset = <0>;
+			value = <0x5555>;
+		};
+
+		reboot {
+			compatible = "syscon-reboot";
+			regmap = <&power>;
+			offset = <0>;
+			value = <0x7777>;
+		};
+
 		clint@2000000 {
 			compatible = "sifive,clint0", "riscv,clint0";
 			reg = <0x0 0x02000000 0x0 0x10000>;
@@ -118,6 +138,31 @@
 			interrupts = <10>;
 			clock-frequency = <48000000>;
 			current-speed = <3000000>;
+		};
+
+		sysclk: clock {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <48000000>;
+		};
+
+		spi@10050000 {
+			compatible = "sifive,fu540-c000-spi", "sifive,spi0";
+			reg = <0x0 0x10050000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <6>;
+			clocks = <&sysclk>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			// The microSD slot. Linux looks for a card once a second.
+			mmc@0 {
+				compatible = "mmc-spi-slot";
+				reg = <0>;
+				spi-max-frequency = <24000000>;
+				voltage-ranges = <3300 3300>;
+				disable-wp;
+			};
 		};
 	};
 };

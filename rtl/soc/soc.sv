@@ -15,6 +15,16 @@ module soc
     input  logic uart_rxd,
     output logic retire,   // a core has finished an instruction
 
+    // The SD card's pins, in SPI mode; see spi.sv.
+    output logic spi_sck,
+    output logic spi_mosi,
+    output logic spi_cs_n,
+    input  logic spi_miso,
+
+    // A program has asked for a reset, or for the power to go off. High until reset.
+    output logic restart,
+    output logic power_off,
+
     // LiteDRAM's native port, 64 bits wide; see dram_bridge.sv. Reset has to be on in
     // both clocks at once.
     input  logic                 dram_clk,
@@ -206,7 +216,13 @@ module soc
       .irq_sei,
       .mtime,
       .uart_txd,
-      .uart_rxd
+      .uart_rxd,
+      .spi_sck,
+      .spi_mosi,
+      .spi_cs_n,
+      .spi_miso,
+      .restart,
+      .power_off
   );
 
   // The bridge gets RAM addresses only, and both buses only doublewords'.

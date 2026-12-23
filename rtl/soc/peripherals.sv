@@ -2,9 +2,11 @@
 // addresses in src/platform.rs:
 //
 //   0x0000_1000  boot ROM, 4 KiB; the only thing here to fetch from
+//   0x0010_0000  power control, 4 KiB: a word that takes SiFive's test finisher's codes
 //   0x0200_0000  CLINT, 64 KiB
 //   0x0c00_0000  PLIC, 4 MiB; the UART is source 10
 //   0x1000_0000  UART, 4 KiB
+//   0x1005_0000  SPI, 4 KiB, for the SD card; it is source 6. Not in the simulator
 //
 // An access anywhere else, or of a kind that the device does not take, is answered
 // with an error. A write with no bytes enabled is one too if the write could not be.
@@ -38,9 +40,18 @@ module peripherals #(
     output logic [63:0]      mtime,
 
     output logic uart_txd,
-    input  logic uart_rxd
+    input  logic uart_rxd,
+
+    output logic spi_sck,
+    output logic spi_mosi,
+    output logic spi_cs_n,
+    input  logic spi_miso,
+
+    // A program has asked for these. They stay high until reset.
+    output logic restart,
+    output logic power_off
 );
-  localparam int UART_IRQ = 10;
+  localparam int UART_IRQ = 10, SPI_IRQ = 6;
 
   // -------------------------------------------------------------- request
 
@@ -59,26 +70,32 @@ module peripherals #(
     answer_q <= valid_q && !rst;
   end
 
-  logic at_rom, at_clint, at_plic, at_uart;
-  logic rom_q, clint_q, plic_q, uart_q;
+  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi;
+  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q;
 
   assign at_rom   = addr_q[63:12] == 52'h1;
+  assign at_power = !fetch_q && addr_q[63:12] == 52'h100;
   assign at_clint = !fetch_q && addr_q[63:16] == 48'h200;
   assign at_plic  = !fetch_q && addr_q[63:22] == 42'(32'h0c00_0000 >> 22);
   assign at_uart  = !fetch_q && addr_q[63:12] == 52'h1_0000;
+  assign at_spi   = !fetch_q && addr_q[63:12] == 52'h1_0050;
 
-  always_ff @(posedge clk) {rom_q, clint_q, plic_q, uart_q} <= {at_rom && !we_q, at_clint, at_plic, at_uart};
+  always_ff @(posedge clk)
+    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q} <=
+        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi};
 
   // --------------------------------------------------------------- answer
 
-  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata;
-  logic        plic_err, uart_err;
+  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata, spi_rdata;
+  logic        plic_err, uart_err, spi_err;
 
   always_ff @(posedge clk) begin
     resp_valid <= answer_q && !rst;
     resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
-        | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata);
-    resp_err <= !(rom_q || clint_q || (plic_q && !plic_err) || (uart_q && !uart_err));
+        | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata)
+        | ({64{spi_q}} & spi_rdata);
+    resp_err <= !(rom_q || power_q || clint_q || (plic_q && !plic_err)
+        || (uart_q && !uart_err) || (spi_q && !spi_err));
   end
 
   // ------------------------------------------------------------- boot ROM
@@ -90,6 +107,15 @@ module peripherals #(
   always_ff @(posedge clk) rom_rdata <= rom[addr_q[11:3]];
 
   // ------------------------------------------------------------- devices
+
+  // As src/syscon.rs has it, but that a failure's code goes nowhere. It reads zero.
+  always_ff @(posedge clk) begin
+    if (valid_q && at_power && we_q && addr_q[11:3] == '0 && be_q[1:0] == 2'b11) begin
+      if (wdata_q[15:0] inside {16'h5555, 16'h3333}) power_off <= 1'b1;
+      if (wdata_q[15:0] == 16'h7777) restart <= 1'b1;
+    end
+    if (rst) {power_off, restart} <= '0;
+  end
 
   localparam int TICK_BITS = $clog2(CLOCKS_PER_TICK + 1);
   logic [TICK_BITS-1:0] tick_q;
@@ -115,12 +141,13 @@ module peripherals #(
       .irq_mti
   );
 
-  logic        uart_irq;
+  logic        uart_irq, spi_irq;
   logic [15:1] lines;
 
   always_comb begin
     lines           = '0;
     lines[UART_IRQ] = uart_irq;
+    lines[SPI_IRQ]  = spi_irq;
   end
 
   plic #(
@@ -177,5 +204,22 @@ module peripherals #(
       .rxd(uart_rxd),
       .rx_valid,
       .rx_data
+  );
+
+  spi spi (
+      .clk,
+      .rst,
+      .req(valid_q && at_spi),
+      .we(we_q),
+      .addr(addr_q[11:3]),
+      .be(be_q),
+      .wdata(wdata_q),
+      .rdata(spi_rdata),
+      .err(spi_err),
+      .irq(spi_irq),
+      .sck(spi_sck),
+      .mosi(spi_mosi),
+      .cs_n(spi_cs_n),
+      .miso(spi_miso)
   );
 endmodule

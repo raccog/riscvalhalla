@@ -3,7 +3,10 @@
 // does. The clocks are the board's: 48 MHz, and 75 MHz for the DRAM controller, which
 // litedram_model.h stands in for.
 //
-//   soc_sim [--vcd FILE]
+//   soc_sim [--vcd FILE] [--sd FILE]
+//
+// --sd puts a card in the slot, which reads and writes the file (sd_card.h). A program
+// can reset the design, as on the board. If one turns it off, it stays in reset.
 //
 // The line runs at the boot ROM's rate, a bit per 16 clocks, and the design has to
 // find that for itself: this end does not look at the UART's divisor. It runs a
@@ -19,6 +22,7 @@
 
 #include "Vsoc.h"
 #include "litedram_model.h"
+#include "sd_card.h"
 #include "verilated.h"
 #include "verilated_vcd_c.h"
 
@@ -100,12 +104,14 @@ class Receiver {
 
 int main(int argc, char **argv) {
   VerilatedContext context;
-  const char *vcd_path = nullptr;
+  const char *vcd_path = nullptr, *sd_path = nullptr;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--vcd") && i + 1 < argc) {
       vcd_path = argv[++i];
+    } else if (!strcmp(argv[i], "--sd") && i + 1 < argc) {
+      sd_path = argv[++i];
     } else {
-      fprintf(stderr, "usage: soc_sim [--vcd FILE]\n");
+      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE]\n");
       return 2;
     }
   }
@@ -121,7 +127,10 @@ int main(int argc, char **argv) {
   Sender sender;
   Receiver receiver;
   LiteDram dram;
-  soc.uart_rxd = 1;
+  std::unique_ptr<SdCard> card;
+  if (sd_path) card = std::make_unique<SdCard>(sd_path);
+  uint64_t reset_until = 8;
+  soc.uart_rxd = soc.spi_miso = 1;
   soc.rst = soc.dram_rst = 1;
   soc.clk = soc.dram_clk = 0;
   uint64_t cycle = 0, next_edge = kHalfClock, next_dram_edge = kHalfDramClock;
@@ -141,7 +150,16 @@ int main(int argc, char **argv) {
     soc.eval();
     if (rising) {
       cycle++;
-      soc.rst = soc.dram_rst = cycle < 8;
+      if (soc.power_off) reset_until = UINT64_MAX;
+      if (soc.restart && cycle >= reset_until) reset_until = cycle + 1000;
+      bool reset = cycle < reset_until;
+      // Without power the card is not there.
+      if (card && !reset) soc.spi_miso = card->step(soc.spi_sck, soc.spi_mosi, soc.spi_cs_n);
+      if (reset && !soc.rst) {
+        if (card) card->power_on();
+        dram.reset();
+      }
+      soc.rst = soc.dram_rst = reset;
       soc.uart_rxd = sender.step(cycle);
       if (!soc.rst) receiver.step(cycle, soc.uart_txd);
     }

@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rv64imac)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-linux board-bench soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike soc-sim soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench soc-bench
 
 all:
 	cargo build
@@ -226,10 +226,11 @@ soc_tests     = $(filter-out %.dump %/rv64mi-p-breakpoint %/rv64mi-p-pmpaddr,$(w
 SOC_TESTS     = $(call soc_tests,rv64ui-p rv64um-p rv64ua-p rv64uc-p rv64mi-p rv64si-p)
 SOC_VM_TESTS  = $(call soc_tests,rv64ui-v rv64um-v rv64ua-v rv64uc-v)
 
-$(SOC_DIR)/bootrom.hex: rtl/fpga/bootrom.S rtl/fpga/romhex.py
+$(SOC_DIR)/bootrom.hex: rtl/fpga/bootrom.S rtl/fpga/sdboot.c rtl/fpga/romhex.py
 	@mkdir -p $(@D)
-	$(RISCV_PREFIX)gcc -march=rv64i_zicsr_zifencei -mabi=lp64 -nostdlib -nostartfiles \
-		-Wl,-Ttext=0x1000 -o $(@D)/bootrom.elf $<
+	$(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os -Wall \
+		-ffreestanding -fno-builtin -nostdlib -nostartfiles -Wl,--no-relax -Wl,-Ttext=0x1000 \
+		-o $(@D)/bootrom.elf rtl/fpga/bootrom.S rtl/fpga/sdboot.c
 	$(RISCV_PREFIX)objcopy -O binary $(@D)/bootrom.elf $(@D)/bootrom.bin
 	python3 rtl/fpga/romhex.py $(@D)/bootrom.bin > $@
 
@@ -249,7 +250,27 @@ $(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/boo
 
 soc-sim: $(SOC_SIM)
 
-soc-tests: $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
+# The program that checks the SD card has to have one.
+$(SOC_DIR)/blank-card.img:
+	@mkdir -p $(@D)
+	python3 -c 'open("$@", "wb").truncate(64 << 20)'
+
+# One to boot from, and one like it with a byte wrong.
+$(SOC_DIR)/hello-card.img: $(SOC_DIR)/hello.elf tools/sdimage.py
+	$(RISCV_PREFIX)objcopy -O binary $< $(@D)/hello.bin
+	tools/sdimage.py --mib 64 $@ $(@D)/hello.bin@0x80000000
+
+$(SOC_DIR)/bad-card.img: $(SOC_DIR)/hello-card.img
+	python3 -c 'data = bytearray(open("$<", "rb").read()); data[2049 * 512 + 40] ^= 1; open("$@", "wb").write(data)'
+
+# The last has a program over the serial line take the ROM from a card that boots.
+soc-sd-tests: $(SOC_SIM) $(SOC_DIR)/sdcard.elf $(addprefix $(SOC_DIR)/,blank-card.img hello-card.img bad-card.img)
+	tools/board.py --timeout 300 --sim "$(SOC_SIM) --sd $(SOC_DIR)/blank-card.img" test $(SOC_DIR)/sdcard.elf
+	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/hello-card.img" --until 'primes below' console
+	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/bad-card.img" --until 'image is damaged' console
+	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/hello-card.img" test $(SOC_DIR)/sdcard.elf
+
+soc-tests: soc-sd-tests $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
 
 # Two cores: a program for both, with the devices' second set of registers, then the
@@ -323,9 +344,7 @@ $(BOARD_DIR)/shim.bin: $(BOARD_SRC)/shim.S
 
 # The kernel unpacks archives that follow one another.
 $(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz
-	@mkdir -p $(@D)/root/bin
-	$$(scripts/musl-soft-float.sh $(BOARD_IMAGES)/build/musl) -static -s -O2 -Wall -o $(@D)/root/bin/cpi $<
-	(cd $(@D)/root && echo bin/cpi | cpio -o --format=newc --quiet | gzip -9) > $(@D)/cpi.cpio.gz
+	@ISA=rv64imac scripts/build-linux.sh board-cpi
 	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz > $@
 
 $(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
@@ -333,13 +352,32 @@ $(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initr
 		-DINITRD_END="($(BOARD_INITRD) + $$(wc -c < $(BOARD_DIR)/initramfs.cpio.gz))" $< \
 		| $(DTC) -q -I dts -O dtb -o $@ -
 
-board-linux:
+# What goes where: first what is started, and last what that gets in a1.
+BOARD_FILES = $(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x80000000 \
+	$(BOARD_IMAGES)/Image$(if $(LINUX_SMP),-smp)@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
+	$(BOARD_DIR)/nexys-a7-$(HARTS).dtb@$(BOARD_DTB)
+
+board-images:
 	@$(MAKE) linux-images ISA=rv64imac SMP=$(LINUX_SMP)
 	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7-$(HARTS).dtb
-	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) boot \
-		$(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x80000000 \
-		$(BOARD_IMAGES)/Image$(if $(LINUX_SMP),-smp)@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
-		$(BOARD_DIR)/nexys-a7-$(HARTS).dtb@$(BOARD_DTB)
+
+board-linux: board-images
+	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) boot $(BOARD_FILES)
+
+# The same for an SD card, from which the board boots by itself. Write the image to the
+# whole card. `make board-console` is the terminal for it.
+SD_IMAGE := $(BOARD_DIR)/sdcard-$(HARTS).img
+sd-image: board-images
+	tools/sdimage.py $(SD_IMAGE) $(BOARD_FILES)
+
+board-console:
+	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) console
+
+# Boots Linux from such a card in the simulation of the whole design.
+SD_CARD := $(BOARD_DIR)/sdcard-$(HARTS)-sim.img
+soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
+	tools/sdimage.py --mib 1100 $(SD_CARD) $(BOARD_FILES)
+	tools/board.py --sim "$< --sd $(SD_CARD)" --timeout 1800 $(BOARD_ARGS) console
 
 FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
 fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf

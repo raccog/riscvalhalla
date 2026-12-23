@@ -4,13 +4,15 @@ runs them, on the Nexys A7 or in the simulation of the whole design.
 
     tools/board.py --port /dev/ttyUSB1 run target/soc/hello.elf
     tools/board.py --sim target/soc/sim/Vsoc test target/soc/devices.elf rv64ui-p-add
+    tools/board.py --port /dev/ttyUSB1 console
     tools/board.py --port /dev/ttyUSB1 boot fw_jump.bin@0x80000000 Image@0x80200000 ...
 
 `run` connects the terminal to a program until it finishes; Ctrl-] leaves it. `test`
 runs programs one after another, and passes those that finish with status 0 or are
 riscv-tests that write 1 to tohost. `boot` loads files at the addresses given, starts
 the first with the address of the last, a device tree, in a1, and stays on as a
-terminal; `make board-linux` uses it. The port needs pyserial.
+terminal; `make board-linux` uses it. `console` is only the terminal, for a board that
+boots from its SD card. The port needs pyserial.
 """
 import argparse
 import concurrent.futures
@@ -99,9 +101,19 @@ class Board:
                 pass
             self.line.write(b"\n")
             if self.receive(0.5).endswith(b"?"):
-                return
-        raise Error("no answer from the boot ROM: is the board programmed, and is no "
-                    "program running? CPU_RESET stops one")
+                break
+        else:
+            raise Error("no answer from the boot ROM: is the board programmed, and is no "
+                        "program running? CPU_RESET stops one")
+        # A ROM that was busy, with an SD card say, may yet answer earlier tries. What
+        # answers this comes last.
+        self.line.write(b"R" + struct.pack("<QI", RAM, 0))
+        answer = b""
+        while not answer.endswith(b"K" + bytes(4)):
+            part = self.receive(self.timeout)
+            if not part:
+                raise Error(f"no answer from the boot ROM but {answer!r}")
+            answer += part
 
     def load(self, addr, data):
         for at in range(0, len(data), BLOCK):
@@ -259,23 +271,27 @@ def run(board, path):
 def boot(board, args):
     """Returns once what --until names has come, or the user leaves."""
     parts = []
-    for part in args.file:
+    for part in args.file if args.action == "boot" else []:
         path, _, addr = part.rpartition("@")
         with open(path, "rb") as file:
             parts.append((path, int(addr, 0), file.read()))
-    board.connect()
-    began = time.monotonic()
-    for path, addr, data in parts:
-        print(f"loading {path}: {len(data)} bytes at {addr:#x}", flush=True)
-        board.load(addr, data)
-    print(f"--- loaded in {time.monotonic() - began:.1f} s; Ctrl-] leaves ---", flush=True)
+    if parts:
+        board.connect()
+        began = time.monotonic()
+        for path, addr, data in parts:
+            print(f"loading {path}: {len(data)} bytes at {addr:#x}", flush=True)
+            board.load(addr, data)
+        print(f"--- loaded in {time.monotonic() - began:.1f} s; Ctrl-] leaves ---", flush=True)
+    else:
+        print("--- Ctrl-] leaves ---", flush=True)
     stdin = sys.stdin.fileno()
     saved = termios.tcgetattr(stdin) if os.isatty(stdin) else None
     script = [line.encode() for line in args.input]
     until = args.until and args.until.encode()
     seen = b""  # since the last line of the script was sent
     line_start = True
-    board.start(parts[0][1], parts[-1][1])
+    if parts:
+        board.start(parts[0][1], parts[-1][1])
     began = time.monotonic()
     if saved:
         tty.setraw(stdin)
@@ -354,15 +370,17 @@ def main():
     where.add_argument("--port", help="the board's serial port: the second of its two")
     where.add_argument("--sim", help="the Verilated design; its options may follow, quoted")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait (%(default)s)")
-    parser.add_argument("action", choices=["run", "test", "boot"])
-    parser.add_argument("file", nargs="+", help="programs, or for boot FILE@ADDRESS")
+    parser.add_argument("action", choices=["run", "test", "boot", "console"])
+    parser.add_argument("file", nargs="*", help="programs, or for boot FILE@ADDRESS")
     parser.add_argument("--input", action="append", default=[], metavar="LINE",
-                        help="for boot: type this at the next shell prompt (repeatable)")
+                        help="for boot and console: type this at the next shell prompt (repeatable)")
     parser.add_argument("--until", metavar="TEXT",
-                        help="for boot: finish when this comes, after all the input")
+                        help="for boot and console: finish when this comes, after all the input")
     parser.add_argument("--times", action="store_true",
-                        help="for boot: start each line with the seconds since the start")
+                        help="for boot and console: start each line with the seconds since the start")
     args = parser.parse_args()
+    if bool(args.file) == (args.action == "console"):
+        parser.error("console takes no files" if args.file else f"{args.action} needs a file")
 
     def attempt(path, action, board=None):
         own = board is None
@@ -382,7 +400,7 @@ def main():
         line = SerialLine(args.port) if args.port else SimLine(args.sim.split())
         try:
             board = Board(line, args.timeout)
-            if args.action == "boot":
+            if args.action != "run":
                 boot(board, args)
             elif not run(board, args.file[0]):
                 sys.exit(1)

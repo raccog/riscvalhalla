@@ -1,6 +1,10 @@
 # The boot ROM (rtl/soc/peripherals.sv has it at 0x1000, where the core starts). It
 # loads programs into RAM over the UART and runs them; tools/board.py is the other end.
 #
+# After a reset it first looks for an SD card with a boot image, which it loads and
+# starts instead: sdboot.c. A byte from the host stops that, and is then the first of a
+# command.
+#
 # The line runs at 3 Mbaud, which is divisor 1 of a 48 MHz clock. Numbers are
 # little-endian. The host sends commands:
 #
@@ -11,11 +15,15 @@
 # and gets '?' for any other byte. A program is called in M mode. It finishes by
 # returning, or by jumping to 0x1008 in M mode, with a status in a0. Then the ROM
 # sends 0x04 and a0:8. A trap that nothing else handles sends 0x15, mcause:8,
-# mepc:8 and mtval:8. After either, the ROM takes commands again. It uses no RAM.
+# mepc:8 and mtval:8. After either, the ROM takes commands again. It uses no RAM,
+# but for sdboot.c, which has its code and stack at the end.
 #
 # Hart 0 does all that. Any others wait here for a program, and again once it returns
 # on them. They get its address and a1 through their mtimecmp registers.
 
+    .equ ROM, 0x1000
+    .equ ROM_SIZE, 0x1000
+    .equ ROM_COPY, 0x87fff000
     .equ CLINT, 0x02000000
     .equ MTIMECMP, 0x4000
     .equ UART, 0x10000000
@@ -51,10 +59,30 @@ reset:
     jal   s11, setup
     la    s1, banner
 1:  lbu   a0, 0(s1)
-    beqz  a0, command
+    beqz  a0, 2f
     jal   putc
     addi  s1, s1, 1
     j     1b
+
+    # The ROM is not cached, so loading from the card would take more than twice as long from
+    # here. The code can run anywhere, and so a copy of it does, at the end of the DRAM.
+2:  li    t0, ROM
+    li    t1, ROM_COPY
+    li    t2, ROM_COPY + ROM_SIZE
+3:  ld    t3, 0(t0)
+    sd    t3, 0(t1)
+    addi  t0, t0, 8
+    addi  t1, t1, 8
+    bne   t1, t2, 3b
+    fence.i
+    li    sp, ROM_COPY
+    la    t0, sd_boot
+    li    t1, ROM_COPY - ROM
+    add   t0, t0, t1
+    jalr  t0                    # a0 = what to start, or 0, and a1 for it
+    beqz  a0, command
+    mv    s1, a0
+    j     start
 
     .balign 4
 trap:
@@ -116,6 +144,7 @@ jump:
     li    a1, 8
     jal   getn
     mv    a1, a0
+start:                          # s1, with a1, on every hart
     li    t1, CLINT + 4
     li    t2, CLINT + MTIMECMP + 8
     li    t3, 1

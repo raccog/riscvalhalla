@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <random>
 
@@ -18,6 +19,13 @@ class LiteDram {
 
   LiteDram() : memory_(static_cast<uint64_t *>(calloc(kWords, 8))) {}
   ~LiteDram() { free(memory_); }
+
+  // The controller sets the DDR2 up again after a reset, which spoils what it held.
+  void reset() {
+    queue_.clear();
+    ready_ = write_now_ = read_now_ = false;
+    memset(memory_, 0xa5, kWords * 8);
+  }
 
   // Call before a rising edge, with the design's outputs as they are then; what it
   // drives is to change after the edge.

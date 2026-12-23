@@ -258,6 +258,12 @@ static void test_faults(void) {
   CHECK(FAULT("sd", 0x02010000), 7);
   CHECK(FAULT("ld", 0x0c400000), 5);
   CHECK(FAULT("lb", 0x10001000), 5);
+  CHECK(FAULT("lw", 0x10050000), 0);
+  CHECK(FAULT("lb", 0x1005004c), 5);
+  CHECK(FAULT("sd", 0x10050000), 7);
+  CHECK(FAULT("lw", 0x10051000), 5);
+  CHECK(FAULT("lw", 0x00100000), 0);
+  CHECK(FAULT("lw", 0x00101000), 5);
   CHECK(FAULT("ld", 0x7ffffff8), 5);
   CHECK(FAULT("lw", 0x10c000000), 5);
   CHECK(FAULT("lw", 0x102000000), 5);

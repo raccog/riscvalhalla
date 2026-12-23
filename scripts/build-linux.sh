@@ -6,7 +6,10 @@ set -euo pipefail
 # (`opensbi/`, `linux/`, `busybox/`).
 #
 # Usage:
-#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|all]
+#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|all]
+#
+# `board-cpi` is for the Makefile: the program config/linux/board/cpi.c, in an archive
+# to put after `initramfs.cpio.gz`. It needs ISA=rv64imac.
 #
 # `kvm-initramfs` is not part of `all`: it appends the VMM in `config/linux/kvm/`
 # and a copy of the kernel and initramfs, for the guest, to `initramfs.cpio.gz`.
@@ -335,18 +338,47 @@ build_kvm_initramfs() {
     echo "Built ${out}"
 }
 
+build_board_cpi_cmd() {
+    cat <<'EOF'
+set -euo pipefail
+BOARD="$(pwd)/${OUT}/board"
+MUSL_CC="$(scripts/musl-soft-float.sh "${OUT}/build/musl")"
+mkdir -p "${BOARD}/root/bin"
+${MUSL_CC} -static -s -O2 -Wall -o "${BOARD}/root/bin/cpi" config/linux/board/cpi.c
+(cd "${BOARD}/root" && echo bin/cpi | cpio -o --format=newc --quiet | gzip -9) >"${BOARD}/cpi.cpio.gz"
+EOF
+}
+
+build_board_cpi() {
+    if [[ "${ISA}" != rv64imac ]]; then
+        echo "ERROR: the board needs ISA=rv64imac" >&2
+        exit 1
+    fi
+    if use_docker_for_linux; then
+        run_in_docker "$(build_board_cpi_cmd)"
+    else
+        (
+            cd "${ROOT}"
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
+            bash -euo pipefail -c "$(build_board_cpi_cmd)"
+        )
+    fi
+    echo "Built ${OUT_DIR}/board/cpi.cpio.gz"
+}
+
 case "${TARGET}" in
     opensbi)   build_opensbi ;;
     kernel)    build_kernel ;;
     initramfs) build_initramfs ;;
     kvm-initramfs) build_kvm_initramfs ;;
+    board-cpi) build_board_cpi ;;
     all)
         build_opensbi
         build_kernel
         build_initramfs
         ;;
     *)
-        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|all]" >&2
+        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|all]" >&2
         exit 1
         ;;
 esac

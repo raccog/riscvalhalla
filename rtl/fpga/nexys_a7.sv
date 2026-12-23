@@ -22,6 +22,13 @@ module nexys_a7 #(
     output logic       uart_rxd_out,
     output logic [6:0] led,
 
+    // The microSD slot, in SPI mode. The names are Digilent's.
+    output logic       sd_reset,   // takes the card's power away
+    output logic       sd_sck,
+    output logic       sd_cmd,     // data to the card
+    input  logic [2:0] sd_dat,     // 0 is data from it; 1 and 2 only have to be pulled up
+    output logic       sd_dat3,    // its chip select
+
     output logic [12:0] ddram_a,
     output logic [2:0]  ddram_ba,
     output logic        ddram_ras_n,
@@ -73,10 +80,11 @@ module nexys_a7 #(
   logic [26:3] dram_cmd_addr;
   logic        dram_wdata_valid, dram_wdata_ready, dram_rdata_valid;
   logic [63:0] dram_wdata, dram_rdata;
+  logic        restarting_q = 1'b0;  // see below
 
   litedram_core litedram (
       .clk(clk100),
-      .rst(!cpu_resetn),
+      .rst(!cpu_resetn || restarting_q),
       .ddram_a,
       .ddram_ba,
       .ddram_ras_n,
@@ -123,11 +131,25 @@ module nexys_a7 #(
 
   // Reset begins at once and ends in step with the clock, a while after the button
   // stops bouncing, when the DDR2 is ready.
-  logic reset_async, rst_q;
+  //
+  // A program's request for a reset does what the button does, the DDR2 included, for
+  // 1.4 ms. What counts that must not be reset itself. A program can also turn the
+  // board off, as far as that goes: it is held in reset until the button is pressed.
+  logic reset_async, rst_q, restart, power_off;
+  logic off_q = 1'b0;
+  logic [15:0] restart_count_q = '0;
   (* ASYNC_REG = "TRUE" *)logic [1:0] reset_sync_q;
+
+  always_ff @(posedge clk) begin
+    if (restart && !rst_q) restart_count_q <= '1;
+    else if (restart_count_q != '0) restart_count_q <= restart_count_q - 16'd1;
+    restarting_q <= restart_count_q != '0;
+    off_q        <= !reset_sync_q[1] && (off_q || (power_off && !rst_q));
+  end
+
   logic [15:0] reset_count_q;
 
-  assign reset_async = !cpu_resetn || !locked;
+  assign reset_async = !cpu_resetn || !locked || restarting_q;
   always_ff @(posedge clk or posedge reset_async)
     if (reset_async) reset_sync_q <= '1;
     else reset_sync_q <= {reset_sync_q[0], 1'b0};
@@ -135,7 +157,7 @@ module nexys_a7 #(
   always_ff @(posedge clk) begin
     if (reset_sync_q[1]) reset_count_q <= '1;
     else if (reset_count_q != '0) reset_count_q <= reset_count_q - 16'd1;
-    rst_q <= reset_sync_q[1] || reset_count_q != '0 || !done_q || error_q;
+    rst_q <= reset_sync_q[1] || reset_count_q != '0 || !done_q || error_q || off_q;
   end
 
   logic retire, soc_txd;
@@ -150,6 +172,12 @@ module nexys_a7 #(
       .uart_txd(soc_txd),
       .uart_rxd(uart_txd_in),
       .retire,
+      .spi_sck(sd_sck),
+      .spi_mosi(sd_cmd),
+      .spi_cs_n(sd_dat3),
+      .spi_miso(sd_dat[0]),
+      .restart,
+      .power_off,
       .dram_clk,
       .dram_rst,
       .dram_cmd_valid,
@@ -164,6 +192,10 @@ module nexys_a7 #(
   );
 
   always_ff @(posedge clk) uart_rxd_out <= rst_q ? dram_txd_q : soc_txd;
+
+  // The card starts afresh too, as only a loss of power can make sure of. Reset lasts
+  // for as long as the DDR2 takes, far more than the millisecond a card needs.
+  always_ff @(posedge clk) sd_reset <= rst_q;
 
   // An event shows for a 45th of a second or more.
   logic [24:0] beat_q;
