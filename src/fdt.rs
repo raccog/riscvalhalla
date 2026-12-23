@@ -163,7 +163,7 @@ pub struct LinuxDtbConfig {
     pub has_virtio_blk: bool,
 }
 
-const ISA_STRING: &str = "rv64imafdcbvh_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_zvbb_zvkb_zvfhmin_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
+const ISA_STRING: &str = "rv64imafdcbvh_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_zvbb_zvkb_zvfhmin_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
 
 const ISA_EXTENSIONS: &[&str] = &[
     "i",
@@ -197,6 +197,11 @@ const ISA_EXTENSIONS: &[&str] = &[
     "zvbb",
     "zvkb",
     "zvfhmin",
+    // Not optional: OpenSBI probes Smstateen from the CSR and opens mstateen0, but
+    // KVM only opens hstateen0 if it is listed here. Without it a guest's first
+    // senvcfg write traps and KVM reflects it as an illegal instruction.
+    "smstateen",
+    "ssstateen",
     "sscofpmf",
     "sstc",
     "svadu",
@@ -389,6 +394,11 @@ mod tests {
         assert!(strings_str.contains("linux,initrd-start\0"));
         assert!(strings_str.contains("timebase-frequency\0"));
         assert!(strings_str.contains("riscv,isa-extensions\0"));
+
+        // KVM needs both to run a guest on this hart.
+        let structure = String::from_utf8_lossy(&dtb[off_struct..off_struct + size_struct]);
+        assert!(structure.contains("\0h\0"));
+        assert!(structure.contains("\0smstateen\0"));
     }
 
     #[test]
