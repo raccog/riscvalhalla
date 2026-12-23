@@ -1,5 +1,6 @@
-// The Nexys A7 with one core (rtl/fpga/nexys_a7.sv), for OpenSBI and Linux. `make
-// board-linux` runs this through cpp, with INITRD_START and INITRD_END defined, and dtc.
+// The Nexys A7 with one core or two (rtl/fpga/nexys_a7.sv), for OpenSBI and Linux.
+// `make board-linux` runs this through cpp, with HARTS, INITRD_START and INITRD_END
+// defined, and dtc.
 //
 // It differs from the tree that src/fdt.rs makes for the simulator in its clocks, its
 // size of memory, and in having no device that turns the board off or resets it.
@@ -47,12 +48,37 @@
 			d-cache-sets = <64>;
 			d-cache-block-size = <64>;
 
-			intc: interrupt-controller {
+			intc0: interrupt-controller {
 				#interrupt-cells = <1>;
 				interrupt-controller;
 				compatible = "riscv,cpu-intc";
 			};
 		};
+#if HARTS > 1
+		cpu@1 {
+			device_type = "cpu";
+			reg = <1>;
+			status = "okay";
+			compatible = "riscv";
+			clock-frequency = <48000000>;
+			riscv,isa-base = "rv64i";
+			riscv,isa = "rv64imac_zicntr_zicsr_zifencei";
+			riscv,isa-extensions = "i", "m", "a", "c", "zicntr", "zicsr", "zifencei";
+			mmu-type = "riscv,sv39";
+			i-cache-size = <0x4000>;
+			i-cache-sets = <64>;
+			i-cache-block-size = <64>;
+			d-cache-size = <0x4000>;
+			d-cache-sets = <64>;
+			d-cache-block-size = <64>;
+
+			intc1: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+#endif
 	};
 
 	soc {
@@ -64,7 +90,11 @@
 		clint@2000000 {
 			compatible = "sifive,clint0", "riscv,clint0";
 			reg = <0x0 0x02000000 0x0 0x10000>;
-			interrupts-extended = <&intc 3>, <&intc 7>;
+			interrupts-extended = <&intc0 3>, <&intc0 7>
+#if HARTS > 1
+				, <&intc1 3>, <&intc1 7>
+#endif
+				;
 		};
 
 		plic: interrupt-controller@c000000 {
@@ -73,7 +103,11 @@
 			#address-cells = <0>;
 			#interrupt-cells = <1>;
 			interrupt-controller;
-			interrupts-extended = <&intc 11>, <&intc 9>;
+			interrupts-extended = <&intc0 11>, <&intc0 9>
+#if HARTS > 1
+				, <&intc1 11>, <&intc1 9>
+#endif
+				;
 			riscv,ndev = <15>;
 		};
 

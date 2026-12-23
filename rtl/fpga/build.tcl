@@ -1,12 +1,14 @@
-# Builds the Nexys A7-100T bitstream. `make fpga` runs this in target/fpga, which has
-# bootrom.hex and the .init files; the arguments are the sources, packages first.
+# Builds the Nexys A7-100T bitstream. `make fpga` runs this in target/fpga, or
+# target/fpga-2 for two cores, which has bootrom.hex and the .init files. The arguments
+# are the number of cores and then the sources, packages first.
 #
 # Fails if timing is not met. Leaves nexys_a7.bit, routed.dcp, utilization.rpt and
 # timing.rpt.
 set here [file dirname [file normalize [info script]]]
 set_param general.maxThreads 8
 
-foreach source $argv {
+set harts [lindex $argv 0]
+foreach source [lrange $argv 1 end] {
     if {[file extension $source] eq ".sv"} {
         read_verilog -sv $source
     } else {
@@ -15,7 +17,7 @@ foreach source $argv {
 }
 read_xdc $here/nexys_a7.xdc
 
-synth_design -top nexys_a7 -part xc7a100tcsg324-1 -flatten_hierarchy rebuilt
+synth_design -top nexys_a7 -part xc7a100tcsg324-1 -generic HARTS=$harts -flatten_hierarchy rebuilt
 opt_design
 place_design -directive Explore
 phys_opt_design -directive AggressiveExplore

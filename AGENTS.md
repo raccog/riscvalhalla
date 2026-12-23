@@ -39,6 +39,7 @@ make fpga-program          # load it into the board
 make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
 make fpga-tests            # device and memory checks and riscv-tests on the board
 make board-linux           # boot the RV64IMAC images on the board, and be its console
+make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -499,12 +500,19 @@ their bus 1,597, and meets 48 MHz with 0.5 ns of slack. On the board a program w
 memory at 37 MB/s and reads it at 25 MB/s, a doubleword at a time, and a load that
 misses takes 31 cycles, or 27 if the DRAM has the row open.
 
+`HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
+kept in `target/fpga-2`. It uses 25,348 LUTs, 8,650 for each core and 3,013 for the
+caches and their bus, and meets 48 MHz with 0.1 ns of slack, so a change to the core may
+well break that. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
+hart other than 0, so `board.py` sends those back to the ROM before the test starts.
+
 ### Linux on the board
 
 ```
 make fpga-program          # or CPU_RESET, to stop what is running
 make board-linux
 make board-linux BOARD_ARGS='--times --input cpi --until asleep'
+make fpga-program HARTS=2 && make board-linux HARTS=2   # SMP Linux
 ```
 
 `tools/board.py boot` loads the images through the boot ROM (18 s, which is the serial
@@ -517,11 +525,12 @@ has the rest:
 
 - `nexys-a7.dts` — the device tree. A change to a device, a clock or the core's
   extensions has to be made here as well as in `src/fdt.rs`. The Makefile fills in
-  where the initramfs is.
+  where the initramfs is, and how many harts there are.
 - `shim.S` — goes where OpenSBI expects the kernel, and the kernel 2 MiB further on. It
   zeroes the cycle and instruction counters before OpenSBI, and lets U mode read them.
+  All harts run it, but of two only the one Linux boots on, its CPU 0, gets the latter.
 - `cpi.c` — `cpi` at the shell prints the counts since the boot began, and
-  `cpi COMMAND` those of a command.
+  `cpi COMMAND` those of a command, which it keeps on CPU 0.
 
 The board has no device that resets it, so after `poweroff` or `reboot` it needs the
 button or `make fpga-program`.
@@ -537,6 +546,10 @@ without those asleep, on the board at 48 MHz:
 | `sort` of BusyBox's binary | 1.52 |
 | 300 times fork, exec and exit | 2.37 |
 | `gzip` of 3 MiB | 2.86 |
+
+With two cores the prompt comes after 2.9 s. Two `md5sum`s at once take 1.94 times less
+time than one after the other, but one `gzip | gunzip | cmp` only 1.12, as `gzip` has
+most of the work.
 
 ### The RV64IMAC profile
 

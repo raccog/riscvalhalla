@@ -8,10 +8,14 @@
 // CPU in it sets the DDR2 up after a reset, which takes a second or so, and writes
 // what it finds to the UART at 115200 baud. The core starts after that.
 //
-// LEDs: 0 is lit out of reset, 1 blinks with the clock, 2 is lit while the core
+// HARTS is the number of cores; `make fpga HARTS=2` sets it.
+//
+// LEDs: 0 is lit out of reset, 1 blinks with the clock, 2 is lit while any core
 // finishes instructions, and 3 and 4 while the UART sends and receives. 5 is lit when
 // the DDR2 is ready, and 6 if it could not be set up.
-module nexys_a7 (
+module nexys_a7 #(
+    parameter int HARTS = 1
+) (
     input  logic       clk100,
     input  logic       cpu_resetn,    // the red button
     input  logic       uart_txd_in,   // from the host; the names are Digilent's
@@ -138,7 +142,8 @@ module nexys_a7 (
 
   soc #(
       .BOOT_ROM("bootrom.hex"),
-      .CLOCKS_PER_TICK(4)
+      .CLOCKS_PER_TICK(4),
+      .HARTS(HARTS)
   ) soc (
       .clk,
       .rst(rst_q),

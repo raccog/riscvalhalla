@@ -4,6 +4,12 @@
 //
 // Cycles that the core sleeps in WFI are counted too, so the kernel's idle time is
 // taken off. It comes in hundredths of a second. The answer goes to stderr.
+//
+// With two cores this is all about CPU 0, whose counters are the ones that U mode may
+// read. `cpi` and the command stay on it. What CPU 1 does meanwhile is not counted, but
+// it can slow CPU 0 down.
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/wait.h>
@@ -16,13 +22,16 @@ struct counts {
 };
 
 static struct counts now(void) {
-  struct counts c;
-  unsigned long long up, up_part, idle = 0, idle_part = 0;
-  FILE *f = fopen("/proc/uptime", "r");
-  if (!f || fscanf(f, "%llu.%2llu %llu.%2llu", &up, &up_part, &idle, &idle_part) != 4)
-    fprintf(stderr, "cpi: cannot read /proc/uptime\n");
+  struct counts c = {0, 0, 0};
+  unsigned long long idle, iowait;
+  char line[256];
+  int found = 0;
+  FILE *f = fopen("/proc/stat", "r");
+  while (f && !found && fgets(line, sizeof line, f))
+    found = sscanf(line, "cpu0 %*u %*u %*u %llu %llu", &idle, &iowait) == 2;
   if (f) fclose(f);
-  c.idle = idle * 100 + idle_part;
+  if (found) c.idle = idle + iowait;
+  else fprintf(stderr, "cpi: cannot read /proc/stat\n");
   __asm__ volatile("rdcycle %0" : "=r"(c.cycles));
   __asm__ volatile("rdinstret %0" : "=r"(c.instructions));
   return c;
@@ -31,6 +40,14 @@ static struct counts now(void) {
 int main(int argc, char **argv) {
   struct counts from = {0, 0, 0}, to;
   int status = 0;
+
+  cpu_set_t cpu0;
+  CPU_ZERO(&cpu0);
+  CPU_SET(0, &cpu0);
+  if (sched_setaffinity(0, sizeof cpu0, &cpu0) != 0) {
+    perror("cpi: cannot stay on CPU 0");
+    return 1;
+  }
 
   if (argc > 1) {
     from = now();

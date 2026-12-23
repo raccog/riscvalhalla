@@ -198,6 +198,22 @@ class Program:
             0x00000013,                  # nop
             self.symbols["tohost"])
 
+    def start_on_hart_0(self):
+        """Any other hart that runs a riscv-test stays in it for ever, and so could not
+        run the next program. This sends them back to the boot ROM instead."""
+        self.image += bytes(-len(self.image) % 8)
+        stub = self.base + len(self.image)
+        self.image += struct.pack(
+            "<IIIIIIQ",
+            0x00051863,                  # bnez  a0, 1f    the hart's ID
+            0x00000297,                  # auipc t0, 0
+            0x0142b283,                  # ld    t0, 20(t0)
+            0x00028067,                  # jr    t0
+            0x00008067,                  # 1: ret
+            0x00000013,                  # nop
+            self.entry)
+        self.entry = stub
+
 
 def jal_offset(word):
     offset = (word >> 21 & 0x3ff) << 1 | (word >> 20 & 1) << 11 | (word >> 12 & 0xff) << 12
@@ -313,6 +329,7 @@ def test(board, path):
     is_riscv_test = "tohost" in program.symbols
     if is_riscv_test:
         program.finish_at_tohost()
+        program.start_on_hart_0()
     board.connect()
     board.load(program.base, bytes(program.image))
     if board.dump(program.base, len(program.image)) != program.image:

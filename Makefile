@@ -97,7 +97,7 @@ linux-kvm: linux-images
 # script the console with LINUX_ARGS='--input "..."' if you will not wait. HARTS=2
 # boots a kernel built for several harts on that many cores.
 HARTS ?= 1
-linux-rtl: LINUX_SMP = $(if $(filter-out 1,$(HARTS)),1)
+LINUX_SMP = $(if $(filter-out 1,$(HARTS)),1)
 linux-rtl:
 	@$(MAKE) linux-images ISA=rv64imac SMP=$(LINUX_SMP)
 	@cargo build --quiet --release --features rtl --bin linux
@@ -272,7 +272,8 @@ tests/support/smp.bin: tests/soc/smp.c tests/soc/start.S tests/soc/link.ld tests
 	$(RISCV_PREFIX)objcopy -O binary $(SOC_DIR)/smp.elf $@
 
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
-FPGA_DIR := target/fpga
+# HARTS=2 is for two cores, which are built, programmed and tested apart from one.
+FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
 FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
 PORT     ?= /dev/ttyUSB1
 
@@ -283,7 +284,7 @@ $(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
 	@mkdir -p $(FPGA_DIR)
 	cp $(FPGA_ROM) $(FPGA_DIR)/
 	cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
-		-tclargs $(abspath $(FPGA_SRC))
+		-tclargs $(HARTS) $(abspath $(FPGA_SRC))
 
 fpga: $(FPGA_BIT)
 
@@ -301,6 +302,9 @@ fpga-run: $(PROGRAM)
 # board first, with `make fpga-program` or CPU_RESET, if Linux is running on it.
 #
 #   make board-linux BOARD_ARGS='--times --input cpi'
+#
+# HARTS=2 boots a kernel for two cores, and so needs the board programmed with
+# `make fpga-program HARTS=2`.
 #
 # To the images it adds a device tree, a shim that turns the counters on, and `cpi`,
 # which reads them.
@@ -324,21 +328,22 @@ $(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpi
 	(cd $(@D)/root && echo bin/cpi | cpio -o --format=newc --quiet | gzip -9) > $(@D)/cpi.cpio.gz
 	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz > $@
 
-$(BOARD_DIR)/nexys-a7.dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
-	$(RISCV_PREFIX)cpp -nostdinc -undef -x assembler-with-cpp -P -DINITRD_START=$(BOARD_INITRD) \
+$(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
+	$(RISCV_PREFIX)cpp -nostdinc -undef -x assembler-with-cpp -P -DHARTS=$(HARTS) -DINITRD_START=$(BOARD_INITRD) \
 		-DINITRD_END="($(BOARD_INITRD) + $$(wc -c < $(BOARD_DIR)/initramfs.cpio.gz))" $< \
 		| $(DTC) -q -I dts -O dtb -o $@ -
 
 board-linux:
-	@$(MAKE) linux-images ISA=rv64imac
-	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7.dtb
+	@$(MAKE) linux-images ISA=rv64imac SMP=$(LINUX_SMP)
+	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7-$(HARTS).dtb
 	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) boot \
 		$(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x80000000 \
-		$(BOARD_IMAGES)/Image@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
-		$(BOARD_DIR)/nexys-a7.dtb@$(BOARD_DTB)
+		$(BOARD_IMAGES)/Image$(if $(LINUX_SMP),-smp)@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
+		$(BOARD_DIR)/nexys-a7-$(HARTS).dtb@$(BOARD_DTB)
 
-fpga-tests: $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf
-	tools/board.py --port $(PORT) --timeout 300 test $(SOC_PROGRAMS) $(SOC_DIR)/memory.elf \
+FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
+fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf
+	tools/board.py --port $(PORT) --timeout 300 test $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf \
 		$(SOC_TESTS) $(SOC_VM_TESTS)
 
 riscv-tests:
