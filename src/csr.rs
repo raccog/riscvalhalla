@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::regs::{VLEN, VLEN_BYTES};
 use crate::trap::{Exception, Trap};
 
 pub const CSR_REGS: usize = 4096;
@@ -37,6 +38,16 @@ pub const FFLAGS_MASK: u64 = 0x1f;
 pub const FRM_SHIFT: u32 = 5;
 pub const FRM_MASK: u64 = 0x7;
 pub const FCSR_MASK: u64 = (FRM_MASK << FRM_SHIFT) | FFLAGS_MASK;
+
+pub const VSTART: u16 = 0x008;
+pub const VXSAT: u16 = 0x009;
+pub const VXRM: u16 = 0x00a;
+pub const VCSR: u16 = 0x00f;
+pub const VL: u16 = 0xc20;
+pub const VTYPE: u16 = 0xc21;
+pub const VLENB: u16 = 0xc22;
+pub const VTYPE_VILL: u64 = 1 << 63;
+pub const VSTART_MASK: u64 = VLEN as u64 - 1;
 
 // Machine information registers
 pub const MVENDORID: u16 = 0xf11;
@@ -161,6 +172,12 @@ pub const MSTATUS_MPIE_SHIFT: u32 = 7;
 pub const MSTATUS_MPIE: u64 = 1 << MSTATUS_MPIE_SHIFT;
 pub const MSTATUS_SPP_SHIFT: u32 = 8;
 pub const MSTATUS_SPP: u64 = 1 << MSTATUS_SPP_SHIFT;
+pub const MSTATUS_VS_SHIFT: u32 = 9;
+pub const MSTATUS_VS_MASK: u64 = 3 << MSTATUS_VS_SHIFT;
+pub const MSTATUS_VS_OFF: u64 = 0;
+pub const MSTATUS_VS_INITIAL: u64 = 1 << MSTATUS_VS_SHIFT;
+pub const MSTATUS_VS_CLEAN: u64 = 2 << MSTATUS_VS_SHIFT;
+pub const MSTATUS_VS_DIRTY: u64 = 3 << MSTATUS_VS_SHIFT;
 pub const MSTATUS_MPP_SHIFT: u32 = 11;
 pub const MSTATUS_MPP_MASK: u64 = 0b11 << MSTATUS_MPP_SHIFT;
 pub const MSTATUS_FS_SHIFT: u32 = 13;
@@ -190,8 +207,13 @@ pub const MSTATUS_SD: u64 = 1 << MSTATUS_SD_SHIFT;
 
 // S-mode and U-mode are 64-bit only, so SXL and UXL are read-only 2.
 pub const MSTATUS_RESET: u64 = (2 << MSTATUS_SXL_SHIFT) | (2 << MSTATUS_UXL_SHIFT);
-pub const SSTATUS_WRITE_MASK: u64 =
-    MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS_MASK | MSTATUS_SUM | MSTATUS_MXR;
+pub const SSTATUS_WRITE_MASK: u64 = MSTATUS_SIE
+    | MSTATUS_SPIE
+    | MSTATUS_SPP
+    | MSTATUS_VS_MASK
+    | MSTATUS_FS_MASK
+    | MSTATUS_SUM
+    | MSTATUS_MXR;
 pub const SSTATUS_READ_MASK: u64 = SSTATUS_WRITE_MASK | MSTATUS_UXL_MASK | MSTATUS_SD;
 pub const MSTATUS_WRITE_MASK: u64 = SSTATUS_WRITE_MASK
     | MSTATUS_MIE
@@ -248,8 +270,18 @@ pub const MISA_I: u64 = 1 << 8;
 pub const MISA_M: u64 = 1 << 12;
 pub const MISA_S: u64 = 1 << 18;
 pub const MISA_U: u64 = 1 << 20;
-pub const MISA_VAL: u64 =
-    MISA_64 | MISA_A | MISA_B | MISA_C | MISA_D | MISA_F | MISA_I | MISA_M | MISA_S | MISA_U;
+pub const MISA_V: u64 = 1 << 21;
+pub const MISA_VAL: u64 = MISA_64
+    | MISA_A
+    | MISA_B
+    | MISA_C
+    | MISA_D
+    | MISA_F
+    | MISA_I
+    | MISA_M
+    | MISA_S
+    | MISA_U
+    | MISA_V;
 
 fn legalize_mhpmevent(_old: u64, written: u64) -> u64 {
     let selector = written & MHPMEVENT_SELECTOR;
@@ -399,6 +431,13 @@ impl Csrs {
                 .shift(FRM_SHIFT),
         );
         csrs.implement(CsrEntry::new(FCSR, 0, FCSR_MASK, FCSR_MASK));
+        csrs.implement(CsrEntry::new(VSTART, 0, VSTART_MASK, VSTART_MASK));
+        csrs.implement(CsrEntry::new(VXSAT, 0, 1, 1).alias(VCSR));
+        csrs.implement(CsrEntry::new(VXRM, 0, 3, 3).alias(VCSR).shift(1));
+        csrs.implement(CsrEntry::new(VCSR, 0, 7, 7));
+        csrs.implement(CsrEntry::new(VL, 0, 0, u64::MAX));
+        csrs.implement(CsrEntry::new(VTYPE, VTYPE_VILL, 0, u64::MAX));
+        csrs.implement(CsrEntry::new(VLENB, VLEN_BYTES as u64, 0, u64::MAX));
 
         // Unprivileged read-only counters (Zicntr + Zihpm)
         csrs.implement(CsrEntry::new(CYCLE, 0, 0, u64::MAX).alias(MCYCLE));
@@ -555,6 +594,18 @@ impl Csrs {
         matches!(addr, FFLAGS | FRM | FCSR)
     }
 
+    pub fn vector_enabled(&self) -> bool {
+        self.regs[MSTATUS as usize] & MSTATUS_VS_MASK != MSTATUS_VS_OFF
+    }
+
+    pub fn mark_vector_dirty(&mut self) {
+        self.regs[MSTATUS as usize] |= MSTATUS_VS_DIRTY;
+    }
+
+    fn is_vector_csr(addr: u16) -> bool {
+        matches!(addr, VSTART | VXSAT | VXRM | VCSR | VL | VTYPE | VLENB)
+    }
+
     fn check_access(&self, addr: u16, is_write: bool) -> Result<CsrEntry, Trap> {
         let required_priv = ((addr >> 8) & 0b11) as u8;
         if (self.privilege as u8) < required_priv {
@@ -567,6 +618,9 @@ impl Csrs {
         // Accessing fflags/frm/fcsr traps with illegal instruction in all privilege
         // modes whenever mstatus.FS is Off.
         if Self::is_fp_csr(addr) && !self.fp_enabled() {
+            return Err(Trap::exception(Exception::IllegalInstr, 0));
+        }
+        if Self::is_vector_csr(addr) && !self.vector_enabled() {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
         // Unprivileged counters (0xc00..=0xc1f) are visible below M only when
@@ -634,10 +688,10 @@ impl Csrs {
         if matches!(addr, SIE | SIP) {
             value &= self.regs[MIDELEG as usize];
         }
-        // SD is a read-only summary bit reflecting whether any extension context
-        // (currently only FS) is Dirty.
+        // SD summarizes all extension contexts in both status views.
         if backing == MSTATUS as usize
-            && (self.regs[MSTATUS as usize] & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY
+            && (raw & MSTATUS_FS_MASK == MSTATUS_FS_DIRTY
+                || raw & MSTATUS_VS_MASK == MSTATUS_VS_DIRTY)
         {
             value |= MSTATUS_SD & entry.read_mask;
         }
@@ -667,6 +721,9 @@ impl Csrs {
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if Self::is_fp_csr(addr) {
             self.mark_fp_dirty();
+        }
+        if Self::is_vector_csr(addr) {
+            self.mark_vector_dirty();
         }
         match addr {
             MINSTRET => self.instret_written = true,

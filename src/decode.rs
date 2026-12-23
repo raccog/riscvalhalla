@@ -1,3 +1,5 @@
+pub(crate) mod vector;
+
 pub const QUADRANT0: u32 = 0b00;
 pub const QUADRANT1: u32 = 0b01;
 pub const QUADRANT2: u32 = 0b10;
@@ -19,6 +21,7 @@ pub const OPCODE_MSUB: u32 = 0b100_0111;
 pub const OPCODE_NMSUB: u32 = 0b100_1011;
 pub const OPCODE_NMADD: u32 = 0b100_1111;
 pub const OPCODE_OP_FP: u32 = 0b101_0011;
+pub const OPCODE_VECTOR: u32 = 0b101_0111;
 pub const OPCODE_BRANCH: u32 = 0b110_0011;
 pub const OPCODE_JALR: u32 = 0b110_0111;
 pub const OPCODE_JAL: u32 = 0b110_1111;

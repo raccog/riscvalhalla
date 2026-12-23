@@ -1079,8 +1079,15 @@ pub fn fclass_s(a_bits: u32) -> u64 {
     }
 }
 
-fn fcvt_int_s(a_bits: u32, rm: RoundingMode, signed: bool, bits: u32) -> IntResult {
+pub(crate) fn fcvt_int_s(a_bits: u32, rm: RoundingMode, signed: bool, bits: u32) -> IntResult {
     let (min_val, max_val, min_out, max_out) = match (signed, bits) {
+        (true, 16) => (
+            i16::MIN as i128,
+            i16::MAX as i128,
+            i16::MIN as u64,
+            i16::MAX as u64,
+        ),
+        (false, 16) => (0, u16::MAX as i128, 0, u16::MAX as u64),
         (true, 32) => (
             i32::MIN as i128,
             i32::MAX as i128,

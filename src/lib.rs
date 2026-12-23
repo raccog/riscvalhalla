@@ -11,6 +11,7 @@ pub mod regs;
 pub mod tlb;
 pub mod trap;
 pub mod uart;
+mod vector;
 pub mod virtio;
 
 pub use bus::{Access, Bus, BusError, Device, Ram};

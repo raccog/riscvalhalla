@@ -3,7 +3,7 @@ use crate::csr::*;
 use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
-use crate::regs::{FloatRegisters, Registers};
+use crate::regs::{FloatRegisters, Registers, VectorRegisters};
 use crate::tlb::{Tlb, pte_permits_rwx};
 use crate::trap::{Exception, Interrupt, Trap};
 
@@ -38,6 +38,7 @@ pub struct Hart {
     pub pc: u64,
     pub regs: Registers,
     pub fregs: FloatRegisters,
+    pub vregs: VectorRegisters,
     pub csrs: Csrs,
     pub tlb: Tlb,
     pub halted: bool,
@@ -68,6 +69,7 @@ impl Hart {
             pc: 0,
             regs: Registers::default(),
             fregs: FloatRegisters::default(),
+            vregs: VectorRegisters::default(),
             csrs: Csrs::new(),
             tlb: Tlb::new(),
             halted: false,
@@ -112,6 +114,7 @@ impl Hart {
         self.pc = entry;
         self.regs.clear();
         self.fregs.clear();
+        self.vregs.clear();
         self.csrs.reset();
         self.tlb.reset();
         self.bus.reset_devices();
@@ -487,7 +490,7 @@ impl Hart {
 
     /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
     /// when `fflags` actually changes (matching `Fflags_Dirty_Precise`).
-    fn accrue_fflags(&mut self, flags: u64) {
+    pub(crate) fn accrue_fflags(&mut self, flags: u64) {
         let old = self.csrs.regs[FCSR as usize];
         self.csrs.regs[FCSR as usize] |= flags;
         if self.csrs.regs[FCSR as usize] != old {
@@ -1226,6 +1229,10 @@ impl Hart {
                 },
                 _ => return illegal_instr,
             },
+            OPCODE_VECTOR => self.exec_vector(instr)?,
+            OPCODE_LOAD_FP | OPCODE_STORE_FP if instr.vector_width().is_some() => {
+                self.exec_vector(instr)?;
+            }
             OPCODE_LOAD_FP => {
                 if !self.csrs.fp_enabled() {
                     return illegal_instr;

@@ -33,6 +33,8 @@ you can run tests directly with Cargo:
     cargo test                                     # unit tests + both ISA suites
     cargo test --test riscv_tests -- rv64ui_p      # filter by suite or test name
     cargo test --test arch_tests                   # riscv-arch-test suite only
+    cargo test --lib vector::                      # vector unit tests, no ELFs needed
+    cargo test --test arch_tests -- rv64i::V       # vector integer and memory groups
 
 `build.rs` discovers the built ELFs and generates one `#[test]` per binary for
 both suites:
@@ -55,6 +57,19 @@ Compare against the Sail reference model:
 
     make sail riscv-tests/isa/rv64ui-p-add
     make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
+
+## Vector extension
+
+The hart implements RVV 1.0 with 32 vector registers, VLEN=256 and ELEN=64.
+It supports 8-, 16-, 32- and 64-bit integer elements and 32- and 64-bit
+floating-point elements. Set `mstatus.VS` before using vector instructions
+or CSRs. Vector floating-point instructions also require `mstatus.FS`.
+
+At reset `vl` is zero and `vtype.vill` is set. For supported configurations
+the hart selects `min(AVL, VLMAX)` and preserves inactive and tail elements
+even under agnostic policies. On a memory fault, `vstart` identifies the
+element or segment to retry. Fault-only-first loads shorten `vl` on a
+fault after element zero.
 
 ## User-mode pointer masking
 

@@ -113,7 +113,11 @@ dependencies). RTL is intended but not yet present.
   modes). Implementing a CSR means adding a `csrs.implement(...)` line in
   `Csrs::new()`.
 - `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
-  hardwired to zero) and `FloatRegisters`.
+  hardwired to zero), `FloatRegisters`, and `VectorRegisters`.
+- `src/decode/vector.rs` and `src/vector.rs` — RVV 1.0 decoding, configuration
+  (VLEN=256, ELEN=64), register group checks, masking, permutations and
+  reductions. `src/vector/` holds integer and fixed-point arithmetic, floating
+  point using `src/float.rs`, and restartable memory operations.
 - `src/bus.rs` — `Device` MMIO trait, `Ram`, and `Bus` (a `BTreeMap` of
   mapped devices populated from an ELF's `PT_LOAD` segments plus attached
   peripherals). Any access outside a mapped device (or an instruction fetch
@@ -178,13 +182,13 @@ in the same change:
 `riscv-arch-test/work/riscvalhalla-rv64gc/elfs/{rv64i,priv}/`, so
 `tests/arch_tests.rs` needs no manual group list.
 
-Currently implemented in `src/hart.rs` / `src/csr.rs`: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca +
+Currently implemented in the hart: RV64I, M/Zmmul, A
+(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, V, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca +
 Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl,
 Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U mode with Sv39,
 Svbare, Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, Ssnpm, Supm,
 and Sstc.
-`misa` is read-only and currently advertises `I M A F D B C S U` plus `MXL=64`
+`misa` is read-only and currently advertises `I M A F D B C V S U` plus `MXL=64`
 (matching the arch-test config).
 
 ## Style
