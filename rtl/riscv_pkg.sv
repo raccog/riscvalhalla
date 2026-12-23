@@ -73,7 +73,6 @@ package riscv_pkg;
   } ctrl_t;
 
   // Exception codes (mcause with the interrupt bit clear).
-  localparam logic [5:0] EXC_INSTR_MISALIGNED = 6'd0;
   localparam logic [5:0] EXC_INSTR_ACCESS     = 6'd1;
   localparam logic [5:0] EXC_ILLEGAL          = 6'd2;
   localparam logic [5:0] EXC_BREAKPOINT       = 6'd3;

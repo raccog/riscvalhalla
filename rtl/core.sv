@@ -1,4 +1,4 @@
-// A multicycle RV64IMA core: one instruction at a time, in the order fetch,
+// A multicycle RV64IMAC core: one instruction at a time, in the order fetch,
 // execute, memory.
 //
 // Both buses carry one request at a time. The core holds `valid` and the
@@ -59,6 +59,7 @@ module core
   typedef enum logic [3:0] {
     S_START,  // sample the interrupt lines
     S_FETCH,
+    S_FETCH2,  // the upper half of an instruction that crosses a doubleword
     S_EXEC,
     S_MULDIV,
     S_MEM,    // the first or only bus access of a load or store
@@ -70,7 +71,7 @@ module core
 
   state_t state_q;
   logic [63:0] pc_q;
-  logic [31:0] insn_q;
+  logic [31:0] fetched_q;  // as fetched, 0 before that
 
   // ------------------------------------------------------ interrupt lines
 
@@ -94,19 +95,31 @@ module core
   logic [63:0] rs1_data, rs2_data, alu_a, alu_b, alu_result;
   logic        rd_we;
   logic [63:0] rd_data;
+  logic        compressed;
+  logic [31:0] insn, expanded;
+  logic [63:0] sequential_pc;
+
+  assign compressed    = fetched_q[1:0] != 2'b11;
+  assign insn          = compressed ? expanded : fetched_q;
+  assign sequential_pc = pc_q + (compressed ? 64'd2 : 64'd4);
+
+  rvc_expander rvc_expander (
+      .c(fetched_q[15:0]),
+      .insn(expanded)
+  );
 
   decoder decoder (
-      .insn(insn_q),
+      .insn(insn),
       .ctrl
   );
 
   regfile regfile (
       .clk,
       .we(rd_we),
-      .rd(insn_q[11:7]),
+      .rd(insn[11:7]),
       .rd_data,
-      .rs1(insn_q[19:15]),
-      .rs2(insn_q[24:20]),
+      .rs1(insn[19:15]),
+      .rs2(insn[24:20]),
       .rs1_data,
       .rs2_data
   );
@@ -130,7 +143,7 @@ module core
 
   logic [2:0] funct3;
   logic       branch_taken;
-  assign funct3 = insn_q[14:12];
+  assign funct3 = insn[14:12];
 
   always_comb begin
     unique case (funct3[2:1])
@@ -178,10 +191,10 @@ module core
       .mtime(mtime_q),
       .valid(ctrl.unit == UNIT_CSR),
       .commit(csr_commit),
-      .addr(insn_q[31:20]),
+      .addr(insn[31:20]),
       .op(funct3[1:0]),
-      .writes(funct3[1:0] == 2'b01 || insn_q[19:15] != 5'd0),
-      .operand(funct3[2] ? {59'b0, insn_q[19:15]} : rs1_data),
+      .writes(funct3[1:0] == 2'b01 || insn[19:15] != 5'd0),
+      .operand(funct3[2] ? {59'b0, insn[19:15]} : rs1_data),
       .rdata(csr_rdata),
       .illegal(csr_illegal),
       .trap(trap_commit),
@@ -230,7 +243,7 @@ module core
   logic [63:0] amo_result;
 
   amo_alu amo_alu (
-      .funct5(insn_q[31:27]),
+      .funct5(insn[31:27]),
       .word(!funct3[0]),
       .old(load_q),
       .rs2(rs2_data),
@@ -265,8 +278,13 @@ module core
       : ctrl.unit == UNIT_SC && !sc_success ? 8'b0 : mem_be[7:0];
   assign dmem_wdata = state_q == S_MEM2 ? mem_wdata[127:64] : mem_wdata[63:0];
 
-  assign imem_valid = state_q == S_FETCH;
-  assign imem_addr  = {pc_q[63:3], 3'b000};
+  assign imem_valid = state_q == S_FETCH || state_q == S_FETCH2;
+  assign imem_addr  = {pc_q[63:3] + 61'(state_q == S_FETCH2), 3'b000};
+
+  logic [31:0] fetch_data;
+  logic        fetch_crosses;
+  assign fetch_data    = 32'(imem_rdata >> {pc_q[2:1], 4'b0});
+  assign fetch_crosses = pc_q[2:1] == 2'b11 && fetch_data[1:0] == 2'b11;
 
   // --------------------------------------------------------- state machine
 
@@ -280,7 +298,7 @@ module core
     done        = 1'b0;
     rd_we       = 1'b0;
     rd_data     = alu_result;
-    next_pc     = pc_q + 64'd4;
+    next_pc     = sequential_pc;
     csr_commit  = 1'b0;
     mret_commit = 1'b0;
     trap_commit = 1'b0;
@@ -298,13 +316,13 @@ module core
         end
       end
 
-      S_FETCH:
+      S_FETCH, S_FETCH2:
       if (imem_ready) begin
-        state_d = S_EXEC;
+        state_d = state_q == S_FETCH && fetch_crosses ? S_FETCH2 : S_EXEC;
         if (imem_err) begin
           trap_set   = 1'b1;
           trap_cause = EXC_INSTR_ACCESS;
-          trap_tval  = pc_q;
+          trap_tval  = state_q == S_FETCH ? pc_q : pc_q + 64'd2;
         end
       end
 
@@ -312,13 +330,13 @@ module core
         done  = 1'b1;
         rd_we = ctrl.rd_we;
         // Overridden by the units that trap for another reason.
-        trap_tval = {32'b0, insn_q};
+        trap_tval = {32'b0, fetched_q};
 
         unique case (ctrl.unit)
           UNIT_ALU: ;
           UNIT_BRANCH: if (branch_taken) next_pc = alu_result;
           UNIT_JAL, UNIT_JALR: begin
-            rd_data = pc_q + 64'd4;
+            rd_data = sequential_pc;
             next_pc = {alu_result[63:1], 1'b0};
           end
           UNIT_LOAD, UNIT_STORE: begin
@@ -368,13 +386,6 @@ module core
           end
           default: trap_set = 1'b1;
         endcase
-
-        // The jump itself traps, so mepc is its own address and rd is unchanged.
-        if (ctrl.unit inside {UNIT_BRANCH, UNIT_JAL, UNIT_JALR} && next_pc[1]) begin
-          trap_set   = 1'b1;
-          trap_cause = EXC_INSTR_MISALIGNED;
-          trap_tval  = next_pc;
-        end
       end
 
       S_MULDIV: begin
@@ -432,8 +443,11 @@ module core
       if (done) pc_q <= next_pc;
     end
 
-    if (state_q == S_START) insn_q <= '0;
-    if (state_q == S_FETCH) insn_q <= imem_err ? '0 : pc_q[2] ? imem_rdata[63:32] : imem_rdata[31:0];
+    // Zero stands for "nothing fetched" at the retirement port.
+    if (state_q == S_START || (imem_valid && imem_ready && imem_err)) fetched_q <= '0;
+    else if (state_q == S_FETCH && imem_ready)
+      fetched_q <= fetch_data[1:0] == 2'b11 ? fetch_data : {16'b0, fetch_data[15:0]};
+    else if (state_q == S_FETCH2 && imem_ready) fetched_q[31:16] <= imem_rdata[15:0];
     if (state_q == S_EXEC) ea_q <= alu_result;
     // Kept for the second half of a crossing load, which wants the bus's
     // doubleword, or for the write of an AMO, which wants the value.
@@ -452,14 +466,14 @@ module core
     retire_valid      <= done && !rst;
     retire_pc         <= pc_q;
     retire_next_pc    <= next_pc;
-    retire_insn       <= insn_q;
+    retire_insn       <= fetched_q;
     retire_priv       <= priv;
     retire_trap       <= trap_commit;
     retire_trap_irq   <= trap_irq_q;
     retire_trap_cause <= trap_cause_q;
     retire_trap_tval  <= trap_tval_q;
     retire_rd_we      <= rd_we;
-    retire_rd         <= insn_q[11:7];
+    retire_rd         <= insn[11:7];
     retire_rd_data    <= rd_data;
     retire_store      <= dmem_valid && dmem_we && dmem_be != 8'b0;
     retire_store_addr <= ea_q;

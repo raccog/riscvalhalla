@@ -37,7 +37,7 @@ module csr
     output logic [5:0] irq_cause,
     output logic       irq_wake    // WFI may finish
 );
-  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 8) | (1 << 12) | (1 << 20))};
+  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 20))};
   localparam logic [63:0] MIE_MASK = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
   // cycle, time and instret; the other hpmcounters do not exist.
   localparam logic [63:0] COUNTER_MASK = 64'h7;
@@ -178,7 +178,7 @@ module csr
           CSR_MENVCFG:       menvcfg_fiom_q <= wdata[0];
           CSR_MCOUNTINHIBIT: mcountinhibit_q <= wdata & INHIBIT_MASK;
           CSR_MSCRATCH:      mscratch_q <= wdata;
-          CSR_MEPC:          mepc_q <= {wdata[63:2], 2'b00};
+          CSR_MEPC:          mepc_q <= {wdata[63:1], 1'b0};
           CSR_MCAUSE:        mcause_q <= wdata;
           CSR_MTVAL:         mtval_q <= wdata;
           CSR_MCYCLE:        mcycle_q <= wdata;

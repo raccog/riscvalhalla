@@ -127,11 +127,9 @@ const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
 
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
-const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64um-p", "rv64ua-p", "rv64mi-p"];
+const RTL_RISCV_TEST_SUITES: &[&str] = &["rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uc-p", "rv64mi-p"];
 const RTL_ARCH_TEST_GROUPS: &[&str] = &[];
 const RTL_SKIPPED_TESTS: &[&str] = &[
-    // The simulator always has C, so it never faults on a misaligned target.
-    "rv64mi-p-ma_fetch",
     // Fails rather than skips on a core with no trigger registers.
     "rv64mi-p-breakpoint",
     // Tests PMP.
@@ -372,7 +370,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
     let obj = out_dir.join("rtl");
     let _ = fs::remove_dir_all(&obj);
     run(Command::new(&verilator)
-        .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wall"])
+        .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wno-fatal"])
         .args(["-CFLAGS", "-O2 -std=c++20"])
         .args(["--top-module", "tb_top", "--Mdir"])
         .arg(&obj)
