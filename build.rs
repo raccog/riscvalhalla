@@ -4,6 +4,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "tests/support/elf_discovery.rs"]
+mod elf_discovery;
+
+use elf_discovery::{ARCH_TESTS_DIR, RISCV_TESTS_DIR, discover_arch_tests, discover_riscv_tests};
+
 fn split_suite_and_case(name: &str) -> Option<(&str, &str)> {
     let p = name.find("-p-");
     let v = name.find("-v-");
@@ -44,91 +50,20 @@ fn sanitize_ident(raw: &str) -> String {
     ident
 }
 
-fn discover_tests(isa_dir: &Path) -> BTreeMap<String, Vec<String>> {
-    let mut suites: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(isa_dir) else {
-        return suites;
-    };
-
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().is_some() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("rv64") && !name.starts_with("hypervisor-") {
-            continue;
-        }
-        if let Some((suite, _)) = split_suite_and_case(name) {
-            suites
-                .entry(suite.to_string())
-                .or_default()
-                .push(name.to_string());
-        }
-    }
-
-    for cases in suites.values_mut() {
-        cases.sort();
-    }
-    suites
+// Cargo reruns this script only when a watched path is newer than the last run.
+// ELFs that appear later with older timestamps (`cp -p`, `rsync -a`) would
+// be missed, so while there are none, watch a path that never exists: Cargo
+// treats that as always changed.
+fn rerun_until_found(out_dir: &Path) {
+    println!(
+        "cargo::rerun-if-changed={}",
+        out_dir.join("no-elfs-found").display()
+    );
 }
 
-fn discover_arch_tests(arch_dir: &Path) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
-    let mut suites: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-
-    for suite in ["rv64i", "priv"] {
-        let suite_dir = arch_dir.join(suite);
-        if !suite_dir.is_dir() {
-            continue;
-        }
-        println!("cargo::rerun-if-changed={}", suite_dir.display());
-
-        let Ok(group_entries) = fs::read_dir(&suite_dir) else {
-            continue;
-        };
-        for group_entry in group_entries.flatten() {
-            if !group_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let group_path = group_entry.path();
-            let Some(group_name) = group_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            println!("cargo::rerun-if-changed={}", group_path.display());
-
-            let Ok(elf_entries) = fs::read_dir(&group_path) else {
-                continue;
-            };
-            let mut elfs = Vec::new();
-            for elf_entry in elf_entries.flatten() {
-                if !elf_entry.file_type().is_ok_and(|t| t.is_file()) {
-                    continue;
-                }
-                let path = elf_entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("elf") {
-                    continue;
-                }
-                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                elfs.push(file_name.to_string());
-            }
-            if !elfs.is_empty() {
-                elfs.sort();
-                suites
-                    .entry(suite.to_string())
-                    .or_default()
-                    .insert(group_name.to_string(), elfs);
-            }
-        }
-    }
-
-    suites
+// The test binaries compare this list with the ELFs on disk.
+fn write_generated_list(out: &mut String, elfs: &[String]) {
+    writeln!(out, "const GENERATED_FOR: &[&str] = &{elfs:#?};").unwrap();
 }
 
 // Suites whose extensions are implemented in the hart. Everything else in
@@ -205,26 +140,34 @@ fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
 }
 
 fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
-    let isa_dir = manifest_dir.join("riscv-tests/isa");
+    let isa_dir = manifest_dir.join(RISCV_TESTS_DIR);
     println!("cargo::rerun-if-changed={}", isa_dir.display());
 
-    let suites = discover_tests(&isa_dir);
-    if suites.is_empty() {
+    let elfs = discover_riscv_tests(&isa_dir);
+    if elfs.is_empty() {
+        rerun_until_found(out_dir);
         println!(
             "cargo::warning=no built rv64 ELFs found in {} (run `make riscv-tests` first)",
             isa_dir.display()
         );
     }
 
+    let mut suites: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for name in &elfs {
+        let (suite, _) = split_suite_and_case(name).unwrap();
+        suites.entry(suite).or_default().push(name);
+    }
+
     let mut out = String::new();
+    write_generated_list(&mut out, &elfs);
     for (suite, cases) in suites {
-        let mod_name = sanitize_ident(&suite);
+        let mod_name = sanitize_ident(suite);
         writeln!(out, "mod {mod_name} {{").unwrap();
         for name in cases {
-            let (_, case) = split_suite_and_case(&name).unwrap();
+            let (_, case) = split_suite_and_case(name).unwrap();
             let fn_name = sanitize_ident(case);
             writeln!(out, "    #[test]").unwrap();
-            if let Some(reason) = ignore_reason(&suite, &name) {
+            if let Some(reason) = ignore_reason(suite, name) {
                 writeln!(out, "    #[ignore = {reason:?}]").unwrap();
             }
             writeln!(out, "    fn {fn_name}() {{").unwrap();
@@ -238,27 +181,45 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
 }
 
 fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
-    let arch_dir = manifest_dir.join("riscv-arch-test/work/riscvalhalla-rv64gc/elfs");
+    let arch_dir = manifest_dir.join(ARCH_TESTS_DIR);
     println!("cargo::rerun-if-changed={}", arch_dir.display());
 
-    let suites = discover_arch_tests(&arch_dir);
-    if suites.is_empty() {
+    let elfs = discover_arch_tests(&arch_dir);
+    if elfs.is_empty() {
+        rerun_until_found(out_dir);
         println!(
             "cargo::warning=no built riscv-arch-test ELFs found in {} (run `make riscv-arch-test` first)",
             arch_dir.display()
         );
     }
 
+    let mut suites: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for rel_path in &elfs {
+        let mut parts = rel_path.splitn(3, '/');
+        let (suite, group, file_name) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        suites
+            .entry(suite)
+            .or_default()
+            .entry(group)
+            .or_default()
+            .push(file_name);
+    }
+
     let mut out = String::new();
+    write_generated_list(&mut out, &elfs);
     for (suite, groups) in suites {
-        let suite_mod = sanitize_ident(&suite);
+        let suite_mod = sanitize_ident(suite);
         writeln!(out, "#[allow(non_snake_case)]").unwrap();
         writeln!(out, "mod {suite_mod} {{").unwrap();
         for (group, elfs) in groups {
-            let group_mod = sanitize_ident(&group);
+            let group_mod = sanitize_ident(group);
             writeln!(out, "    mod {group_mod} {{").unwrap();
             for file_name in elfs {
-                let stem = file_name.strip_suffix(".elf").unwrap_or(&file_name);
+                let stem = file_name.strip_suffix(".elf").unwrap_or(file_name);
                 let fn_name = sanitize_ident(stem);
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();

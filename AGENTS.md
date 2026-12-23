@@ -198,6 +198,9 @@ dependencies). RTL is intended but not yet present.
   `#[ignore]` via `ENABLED_RISCV_TEST_SUITES` / `IGNORED_RISCV_TESTS` in
   `build.rs` so default `cargo test` stays green while still allowing on-demand
   runs with `--ignored`.
+  `tests/support/elf_discovery.rs` holds the scan. Both suites also have an
+  `every_built_elf_has_a_test` test, which fails if the ELFs on disk are not the
+  ones tests were generated for; `touch build.rs` fixes that.
 
 ## Keeping the arch-test config in step
 

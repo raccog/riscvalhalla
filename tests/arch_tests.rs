@@ -1,5 +1,10 @@
 use std::path::Path;
 
+#[allow(dead_code)]
+#[path = "support/elf_discovery.rs"]
+mod elf_discovery;
+
+use elf_discovery::{ARCH_TESTS_DIR, assert_up_to_date, discover_arch_tests};
 use riscvalhalla::platform::{TOHOST_PASS, setup_arch_platform};
 use riscvalhalla::{Access, Elf, Hart};
 
@@ -26,7 +31,7 @@ fn console_summary(uart_out: &str) -> &str {
 
 fn run_arch_test(rel_path: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("riscv-arch-test/work/riscvalhalla-rv64gc/elfs")
+        .join(ARCH_TESTS_DIR)
         .join(rel_path);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     let tohost_addr = elf
@@ -76,6 +81,12 @@ fn run_arch_test(rel_path: &str) {
         "TIMEOUT {rel_path} after {DEFAULT_ARCH_MAX_STEPS} steps (pc={:#x}, last_trap={:?})\n{uart_out}",
         hart.pc, hart.last_trap
     );
+}
+
+#[test]
+fn every_built_elf_has_a_test() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(ARCH_TESTS_DIR);
+    assert_up_to_date(GENERATED_FOR, &discover_arch_tests(&dir));
 }
 
 include!(concat!(env!("OUT_DIR"), "/arch_tests_gen.rs"));
