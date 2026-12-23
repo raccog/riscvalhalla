@@ -188,3 +188,9 @@ Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initram
 On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
 
 Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).
+
+### Running a KVM guest
+
+    make linux-kvm
+
+boots the same kernel with a small KVM VMM (`config/linux/kvm/vmm.c`) in its initramfs. Type `kvm` at the shell to boot the same `Image` and initramfs again as a guest, in VS-mode behind Sv39x4. `poweroff` in the guest (or `Ctrl-]`) returns to the host's shell. `kvm -m <MiB> -a <bootargs> [Image [initrd]]` changes the defaults (64 MiB, `console=ttyS0 earlycon=sbi`). Scripted: `make linux-kvm LINUX_ARGS='--input "kvm; poweroff\nuname -a\npoweroff\n"'`.

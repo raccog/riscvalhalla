@@ -6,7 +6,10 @@ set -euo pipefail
 # (`opensbi/`, `linux/`, `busybox/`).
 #
 # Usage:
-#   scripts/build-linux.sh [opensbi|kernel|initramfs|all]
+#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|all]
+#
+# `kvm-initramfs` is not part of `all`: it appends the VMM in `config/linux/kvm/`
+# and a copy of the kernel and initramfs, for the guest, to `initramfs.cpio.gz`.
 #
 # Environment overrides:
 #   LINUX_CROSS_COMPILE  RISC-V Linux toolchain prefix (default: riscv64-linux-gnu-)
@@ -224,17 +227,79 @@ build_initramfs() {
     echo "Built ${OUT_DIR}/initramfs.cpio.gz"
 }
 
+build_kvm_initramfs_cmd() {
+    cat <<'EOF'
+set -euo pipefail
+KOUT="$(pwd)/target/linux/build/kernel"
+KVM_OUT="$(pwd)/target/linux/build/kvm"
+OVERLAY="${KVM_OUT}/rootfs"
+FDT_SRC="$(pwd)/linux/scripts/dtc/libfdt"
+
+rm -rf "${OVERLAY}"
+mkdir -p "${OVERLAY}/bin" "${OVERLAY}/guest" "${KVM_OUT}"/include/{linux,asm}
+
+# The toolchain's KVM headers are older than the kernel being run. Export just
+# those: `make headers` would also write netfilter headers whose names differ only
+# in case, which a macOS checkout cannot hold.
+make -s -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" scripts_unifdef
+SRC="$(pwd)/linux"
+(
+    cd "${KOUT}"
+    sh "${SRC}/scripts/headers_install.sh" "${SRC}/include/uapi/linux/kvm.h" "${KVM_OUT}/include/linux/kvm.h"
+    sh "${SRC}/scripts/headers_install.sh" "${SRC}/arch/riscv/include/uapi/asm/kvm.h" "${KVM_OUT}/include/asm/kvm.h"
+)
+"${LINUX_CROSS_COMPILE}gcc" -static -s -O2 -Wall -Wextra \
+    -isystem "${KVM_OUT}/include" -isystem "${FDT_SRC}" \
+    -o "${OVERLAY}/bin/kvm" \
+    config/linux/kvm/vmm.c "${FDT_SRC}"/{fdt,fdt_sw,fdt_strerror}.c
+cp target/linux/Image target/linux/initramfs.cpio.gz "${OVERLAY}/guest/"
+
+# The kernel unpacks concatenated archives in order, so the overlay only has to
+# hold what the plain initramfs lacks.
+(
+    cd "${OVERLAY}"
+    find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 >../overlay.cpio.gz
+)
+cat target/linux/initramfs.cpio.gz "${KVM_OUT}/overlay.cpio.gz" >target/linux/kvm-initramfs.cpio.gz
+EOF
+}
+
+build_kvm_initramfs() {
+    build_kernel
+    build_initramfs
+    local out="${OUT_DIR}/kvm-initramfs.cpio.gz"
+    if [[ -z "${FORCE:-}" && -f "${out}" \
+        && "${out}" -nt "${OUT_DIR}/Image" \
+        && "${out}" -nt "${OUT_DIR}/initramfs.cpio.gz" \
+        && "${out}" -nt "${CFG_DIR}/kvm/vmm.c" ]]; then
+        echo "Up to date: ${out} (set FORCE=1 to rebuild)"
+        return
+    fi
+
+    if use_docker_for_linux; then
+        run_in_docker "$(build_kvm_initramfs_cmd)"
+    else
+        (
+            cd "${ROOT}"
+            export JOBS LINUX_CROSS_COMPILE
+            bash -euo pipefail -c "$(build_kvm_initramfs_cmd)"
+        )
+    fi
+    echo "Built ${out}"
+}
+
 case "${TARGET}" in
     opensbi)   build_opensbi ;;
     kernel)    build_kernel ;;
     initramfs) build_initramfs ;;
+    kvm-initramfs) build_kvm_initramfs ;;
     all)
         build_opensbi
         build_kernel
         build_initramfs
         ;;
     *)
-        echo "Usage: $0 [opensbi|kernel|initramfs|all]" >&2
+        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|all]" >&2
         exit 1
         ;;
 esac

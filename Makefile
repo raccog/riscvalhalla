@@ -11,7 +11,7 @@ PROFILE_OUT  ?= target/profile
 SPIKE        ?= $(HOME)/riscv/spike
 LOCKSTEP_DIR := target/lockstep
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
@@ -73,6 +73,13 @@ linux-images: opensbi linux-kernel linux-initramfs
 linux: linux-images
 	@cargo build --quiet --release --bin linux
 	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
+
+# The same kernel, with a VMM in its initramfs: type `kvm` at the shell to boot
+# a Linux guest in VS-mode.
+linux-kvm: linux-images
+	@scripts/build-linux.sh kvm-initramfs
+	@cargo build --quiet --release --bin linux
+	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/kvm-initramfs.cpio.gz
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add

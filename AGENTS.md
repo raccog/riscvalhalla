@@ -23,6 +23,7 @@ make linux-kernel          # build target/linux/Image from linux/
 make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
 make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
+make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make clean                 # cargo clean
@@ -207,6 +208,12 @@ dependencies). RTL is intended but not yet present.
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
   `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`, SiFive syscon
   poweroff/reboot, interactive TTY (`Ctrl-A x`), and scripted `--input`/`--until`.
+- `config/linux/kvm/vmm.c` — the VMM behind `make linux-kvm`: one vCPU, RAM and
+  a polled 16550, whose MMIO exits exercise guest-page faults, `htinst` and
+  `htval`. It builds the guest's device tree from what KVM reports enabled, so
+  extensions reach a guest only if `src/fdt.rs` lists them for the host. An
+  extension the hart has but `fdt.rs` omits can break a guest even though the
+  host is fine: OpenSBI probes CSRs, while KVM trusts the device tree.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test
