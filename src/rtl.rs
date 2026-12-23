@@ -6,7 +6,7 @@
 //! Each retirement becomes a `Commit`, which the lockstep checker compares with
 //! a `Hart` narrowed to the ISA that the core's `misa` claims.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, c_char};
 use std::path::Path;
 
@@ -18,9 +18,11 @@ use crate::lockstep::{ArchState, Checker, HartReference, Reference};
 use crate::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use crate::{Access, Elf, Hart};
 
-/// Clock cycles per device tick, close to the core's cycles per instruction so
-/// that timer tests see about the interrupt rate the simulator gives them.
-const CYCLES_PER_TICK: u64 = 4;
+/// Clock cycles per device tick. The simulator ticks once a step. This is between
+/// the core's cycles per instruction with memory that answers at once and with
+/// memory that stalls: some arch tests set a timer and expect to reach a WFI
+/// before it goes off.
+const CYCLES_PER_TICK: u64 = 2;
 
 /// A core that retires nothing for this long has hung. WFI does not count.
 const HANG_CYCLES: u64 = 10_000;
@@ -29,29 +31,37 @@ const HANG_CYCLES: u64 = 10_000;
 /// and this often in case the core changes one when it should not.
 const CSR_SCAN_INTERVAL: u64 = 64;
 
+/// The most fetches the core has under way, by the rules of its bus.
+const MAX_FETCHES: usize = 4;
+
+/// More doublewords than the core can have fetched but not yet run.
+const FETCH_HISTORY: usize = 32;
+
 #[repr(C)]
 #[derive(Default)]
 struct DutInputs {
-    imem_ready: bool,
-    imem_err: bool,
-    dmem_ready: bool,
-    dmem_err: bool,
+    imem_req_ready: bool,
+    imem_resp_valid: bool,
+    imem_resp_err: bool,
+    dmem_req_ready: bool,
+    dmem_resp_valid: bool,
+    dmem_resp_err: bool,
     irq_msi: bool,
     irq_mti: bool,
     irq_mei: bool,
     irq_sei: bool,
-    imem_rdata: u64,
-    dmem_rdata: u64,
+    imem_resp_rdata: u64,
+    dmem_resp_rdata: u64,
     mtime: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
 struct DutOutputs {
-    imem_valid: bool,
-    dmem_valid: bool,
-    dmem_we: bool,
-    dmem_be: u8,
+    imem_req_valid: bool,
+    dmem_req_valid: bool,
+    dmem_req_we: bool,
+    dmem_req_be: u8,
     sleeping: bool,
     retire_valid: bool,
     retire_priv: u8,
@@ -65,9 +75,9 @@ struct DutOutputs {
     retire_store_len: u8,
     retire_irq_lines: u8,
     retire_insn: u32,
-    imem_addr: u64,
-    dmem_addr: u64,
-    dmem_wdata: u64,
+    imem_req_addr: u64,
+    dmem_req_addr: u64,
+    dmem_req_wdata: u64,
     retire_pc: u64,
     retire_next_pc: u64,
     retire_trap_tval: u64,
@@ -136,8 +146,9 @@ impl Drop for Model {
 
 #[derive(Debug, Clone, Default)]
 pub struct RtlOptions {
-    /// Makes each bus take a random number of cycles to answer, from this seed.
-    /// Without it they answer in the cycle that asks.
+    /// Makes each bus take a random number of cycles to take a request and to
+    /// answer it, from this seed. Without it they do so at once, and answer in
+    /// the cycle after the request.
     pub stall_seed: Option<u64>,
     pub vcd: Option<std::path::PathBuf>,
     /// Checks the core against Spike rather than the simulator.
@@ -181,6 +192,24 @@ fn spike_reference(_: &Hart) -> Result<Box<dyn Reference>, String> {
     Err("built without Spike: add --features spike".into())
 }
 
+/// An access the data bus has taken and not yet answered.
+struct DataRequest {
+    write: bool,
+    addr: u64,
+    /// The bytes read or written, a bit for each.
+    bytes: u8,
+    data: u64,
+}
+
+/// A doubleword as the core fetched it.
+#[derive(Clone, Copy)]
+struct Fetched {
+    /// How many fetches came before it.
+    order: u64,
+    addr: u64,
+    data: u64,
+}
+
 /// The RTL core with its memory, devices, and reference.
 pub struct RtlCore {
     model: Model,
@@ -189,8 +218,15 @@ pub struct RtlCore {
     checker: Option<Checker>,
     csrs: BTreeMap<u16, u64>,
     stall_state: Option<u64>,
+    fetches: VecDeque<u64>,
+    data_request: Option<DataRequest>,
+    /// The last few fetches, and those of them the core has since stored to.
+    fetched: VecDeque<Fetched>,
+    overwritten: Vec<Fetched>,
     mtime: u64,
     pub cycles: u64,
+    /// Cycles spent waiting in WFI.
+    pub asleep: u64,
     pub retired: u64,
 }
 
@@ -221,13 +257,18 @@ impl RtlCore {
             checker,
             csrs,
             stall_state: options.stall_seed.map(|seed| seed | 1),
+            fetches: VecDeque::new(),
+            data_request: None,
+            fetched: VecDeque::new(),
+            overwritten: Vec::new(),
             mtime: 0,
             cycles: 0,
+            asleep: 0,
             retired: 0,
         })
     }
 
-    /// Whether a bus makes the core wait this cycle: xorshift, three in four.
+    /// Whether a bus makes the core wait this cycle: xorshift, one in two.
     fn stalls(&mut self) -> bool {
         let Some(state) = &mut self.stall_state else {
             return false;
@@ -235,25 +276,30 @@ impl RtlCore {
         *state ^= *state << 13;
         *state ^= *state >> 7;
         *state ^= *state << 17;
-        *state >> 62 != 0
+        *state >> 63 != 0
     }
 
-    fn fetch(&mut self) {
-        let addr = self.model.outputs.imem_addr;
+    fn fetch(&mut self, addr: u64) {
         let (low, high) = (self.system.bus.fetch(addr), self.system.bus.fetch(addr + 4));
         let inputs = &mut self.model.inputs;
-        inputs.imem_err = low.is_err() && high.is_err();
-        inputs.imem_rdata = low.unwrap_or(0) as u64 | (high.unwrap_or(0) as u64) << 32;
+        inputs.imem_resp_err = low.is_err() && high.is_err();
+        let data = low.unwrap_or(0) as u64 | (high.unwrap_or(0) as u64) << 32;
+        inputs.imem_resp_rdata = data;
+        if self.fetched.len() == FETCH_HISTORY {
+            let oldest = self.fetched.pop_front().unwrap();
+            self.overwritten.retain(|f| f.order != oldest.order);
+        }
+        let order = self.fetched.back().map_or(0, |f| f.order + 1);
+        self.fetched.push_back(Fetched { order, addr, data });
     }
 
-    fn access(&mut self) {
-        let outputs = &self.model.outputs;
-        let first = outputs.dmem_be.trailing_zeros() as u64;
-        let len = outputs.dmem_be.count_ones() as u64;
+    fn access(&mut self, request: &DataRequest) {
+        let first = request.bytes.trailing_zeros() as u64;
+        let len = request.bytes.count_ones() as u64;
         let bus = &mut self.system.bus;
         let mut rdata = 0;
         // No bytes means only to ask whether the address can be written.
-        let mut error = len == 0 && !bus.contains(outputs.dmem_addr, 1);
+        let mut error = len == 0 && !bus.contains(request.addr, 1);
         let mut offset = first;
         while offset < first + len {
             // A whole load or store goes to a device as one access, even if
@@ -266,9 +312,9 @@ impl RtlCore {
                     chunk /= 2;
                 }
             }
-            let addr = outputs.dmem_addr + offset;
-            if outputs.dmem_we {
-                let data = outputs.dmem_wdata >> (8 * offset);
+            let addr = request.addr + offset;
+            if request.write {
+                let data = request.data >> (8 * offset);
                 error |= bus.write(addr, chunk, data, Access::Store).is_err();
             } else {
                 match bus.read(addr, chunk, Access::Load) {
@@ -278,19 +324,31 @@ impl RtlCore {
             }
             offset += chunk;
         }
-        self.model.inputs.dmem_err = error;
-        self.model.inputs.dmem_rdata = rdata;
+        if request.write {
+            let hit = self.fetched.iter().filter(|f| f.addr == request.addr);
+            self.overwritten.extend(hit);
+        }
+        self.model.inputs.dmem_resp_err = error;
+        self.model.inputs.dmem_resp_rdata = rdata;
     }
 
     fn cycle(&mut self) {
-        let imem_ready = self.model.outputs.imem_valid && !self.stalls();
-        if imem_ready {
-            self.fetch();
+        // An access is made when it is answered, not when it is asked for. The
+        // instruction then retires at the end of this same cycle, before the
+        // next one's access, so each finds its own in the device log.
+        let imem_answers = !self.fetches.is_empty() && !self.stalls();
+        if imem_answers {
+            let addr = self.fetches.pop_front().unwrap();
+            self.fetch(addr);
         }
-        let dmem_ready = self.model.outputs.dmem_valid && !self.stalls();
-        if dmem_ready {
-            self.access();
+        let mut dmem_answers = false;
+        if self.data_request.is_some() && !self.stalls() {
+            let request = self.data_request.take().unwrap();
+            self.access(&request);
+            dmem_answers = true;
         }
+        let imem_ready = !self.stalls();
+        let dmem_ready = !self.stalls();
         self.cycles += 1;
         if self.cycles.is_multiple_of(CYCLES_PER_TICK) {
             self.system.bus.tick();
@@ -300,14 +358,77 @@ impl RtlCore {
         self.mtime = state.mtime.unwrap_or(self.mtime);
 
         let inputs = &mut self.model.inputs;
-        inputs.imem_ready = imem_ready;
-        inputs.dmem_ready = dmem_ready;
+        inputs.imem_resp_valid = imem_answers;
+        inputs.dmem_resp_valid = dmem_answers;
+        inputs.imem_req_ready = imem_ready;
+        inputs.dmem_req_ready = dmem_ready;
         inputs.irq_msi = state.mip & MIP_MSIP != 0;
         inputs.irq_mti = state.mip & MIP_MTIP != 0;
         inputs.irq_mei = state.mip & MIP_MEIP != 0;
         inputs.irq_sei = state.mip & MIP_SEIP != 0;
         inputs.mtime = self.mtime;
         self.model.cycle();
+
+        let outputs = &self.model.outputs;
+        self.asleep += outputs.sleeping as u64;
+        if outputs.imem_req_valid && imem_ready {
+            self.fetches.push_back(outputs.imem_req_addr);
+            assert!(self.fetches.len() <= MAX_FETCHES, "too many fetches");
+        }
+        if outputs.dmem_req_valid && dmem_ready {
+            assert!(self.data_request.is_none(), "two data accesses at once");
+            self.data_request = Some(DataRequest {
+                write: outputs.dmem_req_we,
+                addr: outputs.dmem_req_addr,
+                bytes: outputs.dmem_req_be,
+                data: outputs.dmem_req_wdata,
+            });
+        }
+    }
+
+    /// The doublewords that this instruction came from, where the core has stored
+    /// to them since and runs what was there before. That is allowed until the
+    /// next FENCE.I.
+    fn stale_code(&self, commit: &Commit) -> Vec<Fetched> {
+        let halves = if commit.insn & 3 == 3 { 2 } else { 1 };
+        let came_from = |half: u64| {
+            let pc = commit.pc.wrapping_add(2 * half);
+            let ran = (commit.insn >> (16 * half)) as u16;
+            self.overwritten.iter().copied().find(|fetched| {
+                // Pages keep the lower 12 bits of an address.
+                let now = self.system.bus.fetch_half(fetched.addr + (pc & 6));
+                (pc ^ fetched.addr) & 0xff8 == 0
+                    && (fetched.data >> (8 * (pc & 6))) as u16 == ran
+                    && now.is_ok_and(|now| now != ran)
+            })
+        };
+        (0..halves).filter_map(came_from).collect()
+    }
+
+    fn check(&mut self, commit: &Commit) -> Result<(), String> {
+        let stale = self.stale_code(commit);
+        // This comes after the search, since the FENCE.I may itself be old code.
+        const FENCE_I: u32 = 0x100f;
+        if commit.insn & 0x707f == FENCE_I && commit.trap.is_none() {
+            self.fetched.clear();
+            self.overwritten.clear();
+        }
+        let Some(checker) = &mut self.checker else {
+            return Ok(());
+        };
+        // The reference has no fetch queue, so it gets the old code for one step.
+        // That is wrong in one rare case: an instruction that loads the very
+        // doubleword it is in.
+        for old in &stale {
+            checker.write_memory(old.addr, &old.data.to_le_bytes());
+        }
+        checker.check(commit).map_err(|d| d.to_string())?;
+        for old in &stale {
+            let now = self.system.bus.read(old.addr, 8, Access::Load);
+            let now = now.map_err(|t| t.to_string())?;
+            checker.write_memory(old.addr, &now.to_le_bytes());
+        }
+        Ok(())
     }
 
     /// Runs the core to its next retirement and checks it. `Ok(None)` means the
@@ -332,9 +453,7 @@ impl RtlCore {
         }
         let commit = self.commit();
         self.retired += 1;
-        if let Some(checker) = &mut self.checker {
-            checker.check(&commit).map_err(|d| d.to_string())?;
-        }
+        self.check(&commit)?;
         Ok(Some(commit))
     }
 

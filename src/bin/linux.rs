@@ -300,7 +300,12 @@ impl Machine {
     fn print_summary(&self) {
         #[cfg(feature = "rtl")]
         if let Self::Rtl { core, .. } = self {
-            eprintln!("{} steps in {} cycles", core.retired, core.cycles);
+            eprintln!(
+                "{} steps in {} cycles, and {} asleep",
+                core.retired,
+                core.cycles - core.asleep,
+                core.asleep
+            );
         }
     }
 

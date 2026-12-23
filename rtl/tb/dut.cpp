@@ -13,15 +13,15 @@
 double sc_time_stamp() { return 0; }
 
 struct DutInputs {
-  uint8_t imem_ready, imem_err;
-  uint8_t dmem_ready, dmem_err;
+  uint8_t imem_req_ready, imem_resp_valid, imem_resp_err;
+  uint8_t dmem_req_ready, dmem_resp_valid, dmem_resp_err;
   uint8_t irq_msi, irq_mti, irq_mei, irq_sei;
-  uint64_t imem_rdata, dmem_rdata, mtime;
+  uint64_t imem_resp_rdata, dmem_resp_rdata, mtime;
 };
 
 struct DutOutputs {
-  uint8_t imem_valid;
-  uint8_t dmem_valid, dmem_we, dmem_be;
+  uint8_t imem_req_valid;
+  uint8_t dmem_req_valid, dmem_req_we, dmem_req_be;
   uint8_t sleeping;
   uint8_t retire_valid, retire_priv, retire_next_priv;
   uint8_t retire_trap, retire_trap_irq, retire_trap_cause;
@@ -29,7 +29,7 @@ struct DutOutputs {
   uint8_t retire_store, retire_store_len;
   uint8_t retire_irq_lines;
   uint32_t retire_insn;
-  uint64_t imem_addr, dmem_addr, dmem_wdata;
+  uint64_t imem_req_addr, dmem_req_addr, dmem_req_wdata;
   uint64_t retire_pc, retire_next_pc, retire_trap_tval, retire_rd_data;
   uint64_t retire_store_addr, retire_store_data, retire_mtime;
 };
@@ -83,31 +83,33 @@ void dut_free(Dut *dut) {
   delete dut;
 }
 
-// Applies the inputs, runs one clock cycle, and reads the outputs that the
-// registers then drive.
+// Applies the inputs and runs one clock cycle. The requests are those the core
+// makes in that cycle, which may depend on the inputs; the rest is what the
+// registers show after it.
 void dut_cycle(Dut *dut, const DutInputs *in, DutOutputs *out) {
   Vtb_top &t = *dut->top;
-  t.imem_ready = in->imem_ready;
-  t.imem_err = in->imem_err;
-  t.imem_rdata = in->imem_rdata;
-  t.dmem_ready = in->dmem_ready;
-  t.dmem_err = in->dmem_err;
-  t.dmem_rdata = in->dmem_rdata;
+  t.imem_req_ready = in->imem_req_ready;
+  t.imem_resp_valid = in->imem_resp_valid;
+  t.imem_resp_err = in->imem_resp_err;
+  t.imem_resp_rdata = in->imem_resp_rdata;
+  t.dmem_req_ready = in->dmem_req_ready;
+  t.dmem_resp_valid = in->dmem_resp_valid;
+  t.dmem_resp_err = in->dmem_resp_err;
+  t.dmem_resp_rdata = in->dmem_resp_rdata;
   t.irq_msi = in->irq_msi;
   t.irq_mti = in->irq_mti;
   t.irq_mei = in->irq_mei;
   t.irq_sei = in->irq_sei;
   t.mtime = in->mtime;
   dut->eval(false);
+  out->imem_req_valid = t.imem_req_valid;
+  out->imem_req_addr = t.imem_req_addr;
+  out->dmem_req_valid = t.dmem_req_valid;
+  out->dmem_req_we = t.dmem_req_we;
+  out->dmem_req_be = t.dmem_req_be;
+  out->dmem_req_addr = t.dmem_req_addr;
+  out->dmem_req_wdata = t.dmem_req_wdata;
   dut->eval(true);
-
-  out->imem_valid = t.imem_valid;
-  out->imem_addr = t.imem_addr;
-  out->dmem_valid = t.dmem_valid;
-  out->dmem_we = t.dmem_we;
-  out->dmem_be = t.dmem_be;
-  out->dmem_addr = t.dmem_addr;
-  out->dmem_wdata = t.dmem_wdata;
   out->sleeping = t.sleeping;
   out->retire_valid = t.retire_valid;
   out->retire_priv = t.retire_priv;

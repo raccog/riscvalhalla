@@ -1,9 +1,28 @@
-// A multicycle RV64IMAC core with M, S and U modes and Sv39: one instruction at
-// a time, in the order fetch, execute, memory.
+// A pipelined RV64IMAC core with M, S and U modes and Sv39. Instructions issue
+// and finish in order:
 //
-// Both buses carry one request at a time. The core holds `valid` and the
-// request until the cycle in which `ready` is high; read data and `err` belong
-// to that same cycle. Addresses are of aligned doublewords.
+//   fetch    (frontend.sv) predict, translate the PC and ask for a doubleword,
+//            then queue what comes back
+//   decode   expand, decode, and read registers, or take results on their way there
+//   execute  ALU, branches, divider
+//   memory   translate the address of a load or store, and send its request
+//   commit   take the answer; do everything that changes CSRs, traps included
+//   write    the register file
+//
+// Nothing changes outside the core or in its CSRs before commit, except that a
+// load or store in memory sends its request, which it does only when the
+// instruction in commit is finishing without a trap. Decode holds back what
+// follows a `serial` instruction, so commit can change CSRs with nothing behind
+// it but fetches.
+//
+// Both buses take a request in a cycle with `req_valid` and `req_ready`, and answer
+// each in order with `resp_valid`, in a later cycle. A request not yet taken may
+// change or go away. Addresses are of aligned doublewords. A memory with
+// synchronous reads can look itself up as the request arrives: bits 11:3 of an
+// address come early in the cycle, and the rest, from a TLB, late. Fetches are
+// speculative and so must have no side effects; up to four are under way at
+// once. The data bus has one access under way at a time, never a speculative
+// one, except that the page-table walker reads there for speculative fetches.
 module core
   import riscv_pkg::*;
 (
@@ -11,20 +30,22 @@ module core
     input logic        rst,
     input logic [63:0] reset_pc,  // where to start, read during reset
 
-    output logic        imem_valid,
-    output logic [63:0] imem_addr,
-    input  logic        imem_ready,
-    input  logic [63:0] imem_rdata,
-    input  logic        imem_err,
+    output logic        imem_req_valid,
+    input  logic        imem_req_ready,
+    output logic [63:0] imem_req_addr,
+    input  logic        imem_resp_valid,
+    input  logic [63:0] imem_resp_rdata,
+    input  logic        imem_resp_err,
 
-    output logic        dmem_valid,
-    output logic        dmem_we,
-    output logic [63:0] dmem_addr,
-    output logic [7:0]  dmem_be,     // bytes read or written
-    output logic [63:0] dmem_wdata,
-    input  logic        dmem_ready,
-    input  logic [63:0] dmem_rdata,
-    input  logic        dmem_err,
+    output logic        dmem_req_valid,
+    input  logic        dmem_req_ready,
+    output logic        dmem_req_we,
+    output logic [63:0] dmem_req_addr,
+    output logic [7:0]  dmem_req_be,     // bytes read or written
+    output logic [63:0] dmem_req_wdata,
+    input  logic        dmem_resp_valid,  // for writes too
+    input  logic [63:0] dmem_resp_rdata,
+    input  logic        dmem_resp_err,
 
     input logic        irq_msi,
     input logic        irq_mti,
@@ -33,7 +54,8 @@ module core
     input logic [63:0] mtime,
 
     // What the core has just done, valid for one cycle per instruction, trap or
-    // interrupt. By then the CSRs hold their new values.
+    // interrupt, in program order. In that cycle the CSRs hold the values that it
+    // left, whatever is behind it in the pipeline.
     output logic        retire_valid,
     output logic [63:0] retire_pc,
     output logic [63:0] retire_next_pc,
@@ -51,173 +73,700 @@ module core
     output logic [63:0] retire_store_addr,
     output logic [3:0]  retire_store_len,
     output logic [63:0] retire_store_data,
-    // The interrupt lines (msi, mti, mei, sei) and time the instruction saw.
+    // The interrupt lines (bit 0 up: msi, mti, mei, sei) and time it saw.
     output logic [3:0]  retire_irq_lines,
     output logic [63:0] retire_mtime,
     output logic        sleeping           // waiting in WFI
 );
-  typedef enum logic [3:0] {
-    S_START,    // sample the interrupt lines, and translate the PC if the TLB can
-    S_FXLATE,   // translate the PC by a page-table walk
-    S_FETCH,
-    S_FXLATE2,  // translate the upper half of an instruction, on the next page
-    S_FETCH2,   // fetch the upper half, from the next doubleword
-    S_EXEC,
-    S_MULDIV,
-    S_XLATE,    // translate the address of a load or store
-    S_XLATE2,   // translate the part that is on the next page
-    S_PROBE,    // see that both pages can be written, before writing either
-    S_PROBE2,
-    S_MEM,      // the first or only bus access of a load or store
-    S_MEM2,     // the rest of one that crosses a doubleword
-    S_AMO,      // the write of an AMO, after S_MEM has read
-    S_WFI,
-    S_TRAP
-  } state_t;
+  // ------------------------------------------------------------- pipeline
 
-  state_t state_q;
-  logic [63:0] pc_q;
-  logic [31:0] fetched_q;  // as fetched, 0 before that
+  // What stays with an instruction from execute to commit.
+  typedef struct packed {
+    logic [63:0] pc;
+    logic [63:0] next_pc;   // of the next instruction to run
+    logic [31:0] fetched;   // 0 if nothing was fetched
+    logic [31:0] insn;      // expanded if compressed
+    unit_t       unit;
+    logic        serial;
+    logic        rd_we;     // never for x0
+    logic        trap;      // it has trapped, and does nothing more
+    logic [5:0]  cause;
+    logic [63:0] tval;
+  } common_t;
 
-  // ------------------------------------------------------ interrupt lines
+  typedef struct packed {
+    common_t     c;
+    alu_op_t     alu_op;
+    logic        word;
+    alu_a_t      a_sel;
+    logic        b_imm;
+    logic [63:0] imm;
+    logic [63:0] rs1_data;
+    logic [63:0] rs2_data;
+    prediction_t prediction;
+  } execute_t;
 
-  // An instruction sees the lines and the time as they were when it began. An
-  // instruction that reads mip or time then agrees with the decision to run it
-  // rather than take an interrupt. WFI alone watches them live.
-  logic [3:0]  irq_in, irq_q, irq_lines;
+  typedef struct packed {
+    common_t     c;
+    logic        irq;        // the trap is an interrupt
+    logic [3:0]  irq_lines;  // as they were when it was decided whether to interrupt
+    logic        final_;     // `result` is what rd gets
+    logic [63:0] result;     // or the address of a load or store
+    logic [63:0] rs2_data;
+  } memory_t;
+
+  // A multi-access instruction makes its accesses from commit.
+  typedef enum logic [2:0] {
+    P_PROBE,   // see that both pages can be written, before writing either
+    P_PROBE2,
+    P_MEM,     // the first or only access
+    P_MEM2,    // the rest of one that crosses a doubleword
+    P_AMO      // the write of an AMO, after P_MEM has read
+  } phase_t;
+
+  function automatic logic is_memory(unit_t unit);
+    return unit inside {UNIT_LOAD, UNIT_STORE, UNIT_LR, UNIT_SC, UNIT_AMO};
+  endfunction
+
+  function automatic logic is_store(unit_t unit);
+    return unit inside {UNIT_STORE, UNIT_SC, UNIT_AMO};
+  endfunction
+
+  logic     x_valid_q, m_valid_q, c_valid_q;
+  execute_t x_q;
+  memory_t  m_q, c_q;
+
+  // A stage's instruction moves on when `_go`; a stage can take one when `_ready`.
+  logic d_go, x_go, m_go, c_done;
+  logic x_ready, m_ready, c_ready;
+
+  // Commit ends what is behind it: at a trap, and again in the next cycle, when
+  // the trap is entered; and after an instruction that changes how fetches work.
+  logic c_trap, c_refetch, trap_q, flush;
+  assign flush = c_trap || c_refetch || trap_q;
+
+  // The interrupt lines come in through a register.
+  logic [3:0]  irq_q;
   logic [63:0] mtime_q;
 
-  assign irq_in = {irq_sei, irq_mei, irq_mti, irq_msi};
+  always_ff @(posedge clk) begin
+    irq_q   <= {irq_sei, irq_mei, irq_mti, irq_msi};
+    mtime_q <= mtime;
+  end
 
-  always_ff @(posedge clk)
-    if (state_q == S_START) begin
-      irq_q   <= irq_in;
-      mtime_q <= mtime;
-    end
+  // ---------------------------------------------------------------- fetch
 
-  assign irq_lines = state_q == S_START || state_q == S_WFI ? irq_in : irq_q;
+  logic        f_valid, f_fault, f_fault_page;
+  logic [63:0] f_pc, f_next_pc, f_fault_addr;
+  logic [31:0] f_insn;
+  prediction_t f_prediction;
 
-  // --------------------------------------------------- decode and operands
+  logic        redirect, x_redirect;
+  logic [63:0] redirect_pc, x_next_pc, trap_vector, epc;
+
+  logic        itlb_req, itlb_hit, itlb_miss, itlb_fault, itlb_fill;
+  logic [63:3] itlb_va, itlb_pa;
+  logic        fetch_walk_fault, walk_fault_pte, walk_cancel;
+
+  logic        train_q;
+  logic [63:1] train_next_q;
+  logic [63:0] train_target_q;
+  logic [1:0]  train_count_q;
+  logic [63:1] train_addr;
+
+  assign redirect = flush || x_redirect;
+
+  always_comb begin
+    if (trap_q) redirect_pc = trap_vector;
+    else if (!flush) redirect_pc = x_next_pc;
+    else redirect_pc = c_q.c.unit inside {UNIT_MRET, UNIT_SRET} ? epc : c_q.c.next_pc;
+  end
+
+  frontend frontend (
+      .clk,
+      .rst,
+      .reset_pc,
+      .redirect,
+      .redirect_pc,
+      .imem_req_valid,
+      .imem_req_ready,
+      .imem_req_addr,
+      .imem_resp_valid,
+      .imem_resp_rdata,
+      .imem_resp_err,
+      .tlb_req(itlb_req),
+      .tlb_va(itlb_va),
+      .tlb_hit(itlb_hit),
+      .tlb_fault(itlb_fault),
+      .tlb_pa(itlb_pa),
+      .walk_fault(fetch_walk_fault),
+      .walk_fault_pte,
+      .walk_cancel,
+      .valid(f_valid),
+      .ready(d_go),
+      .pc(f_pc),
+      .next_pc(f_next_pc),
+      .insn(f_insn),
+      .prediction(f_prediction),
+      .fault(f_fault),
+      .fault_page(f_fault_page),
+      .fault_addr(f_fault_addr),
+      .train(train_q),
+      .train_addr,
+      .train_count(train_count_q),
+      .train_target(train_target_q)
+  );
+
+  // --------------------------------------------------------------- decode
 
   ctrl_t       ctrl;
-  logic [63:0] rs1_data, rs2_data, alu_a, alu_b, alu_result;
-  logic        rd_we;
-  logic [63:0] rd_data;
-  logic        compressed;
-  logic [31:0] insn, expanded;
-  logic [63:0] sequential_pc;
+  logic [31:0] d_insn, expanded;
+  logic        serial_ahead, store_ahead;
+  execute_t    d;
 
-  assign compressed    = fetched_q[1:0] != 2'b11;
-  assign insn          = compressed ? expanded : fetched_q;
-  assign sequential_pc = pc_q + (compressed ? 64'd2 : 64'd4);
+  assign d_insn = f_insn[1:0] == 2'b11 ? f_insn : expanded;
 
   rvc_expander rvc_expander (
-      .c(fetched_q[15:0]),
+      .c(f_insn[15:0]),
       .insn(expanded)
   );
 
   decoder decoder (
-      .insn(insn),
+      .insn(d_insn),
       .ctrl
   );
 
+  logic        w_we_q;
+  logic [4:0]  w_rd_q;
+  logic [63:0] w_data_q;
+  logic [63:0] file_rs1, file_rs2;
+
   regfile regfile (
       .clk,
-      .we(rd_we),
-      .rd(insn[11:7]),
-      .rd_data,
-      .rs1(insn[19:15]),
-      .rs2(insn[24:20]),
-      .rs1_data,
-      .rs2_data
+      .we(w_we_q),
+      .rd(w_rd_q),
+      .rd_data(w_data_q),
+      .rs1(d_insn[19:15]),
+      .rs2(d_insn[24:20]),
+      .rs1_data(file_rs1),
+      .rs2_data(file_rs2)
   );
 
+  // Operands come from the youngest instruction ahead that writes the register.
+  // All are complete when an instruction leaves decode.
+  logic        x_final, c_final;
+  logic [63:0] x_result, c_result;
+  logic [4:0]  rs[2];
+  logic [63:0] file_data[2], operand[2];
+  logic [1:0]  operand_wait;
+
+  assign rs        = '{d_insn[19:15], d_insn[24:20]};
+  assign file_data = '{file_rs1, file_rs2};
+
+  for (genvar i = 0; i < 2; i++) begin : g_operand
+    always_comb begin
+      operand[i]      = file_data[i];
+      operand_wait[i] = 1'b0;
+      if (x_valid_q && x_q.c.rd_we && x_q.c.insn[11:7] == rs[i]) begin
+        operand[i]      = x_result;
+        operand_wait[i] = !x_final;
+      end else if (m_valid_q && m_q.c.rd_we && m_q.c.insn[11:7] == rs[i]) begin
+        operand[i]      = m_q.result;
+        operand_wait[i] = !m_q.final_;
+      end else if (c_valid_q && c_q.c.rd_we && c_q.c.insn[11:7] == rs[i]) begin
+        operand[i]      = c_result;
+        operand_wait[i] = !c_final;
+      end else if (w_we_q && w_rd_q == rs[i]) operand[i] = w_data_q;
+    end
+  end
+
+  assign serial_ahead = (x_valid_q && x_q.c.serial) || (m_valid_q && m_q.c.serial)
+      || (c_valid_q && c_q.c.serial);
+
+  // A store may be to a device and change an interrupt line. The spec promises
+  // nothing about when that is seen, but programs that clear a timer and then
+  // enable its interrupt, or change the CSRs their handler relies on, are better
+  // off if a CSR instruction waits to see it.
+  assign store_ahead = (x_valid_q && is_store(x_q.c.unit)) || (m_valid_q && is_store(m_q.c.unit))
+      || (c_valid_q && is_store(c_q.c.unit));
+
+  assign d_go = f_valid && x_ready && !serial_ahead && !(ctrl.serial && store_ahead)
+      && (f_fault || (!(ctrl.rs1_re && operand_wait[0]) && !(ctrl.rs2_re && operand_wait[1])));
+
   always_comb begin
-    unique case (ctrl.a_sel)
-      A_PC:    alu_a = pc_q;
+    d.c = '{
+        pc: f_pc,
+        next_pc: f_next_pc,
+        fetched: f_fault ? '0 : f_insn,
+        insn: d_insn,
+        unit: f_fault ? UNIT_ALU : ctrl.unit,
+        serial: ctrl.serial && !f_fault,
+        rd_we: ctrl.rd_we && ctrl.unit != UNIT_ILLEGAL && d_insn[11:7] != 5'd0 && !f_fault,
+        trap: f_fault,
+        cause: f_fault_page ? EXC_INSTR_PAGE : EXC_INSTR_ACCESS,
+        tval: f_fault_addr
+    };
+    d.alu_op     = ctrl.alu_op;
+    d.word       = ctrl.word;
+    d.a_sel      = ctrl.a_sel;
+    d.b_imm      = ctrl.b_imm;
+    d.imm        = ctrl.imm;
+    d.rs1_data   = operand[0];
+    d.rs2_data   = operand[1];
+    d.prediction = f_prediction;
+  end
+
+  assign x_ready = !x_valid_q || x_go;
+
+  always_ff @(posedge clk) begin
+    if (rst || flush) x_valid_q <= 1'b0;
+    else if (x_ready) x_valid_q <= d_go && !x_redirect;
+    if (x_ready) x_q <= d;
+  end
+
+  // -------------------------------------------------------------- execute
+
+  logic [63:0] alu_a, alu_b, alu_result, x_target;
+  logic [2:0]  x_funct3;
+  logic        x_first_q;  // the first cycle an instruction is here
+
+  assign x_funct3 = x_q.c.insn[14:12];
+
+  always_ff @(posedge clk) x_first_q <= x_ready;
+
+  always_comb begin
+    unique case (x_q.a_sel)
+      A_PC:    alu_a = x_q.c.pc;
       A_ZERO:  alu_a = '0;
-      default: alu_a = rs1_data;
+      default: alu_a = x_q.rs1_data;
     endcase
-    alu_b = ctrl.b_imm ? ctrl.imm : rs2_data;
+    alu_b = x_q.b_imm ? x_q.imm : x_q.rs2_data;
   end
 
   alu alu (
-      .op(ctrl.alu_op),
-      .word(ctrl.word),
+      .op(x_q.alu_op),
+      .word(x_q.word),
       .a(alu_a),
       .b(alu_b),
       .result(alu_result)
   );
 
-  logic [2:0] funct3;
-  logic       branch_taken;
-  assign funct3 = insn[14:12];
+  // Every instruction is checked against its prediction, since the predictor may
+  // take anything for a branch.
+  logic branch_condition, x_taken, x_mispredicted;
 
   always_comb begin
-    unique case (funct3[2:1])
-      2'b00:   branch_taken = rs1_data == rs2_data;
-      2'b10:   branch_taken = $signed(rs1_data) < $signed(rs2_data);
-      default: branch_taken = rs1_data < rs2_data;
+    unique case (x_funct3[2:1])
+      2'b00:   branch_condition = x_q.rs1_data == x_q.rs2_data;
+      2'b10:   branch_condition = $signed(x_q.rs1_data) < $signed(x_q.rs2_data);
+      default: branch_condition = x_q.rs1_data < x_q.rs2_data;
     endcase
-    if (funct3[0]) branch_taken = !branch_taken;
+    if (x_funct3[0]) branch_condition = !branch_condition;
   end
 
-  logic        muldiv_start, muldiv_done;
-  logic [63:0] muldiv_result;
+  // Whether a + b == sum, without a carry chain: each bit of the sum tells what
+  // was carried into it, and the bits below tell what should have been.
+  function automatic logic sum_is(logic [63:0] a, logic [63:0] b, logic [63:0] sum);
+    logic [63:0] carry_in, carry_out, shifted;
+    carry_in  = a ^ b ^ sum;
+    carry_out = (a & b) | ((a | b) & ~sum);
+    shifted   = carry_out << 1;
+    return carry_in == shifted;
+  endfunction
 
-  muldiv muldiv (
+  logic x_target_right;
+  assign x_target_right = sum_is(alu_a, alu_b,
+                                 {x_q.prediction.target[63:1], alu_a[0] ^ alu_b[0]});
+
+  assign x_taken = x_q.c.unit inside {UNIT_JAL, UNIT_JALR}
+      || (x_q.c.unit == UNIT_BRANCH && branch_condition);
+  assign x_target       = {alu_result[63:1], 1'b0};
+  assign x_next_pc      = x_taken ? x_target : x_q.c.next_pc;
+  assign x_mispredicted = x_taken
+      ? !x_q.prediction.taken || !x_target_right : x_q.prediction.taken;
+  assign x_redirect     = x_valid_q && x_first_q && !x_q.c.trap && x_mispredicted;
+
+  // A taken branch gets an entry; one that is not taken only wears its entry out.
+  always_ff @(posedge clk) begin
+    train_q        <= !rst && x_valid_q && x_first_q && !x_q.c.trap
+        && (x_taken || x_q.prediction.hit);
+    train_next_q   <= x_q.c.next_pc[63:1];
+    train_target_q <= x_taken ? x_target : x_q.prediction.target;
+    if (!x_q.prediction.hit) train_count_q <= 2'd2;
+    else if (x_taken) train_count_q <= x_q.prediction.count + 2'(x_q.prediction.count != 2'd3);
+    else train_count_q <= x_q.prediction.count - 2'(x_q.prediction.count != 2'd0);
+  end
+  assign train_addr = train_next_q - 63'd1;
+
+  logic        div_done;
+  logic [63:0] div_result, mul_result;
+
+  divider divider (
       .clk,
       .rst,
-      .start(muldiv_start),
-      .funct3,
-      .word(ctrl.word),
-      .a(rs1_data),
-      .b(rs2_data),
-      .done(muldiv_done),
-      .result(muldiv_result)
+      .start(x_valid_q && x_first_q && x_q.c.unit == UNIT_DIV),
+      .funct3(x_funct3[1:0]),
+      .word(x_q.word),
+      .a(x_q.rs1_data),
+      .b(x_q.rs2_data),
+      .done(div_done),
+      .result(div_result)
   );
 
-  // ----------------------------------------------------------------- CSRs
+  multiplier multiplier (
+      .clk,
+      .operands_en(x_go),
+      .funct3(x_funct3[1:0]),
+      .word(x_q.word),
+      .a(x_q.rs1_data),
+      .b(x_q.rs2_data),
+      .product_en(m_go),
+      .result_funct3(c_q.c.insn[13:12]),
+      .result_word(c_q.c.insn[3]),
+      .result(mul_result)
+  );
 
-  logic        csr_commit, csr_illegal, trap_commit, mret_commit, sret_commit, done;
-  logic [63:0] csr_rdata, trap_vector, epc;
-  logic        irq_valid, irq_wake;
+  logic x_done;
+  assign x_done  = x_q.c.unit != UNIT_DIV || (div_done && !x_first_q);
+  assign x_final = x_done && x_q.c.unit inside {UNIT_ALU, UNIT_JAL, UNIT_JALR, UNIT_DIV};
+  assign x_go    = x_valid_q && x_done && m_ready;
+
+  always_comb begin
+    unique case (x_q.c.unit)
+      UNIT_JAL, UNIT_JALR: x_result = x_q.c.next_pc;
+      UNIT_DIV:            x_result = div_result;
+      default:             x_result = alu_result;
+    endcase
+  end
+
+  // An instruction is interrupted, or not, as it enters the memory stage. The
+  // lines it saw then go along, so that if it reads mip it agrees.
+  memory_t     x;
+  logic        irq_valid;
   logic [5:0]  irq_cause;
-  priv_t       priv, data_priv;
-  logic        tvm, tw, tsr, sum, mxr;
-  logic        satp_sv39;
-  logic [15:0] satp_asid;
-  logic [43:0] satp_ppn;
 
-  // The trap being taken, set up by whichever state finds it.
-  logic        trap_irq_q;
+  always_comb begin
+    x.c         = x_q.c;
+    x.c.next_pc = x_next_pc;
+    x.irq       = irq_valid;
+    x.irq_lines = irq_q;
+    x.final_    = x_final;
+    x.result    = x_result;
+    x.rs2_data  = x_q.rs2_data;
+    if (irq_valid) begin
+      x.c.trap    = 1'b1;
+      x.c.cause   = irq_cause;
+      x.c.tval    = '0;
+      x.c.fetched = '0;
+    end
+  end
+
+  assign m_ready = !m_valid_q || m_go;
+
+  always_ff @(posedge clk) begin
+    if (rst || flush) m_valid_q <= 1'b0;
+    else if (m_ready) m_valid_q <= x_go;
+    if (m_ready) m_q <= x;
+  end
+
+  // --------------------------------------------------------------- memory
+
+  // An access is laid out over two doublewords; the second is used only when
+  // the address is misaligned enough to reach it.
+  function automatic logic [15:0] byte_enables(logic [1:0] size, logic [2:0] offset);
+    return 16'((16'd1 << (4'd1 << size)) - 16'd1) << offset;
+  endfunction
+
+  logic        m_access, m_misaligned, m_crosses, m_crosses_page, m_simple, m_request;
+  logic        m_second_q;     // translating the second page of an access across two
+  logic [63:0] m_va_q;         // the address to translate
+  logic [15:0] m_be;
+  access_t     m_access_type;
+  logic        dtlb_hit, dtlb_miss, dtlb_fault, dtlb_fill, data_walk_fault, m_fault;
+  logic [63:3] dtlb_pa;
+  priv_t       priv, data_priv;
+
+  assign m_be           = byte_enables(m_q.c.insn[13:12], m_q.result[2:0]);
+  assign m_crosses      = m_be[15:8] != 8'b0;
+  assign m_crosses_page = m_crosses && m_q.result[11:3] == '1;
+  // Atomics must be aligned. Loads and stores need not be.
+  assign m_misaligned = m_crosses || (m_q.c.insn[12] ? m_q.result[2:0] != '0 : m_q.result[1:0] != '0);
+  assign m_access = m_valid_q && !m_q.c.trap && is_memory(m_q.c.unit)
+      && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || !m_misaligned);
+  assign m_access_type = m_q.c.unit inside {UNIT_LOAD, UNIT_LR} ? ACCESS_LOAD : ACCESS_STORE;
+  assign m_fault       = dtlb_fault || data_walk_fault;
+
+  // One access that needs nothing else is sent from here. The rest wait for
+  // commit, where they have the bus to themselves.
+  assign m_simple  = m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} && !m_crosses;
+  assign m_request = m_access && m_simple && dtlb_hit && c_ready;
+
+  logic m_accept;
+
+  always_comb begin
+    m_go = m_valid_q && c_ready;
+    if (m_access && !m_fault) begin
+      if (!dtlb_hit || (m_crosses_page && !m_second_q)) m_go = 1'b0;
+      if (m_simple && !m_accept) m_go = 1'b0;
+    end
+  end
+
+  logic [63:3] m_first_pa_q;
+
+  always_ff @(posedge clk) begin
+    if (m_ready) begin
+      m_second_q <= 1'b0;
+      m_va_q     <= alu_result;
+    end else if (m_access && dtlb_hit && m_crosses_page && !m_second_q) begin
+      m_second_q   <= 1'b1;
+      m_va_q       <= {m_va_q[63:12] + 52'd1, 12'b0};
+      m_first_pa_q <= dtlb_pa;
+    end
+  end
+
+  memory_t m;
+  always_comb begin
+    m = m_q;
+    if (m_valid_q && !m_q.c.trap && is_memory(m_q.c.unit)) begin
+      if (!m_access) begin
+        m.c.trap  = 1'b1;
+        m.c.cause = m_q.c.unit == UNIT_LR ? EXC_LOAD_MISALIGNED : EXC_STORE_MISALIGNED;
+        m.c.tval  = m_q.result;
+      end else if (m_fault) begin
+        m.c.trap = 1'b1;
+        m.c.tval = m_va_q;
+        if (!dtlb_fault && walk_fault_pte)
+          m.c.cause = m_access_type == ACCESS_LOAD ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
+        else m.c.cause = m_access_type == ACCESS_LOAD ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
+      end
+    end
+  end
+
+  // --------------------------------------------------------------- commit
+
+  phase_t      phase_q, phase_d;
+  logic        sent_q;                   // the request of this phase
+  logic [63:3] c_pa_q, c_second_pa_q;
+  logic [15:0] c_be;
+  logic        c_crosses, c_crosses_page, c_access, c_load, c_request, c_answer, c_last;
+
+  assign c_ready = !c_valid_q || c_done;
+
+  always_ff @(posedge clk) begin
+    if (rst || flush) c_valid_q <= 1'b0;
+    else if (c_ready) c_valid_q <= m_go;
+    if (c_ready) begin
+      c_q     <= m;
+      sent_q  <= m_simple;
+      phase_q <= m_q.c.unit == UNIT_STORE && m_crosses_page ? P_PROBE : P_MEM;
+      c_pa_q  <= m_second_q ? m_first_pa_q : dtlb_pa;
+      // On the same page unless that has been translated for itself.
+      c_second_pa_q <= m_second_q ? dtlb_pa : {dtlb_pa[63:12], dtlb_pa[11:3] + 9'd1};
+    end else if (c_answer) begin
+      sent_q  <= 1'b0;
+      phase_q <= phase_d;
+    end else if (c_accept) sent_q <= 1'b1;
+  end
+
+  assign c_be           = byte_enables(c_q.c.insn[13:12], c_q.result[2:0]);
+  assign c_crosses      = c_be[15:8] != 8'b0;
+  assign c_crosses_page = c_crosses && c_q.result[11:3] == '1;
+  assign c_access       = c_valid_q && !c_q.c.trap && is_memory(c_q.c.unit);
+  assign c_load         = c_q.c.unit inside {UNIT_LOAD, UNIT_LR};
+  assign c_request      = c_access && !sent_q;
+
+  always_comb begin
+    c_last  = 1'b0;
+    phase_d = P_MEM;
+    unique case (phase_q)
+      P_PROBE:  phase_d = P_PROBE2;
+      P_PROBE2: phase_d = P_MEM;
+      P_MEM: begin
+        c_last  = !c_crosses && c_q.c.unit != UNIT_AMO;
+        phase_d = c_crosses ? P_MEM2 : P_AMO;
+      end
+      default: c_last = 1'b1;
+    endcase
+  end
+
+  // The first doubleword of a load, or the value an AMO read.
+  logic [63:0]  load_q, load_data, amo_result, store_data;
+  logic [127:0] c_wdata, c_rdata;
+
+  always_comb begin
+    c_rdata   = phase_q == P_MEM2 ? {dmem_resp_rdata, load_q} : {64'b0, dmem_resp_rdata};
+    load_data = 64'(c_rdata >> {c_q.result[2:0], 3'b000});
+    unique case (c_q.c.insn[14:12])
+      3'b000:  load_data = {{56{load_data[7]}}, load_data[7:0]};
+      3'b001:  load_data = {{48{load_data[15]}}, load_data[15:0]};
+      3'b010:  load_data = {{32{load_data[31]}}, load_data[31:0]};
+      3'b100:  load_data = {56'b0, load_data[7:0]};
+      3'b101:  load_data = {48'b0, load_data[15:0]};
+      3'b110:  load_data = {32'b0, load_data[31:0]};
+      default: ;
+    endcase
+  end
+
+  always_ff @(posedge clk)
+    if (c_answer && phase_q == P_MEM) load_q <= c_q.c.unit == UNIT_AMO ? load_data : dmem_resp_rdata;
+
+  amo_alu amo_alu (
+      .funct5(c_q.c.insn[31:27]),
+      .word(!c_q.c.insn[12]),
+      .old(load_q),
+      .rs2(c_q.rs2_data),
+      .result(amo_result)
+  );
+
+  assign store_data = c_q.c.unit == UNIT_AMO ? amo_result : c_q.rs2_data;
+  assign c_wdata    = {64'b0, store_data} << {c_q.result[2:0], 3'b000};
+
+  // LR reserves the doubleword it reads from. An SC must match its size. Both
+  // act only from commit, so this is the one place where another core's write
+  // would have to end a reservation.
+  logic        reserved_q, reserved_double_q, sc_success;
+  logic [63:3] reserved_addr_q;
+
+  assign sc_success = reserved_q && reserved_double_q == c_q.c.insn[12] && reserved_addr_q == c_pa_q;
+
+  always_ff @(posedge clk) begin
+    if (rst) reserved_q <= 1'b0;
+    else if (c_answer && !dmem_resp_err && c_q.c.unit == UNIT_LR) begin
+      reserved_q        <= 1'b1;
+      reserved_double_q <= c_q.c.insn[12];
+      reserved_addr_q   <= c_pa_q;
+    end else if (c_answer && !dmem_resp_err && c_q.c.unit == UNIT_SC) reserved_q <= 1'b0;
+  end
+
+  // CSRs and the other SYSTEM instructions. These take one cycle to see if they
+  // are legal and act in the next, which keeps the CSRs' read path out of the one
+  // that starts at a trap and stops the whole pipeline.
+  logic        csr_illegal, irq_wake, tvm, tw, tsr, c_illegal, waiting_q;
+  logic        checked_q, illegal_q;
+  logic [63:0] csr_rdata;
+  logic [5:0]  c_cause;
+  logic [63:0] c_tval;
+
+  always_comb begin
+    c_illegal = 1'b0;
+    unique case (c_q.c.unit)
+      UNIT_CSR:    c_illegal = csr_illegal;
+      UNIT_MRET:   c_illegal = priv != PRIV_M;
+      UNIT_SRET:   c_illegal = priv == PRIV_U || (priv == PRIV_S && tsr);
+      UNIT_SFENCE: c_illegal = priv == PRIV_U || (priv == PRIV_S && tvm);
+      // With TW the time S-mode may wait is none at all.
+      UNIT_WFI:    c_illegal = priv == PRIV_U || (priv == PRIV_S && tw && !irq_wake);
+      default: ;
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    checked_q <= c_valid_q && c_q.c.serial && !flush && !c_done;
+    if (!checked_q) illegal_q <= c_illegal;
+  end
+
+  always_comb begin
+    c_trap  = 1'b0;
+    c_cause = c_q.c.cause;
+    c_tval  = c_q.c.tval;
+    if (c_q.c.trap) c_trap = 1'b1;
+    else if (is_memory(c_q.c.unit)) begin
+      c_trap  = c_answer && dmem_resp_err;
+      c_cause = c_load ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
+      c_tval  = c_q.result;
+      if (c_crosses_page && phase_q inside {P_PROBE2, P_MEM2})
+        c_tval = {c_q.result[63:12] + 52'd1, 12'b0};
+    end else if (c_q.c.unit == UNIT_ECALL) begin
+      c_trap  = 1'b1;
+      c_cause = EXC_ECALL_U | {4'b0, priv};
+      c_tval  = '0;
+    end else if (c_q.c.unit == UNIT_EBREAK) begin
+      c_trap  = 1'b1;
+      c_cause = EXC_BREAKPOINT;
+      c_tval  = c_q.c.pc;
+    end else begin
+      c_trap  = c_q.c.unit == UNIT_ILLEGAL || (checked_q && illegal_q);
+      c_cause = EXC_ILLEGAL;
+      c_tval  = {32'b0, c_q.c.fetched};
+    end
+    if (!c_valid_q) c_trap = 1'b0;
+  end
+
+  always_comb begin
+    c_done = c_valid_q && !c_trap;
+    if (c_access) c_done = c_done && c_answer && c_last;
+    if (c_q.c.serial) c_done = c_done && checked_q;
+    // Whoever reads the lines here sees those of the first cycle, but WFI goes
+    // on watching.
+    if (c_q.c.unit == UNIT_WFI) c_done = c_done && irq_wake;
+  end
+
+  always_ff @(posedge clk)
+    waiting_q <= !rst && c_valid_q && !c_trap && !c_done && checked_q
+        && c_q.c.unit == UNIT_WFI;
+
+  assign c_refetch = c_done && (c_q.c.unit inside {UNIT_MRET, UNIT_SRET, UNIT_SFENCE, UNIT_FENCE_I}
+      || (c_q.c.unit == UNIT_CSR && c_q.c.insn[31:20] == CSR_SATP));
+
+  assign c_final = c_q.final_ || c_q.c.unit == UNIT_MUL || (c_access && c_answer && c_last);
+
+  always_comb begin
+    unique case (c_q.c.unit)
+      UNIT_MUL:           c_result = mul_result;
+      UNIT_LOAD, UNIT_LR: c_result = load_data;
+      UNIT_SC:            c_result = {63'b0, !sc_success};
+      UNIT_AMO:           c_result = load_q;
+      default:            c_result = c_q.result;
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    w_we_q   <= !rst && c_done && c_q.c.rd_we;
+    w_rd_q   <= c_q.c.insn[11:7];
+    w_data_q <= c_q.c.unit == UNIT_CSR ? csr_rdata : c_result;
+  end
+
+  // A trap is entered in the cycle after it is found. The rest of what it needs
+  // stays in `c_q`.
   logic [5:0]  trap_cause_q;
   logic [63:0] trap_tval_q;
+
+  always_ff @(posedge clk) begin
+    trap_q <= !rst && c_trap;
+    if (c_trap) begin
+      trap_cause_q <= c_cause;
+      trap_tval_q  <= c_tval;
+    end
+  end
+
+  logic        sum, mxr, satp_sv39;
+  logic [15:0] satp_asid;
+  logic [43:0] satp_ppn;
+  logic [2:0]  c_funct3;
+  assign c_funct3 = c_q.c.insn[14:12];
 
   csr csr (
       .clk,
       .rst,
-      .irq_msi(irq_lines[0]),
-      .irq_mti(irq_lines[1]),
-      .irq_mei(irq_lines[2]),
-      .irq_sei(irq_lines[3]),
+      .irq_lines(irq_q),
+      .irq_lines_seen(waiting_q ? irq_q : c_q.irq_lines),
       .mtime(mtime_q),
-      .valid(ctrl.unit == UNIT_CSR),
-      .commit(csr_commit),
-      .addr(insn[31:20]),
-      .op(funct3[1:0]),
-      .writes(funct3[1:0] == 2'b01 || insn[19:15] != 5'd0),
-      .operand(funct3[2] ? {59'b0, insn[19:15]} : rs1_data),
+      .valid(c_q.c.unit == UNIT_CSR),
+      .commit(c_done && c_q.c.unit == UNIT_CSR),
+      .addr(c_q.c.insn[31:20]),
+      .op(c_funct3[1:0]),
+      .writes(c_funct3[1:0] == 2'b01 || c_q.c.insn[19:15] != 5'd0),
+      .operand(c_funct3[2] ? {59'b0, c_q.c.insn[19:15]} : c_q.result),
       .rdata(csr_rdata),
       .illegal(csr_illegal),
-      .trap(trap_commit),
-      .trap_irq(trap_irq_q),
+      .trap(trap_q),
+      .trap_irq(c_q.irq),
       .trap_cause(trap_cause_q),
       .trap_tval(trap_tval_q),
-      .trap_pc(pc_q),
-      .mret(mret_commit),
-      .sret(sret_commit),
-      .retire(done && !trap_commit),
+      .trap_pc(c_q.c.pc),
+      .mret(c_done && c_q.c.unit == UNIT_MRET),
+      .sret(c_done && c_q.c.unit == UNIT_SRET),
+      .retire(c_done),
       .trap_vector,
       .epc,
       .privilege(priv),
@@ -237,384 +786,162 @@ module core
 
   // --------------------------------------------------------- translation
 
-  logic        xlate_fetch, xlate_next, xlate_req, xlate_done, xlate_fault, xlate_fault_pte;
-  logic        fence_commit;
-  access_t     xlate_access;
-  logic [63:0] ea_q, xlate_base, next_page, xlate_va;
-  logic [63:3] xlate_pa;
-  logic        ptw_valid;
+  tlb_entry_t  fill_entry;
+  logic        fence, fence_by_va, fence_by_asid;
+  logic        ptw_valid, ptw_accept, ptw_answer;
   logic [63:0] ptw_addr;
 
-  assign xlate_fetch = state_q inside {S_START, S_FXLATE, S_FXLATE2};
-  assign xlate_next  = state_q inside {S_FXLATE2, S_XLATE2, S_PROBE2, S_MEM2};
-  assign xlate_req   = (state_q == S_START && !irq_valid)
-      || state_q inside {S_FXLATE, S_FXLATE2, S_XLATE, S_XLATE2};
-  assign xlate_base  = xlate_fetch ? pc_q : ea_q;
-  assign next_page   = {xlate_base[63:12] + 52'd1, 12'b0};
-  assign xlate_va    = xlate_next ? next_page : xlate_base;
+  assign fence         = c_done && c_q.c.unit == UNIT_SFENCE;
+  assign fence_by_va   = c_q.c.insn[19:15] != 5'd0;
+  assign fence_by_asid = c_q.c.insn[24:20] != 5'd0;
 
-  always_comb begin
-    if (xlate_fetch) xlate_access = ACCESS_FETCH;
-    else if (ctrl.unit inside {UNIT_LOAD, UNIT_LR}) xlate_access = ACCESS_LOAD;
-    else xlate_access = ACCESS_STORE;
-  end
-
-  mmu mmu (
+  tlb itlb (
       .clk,
       .rst,
       .sv39(satp_sv39),
       .asid(satp_asid),
+      .sum,
+      .mxr,
+      .req(itlb_req),
+      .access(ACCESS_FETCH),
+      .priv,
+      .va(itlb_va),
+      .hit(itlb_hit),
+      .miss(itlb_miss),
+      .fault(itlb_fault),
+      .pa(itlb_pa),
+      .fill(itlb_fill),
+      .fill_entry,
+      .fence,
+      .fence_by_va,
+      .fence_va(c_q.result[38:12]),
+      .fence_by_asid,
+      .fence_asid(c_q.rs2_data[15:0])
+  );
+
+  tlb dtlb (
+      .clk,
+      .rst,
+      .sv39(satp_sv39),
+      .asid(satp_asid),
+      .sum,
+      .mxr,
+      .req(m_access),
+      .access(m_access_type),
+      .priv(data_priv),
+      .va(m_va_q[63:3]),
+      .hit(dtlb_hit),
+      .miss(dtlb_miss),
+      .fault(dtlb_fault),
+      .pa(dtlb_pa),
+      .fill(dtlb_fill),
+      .fill_entry,
+      .fence,
+      .fence_by_va,
+      .fence_va(c_q.result[38:12]),
+      .fence_by_asid,
+      .fence_asid(c_q.rs2_data[15:0])
+  );
+
+  // A walk for data waits until commit is empty: by then nothing can stop the
+  // access, and earlier stores to the page tables have been made.
+  ptw ptw (
+      .clk,
+      .rst,
+      .asid(satp_asid),
       .root(satp_ppn),
       .sum,
       .mxr,
-      .req(xlate_req),
-      .access(xlate_access),
-      .priv(xlate_fetch ? priv : data_priv),
-      .va(xlate_va[63:3]),
-      .done(xlate_done),
-      .fault(xlate_fault),
-      .fault_pte(xlate_fault_pte),
-      .pa(xlate_pa),
-      .fence(fence_commit),
-      .fence_by_va(insn[19:15] != 5'd0),
-      .fence_va(rs1_data[38:12]),
-      .fence_by_asid(insn[24:20] != 5'd0),
-      .fence_asid(rs2_data[15:0]),
-      .ptw_valid,
-      .ptw_addr,
-      .ptw_ready(dmem_ready),
-      .ptw_rdata(dmem_rdata),
-      .ptw_err(dmem_err)
+      .data_req(dtlb_miss && !c_valid_q),
+      .data_access(m_access_type),
+      .data_priv,
+      .data_vpn(m_va_q[38:12]),
+      .fetch_req(itlb_miss),
+      .fetch_priv(priv),
+      .fetch_vpn(itlb_va[38:12]),
+      .data_fill(dtlb_fill),
+      .data_fault(data_walk_fault),
+      .fetch_fill(itlb_fill),
+      .fetch_fault(fetch_walk_fault),
+      .fault_pte(walk_fault_pte),
+      .fill_entry,
+      .fetch_cancel(walk_cancel),
+      .abort(fence || (c_refetch && c_q.c.unit == UNIT_CSR)),
+      .mem_valid(ptw_valid),
+      .mem_addr(ptw_addr),
+      .mem_accept(ptw_accept),
+      .mem_resp(ptw_answer),
+      .mem_rdata(dmem_resp_rdata),
+      .mem_err(dmem_resp_err)
   );
 
-  // The doublewords of the access under way, for either bus. The second is the
-  // next one, unless that is on another page and so translated for itself.
-  logic [63:3] pa_q, pa_next_q;
+  // ------------------------------------------------------------- data bus
 
-  always_ff @(posedge clk)
-    if (xlate_req && xlate_done) begin
-      if (xlate_next) pa_next_q <= xlate_pa;
-      else begin
-        pa_q      <= xlate_pa;
-        pa_next_q <= {xlate_pa[63:12], xlate_pa[11:3] + 9'd1};
-      end
-    end
+  logic dmem_busy_q, dmem_for_ptw_q, dmem_free, accepted, c_accept;
 
-  // ------------------------------------------------------- loads and stores
-
-  // An access is laid out over two doublewords; the second is used only when
-  // the address is misaligned enough to reach it.
-  logic [63:0]  load_q, store_data;
-  logic [15:0]  mem_be;
-  logic [127:0] mem_wdata, mem_rdata;
-  logic         mem_crosses, mem_crosses_page;
-  logic [63:0]  load_data;
-
-  always_comb begin
-    mem_be = 16'((16'd1 << (4'd1 << funct3[1:0])) - 16'd1) << ea_q[2:0];
-    mem_crosses = mem_be[15:8] != 8'b0;
-    mem_crosses_page = mem_crosses && ea_q[11:3] == '1;
-    mem_wdata = {64'b0, store_data} << {ea_q[2:0], 3'b000};
-    mem_rdata = state_q == S_MEM2 ? {dmem_rdata, load_q} : {64'b0, dmem_rdata};
-    load_data = 64'(mem_rdata >> {ea_q[2:0], 3'b000});
-    unique case (funct3)
-      3'b000:  load_data = {{56{load_data[7]}}, load_data[7:0]};
-      3'b001:  load_data = {{48{load_data[15]}}, load_data[15:0]};
-      3'b010:  load_data = {{32{load_data[31]}}, load_data[31:0]};
-      3'b100:  load_data = {56'b0, load_data[7:0]};
-      3'b101:  load_data = {48'b0, load_data[15:0]};
-      3'b110:  load_data = {32'b0, load_data[31:0]};
-      default: ;
-    endcase
-  end
-
-  // The value an AMO read is in load_q while it writes.
-  logic [63:0] amo_result;
-
-  amo_alu amo_alu (
-      .funct5(insn[31:27]),
-      .word(!funct3[0]),
-      .old(load_q),
-      .rs2(rs2_data),
-      .result(amo_result)
-  );
-
-  assign store_data = state_q == S_AMO ? amo_result : rs2_data;
-
-  // LR reserves the doubleword it reads from. An SC must match its size.
-  logic        reserved_q, reserved_double_q, sc_success, access_ok;
-  logic [63:3] reserved_addr_q;
-
-  assign sc_success = reserved_q && reserved_double_q == funct3[0] && reserved_addr_q == pa_q;
-  assign access_ok  = state_q == S_MEM && dmem_ready && !dmem_err;
+  assign dmem_free      = !dmem_busy_q || dmem_resp_valid;
+  assign dmem_req_valid = dmem_free && (c_request || m_request || ptw_valid);
+  assign accepted       = dmem_req_valid && dmem_req_ready;
+  assign c_accept       = accepted && c_request;
+  assign m_accept       = accepted && !c_request && m_request;
+  assign ptw_accept     = accepted && !c_request && !m_request;
+  assign c_answer       = dmem_resp_valid && !dmem_for_ptw_q;
+  assign ptw_answer     = dmem_resp_valid && dmem_for_ptw_q;
 
   always_ff @(posedge clk) begin
-    if (rst) reserved_q <= 1'b0;
-    else if (access_ok && ctrl.unit == UNIT_LR) begin
-      reserved_q        <= 1'b1;
-      reserved_double_q <= funct3[0];
-      reserved_addr_q   <= pa_q;
-    end else if (access_ok && ctrl.unit == UNIT_SC) reserved_q <= 1'b0;
+    if (rst) dmem_busy_q <= 1'b0;
+    else dmem_busy_q <= accepted || !dmem_free;
+    if (accepted) dmem_for_ptw_q <= ptw_accept;
   end
-
-  // The page-table walker has the bus while an address is translated.
-  assign dmem_valid = ptw_valid || state_q inside {S_PROBE, S_PROBE2, S_MEM, S_MEM2, S_AMO};
-  assign dmem_we    = !ptw_valid
-      && (ctrl.unit == UNIT_STORE || ctrl.unit == UNIT_SC || state_q == S_AMO);
-  assign dmem_addr  = ptw_valid ? ptw_addr : {xlate_next ? pa_next_q : pa_q, 3'b000};
 
   // Writing no bytes asks only whether the address can be written. An SC without
   // its reservation does that, because it must report an access fault all the
   // same.
   always_comb begin
-    if (ptw_valid) dmem_be = 8'hff;
-    else if (state_q == S_PROBE || state_q == S_PROBE2) dmem_be = 8'b0;
-    else if (ctrl.unit == UNIT_SC && !sc_success) dmem_be = 8'b0;
-    else dmem_be = state_q == S_MEM2 ? mem_be[15:8] : mem_be[7:0];
-  end
-  assign dmem_wdata = state_q == S_MEM2 ? mem_wdata[127:64] : mem_wdata[63:0];
-
-  assign imem_valid = state_q == S_FETCH || state_q == S_FETCH2;
-  assign imem_addr  = {state_q == S_FETCH2 ? pa_next_q : pa_q, 3'b000};
-
-  logic [31:0] fetch_data;
-  logic        fetch_crosses;
-  assign fetch_data    = 32'(imem_rdata >> {pc_q[2:1], 4'b0});
-  assign fetch_crosses = pc_q[2:1] == 2'b11 && fetch_data[1:0] == 2'b11;
-
-  // --------------------------------------------------------- state machine
-
-  state_t      state_d;
-  logic        trap_set;
-  logic [5:0]  trap_cause;
-  logic [63:0] trap_tval, next_pc;
-
-  always_comb begin
-    state_d     = state_q;
-    done        = 1'b0;
-    rd_we       = 1'b0;
-    rd_data     = alu_result;
-    next_pc     = sequential_pc;
-    csr_commit  = 1'b0;
-    mret_commit = 1'b0;
-    sret_commit = 1'b0;
-    fence_commit = 1'b0;
-    trap_commit = 1'b0;
-    muldiv_start = 1'b0;
-    trap_set    = 1'b0;
-    trap_cause  = EXC_ILLEGAL;
-    trap_tval   = '0;
-
-    unique case (state_q)
-      S_START, S_FXLATE, S_FXLATE2:
-      if (state_q == S_START && irq_valid) begin
-        trap_set   = 1'b1;
-        trap_cause = irq_cause;
-      end else if (!xlate_done) begin
-        if (state_q == S_START) state_d = S_FXLATE;
-      end else begin
-        state_d    = state_q == S_FXLATE2 ? S_FETCH2 : S_FETCH;
-        trap_set   = xlate_fault;
-        trap_cause = xlate_fault_pte ? EXC_INSTR_ACCESS : EXC_INSTR_PAGE;
-        trap_tval  = xlate_va;
-      end
-
-      S_FETCH, S_FETCH2:
-      if (imem_ready) begin
-        state_d = S_EXEC;
-        if (state_q == S_FETCH && fetch_crosses)
-          state_d = pc_q[11:3] == '1 ? S_FXLATE2 : S_FETCH2;
-        if (imem_err) begin
-          trap_set   = 1'b1;
-          trap_cause = EXC_INSTR_ACCESS;
-          trap_tval  = state_q == S_FETCH ? pc_q : pc_q + 64'd2;
-        end
-      end
-
-      S_EXEC: begin
-        done  = 1'b1;
-        rd_we = ctrl.rd_we;
-        // Overridden by the units that trap for another reason.
-        trap_tval = {32'b0, fetched_q};
-
-        unique case (ctrl.unit)
-          UNIT_ALU: ;
-          UNIT_BRANCH: if (branch_taken) next_pc = alu_result;
-          UNIT_JAL, UNIT_JALR: begin
-            rd_data = sequential_pc;
-            next_pc = {alu_result[63:1], 1'b0};
-          end
-          UNIT_LOAD, UNIT_STORE: begin
-            done    = 1'b0;
-            rd_we   = 1'b0;
-            state_d = S_XLATE;
-          end
-          UNIT_LR, UNIT_SC, UNIT_AMO: begin
-            done       = 1'b0;
-            rd_we      = 1'b0;
-            state_d    = S_XLATE;
-            trap_set   = alu_result[1:0] != 2'b00 || (funct3[0] && alu_result[2]);
-            trap_cause = ctrl.unit == UNIT_LR ? EXC_LOAD_MISALIGNED : EXC_STORE_MISALIGNED;
-            trap_tval  = alu_result;
-          end
-          UNIT_MULDIV: begin
-            done         = 1'b0;
-            rd_we        = 1'b0;
-            muldiv_start = 1'b1;
-            state_d      = S_MULDIV;
-          end
-          UNIT_CSR: begin
-            rd_data    = csr_rdata;
-            csr_commit = 1'b1;
-            trap_set   = csr_illegal;
-          end
-          UNIT_MRET: begin
-            next_pc     = epc;
-            mret_commit = priv == PRIV_M;
-            trap_set    = priv != PRIV_M;
-          end
-          UNIT_SRET: begin
-            next_pc     = epc;
-            trap_set    = priv == PRIV_U || (priv == PRIV_S && tsr);
-            sret_commit = !trap_set;
-          end
-          UNIT_SFENCE: begin
-            trap_set     = priv == PRIV_U || (priv == PRIV_S && tvm);
-            fence_commit = !trap_set;
-          end
-          // With TW the time S-mode may wait is none at all.
-          UNIT_WFI:
-          if (priv == PRIV_U || (priv == PRIV_S && tw && !irq_wake)) trap_set = 1'b1;
-          else if (!irq_wake) begin
-            done    = 1'b0;
-            state_d = S_WFI;
-          end
-          UNIT_ECALL: begin
-            trap_set   = 1'b1;
-            trap_cause = EXC_ECALL_U | {4'b0, priv};
-            trap_tval  = '0;
-          end
-          UNIT_EBREAK: begin
-            trap_set   = 1'b1;
-            trap_cause = EXC_BREAKPOINT;
-            trap_tval  = pc_q;
-          end
-          default: trap_set = 1'b1;
-        endcase
-      end
-
-      S_MULDIV: begin
-        done    = muldiv_done;
-        rd_we   = muldiv_done;
-        rd_data = muldiv_result;
-      end
-
-      S_XLATE, S_XLATE2:
-      if (xlate_done) begin
-        if (state_q == S_XLATE && mem_crosses_page) state_d = S_XLATE2;
-        else state_d = state_q == S_XLATE2 && ctrl.unit == UNIT_STORE ? S_PROBE : S_MEM;
-        trap_set = xlate_fault;
-        if (xlate_fault_pte)
-          trap_cause = xlate_access == ACCESS_LOAD ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
-        else trap_cause = xlate_access == ACCESS_LOAD ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
-        trap_tval = xlate_va;
-      end
-
-      S_PROBE, S_PROBE2, S_MEM, S_MEM2, S_AMO:
-      if (dmem_ready) begin
-        if (dmem_err) begin
-          trap_set   = 1'b1;
-          trap_cause = xlate_access == ACCESS_LOAD ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
-          trap_tval  = mem_crosses_page ? xlate_va : ea_q;
-        end else if (state_q == S_PROBE) begin
-          state_d = S_PROBE2;
-        end else if (state_q == S_PROBE2) begin
-          state_d = S_MEM;
-        end else if (state_q == S_MEM && mem_crosses) begin
-          state_d = S_MEM2;
-        end else if (state_q == S_MEM && ctrl.unit == UNIT_AMO) begin
-          state_d = S_AMO;
-        end else begin
-          done    = 1'b1;
-          rd_we   = ctrl.rd_we;
-          unique case (ctrl.unit)
-            UNIT_SC:  rd_data = {63'b0, !sc_success};
-            UNIT_AMO: rd_data = load_q;
-            default:  rd_data = load_data;
-          endcase
-        end
-      end
-
-      S_WFI: done = irq_wake;
-
-      S_TRAP: begin
-        trap_commit = 1'b1;
-        done        = 1'b1;
-        next_pc     = trap_vector;
-      end
-
-      default: state_d = S_START;
-    endcase
-
-    if (done) state_d = S_START;
-    if (trap_set) begin
-      done    = 1'b0;
-      rd_we   = 1'b0;
-      state_d = S_TRAP;
-    end
-  end
-
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      state_q <= S_START;
-      pc_q    <= reset_pc;
-    end else begin
-      state_q <= state_d;
-      if (done) pc_q <= next_pc;
-    end
-
-    // Zero stands for "nothing fetched" at the retirement port.
-    if (state_q == S_START || (trap_set && state_q inside {S_FXLATE2, S_FETCH, S_FETCH2}))
-      fetched_q <= '0;
-    else if (state_q == S_FETCH && imem_ready)
-      fetched_q <= fetch_data[1:0] == 2'b11 ? fetch_data : {16'b0, fetch_data[15:0]};
-    else if (state_q == S_FETCH2 && imem_ready) fetched_q[31:16] <= imem_rdata[15:0];
-    if (state_q == S_EXEC) ea_q <= alu_result;
-    // Kept for the second half of a crossing load, which wants the bus's
-    // doubleword, or for the write of an AMO, which wants the value.
-    if (state_q == S_MEM) load_q <= ctrl.unit == UNIT_AMO ? load_data : dmem_rdata;
-
-    if (trap_set) begin
-      trap_irq_q   <= state_q == S_START && irq_valid;
-      trap_cause_q <= trap_cause;
-      trap_tval_q  <= trap_tval;
+    dmem_req_we    = 1'b0;
+    dmem_req_addr  = ptw_addr;
+    dmem_req_be    = 8'hff;
+    dmem_req_wdata = m_q.rs2_data << {m_q.result[2:0], 3'b000};
+    if (c_request) begin
+      dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC} || phase_q == P_AMO;
+      dmem_req_addr = {phase_q inside {P_PROBE2, P_MEM2} ? c_second_pa_q : c_pa_q, 3'b000};
+      dmem_req_be   = phase_q == P_MEM2 ? c_be[15:8] : c_be[7:0];
+      if (phase_q inside {P_PROBE, P_PROBE2} || (c_q.c.unit == UNIT_SC && !sc_success))
+        dmem_req_be = 8'b0;
+      dmem_req_wdata = phase_q == P_MEM2 ? c_wdata[127:64] : c_wdata[63:0];
+    end else if (m_request) begin
+      dmem_req_we   = m_q.c.unit == UNIT_STORE;
+      dmem_req_addr = {dtlb_pa, 3'b000};
+      dmem_req_be   = m_be[7:0];
     end
   end
 
   // ----------------------------------------------------------- retirement
 
   always_ff @(posedge clk) begin
-    retire_valid      <= done && !rst;
-    retire_pc         <= pc_q;
-    retire_next_pc    <= next_pc;
-    retire_insn       <= fetched_q;
+    retire_valid      <= !rst && (c_done || trap_q);
+    retire_pc         <= c_q.c.pc;
+    retire_next_pc    <= redirect_pc;
+    if (!flush) retire_next_pc <= c_q.c.next_pc;
+    retire_insn       <= c_q.c.fetched;
     retire_priv       <= priv;
-    retire_trap       <= trap_commit;
-    retire_trap_irq   <= trap_irq_q;
+    retire_trap       <= trap_q;
+    retire_trap_irq   <= c_q.irq;
     retire_trap_cause <= trap_cause_q;
     retire_trap_tval  <= trap_tval_q;
-    retire_rd_we      <= rd_we;
-    retire_rd         <= insn[11:7];
-    retire_rd_data    <= rd_data;
-    retire_store      <= dmem_valid && dmem_we && dmem_be != 8'b0;
-    retire_store_addr <= ea_q;
-    retire_store_len  <= 4'd1 << funct3[1:0];
+    retire_rd_we      <= c_done && c_q.c.rd_we;
+    retire_rd         <= c_q.c.insn[11:7];
+    retire_rd_data    <= c_q.c.unit == UNIT_CSR ? csr_rdata : c_result;
+    retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO}
+        || (c_q.c.unit == UNIT_SC && sc_success));
+    retire_store_addr <= c_q.result;
+    retire_store_len  <= 4'd1 << c_funct3[1:0];
     retire_store_data <= store_data;
-    retire_irq_lines  <= irq_q;
+    retire_irq_lines  <= c_q.irq_lines;
     retire_mtime      <= mtime_q;
   end
 
   // The mode changes on the edge that raises retire_valid.
   assign retire_next_priv = priv;
-  assign sleeping = state_q == S_WFI;
+  assign sleeping         = waiting_q;
 endmodule

@@ -280,17 +280,23 @@ to find where a failure starts.
 
 ## RTL
 
-`rtl/` holds a multicycle RV64IMAC core with Zicsr, Zicntr and Zifencei, M, S
-and U modes, and Sv39 (Svade, 16-bit ASIDs). It has no PMP, FPU, Sstc or triggers.
-Misaligned loads and stores work; misaligned atomics trap.
+`rtl/` holds a pipelined, in-order RV64IMAC core with Zicsr, Zicntr and Zifencei,
+M, S and U modes, and Sv39 (Svade, 16-bit ASIDs). It has no PMP, FPU, Sstc or
+triggers. Misaligned loads and stores work; misaligned atomics trap.
 
-- `core.sv` — the state machine, the buses and the retirement port. An
-  instruction samples the interrupt lines and time once, when it begins.
-- `mmu.sv` — a 16-entry fully associative TLB for all page sizes, and the walker,
-  which borrows the data bus.
+- `core.sv` — the pipeline (decode, execute, memory, commit, write), the data bus and
+  the retirement port. Its header says what each stage may do and gives the
+  rules of the buses. An instruction samples the interrupt lines once, as it
+  enters the memory stage, and is interrupted or not on that basis.
+- `frontend.sv` — fetch: a queue of doublewords, cut into instructions. `btb.sv` is
+  the branch predictor. Predictions may be wrong in any way; execute checks
+  every instruction against its own.
+- `tlb.sv` — a 16-entry fully associative TLB for all page sizes, used once for
+  fetches and once for data. `ptw.sv` is the walker they share, on the data bus.
+- `multiplier.sv`, `divider.sv` — both take the same time for any operands.
 - `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
   every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
-  compressed instructions first. `muldiv.sv` takes the same time for any operands.
+  compressed instructions first.
 - `tb/` — the Verilator top level, which reads the CSRs by hierarchical reference,
   and its C interface. `src/rtl.rs` drives that with this crate's `Bus` for
   memory and devices, and makes a `Commit` of each retirement.
@@ -312,6 +318,11 @@ A failure names the seed; `RTL_SEEDS=7..8` repeats it alone. If you add a featur
 teach the generator about it, then break the feature on purpose and see that a
 test fails.
 
+Runs of thousands of programs meet two differences that are not bugs. About once in
+500 there is a `device:` mismatch, described next. More rarely, a program
+overwrites the instruction it is about to run, and that instruction loads the
+doubleword it is in: the reference is given the old code to run, and so loads it.
+
 The core and the simulator differ, and the tests avoid it, when a misaligned
 access to a device crosses a doubleword: the core makes two accesses. With Spike
 the tests also avoid stores that fault on their second page, which there have
@@ -323,6 +334,26 @@ devices, console and options of the simulator's boot. The core starts at
 ID and device tree in a0 and a1. The boot takes a few minutes and has no
 reference. If one fails, add `--lockstep self`, which stops at the first wrong
 step but is slower.
+
+The core is meant to go behind coherent caches, with others like it:
+
+- Fetches are speculative and never seen by the rest of the machine. The core
+  does not notice stores to code it has fetched, its own included, until
+  FENCE.I; `RtlCore::stale_code` shows the reference the old code when that happens.
+- The data bus has one access under way at a time, and none is speculative but the
+  walker's reads. So the core is stricter than RVWMO, and FENCE has nothing to do.
+- LR, SC and AMOs make their accesses from the commit stage. An AMO is a read and
+  then a write, with nothing of this core's between them. Nothing yet keeps
+  another core out: a cache will have to hold the line from the read to the
+  write, and a write by another core will have to clear `reserved_q`.
+- `mhartid` is fixed at 0.
+
+With memory that answers in one cycle, the Linux boot takes 1.2 cycles per
+instruction, not counting those asleep in WFI. A load's result can be used three instructions later without
+waiting, a mispredicted branch costs three cycles, and a CSR instruction about
+four. No path should start at a trap condition worked out in the same cycle and
+stop the whole pipeline: that is why SYSTEM instructions spend two cycles in
+commit and a trap is entered in the cycle after it is found.
 
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.

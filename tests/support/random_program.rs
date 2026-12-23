@@ -48,7 +48,8 @@ const PAGE: u64 = 0x1000;
 const USER_WINDOW: u64 = 0x4000_0000;
 
 /// Registers random code reads but never writes: a pointer into the data area,
-/// and what the trap handler keeps for itself.
+/// and what the trap handler keeps for itself. It leaves the satp of some address
+/// space in T1.
 const DATA_PTR: u32 = 8;
 const T0: u32 = 30;
 const T1: u32 = 31;
@@ -335,6 +336,10 @@ fn trap_handler() -> Asm {
     a.op_imm(SLL, 3, 3, 17);
     a.push(csr(CSRRS, 0x300, 3, 0));
     a.label("out");
+    a.field(1, RANDOM, 61, 3);
+    a.op_imm(SLL, 1, 1, 3);
+    a.op(ADD, 1, 1, TABLE);
+    a.ld(T1, SATPS, 1);
     for reg in 1..8 {
         a.ld(reg, 8 * reg as i32, T0);
     }
@@ -829,6 +834,9 @@ impl Generator<'_> {
                 self.rng.pick(&[0, 0, 0, rs1]),
                 rd,
             ),
+            // All the spaces have the code in the same place, so S-mode can go
+            // from one to another. The next instruction is fetched from the new.
+            94 if self.rng.chance(50) => csr(CSRRW, 0x180, T1, rd),
             94 => csr(
                 self.rng.pick(&[2, 3, 6, 7]),
                 self.rng.pick(HANDLER_CSRS),

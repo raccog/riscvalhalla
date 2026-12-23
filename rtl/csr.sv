@@ -5,11 +5,11 @@ module csr
     input logic clk,
     input logic rst,
 
-    // Device interrupt lines and mtime, as sampled for this instruction.
-    input logic        irq_msi,
-    input logic        irq_mti,
-    input logic        irq_mei,
-    input logic        irq_sei,
+    // Interrupt lines (sei, mei, mti, msi): as they are now, to decide whether to
+    // interrupt the next instruction, and as they were when that was decided for
+    // the instruction that is reading a CSR or waiting.
+    input logic [3:0]  irq_lines,
+    input logic [3:0]  irq_lines_seen,
     input logic [63:0] mtime,
 
     // One Zicsr access. `illegal` is valid whenever `valid` is; the write
@@ -35,7 +35,7 @@ module csr
     output logic [63:0] epc,        // where MRET or, with `sret`, SRET goes
 
     output priv_t      privilege,
-    output logic       irq_valid,  // an interrupt must be taken now
+    output logic       irq_valid,  // the next instruction must be interrupted
     output logic [5:0] irq_cause,
     output logic       irq_wake,   // WFI may finish
 
@@ -87,7 +87,7 @@ module csr
 
   // ------------------------------------------------------------ read side
 
-  logic [63:0] mstatus, sstatus, mip, mip_stored, menvcfg, senvcfg, satp;
+  logic [63:0] mstatus, sstatus, mip, mip_live, mip_stored, menvcfg, senvcfg, satp;
 
   always_comb begin
     sstatus = '0;
@@ -116,10 +116,12 @@ module csr
     mip_stored[IRQ_SEI] = seip_q;
 
     mip = mip_stored;
-    if (irq_sei) mip[IRQ_SEI] = 1'b1;
-    mip[IRQ_MSI] = irq_msi;
-    mip[IRQ_MTI] = irq_mti;
-    mip[IRQ_MEI] = irq_mei;
+    if (irq_lines_seen[3]) mip[IRQ_SEI] = 1'b1;
+    {mip[IRQ_MEI], mip[IRQ_MTI], mip[IRQ_MSI]} = irq_lines_seen[2:0];
+
+    mip_live = mip_stored;
+    if (irq_lines[3]) mip_live[IRQ_SEI] = 1'b1;
+    {mip_live[IRQ_MEI], mip_live[IRQ_MTI], mip_live[IRQ_MSI]} = irq_lines[2:0];
   end
 
   assign menvcfg = {63'b0, menvcfg_fiom_q};
@@ -357,8 +359,8 @@ module csr
   // ---------------------------------------------------------- interrupts
 
   logic [63:0] pending, to_m, to_s, taken;
-  assign pending  = mip & mie_reg_q;
-  assign irq_wake = pending != '0;
+  assign pending  = mip_live & mie_reg_q;
+  assign irq_wake = (mip & mie_reg_q) != '0;
 
   // An interrupt for M-mode beats any for S-mode.
   assign to_m = priv_q != PRIV_M || mie_q ? pending & ~mideleg_q : '0;

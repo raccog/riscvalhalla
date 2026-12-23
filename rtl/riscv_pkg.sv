@@ -28,8 +28,8 @@ package riscv_pkg;
   localparam logic [6:0] OP_MISC_MEM  = 7'b0001111;
   localparam logic [6:0] OP_SYSTEM    = 7'b1110011;
 
-  // What the core's state machine has to do with an instruction. Anything that
-  // only needs the ALU and a register write is UNIT_ALU.
+  // What the pipeline has to do with an instruction. Anything that only needs
+  // the ALU and a register write is UNIT_ALU.
   typedef enum logic [4:0] {
     UNIT_ALU,
     UNIT_BRANCH,
@@ -37,7 +37,8 @@ package riscv_pkg;
     UNIT_JALR,
     UNIT_LOAD,
     UNIT_STORE,
-    UNIT_MULDIV,
+    UNIT_MUL,
+    UNIT_DIV,
     UNIT_LR,
     UNIT_SC,
     UNIT_AMO,
@@ -47,6 +48,7 @@ package riscv_pkg;
     UNIT_MRET,
     UNIT_SRET,
     UNIT_SFENCE,
+    UNIT_FENCE_I,
     UNIT_WFI,
     UNIT_ILLEGAL
   } unit_t;
@@ -76,9 +78,50 @@ package riscv_pkg;
     logic        word;     // 32-bit operation with a sign-extended result
     alu_a_t      a_sel;
     logic        b_imm;
+    logic        rs1_re;   // reads the register, and so may have to wait for it
+    logic        rs2_re;
     logic        rd_we;
+    logic        serial;   // nothing younger may leave decode until it is done
     logic [63:0] imm;
   } ctrl_t;
+
+  // A leaf page-table entry, as the TLBs keep it.
+  typedef struct packed {
+    logic d, u, x, w, r;
+  } permissions_t;
+
+  typedef struct packed {
+    logic [1:0]   level;  // 0 for a 4 KiB page, 1 for 2 MiB, 2 for 1 GiB
+    logic [43:0]  ppn;
+    permissions_t may;
+  } leaf_t;
+
+  typedef struct packed {
+    logic [15:0] asid;
+    logic        g;
+    logic [26:0] vpn;
+    leaf_t       leaf;
+  } tlb_entry_t;
+
+  function automatic logic permits(permissions_t may, access_t access, priv_t priv, logic sum,
+                                   logic mxr);
+    logic permitted;
+    unique case (access)
+      ACCESS_FETCH: permitted = may.x;
+      ACCESS_LOAD:  permitted = may.r || (mxr && may.x);
+      default:      permitted = may.w && may.d;
+    endcase
+    if (priv == PRIV_U) return permitted && may.u;
+    return permitted && (!may.u || (sum && access != ACCESS_FETCH));
+  endfunction
+
+  // What the branch predictor said about an instruction.
+  typedef struct packed {
+    logic        hit;     // it is the branch or jump of an entry
+    logic [1:0]  count;   // that entry's counter
+    logic        taken;
+    logic [63:0] target;
+  } prediction_t;
 
   // Exception codes (mcause with the interrupt bit clear).
   localparam logic [5:0] EXC_INSTR_ACCESS     = 6'd1;

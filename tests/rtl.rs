@@ -96,6 +96,111 @@ fn boot_rom_enters_firmware_with_its_arguments() {
     panic!("the boot ROM did not reach the firmware");
 }
 
+/// Runs a program from the start of DRAM, in lockstep, with memory that answers
+/// at once and that stalls in various ways. `memory` is 64-bit words to load
+/// beside it. Returns the last value each register was given.
+fn run_program(code: &[u32], memory: &[(u64, u64)], steps: u64) -> [u64; 32] {
+    let mut x = [0; 32];
+    // Some faults show only when the stalls fall just so.
+    for seed in 0..64 {
+        let stall_seed = (seed != 0).then_some(2 * seed + 1);
+        let mut system = Hart::new();
+        system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
+        let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        system.bus.load_bytes_into_dram(DRAM_BASE, &code).unwrap();
+        for (addr, word) in memory {
+            let bytes = word.to_le_bytes();
+            system.bus.load_bytes_into_dram(*addr, &bytes).unwrap();
+        }
+        system.pc = DRAM_BASE;
+        let mut core = RtlCore::new(system, &options(stall_seed)).unwrap();
+        for _ in 0..steps {
+            let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+            for (rd, value) in commit.expect("asleep").x_writes {
+                x[rd as usize] = value;
+            }
+        }
+    }
+    x
+}
+
+/// A walk for a predicted jump reads a pointer to a table, the program changes
+/// the pointer and fences, and the walk must not go on with the old one.
+#[test]
+fn fence_stops_a_speculative_walk() {
+    const CODE: [u32; 27] = [
+        0x0008_02b7, // lui x5,0x80
+        0x0102_829b, // addiw x5,x5,16
+        0x0080_0313, // li x6,8
+        0x03c3_1313, // slli x6,x6,0x3c
+        0x0062_e2b3, // or x5,x5,x6
+        0x1802_9073, // csrw satp,x5
+        0x0000_12b7, // lui x5,0x1
+        0x8002_829b, // addiw x5,x5,-2048
+        0x3002_a073, // csrs mstatus,x5
+        0x0000_0297, // auipc x5,0x0
+        0x0102_8293, // addi x5,x5,16
+        0x3412_9073, // csrw mepc,x5
+        0x3020_0073, // mret
+        0x8001_13b7, // lui x7,0x80011
+        0x0203_9393, // slli x7,x7,0x20
+        0x0203_d393, // srli x7,x7,0x20
+        0x0000_1e37, // lui x28,0x1
+        0x12c0_0413, // li x8,300
+        0x1200_0073, // sfence.vma
+        0x0003_b303, // ld x6,0(x7)
+        0x4003_4313, // xori x6,x6,1024
+        0x0063_b023, // sd x6,0(x7)
+        0x1200_0073, // sfence.vma
+        0x000e_00e7, // jalr x28
+        0xfff4_0413, // addi x8,x8,-1
+        0xfe04_12e3, // bnez x8,48
+        0x0000_006f, // j 68
+    ];
+    // Two tables map the page at 0x1000 to code that returns different values.
+    const ROOT: u64 = DRAM_BASE + 0x1_0000;
+    const MIDDLE: u64 = DRAM_BASE + 0x1_1000;
+    const TABLES: [u64; 2] = [DRAM_BASE + 0x1_2000, DRAM_BASE + 0x1_3000];
+    const PAGES: [u64; 2] = [DRAM_BASE + 0x2_0000, DRAM_BASE + 0x2_1000];
+    const POINTER: u64 = 0x1;
+    const LEAF: u64 = 0xcf;
+    let mut memory = vec![
+        (ROOT, MIDDLE >> 2 | POINTER),
+        (ROOT + 16, DRAM_BASE >> 2 | LEAF),
+        (MIDDLE, TABLES[0] >> 2 | POINTER),
+    ];
+    for i in 0..2 {
+        memory.push((TABLES[i] + 8, PAGES[i] >> 2 | LEAF));
+        // li a0, 1 or 2; ret
+        memory.push((PAGES[i], 0x0000_8067_0010_0513 + ((i as u64) << 20)));
+    }
+    // Ten instructions a turn. An even number of turns ends on the first page.
+    let x = run_program(&CODE, &memory, 17 + 300 * 10);
+    assert_eq!((x[8], x[10]), (0, 1));
+}
+
+/// The second page of the store does not exist, so nothing may reach the first.
+#[test]
+fn store_that_faults_on_its_second_page_writes_nothing() {
+    // Spike does write the first page, which the ISA allows.
+    if with_spike() {
+        return;
+    }
+    const CODE: [u32; 9] = [
+        0x0000_0317, // auipc x6,0x0
+        0x0203_0313, // addi x6,x6,32
+        0x3053_1073, // csrw mtvec,x6
+        0x8040_02b7, // lui x5,0x80400
+        0x0202_9293, // slli x5,x5,0x20
+        0x0202_d293, // srli x5,x5,0x20
+        0xfff0_0393, // li x7,-1
+        0xfe72_be23, // sd x7,-4(x5)
+        0xff82_b383, // ld x7,-8(x5)
+    ];
+    let x = run_program(&CODE, &[], CODE.len() as u64);
+    assert_eq!(x[7], 0);
+}
+
 /// Runs one random program and returns how often it trapped, by cause.
 fn run_random(seed: u64, steps: u64) -> BTreeMap<(bool, u64), u64> {
     let mut system = Hart::new();

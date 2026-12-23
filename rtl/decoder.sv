@@ -28,12 +28,16 @@ module decoder
         word: 1'b0,
         a_sel: A_RS1,
         b_imm: 1'b1,
+        rs1_re: 1'b1,
+        rs2_re: 1'b0,
         rd_we: 1'b0,
+        serial: 1'b0,
         imm: imm_i
     };
 
     unique case (opcode)
       OP_LUI: begin
+        ctrl.rs1_re = 1'b0;
         ctrl.unit  = UNIT_ALU;
         ctrl.a_sel = A_ZERO;
         ctrl.imm   = imm_u;
@@ -41,6 +45,7 @@ module decoder
       end
 
       OP_AUIPC: begin
+        ctrl.rs1_re = 1'b0;
         ctrl.unit  = UNIT_ALU;
         ctrl.a_sel = A_PC;
         ctrl.imm   = imm_u;
@@ -49,6 +54,7 @@ module decoder
 
       // Jumps and branches use the ALU for the target address.
       OP_JAL: begin
+        ctrl.rs1_re = 1'b0;
         ctrl.unit  = UNIT_JAL;
         ctrl.a_sel = A_PC;
         ctrl.imm   = imm_j;
@@ -66,6 +72,7 @@ module decoder
         ctrl.unit  = UNIT_BRANCH;
         ctrl.a_sel = A_PC;
         ctrl.imm   = imm_b;
+        ctrl.rs2_re = 1'b1;
       end
 
       OP_LOAD:
@@ -78,6 +85,7 @@ module decoder
       if (!funct3[2]) begin
         ctrl.unit = UNIT_STORE;
         ctrl.imm  = imm_s;
+        ctrl.rs2_re = 1'b1;
       end
 
       OP_IMM, OP_IMM_32: begin
@@ -111,6 +119,7 @@ module decoder
         ctrl.unit  = UNIT_ALU;
         ctrl.word  = opcode == OP_REG_32;
         ctrl.b_imm = 1'b0;
+        ctrl.rs2_re = 1'b1;
         ctrl.rd_we = 1'b1;
         unique case ({funct7, funct3})
           {7'b0000000, 3'b000} : ctrl.alu_op = ALU_ADD;
@@ -128,12 +137,14 @@ module decoder
         if (ctrl.word && !(funct3 inside {3'b000, 3'b001, 3'b101})) ctrl.unit = UNIT_ILLEGAL;
         // Only the high halves of a product have no W form.
         if (funct7 == 7'b0000001)
-          ctrl.unit = ctrl.word && funct3 inside {3'b001, 3'b010, 3'b011} ? UNIT_ILLEGAL : UNIT_MULDIV;
+          ctrl.unit = ctrl.word && funct3 inside {3'b001, 3'b010, 3'b011} ? UNIT_ILLEGAL
+              : funct3[2] ? UNIT_DIV : UNIT_MUL;
       end
 
       OP_AMO: begin
         ctrl.rd_we = 1'b1;
         ctrl.imm   = '0;
+        ctrl.rs2_re = 1'b1;
         if (funct3[2:1] == 2'b01)
           unique case (insn[31:27])
             5'b00010: if (insn[24:20] == 5'd0) ctrl.unit = UNIT_LR;
@@ -144,14 +155,27 @@ module decoder
           endcase
       end
 
-      // FENCE and FENCE.I have nothing to order in a core that finishes each
-      // access before it starts the next and holds no instruction buffer. Their
-      // unused fields are reserved for finer-grain fences and must be ignored.
-      OP_MISC_MEM: if (funct3[2:1] == 2'b00) ctrl.unit = UNIT_ALU;
+      // FENCE has nothing to order in a core that finishes each access before it
+      // starts the next. The unused fields of both fences are reserved for
+      // finer-grain ones and must be ignored.
+      OP_MISC_MEM: begin
+        ctrl.rs1_re = 1'b0;
+        if (funct3 == 3'b000) ctrl.unit = UNIT_ALU;
+        if (funct3 == 3'b001) begin
+          ctrl.unit   = UNIT_FENCE_I;
+          ctrl.serial = 1'b1;
+        end
+      end
 
+      // The ALU passes on rs1, for the CSR operand or the address to fence.
       OP_SYSTEM: begin
+        ctrl.imm    = '0;
+        ctrl.serial = 1'b1;
         if (funct3 == 3'b000) begin
-          if (insn[31:25] == 7'b0001001 && insn[11:7] == 5'b0) ctrl.unit = UNIT_SFENCE;
+          if (insn[31:25] == 7'b0001001 && insn[11:7] == 5'b0) begin
+            ctrl.unit   = UNIT_SFENCE;
+            ctrl.rs2_re = 1'b1;
+          end
           if (insn[19:7] == 13'b0)
             unique case (insn[31:20])
               12'h000: ctrl.unit = UNIT_ECALL;
@@ -162,8 +186,9 @@ module decoder
               default: ;
             endcase
         end else if (funct3 != 3'b100) begin
-          ctrl.unit  = UNIT_CSR;
-          ctrl.rd_we = 1'b1;
+          ctrl.unit   = UNIT_CSR;
+          ctrl.rd_we  = 1'b1;
+          ctrl.rs1_re = !funct3[2];
         end
       end
 
