@@ -14,3 +14,7 @@ path = "src/bin/simulate.rs"
 [[bin]]
 name = "xv6"
 path = "src/bin/xv6.rs"
+
+[[bench]]
+name = "simulator"
+harness = false

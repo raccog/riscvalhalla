@@ -46,6 +46,29 @@ both suites:
     execute: claiming an extension the hart does not have fails every test in
     the preamble, and dropping one that it does have leaves it untested.
 
+## Measuring simulator speed
+
+    make bench                 # run all benchmarks
+    make bench-cpu             # Berkeley quicksort and matrix multiplication
+    make bench-xv6             # boot to the shell and run a Unix pipeline
+
+Each benchmark reports host wall time and millions of retired guest
+instructions per second (MIPS) using an optimized simulator. Build time
+is excluded.
+
+`bench-cpu` builds the self-checking RV64GC programs from
+`riscv-tests/benchmarks` with `riscv64-unknown-elf-gcc` (override
+`BENCH_CC` to use another RISC-V GCC with C library headers). Quicksort
+sorts 2,048 integers. The matrix benchmark multiplies double-precision
+matrices and checks the result against a reference calculation. Each
+time covers guest entry through successful exit, including verification.
+The reported run is the median of 21 runs after one warmup.
+
+`bench-xv6` times one boot from loading the kernel and disk image to the
+first `$ ` prompt. It then separately times `cat README | grep xv6 | wc`
+through the next prompt and checks the line, word and byte counts.
+The disk runs in memory. Neither measurement requires interactive input.
+
 ## Running Single ELFs & Debugging
 
 Run a single ELF directly (with optional instruction tracing):

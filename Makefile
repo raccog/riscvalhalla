@@ -1,14 +1,35 @@
 RISCV_PREFIX ?= riscv64-elf-
+BENCH_CC     ?= riscv64-unknown-elf-gcc
+BENCH_SRC    := $(CURDIR)/riscv-tests/benchmarks
 SIM_BIN      := target/debug/simulate
 XV6_BIN      := target/release/xv6
 
-.PHONY: all tests clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs clean lint sim xv6 sail saildiff riscv-tests riscv-arch-test xv6-riscv
 
 all:
 	cargo build
 
 tests: riscv-tests riscv-arch-test
 	cargo test
+
+# Keep the timed runs sequential even under make -j.
+bench: bench-elfs xv6-riscv
+	@cargo bench --quiet --bench simulator
+
+bench-cpu: bench-elfs
+	@cargo bench --quiet --bench simulator -- cpu
+
+bench-xv6: xv6-riscv
+	@cargo bench --quiet --bench simulator -- xv6
+
+# The Berkeley benchmarks need C headers but supply their own runtime.
+# Preserve the declaration order of tohost and fromhost in common/syscalls.c.
+bench-elfs:
+	@mkdir -p target/bench
+	@$(MAKE) -s -C target/bench -f $(BENCH_SRC)/Makefile src_dir=$(BENCH_SRC) \
+		RISCV_GCC="$(BENCH_CC) -fno-toplevel-reorder" \
+		RISCV_LINK_OPTS="-static -nostdlib -nostartfiles -T $(BENCH_SRC)/common/test.ld" \
+		qsort.riscv mm.riscv
 
 # Options go through SIM_ARGS, since make claims anything starting with a dash
 # for itself: make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add

@@ -8,6 +8,9 @@ repository. It is the single source of truth for agent instructions;
 
 ```
 make tests                 # build ISA suites and run cargo test
+make bench                 # run the CPU and xv6 benchmarks
+make bench-cpu             # Berkeley qsort and mm (BENCH_CC needs C library headers)
+make bench-xv6             # time boot to shell and a cat | grep | wc pipeline
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
