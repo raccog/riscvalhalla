@@ -27,15 +27,16 @@ const CONTEXT_CLAIM_OFFSET: u64 = 0x4;
 /// M-mode (context 0) and S-mode (context 1) targets.
 #[derive(Debug, Clone)]
 pub struct Plic {
-    priorities: [u32; PLIC_NUM_SOURCES],
-    level: [bool; PLIC_NUM_SOURCES],
-    pending: [bool; PLIC_NUM_SOURCES],
-    /// Bitmask mirror of `pending` (bits 1..63) so `highest_pending` is O(1)
-    /// when no external interrupts are pending.
+    /// Per-source priorities (masked to `PLIC_PRIORITY_MASK`, so values fit in `u8`).
+    priorities: [u8; PLIC_NUM_SOURCES],
+    level_mask: u64,
     pending_mask: u64,
-    claimed: [bool; PLIC_NUM_SOURCES],
-    enables: [[u32; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS],
+    claimed_mask: u64,
+    enables: [u64; PLIC_NUM_CONTEXTS],
     thresholds: [u32; PLIC_NUM_CONTEXTS],
+    /// Precomputed per-context mask of sources that are enabled with priority
+    /// strictly above `thresholds[ctx]`, making `context_irq` a single AND.
+    deliverable_mask: [u64; PLIC_NUM_CONTEXTS],
 }
 
 impl Default for Plic {
@@ -48,53 +49,71 @@ impl Plic {
     pub fn new() -> Self {
         Self {
             priorities: [0; PLIC_NUM_SOURCES],
-            level: [false; PLIC_NUM_SOURCES],
-            pending: [false; PLIC_NUM_SOURCES],
+            level_mask: 0,
             pending_mask: 0,
-            claimed: [false; PLIC_NUM_SOURCES],
-            enables: [[0; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS],
+            claimed_mask: 0,
+            enables: [0; PLIC_NUM_CONTEXTS],
             thresholds: [0; PLIC_NUM_CONTEXTS],
+            deliverable_mask: [0; PLIC_NUM_CONTEXTS],
+        }
+    }
+
+    /// Drive a pre-validated source bit (`1 << src`, or `0` for no-op).
+    #[inline]
+    pub(crate) fn set_irq_bit(&mut self, bit: u64, asserted: bool) {
+        if asserted {
+            self.level_mask |= bit;
+            // The gateway forwards a notification only when not waiting for a
+            // completion on this source.
+            self.pending_mask |= bit & !self.claimed_mask;
+        } else {
+            self.level_mask &= !bit;
         }
     }
 
     /// Drive a level-triggered interrupt line from an external device into the
     /// PLIC gateway for `src` (valid sources are `1..PLIC_NUM_SOURCES`).
+    #[inline]
     pub fn set_irq(&mut self, src: u32, asserted: bool) {
         let idx = src as usize;
         if idx == 0 || idx >= PLIC_NUM_SOURCES {
             return;
         }
-        self.level[idx] = asserted;
-        // The gateway forwards a notification only when not waiting for a
-        // completion on this source.
-        if asserted && !self.claimed[idx] {
-            self.pending[idx] = true;
-            self.pending_mask |= 1u64 << idx;
-        }
+        self.set_irq_bit(1u64 << idx, asserted);
     }
 
-    fn is_enabled(&self, ctx: usize, src: usize) -> bool {
-        let word = src / 32;
-        let bit = src % 32;
-        ((self.enables[ctx][word] >> bit) & 1) != 0
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending_mask != 0
+    }
+
+    fn recompute_deliverable(&mut self, ctx: usize) {
+        let mut enabled = self.enables[ctx];
+        let threshold = self.thresholds[ctx];
+        let mut mask = 0u64;
+        while enabled != 0 {
+            let src = enabled.trailing_zeros() as usize;
+            enabled &= enabled - 1;
+            if (self.priorities[src] as u32) > threshold {
+                mask |= 1u64 << src;
+            }
+        }
+        self.deliverable_mask[ctx] = mask;
     }
 
     /// Highest-priority pending and enabled source exceeding `ctx`'s threshold
     /// (lowest source ID breaks ties, per PLIC spec).
     fn highest_pending(&self, ctx: usize) -> u32 {
-        let enabled_mask =
-            (self.enables[ctx][0] as u64) | ((self.enables[ctx][1] as u64) << 32);
-        let mut active = self.pending_mask & enabled_mask;
+        let mut active = self.pending_mask & self.deliverable_mask[ctx];
         if active == 0 {
             return 0;
         }
-        let threshold = self.thresholds[ctx];
         let mut best_src = 0u32;
-        let mut best_prio = threshold;
+        let mut best_prio = self.thresholds[ctx];
         while active != 0 {
             let src = active.trailing_zeros() as usize;
             active &= active - 1;
-            let prio = self.priorities[src];
+            let prio = self.priorities[src] as u32;
             if prio > best_prio {
                 best_prio = prio;
                 best_src = src as u32;
@@ -104,17 +123,17 @@ impl Plic {
     }
 
     /// Whether external interrupt notification is asserted for `ctx`.
+    #[inline]
     pub fn context_irq(&self, ctx: usize) -> bool {
-        ctx < PLIC_NUM_CONTEXTS && self.highest_pending(ctx) != 0
+        ctx < PLIC_NUM_CONTEXTS && (self.pending_mask & self.deliverable_mask[ctx]) != 0
     }
 
     fn claim(&mut self, ctx: usize) -> u32 {
         let src = self.highest_pending(ctx);
         if src != 0 {
-            let idx = src as usize;
-            self.pending[idx] = false;
-            self.pending_mask &= !(1u64 << idx);
-            self.claimed[idx] = true;
+            let bit = 1u64 << src;
+            self.pending_mask &= !bit;
+            self.claimed_mask |= bit;
         }
         src
     }
@@ -124,17 +143,17 @@ impl Plic {
         if idx == 0 || idx >= PLIC_NUM_SOURCES {
             return;
         }
+        let bit = 1u64 << idx;
         // Per PLIC spec, a completion for a source not enabled on this context
         // is silently ignored.
-        if !self.is_enabled(ctx, idx) {
+        if (self.enables[ctx] & bit) == 0 {
             return;
         }
-        if self.claimed[idx] {
-            self.claimed[idx] = false;
+        if (self.claimed_mask & bit) != 0 {
+            self.claimed_mask &= !bit;
             // Level-triggered source still asserted re-triggers immediately.
-            if self.level[idx] {
-                self.pending[idx] = true;
-                self.pending_mask |= 1u64 << idx;
+            if (self.level_mask & bit) != 0 {
+                self.pending_mask |= bit;
             }
         }
     }
@@ -142,25 +161,23 @@ impl Plic {
     fn read_u32(&mut self, offset: u64) -> u32 {
         if (PRIORITY_BASE..PRIORITY_END).contains(&offset) {
             let src = ((offset - PRIORITY_BASE) / 4) as usize;
-            return if src == 0 { 0 } else { self.priorities[src] };
+            return if src == 0 {
+                0
+            } else {
+                self.priorities[src] as u32
+            };
         }
         if (PENDING_BASE..PENDING_END).contains(&offset) {
             let word = ((offset - PENDING_BASE) / 4) as usize;
-            let mut bits = 0u32;
-            for bit in 0..32 {
-                let src = word * 32 + bit;
-                if src > 0 && src < PLIC_NUM_SOURCES && self.pending[src] {
-                    bits |= 1 << bit;
-                }
-            }
-            return bits;
+            return (self.pending_mask >> (word * 32)) as u32;
         }
         if (ENABLE_BASE..ENABLE_END).contains(&offset) {
             let rel = offset - ENABLE_BASE;
             let ctx = (rel / ENABLE_STRIDE) as usize;
             let reg = rel % ENABLE_STRIDE;
             if reg < (PLIC_NUM_WORDS as u64) * 4 {
-                return self.enables[ctx][(reg / 4) as usize];
+                let word = (reg / 4) as usize;
+                return (self.enables[ctx] >> (word * 32)) as u32;
             }
             return 0;
         }
@@ -181,7 +198,16 @@ impl Plic {
         if (PRIORITY_BASE..PRIORITY_END).contains(&offset) {
             let src = ((offset - PRIORITY_BASE) / 4) as usize;
             if src != 0 {
-                self.priorities[src] = value & PLIC_PRIORITY_MASK;
+                let prio = value & PLIC_PRIORITY_MASK;
+                self.priorities[src] = prio as u8;
+                let bit = 1u64 << src;
+                for ctx in 0..PLIC_NUM_CONTEXTS {
+                    if (self.enables[ctx] & bit) != 0 && prio > self.thresholds[ctx] {
+                        self.deliverable_mask[ctx] |= bit;
+                    } else {
+                        self.deliverable_mask[ctx] &= !bit;
+                    }
+                }
             }
             return;
         }
@@ -196,7 +222,11 @@ impl Plic {
             if reg < (PLIC_NUM_WORDS as u64) * 4 {
                 let word = (reg / 4) as usize;
                 // Source 0 does not exist so bit 0 of word 0 stays 0.
-                self.enables[ctx][word] = if word == 0 { value & !1 } else { value };
+                let masked = if word == 0 { value & !1 } else { value };
+                let shift = word * 32;
+                self.enables[ctx] =
+                    (self.enables[ctx] & !(0xffff_ffffu64 << shift)) | ((masked as u64) << shift);
+                self.recompute_deliverable(ctx);
             }
             return;
         }
@@ -205,7 +235,10 @@ impl Plic {
             let ctx = (rel / CONTEXT_STRIDE) as usize;
             let reg = rel % CONTEXT_STRIDE;
             match reg {
-                CONTEXT_THRESHOLD_OFFSET => self.thresholds[ctx] = value & PLIC_PRIORITY_MASK,
+                CONTEXT_THRESHOLD_OFFSET => {
+                    self.thresholds[ctx] = value & PLIC_PRIORITY_MASK;
+                    self.recompute_deliverable(ctx);
+                }
                 CONTEXT_CLAIM_OFFSET => self.complete(ctx, value),
                 _ => {}
             }
@@ -231,12 +264,12 @@ impl Device for Plic {
 
     fn reset(&mut self) {
         self.priorities.fill(0);
-        self.level.fill(false);
-        self.pending.fill(false);
+        self.level_mask = 0;
         self.pending_mask = 0;
-        self.claimed.fill(false);
-        self.enables = [[0; PLIC_NUM_WORDS]; PLIC_NUM_CONTEXTS];
+        self.claimed_mask = 0;
+        self.enables = [0; PLIC_NUM_CONTEXTS];
         self.thresholds.fill(0);
+        self.deliverable_mask = [0; PLIC_NUM_CONTEXTS];
     }
 
     fn as_any(&self) -> &dyn Any {

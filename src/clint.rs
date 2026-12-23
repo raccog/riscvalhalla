@@ -55,14 +55,17 @@ impl Clint {
         }
     }
 
+    #[inline]
     pub fn msip(&self) -> bool {
         (self.msip & 1) != 0
     }
 
+    #[inline]
     pub fn mtip(&self) -> bool {
         self.mtime >= self.mtimecmp
     }
 
+    #[inline]
     pub fn mtime(&self) -> u64 {
         self.mtime
     }
@@ -123,6 +126,7 @@ impl Device for Clint {
         Ok(())
     }
 
+    #[inline]
     fn tick(&mut self) {
         self.mtime = self.mtime.wrapping_add(1);
     }

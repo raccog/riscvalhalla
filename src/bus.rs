@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use crate::clint::Clint;
 use crate::csr::{MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP};
 use crate::elf::{ET_EXEC, Elf, PT_LOAD};
-use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, Plic};
+use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, PLIC_NUM_SOURCES, Plic};
 use crate::trap::{Exception, Trap};
 use crate::uart::Uart16550;
 use crate::virtio::VirtioBlk;
@@ -170,10 +170,41 @@ impl Device for Ram {
 struct MappedDevice {
     base: u64,
     size: u64,
+    is_ram: bool,
     device: Box<dyn Device>,
 }
 
 impl MappedDevice {
+    fn contains(&self, addr: u64, len: u64) -> bool {
+        len != 0 && len <= self.size && addr >= self.base && (addr - self.base) <= (self.size - len)
+    }
+}
+
+struct MappedSlot<T> {
+    base: u64,
+    size: u64,
+    irq: Option<u32>,
+    /// Precomputed `1u64 << irq` for valid PLIC sources `1..64`, or `0` if none.
+    irq_bit: u64,
+    device: T,
+}
+
+impl<T> MappedSlot<T> {
+    fn new(base: u64, size: u64, irq: Option<u32>, device: T) -> Self {
+        let irq_bit = match irq {
+            Some(id) if id > 0 && (id as usize) < PLIC_NUM_SOURCES => 1u64 << id,
+            _ => 0,
+        };
+        Self {
+            base,
+            size,
+            irq,
+            irq_bit,
+            device,
+        }
+    }
+
+    #[inline]
     fn contains(&self, addr: u64, len: u64) -> bool {
         len != 0 && len <= self.size && addr >= self.base && (addr - self.base) <= (self.size - len)
     }
@@ -191,12 +222,18 @@ pub struct Bus {
     /// `load_elf_into_ram`) so normal instruction fetches and loads/stores
     /// bypass `BTreeMap` lookup and dynamic dispatch.
     dram: Option<(u64, Ram)>,
+    /// Cached result of `poll_irqs`, reused across steps while no MMIO,
+    /// mutable host access, or custom IRQ device can invalidate it.
+    cached_irq_state: BusIrqState,
+    irq_dirty: bool,
+    /// Direct slots for the built-in peripherals so `poll_irqs`, `tick`, and
+    /// hot accessors bypass `BTreeMap` lookups and dynamic dispatch.
+    clint: Option<MappedSlot<Clint>>,
+    plic: Option<MappedSlot<Plic>>,
+    uart: Option<MappedSlot<Uart16550>>,
+    virtio: Option<MappedSlot<VirtioBlk>>,
     devices: BTreeMap<u64, MappedDevice>,
-    clint_base: Option<u64>,
-    plic_base: Option<u64>,
-    uart_base: Option<u64>,
-    virtio_base: Option<u64>,
-    irq_devices: Vec<(u64, u32)>,
+    extra_irq_devices: Vec<(u64, u32)>,
 }
 
 impl Bus {
@@ -211,9 +248,13 @@ impl Bus {
     pub fn insert_ram(&mut self, base: u64, data: Vec<u8>) {
         let size = data.len() as u64;
         // Preserve any already-mapped region at the same base address.
+        if self.has_slot_at(base) {
+            return;
+        }
         self.devices.entry(base).or_insert_with(|| MappedDevice {
             base,
             size,
+            is_ram: true,
             device: Box::new(Ram::from_bytes(data)),
         });
     }
@@ -226,28 +267,101 @@ impl Bus {
         self.attach_entry(base, size, Some(irq), device);
     }
 
-    fn attach_entry(&mut self, base: u64, size: u64, irq: Option<u32>, device: Box<dyn Device>) {
-        if device.as_any().is::<Clint>() {
-            self.clint_base = Some(base);
+    fn has_slot_at(&self, base: u64) -> bool {
+        self.clint.as_ref().is_some_and(|s| s.base == base)
+            || self.plic.as_ref().is_some_and(|s| s.base == base)
+            || self.uart.as_ref().is_some_and(|s| s.base == base)
+            || self.virtio.as_ref().is_some_and(|s| s.base == base)
+    }
+
+    fn remove_at(&mut self, base: u64) {
+        if self.clint.as_ref().is_some_and(|s| s.base == base) {
+            self.clint = None;
         }
-        if device.as_any().is::<Plic>() {
-            self.plic_base = Some(base);
+        if self.plic.as_ref().is_some_and(|s| s.base == base) {
+            self.plic = None;
         }
-        if device.as_any().is::<Uart16550>() {
-            self.uart_base = Some(base);
+        if self.uart.as_ref().is_some_and(|s| s.base == base) {
+            self.uart = None;
         }
-        if device.as_any().is::<VirtioBlk>() {
-            self.virtio_base = Some(base);
+        if self.virtio.as_ref().is_some_and(|s| s.base == base) {
+            self.virtio = None;
         }
-        self.irq_devices.retain(|&(b, _)| b != base);
+        self.devices.remove(&base);
+        self.extra_irq_devices.retain(|&(b, _)| b != base);
+    }
+
+    fn demote_slot<T: Device + 'static>(&mut self, slot: MappedSlot<T>) {
+        if let Some(id) = slot.irq {
+            self.extra_irq_devices.push((slot.base, id));
+        }
+        let is_ram = slot.device.is_ram();
+        self.devices.insert(
+            slot.base,
+            MappedDevice {
+                base: slot.base,
+                size: slot.size,
+                is_ram,
+                device: Box::new(slot.device),
+            },
+        );
+    }
+
+    fn attach_entry(
+        &mut self,
+        base: u64,
+        size: u64,
+        irq: Option<u32>,
+        mut device: Box<dyn Device>,
+    ) {
+        self.irq_dirty = true;
+        self.remove_at(base);
+
+        if let Some(clint) = device.as_any_mut().downcast_mut::<Clint>() {
+            let clint = std::mem::take(clint);
+            if let Some(prev) = self
+                .clint
+                .replace(MappedSlot::new(base, size, irq, clint))
+            {
+                self.demote_slot(prev);
+            }
+            return;
+        }
+        if let Some(plic) = device.as_any_mut().downcast_mut::<Plic>() {
+            let plic = std::mem::take(plic);
+            if let Some(prev) = self.plic.replace(MappedSlot::new(base, size, irq, plic)) {
+                self.demote_slot(prev);
+            }
+            return;
+        }
+        if let Some(uart) = device.as_any_mut().downcast_mut::<Uart16550>() {
+            let uart = std::mem::take(uart);
+            if let Some(prev) = self.uart.replace(MappedSlot::new(base, size, irq, uart)) {
+                self.demote_slot(prev);
+            }
+            return;
+        }
+        if let Some(virtio) = device.as_any_mut().downcast_mut::<VirtioBlk>() {
+            let virtio = std::mem::replace(virtio, VirtioBlk::new(Vec::new()));
+            if let Some(prev) = self
+                .virtio
+                .replace(MappedSlot::new(base, size, irq, virtio))
+            {
+                self.demote_slot(prev);
+            }
+            return;
+        }
+
         if let Some(id) = irq {
-            self.irq_devices.push((base, id));
+            self.extra_irq_devices.push((base, id));
         }
+        let is_ram = device.is_ram();
         self.devices.insert(
             base,
             MappedDevice {
                 base,
                 size,
+                is_ram,
                 device,
             },
         );
@@ -257,7 +371,7 @@ impl Bus {
         let mut ranges: Vec<(u64, u64)> = self
             .devices
             .values()
-            .filter(|m| m.device.is_ram())
+            .filter(|m| m.is_ram)
             .map(|m| (m.base, m.size))
             .collect();
         if let Some((base, ref ram)) = self.dram {
@@ -274,6 +388,38 @@ impl Bus {
             return len != 0 && len <= size && addr >= base && (addr - base) <= (size - len);
         }
         false
+    }
+
+    #[inline]
+    fn mmio_contains(&self, addr: u64, len: u64) -> bool {
+        self.uart.as_ref().is_some_and(|s| s.contains(addr, len))
+            || self.virtio.as_ref().is_some_and(|s| s.contains(addr, len))
+            || self.plic.as_ref().is_some_and(|s| s.contains(addr, len))
+            || self.clint.as_ref().is_some_and(|s| s.contains(addr, len))
+    }
+
+    fn mmio_avail(&self, addr: u64) -> Option<u64> {
+        if let Some(ref s) = self.uart
+            && s.contains(addr, 1)
+        {
+            return Some(s.size - (addr - s.base));
+        }
+        if let Some(ref s) = self.virtio
+            && s.contains(addr, 1)
+        {
+            return Some(s.size - (addr - s.base));
+        }
+        if let Some(ref s) = self.plic
+            && s.contains(addr, 1)
+        {
+            return Some(s.size - (addr - s.base));
+        }
+        if let Some(ref s) = self.clint
+            && s.contains(addr, 1)
+        {
+            return Some(s.size - (addr - s.base));
+        }
+        None
     }
 
     fn find(&self, addr: u64, len: u64) -> Option<&MappedDevice> {
@@ -293,7 +439,9 @@ impl Bus {
     }
 
     pub fn contains(&self, addr: u64, len: u64) -> bool {
-        self.dram_contains(addr, len) || self.find(addr, len).is_some()
+        self.dram_contains(addr, len)
+            || self.mmio_contains(addr, len)
+            || self.find(addr, len).is_some()
     }
 
     /// Returns true if every byte in `[addr, addr + len)` is backed by mapped
@@ -313,6 +461,8 @@ impl Bus {
                 && (cur - base) < ram.len()
             {
                 ram.len() - (cur - base)
+            } else if let Some(avail) = self.mmio_avail(cur) {
+                avail
             } else if let Some(entry) = self.find(cur, 1) {
                 entry.size - (cur - entry.base)
             } else {
@@ -348,7 +498,7 @@ impl Bus {
             {
                 ram.len() - (cur - base)
             } else if let Some(entry) = self.find(cur, 1)
-                && entry.device.is_ram()
+                && entry.is_ram
             {
                 entry.size - (cur - entry.base)
             } else {
@@ -419,7 +569,10 @@ impl Bus {
         if self.dram_contains(addr, 1) {
             return false;
         }
-        self.find(addr, 1).is_some_and(|m| !m.device.is_ram())
+        if self.mmio_contains(addr, 1) {
+            return true;
+        }
+        self.find(addr, 1).is_some_and(|m| !m.is_ram)
     }
 
     /// Fetches a single 16-bit instruction parcel without touching `pc + 2`.
@@ -498,14 +651,63 @@ impl Bus {
                 .read_fast(addr - base, len)
                 .map_err(|_| access_fault(access, addr));
         }
+        self.read_slow(addr, len, access)
+    }
+
+    fn read_slow(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+        if let Some(ref mut slot) = self.uart
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .read(off, len)
+                .map_err(|_| access_fault(access, addr));
+        }
+        if let Some(ref mut slot) = self.plic
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .read(off, len)
+                .map_err(|_| access_fault(access, addr));
+        }
+        if let Some(ref mut slot) = self.clint
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .read(off, len)
+                .map_err(|_| access_fault(access, addr));
+        }
+        if let Some(ref mut slot) = self.virtio
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .read(off, len)
+                .map_err(|_| access_fault(access, addr));
+        }
         let Some(entry) = self.find_mut(addr, len) else {
             return Err(access_fault(access, addr));
         };
+        let is_ram = entry.is_ram;
         let off = addr - entry.base;
-        entry
+        let res = entry
             .device
             .read(off, len)
-            .map_err(|_| access_fault(access, addr))
+            .map_err(|_| access_fault(access, addr));
+        if !is_ram {
+            self.irq_dirty = true;
+        }
+        res
     }
 
     #[inline]
@@ -520,24 +722,83 @@ impl Bus {
                 .write_fast(addr - base, len, value)
                 .map_err(|_| access_fault(access, addr));
         }
+        self.write_slow(addr, len, value, access)
+    }
+
+    fn write_slow(&mut self, addr: u64, len: u64, value: u64, access: Access) -> Result<(), Trap> {
+        if let Some(ref mut slot) = self.uart
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .write(off, len, value)
+                .map_err(|_| access_fault(access, addr));
+        }
+        if let Some(ref mut slot) = self.virtio
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            slot.device
+                .write(off, len, value)
+                .map_err(|_| access_fault(access, addr))?;
+            if slot.device.take_notify() {
+                self.service_virtio_slot();
+            }
+            return Ok(());
+        }
+        if let Some(ref mut slot) = self.plic
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .write(off, len, value)
+                .map_err(|_| access_fault(access, addr));
+        }
+        if let Some(ref mut slot) = self.clint
+            && slot.contains(addr, len)
+        {
+            self.irq_dirty = true;
+            let off = addr - slot.base;
+            return slot
+                .device
+                .write(off, len, value)
+                .map_err(|_| access_fault(access, addr));
+        }
         let Some(entry) = self.find_mut(addr, len) else {
             return Err(access_fault(access, addr));
         };
         let entry_base = entry.base;
+        let is_ram = entry.is_ram;
         let off = addr - entry_base;
         entry
             .device
             .write(off, len, value)
             .map_err(|_| access_fault(access, addr))?;
-        let needs_dma = entry
-            .device
-            .as_any_mut()
-            .downcast_mut::<VirtioBlk>()
-            .is_some_and(|v| v.take_notify());
-        if needs_dma {
-            self.service_virtio(entry_base);
+        if !is_ram {
+            let needs_dma = entry
+                .device
+                .as_any_mut()
+                .downcast_mut::<VirtioBlk>()
+                .is_some_and(|v| v.take_notify());
+            self.irq_dirty = true;
+            if needs_dma {
+                self.service_virtio(entry_base);
+            }
         }
         Ok(())
+    }
+
+    fn service_virtio_slot(&mut self) {
+        let Some(mut slot) = self.virtio.take() else {
+            return;
+        };
+        slot.device.process_queue(self);
+        self.virtio = Some(slot);
     }
 
     fn service_virtio(&mut self, base: u64) {
@@ -597,43 +858,88 @@ impl Bus {
         Ok(())
     }
 
+    #[inline]
     pub fn tick(&mut self) {
-        if let Some(clint) = self.clint_mut() {
+        if let Some(ref mut clint_slot) = self.clint {
+            let clint = &mut clint_slot.device;
             clint.tick();
+            // `tick` only advances `mtime`, so when external IRQ state is
+            // already clean we can update `mtime` and `MTIP` in place and keep
+            // `poll_irqs` on its cached fast path.
+            if !self.irq_dirty {
+                self.cached_irq_state.mtime = Some(clint.mtime());
+                if clint.mtip() {
+                    self.cached_irq_state.mip |= MIP_MTIP;
+                } else {
+                    self.cached_irq_state.mip &= !MIP_MTIP;
+                }
+            }
         }
     }
 
     pub fn reset_devices(&mut self) {
+        if let Some(ref mut slot) = self.clint {
+            slot.device.reset();
+        }
+        if let Some(ref mut slot) = self.plic {
+            slot.device.reset();
+        }
+        if let Some(ref mut slot) = self.uart {
+            slot.device.reset();
+        }
+        if let Some(ref mut slot) = self.virtio {
+            slot.device.reset();
+        }
         for entry in self.devices.values_mut() {
-            if !entry.device.is_ram() {
+            if !entry.is_ram {
                 entry.device.reset();
             }
         }
+        self.irq_dirty = true;
     }
 
     /// Propagate external device interrupt lines into the PLIC and sample the
     /// hardware-driven `mip` bits (`MSIP`, `MTIP`, `SEIP`, `MEIP`) and `mtime`.
+    #[inline]
     pub fn poll_irqs(&mut self) -> BusIrqState {
-        let mut mip = 0u64;
-        let mut mtime = None;
+        if !self.irq_dirty {
+            return self.cached_irq_state;
+        }
+        self.poll_irqs_slow()
+    }
 
-        if let Some(plic_base) = self.plic_base {
-            // Collect IRQ lines onto the stack so polling on every instruction
-            // step never allocates on the heap.
-            let mut irq_lines = [(0u32, false); 16];
-            let mut count = 0usize;
-            for &(dev_base, id) in &self.irq_devices {
-                if count < irq_lines.len()
-                    && let Some(m) = self.devices.get(&dev_base)
-                {
-                    irq_lines[count] = (id, m.device.irq_pending());
-                    count += 1;
+    #[inline(never)]
+    fn poll_irqs_slow(&mut self) -> BusIrqState {
+        let mut mip = 0u64;
+
+        if let Some(ref mut plic_slot) = self.plic {
+            let plic = &mut plic_slot.device;
+            if let Some(ref uart_slot) = self.uart
+                && uart_slot.irq_bit != 0
+            {
+                plic.set_irq_bit(uart_slot.irq_bit, uart_slot.device.irq_pending());
+            }
+            if let Some(ref virtio_slot) = self.virtio
+                && virtio_slot.irq_bit != 0
+            {
+                plic.set_irq_bit(virtio_slot.irq_bit, virtio_slot.device.irq_pending());
+            }
+            if let Some(ref clint_slot) = self.clint
+                && clint_slot.irq_bit != 0
+            {
+                plic.set_irq_bit(clint_slot.irq_bit, false);
+            }
+            if plic_slot.irq_bit != 0 {
+                plic.set_irq_bit(plic_slot.irq_bit, false);
+            }
+            if !self.extra_irq_devices.is_empty() {
+                for &(dev_base, id) in &self.extra_irq_devices {
+                    if let Some(m) = self.devices.get(&dev_base) {
+                        plic.set_irq(id, m.device.irq_pending());
+                    }
                 }
             }
-            if let Some(plic) = self.device_mut::<Plic>(plic_base) {
-                for &(id, asserted) in &irq_lines[..count] {
-                    plic.set_irq(id, asserted);
-                }
+            if plic.has_pending() {
                 if plic.context_irq(PLIC_CONTEXT_M) {
                     mip |= MIP_MEIP;
                 }
@@ -643,66 +949,131 @@ impl Bus {
             }
         }
 
-        if let Some(clint_base) = self.clint_base
-            && let Some(clint) = self.device::<Clint>(clint_base)
-        {
+        let mtime = if let Some(ref clint_slot) = self.clint {
+            let clint = &clint_slot.device;
             if clint.msip() {
                 mip |= MIP_MSIP;
             }
             if clint.mtip() {
                 mip |= MIP_MTIP;
             }
-            mtime = Some(clint.mtime());
-        }
+            Some(clint.mtime())
+        } else {
+            None
+        };
 
-        BusIrqState { mip, mtime }
+        let state = BusIrqState { mip, mtime };
+        self.cached_irq_state = state;
+        // Custom/extra devices could change `irq_pending()` via interior
+        // mutability, so keep polling whenever any are attached.
+        self.irq_dirty = !self.extra_irq_devices.is_empty();
+        state
     }
 
     pub fn device<T: Device + 'static>(&self, base: u64) -> Option<&T> {
+        if let Some(ref s) = self.clint
+            && s.base == base
+        {
+            return s.device.as_any().downcast_ref::<T>();
+        }
+        if let Some(ref s) = self.plic
+            && s.base == base
+        {
+            return s.device.as_any().downcast_ref::<T>();
+        }
+        if let Some(ref s) = self.uart
+            && s.base == base
+        {
+            return s.device.as_any().downcast_ref::<T>();
+        }
+        if let Some(ref s) = self.virtio
+            && s.base == base
+        {
+            return s.device.as_any().downcast_ref::<T>();
+        }
         self.devices
             .get(&base)
             .and_then(|m| m.device.as_any().downcast_ref::<T>())
     }
 
     pub fn device_mut<T: Device + 'static>(&mut self, base: u64) -> Option<&mut T> {
-        self.devices
-            .get_mut(&base)
-            .and_then(|m| m.device.as_any_mut().downcast_mut::<T>())
+        if let Some(ref mut s) = self.clint
+            && s.base == base
+        {
+            self.irq_dirty = true;
+            return s.device.as_any_mut().downcast_mut::<T>();
+        }
+        if let Some(ref mut s) = self.plic
+            && s.base == base
+        {
+            self.irq_dirty = true;
+            return s.device.as_any_mut().downcast_mut::<T>();
+        }
+        if let Some(ref mut s) = self.uart
+            && s.base == base
+        {
+            self.irq_dirty = true;
+            return s.device.as_any_mut().downcast_mut::<T>();
+        }
+        if let Some(ref mut s) = self.virtio
+            && s.base == base
+        {
+            self.irq_dirty = true;
+            return s.device.as_any_mut().downcast_mut::<T>();
+        }
+        let m = self.devices.get_mut(&base)?;
+        if !m.is_ram {
+            self.irq_dirty = true;
+        }
+        m.device.as_any_mut().downcast_mut::<T>()
     }
 
+    #[inline]
     pub fn clint(&self) -> Option<&Clint> {
-        self.clint_base.and_then(|b| self.device::<Clint>(b))
+        self.clint.as_ref().map(|s| &s.device)
     }
 
+    #[inline]
     pub fn clint_mut(&mut self) -> Option<&mut Clint> {
-        self.clint_base
-            .and_then(|b| self.device_mut::<Clint>(b))
+        let slot = self.clint.as_mut()?;
+        self.irq_dirty = true;
+        Some(&mut slot.device)
     }
 
+    #[inline]
     pub fn plic(&self) -> Option<&Plic> {
-        self.plic_base.and_then(|b| self.device::<Plic>(b))
+        self.plic.as_ref().map(|s| &s.device)
     }
 
+    #[inline]
     pub fn plic_mut(&mut self) -> Option<&mut Plic> {
-        self.plic_base.and_then(|b| self.device_mut::<Plic>(b))
+        let slot = self.plic.as_mut()?;
+        self.irq_dirty = true;
+        Some(&mut slot.device)
     }
 
+    #[inline]
     pub fn uart(&self) -> Option<&Uart16550> {
-        self.uart_base.and_then(|b| self.device::<Uart16550>(b))
+        self.uart.as_ref().map(|s| &s.device)
     }
 
+    #[inline]
     pub fn uart_mut(&mut self) -> Option<&mut Uart16550> {
-        self.uart_base
-            .and_then(|b| self.device_mut::<Uart16550>(b))
+        let slot = self.uart.as_mut()?;
+        self.irq_dirty = true;
+        Some(&mut slot.device)
     }
 
+    #[inline]
     pub fn virtio(&self) -> Option<&VirtioBlk> {
-        self.virtio_base.and_then(|b| self.device::<VirtioBlk>(b))
+        self.virtio.as_ref().map(|s| &s.device)
     }
 
+    #[inline]
     pub fn virtio_mut(&mut self) -> Option<&mut VirtioBlk> {
-        self.virtio_base
-            .and_then(|b| self.device_mut::<VirtioBlk>(b))
+        let slot = self.virtio.as_mut()?;
+        self.irq_dirty = true;
+        Some(&mut slot.device)
     }
 
     pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
@@ -882,5 +1253,264 @@ mod tests {
         // Range extending past mapped devices into unmapped space fails both checks.
         assert!(!bus.contains_range(0x8000_0140, 64));
         assert!(!bus.is_ram_range(0x8000_0140, 64));
+    }
+
+    #[test]
+    fn poll_irqs_caches_and_invalidates_across_tick_mmio_and_mut_access() {
+        use crate::clint::{CLINT_MSIP_OFFSET, CLINT_MTIMECMP_OFFSET, CLINT_MTIME_OFFSET};
+        use crate::uart::{IER_ERBFI, UART_REG_IER_DLM, UART_REG_RBR_THR_DLL};
+
+        const CLINT_BASE: u64 = 0x0200_0000;
+        const PLIC_BASE: u64 = 0x0C00_0000;
+        const UART_BASE: u64 = 0x1000_0000;
+        const UART_IRQ: u32 = 10;
+
+        let mut bus = Bus::new();
+        assert_eq!(bus.poll_irqs(), BusIrqState { mip: 0, mtime: None });
+
+        bus.attach(CLINT_BASE, 0x1_0000, Box::new(Clint::new()));
+        bus.attach(PLIC_BASE, 0x40_0000, Box::new(Plic::new()));
+        bus.attach_with_irq(UART_BASE, 0x1000, UART_IRQ, Box::new(Uart16550::new()));
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(0)
+            }
+        );
+        // Clean fast-path poll returns the same state.
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(0)
+            }
+        );
+
+        // Arm mtimecmp = 3 and advance via tick() without touching MMIO.
+        bus.write(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 3, Access::Store)
+            .unwrap();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(0)
+            }
+        );
+        bus.tick();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(1)
+            }
+        );
+        bus.tick();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(2)
+            }
+        );
+        bus.tick();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MTIP,
+                mtime: Some(3)
+            }
+        );
+
+        // Wraparound from u64::MAX to 0 clears MTIP in place on tick().
+        bus.write(
+            CLINT_BASE + CLINT_MTIMECMP_OFFSET,
+            8,
+            u64::MAX,
+            Access::Store,
+        )
+        .unwrap();
+        bus.write(CLINT_BASE + CLINT_MTIME_OFFSET, 8, u64::MAX, Access::Store)
+            .unwrap();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MTIP,
+                mtime: Some(u64::MAX)
+            }
+        );
+        bus.tick();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(0)
+            }
+        );
+
+        // MSIP and PLIC SEIP stay preserved across tick() updates.
+        bus.write(CLINT_BASE + CLINT_MSIP_OFFSET, 4, 1, Access::Store)
+            .unwrap();
+        bus.write(PLIC_BASE + 4 * (UART_IRQ as u64), 4, 5, Access::Store)
+            .unwrap();
+        bus.write(PLIC_BASE + 0x2080, 4, 1 << UART_IRQ, Access::Store)
+            .unwrap();
+        bus.write(
+            UART_BASE + UART_REG_IER_DLM,
+            1,
+            IER_ERBFI as u64,
+            Access::Store,
+        )
+        .unwrap();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MSIP,
+                mtime: Some(0)
+            }
+        );
+
+        // Host RX push via uart_mut() invalidates cache and raises SEIP.
+        bus.uart_mut().unwrap().push_rx(b'A');
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MSIP | MIP_SEIP,
+                mtime: Some(0)
+            }
+        );
+        bus.tick();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MSIP | MIP_SEIP,
+                mtime: Some(1)
+            }
+        );
+
+        // Claiming clears SEIP; draining RBR + polling + completing keeps it clear.
+        assert_eq!(
+            bus.read(PLIC_BASE + 0x20_1004, 4, Access::Load).unwrap(),
+            UART_IRQ as u64
+        );
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MSIP,
+                mtime: Some(1)
+            }
+        );
+        assert_eq!(
+            bus.read(UART_BASE + UART_REG_RBR_THR_DLL, 1, Access::Load)
+                .unwrap(),
+            b'A' as u64
+        );
+        bus.poll_irqs();
+        bus.write(PLIC_BASE + 0x20_1004, 4, UART_IRQ as u64, Access::Store)
+            .unwrap();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: MIP_MSIP,
+                mtime: Some(1)
+            }
+        );
+
+        // Reset clears devices and invalidates cached IRQ state.
+        bus.reset_devices();
+        assert_eq!(
+            bus.poll_irqs(),
+            BusIrqState {
+                mip: 0,
+                mtime: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn poll_irqs_handles_custom_interior_mutable_and_duplicate_devices() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct CellIrqDevice(Rc<Cell<bool>>);
+        impl Device for CellIrqDevice {
+            fn read(&mut self, _offset: u64, _len: u64) -> Result<u64, BusError> {
+                Ok(self.0.get() as u64)
+            }
+            fn write(&mut self, _offset: u64, _len: u64, value: u64) -> Result<(), BusError> {
+                self.0.set(value != 0);
+                Ok(())
+            }
+            fn irq_pending(&self) -> bool {
+                self.0.get()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        const PLIC_BASE: u64 = 0x0C00_0000;
+        const CLINT_BASE: u64 = 0x0200_0000;
+        const UART1_BASE: u64 = 0x1000_0000;
+        const UART2_BASE: u64 = 0x1000_2000;
+        const CUSTOM_BASE: u64 = 0x1000_3000;
+
+        let flag = Rc::new(Cell::new(false));
+        let mut bus = Bus::new();
+        bus.attach(CLINT_BASE, 0x1_0000, Box::new(Clint::new()));
+        bus.attach(PLIC_BASE, 0x40_0000, Box::new(Plic::new()));
+        bus.attach_with_irq(UART1_BASE, 0x1000, 10, Box::new(Uart16550::new()));
+        bus.attach_with_irq(UART2_BASE, 0x1000, 11, Box::new(Uart16550::new()));
+        bus.attach_with_irq(
+            CUSTOM_BASE,
+            0x1000,
+            12,
+            Box::new(CellIrqDevice(Rc::clone(&flag))),
+        );
+
+        // Both UARTs remain addressable via `device()` while `uart()` tracks the latest.
+        assert!(bus.device::<Uart16550>(UART1_BASE).is_some());
+        assert!(bus.device::<Uart16550>(UART2_BASE).is_some());
+        assert!(bus.uart().is_some());
+
+        // `insert_ram` at an already-slotted base preserves the slotted device.
+        bus.insert_ram(UART2_BASE, vec![0; 0x1000]);
+        assert!(bus.is_mmio(UART2_BASE));
+
+        // Enable IRQs 10 and 12 on M-context.
+        bus.write(PLIC_BASE + 4 * 10, 4, 3, Access::Store).unwrap();
+        bus.write(PLIC_BASE + 4 * 12, 4, 3, Access::Store).unwrap();
+        bus.write(PLIC_BASE + 0x2000, 4, (1 << 10) | (1 << 12), Access::Store)
+            .unwrap();
+        assert_eq!(bus.poll_irqs().mip, 0);
+
+        // Interior-mutable custom device asserts without any &mut Bus call.
+        flag.set(true);
+        assert_eq!(bus.poll_irqs().mip, MIP_MEIP);
+        assert_eq!(
+            bus.read(PLIC_BASE + 0x20_0004, 4, Access::Load).unwrap(),
+            12
+        );
+        flag.set(false);
+        assert_eq!(bus.poll_irqs().mip, 0);
+
+        // Demoted first UART still drives its PLIC IRQ line.
+        bus.device_mut::<Uart16550>(UART1_BASE)
+            .unwrap()
+            .write(crate::uart::UART_REG_IER_DLM, 1, crate::uart::IER_ETBEI as u64)
+            .unwrap();
+        assert_eq!(bus.poll_irqs().mip, MIP_MEIP);
+        assert_eq!(
+            bus.read(PLIC_BASE + 0x20_0004, 4, Access::Load).unwrap(),
+            10
+        );
+
+        // Overwriting CLINT_BASE with another device clears the CLINT slot.
+        bus.attach(CLINT_BASE, 0x1000, Box::new(Ram::new(0x1000)));
+        assert!(bus.clint().is_none());
+        assert_eq!(bus.poll_irqs().mtime, None);
     }
 }

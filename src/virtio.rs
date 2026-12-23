@@ -407,6 +407,7 @@ impl Device for VirtioBlk {
         self.reset_state();
     }
 
+    #[inline]
     fn irq_pending(&self) -> bool {
         self.interrupt_status != 0
     }

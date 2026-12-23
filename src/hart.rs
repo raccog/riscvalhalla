@@ -128,6 +128,7 @@ impl Hart {
         self.sync_bus_state();
     }
 
+    #[inline]
     pub fn sync_bus_state(&mut self) {
         let state = self.bus.poll_irqs();
         self.csrs.set_hw_mip(state.mip);

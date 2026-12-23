@@ -115,10 +115,12 @@ impl Uart16550 {
         (self.lcr & LCR_DLAB) != 0
     }
 
+    #[inline]
     fn rx_irq_pending(&self) -> bool {
         (self.ier & IER_ERBFI) != 0 && !self.rx_fifo.is_empty()
     }
 
+    #[inline]
     fn tx_irq_pending(&self) -> bool {
         (self.ier & IER_ETBEI) != 0 && self.thre_ip
     }
@@ -250,6 +252,7 @@ impl Device for Uart16550 {
         self.thre_ip = false;
     }
 
+    #[inline]
     fn irq_pending(&self) -> bool {
         self.rx_irq_pending() || self.tx_irq_pending()
     }

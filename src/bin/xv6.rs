@@ -10,7 +10,7 @@ use std::thread;
 use riscvalhalla::decode::Instr;
 use riscvalhalla::platform::{XV6_DRAM_SIZE, load_xv6};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
-use riscvalhalla::{Elf, Hart};
+use riscvalhalla::{Elf, Hart, Uart16550};
 
 const DEFAULT_EMPTY_DISK_SIZE: usize = 1024 * 1024;
 const INPUT_POLL_INTERVAL: u64 = 4096;
@@ -371,8 +371,8 @@ fn main() -> ExitCode {
             print_trace_line(&hart, step, pc, raw, &before);
         }
 
-        if let Some(uart) = hart.bus.uart_mut()
-            && uart.has_tx()
+        if hart.bus.uart().is_some_and(Uart16550::has_tx)
+            && let Some(uart) = hart.bus.uart_mut()
         {
             let bytes = uart.drain_tx();
             let _ = stdout.write_all(&bytes);
