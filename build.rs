@@ -161,11 +161,12 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
     "rv64mi-p",
     "rv64mzicbo-p",
     "hypervisor-p",
+    "hypervisor-svadu-p",
 ];
 
 // Individual tests within an enabled suite that depend on optional features
 // not yet implemented.
-const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
+const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[];
 
 // Arch tests whose golden signatures come from Sail 0.13.1, which does not
 // implement the H extension and therefore expects non-H mideleg/mie/mip masks.

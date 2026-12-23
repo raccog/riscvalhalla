@@ -65,6 +65,10 @@ pub const MIE: u16 = 0x304;
 pub const MTVEC: u16 = 0x305;
 pub const MCOUNTEREN: u16 = 0x306;
 pub const MENVCFG: u16 = 0x30a;
+pub const MSTATEEN0: u16 = 0x30c;
+pub const MSTATEEN1: u16 = 0x30d;
+pub const MSTATEEN2: u16 = 0x30e;
+pub const MSTATEEN3: u16 = 0x30f;
 pub const MCOUNTINHIBIT: u16 = 0x320;
 pub const MHPMEVENT3: u16 = 0x323;
 pub const MHPMEVENT31: u16 = 0x33f;
@@ -89,6 +93,10 @@ pub const HTIMEDELTA: u16 = 0x605;
 pub const HCOUNTEREN: u16 = 0x606;
 pub const HGEIE: u16 = 0x607;
 pub const HENVCFG: u16 = 0x60a;
+pub const HSTATEEN0: u16 = 0x60c;
+pub const HSTATEEN1: u16 = 0x60d;
+pub const HSTATEEN2: u16 = 0x60e;
+pub const HSTATEEN3: u16 = 0x60f;
 pub const HTVAL: u16 = 0x643;
 pub const HIP: u16 = 0x644;
 pub const HVIP: u16 = 0x645;
@@ -114,6 +122,10 @@ pub const SIE: u16 = 0x104;
 pub const STVEC: u16 = 0x105;
 pub const SCOUNTEREN: u16 = 0x106;
 pub const SENVCFG: u16 = 0x10a;
+pub const SSTATEEN0: u16 = 0x10c;
+pub const SSTATEEN1: u16 = 0x10d;
+pub const SSTATEEN2: u16 = 0x10e;
+pub const SSTATEEN3: u16 = 0x10f;
 pub const SSCRATCH: u16 = 0x140;
 pub const SEPC: u16 = 0x141;
 pub const SCAUSE: u16 = 0x142;
@@ -125,9 +137,23 @@ pub const SCOUNTOVF: u16 = 0xda0;
 
 // Physical Memory Protection CSRs (RV64 uses even pmpcfg0..pmpcfg14)
 pub const PMPCFG0: u16 = 0x3a0;
+pub const PMPCFG14: u16 = 0x3ae;
 pub const PMPADDR0: u16 = 0x3b0;
+pub const PMPADDR63: u16 = 0x3ef;
 pub const PMP_COUNT: u16 = 64;
 pub const PMPADDR_MASK: u64 = 0x003f_ffff_ffff_ffff;
+
+pub const PMPCFG_R: u8 = 1 << 0;
+pub const PMPCFG_W: u8 = 1 << 1;
+pub const PMPCFG_X: u8 = 1 << 2;
+pub const PMPCFG_A_MASK: u8 = 0b11 << 3;
+pub const PMPCFG_A_OFF: u8 = 0b00 << 3;
+pub const PMPCFG_A_TOR: u8 = 0b01 << 3;
+pub const PMPCFG_A_NA4: u8 = 0b10 << 3;
+pub const PMPCFG_A_NAPOT: u8 = 0b11 << 3;
+pub const PMPCFG_L: u8 = 1 << 7;
+// Bits 6:5 of each pmpcfg byte are WPRI (hardwired to zero).
+const PMPCFG_BYTE_MASK: u8 = 0x9f;
 
 // Unprivileged counters
 pub const CYCLE: u16 = 0xc00;
@@ -363,9 +389,19 @@ pub const SENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | SENVCFG_PMM_MASK;
 pub const MENVCFG_ADUE: u64 = 1 << 61;
 pub const MENVCFG_PBMTE: u64 = 1 << 62;
 pub const MENVCFG_STCE: u64 = 1 << 63;
-pub const MENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
+pub const MENVCFG_WRITE_MASK: u64 =
+    ENVCFG_WRITE_MASK | MENVCFG_ADUE | MENVCFG_PBMTE | MENVCFG_STCE;
 pub const HENVCFG_MENVCFG_DEP: u64 = MENVCFG_ADUE | MENVCFG_PBMTE | MENVCFG_STCE;
-pub const HENVCFG_WRITE_MASK: u64 = SENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
+pub const HENVCFG_WRITE_MASK: u64 =
+    SENVCFG_WRITE_MASK | MENVCFG_ADUE | MENVCFG_PBMTE | MENVCFG_STCE;
+
+// Smstateen/Ssstateen control bits. Bits for unimplemented state (C, Zfinx FCSR,
+// Zcmt JVT, CTR, Ssqosid SRMCFG, RV32 hedelegh P1P13, Sdtrig CONTEXT, AIA/IMSIC,
+// CSRIND) are read-only zero.
+pub const STATEEN_ENVCFG: u64 = 1 << 62;
+pub const STATEEN_SE0: u64 = 1 << 63;
+pub const MSTATEEN0_WRITE_MASK: u64 = STATEEN_SE0 | STATEEN_ENVCFG;
+pub const HSTATEEN0_WRITE_MASK: u64 = STATEEN_SE0 | STATEEN_ENVCFG;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -470,6 +506,42 @@ fn legalize_senvcfg(old: u64, written: u64) -> u64 {
     }
 }
 
+// Per Priv Spec 3.7.1, locked PMP config bytes reject writes, bits 6:5 are WPRI
+// zero, and reserved R=0/W=1 clears R/W/X (matching `PMP_ClearPermissions` in sail.json).
+fn legalize_pmpcfg(old: u64, written: u64) -> u64 {
+    let mut out = 0u64;
+    for i in 0..8 {
+        let shift = i * 8;
+        let old_b = ((old >> shift) & 0xff) as u8;
+        if (old_b & PMPCFG_L) != 0 {
+            out |= (old_b as u64) << shift;
+            continue;
+        }
+        let mut new_b = ((written >> shift) & 0xff) as u8 & PMPCFG_BYTE_MASK;
+        if (new_b & (PMPCFG_R | PMPCFG_W)) == PMPCFG_W {
+            new_b &= !(PMPCFG_R | PMPCFG_W | PMPCFG_X);
+        }
+        out |= (new_b as u64) << shift;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmpAccess {
+    Fetch,
+    Load,
+    Store,
+    /// Zicbom cache-block management ops succeed if either Load or Store is permitted.
+    LoadOrStore,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PmpRegion {
+    start: u128,
+    end: u128,
+    cfg: u8,
+}
+
 #[derive(Clone, Copy)]
 pub struct CsrEntry {
     pub addr: u16,
@@ -532,6 +604,9 @@ pub struct Csrs {
     // Skip unconfigured counters on the per-instruction path.
     active_hpm: u32,
     step_events: Option<HpmEvents>,
+    // Pre-decoded PMP regions updated on pmpcfg/pmpaddr writes; active_mask skips OFF/empty entries.
+    pmp_regions: [PmpRegion; PMP_COUNT as usize],
+    pmp_active_mask: u64,
     table: BTreeMap<u16, CsrEntry>,
 }
 
@@ -551,6 +626,8 @@ impl Csrs {
             instret_written: false,
             active_hpm: 0,
             step_events: None,
+            pmp_regions: [PmpRegion::default(); PMP_COUNT as usize],
+            pmp_active_mask: 0,
             table: BTreeMap::new(),
         };
 
@@ -591,6 +668,9 @@ impl Csrs {
         csrs.implement(
             CsrEntry::new(SENVCFG, 0, SENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_senvcfg),
         );
+        for addr in SSTATEEN0..=SSTATEEN3 {
+            csrs.implement(CsrEntry::new(addr, 0, 0, 0));
+        }
         csrs.implement(CsrEntry::new(SSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(SEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(SCAUSE, 0, u64::MAX, u64::MAX));
@@ -618,6 +698,15 @@ impl Csrs {
         csrs.implement(
             CsrEntry::new(HENVCFG, 0, HENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_senvcfg),
         );
+        csrs.implement(CsrEntry::new(
+            HSTATEEN0,
+            0,
+            HSTATEEN0_WRITE_MASK,
+            HSTATEEN0_WRITE_MASK,
+        ));
+        for addr in HSTATEEN1..=HSTATEEN3 {
+            csrs.implement(CsrEntry::new(addr, 0, 0, 0));
+        }
         csrs.implement(CsrEntry::new(HTVAL, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(HIP, 0, HIP_WRITE_MASK, VS_INT_MASK).alias(MIP));
         csrs.implement(CsrEntry::new(HVIP, 0, VS_INT_MASK, VS_INT_MASK));
@@ -669,10 +758,28 @@ impl Csrs {
         csrs.implement(CsrEntry::new(MIE, 0, ALL_INT_MASK, ALL_INT_MASK));
         csrs.implement(CsrEntry::new(MTVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
         csrs.implement(CsrEntry::new(MCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
-        // FIOM, Zicbom (CBIE, CBCFE), Zicboz (CBZE), Svpbmt (PBMTE), and Sstc (STCE).
+        // FIOM, Zicbom (CBIE, CBCFE), Zicboz (CBZE), Svadu (ADUE), Svpbmt (PBMTE), and Sstc (STCE).
         csrs.implement(
             CsrEntry::new(MENVCFG, 0, MENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_envcfg),
         );
+        csrs.implement(CsrEntry::new(
+            MSTATEEN0,
+            0,
+            MSTATEEN0_WRITE_MASK,
+            MSTATEEN0_WRITE_MASK,
+        ));
+        for addr in MSTATEEN1..=MSTATEEN3 {
+            csrs.implement(CsrEntry::new(addr, 0, 0, 0));
+        }
+        // Physical Memory Protection (64 entries, G=0, TOR/NA4/NAPOT).
+        for i in (0..16u16).step_by(2) {
+            csrs.implement(
+                CsrEntry::new(PMPCFG0 + i, 0, u64::MAX, u64::MAX).legalize(legalize_pmpcfg),
+            );
+        }
+        for i in 0..PMP_COUNT {
+            csrs.implement(CsrEntry::new(PMPADDR0 + i, 0, PMPADDR_MASK, PMPADDR_MASK));
+        }
         csrs.implement(CsrEntry::new(MSCRATCH, 0, u64::MAX, u64::MAX));
         csrs.implement(CsrEntry::new(MEPC, 0, !1, u64::MAX));
         csrs.implement(CsrEntry::new(MCAUSE, 0, u64::MAX, u64::MAX));
@@ -706,26 +813,101 @@ impl Csrs {
         self.table.insert(entry.addr, entry);
     }
 
-    /// Expose `menvcfg.ADUE` and `henvcfg.ADUE` (Svadu control bits) as writable.
-    pub fn enable_adue_bit(&mut self) {
-        if let Some(entry) = self.table.get_mut(&MENVCFG) {
-            entry.write_mask |= MENVCFG_ADUE;
+    #[inline]
+    fn pmp_cfg_byte(&self, idx: usize) -> u8 {
+        let csr = PMPCFG0 as usize + (idx / 8) * 2;
+        ((self.regs[csr] >> ((idx % 8) * 8)) & 0xff) as u8
+    }
+
+    fn pmp_addr_locked(&self, idx: usize) -> bool {
+        if (self.pmp_cfg_byte(idx) & PMPCFG_L) != 0 {
+            return true;
         }
-        if let Some(entry) = self.table.get_mut(&HENVCFG) {
-            entry.write_mask |= MENVCFG_ADUE;
+        if idx + 1 < PMP_COUNT as usize {
+            let next = self.pmp_cfg_byte(idx + 1);
+            if (next & PMPCFG_L) != 0 && (next & PMPCFG_A_MASK) == PMPCFG_A_TOR {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_pmp_entry(&mut self, idx: usize) {
+        let cfg = self.pmp_cfg_byte(idx);
+        let raw_addr = self.regs[PMPADDR0 as usize + idx] & PMPADDR_MASK;
+        let (start, end) = match cfg & PMPCFG_A_MASK {
+            PMPCFG_A_OFF => (0u128, 0u128),
+            PMPCFG_A_TOR => {
+                let lo = if idx == 0 {
+                    0u128
+                } else {
+                    ((self.regs[PMPADDR0 as usize + idx - 1] & PMPADDR_MASK) as u128) << 2
+                };
+                let hi = (raw_addr as u128) << 2;
+                if lo < hi { (lo, hi) } else { (0, 0) }
+            }
+            PMPCFG_A_NA4 => {
+                let base = (raw_addr as u128) << 2;
+                (base, base + 4)
+            }
+            PMPCFG_A_NAPOT => {
+                // Trailing ones count k in 0..=54; region size is 2^(k + 3) bytes.
+                let k = (!raw_addr).trailing_zeros();
+                let mask = !((1u128 << (k + 1)) - 1);
+                let base = ((raw_addr as u128) & mask) << 2;
+                (base, base + (1u128 << (k + 3)))
+            }
+            _ => unreachable!(),
+        };
+        self.pmp_regions[idx] = PmpRegion { start, end, cfg };
+        if start < end {
+            self.pmp_active_mask |= 1u64 << idx;
+        } else {
+            self.pmp_active_mask &= !(1u64 << idx);
         }
     }
 
-    /// Expose RV64 PMP configuration and address CSRs (`pmpcfg0..pmpcfg14` even,
-    /// `pmpaddr0..pmpaddr63`) as M-mode R/W registers so kernels like xv6-riscv
-    /// that unlock physical memory via `pmpaddr0`/`pmpcfg0` at boot do not trap.
-    pub fn enable_pmp_csrs(&mut self) {
-        for i in (0..16u16).step_by(2) {
-            self.implement(CsrEntry::new(PMPCFG0 + i, 0, u64::MAX, u64::MAX));
+    #[inline]
+    pub fn pmp_check(
+        &self,
+        paddr: u64,
+        len: u64,
+        access: PmpAccess,
+        privilege: Privilege,
+    ) -> bool {
+        let mut mask = self.pmp_active_mask;
+        if mask == 0 {
+            return privilege == Privilege::Machine;
         }
-        for i in 0..PMP_COUNT {
-            self.implement(CsrEntry::new(PMPADDR0 + i, 0, PMPADDR_MASK, PMPADDR_MASK));
+        let start = paddr as u128;
+        let stop = start + len as u128;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let e = self.pmp_regions[i];
+            if e.start < stop && start < e.end {
+                // Per Priv Spec 3.7.1, the lowest-numbered entry matching any byte
+                // determines the outcome, and a partial match always fails regardless
+                // of L/R/W/X.
+                if e.start > start || stop > e.end {
+                    return false;
+                }
+                if privilege == Privilege::Machine && (e.cfg & PMPCFG_L) == 0 {
+                    return true;
+                }
+                return match access {
+                    PmpAccess::Fetch => (e.cfg & PMPCFG_X) != 0,
+                    PmpAccess::Load => (e.cfg & PMPCFG_R) != 0,
+                    PmpAccess::Store => (e.cfg & PMPCFG_W) != 0,
+                    PmpAccess::LoadOrStore => (e.cfg & (PMPCFG_R | PMPCFG_W)) != 0,
+                };
+            }
         }
+        privilege == Privilege::Machine
+    }
+
+    pub fn effective_hstateen0(&self) -> u64 {
+        self.regs[HSTATEEN0 as usize] & self.regs[MSTATEEN0 as usize] & HSTATEEN0_WRITE_MASK
     }
 
     pub fn sstc_active(&self) -> bool {
@@ -753,6 +935,8 @@ impl Csrs {
         self.instret_written = false;
         self.active_hpm = 0;
         self.step_events = None;
+        self.pmp_regions.fill(PmpRegion::default());
+        self.pmp_active_mask = 0;
         for entry in self.table.values() {
             if entry.alias.is_none() {
                 self.regs[entry.addr as usize] = entry.reset_value;
@@ -854,6 +1038,21 @@ impl Csrs {
         if is_write && ((addr >> 10) & 0b11) == 0b11 {
             return Err(Trap::exception(Exception::IllegalInstr, 0));
         }
+        // Per Smstateen spec, mstateen0.{ENVCFG, SE0} gate access to xenvcfg and
+        // xstateen CSRs from all privilege modes below M (always raising IllegalInstr,
+        // even when V=1).
+        if self.privilege < Privilege::Machine {
+            if matches!(addr, SENVCFG | HENVCFG)
+                && (self.regs[MSTATEEN0 as usize] & STATEEN_ENVCFG) == 0
+            {
+                return Err(Trap::exception(Exception::IllegalInstr, 0));
+            }
+            if matches!(addr, SSTATEEN0..=SSTATEEN3 | HSTATEEN0..=HSTATEEN3)
+                && (self.regs[MSTATEEN0 as usize] & STATEEN_SE0) == 0
+            {
+                return Err(Trap::exception(Exception::IllegalInstr, 0));
+            }
+        }
         // Per Sstc spec, below M-mode stimecmp/vstimecmp fail with IllegalInstr
         // whenever menvcfg.STCE=0 or mcounteren.TM=0 (not HS-qualified).
         if matches!(addr, STIMECMP | VSTIMECMP)
@@ -908,6 +1107,17 @@ impl Csrs {
                 return Err(Trap::exception(cause, 0));
             }
         }
+        // In VS-mode, hstateen0.{ENVCFG, SE0} additionally gate senvcfg and sstateen0..3.
+        if self.v {
+            if addr == SENVCFG && (self.effective_hstateen0() & STATEEN_ENVCFG) == 0 {
+                return Err(Trap::exception(Exception::VirtualInstr, 0));
+            }
+            if matches!(addr, SSTATEEN0..=SSTATEEN3)
+                && (self.effective_hstateen0() & STATEEN_SE0) == 0
+            {
+                return Err(Trap::exception(Exception::VirtualInstr, 0));
+            }
+        }
         // In VS-mode, stimecmp (aliased to vstimecmp) additionally requires
         // henvcfg.STCE and hcounteren.TM.
         if addr == STIMECMP
@@ -949,6 +1159,7 @@ impl Csrs {
                 }
             }
             HENVCFG => self.effective_henvcfg(),
+            HSTATEEN0 => self.effective_hstateen0(),
             MIDELEG => self.effective_mideleg(),
             MIP => self.effective_mip_raw() & ALL_INT_MASK,
             SIP => self.effective_mip_raw() & S_INT_MASK & self.effective_mideleg(),
@@ -1024,6 +1235,14 @@ impl Csrs {
             _ => {}
         }
 
+        // Locked PMP address registers (and the preceding pmpaddr of a locked TOR entry)
+        // silently ignore writes per Priv Spec 3.7.1.
+        if matches!(eff_addr, PMPADDR0..=PMPADDR63)
+            && self.pmp_addr_locked((eff_addr - PMPADDR0) as usize)
+        {
+            return Ok(());
+        }
+
         let backing = entry.alias.unwrap_or(entry.addr) as usize;
         let old = self.regs[backing];
         // A legalizer sees the raw written value and the register it replaces so
@@ -1052,10 +1271,32 @@ impl Csrs {
                 (self.regs[MENVCFG as usize] & HENVCFG_MENVCFG_DEP) | !HENVCFG_MENVCFG_DEP;
             write_mask &= dep_mask;
         }
+        if eff_addr == HSTATEEN0 {
+            write_mask &= self.regs[MSTATEEN0 as usize];
+        }
         let mask = write_mask << shift;
         self.regs[backing] = ((value << shift) & mask) | (old & !mask);
         if eff_addr == MIDELEG {
             self.regs[MIDELEG as usize] |= MIDELEG_RO_ONE;
+        }
+        if eff_addr == MSTATEEN0 {
+            self.regs[HSTATEEN0 as usize] &= self.regs[MSTATEEN0 as usize];
+        }
+        match eff_addr {
+            PMPCFG0..=PMPCFG14 if (eff_addr - PMPCFG0).is_multiple_of(2) => {
+                let base = ((eff_addr - PMPCFG0) as usize / 2) * 8;
+                for i in base..base + 8 {
+                    self.update_pmp_entry(i);
+                }
+            }
+            PMPADDR0..=PMPADDR63 => {
+                let idx = (eff_addr - PMPADDR0) as usize;
+                self.update_pmp_entry(idx);
+                if idx + 1 < PMP_COUNT as usize {
+                    self.update_pmp_entry(idx + 1);
+                }
+            }
+            _ => {}
         }
         if Self::is_fp_csr(eff_addr) {
             self.mark_fp_dirty();
@@ -1792,18 +2033,35 @@ mod tests {
     }
 
     #[test]
-    fn pmp_csrs_enable_and_privilege_checks() {
+    fn pmp_csrs_warl_locking_and_privilege_checks() {
         let mut csrs = Csrs::new();
+        csrs.write(PMPADDR0, u64::MAX).unwrap();
+        assert_eq!(csrs.read(PMPADDR0).unwrap(), PMPADDR_MASK);
+        // Reserved R=0/W=1 clears R/W/X while keeping A and L; bits 6:5 are RAZ/WI.
+        csrs.write(PMPCFG0, 0x7e).unwrap(); // bits 6:5=11, A=NAPOT, X=1, W=1, R=0
+        assert_eq!(csrs.read(PMPCFG0).unwrap(), PMPCFG_A_NAPOT as u64);
+        csrs.write(PMPCFG0, (PMPCFG_A_NAPOT | PMPCFG_R | PMPCFG_W | PMPCFG_X) as u64)
+            .unwrap();
+        assert_eq!(csrs.read(PMPCFG0).unwrap(), 0x1f);
+
+        // Odd pmpcfg CSRs are RV32-only and trap on RV64.
         assert_eq!(
-            csrs.write(PMPADDR0, 0x3fff_ffff_ffff_ffff),
+            csrs.read(PMPCFG0 + 1),
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        csrs.enable_pmp_csrs();
-        csrs.write(PMPADDR0, u64::MAX).unwrap();
-        assert_eq!(csrs.read(PMPADDR0).unwrap(), PMPADDR_MASK);
-        csrs.write(PMPCFG0, 0xf).unwrap();
-        assert_eq!(csrs.read(PMPCFG0).unwrap(), 0xf);
+        // Locking entry 1 as TOR locks both pmpcfg0[15:8], pmpaddr1, and pmpaddr0,
+        // while keeping unlocked sibling entry 0 writable.
+        csrs.write(PMPADDR0, 0x100).unwrap();
+        csrs.write(PMPADDR0 + 1, 0x200).unwrap();
+        let entry1 = ((PMPCFG_L | PMPCFG_A_TOR | PMPCFG_R) as u64) << 8;
+        csrs.write(PMPCFG0, entry1).unwrap();
+        csrs.write(PMPADDR0, 0x300).unwrap();
+        csrs.write(PMPADDR0 + 1, 0x400).unwrap();
+        csrs.write(PMPCFG0, 0x07).unwrap();
+        assert_eq!(csrs.read(PMPADDR0).unwrap(), 0x100);
+        assert_eq!(csrs.read(PMPADDR0 + 1).unwrap(), 0x200);
+        assert_eq!(csrs.read(PMPCFG0).unwrap(), entry1 | 0x07);
 
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
@@ -1864,6 +2122,7 @@ mod tests {
     #[test]
     fn ssnpm_pmm_warl_is_local_to_senvcfg() {
         let mut csrs = Csrs::new();
+        csrs.write(MSTATEEN0, STATEEN_ENVCFG).unwrap();
         csrs.write(MENVCFG, SENVCFG_PMM_MASK).unwrap();
         assert_eq!(csrs.read(MENVCFG), Ok(0));
 
@@ -1915,8 +2174,9 @@ mod tests {
             assert_eq!(csrs.read(csr).unwrap(), ENVCFG_CBCFE);
         }
 
-        // Privilege checks: senvcfg is R/W in S-mode (even when TVM=1), traps in U-mode;
-        // menvcfg traps in S-mode and U-mode.
+        // Privilege checks: senvcfg is R/W in S-mode once mstateen0.ENVCFG=1 (even when TVM=1),
+        // traps in U-mode; menvcfg traps in S-mode and U-mode.
+        csrs.write(MSTATEEN0, STATEEN_ENVCFG).unwrap();
         csrs.bitset(MSTATUS, MSTATUS_TVM).unwrap();
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
@@ -1938,7 +2198,6 @@ mod tests {
 
         // Sstc/Svpbmt/ADUE bits remain writable alongside CBIE legalization on menvcfg.
         csrs.privilege = Privilege::Machine;
-        csrs.enable_adue_bit();
         csrs.write(
             MENVCFG,
             MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE | (0b10 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBZE,
@@ -2029,7 +2288,6 @@ mod tests {
         assert_eq!(csrs.regs[MIP as usize] & (MIP_VSTIP | MIP_VSEIP), 0);
 
         // henvcfg gates PBMTE/STCE/ADUE on menvcfg and enforces CBIE/PMM WARL.
-        csrs.enable_adue_bit();
         csrs.write(MENVCFG, 0).unwrap();
         csrs.write(
             HENVCFG,
@@ -2189,5 +2447,98 @@ mod tests {
         assert_eq!(csrs.regs[MSTATUS as usize] & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
         assert_eq!(csrs.regs[VSSTATUS as usize] & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
         assert_ne!(csrs.read(SSTATUS).unwrap() & MSTATUS_SD, 0);
+    }
+
+    #[test]
+    fn smstateen_ssstateen_masks_gating_and_h_virtual_traps() {
+        let mut csrs = Csrs::new();
+        let illegal = Err(Trap::exception(Exception::IllegalInstr, 0));
+        let virt = Err(Trap::exception(Exception::VirtualInstr, 0));
+
+        // Reset values are 0; only SE0 and ENVCFG are writable in mstateen0/hstateen0.
+        assert_eq!(csrs.read(MSTATEEN0), Ok(0));
+        csrs.write(MSTATEEN0, u64::MAX).unwrap();
+        assert_eq!(csrs.read(MSTATEEN0), Ok(STATEEN_SE0 | STATEEN_ENVCFG));
+        for addr in [MSTATEEN1, MSTATEEN2, MSTATEEN3] {
+            csrs.write(addr, u64::MAX).unwrap();
+            assert_eq!(csrs.read(addr), Ok(0));
+        }
+        // RV32 high-half mstateen0h..3h and hstateen0h..3h are illegal on RV64.
+        for addr in (0x31c..=0x31f).chain(0x61c..=0x61f) {
+            assert_eq!(csrs.read(addr), illegal);
+        }
+
+        // hstateen0 bits are RO-0 whenever their mstateen0 bit is 0.
+        csrs.write(MSTATEEN0, 0).unwrap();
+        csrs.write(HSTATEEN0, u64::MAX).unwrap();
+        assert_eq!(csrs.read(HSTATEEN0), Ok(0));
+        csrs.write(MSTATEEN0, STATEEN_SE0).unwrap();
+        csrs.write(HSTATEEN0, u64::MAX).unwrap();
+        assert_eq!(csrs.read(HSTATEEN0), Ok(STATEEN_SE0));
+        for addr in SSTATEEN0..=SSTATEEN3 {
+            csrs.write(addr, u64::MAX).unwrap();
+            assert_eq!(csrs.read(addr), Ok(0));
+        }
+
+        // HS-mode: senvcfg/henvcfg require mstateen0.ENVCFG; sstateen/hstateen require mstateen0.SE0.
+        csrs.write(MSTATEEN0, 0).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(MSTATEEN0), illegal);
+        assert_eq!(csrs.read(SENVCFG), illegal);
+        assert_eq!(csrs.read(HENVCFG), illegal);
+        assert_eq!(csrs.read(SSTATEEN0), illegal);
+        assert_eq!(csrs.read(HSTATEEN0), illegal);
+
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MSTATEEN0, STATEEN_ENVCFG).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert!(csrs.read(SENVCFG).is_ok());
+        assert!(csrs.read(HENVCFG).is_ok());
+        assert_eq!(csrs.read(SSTATEEN0), illegal);
+        assert_eq!(csrs.read(HSTATEEN0), illegal);
+
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MSTATEEN0, STATEEN_SE0).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        assert_eq!(csrs.read(SENVCFG), illegal);
+        assert!(csrs.read(SSTATEEN0).is_ok());
+        assert!(csrs.read(HSTATEEN0).is_ok());
+
+        // U-mode always traps IllegalInstr on sstateen/mstateen/senvcfg even with SE0=1.
+        csrs.privilege = Privilege::User;
+        for addr in [MSTATEEN0, HSTATEEN0, SSTATEEN0, SSTATEEN3, SENVCFG] {
+            assert_eq!(csrs.read(addr), illegal);
+        }
+
+        // VS-mode: mstateen0=0 raises IllegalInstr; mstateen0=1 with hstateen0=0 raises VirtualInstr.
+        csrs.privilege = Privilege::Machine;
+        csrs.write(MSTATEEN0, 0).unwrap();
+        csrs.write(HSTATEEN0, 0).unwrap();
+        csrs.privilege = Privilege::Supervisor;
+        csrs.v = true;
+        assert_eq!(csrs.read(SENVCFG), illegal);
+        assert_eq!(csrs.read(SSTATEEN0), illegal);
+        assert_eq!(csrs.read(HENVCFG), illegal);
+        assert_eq!(csrs.read(HSTATEEN0), illegal);
+
+        csrs.regs[MSTATEEN0 as usize] = STATEEN_SE0 | STATEEN_ENVCFG;
+        assert_eq!(csrs.read(SENVCFG), virt);
+        assert_eq!(csrs.read(SSTATEEN0), virt);
+        assert_eq!(csrs.read(HENVCFG), virt);
+        assert_eq!(csrs.read(HSTATEEN0), virt);
+
+        csrs.regs[HSTATEEN0 as usize] = STATEEN_SE0 | STATEEN_ENVCFG;
+        assert!(csrs.read(SENVCFG).is_ok());
+        assert!(csrs.read(SSTATEEN0).is_ok());
+        assert_eq!(csrs.read(HENVCFG), virt);
+        assert_eq!(csrs.read(HSTATEEN0), virt);
+
+        // VU-mode: VirtualInstr when mstateen0 allows, IllegalInstr when mstateen0 denies.
+        csrs.privilege = Privilege::User;
+        assert_eq!(csrs.read(SSTATEEN0), virt);
+        assert_eq!(csrs.read(SENVCFG), virt);
+        csrs.regs[MSTATEEN0 as usize] = 0;
+        assert_eq!(csrs.read(SSTATEEN0), illegal);
+        assert_eq!(csrs.read(SENVCFG), illegal);
     }
 }

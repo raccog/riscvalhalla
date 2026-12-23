@@ -132,10 +132,15 @@ riscv-tests:
 # and riscvalhalla-rv64gc.yaml has to claim them. The privileged groups also
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
-ARCH_TEST_CONFIG     := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
-ARCH_TEST_EXTENSIONS := I,M,F,D,Vls8,Vls16,Vls32,Vls64,Vx8,Vx16,Vx32,Vx64,SmV,SmVF,UV,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
+ARCH_TEST_CONFIG            := $(CURDIR)/config/riscvalhalla-rv64gc/test_config.yaml
+ARCH_TEST_EXTENSIONS        := I,M,F,D,Vls8,Vls16,Vls32,Vls64,Vx8,Vx16,Vx32,Vx64,Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin,SmV,SmVF,UV,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svadu,SvaduPMP,Svinval,Svnapot,Svpbmt,SvPMP,SvPMPZicbo,SvZicbo,PMPSm,PMPS,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,Smstateen,Ssstateen,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
+# Zvbb/Zvkb/Zvfhmin still live in the standalone unpriv vector generator;
+# riscv-arch-test's `elfs` target only invokes `testgen`.
+ARCH_VECTOR_TEST_EXTENSIONS := Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin
 
 riscv-arch-test:
+	make -C riscv-arch-test work/stamps/vector-testgen-unpriv.stamp \
+		EXTENSIONS=$(ARCH_VECTOR_TEST_EXTENSIONS)
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
 

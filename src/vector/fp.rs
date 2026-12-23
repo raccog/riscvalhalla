@@ -1,6 +1,13 @@
 use super::*;
 use crate::float::*;
 
+fn half(r: HalfResult) -> DoubleResult {
+    DoubleResult {
+        bits: r.bits as u64,
+        flags: r.flags,
+    }
+}
+
 fn single(r: FloatResult) -> DoubleResult {
     DoubleResult {
         bits: r.bits as u64,
@@ -145,12 +152,14 @@ fn convert(sub: usize, w: usize, a: u64, rm: RoundingMode) -> DoubleResult {
         (11, 16) => single(fcvt_s_w(signed(a, 16) as u64, rm)),
         (10, 32) => fcvt_d_wu(a, rm),
         (11, 32) => fcvt_d_w(a, rm),
+        (12, 16) => single(fcvt_s_h(a as u16)),
         (12, 32) => fcvt_d_s(a as u32),
         (16 | 17 | 22 | 23, 16) => int(fcvt_int_s(a as u32, rm, sub & 1 != 0, 16)),
         (16 | 22, 32) => int(fcvt_wu_d(a, rm)),
         (17 | 23, 32) => int(fcvt_w_d(a, rm)),
         (18, 32) => single(fcvt_s_lu(a, rm)),
         (19, 32) => single(fcvt_s_l(a, rm)),
+        (20, 16) => half(fcvt_h_s(a as u32, rm)),
         (20, 32) => single(fcvt_s_d(a, rm)),
         (21, 32) => {
             // Round-to-odd jams every discarded nonzero bit into the LSB.

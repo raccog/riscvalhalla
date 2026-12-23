@@ -22,11 +22,12 @@ pub enum MemoryMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum Op {
-    Add, Sub, Rsub, Minu, Min, Maxu, Max, And, Or, Xor,
+    Add, Sub, Rsub, Minu, Min, Maxu, Max, And, Andn, Or, Xor,
     Gather, Gather16, Slideup, Slidedown, Slide1up, Slide1down,
     Adc, Madc, Sbc, Msbc, Merge, Move, MvGroup, Extract, Insert,
     Mseq, Msne, Msltu, Mslt, Msleu, Msle, Msgtu, Msgt,
     Saddu, Sadd, Ssubu, Ssub, Sll, Smul, Srl, Sra, Ssrl, Ssra, Nsrl, Nsra, Nclipu, Nclip,
+    Ror, Rol, Wsll, Brev8, Rev8, Brev, Clz, Ctz, Cpopv,
     Redsum, Redand, Redor, Redxor, Redminu, Redmin, Redmaxu, Redmax, Wredsumu, Wredsum,
     Aaddu, Aadd, Asubu, Asub, Cpop, First, Zext, Sext, Msbf, Msof, Msif, Iota, Id, Compress,
     Mandn, Mand, Mor, Mxor, Morn, Mnand, Mnor, Mxnor,
@@ -97,6 +98,7 @@ impl Instr {
         Some(match form {
             OPIVV | OPIVX | OPIVI => match f {
                 0x00 => Add,
+                0x01 if form != OPIVI => Andn,
                 0x02 if form != OPIVI => Sub,
                 0x03 if form != OPIVV => Rsub,
                 0x04 if form != OPIVI => Minu,
@@ -114,6 +116,10 @@ impl Instr {
                 0x11 => Madc,
                 0x12 if masked && form != OPIVI => Sbc,
                 0x13 if form != OPIVI => Msbc,
+                0x14 => Ror,
+                // vror.vi encodes uimm[5] in bit 26 (funct6 LSB); OPIVV/OPIVX use 0x15 for vrol.
+                0x15 if form == OPIVI => Ror,
+                0x15 => Rol,
                 0x17 if masked => Merge,
                 0x17 if self.rs2() == 0 => Move,
                 0x18 => Mseq,
@@ -141,6 +147,7 @@ impl Instr {
                 0x2f => Nclip,
                 0x30 if form == OPIVV => Wredsumu,
                 0x31 if form == OPIVV => Wredsum,
+                0x35 => Wsll,
                 _ => return None,
             },
             OPMVV | OPMVX => match f {
@@ -163,6 +170,12 @@ impl Instr {
                 0x12 if form == OPMVV => match sub {
                     2 | 4 | 6 => Zext,
                     3 | 5 | 7 => Sext,
+                    8 => Brev8,
+                    9 => Rev8,
+                    10 => Brev,
+                    12 => Clz,
+                    13 => Ctz,
+                    14 => Cpopv,
                     _ => return None,
                 },
                 0x14 if form == OPMVV => match sub {

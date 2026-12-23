@@ -330,3 +330,112 @@ fn strided_load_and_masked_store_use_byte_offsets() {
     assert_eq!(h.load(0x1000, 4, Access::Load).unwrap(), 0x0403_0605);
     assert_eq!(h.load(0x1004, 2, Access::Load).unwrap(), 0x0201);
 }
+
+fn encode_v(funct6: u32, vm: u32, vs2: u32, rs1: u32, funct3: u32, vd: u32) -> u32 {
+    (funct6 << 26) | (vm << 25) | (vs2 << 20) | (rs1 << 15) | (funct3 << 12) | (vd << 7) | OPCODE_VECTOR
+}
+
+#[test]
+fn zvbb_bitmanip_rotates_and_widening_shifts() {
+    let mut h = hart();
+
+    // SEW=16, LMUL=1, VL=2
+    setvl(&mut h, 2, 8);
+    h.vregs.set(8, 0, 16, 0x1234);
+    h.vregs.set(8, 1, 16, 0x0000);
+    h.vregs.set(12, 0, 16, 0x0f0f);
+    h.vregs.set(12, 1, 16, 0xffff);
+
+    // vandn.vv / vandn.vx: vs2 & ~vs1
+    exec(&mut h, encode_v(0x01, 1, 8, 12, OPIVV, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 16), 0x1030);
+    assert_eq!(h.vregs.get(4, 1, 16), 0);
+    h.regs.set(10, 0x00ff);
+    exec(&mut h, encode_v(0x01, 1, 8, 10, OPIVX, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 16), 0x1200);
+
+    // Unary Zvbb/Zvkb ops on VXUNARY0 (funct6=0x12, OPMVV)
+    exec(&mut h, encode_v(0x12, 1, 8, 8, OPMVV, 4)).unwrap(); // vbrev8.v
+    assert_eq!(h.vregs.get(4, 0, 16), 0x482c);
+    exec(&mut h, encode_v(0x12, 1, 8, 9, OPMVV, 4)).unwrap(); // vrev8.v
+    assert_eq!(h.vregs.get(4, 0, 16), 0x3412);
+    exec(&mut h, encode_v(0x12, 1, 8, 10, OPMVV, 4)).unwrap(); // vbrev.v
+    assert_eq!(h.vregs.get(4, 0, 16), 0x2c48);
+    exec(&mut h, encode_v(0x12, 1, 8, 12, OPMVV, 4)).unwrap(); // vclz.v
+    assert_eq!(h.vregs.get(4, 0, 16), 3);
+    assert_eq!(h.vregs.get(4, 1, 16), 16);
+    exec(&mut h, encode_v(0x12, 1, 8, 13, OPMVV, 4)).unwrap(); // vctz.v
+    assert_eq!(h.vregs.get(4, 0, 16), 2);
+    assert_eq!(h.vregs.get(4, 1, 16), 16);
+    exec(&mut h, encode_v(0x12, 1, 8, 14, OPMVV, 4)).unwrap(); // vcpop.v
+    assert_eq!(h.vregs.get(4, 0, 16), 5);
+    assert_eq!(h.vregs.get(4, 1, 16), 0);
+    illegal(&mut h, encode_v(0x12, 1, 8, 11, OPMVV, 4)); // reserved sub=11
+
+    // vror.vv / vror.vx / vror.vi (including 6-bit immediate bit 26) & vrol.vv / vrol.vx
+    setvl(&mut h, 2, 0x18); // SEW=64, LMUL=1
+    let val = 0x0123_4567_89ab_cdefu64;
+    h.vregs.set(8, 0, 64, val);
+    h.vregs.set(12, 0, 64, 36);
+    exec(&mut h, encode_v(0x14, 1, 8, 12, OPIVV, 4)).unwrap(); // vror.vv
+    assert_eq!(h.vregs.get(4, 0, 64), val.rotate_right(36));
+    exec(&mut h, encode_v(0x15, 1, 8, 12, OPIVV, 4)).unwrap(); // vrol.vv
+    assert_eq!(h.vregs.get(4, 0, 64), val.rotate_left(36));
+    // vror.vi with uimm = 32 + 4 = 36 (funct6 = 0x15, rs1 = 4)
+    exec(&mut h, encode_v(0x15, 1, 8, 4, OPIVI, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 64), val.rotate_right(36));
+    // vror.vi with uimm = 4 (funct6 = 0x14, rs1 = 4)
+    exec(&mut h, encode_v(0x14, 1, 8, 4, OPIVI, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 64), val.rotate_right(4));
+    // vwsll is illegal at SEW=64 (2*SEW > ELEN)
+    illegal(&mut h, encode_v(0x35, 1, 8, 4, OPIVI, 4));
+
+    // vwsll.vv / vwsll.vx / vwsll.vi at SEW=16 -> EEW=32 (shift mod 32)
+    setvl(&mut h, 2, 8);
+    h.vregs.set(8, 0, 16, 0x8001);
+    h.vregs.set(12, 0, 16, 16);
+    exec(&mut h, encode_v(0x35, 1, 8, 12, OPIVV, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 32), 0x8001_0000);
+    exec(&mut h, encode_v(0x35, 1, 8, 17, OPIVI, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 32), 0x0002_0000);
+    h.regs.set(10, 31);
+    exec(&mut h, encode_v(0x35, 1, 8, 10, OPIVX, 4)).unwrap();
+    assert_eq!(h.vregs.get(4, 0, 32), 0x8000_0000);
+}
+
+#[test]
+fn zvfhmin_fp16_fp32_conversions_and_zvfh_gating() {
+    let mut h = hart();
+    h.csrs
+        .write(MSTATUS, MSTATUS_VS_INITIAL | MSTATUS_FS_INITIAL)
+        .unwrap();
+    setvl(&mut h, 4, 8); // SEW=16, LMUL=1
+
+    // vfwcvt.f.f.v (f16 -> f32): 1.5, -0.0, min subnormal (2^-24), sNaN
+    for (i, half) in [0x3e00u64, 0x8000, 0x0001, 0x7c01].into_iter().enumerate() {
+        h.vregs.set(8, i, 16, half);
+    }
+    exec(&mut h, encode_v(0x12, 1, 8, 12, OPFVV, 4)).unwrap(); // vfwcvt.f.f.v v4, v8
+    assert_eq!(h.vregs.get(4, 0, 32), 1.5f32.to_bits() as u64);
+    assert_eq!(h.vregs.get(4, 1, 32), (-0.0f32).to_bits() as u64);
+    assert_eq!(h.vregs.get(4, 2, 32), (2.0f32.powi(-24)).to_bits() as u64);
+    assert_eq!(h.vregs.get(4, 3, 32), CANONICAL_NAN as u64);
+    assert_eq!(h.csrs.read(FFLAGS).unwrap(), FFLAGS_NV);
+
+    // vfncvt.f.f.w (f32 -> f16): 1.5, 65504.0, 100000.0 (overflow), -0.0
+    h.csrs.write(FFLAGS, 0).unwrap();
+    for (i, single) in [1.5f32, 65504.0, 100000.0, -0.0].into_iter().enumerate() {
+        h.vregs.set(8, i, 32, single.to_bits() as u64);
+    }
+    exec(&mut h, encode_v(0x12, 1, 8, 20, OPFVV, 4)).unwrap(); // vfncvt.f.f.w v4, v8
+    assert_eq!(h.vregs.get(4, 0, 16), 0x3e00);
+    assert_eq!(h.vregs.get(4, 1, 16), 0x7bff);
+    assert_eq!(h.vregs.get(4, 2, 16), 0x7c00);
+    assert_eq!(h.vregs.get(4, 3, 16), 0x8000);
+    assert_eq!(h.csrs.read(FFLAGS).unwrap(), FFLAGS_OF | FFLAGS_NX);
+
+    // Full Zvfh-only instructions at SEW=16 remain illegal under Zvfhmin.
+    illegal(&mut h, encode_v(0x00, 1, 8, 12, OPFVV, 4)); // vfadd.vv
+    illegal(&mut h, encode_v(0x12, 1, 8, 21, OPFVV, 4)); // vfncvt.rod.f.f.w
+    illegal(&mut h, encode_v(0x10, 1, 8, 0, OPFVV, 4)); // vfmv.f.s
+}

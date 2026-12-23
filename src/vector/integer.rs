@@ -52,9 +52,9 @@ pub(super) fn element(
         Min => x.min(y) as u64,
         Max => x.max(y) as u64,
         And | Mand => a & b,
+        Andn | Mandn => a & !b,
         Or | Mor => a | b,
         Xor | Mxor => a ^ b,
-        Mandn => a & !b,
         Morn => a | !b,
         Mnand => !(a & b),
         Mnor => !(a | b),
@@ -68,8 +68,42 @@ pub(super) fn element(
         Msgtu => (a > b) as u64,
         Msgt => (x > y) as u64,
         Sll => a << shift,
+        Wsll => a << wide_shift,
         Srl => a >> shift,
         Sra => (x >> shift) as u64,
+        Ror => match w {
+            8 => (a as u8).rotate_right(shift as u32) as u64,
+            16 => (a as u16).rotate_right(shift as u32) as u64,
+            32 => (a as u32).rotate_right(shift as u32) as u64,
+            64 => a.rotate_right(shift as u32),
+            _ => unreachable!(),
+        },
+        Rol => match w {
+            8 => (a as u8).rotate_left(shift as u32) as u64,
+            16 => (a as u16).rotate_left(shift as u32) as u64,
+            32 => (a as u32).rotate_left(shift as u32) as u64,
+            64 => a.rotate_left(shift as u32),
+            _ => unreachable!(),
+        },
+        Brev8 => {
+            let mut out = 0u64;
+            for byte in 0..(w / 8) {
+                let s = byte * 8;
+                out |= (((a >> s) as u8).reverse_bits() as u64) << s;
+            }
+            out
+        }
+        Rev8 => match w {
+            8 => a,
+            16 => (a as u16).swap_bytes() as u64,
+            32 => (a as u32).swap_bytes() as u64,
+            64 => a.swap_bytes(),
+            _ => unreachable!(),
+        },
+        Brev => a.reverse_bits() >> (64 - w),
+        Clz => (a.leading_zeros() as usize - (64 - w)) as u64,
+        Ctz => (a.trailing_zeros() as usize).min(w) as u64,
+        Cpopv => a.count_ones() as u64,
         Nsrl => a >> wide_shift,
         Nsra => (signed(a, 2 * w) >> wide_shift) as u64,
         Divu => a.checked_div(b).unwrap_or(u64::MAX),

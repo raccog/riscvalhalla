@@ -166,10 +166,10 @@ impl Hart {
         let (d, s2, s1) = (ins.rd(), ins.rs2(), ins.rs1());
         let fp = matches!(ins.funct3(), OPFVV | OPFVF);
         let rm = if fp {
-            // Without Zvfh only integer halves of a widening/narrowing
-            // conversion can be 16 bits.
-            let int16 = matches!((op, s1), (Fwcvt, 10 | 11) | (Fncvt, 16 | 17 | 22 | 23));
-            if !self.csrs.fp_enabled() || !(sew >= 32 || sew == 16 && int16) {
+            // Without full Zvfh, SEW=16 allows only integer halves of widening/narrowing
+            // conversions and Zvfhmin FP16<->FP32 conversions (vfwcvt.f.f.v, vfncvt.f.f.w).
+            let sew16_ok = matches!((op, s1), (Fwcvt, 10..=12) | (Fncvt, 16 | 17 | 20 | 22 | 23));
+            if !self.csrs.fp_enabled() || !(sew >= 32 || sew == 16 && sew16_ok) {
                 return None;
             }
             RoundingMode::resolve(RM_DYN, self.csrs.regs[FCSR as usize] >> FRM_SHIFT)?
@@ -193,8 +193,9 @@ impl Hart {
         }
         let scalar = match ins.funct3() {
             OPIVI => match op {
+                Ror => (((ins.funct6() as usize & 1) << 5) | s1) as u64,
                 Gather | Slideup | Slidedown | Sll | Srl | Sra | Ssrl | Ssra | Nsrl | Nsra
-                | Nclipu | Nclip => s1 as u64,
+                | Nclipu | Nclip | Wsll => s1 as u64,
                 _ => sext(s1 as u64, 5) as u64,
             },
             OPFVF if sew == 32 => unbox_f32(self.fregs.get(s1)) as u64,
@@ -376,11 +377,15 @@ impl Config {
             }
             Nsrl | Nsra | Nclipu | Nclip => (w, wide, w),
             Waddu | Wadd | Wsubu | Wsub | Wmulu | Wmulsu | Wmul | Wmaccu | Wmacc | Wmaccus
-            | Wmaccsu | Fwadd | Fwsub | Fwmul | Fwmacc | Fwnmacc | Fwmsac | Fwnmsac => (wide, w, w),
+            | Wmaccsu | Wsll | Fwadd | Fwsub | Fwmul | Fwmacc | Fwnmacc | Fwmsac | Fwnmsac => {
+                (wide, w, w)
+            }
             WadduW | WaddW | WsubuW | WsubW | FwaddW | FwsubW => (wide, wide, w),
             Fwcvt => (wide, w, 0),
             Fncvt => (w, wide, 0),
-            Fcvt | Fsqrt | Frsqrt7 | Frec7 | Fclass => (w, w, 0),
+            Brev8 | Rev8 | Brev | Clz | Ctz | Cpopv | Fcvt | Fsqrt | Frsqrt7 | Frec7 | Fclass => {
+                (w, w, 0)
+            }
             _ => (w, w, w),
         };
         let dst = self.group(ins.rd(), dw)?;

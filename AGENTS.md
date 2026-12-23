@@ -198,10 +198,12 @@ in the same change:
 
 Currently implemented in the hart: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), Zawrs, F, D, H (v1.0, Sv39x4 G-stage, 14-bit VMID,
-GEILEN=0), V, Zfa, Zfhmin, B (Zba + Zbb + Zbs), C (Zca + Zcb + Zcd + Zcmop),
-Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei, Zihintntl, Zihintpause, Zic64b,
-Zicbom, Zicbop, Zicboz, Zkt, and M/HS/U/VS/VU modes with Sv39, Sv39x4, Svbare,
-Svade, Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw, Ssnpm, Supm, and Sstc.
+GEILEN=0), V, Zvbb (including Zvkb), Zvfhmin, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
+C (Zca + Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei,
+Zihintntl, Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, PMP (64 entries,
+G=0, TOR/NA4/NAPOT), and M/HS/U/VS/VU modes with Sv39, Sv39x4, Svbare, Svade,
+Svadu, Svinval, Svnapot, Svpbmt, Smstateen, Ssstateen, Sscofpmf, Sscounterenw,
+Ssnpm, Supm, and Sstc.
 `misa` is read-only and currently advertises `I M A F D H B C V S U` plus
 `MXL=64`. (`H` is omitted from `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
 because the Sail 0.13.1 reference model does not yet support H; the four `Sm`
