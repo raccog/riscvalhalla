@@ -562,11 +562,12 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 26,354 of 63,400 LUTs, of which LiteDRAM has 3,885, the caches and their
-bus 2,634 and Ethernet 924, and 102 of 135 block RAMs, 68 of them for the L2. It meets
-48 MHz with 2.0 ns of slack, the longest path being from fetch's queue to its pc. That is
-for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns
-at 75 MHz.
+The design uses 27,251 of 63,400 LUTs, of which LiteDRAM has 3,881, the caches and their
+bus 2,667, Ethernet 978 and debugging about 900, most of that in the core, and 102 of 135
+block RAMs, 68 of them for the L2. It meets 48 MHz with 0.35 ns of slack, the longest path
+being from the data cache's address to fetch's queue. Without debugging it was 2.0 ns. That
+is for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, at
+75 MHz.
 
 `make board-speed` measures memory, here in cycles for a load that depends on the one
 before, and in MB/s for whole lines in order:
@@ -579,15 +580,18 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 45,711 LUTs, about 17,600 for each core, and meets
-48 MHz with 1.0 ns of slack. The longest path is within fetch's queue. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a hart other
-than 0, so `board.py` sends those back to the ROM before the test starts.
+kept in `target/fpga-2`. It uses 47,019 LUTs, about 18,000 for each core and 1,300 in all
+for debugging, and meets 48 MHz with 1.5 ns of slack. The longest path is from the data
+cache's address to the pc of fetch. `fpga-tests` then runs `smp.c` too. A riscv-test never
+lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
+starts.
 
 ### Debugging
 
 GDB can stop the cores, look at them and step them, on the board over the USB cable that
-programs it, and in simulation. It needs OpenOCD 0.12 or later and a GDB
-that knows RISC-V, which Arch's `gdb` does.
+programs it, and in simulation. It needs OpenOCD 0.12 or later and a GDB that knows RISC-V,
+which Arch's `gdb` does. OpenOCD and Vivado's `hw_server`, which can outlive Vivado, cannot
+have the cable at the same time.
 
 ```
 openocd -c "set HARTS 2" -f tools/openocd/nexys_a7.cfg    # the board
