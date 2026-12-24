@@ -34,6 +34,7 @@ make rtl-tests             # riscv-tests, the ISA=rtl arch tests (if built), ran
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
 make rtl-fpu-test          # the FPU alone against SoftFloat (FPU_ARGS='<cases> <seed>')
+make rtl-ethernet-test     # the Ethernet controller alone, with random traffic
 make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
 make fpga                  # build the Nexys A7-100T bitstream (needs Vivado; about 10 minutes)
 make fpga-program          # load it into the board
@@ -505,7 +506,7 @@ hardware from one.
 addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2.
 
 - `soc.sv` — the cores, `memory_system`, `dram_bridge.sv` and `peripherals.sv`: the
-  boot ROM (`0x1000`), CLINT, PLIC, UART, SPI and power control behind an address
+  boot ROM (`0x1000`), CLINT, PLIC, UART, SPI, Ethernet and power control behind an address
   decoder. Anything else is an access fault. The header of `peripherals.sv` gives the port that every
   device has.
 - `dram_bridge.sv` — takes lines from the caches' memory port to LiteDRAM's native
@@ -518,6 +519,8 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   the registers of SiFive's, so Linux drives it with `spi-sifive` and `mmc_spi`. The
   simulator has no such device. The CPU moves each byte, so there is no DMA to be
   incoherent.
+- `ethernet.sv` — a 100 Mbit/s full-duplex Ethernet controller at `0x10090000`, PLIC source
+  7; see "Ethernet" below.
 - Power control, in `peripherals.sv`, takes the codes of `src/syscon.rs` at `0x100000`. A
   reset does all that CPU_RESET does. For `poweroff` the board is held in reset until
   CPU_RESET is pressed.
@@ -538,12 +541,14 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   press CPU_RESET or run `make fpga-program`.
 - `tests/soc/` — programs in C: `devices.c` checks the devices and address map,
   `sdcard.c` the SPI controller and a card (`make soc-sd-tests`, part of `soc-tests`),
+  `ethernet.c` the Ethernet controller through the PHY's loopback, which needs no cable,
   `memory.c` checks the DRAM and measures it, `speed.c` measures all levels of memory
   (`make board-speed`), and `hello.c` prints. Add a check to
   `devices.c` with any change to a device.
 - `tb/soc_sim.cpp` — the simulated board. `litedram_model.h` stands in for the
   controller and the DDR2, with rough timing, so the simulation says nothing about
   calibration or the pins.
+- `tb/ethernet_phy.h` — the simulated board's Ethernet PHY, which is as strict.
 - `tb/sd_card.h` — the simulated card, for `Vsoc --sd FILE`. It ends the simulation on what
   the specification forbids, such as a clock that is too fast.
 
@@ -709,6 +714,31 @@ history for branches, second-level TLB and divider that stops early:
 | `md5sum` | 1.20 | 1.17 |
 | `sha256sum` | 1.06 | 1.05 |
 | 30 times fork and exec | 1.64 | 1.59 |
+
+### Ethernet
+
+`rtl/soc/ethernet.sv` has the registers of the OpenCores MAC, which Linux drives with
+`ethoc`. Frames stay in 32 KiB of packet memory of its own, from which the CPU copies them:
+DMA would not be coherent. Its header says what else differs from the real one. `rmii.sv` is
+the part on the PHY's 50 MHz clock.
+
+- It is 100 Mbit/s and full duplex only, which is what the PHY agrees on with any switch of
+  this century. The MAC does not learn of anything else, and nothing would then get through.
+- `make rtl-ethernet-test` sends random frames both ways through the controller alone,
+  checked against what `rtl/tb/ethernet_tb.cpp` works out by itself. After a change, run
+  more, `ETHERNET_ARGS='1000 1'`, then break the change on purpose and see that it fails.
+- The PHY gets a clock 15 ns after ours. `nexys_a7.sv` says why, and `nexys_a7.xdc` has the
+  timing of the pins, which Vivado checks.
+- The MAC address is in `config/linux/board/nexys-a7.dts`, the same for every board.
+
+Linux brings `eth0` up as it boots (`config/linux/rcS`), asks for an address by DHCP in the
+background and says on the console what it got.
+
+`make soc-linux NET=1` boots the simulated board with a network from `tools/simnet.py`:
+
+```
+make soc-linux NET=1 NET_ARGS='--www DIR' BOARD_ARGS="--input 'wget http://10.0.2.2:8000/FILE'"
+```
 
 ### What the core has: the `rtl` profile
 

@@ -233,6 +233,8 @@ mkdir -p "${ROOTFS}"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp,etc/init.d,root
 install -m 0755 config/linux/init "${ROOTFS}/init"
 install -m 0644 config/linux/inittab "${ROOTFS}/etc/inittab"
 install -m 0755 config/linux/rcS "${ROOTFS}/etc/init.d/rcS"
+mkdir -p "${ROOTFS}/usr/share/udhcpc"
+install -m 0755 config/linux/udhcpc.script "${ROOTFS}/usr/share/udhcpc/default.script"
 cat >"${ROOTFS}/etc/profile" <<'PROFILE'
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/root
@@ -251,7 +253,8 @@ build_initramfs() {
     if [[ -z "${FORCE:-}" && -f "${OUT_DIR}/initramfs.cpio.gz" \
         && "${OUT_DIR}/initramfs.cpio.gz" -nt "${CFG_DIR}/init" \
         && "${OUT_DIR}/initramfs.cpio.gz" -nt "${CFG_DIR}/inittab" \
-        && "${OUT_DIR}/initramfs.cpio.gz" -nt "${CFG_DIR}/rcS" ]]; then
+        && "${OUT_DIR}/initramfs.cpio.gz" -nt "${CFG_DIR}/rcS" \
+        && "${OUT_DIR}/initramfs.cpio.gz" -nt "${CFG_DIR}/udhcpc.script" ]]; then
         echo "Up to date: ${OUT_DIR}/initramfs.cpio.gz (set FORCE=1 to rebuild)"
         return
     fi

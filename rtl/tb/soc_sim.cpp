@@ -3,23 +3,22 @@
 // does. The clocks are the board's: 48 MHz, 75 MHz for the DRAM controller, which
 // litedram_model.h stands in for, and 50 MHz for the Ethernet PHY (ethernet_phy.h).
 //
-//   soc_sim [--vcd FILE] [--sd FILE] [--tap NAME]
+//   soc_sim [--vcd FILE] [--sd FILE] [--net NAME]
 //
 // --sd puts a card in the slot, which reads and writes the file (sd_card.h). A program
 // can reset the design, as on the board. If one turns it off, it stays in reset.
 //
-// --tap connects the PHY to this machine's TAP interface of that name, which root can
-// make, or anybody in a network namespace of their own (tools/simnet.py). Without it the
-// cable leads nowhere, but the PHY says that there is a link.
+// --net connects the PHY to whoever has the socket NAME.host, as NAME.board; see
+// tools/simnet.py. Without it the cable leads nowhere, but the PHY says that there is a
+// link.
 //
 // The line runs at the boot ROM's rate, a bit per 16 clocks, and the design has to
 // find that for itself: this end does not look at the UART's divisor. It runs a
 // little slow, as another crystal might.
 #include <fcntl.h>
-#include <linux/if.h>
-#include <linux/if_tun.h>
 #include <poll.h>
-#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -27,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 
 #include "Vsoc.h"
 #include "ethernet_phy.h"
@@ -110,15 +110,14 @@ class Receiver {
   double next_ = 0;
 };
 
-// Frames between the PHY and a TAP interface.
-class Tap {
+// Frames between the PHY and a pair of datagram sockets, one in each datagram.
+class Network {
  public:
-  explicit Tap(const char *name) : fd_(open("/dev/net/tun", O_RDWR | O_NONBLOCK)) {
-    ifreq request{};
-    request.ifr_flags = IFF_TAP | IFF_NO_PI;
-    strncpy(request.ifr_name, name, IFNAMSIZ - 1);
-    if (fd_ < 0 || ioctl(fd_, TUNSETIFF, &request) != 0) {
-      perror(name);
+  explicit Network(const std::string &name) : fd_(socket(AF_UNIX, SOCK_DGRAM, 0)) {
+    sockaddr_un own = address(name + ".board");
+    peer_ = address(name + ".host");
+    if (fd_ < 0 || bind(fd_, (sockaddr *)&own, sizeof own) != 0 || fcntl(fd_, F_SETFL, O_NONBLOCK) != 0) {
+      perror(name.c_str());
       exit(2);
     }
   }
@@ -131,7 +130,7 @@ class Tap {
         exit(1);
       }
       // As on a cable, nobody knows of a frame that is not taken.
-      if (write(fd_, f.data(), f.size() - 4) < 0) dropped_++;
+      (void)sendto(fd_, f.data(), f.size() - 4, 0, (sockaddr *)&peer_, sizeof peer_);
       phy.sent.pop_front();
     }
     unsigned char buffer[2048];
@@ -145,22 +144,34 @@ class Tap {
   }
 
  private:
-  int fd_, dropped_ = 0;
+  static sockaddr_un address(const std::string &path) {
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (path.size() >= sizeof a.sun_path) {
+      fprintf(stderr, "soc_sim: %s: too long a name\n", path.c_str());
+      exit(2);
+    }
+    strcpy(a.sun_path, path.c_str());
+    return a;
+  }
+
+  int fd_;
+  sockaddr_un peer_;
 };
 }  // namespace
 
 int main(int argc, char **argv) {
   VerilatedContext context;
-  const char *vcd_path = nullptr, *sd_path = nullptr, *tap_name = nullptr;
+  const char *vcd_path = nullptr, *sd_path = nullptr, *net_name = nullptr;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--vcd") && i + 1 < argc) {
       vcd_path = argv[++i];
     } else if (!strcmp(argv[i], "--sd") && i + 1 < argc) {
       sd_path = argv[++i];
-    } else if (!strcmp(argv[i], "--tap") && i + 1 < argc) {
-      tap_name = argv[++i];
+    } else if (!strcmp(argv[i], "--net") && i + 1 < argc) {
+      net_name = argv[++i];
     } else {
-      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--tap NAME]\n");
+      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--net NAME]\n");
       return 2;
     }
   }
@@ -179,8 +190,8 @@ int main(int argc, char **argv) {
   std::unique_ptr<SdCard> card;
   if (sd_path) card = std::make_unique<SdCard>(sd_path);
   EthernetPhy phy;
-  std::unique_ptr<Tap> tap;
-  if (tap_name) tap = std::make_unique<Tap>(tap_name);
+  std::unique_ptr<Network> network;
+  if (net_name) network = std::make_unique<Network>(net_name);
   uint64_t reset_until = 8;
   soc.uart_rxd = soc.spi_miso = 1;
   soc.rst = soc.dram_rst = 1;
@@ -225,7 +236,7 @@ int main(int argc, char **argv) {
         phy.reset();
       }
       if (!reset) soc.eth_mdio_i = phy.step_mdio(soc.eth_mdc, soc.eth_mdio_o, soc.eth_mdio_oe);
-      if (tap && cycle % kPollInterval == 0) tap->step(phy);
+      if (network && cycle % kPollInterval == 0) network->step(phy);
       soc.rst = soc.dram_rst = reset;
       soc.uart_rxd = sender.step(cycle);
       if (!soc.rst) receiver.step(cycle, soc.uart_txd);

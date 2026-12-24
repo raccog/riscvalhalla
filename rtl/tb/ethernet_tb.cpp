@@ -39,6 +39,7 @@ EthernetPhy *phy;
 std::mt19937 rng;
 uint64_t next_edge = kHalfClock, next_phy_edge = kHalfPhyClock + 1234, cycles = 0;
 uint32_t round_seed;
+bool irq_seen;
 
 uint32_t below(uint32_t n) { return rng() % n; }
 
@@ -64,6 +65,7 @@ void clock() {
     }
     if (rising) {
       cycles++;
+      irq_seen |= dut->irq;
       dut->mdio_i = phy->step_mdio(dut->mdc, dut->mdio_o, dut->mdio_oe);
       return;
     }
@@ -341,6 +343,16 @@ void test_traffic(int frames) {
     check("irq, no longer masked", dut->irq, 1);
     store(INT_SOURCE, 4);
     check("irq, cleared", dut->irq, 0);
+
+    // One that comes just as the last is cleared must not get lost.
+    phy->receive(with_crc([&] { Frame f = mac; f.resize(60 + below(9)); return f; }()));
+    irq_seen = false;
+    for (int i = 0; i < 1500; i++) {
+      dut->req = 1, dut->we = 1, dut->addr = INT_SOURCE >> 3, dut->be = 0xf0, dut->wdata = 4ull << 32;
+      clock();
+    }
+    dut->req = 0;
+    check("irq, seen while it is being cleared", irq_seen, 1);
   }
 
   // Off in the middle of things, then on again, which the next round does.
@@ -353,13 +365,23 @@ void test_traffic(int frames) {
     for (int i = below(3000); i > 0; i--) clock();
     store(MODER, mode & ~(kRxen | kTxen));
     uint32_t before = load(bd);
-    if (below(2))
-      for (int i = 0; i < 10000; i++) clock();
+    bool was_ready = before & kReady;
+    std::vector<uint32_t> others(rx_buffers);
+    for (int i = 0; i < rx_buffers; i++) others[i] = load(BD + 8 * (tx_buffers + i));
+    // On again while the old frames are still under way. They must not count.
+    if (below(2)) {
+      store(bd, before & ~kReady);
+      store(MODER, mode);
+      before &= ~kReady;
+    }
+    for (int i = 0; i < 20000; i++) clock();
     check("a descriptor, once switched off", load(bd), before);
-    // What is left of the old one goes out with a wrong CRC, if at all.
-    for (int i = 0; i < 10000; i++) clock();
-    for (auto &s : phy->sent)
-      if (s.size() != 704 && s.size() != 700) fail("a frame that was cut off", s.size());
+    for (int i = 0; i < rx_buffers; i++)
+      check("a receiver's descriptor, once switched off", load(BD + 8 * (tx_buffers + i)), others[i]);
+    // What is left of a frame goes out with a wrong CRC, unless it had been sent.
+    for (auto &f : phy->sent)
+      if (was_ready && (mode & kCrcen) && crc_is_good(f)) fail("a frame that was cut off has a good CRC");
+    if (phy->sent.size() > 1) fail("frames sent once switched off", phy->sent.size());
   }
   for (int i = 0; i < 10000; i++) clock();
 }

@@ -1,0 +1,23 @@
+#!/bin/sh
+# What udhcpc runs when it has an address or has lost one.
+case "$1" in
+deconfig)
+    ip -4 addr flush dev "$interface"
+    ip link set "$interface" up
+    ;;
+bound | renew)
+    if [ "$1" = bound ]; then
+        ip -4 addr flush dev "$interface"
+    fi
+    ip addr replace "$ip/$mask" dev "$interface"
+    for gateway in $router; do
+        ip route replace default via "$gateway" dev "$interface"
+        break
+    done
+    {
+        [ -z "$domain" ] || echo "search $domain"
+        for server in $dns; do echo "nameserver $server"; done
+    } >/etc/resolv.conf
+    [ "$1" = renew ] || echo "$interface: $ip/$mask" >/dev/console
+    ;;
+esac

@@ -1,5 +1,12 @@
 #!/bin/sh
 hostname riscvalhalla
+ip link set lo up 2>/dev/null
+# In the background, as it takes a second or two for the link alone. It says what address
+# it gets, and goes on asking if nobody answers.
+if [ -e /sys/class/net/eth0 ]; then
+    ip link set eth0 up
+    udhcpc -i eth0 -t 5 -T 2 -A 10 -b -S >/dev/null 2>&1 &
+fi
 echo ""
 echo "Welcome to riscvalhalla Linux ($(uname -r) $(uname -m))"
 echo "Type 'poweroff' or press Ctrl-A x to exit."

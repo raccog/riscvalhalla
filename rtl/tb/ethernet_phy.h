@@ -68,9 +68,9 @@ class EthernetPhy {
                random_() % 2 == 0};
     out_.push_back(o);
   }
-  // A carrier that turns out not to begin a frame.
+  // A carrier that turns out not to begin a frame, maybe after some preamble.
   void receive_noise() {
-    if (!loopback()) out_.push_back({Frame(random_() % 80), -1, 0, -1, 1, false});
+    if (!loopback()) out_.push_back({Frame(random_() % 400), (int)(random_() % 20), 0, -1, 1, false});
   }
   size_t waiting() const { return out_.size(); }
   bool link() const { return now_ >= link_at_; }
@@ -155,7 +155,8 @@ class EthernetPhy {
     if (at < o.zeros) return {true, false, 0};
     at -= o.zeros;
     if (o.preamble < 0) {
-      if (at < (int)o.frame.size()) return {true, true, 2};
+      int preamble = o.error_at;
+      if (at < (int)o.frame.size()) return {true, true, (uint8_t)(at < preamble ? 1 : at == preamble ? 2 : random_() & 3)};
     } else {
       if (at < o.preamble) return {true, false, 1};
       if (at == o.preamble) return {true, false, 3};

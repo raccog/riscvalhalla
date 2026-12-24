@@ -3,7 +3,7 @@
 // defined, and dtc.
 //
 // It differs from the tree that src/fdt.rs makes for the simulator in its clocks, its
-// size of memory, and in having an SD card.
+// size of memory, and in having an SD card and Ethernet.
 
 /dts-v1/;
 
@@ -177,6 +177,17 @@
 				voltage-ranges = <3300 3300>;
 				disable-wp;
 			};
+		};
+
+		// The driver is the OpenCores MAC's. The second region is its packet memory.
+		ethernet@10090000 {
+			compatible = "opencores,ethoc";
+			reg = <0x0 0x10090000 0x0 0x1000>, <0x0 0x10098000 0x0 0x8000>;
+			interrupt-parent = <&plic>;
+			interrupts = <7>;
+			clocks = <&sysclk>;
+			// One for private use. Two boards on a network need one each.
+			local-mac-address = [02 72 76 68 61 37];
 		};
 	};
 };

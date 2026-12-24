@@ -422,11 +422,15 @@ sd-image: board-images
 board-console:
 	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) console
 
-# Boots Linux from such a card in the simulation of the whole design.
+# Boots Linux from such a card in the simulation of the whole design. NET=1 connects it to
+# the network of tools/simnet.py, with options from NET_ARGS; that needs QEMU.
+NET      ?=
+NET_ARGS ?=
 SD_CARD := $(BOARD_DIR)/sdcard-$(HARTS)-sim.img
 soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
 	tools/sdimage.py --mib 1100 $(SD_CARD) $(BOARD_FILES)
-	tools/board.py --sim "$< --sd $(SD_CARD)" --timeout 1800 $(BOARD_ARGS) console
+	$(if $(NET),tools/simnet.py $(NET_ARGS)) tools/board.py --sim "$< --sd $(SD_CARD)$(if $(NET), --net {net})" \
+		--timeout 1800 $(BOARD_ARGS) console
 
 FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
 # The simulation leaves out Svnapot's test, whose 2 MiB take it over 15 minutes to load.
