@@ -23,5 +23,50 @@ struct Probe {
   uint64_t x[32], f[32];
 };
 
+// What contents.sv says that a core's caches, TLBs and branch predictor hold, and the
+// shared cache. src/rtl/contents.rs has the same structs.
+struct Line {
+  uint64_t addr;
+  uint8_t state, victim;
+  uint64_t data[8];
+};
+
+struct Translation {
+  uint64_t va, pa;
+  uint16_t asid;
+  uint8_t valid, global, level, may;
+};
+
+struct Branch {
+  uint64_t target;
+  uint32_t addr;
+  uint8_t valid, flow;
+};
+
+struct Contents {
+  uint64_t counts[14];
+  Line caches[2][64][4];
+  Translation tlbs[2][16];
+  Translation l2_tlb[512];
+  Branch branches[512];
+  uint8_t counters[2048];
+  uint64_t returns[8];
+  uint32_t history, return_top;
+};
+
+struct SharedLine {
+  uint64_t addr;
+  uint8_t valid, dirty, ahead, victim;
+};
+
+struct SharedContents {
+  uint64_t counts[4];
+  uint32_t sets;
+  SharedLine lines[1024][4];
+};
+
+extern thread_local Contents *contents_target;
+extern thread_local SharedContents *shared_target;
+
 // Those of the harts of the simulation that is being evaluated, by this thread.
 extern thread_local Probe *probe_target;

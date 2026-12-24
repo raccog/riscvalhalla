@@ -4,6 +4,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 
 #[cfg(feature = "probe")]
+use super::contents::{Contents, HartContents, SharedContents};
+#[cfg(feature = "probe")]
 use super::probe::Probe;
 
 /// Ways of each data cache.
@@ -142,10 +144,12 @@ struct Functions {
     l2: unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> u32,
     #[cfg(feature = "probe")]
     probe: unsafe extern "C" fn(*mut c_void, u32) -> *const Probe,
+    #[cfg(feature = "probe")]
+    contents: unsafe extern "C" fn(*mut c_void, *mut *const SharedContents) -> *const HartContents,
 }
 
 macro_rules! functions {
-    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident) => {{
+    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $contents:ident) => {{
         unsafe extern "C" {
             fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32) -> *mut c_void;
             fn $free(dut: *mut c_void);
@@ -167,6 +171,11 @@ macro_rules! functions {
             fn $l2(dut: *mut c_void, addr: u64, data: *mut u64) -> u32;
             #[cfg(feature = "probe")]
             fn $probe(dut: *mut c_void, hart: u32) -> *const Probe;
+            #[cfg(feature = "probe")]
+            fn $contents(
+                dut: *mut c_void,
+                shared: *mut *const SharedContents,
+            ) -> *const HartContents;
         }
         Functions {
             new: $new,
@@ -177,6 +186,8 @@ macro_rules! functions {
             l2: $l2,
             #[cfg(feature = "probe")]
             probe: $probe,
+            #[cfg(feature = "probe")]
+            contents: $contents,
         }
     }};
 }
@@ -205,13 +216,16 @@ impl Model {
     pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
         let functions = match harts {
             1 => functions!(
-                dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2, dut1_probe
+                dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2, dut1_probe,
+                dut1_contents
             ),
             2 => functions!(
-                dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches, dut2_l2, dut2_probe
+                dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches, dut2_l2, dut2_probe,
+                dut2_contents
             ),
             3 => functions!(
-                dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches, dut3_l2, dut3_probe
+                dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches, dut3_l2, dut3_probe,
+                dut3_contents
             ),
             _ => panic!("no model of {harts} harts"),
         };
@@ -286,6 +300,21 @@ impl Model {
         // SAFETY: as in `cycle`; what this points to is part of `dut`, and changes only
         // in `cycle`, which borrows `self` for itself. The struct matches probe.h's.
         unsafe { &*(self.functions.probe)(self.dut, hart as u32) }
+    }
+
+    /// What the caches and predictors hold after the last cycle.
+    #[cfg(feature = "probe")]
+    pub fn contents(&mut self) -> Contents {
+        let mut shared = std::ptr::null();
+        // SAFETY: as in `cycle`. Both point to parts of `dut`, the first to as many structs
+        // as there are harts, and they are copied before anything else can change them.
+        unsafe {
+            let harts = (self.functions.contents)(self.dut, &mut shared);
+            Contents {
+                harts: std::slice::from_raw_parts(harts, self.harts_out.len()).to_vec(),
+                shared: std::slice::from_raw_parts(shared, 1).to_vec(),
+            }
+        }
     }
 
     /// The doubleword at an address in the shared cache, if that has it, and whether it

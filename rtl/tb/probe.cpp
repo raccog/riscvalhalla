@@ -5,6 +5,8 @@
 #include <cstring>
 
 thread_local Probe *probe_target;
+thread_local Contents *contents_target;
+thread_local SharedContents *shared_target;
 
 extern "C" {
 
@@ -63,6 +65,68 @@ void probe_registers(int hart, int priv, const long long *x, const long long *f)
   p.priv = priv;
   memcpy(p.x, x, sizeof p.x);
   memcpy(p.f, f, sizeof p.f);
+}
+
+void contents_counts(int hart, const long long *counts) {
+  memcpy(contents_target[hart].counts, counts, sizeof Contents::counts);
+}
+
+void contents_l2_counts(int sets, const long long *counts) {
+  shared_target->sets = sets;
+  memcpy(shared_target->counts, counts, sizeof SharedContents::counts);
+}
+
+void contents_line(int hart, int cache, int set, int way, int state, unsigned char victim,
+                   long long addr, const long long *data) {
+  Line &l = contents_target[hart].caches[cache][set][way];
+  l.addr = addr;
+  l.state = state;
+  l.victim = victim;
+  memcpy(l.data, data, sizeof l.data);
+}
+
+void contents_l2_line(int set, int way, unsigned char valid, unsigned char dirty,
+                      unsigned char ahead, unsigned char victim, long long addr) {
+  SharedLine &l = shared_target->lines[set][way];
+  l.addr = addr;
+  l.valid = valid;
+  l.dirty = dirty;
+  l.ahead = ahead;
+  l.victim = victim;
+}
+
+void contents_translation(int hart, int tlb, int index, unsigned char valid, unsigned char g,
+                          int level, int may, int asid, long long va, long long pa) {
+  Contents &c = contents_target[hart];
+  Translation &t = tlb == 2 ? c.l2_tlb[index] : c.tlbs[tlb][index];
+  t.va = va;
+  t.pa = pa;
+  t.asid = asid;
+  t.valid = valid;
+  t.global = g;
+  t.level = level;
+  t.may = may;
+}
+
+void contents_branch(int hart, int index, unsigned char valid, int flow, int addr,
+                     long long target) {
+  Branch &b = contents_target[hart].branches[index];
+  b.target = target;
+  b.addr = addr;
+  b.valid = valid;
+  b.flow = flow;
+}
+
+void contents_counters(int hart, int index, int counters) {
+  for (int i = 0; i < 16; i++)
+    contents_target[hart].counters[index + i] = static_cast<uint32_t>(counters) >> 2 * i & 3;
+}
+
+void contents_past(int hart, int history, int return_top, const long long *returns) {
+  Contents &c = contents_target[hart];
+  c.history = history;
+  c.return_top = return_top;
+  memcpy(c.returns, returns, sizeof c.returns);
 }
 
 // cycles.sv calls this. The probe has the same reasons, stage by stage.

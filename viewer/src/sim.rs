@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use riscvalhalla::platform::{DRAM_BASE, SYSCON_BASE, TOHOST_PASS, setup_linux_platform};
+use riscvalhalla::rtl::contents::Contents;
 use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Access, Elf, Hart, Syscon, SysconAction};
@@ -117,6 +118,9 @@ pub struct Sim {
     harts: Vec<HartView>,
     pub console: String,
     pub ended: Option<Ended>,
+    /// What the caches and predictors hold now, and what they held at the last `mark`.
+    contents: Contents,
+    contents_before: Contents,
     /// The cycle in which the first instruction reached decode.
     pub began: u64,
 }
@@ -134,7 +138,8 @@ impl Sim {
             unchecked: !config.check,
             ..RtlOptions::default()
         };
-        let core = RtlCore::new(system, &options)?;
+        let mut core = RtlCore::new(system, &options)?;
+        let contents = core.machine.model.contents();
         let harts = (0..config.harts)
             .map(|hart| HartView {
                 timeline: Timeline::new(HISTORY),
@@ -153,6 +158,8 @@ impl Sim {
             harts,
             console: String::new(),
             ended: None,
+            contents_before: contents.clone(),
+            contents,
             began: 0,
         };
         // The L2 cache takes a cycle for each of its sets to come out of reset, and the first
@@ -164,6 +171,7 @@ impl Sim {
             }
         }
         sim.began = sim.cycles();
+        sim.contents = sim.core.machine.model.contents();
         sim.mark();
         Ok(sim)
     }
@@ -195,6 +203,14 @@ impl Sim {
         }
     }
 
+    pub fn contents(&self) -> &Contents {
+        &self.contents
+    }
+
+    pub fn contents_before(&self) -> &Contents {
+        &self.contents_before
+    }
+
     /// The registers as they were at the last `mark`.
     pub fn before(&self, hart: usize) -> &Registers {
         &self.harts[hart].before
@@ -205,6 +221,7 @@ impl Sim {
         for hart in 0..self.harts.len() {
             self.harts[hart].before = self.registers(hart);
         }
+        self.contents_before.clone_from(&self.contents);
     }
 
     /// Types something at the machine's console.
@@ -270,7 +287,13 @@ impl Sim {
 
     /// Runs towards a goal for a limited time. Returns what is left of it, or None when it
     /// has been reached or the program has ended.
-    pub fn run(&mut self, mut goal: Goal, budget: Duration) -> Option<Goal> {
+    pub fn run(&mut self, goal: Goal, budget: Duration) -> Option<Goal> {
+        let left = self.run_cycles(goal, budget);
+        self.contents = self.core.machine.model.contents();
+        left
+    }
+
+    fn run_cycles(&mut self, mut goal: Goal, budget: Duration) -> Option<Goal> {
         // Asking for the time costs about as much as a few cycles.
         const BETWEEN_LOOKS: u64 = 64;
         let start = Instant::now();

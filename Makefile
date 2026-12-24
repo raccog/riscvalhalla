@@ -193,7 +193,8 @@ rtl-lint:
 		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
 			$(CORE_SRC) rtl/tb/tb_top.sv || exit 1; \
 		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
-			$(CORE_SRC) rtl/tb/tb_top.sv rtl/tb/cycles.sv rtl/tb/probe.sv || exit 1; \
+			$(CORE_SRC) rtl/tb/tb_top.sv rtl/tb/cycles.sv rtl/tb/probe.sv \
+			rtl/tb/contents.sv || exit 1; \
 	done
 	for harts in 1 2; do \
 		verilator --lint-only -Wall --top-module soc -GHARTS=$$harts $(SOC_SRC) || exit 1; \

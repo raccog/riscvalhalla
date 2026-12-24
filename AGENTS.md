@@ -632,18 +632,27 @@ Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
 
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
-from, the registers and CSRs with what has changed, and a diagram of the last instructions. It
-steps by cycle or by instruction, and runs to a function or address. It is a workspace of its own, so that this crate has no
-dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
+from, the registers and CSRs with what has changed, a diagram of the last instructions, and
+what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, and runs
+to a function or address. It is a workspace of its own, so that this crate has no dependencies.
+`--harts 2` shows either of two cores, and `--check` runs in lockstep.
 
 - `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
   whose reasons it uses. It calls C functions (`probe.cpp`) with what is in the pipeline
   before each clock edge, as only then the stalls can be explained. The core and the other
   simulations have nothing of it.
-- `src/rtl/probe.rs` has that as `Probe`, and `Timeline`, which follows each instruction
-  through the stages. It is an error if a stage does not get what the one before it sent.
-- `tests/probe.rs` runs random programs and compares both with what the core retires. After
-  a change to the pipeline, change the probe and run it.
+- `rtl/tb/contents.sv` is bound into `tb_top.sv` in the same way. It tells what the caches,
+  TLBs and branch predictors hold, and counts hits and misses. That is too much for every
+  cycle, so it does it only when `probe_show` rises, which the viewer has it do once for each
+  frame. It is what the last cycle left, while the probe has the pipeline during it.
+  `src/rtl/contents.rs` has it in Rust. The sizes in both are those of the RTL.
+- `src/rtl/probe.rs` has what `probe.sv` tells as `Probe`, and `Timeline`, which follows each
+  instruction through the stages. It is an error if a stage does not get what the one before
+  it sent.
+- `tests/probe.rs` runs random programs and compares both with what the core retires, and the
+  contents with the testbench's own view of the caches, with where accesses were translated
+  to, and with the jumps. After a change to the pipeline, the caches, the TLBs or the
+  predictor, change `probe.sv` and `contents.sv`, and run it.
 - Registers and CSRs are as the instruction in the write stage leaves them.
 - "Run to" stops when the instruction there reaches commit, not decode: what is in the stages
   before may yet be dropped, and only then has everything older finished, so that the

@@ -66,6 +66,8 @@ struct Dut {
 #endif
 #if PROBE
   Probe probes[HARTS] = {};
+  Contents contents[HARTS] = {};
+  SharedContents shared = {};
 #endif
 
   void eval(bool clk) {
@@ -257,6 +259,20 @@ uint32_t NAME(l2)(void *handle, uint64_t addr, uint64_t *data) {
 // The pipeline of a hart as it was in the last cycle.
 const Probe *NAME(probe)(void *handle, uint32_t hart) {
   return &static_cast<Dut *>(handle)->probes[hart];
+}
+
+// What the caches and predictors hold after the last cycle, of each hart and of the shared
+// cache. Later calls write to the same memory.
+const Contents *NAME(contents)(void *handle, const SharedContents **shared) {
+  auto *dut = static_cast<Dut *>(handle);
+  contents_target = dut->contents;
+  shared_target = &dut->shared;
+  for (bool show : {true, false}) {
+    dut->top->probe_show = show;
+    dut->top->eval();
+  }
+  *shared = &dut->shared;
+  return dut->contents;
 }
 #endif
 }

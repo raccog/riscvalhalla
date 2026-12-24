@@ -436,6 +436,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
         // The probe uses what cycles.sv works out.
         sources.push(rtl.join("tb/cycles.sv"));
         sources.push(rtl.join("tb/probe.sv"));
+        sources.push(rtl.join("tb/contents.sv"));
     }
 
     let root = run(Command::new(&verilator).args(["--getenv", "VERILATOR_ROOT"]));

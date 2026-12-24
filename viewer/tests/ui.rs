@@ -7,6 +7,7 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
 use viewer::sim::{Config, Ended, Sim};
@@ -233,6 +234,48 @@ fn runs_to_the_end_and_starts_again() {
     }
 }
 
+#[test]
+fn shows_what_the_caches_and_predictor_hold() {
+    let path = write_elf("contents.elf");
+    let mut harness = window(App::new(Config::default(), Some(&path)));
+    harness.key_press(Key::Space);
+    for _ in 0..200 {
+        harness.step();
+    }
+    let hart = &sim(&harness).contents().harts[0];
+    // The loop's branch, and the jump to itself after it. What is known is where the last two
+    // bytes of each are.
+    let known = hart.branches.iter().filter(|branch| branch.valid);
+    let ends: Vec<_> = known.map(|b| (b.likely_addr(), b.target)).collect();
+    let expected = [(BASE + 0x22, BASE + 0x10), (BASE + 0x36, BASE + 0x34)];
+    assert_eq!(ends, expected);
+    assert_eq!(hart.count(Count::Branches), 3);
+    // The array, and `tohost`, which was written to, are in one line or two.
+    let line = |addr: u64| {
+        let mut lines = hart.caches[1].iter().flatten();
+        lines
+            .find(|l| l.is_valid() && l.addr == addr & !63)
+            .unwrap()
+    };
+    assert_eq!(line(BASE + 0x40).data[0], 6 << 32 | 5);
+    assert_eq!(line(BASE + 0x58).state(), LineState::Modified);
+
+    for (view, says) in [
+        ("Data cache", "misses"),
+        ("Instruction cache", "fetches of 8 bytes"),
+        ("Shared cache", "lines read by the cores"),
+        ("TLBs", "Data: 0 of 16"),
+        ("Branch predictor", "Knows 2 branches"),
+    ] {
+        harness.get_by_label(view).click();
+        harness.run();
+        assert!(
+            harness.query_all_by_label_contains(says).count() > 0,
+            "{view}"
+        );
+    }
+}
+
 /// The sum shows that the core got the program's data.
 #[test]
 fn sums() {
@@ -246,7 +289,7 @@ fn sums() {
 }
 
 /// Pictures of a program after some instructions and then cycles: VIEWER_ELF, VIEWER_STEPS,
-/// VIEWER_CYCLES, all after running to VIEWER_TO, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
+/// VIEWER_CYCLES, all after running to VIEWER_TO, and with VIEWER_VIEW open, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -284,6 +327,10 @@ fn pictures() {
         }
         for _ in 0..std::env::var("VIEWER_CYCLES").map_or(0, |n| n.parse().unwrap()) {
             harness.key_press(Key::ArrowRight);
+            harness.run();
+        }
+        if let Ok(view) = std::env::var("VIEWER_VIEW") {
+            harness.get_by_label(&view).click();
             harness.run();
         }
         let picture = harness.render().unwrap();

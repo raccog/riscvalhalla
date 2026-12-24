@@ -126,7 +126,12 @@ module tb_top
     input  logic [30:3]  l2_addr,
     output logic         l2_present,
     output logic         l2_dirty,
-    output logic [63:0]  l2_data
+    output logic [63:0]  l2_data,
+
+    // Has contents.sv, if it is there, tell what the caches and predictors hold.
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic         probe_show
+    /* verilator lint_on UNUSEDSIGNAL */
 );
   localparam logic [1:0] BARE = 2'd0;
   localparam logic [1:0] DRIVEN = 2'd2;

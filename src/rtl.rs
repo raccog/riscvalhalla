@@ -10,6 +10,8 @@ mod machine;
 mod memory;
 mod model;
 #[cfg(feature = "probe")]
+pub mod contents;
+#[cfg(feature = "probe")]
 pub mod probe;
 
 use std::collections::{BTreeMap, VecDeque};

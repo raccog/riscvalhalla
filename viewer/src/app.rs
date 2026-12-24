@@ -11,6 +11,7 @@ use riscvalhalla::regs::REG_NAMES;
 use riscvalhalla::rtl::probe::{End, Probe, Stage};
 
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
+use crate::memory::{self, Selected, View};
 use crate::sim::{Config, Ended, Goal, Sim};
 use crate::words::{self, Status};
 
@@ -43,6 +44,8 @@ pub struct App {
     hart: usize,
     count: u64,
     tab: Tab,
+    view: View,
+    selected: Selected,
     input: String,
     /// The address or function to run to, as it was typed, and what is wrong with it.
     target: String,
@@ -50,18 +53,18 @@ pub struct App {
 }
 
 /// The colours that carry a meaning, for a light or dark window.
-struct Palette {
+pub(crate) struct Palette {
     dark: bool,
 }
 
 impl Palette {
-    fn of(ui: &Ui) -> Self {
+    pub(crate) fn of(ui: &Ui) -> Self {
         Self {
             dark: ui.visuals().dark_mode,
         }
     }
 
-    fn pick(&self, dark: u32, light: u32) -> Color32 {
+    pub(crate) fn pick(&self, dark: u32, light: u32) -> Color32 {
         let [_, r, g, b] = if self.dark { dark } else { light }.to_be_bytes();
         Color32::from_rgb(r, g, b)
     }
@@ -86,12 +89,12 @@ impl Palette {
         }
     }
 
-    fn changed(&self) -> Color32 {
+    pub(crate) fn changed(&self) -> Color32 {
         self.pick(0x5a4a12, 0xffe79a)
     }
 }
 
-fn mono(text: impl Into<String>) -> RichText {
+pub(crate) fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text).monospace()
 }
 
@@ -112,6 +115,8 @@ impl App {
             hart: 0,
             count: 1,
             tab: Tab::Integer,
+            view: View::Cycles,
+            selected: [None; 2],
             input: String::new(),
             target: String::new(),
             target_error: None,
@@ -631,7 +636,6 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
         .collect();
 
     ui.horizontal(|ui| {
-        ui.strong("Last cycles");
         for stage in Stage::ALL {
             ui.colored_label(
                 palette.stage(stage),
@@ -780,7 +784,25 @@ impl eframe::App for App {
             Some(sim) => {
                 self.stages(ui, sim);
                 ui.add_space(6.0);
-                diagram(ui, sim, self.hart);
+                ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (view, name) in View::ALL {
+                        ui.selectable_value(&mut self.view, view, name);
+                    }
+                });
+                ui.add_space(4.0);
+                let is_cache = matches!(self.view, View::Data | View::Instructions | View::Shared);
+                match self.view {
+                    _ if is_cache && !sim.config.caches => {
+                        ui.weak("The core runs without its caches.");
+                    }
+                    View::Cycles => diagram(ui, sim, self.hart),
+                    View::Data => memory::cache(ui, sim, self.hart, 1, &mut self.selected),
+                    View::Instructions => memory::cache(ui, sim, self.hart, 0, &mut self.selected),
+                    View::Shared => memory::shared(ui, sim),
+                    View::Tlbs => memory::tlbs(ui, sim, self.hart),
+                    View::Predictor => memory::predictor(ui, sim, self.hart),
+                }
             }
             None => {
                 ui.centered_and_justified(|ui| {
