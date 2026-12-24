@@ -540,10 +540,10 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 21,630 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
+The design uses 24,192 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
 their bus 2,634, and 92 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
-1.2 ns of slack. That is for `clk_mmcm` in `timing.rpt`: the figure for the whole design is
-LiteDRAM's, 1.2 ns at 75 MHz.
+0.7 ns of slack, the longest path being in `fpu_misc.sv`. That is for `clk_mmcm` in
+`timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns at 75 MHz.
 
 `make board-speed` measures memory, here in cycles for a load that depends on the one
 before, and in MB/s for whole lines in order:
@@ -556,8 +556,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 37,408 LUTs, about 13,900 for each core, and meets
-48 MHz with 0.7 ns of slack. The longest paths are the FPU's addition and shift count in
+kept in `target/fpga-2`. It uses 42,376 LUTs, about 16,400 for each core, and meets
+48 MHz with 0.9 ns of slack. The longest paths are the FPU's addition and shift count in
 the commit stage. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
 hart other than 0, so `board.py` sends those back to the ROM before the test starts.
 
