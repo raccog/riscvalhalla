@@ -536,9 +536,9 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 16,582 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
+The design uses 21,630 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
 their bus 2,634, and 92 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
-1.4 ns of slack. That is for `clk_mmcm` in `timing.rpt`: the figure for the whole design is
+1.2 ns of slack. That is for `clk_mmcm` in `timing.rpt`: the figure for the whole design is
 LiteDRAM's, 1.2 ns at 75 MHz.
 
 `make board-speed` measures memory, here in cycles for a load that depends on the one
@@ -552,8 +552,9 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 27,621 LUTs, 9,050 for each core and 4,355 for the
-caches and their bus, and meets 48 MHz with 1.8 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
+kept in `target/fpga-2`. It uses 37,408 LUTs, about 13,900 for each core, and meets
+48 MHz with 0.7 ns of slack. The longest paths are the FPU's addition and shift count in
+the commit stage. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
 hart other than 0, so `board.py` sends those back to the ROM before the test starts.
 
 ### Benchmarks
@@ -639,6 +640,11 @@ without those asleep, on the board at 48 MHz, and what they were before the L2:
 
 With two cores the prompt comes after 2.3 s. Two `gzip`s at once take 16.3 s, and one
 14.1 s; before the L2 it was 28.4 s and 23.0 s.
+
+All of these are with the soft-float RV64IMAC images there were before the core had F and
+D. The RV64GC ones hold a larger BusyBox, 1.8 MB instead of 1.1, which is also the file
+that `gzip` compresses: with two cores that takes 22.8 s, and the prompt comes after 3.7 s
+in images that hold some test programs too. The old images take as long as before.
 
 ### The RV64GC profile
 
