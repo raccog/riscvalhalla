@@ -743,6 +743,11 @@ ssh root@ADDRESS
 scp -O FILE root@ADDRESS:/tmp/
 ```
 
+On the board TCP carries 2.0 to 2.2 MB/s in and 1.8 MB/s out, with one core or two, which is
+as fast as the CPU gets through it. `scp` does 0.45 MB/s, and logging in takes 2.5 s. Under load
+`rx_dropped` grows by about 1 frame in 100: all the driver's buffers were full, and TCP sends
+those again. `rx_crc_errors` stayed 0 through all of it, and should.
+
 `make soc-linux NET=1` boots the simulated board with a network from `tools/simnet.py`:
 
 ```
