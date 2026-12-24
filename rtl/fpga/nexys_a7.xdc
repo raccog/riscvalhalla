@@ -125,6 +125,12 @@ set eth_clk [get_clocks -of_objects [get_pins mmcm/CLKOUT1]]
 set_max_delay -datapath_only 13.0 -from $core_clk -to $eth_clk
 set_max_delay -datapath_only 13.0 -from $eth_clk -to $core_clk
 
+# The debugger's JTAG clock, at most 30 MHz. What crosses to the core's is held still until
+# a synchronizer has said that it is there (debug_transport.sv).
+create_clock -name jtag_tck -period 33.0 [get_pins bscan_dtmcs/TCK]
+set_max_delay -datapath_only 15.0 -from [get_clocks jtag_tck] -to $core_clk
+set_max_delay -datapath_only 15.0 -from $core_clk -to [get_clocks jtag_tck]
+
 # LiteDRAM's reset synchronizers, as its generator has them, and the start of the
 # chain that its PLL's reset goes through.
 set_false_path -quiet -through [get_nets -hierarchical -filter {mr_ff == TRUE}]

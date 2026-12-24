@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -287,7 +287,7 @@ $(SOC_DIR)/memory-short.elf: tests/soc/memory.c tests/soc/start.S tests/soc/link
 	@mkdir -p $(@D)
 	$(SOC_CC) -O2 -Wall -DSTRIDE=0x101000 -T tests/soc/link.ld -o $@ tests/soc/start.S $<
 
-$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
+$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h rtl/tb/jtag.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
@@ -297,7 +297,7 @@ soc-sim: $(SOC_SIM)
 # The same with cycles.sv in the core, which says where its cycles go. Use it in place of
 # $(SOC_SIM), with CYCLES_OUT naming a file for the tables. One core only.
 CYCLES_SIM := $(SOC_DIR)/cycles/Vsoc
-$(CYCLES_SIM): $(SOC_SRC) $(wildcard rtl/tb/cycles.*) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
+$(CYCLES_SIM): $(SOC_SRC) $(wildcard rtl/tb/cycles.*) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h rtl/tb/jtag.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20 -I$(CURDIR)/rtl/tb" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/cycles.sv \
@@ -337,7 +337,7 @@ soc-tests: soc-sd-tests $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 # tests for one core, which the second sits out.
 SOC_SMP_SIM := $(SOC_DIR)/sim2/Vsoc
 
-$(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
+$(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h rtl/tb/jtag.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc -GHARTS=2 \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
@@ -356,6 +356,22 @@ tests/support/zkt.bin tests/support/tlb.bin: tests/support/%.bin: tests/support/
 	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zba_zbb_zbs_zicond_zcb -mabi=lp64 -nostdlib \
 		-Wl,-Ttext=0x80000000,-e,0x80000000 -o target/$*.elf $<
 	$(RISCV_PREFIX)objcopy -O binary target/$*.elf $@
+
+# The debug module and the cores' debug mode, over the simulated JTAG port.
+DEBUG_TARGET := target/debug-target.elf
+$(DEBUG_TARGET): tests/debug/target.S
+	@mkdir -p $(@D)
+	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -g -nostdlib -static \
+		-Wl,--no-warn-rwx-segments -Wl,--no-relax -Wl,-n -Wl,-Ttext=0x80000000 -o $@ $<
+
+debug-tests: $(SOC_SIM) $(SOC_SMP_SIM) $(DEBUG_TARGET)
+	tests/debug/dmi_test.py $(SOC_SIM) $(DEBUG_TARGET)
+	tests/debug/dmi_test.py --harts 2 $(SOC_SMP_SIM) $(DEBUG_TARGET)
+
+# The same with GDB, which needs OpenOCD.
+gdb-tests: $(SOC_SIM) $(SOC_SMP_SIM) $(DEBUG_TARGET)
+	tests/debug/gdb_test.py $(SOC_SIM) $(DEBUG_TARGET)
+	tests/debug/gdb_test.py --harts 2 $(SOC_SMP_SIM) $(DEBUG_TARGET)
 
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
 # HARTS=2 is for two cores, which are built, programmed and tested apart from one.

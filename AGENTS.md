@@ -36,6 +36,8 @@ make rtl-lint              # Verilator's lint, which must stay clean
 make rtl-fpu-test          # the FPU alone against SoftFloat (FPU_ARGS='<cases> <seed>')
 make rtl-ethernet-test     # the Ethernet controller alone, with random traffic
 make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
+make debug-tests           # the debug module and debug mode, over the simulated JTAG port
+make gdb-tests             # the same with GDB and OpenOCD
 make fpga                  # build the Nexys A7-100T bitstream (needs Vivado; about 10 minutes)
 make fpga-program          # load it into the board
 make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
@@ -296,7 +298,8 @@ to find where a failure starts.
 ## RTL
 
 `rtl/` holds a pipelined, in-order core with M, S and U modes and Sv39 (Svade, 16-bit
-ASIDs): RVA23 without V, H and Ssstateen. It has no PMP or triggers. Misaligned loads and stores work; misaligned atomics trap.
+ASIDs): RVA23 without V, H and Ssstateen. It has no PMP, and its two triggers are only
+for a debugger. Misaligned loads and stores work; misaligned atomics trap.
 
 - `core.sv` — the pipeline (decode, execute, memory, commit, write), the data bus and
   the retirement port. Its header says what each stage may do and gives the
@@ -579,6 +582,43 @@ before, and in MB/s for whole lines in order:
 kept in `target/fpga-2`. It uses 45,711 LUTs, about 17,600 for each core, and meets
 48 MHz with 1.0 ns of slack. The longest path is within fetch's queue. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a hart other
 than 0, so `board.py` sends those back to the ROM before the test starts.
+
+### Debugging
+
+GDB can stop the cores, look at them and step them, on the board over the USB cable that
+programs it, and in simulation. It needs OpenOCD 0.12 or later and a GDB
+that knows RISC-V, which Arch's `gdb` does.
+
+```
+openocd -c "set HARTS 2" -f tools/openocd/nexys_a7.cfg    # the board
+gdb -ex 'target extended-remote :3333' kernel.elf
+
+tools/board.py --sim "target/soc/sim2/Vsoc --jtag 9824" console    # or this, and sim.cfg
+```
+
+The cores are GDB's threads, and stop together. `break` writes an EBREAK, so code in ROM, or
+that is not mapped yet, needs `hbreak`. There are two hardware breakpoints or watchpoints
+for each core. A watchpoint stops before the access, only when that starts at exactly its
+address.
+
+- `rtl/soc/debug_transport.sv` — from JTAG to the debug module's registers. The JTAG state
+  machine is the FPGA's own, which lends the design two instructions (BSCANE2);
+  `rtl/tb/jtag.h` stands in for it in simulation, on a TCP port, with the same numbers.
+- `rtl/soc/debug_module.sv` — version 1.0 of the RISC-V debug specification. Its header has
+  how it makes a halted core run short programs, which is all the access to registers and
+  memory that there is. So memory cannot be read while the cores run.
+- `core.sv` — debug mode is entered in place of an instruction as it gets to the memory stage,
+  as interrupts are, and by an EBREAK if `dcsr` says so. While there are watchpoints, each load
+  and store takes a cycle more, to be compared with them before it is made.
+- `csr.sv` — `dcsr`, `dpc` and the triggers, which exist in debug mode only. In M-mode they
+  are illegal instructions, so the simulator needs none of this and lockstep is as before.
+
+What a debugger does in debug mode does not count in `mcycle` or `minstret`, but `mtime` runs
+on. Interrupts wait during a single step. A reset from the debugger (`monitor reset halt`) is
+what CPU_RESET does, but for the debug module.
+
+`tests/debug/dmi_test.py` tests all that by itself, `tests/debug/gdb_test.py` that OpenOCD
+and GDB agree. Add to the first with any change to these.
 
 ### Benchmarks
 

@@ -31,6 +31,12 @@
 // know for that. An AMO's write is the next request after its read. An SC writes
 // only if the core still has the reservation and the cache has not seen another
 // core write to the line: `dmem_resp_sc_fail` says that it has.
+//
+// A debugger (rtl/soc/debug_module.sv) can put the core into debug mode, which is entered
+// in place of an instruction, like an interrupt, but writes no CSRs that a program sees.
+// There the core waits, with decode giving out nothing, until it is told to resume or to run
+// a program of the debugger's, which it does in M-mode and until the first trap: EBREAK, if
+// all is well. What it does in debug mode does not show on the retirement port.
 module core
   import riscv_pkg::*;
 #(
@@ -67,6 +73,16 @@ module core
     input logic        irq_mei,
     input logic        irq_sei,
     input logic [63:0] mtime,
+
+    // Debug mode. `debug_halt` is held until the core is there; the other two last a cycle,
+    // and do something only while it is idle there.
+    input  logic       debug_halt,
+    input  logic [2:0] debug_halt_cause,
+    input  logic       debug_go,         // run the program at DEBUG_PROGRAM
+    input  logic       debug_resume,
+    output logic       debug_mode,
+    output logic       debug_idle,       // in debug mode, and no program is running
+    output logic       debug_exception,  // the last program did not end with its EBREAK
 
     // What the core has just done, valid for one cycle per instruction, trap or
     // interrupt, in program order. In that cycle the CSRs hold the values that it
@@ -137,6 +153,8 @@ module core
   typedef struct packed {
     common_t     c;
     logic        irq;        // the trap is an interrupt
+    logic        halt;       // it is no trap, but enters debug mode
+    logic [2:0]  halt_cause;
     logic [5:0]  irq_lines;  // as they were when it was decided whether to interrupt
     logic        final_;     // `result` is what rd gets
     logic [63:0] result;     // or the address of a load or store
@@ -170,8 +188,10 @@ module core
 
   // Commit ends what is behind it: at a trap, and again in the next cycle, when
   // the trap is entered; and after an instruction that changes how fetches work.
-  logic c_trap, c_refetch, trap_q, flush;
-  assign flush = c_trap || c_refetch || trap_q;
+  // The same goes for the start of what follows a wait in debug mode, but that there is
+  // nothing to end.
+  logic c_trap, c_refetch, trap_q, debug_launch, flush;
+  assign flush = c_trap || c_refetch || trap_q || debug_launch;
 
   // The interrupt lines come in through a register.
   logic [5:0]  irq_q;
@@ -210,7 +230,7 @@ module core
   assign redirect = flush || x_redirect;
 
   always_comb begin
-    if (trap_q) redirect_pc = trap_vector;
+    if (trap_q || debug_launch) redirect_pc = trap_vector;
     else if (!flush) redirect_pc = x_next_pc;
     else redirect_pc = c_q.c.unit inside {UNIT_MRET, UNIT_SRET} ? epc : c_q.c.next_pc;
   end
@@ -389,7 +409,7 @@ module core
   end
 
   assign serial_ahead = (x_valid_q && x_q.c.serial) || (m_valid_q && m_q.c.serial)
-      || (c_valid_q && c_q.c.serial);
+      || (c_valid_q && c_q.c.serial) || debug_idle;
 
   // A store may be to a device and change an interrupt line. The spec promises
   // nothing about when that is seen, but programs that clear a timer and then
@@ -660,10 +680,25 @@ module core
     if (pmm_q == 2'b11) x_address[63:48] = {16{pmm_signed_q && alu_result[47]}};
   end
 
+  // Debug mode is entered in the same way, and goes first.
+  logic                    debug_halts, step_q, stepped_q;
+  logic                    debug_ebreak, debug_step;
+  trigger_t [TRIGGERS-1:0] triggers;
+  logic     [TRIGGERS-1:0] trigger_mode, x_trigger, m_trigger;
+
+  for (genvar i = 0; i < TRIGGERS; i++) begin : g_trigger
+    assign trigger_mode[i] = !debug_mode && ((priv == PRIV_M && triggers[i].m)
+        || (priv == PRIV_S && triggers[i].s) || (priv == PRIV_U && triggers[i].u));
+    assign x_trigger[i] = trigger_mode[i] && triggers[i].execute && triggers[i].address == x_q.c.pc;
+  end
+  assign debug_halts = !debug_mode && (debug_halt || stepped_q || x_trigger != '0);
+
   always_comb begin
     x.c         = x_q.c;
     x.c.next_pc = x_next_pc;
-    x.irq       = irq_valid;
+    x.irq       = irq_valid && !debug_halts;
+    x.halt      = debug_halts;
+    x.halt_cause = x_trigger != '0 ? HALT_TRIGGER : debug_halt ? debug_halt_cause : HALT_STEP;
     x.irq_lines = irq_q;
     // Decode does not take the results of the FPU and `bitmanip` from here, but from the
     // next stage.
@@ -675,7 +710,7 @@ module core
     endcase
     x.rs2_data  = x_q.c.insn[6:0] == OP_STORE_FP ? x_q.frs2_data : x_q.rs2_data;
     if (x_q.c.unit == UNIT_CBO_ZERO) x.rs2_data = '0;
-    if (irq_valid) begin
+    if (irq_valid || debug_halts) begin
       x.c.trap    = 1'b1;
       x.c.cause   = irq_cause;
       x.c.tval    = '0;
@@ -689,6 +724,11 @@ module core
     if (rst || flush) m_valid_q <= 1'b0;
     else if (m_ready) m_valid_q <= x_go;
     if (m_ready) m_q <= x;
+    else if (m_watches && m_trigger != '0) begin
+      m_q.c.trap     <= 1'b1;
+      m_q.halt       <= 1'b1;
+      m_q.halt_cause <= HALT_TRIGGER;
+    end
   end
 
   // --------------------------------------------------------------- memory
@@ -723,6 +763,24 @@ module core
   assign m_loads       = m_q.c.unit inside {UNIT_LOAD, UNIT_LR};
   assign m_access_type = m_loads || m_q.c.unit == UNIT_CBO ? ACCESS_LOAD : ACCESS_STORE;
   assign m_fault       = dtlb_fault || data_walk_fault;
+
+  // While there are watchpoints, every access spends a cycle here being compared with them
+  // before anything is done about it.
+  logic watching_q, watched_q, m_watches;
+  assign m_watches = m_access && watching_q && !watched_q;
+
+  for (genvar i = 0; i < TRIGGERS; i++) begin : g_watch
+    assign m_trigger[i] = trigger_mode[i] && triggers[i].address == m_va_q
+        && ((triggers[i].load && (m_loads || m_q.c.unit == UNIT_AMO))
+            || (triggers[i].store && is_store(m_q.c.unit)));
+  end
+
+  always_ff @(posedge clk) begin
+    watching_q <= 1'b0;
+    for (int i = 0; i < TRIGGERS; i++)
+      if (!debug_mode && (triggers[i].load || triggers[i].store)) watching_q <= 1'b1;
+    watched_q <= !m_ready;
+  end
 
   // One access that needs nothing else is sent from here. The rest wait for
   // commit, where they have the bus to themselves.
@@ -943,7 +1001,8 @@ module core
     if (c_q.c.serial) c_ends_alone = c_ends_alone && checked_q;
     // Whoever reads the lines here sees those of the first cycle, but WFI goes
     // on watching.
-    if (c_q.c.unit == UNIT_WFI) c_ends_alone = c_ends_alone && irq_wake;
+    if (c_q.c.unit == UNIT_WFI)
+      c_ends_alone = c_ends_alone && (irq_wake || debug_halt || debug_mode || step_q);
   end
 
   // The answer comes late, and the whole pipeline waits to hear of it.
@@ -1020,6 +1079,35 @@ module core
     end
   end
 
+  // Or debug mode is, by what halts the core, by an EBREAK that the debugger has put
+  // somewhere, and again by any trap in a program of the debugger's.
+  logic c_ebreak, debug_trap_q, debug_ebreak_q;
+  assign c_ebreak     = c_q.c.unit == UNIT_EBREAK && !c_q.c.trap;
+  assign debug_launch = debug_idle && (debug_go || debug_resume);
+
+  always_ff @(posedge clk) begin
+    debug_trap_q   <= !rst && c_trap && (debug_mode || c_q.halt || (c_ebreak && debug_ebreak));
+    debug_ebreak_q <= c_ebreak;
+
+    if (debug_launch) begin
+      debug_idle <= 1'b0;
+      if (debug_resume) debug_mode <= 1'b0;
+    end
+    if (debug_trap_q) begin
+      debug_mode      <= 1'b1;
+      debug_idle      <= 1'b1;
+      debug_exception <= !debug_ebreak_q;
+    end
+
+    // A step ends at the instruction after the first that gets as far as the memory stage.
+    // If that traps, it is the handler's first.
+    if (debug_launch) step_q <= debug_resume && debug_step;
+    if (step_q && x_go) stepped_q <= 1'b1;
+    if (debug_trap_q) {step_q, stepped_q} <= '0;
+
+    if (rst) {debug_mode, debug_idle, debug_exception, step_q, stepped_q} <= '0;
+  end
+
   logic        sum, mxr, pbmte, satp_sv39;
   logic [15:0] satp_asid;
   logic [43:0] satp_ppn;
@@ -1042,14 +1130,23 @@ module core
       .operand(c_funct3[2] ? {59'b0, c_q.c.insn[19:15]} : c_q.result),
       .rdata(csr_rdata),
       .illegal(csr_illegal),
-      .trap(trap_q),
+      .trap(trap_q && !debug_trap_q),
       .trap_irq(c_q.irq),
       .trap_cause(trap_cause_q),
       .trap_tval(trap_tval_q),
       .trap_pc(c_q.c.pc),
       .mret(c_done && c_q.c.unit == UNIT_MRET),
       .sret(c_done && c_q.c.unit == UNIT_SRET),
-      .retire(c_done),
+      .retire(c_done && !debug_mode),
+      .debug_mode,
+      .debug_enter(debug_trap_q && !debug_mode),
+      .debug_cause(c_q.halt ? c_q.halt_cause : HALT_EBREAK),
+      .debug_launch,
+      .debug_resume,
+      .irq_off(debug_mode || step_q),
+      .debug_ebreak,
+      .debug_step,
+      .triggers,
       .fp_flags(w_fp_q ? fpu_flags : 5'b0),
       .fp_written(w_fwe_q),
       .fp_on,
@@ -1123,7 +1220,7 @@ module core
       .asid(satp_asid),
       .sum,
       .mxr,
-      .req(m_access),
+      .req(m_access && !m_watches),
       .access(m_access_type),
       .priv(data_priv),
       .va(m_va_q[63:3]),
@@ -1241,7 +1338,7 @@ module core
   // ----------------------------------------------------------- retirement
 
   always_ff @(posedge clk) begin
-    retire_valid      <= !rst && (c_done || trap_q);
+    retire_valid      <= !rst && ((c_done && !debug_mode) || (trap_q && !debug_trap_q));
     retire_pc         <= c_q.c.pc;
     retire_next_pc    <= redirect_pc;
     if (!flush) retire_next_pc <= c_q.c.next_pc;

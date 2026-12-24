@@ -236,6 +236,15 @@ module tb_top
         .irq_mei(irq_mei[h]),
         .irq_sei(irq_sei[h]),
         .mtime,
+        .debug_halt(1'b0),
+        .debug_halt_cause('0),
+        .debug_go(1'b0),
+        .debug_resume(1'b0),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .debug_mode(),
+        .debug_idle(),
+        .debug_exception(),
+        /* verilator lint_on PINCONNECTEMPTY */
         .retire_valid(retire_valid[h]),
         .retire_pc(retire_pc[h]),
         .retire_next_pc(retire_next_pc[h]),

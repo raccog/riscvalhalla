@@ -32,6 +32,18 @@ module soc
     input  logic       eth_crs_dv,
     input  logic [1:0] eth_rxd,
     input  logic       eth_rx_er,
+    // JTAG, from the FPGA's state machine; see debug_transport.sv. A debugger can have all
+    // but itself reset, for as long as `ndmreset` is high, and `rst` must not reset the FPGA's.
+    input  logic jtag_tck,
+    input  logic jtag_test_reset,
+    input  logic jtag_sel_dtmcs,
+    input  logic jtag_sel_dmi,
+    input  logic jtag_capture,
+    input  logic jtag_shift,
+    input  logic jtag_update,
+    input  logic jtag_tdi,
+    output logic jtag_tdo,
+    output logic ndmreset,
 
     // A program has asked for a reset, or for the power to go off. High until reset.
     output logic restart,
@@ -61,6 +73,10 @@ module soc
   logic     [HARTS-1:0][7:0]  dmem_req_be;
   logic     [HARTS-1:0]       irq_msi, irq_mti, irq_mei, irq_sei;
   logic     [63:0]            mtime;
+
+  logic     [HARTS-1:0]       debug_halt, debug_go, debug_resume;
+  logic     [HARTS-1:0]       debug_mode, debug_idle, debug_exception;
+  logic     [HARTS-1:0][2:0]  debug_halt_cause;
 
   assign retire = |retire_valid;
 
@@ -94,6 +110,13 @@ module soc
         .irq_mei(irq_mei[h]),
         .irq_sei(irq_sei[h]),
         .mtime,
+        .debug_halt(debug_halt[h]),
+        .debug_halt_cause(debug_halt_cause[h]),
+        .debug_go(debug_go[h]),
+        .debug_resume(debug_resume[h]),
+        .debug_mode(debug_mode[h]),
+        .debug_idle(debug_idle[h]),
+        .debug_exception(debug_exception[h]),
         .retire_valid(retire_valid[h]),
         /* verilator lint_off PINCONNECTEMPTY */
         .retire_pc(),
@@ -180,6 +203,11 @@ module soc
 
   // ----------------------------------------------------- DRAM and devices
 
+  logic        debug_req, debug_we, debug_err;
+  logic [5:3]  debug_addr;
+  logic [7:0]  debug_be;
+  logic [63:0] debug_wdata, debug_rdata;
+
   dram_bridge #(
       .SIZE_BITS(DRAM_BITS)
   ) dram_bridge (
@@ -245,8 +273,66 @@ module soc
       .eth_crs_dv,
       .eth_rxd,
       .eth_rx_er,
+      .debug_req,
+      .debug_we,
+      .debug_addr,
+      .debug_be,
+      .debug_wdata,
+      .debug_rdata,
+      .debug_err,
       .restart,
       .power_off
+  );
+
+  // --------------------------------------------------------------- debug
+
+  logic        dmi_req, dmi_we;
+  logic [6:0]  dmi_addr;
+  logic [31:0] dmi_wdata, dmi_rdata;
+
+  debug_transport debug_transport (
+      .tck(jtag_tck),
+      .test_reset(jtag_test_reset),
+      .sel_dtmcs(jtag_sel_dtmcs),
+      .sel_dmi(jtag_sel_dmi),
+      .capture(jtag_capture),
+      .shift(jtag_shift),
+      .update(jtag_update),
+      .tdi(jtag_tdi),
+      .tdo(jtag_tdo),
+      .clk,
+      .req(dmi_req),
+      .we(dmi_we),
+      .addr(dmi_addr),
+      .wdata(dmi_wdata),
+      .rdata(dmi_rdata)
+  );
+
+  debug_module #(
+      .HARTS(HARTS)
+  ) debug_module (
+      .clk,
+      .dmi_req,
+      .dmi_we,
+      .dmi_addr,
+      .dmi_wdata,
+      .dmi_rdata,
+      .harts_rst(rst),
+      .halt(debug_halt),
+      .halt_cause(debug_halt_cause),
+      .go(debug_go),
+      .resume(debug_resume),
+      .halted(debug_mode),
+      .idle(debug_idle),
+      .exception(debug_exception),
+      .ndmreset,
+      .req(debug_req),
+      .we(debug_we),
+      .addr(debug_addr),
+      .be(debug_be),
+      .wdata(debug_wdata),
+      .rdata(debug_rdata),
+      .err(debug_err)
   );
 
   // The bridge gets RAM addresses only, and both buses only doublewords'.

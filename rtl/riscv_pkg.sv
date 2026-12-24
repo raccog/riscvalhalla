@@ -293,6 +293,23 @@ package riscv_pkg;
   localparam logic [5:0] EXC_LOAD_PAGE        = 6'd13;
   localparam logic [5:0] EXC_STORE_PAGE       = 6'd15;
 
+  // What a debugger can have the core stop at (Sdtrig): an instruction at `address`, or a
+  // load or store there, in the modes given.
+  localparam int TRIGGERS = 2;
+  typedef struct packed {
+    logic        m, s, u;
+    logic        execute, store, load;
+    logic [63:0] address;
+  } trigger_t;
+
+  // Why the core has halted, for dcsr.
+  localparam logic [2:0] HALT_EBREAK = 3'd1;
+  localparam logic [2:0] HALT_TRIGGER = 3'd2;
+  localparam logic [2:0] HALT_STEP = 3'd4;
+
+  // Where a debugger's programs begin; see debug_module.sv.
+  localparam logic [63:0] DEBUG_PROGRAM = 64'hffff_ffff_ffff_f838;
+
   // Interrupt bit positions in mip and mie, which are also their cause codes.
   localparam int IRQ_SSI = 1;
   localparam int IRQ_MSI = 3;
@@ -343,6 +360,12 @@ package riscv_pkg;
   localparam logic [11:0] CSR_MCAUSE        = 12'h342;
   localparam logic [11:0] CSR_MTVAL         = 12'h343;
   localparam logic [11:0] CSR_MIP           = 12'h344;
+  localparam logic [11:0] CSR_TSELECT       = 12'h7a0;
+  localparam logic [11:0] CSR_TDATA1        = 12'h7a1;
+  localparam logic [11:0] CSR_TDATA2        = 12'h7a2;
+  localparam logic [11:0] CSR_TINFO         = 12'h7a4;
+  localparam logic [11:0] CSR_DCSR          = 12'h7b0;
+  localparam logic [11:0] CSR_DPC           = 12'h7b1;
   localparam logic [11:0] CSR_MCYCLE        = 12'hb00;
   localparam logic [11:0] CSR_MINSTRET      = 12'hb02;
 

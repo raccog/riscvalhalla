@@ -8,6 +8,9 @@
 // CPU in it sets the DDR2 up after a reset, which takes a second or so, and writes
 // what it finds to the UART at 115200 baud. The core starts after that.
 //
+// A debugger gets in over the USB cable that programs the board: OpenOCD, with
+// tools/openocd/nexys_a7.cfg.
+//
 // HARTS is the number of cores; `make fpga HARTS=2` sets it.
 //
 // LEDs: 0 is lit out of reset, 1 blinks with the clock, 2 is lit while any core
@@ -170,15 +173,15 @@ module nexys_a7 #(
   // stops bouncing, when the DDR2 is ready.
   //
   // A program's request for a reset does what the button does, the DDR2 included, for
-  // 1.4 ms. What counts that must not be reset itself. A program can also turn the
+  // 1.4 ms. What counts that must not be reset itself. So does a debugger's. A program can also turn the
   // board off, as far as that goes: it is held in reset until the button is pressed.
-  logic reset_async, rst_q, restart, power_off;
+  logic reset_async, rst_q, restart, power_off, ndmreset;
   logic off_q = 1'b0;
   logic [15:0] restart_count_q = '0;
   (* ASYNC_REG = "TRUE" *)logic [1:0] reset_sync_q;
 
   always_ff @(posedge clk) begin
-    if (restart && !rst_q) restart_count_q <= '1;
+    if ((restart && !rst_q) || ndmreset) restart_count_q <= '1;
     else if (restart_count_q != '0) restart_count_q <= restart_count_q - 16'd1;
     restarting_q <= restart_count_q != '0;
     off_q        <= !reset_sync_q[1] && (off_q || (power_off && !rst_q));
@@ -196,6 +199,43 @@ module nexys_a7 #(
     else if (reset_count_q != '0) reset_count_q <= reset_count_q - 16'd1;
     rst_q <= reset_sync_q[1] || reset_count_q != '0 || !done_q || error_q || off_q;
   end
+
+  // --------------------------------------------------------------- debug
+
+  // Two instructions of the FPGA's own JTAG port, which share all but `SEL`.
+  logic tck_pin, tck, test_reset, sel_dtmcs, sel_dmi, capture, shift, update, tdi, tdo;
+
+  BSCANE2 #(
+      .JTAG_CHAIN(3)
+  ) bscan_dtmcs (
+      .TCK(tck_pin),
+      .RESET(test_reset),
+      .SEL(sel_dtmcs),
+      .CAPTURE(capture),
+      .SHIFT(shift),
+      .UPDATE(update),
+      .TDI(tdi),
+      .TDO(tdo),
+      .TMS(),
+      .DRCK(),
+      .RUNTEST()
+  );
+  BSCANE2 #(
+      .JTAG_CHAIN(4)
+  ) bscan_dmi (
+      .TCK(),
+      .RESET(),
+      .SEL(sel_dmi),
+      .CAPTURE(),
+      .SHIFT(),
+      .UPDATE(),
+      .TDI(),
+      .TDO(tdo),
+      .TMS(),
+      .DRCK(),
+      .RUNTEST()
+  );
+  BUFG bufg_tck (.I(tck_pin), .O(tck));
 
   logic retire, soc_txd;
   logic eth_mdio_o, eth_mdio_oe;
@@ -224,6 +264,16 @@ module nexys_a7 #(
       .eth_crs_dv(eth_crsdv),
       .eth_rxd,
       .eth_rx_er(eth_rxerr),
+      .jtag_tck(tck),
+      .jtag_test_reset(test_reset),
+      .jtag_sel_dtmcs(sel_dtmcs),
+      .jtag_sel_dmi(sel_dmi),
+      .jtag_capture(capture),
+      .jtag_shift(shift),
+      .jtag_update(update),
+      .jtag_tdi(tdi),
+      .jtag_tdo(tdo),
+      .ndmreset,
       .restart,
       .power_off,
       .dram_clk,

@@ -41,7 +41,19 @@ module csr
     output logic        fp_on,
     output logic [2:0]  frm,
 
-    output logic [63:0] trap_vector,
+    // Debug mode, which core.sv has the state of. Entering it saves `trap_pc`. For
+    // `debug_launch` see there; it leaves debug mode if `debug_resume` is set.
+    input  logic        debug_mode,
+    input  logic        debug_enter,
+    input  logic [2:0]  debug_cause,
+    input  logic        debug_launch,
+    input  logic        debug_resume,
+    input  logic        irq_off,        // interrupt nothing
+    output logic        debug_ebreak,   // EBREAK enters it from this mode
+    output logic        debug_step,
+    output trigger_t [TRIGGERS-1:0] triggers,
+
+    output logic [63:0] trap_vector,    // or where `debug_launch` goes
     output logic [63:0] epc,        // where MRET or, with `sret`, SRET goes
 
     output priv_t      privilege,
@@ -119,7 +131,7 @@ module csr
     assign inhibited = mcountinhibit_q[3+i] || (priv_q == PRIV_M && event_q[i].minh)
         || (priv_q == PRIV_S && event_q[i].sinh) || (priv_q == PRIV_U && event_q[i].uinh);
     // Not the instruction that writes the counter.
-    assign counts = event_q[i].event_ == EVENT_CYCLES
+    assign counts = (event_q[i].event_ == EVENT_CYCLES && !debug_mode)
         || (event_q[i].event_ == EVENT_INSTRET && retire
             && !(we && addr == CSR_MHPMCOUNTER3 + 12'(i)));
     assign overflows[i] = tick_q[i] && hpm_q[i] == '1 && !event_q[i].of;
@@ -155,7 +167,7 @@ module csr
   assign tvm       = tvm_q;
   assign tw        = tw_q;
   assign tsr       = tsr_q;
-  assign data_priv = priv_q == PRIV_M && mprv_q ? priv_t'(mpp_q) : priv_q;
+  assign data_priv = priv_q == PRIV_M && mprv_q && !debug_mode ? priv_t'(mpp_q) : priv_q;
   assign sum       = sum_q;
   assign mxr       = mxr_q;
   assign satp_sv39 = satp_sv39_q;
@@ -243,6 +255,28 @@ module csr
   assign senvcfg = {30'b0, pmm_q, 24'b0, senvcfg_q};
   assign satp    = {satp_sv39_q, 3'b0, satp_asid_q, satp_ppn_q};
 
+  // Counters stop in debug mode, and MPRV does nothing there. Interrupts wait during a
+  // single step.
+  logic        dcsr_ebreakm_q, dcsr_ebreaks_q, dcsr_ebreaku_q, dcsr_step_q;
+  logic [2:0]  dcsr_cause_q;
+  logic [1:0]  dcsr_prv_q;
+  logic [63:0] dpc_q, dcsr, tdata1;
+
+  assign dcsr = {32'b0, 4'd4, 12'b0, dcsr_ebreakm_q, 1'b0, dcsr_ebreaks_q, dcsr_ebreaku_q,
+                 1'b0, 1'b1, 1'b0, dcsr_cause_q, 3'b0, dcsr_step_q, dcsr_prv_q};
+  assign debug_step   = dcsr_step_q;
+  assign debug_ebreak = priv_q == PRIV_M ? dcsr_ebreakm_q
+      : priv_q == PRIV_S ? dcsr_ebreaks_q : dcsr_ebreaku_q;
+
+  // Triggers are mcontrol6, that enter debug mode and compare for equality. They are the
+  // debugger's alone: programs, in M-mode too, find that the core has none.
+  localparam int TRIGGER_BITS = $clog2(TRIGGERS);
+  logic [TRIGGER_BITS-1:0] tselect_q;
+  trigger_t                trigger;
+  assign trigger = triggers[tselect_q];
+  assign tdata1  = {4'd6, 1'b1, 43'b0, 4'd1, 5'b0, trigger.m, 1'b0, trigger.s, trigger.u,
+                    trigger.execute, trigger.store, trigger.load};
+
   logic exists;
 
   always_comb begin
@@ -288,6 +322,12 @@ module csr
       CSR_MHPMCOUNTER3 + 12'd1, CSR_HPMCOUNTER3 + 12'd1:    rdata = hpm_q[1];
       CSR_MHPMEVENT3:                                       rdata = event_csr(event_q[0]);
       CSR_MHPMEVENT3 + 12'd1:                               rdata = event_csr(event_q[1]);
+      CSR_DCSR:                  {exists, rdata} = {debug_mode, dcsr};
+      CSR_DPC:                   {exists, rdata} = {debug_mode, dpc_q};
+      CSR_TSELECT:               {exists, rdata} = {debug_mode, 64'(tselect_q)};
+      CSR_TDATA1:                {exists, rdata} = {debug_mode, tdata1};
+      CSR_TDATA2:                {exists, rdata} = {debug_mode, trigger.address};
+      CSR_TINFO:                 {exists, rdata} = {debug_mode, 64'h0100_0040};
       CSR_SCOUNTOVF:
       rdata = {59'b0, {event_q[1].of, event_q[0].of} & (mcounteren_q[4:3] | {2{priv_q == PRIV_M}}), 3'b0};
       // The other counters and their events must be there but may be hardwired to zero.
@@ -410,11 +450,16 @@ module csr
       fs_q            <= FS_OFF;
       fflags_q        <= '0;
       frm_q           <= '0;
+      {dcsr_ebreakm_q, dcsr_ebreaks_q, dcsr_ebreaku_q, dcsr_step_q, dcsr_cause_q} <= '0;
+      dcsr_prv_q      <= PRIV_M;
+      dpc_q           <= '0;
+      tselect_q       <= '0;
+      triggers        <= '0;
     end else begin
       fs_q     <= fs;
       fflags_q <= fflags;
 
-      if (!inhibit_cycle) mcycle_q <= mcycle_q + 64'd1;
+      if (!inhibit_cycle && !debug_mode) mcycle_q <= mcycle_q + 64'd1;
       if (retire && !inhibit_instret) minstret_q <= minstret_q + 64'd1;
 
       // Later assignments win, so a write to a counter replaces its increment.
@@ -474,6 +519,19 @@ module csr
           CSR_MTVAL:         mtval_q <= wdata;
           CSR_MCYCLE:        mcycle_q <= wdata;
           CSR_MINSTRET:      minstret_q <= wdata;
+          CSR_DCSR: begin
+            {dcsr_ebreakm_q, dcsr_ebreaks_q, dcsr_ebreaku_q} <= {wdata[15], wdata[13:12]};
+            dcsr_step_q <= wdata[2];
+            if (wdata[1:0] != 2'b10) dcsr_prv_q <= wdata[1:0];
+          end
+          CSR_DPC:           dpc_q <= {wdata[63:1], 1'b0};
+          CSR_TSELECT:
+          if (wdata < 64'(TRIGGERS)) tselect_q <= wdata[TRIGGER_BITS-1:0];
+          CSR_TDATA1: begin
+            {triggers[tselect_q].m, triggers[tselect_q].s, triggers[tselect_q].u} <= {wdata[6], wdata[4:3]};
+            {triggers[tselect_q].execute, triggers[tselect_q].store, triggers[tselect_q].load} <= wdata[2:0];
+          end
+          CSR_TDATA2:        triggers[tselect_q].address <= wdata;
           default: ;
         endcase
 
@@ -503,6 +561,17 @@ module csr
         if (mpp_q != PRIV_M) mprv_q <= 1'b0;
       end
 
+      if (debug_enter) begin
+        dpc_q        <= trap_pc;
+        dcsr_cause_q <= debug_cause;
+        dcsr_prv_q   <= priv_q;
+        priv_q       <= PRIV_M;
+      end
+      if (debug_launch && debug_resume) begin
+        priv_q <= priv_t'(dcsr_prv_q);
+        if (dcsr_prv_q != PRIV_M) mprv_q <= 1'b0;
+      end
+
       if (sret) begin
         priv_q <= spp_q ? PRIV_S : PRIV_U;
         sie_q  <= spie_q;
@@ -518,8 +587,10 @@ module csr
   assign epc = sret ? sepc_q : mepc_q;
   assign tvec_base     = trap_to_s ? stvec_q[63:2] : mtvec_q[63:2];
   assign tvec_vectored = trap_to_s ? stvec_q[0] : mtvec_q[0];
-  assign trap_vector = {tvec_base, 2'b00}
-      + (trap_irq && tvec_vectored ? {56'b0, trap_cause, 2'b00} : '0);
+  always_comb begin
+    trap_vector = {tvec_base, 2'b00} + (trap_irq && tvec_vectored ? {56'b0, trap_cause, 2'b00} : '0);
+    if (debug_launch) trap_vector = debug_resume ? dpc_q : DEBUG_PROGRAM;
+  end
 
   // ---------------------------------------------------------- interrupts
 
@@ -531,7 +602,7 @@ module csr
   assign to_m = priv_q != PRIV_M || mie_q ? pending & ~mideleg_q : '0;
   assign to_s = priv_q == PRIV_U || (priv_q == PRIV_S && sie_q) ? pending & mideleg_q : '0;
   assign taken = to_m != '0 ? to_m : to_s;
-  assign irq_valid = taken != '0;
+  assign irq_valid = taken != '0 && !irq_off;
 
   always_comb begin
     if (taken[IRQ_MEI]) irq_cause = 6'(IRQ_MEI);

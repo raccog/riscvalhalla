@@ -3,7 +3,7 @@
 // does. The clocks are the board's: 48 MHz, 75 MHz for the DRAM controller, which
 // litedram_model.h stands in for, and 50 MHz for the Ethernet PHY (ethernet_phy.h).
 //
-//   soc_sim [--vcd FILE] [--sd FILE] [--net NAME]
+//   soc_sim [--vcd FILE] [--sd FILE] [--net NAME] [--jtag PORT]
 //
 // --sd puts a card in the slot, which reads and writes the file (sd_card.h). A program
 // can reset the design, as on the board. If one turns it off, it stays in reset.
@@ -11,6 +11,7 @@
 // --net connects the PHY to whoever has the socket NAME.host, as NAME.board; see
 // tools/simnet.py. Without it the cable leads nowhere, but the PHY says that there is a
 // link.
+// --jtag lets a debugger in on a port (jtag.h).
 //
 // The line runs at the boot ROM's rate, a bit per 16 clocks, and the design has to
 // find that for itself: this end does not look at the UART's divisor. It runs a
@@ -30,6 +31,7 @@
 
 #include "Vsoc.h"
 #include "ethernet_phy.h"
+#include "jtag.h"
 #include "litedram_model.h"
 #include "sd_card.h"
 #include "verilated.h"
@@ -162,7 +164,7 @@ class Network {
 
 int main(int argc, char **argv) {
   VerilatedContext context;
-  const char *vcd_path = nullptr, *sd_path = nullptr, *net_name = nullptr;
+  const char *vcd_path = nullptr, *sd_path = nullptr, *net_name = nullptr, *jtag_port = nullptr;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--vcd") && i + 1 < argc) {
       vcd_path = argv[++i];
@@ -170,8 +172,10 @@ int main(int argc, char **argv) {
       sd_path = argv[++i];
     } else if (!strcmp(argv[i], "--net") && i + 1 < argc) {
       net_name = argv[++i];
+    } else if (!strcmp(argv[i], "--jtag") && i + 1 < argc) {
+      jtag_port = argv[++i];
     } else {
-      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--net NAME]\n");
+      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--net NAME] [--jtag PORT]\n");
       return 2;
     }
   }
@@ -192,6 +196,8 @@ int main(int argc, char **argv) {
   EthernetPhy phy;
   std::unique_ptr<Network> network;
   if (net_name) network = std::make_unique<Network>(net_name);
+  std::unique_ptr<Jtag> jtag;
+  if (jtag_port) jtag = std::make_unique<Jtag>(atoi(jtag_port));
   uint64_t reset_until = 8;
   soc.uart_rxd = soc.spi_miso = 1;
   soc.rst = soc.dram_rst = 1;
@@ -227,6 +233,7 @@ int main(int argc, char **argv) {
       cycle++;
       if (soc.power_off) reset_until = UINT64_MAX;
       if (soc.restart && cycle >= reset_until) reset_until = cycle + 1000;
+      if (soc.ndmreset) reset_until = cycle + 1000;
       bool reset = cycle < reset_until;
       // Without power the card is not there.
       if (card && !reset) soc.spi_miso = card->step(soc.spi_sck, soc.spi_mosi, soc.spi_cs_n);
@@ -239,6 +246,7 @@ int main(int argc, char **argv) {
       if (network && cycle % kPollInterval == 0) network->step(phy);
       soc.rst = soc.dram_rst = reset;
       soc.uart_rxd = sender.step(cycle);
+      if (jtag) jtag->step(cycle, soc);
       if (!soc.rst) receiver.step(cycle, soc.uart_txd);
     }
     if (dram_rising) dram.after_edge(soc);

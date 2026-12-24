@@ -6,6 +6,7 @@
 //   0x0200_0000  CLINT, 64 KiB
 //   0x0c00_0000  PLIC, 4 MiB; the UART is source 10
 //   0x1000_0000  UART, 4 KiB
+//   0xffff_ffff_ffff_f800  the debug module, 2 KiB, for the programs of a debugger only
 //   0x1005_0000  SPI, 4 KiB, for the SD card; it is source 6. Not in the simulator
 //   0x1009_0000  Ethernet, 64 KiB, half of it packet memory; source 7. Not there either
 //
@@ -59,6 +60,14 @@ module peripherals #(
     input  logic       eth_crs_dv,
     input  logic [1:0] eth_rxd,
     input  logic       eth_rx_er,
+    // To debug_module.sv, which is a device but is not reset with them.
+    output logic        debug_req,
+    output logic        debug_we,
+    output logic [5:3]  debug_addr,
+    output logic [7:0]  debug_be,
+    output logic [63:0] debug_wdata,
+    input  logic [63:0] debug_rdata,
+    input  logic        debug_err,
 
     // A program has asked for these. They stay high until reset.
     output logic restart,
@@ -83,8 +92,8 @@ module peripherals #(
     answer_q <= valid_q && !rst;
   end
 
-  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi, at_eth;
-  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q;
+  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_debug;
+  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, debug_q;
 
   assign at_rom   = addr_q[63:12] == 52'h1;
   assign at_power = !fetch_q && addr_q[63:12] == 52'h100;
@@ -93,10 +102,17 @@ module peripherals #(
   assign at_uart  = !fetch_q && addr_q[63:12] == 52'h1_0000;
   assign at_spi   = !fetch_q && addr_q[63:12] == 52'h1_0050;
   assign at_eth   = !fetch_q && addr_q[63:16] == 48'h1009;
+  assign at_debug = addr_q[63:11] == '1;
+
+  assign debug_req   = valid_q && at_debug;
+  assign debug_we    = we_q;
+  assign debug_addr  = addr_q[5:3];
+  assign debug_be    = be_q;
+  assign debug_wdata = wdata_q;
 
   always_ff @(posedge clk)
-    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q} <=
-        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi, at_eth};
+    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, debug_q} <=
+        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_debug};
 
   // --------------------------------------------------------------- answer
 
@@ -107,9 +123,11 @@ module peripherals #(
     resp_valid <= answer_q && !rst;
     resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
         | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata)
-        | ({64{spi_q}} & spi_rdata) | ({64{eth_q}} & eth_rdata);
+        | ({64{spi_q}} & spi_rdata) | ({64{eth_q}} & eth_rdata)
+        | ({64{debug_q}} & debug_rdata);
     resp_err <= !(rom_q || power_q || clint_q || (plic_q && !plic_err)
-        || (uart_q && !uart_err) || (spi_q && !spi_err) || (eth_q && !eth_err));
+        || (uart_q && !uart_err) || (spi_q && !spi_err) || (eth_q && !eth_err)
+        || (debug_q && !debug_err));
   end
 
   // ------------------------------------------------------------- boot ROM
