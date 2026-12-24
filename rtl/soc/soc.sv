@@ -109,9 +109,9 @@ module soc
 
   // -------------------------------------------------------------- caches
 
-  logic        mem_req_valid, mem_req_ready, mem_req_we;
+  logic        mem_req_valid, mem_req_ready;
   logic        mem_rvalid, mem_rerr, mem_wvalid, mem_wready;
-  logic [63:0] mem_req_addr, mem_rdata, mem_wdata;
+  logic [63:0] mem_req_addr, mem_rdata, mem_waddr, mem_wdata;
   logic        io_req_valid, io_req_fetch, io_req_we, io_resp_valid, io_resp_err;
   logic [63:0] io_req_addr, io_req_wdata, io_resp_rdata;
   logic [7:0]  io_req_be;
@@ -141,13 +141,13 @@ module soc
       .dmem_resp_sc_fail,
       .mem_req_valid,
       .mem_req_ready,
-      .mem_req_we,
       .mem_req_addr,
       .mem_rvalid,
       .mem_rdata,
       .mem_rerr,
       .mem_wvalid,
       .mem_wready,
+      .mem_waddr,
       .mem_wdata,
       .io_req_valid,
       .io_req_ready(1'b1),
@@ -173,13 +173,13 @@ module soc
       .rst,
       .mem_req_valid,
       .mem_req_ready,
-      .mem_req_we,
-      .mem_req_line(mem_req_addr[30:6]),
+      .mem_req_addr(mem_req_addr[30:3]),
       .mem_rvalid,
       .mem_rdata,
       .mem_rerr,
       .mem_wvalid,
       .mem_wready,
+      .mem_wline(mem_waddr[DRAM_BITS-1:6]),
       .mem_wdata,
       .dram_clk,
       .dram_rst,
@@ -227,5 +227,5 @@ module soc
 
   // The bridge gets RAM addresses only, and both buses only doublewords'.
   logic unused;
-  assign unused = &{1'b0, mem_req_addr[63:31], mem_req_addr[5:0], io_req_addr[2:0]};
+  assign unused = &{1'b0, mem_req_addr[63:31], mem_req_addr[2:0], mem_waddr[63:DRAM_BITS], mem_waddr[5:0], io_req_addr[2:0]};
 endmodule

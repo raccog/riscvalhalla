@@ -1,14 +1,14 @@
 // Joins the memory port of memory_system.sv, which moves lines in the core's clock,
 // to LiteDRAM's native port, which moves doublewords in the controller's.
 //
-// The native port takes commands, and answers those to one bank in order; a line is
-// in one bank, and the port waits before it changes banks. It takes a write's data
-// some time after the command, without looking whether it is there, and gives read
-// data without asking. So a write is sent on once all of its line is here, and there
-// is room for all of the one read that can be under way.
+// The native port takes commands, and answers them in order: a line is in one bank, and
+// the port waits before it changes banks. It takes a write's data some time after the
+// command, without looking whether it is there, and gives read data without asking. So
+// a write is sent on once all of its line is here, and there is room for all of the two
+// reads that can be under way.
 //
-// Beyond the end of the RAM a read gives errors, at once. Nothing writes there, as
-// caches only write lines that they could read.
+// Beyond the end of the RAM a read gives errors, once the reads before it are done.
+// Nothing writes there, as caches only write lines that they could read.
 module dram_bridge #(
     parameter int SIZE_BITS = 27  // of the RAM's size in bytes
 ) (
@@ -17,13 +17,13 @@ module dram_bridge #(
 
     input  logic        mem_req_valid,
     output logic        mem_req_ready,
-    input  logic        mem_req_we,
-    input  logic [30:6] mem_req_line,
+    input  logic [30:3] mem_req_addr,
     output logic        mem_rvalid,
     output logic [63:0] mem_rdata,
     output logic        mem_rerr,
     input  logic        mem_wvalid,
     output logic        mem_wready,
+    input  logic [SIZE_BITS-1:6] mem_wline,
     input  logic [63:0] mem_wdata,
 
     input  logic                 dram_clk,
@@ -40,64 +40,60 @@ module dram_bridge #(
 );
   // ------------------------------------------------------ the core's clock
 
-  typedef enum logic [1:0] {
-    IDLE,
-    READ,
-    WRITE,
-    REFUSE
-  } state_t;
+  logic [1:0] reads_q;                 // under way, with one that is refused
+  logic       refusing_q;
+  logic [2:0] read_word_q, write_word_q;
+  logic       in_range, accept, read_valid, read_done, write_last, write_done;
+  logic       send, send_ready, data_ready;
 
-  state_t               state_q;
-  logic [2:0]           word_q;
-  logic [SIZE_BITS-1:6] line_q;
-  logic                 send, send_ready, data_ready, in_range, accept, moved, read_valid;
-
-  assign in_range      = mem_req_line[30:SIZE_BITS] == '0;
-  assign mem_req_ready = state_q == IDLE && send_ready;
+  assign in_range      = mem_req_addr[30:SIZE_BITS] == '0;
+  assign mem_req_ready = send_ready && !reads_q[1] && !refusing_q && (in_range || reads_q == '0);
   assign accept        = mem_req_valid && mem_req_ready;
-  assign mem_wready    = state_q == WRITE && data_ready && send_ready;
-  assign mem_rvalid    = read_valid || state_q == REFUSE;
-  assign mem_rerr      = state_q == REFUSE;
-  assign moved         = mem_rvalid || (mem_wvalid && mem_wready);
+  assign mem_rvalid    = read_valid || refusing_q;
+  assign mem_rerr      = refusing_q;
+  assign read_done     = mem_rvalid && read_word_q == '1;
 
-  // A write goes on with its last word.
-  assign send = state_q == IDLE ? accept && !mem_req_we && in_range
-                                : mem_wvalid && mem_wready && word_q == '1;
+  // A write goes on with its last word, and lets a read go first.
+  assign write_last = write_word_q == '1;
+  assign mem_wready = data_ready && (!write_last || (send_ready && !mem_req_valid));
+  assign write_done = mem_wvalid && mem_wready && write_last;
+  assign send       = (accept && in_range) || write_done;
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      state_q <= IDLE;
-      word_q  <= '0;
+      reads_q      <= '0;
+      refusing_q   <= 1'b0;
+      read_word_q  <= '0;
+      write_word_q <= '0;
     end else begin
-      if (accept) state_q <= mem_req_we ? WRITE : in_range ? READ : REFUSE;
-      if (moved) begin
-        word_q <= word_q + 3'd1;
-        if (word_q == '1) state_q <= IDLE;
-      end
+      reads_q <= reads_q + 2'(accept) - 2'(read_done);
+      if (accept && !in_range) refusing_q <= 1'b1;
+      else if (read_done) refusing_q <= 1'b0;
+      if (mem_rvalid) read_word_q <= read_word_q + 3'd1;
+      if (mem_wvalid && mem_wready) write_word_q <= write_word_q + 3'd1;
     end
-    if (accept) line_q <= mem_req_line[SIZE_BITS-1:6];
   end
 
   // ------------------------------------------------------------- crossings
 
   logic                 cmd_valid, cmd_done;
   logic [SIZE_BITS-1:6] cmd_line;
-  logic [2:0]           cmd_word_q;
+  logic [2:0]           cmd_first, cmd_word_q;
 
   afifo #(
-      .WIDTH(1 + SIZE_BITS - 6),
+      .WIDTH(1 + SIZE_BITS - 3),
       .DEPTH(4)
   ) commands (
       .wclk(clk),
       .wrst(rst),
       .wvalid(send),
       .wready(send_ready),
-      .wdata(state_q == IDLE ? {1'b0, mem_req_line[SIZE_BITS-1:6]} : {1'b1, line_q}),
+      .wdata(write_done ? {1'b1, mem_wline, 3'b0} : {1'b0, mem_req_addr[SIZE_BITS-1:3]}),
       .rclk(dram_clk),
       .rrst(dram_rst),
       .rvalid(cmd_valid),
       .rready(cmd_done),
-      .rdata({dram_cmd_we, cmd_line})
+      .rdata({dram_cmd_we, cmd_line, cmd_first})
   );
 
   afifo #(
@@ -116,7 +112,7 @@ module dram_bridge #(
   );
 
   afifo #(
-      .DEPTH(8)
+      .DEPTH(16)
   ) reads (
       .wclk(dram_clk),
       .wrst(dram_rst),
@@ -135,7 +131,7 @@ module dram_bridge #(
   // ------------------------------------------------- the controller's clock
 
   assign dram_cmd_valid = cmd_valid;
-  assign dram_cmd_addr  = {cmd_line, cmd_word_q};
+  assign dram_cmd_addr  = {cmd_line, cmd_first + cmd_word_q};
   assign cmd_done       = dram_cmd_ready && cmd_word_q == '1;
 
   always_ff @(posedge dram_clk)

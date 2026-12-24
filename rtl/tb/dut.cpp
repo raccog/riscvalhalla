@@ -49,9 +49,9 @@ struct SystemInputs {
 };
 
 struct SystemOutputs {
-  uint8_t mem_req_valid, mem_req_we, mem_wvalid, io_req_valid, io_req_fetch;
+  uint8_t mem_req_valid, mem_wvalid, io_req_valid, io_req_fetch;
   uint8_t io_req_we, io_req_be, idle;
-  uint64_t mem_req_addr, mem_wdata, io_req_addr, io_req_wdata;
+  uint64_t mem_req_addr, mem_waddr, mem_wdata, io_req_addr, io_req_wdata;
 };
 
 struct Dut {
@@ -150,14 +150,13 @@ void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_i
   }
   dut->eval(false);
   out->mem_req_valid = t.mem_req_valid;
-  out->mem_req_we = t.mem_req_we;
   out->mem_wvalid = t.mem_wvalid;
   out->io_req_valid = t.io_req_valid;
   out->io_req_fetch = t.io_req_fetch;
   out->io_req_we = t.io_req_we;
   out->io_req_be = t.io_req_be;
-  out->idle = t.idle;
   out->mem_req_addr = t.mem_req_addr;
+  out->mem_waddr = t.mem_waddr;
   out->mem_wdata = t.mem_wdata;
   out->io_req_addr = t.io_req_addr;
   out->io_req_wdata = t.io_req_wdata;
@@ -184,6 +183,7 @@ void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_i
     o.dmem_resp_rdata = t.dmem_resp_rdata[h];
   }
   dut->eval(true);
+  out->idle = t.idle;
   for (int h = 0; h < HARTS; h++) {
     HartOutputs &o = harts_out[h];
     o.sleeping = t.sleeping[h];
@@ -229,5 +229,15 @@ void NAME(caches)(void *handle, uint32_t index, uint8_t *states, uint32_t *tags,
     tags[i] = t.cache_tag[i];
     data[i] = t.cache_data[i];
   }
+}
+
+// Looks a doubleword up in the shared cache. Returns 0 if it is not there, 1 if it is
+// the same as memory, and 2 if it is newer.
+uint32_t NAME(l2)(void *handle, uint64_t addr, uint64_t *data) {
+  MODEL &t = *static_cast<Dut *>(handle)->top;
+  t.l2_addr = addr >> 3 & 0xfffffff;
+  t.eval();
+  *data = t.l2_data;
+  return t.l2_present ? 1 + t.l2_dirty : 0;
 }
 }

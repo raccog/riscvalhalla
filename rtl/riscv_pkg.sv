@@ -226,4 +226,21 @@ package riscv_pkg;
   localparam logic [11:0] CSR_MCYCLE        = 12'hb00;
   localparam logic [11:0] CSR_MINSTRET      = 12'hb02;
 
+  /* verilator lint_off UNUSEDSIGNAL */  // each has a bit that says nothing new
+  // Which of four ways to give up: about the least recently used, from three bits that
+  // are a tree. Bit 0 is set if that is in ways 2 and 3, bit 1 if it is way 1 rather
+  // than 0, and bit 2 if it is way 3 rather than 2. Any value is a valid state.
+  function automatic logic [1:0] plru_victim(logic [2:0] tree);
+    return tree[0] ? {1'b1, tree[2]} : {1'b0, tree[1]};
+  endfunction
+
+  function automatic logic [2:0] plru_touch(logic [2:0] tree, logic [1:0] way);
+    return way[1] ? {!way[0], tree[1], 1'b0} : {tree[2], !way[0], 1'b1};
+  endfunction
+
+  function automatic logic [1:0] onehot4_index(logic [3:0] onehot);
+    return {onehot[3] | onehot[2], onehot[3] | onehot[1]};
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
+
 endpackage

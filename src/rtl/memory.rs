@@ -1,16 +1,21 @@
 //! The memory behind the caches, which reads and writes whole lines.
 
+use std::collections::VecDeque;
+
 use super::model::{SystemInputs, SystemOutputs};
 use crate::bus::Bus;
 
 const LINE_WORDS: u64 = 8;
 
-#[derive(Clone, Copy)]
-enum State {
-    Idle,
-    Reading { addr: u64, word: u64, wait: u64 },
-    Writing { addr: u64, word: u64 },
-    Recovering { wait: u64 },
+/// The most reads that the L2 cache has under way.
+const MAX_READS: usize = 2;
+
+struct Read {
+    addr: u64,
+    /// Doublewords answered so far.
+    words: u64,
+    /// The first cycle in which it can be answered.
+    due: u64,
 }
 
 /// It starts as a copy of the RAM on a `Bus`, and then sees only what the caches
@@ -18,9 +23,12 @@ enum State {
 pub struct LineMemory {
     ranges: Vec<(u64, Vec<u8>)>,
     /// Cycles from a request to the first doubleword read, and from the last
-    /// one written until the next request.
+    /// one written until the next can be.
     latency: u64,
-    state: State,
+    now: u64,
+    under_way: VecDeque<Read>,
+    words_written: u64,
+    write_due: u64,
     pub reads: u64,
     pub writes: u64,
 }
@@ -36,7 +44,10 @@ impl LineMemory {
         Self {
             ranges: bus.ram_ranges().into_iter().map(copy).collect(),
             latency: latency.max(1),
-            state: State::Idle,
+            now: 0,
+            under_way: VecDeque::new(),
+            words_written: 0,
+            write_due: 0,
             reads: 0,
             writes: 0,
         }
@@ -56,17 +67,16 @@ impl LineMemory {
 
     /// What it answers in this cycle, unless it stalls.
     pub fn drive(&mut self, inputs: &mut SystemInputs, stall: bool) {
-        inputs.mem_req_ready = matches!(self.state, State::Idle) && !stall;
-        inputs.mem_wready = matches!(self.state, State::Writing { .. }) && !stall;
+        inputs.mem_req_ready = self.under_way.len() < MAX_READS && !stall;
+        inputs.mem_wready = self.now >= self.write_due && !stall;
         inputs.mem_rvalid = false;
-        if let State::Reading {
-            addr,
-            word,
-            wait: 0,
-        } = self.state
+        if let Some(&Read { addr, words, due }) = self.under_way.front()
+            && self.now >= due
             && !stall
         {
-            let data = self.read(addr + 8 * word);
+            // From the doubleword asked for on, and round.
+            let word = (addr / 8 + words) % LINE_WORDS;
+            let data = self.read((addr & !63) + 8 * word);
             inputs.mem_rvalid = true;
             inputs.mem_rerr = data.is_none();
             // Nobody may use this.
@@ -76,63 +86,41 @@ impl LineMemory {
 
     /// Takes in what the caches asked for in that cycle.
     pub fn update(&mut self, inputs: &SystemInputs, outputs: &SystemOutputs) -> Result<(), String> {
-        self.state = match self.state {
-            State::Idle if outputs.mem_req_valid && inputs.mem_req_ready => {
-                let addr = outputs.mem_req_addr;
-                if outputs.mem_req_we {
-                    self.writes += 1;
-                    State::Writing { addr, word: 0 }
-                } else {
-                    self.reads += 1;
-                    let wait = self.latency - 1;
-                    State::Reading {
-                        addr,
-                        word: 0,
-                        wait,
-                    }
-                }
+        self.now += 1;
+        if inputs.mem_rvalid {
+            let read = &mut self.under_way[0];
+            read.words += 1;
+            if read.words == LINE_WORDS {
+                self.under_way.pop_front();
             }
-            State::Reading {
+        }
+        if outputs.mem_req_valid && inputs.mem_req_ready {
+            let addr = outputs.mem_req_addr;
+            if self.words_written != 0 && outputs.mem_waddr == addr & !63 {
+                return Err(format!("{addr:#x} is read while it is being written"));
+            }
+            self.reads += 1;
+            self.under_way.push_back(Read {
                 addr,
-                word,
-                wait: 0,
-            } if inputs.mem_rvalid => {
-                if word == LINE_WORDS - 1 {
-                    State::Idle
-                } else {
-                    State::Reading {
-                        addr,
-                        word: word + 1,
-                        wait: 0,
-                    }
-                }
+                words: 0,
+                due: self.now + self.latency - 1,
+            });
+        }
+        if outputs.mem_wvalid && inputs.mem_wready {
+            let at = outputs.mem_waddr + 8 * self.words_written;
+            if self.under_way.iter().any(|r| r.addr & !63 == outputs.mem_waddr) {
+                return Err(format!("{at:#x} is written while it is being read"));
             }
-            State::Reading { addr, word, wait } => State::Reading {
-                addr,
-                word,
-                wait: wait.saturating_sub(1),
-            },
-            State::Writing { addr, word } if outputs.mem_wvalid && inputs.mem_wready => {
-                let at = addr + 8 * word;
-                let bytes = self.bytes(at).ok_or(format!(
-                    "a line was written back to {at:#x}, where there is no RAM"
-                ))?;
-                bytes.copy_from_slice(&outputs.mem_wdata.to_le_bytes());
-                if word < LINE_WORDS - 1 {
-                    State::Writing {
-                        addr,
-                        word: word + 1,
-                    }
-                } else {
-                    State::Recovering {
-                        wait: self.latency - 1,
-                    }
-                }
+            let bytes = self.bytes(at).ok_or(format!(
+                "a line was written back to {at:#x}, where there is no RAM"
+            ))?;
+            bytes.copy_from_slice(&outputs.mem_wdata.to_le_bytes());
+            self.words_written = (self.words_written + 1) % LINE_WORDS;
+            if self.words_written == 0 {
+                self.writes += 1;
+                self.write_due = self.now + self.latency - 1;
             }
-            State::Recovering { wait: 0 } => State::Idle,
-            State::Recovering { wait } => State::Recovering { wait: wait - 1 },
-            state => state,
-        };
+        }
         Ok(())
     }
 }

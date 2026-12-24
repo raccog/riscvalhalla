@@ -7,7 +7,9 @@
 //   data    from the cache that had, or else from memory
 //   write   the evicted line to memory, and one that was modified and is now shared
 //
-// Lines travel a doubleword a cycle, like the block RAMs they come from.
+// Lines travel a doubleword a cycle, like the block RAMs they come from, and from the
+// one that was asked for on and round. All in the same order, so that a cache can read a
+// line that it evicts just ahead of the one that takes its place.
 module coherent_bus
   import riscv_pkg::*;
 #(
@@ -30,20 +32,21 @@ module coherent_bus
 
     output logic    [HARTS-1:0]       snoop_valid,
     output bus_op_t                   snoop_op,
-    output logic    [30:6]            snoop_line,
+    output logic    [30:3]            snoop_addr,  // the doubleword to send first
     input  logic    [HARTS-1:0]       snoop_done,
     input  logic    [HARTS-1:0]       snoop_shared,
     input  logic    [HARTS-1:0]       snoop_dirty,
     input  logic    [HARTS-1:0]       out_valid,
     input  logic    [HARTS-1:0][63:0] out_data,
 
-    // Memory reads and writes whole lines. The eight doublewords of a line follow
-    // its request, in order: those read when memory likes, with `mem_rerr` if there
-    // is no memory there, and those written when both sides are ready.
+    // Memory, or the cache before it, reads and writes whole lines. The eight
+    // doublewords of a line follow its request: those read when memory likes, from the
+    // one at the address on and round, and with `mem_rerr` if there is no memory there;
+    // and those written from the first on, when both sides are ready.
     output logic        mem_req_valid,
     input  logic        mem_req_ready,
     output logic        mem_req_we,
-    output logic [63:0] mem_req_addr,
+    output logic [30:3] mem_req_addr,
     input  logic        mem_rvalid,
     input  logic [63:0] mem_rdata,
     input  logic        mem_rerr,
@@ -65,7 +68,7 @@ module coherent_bus
     input  logic [63:0] io_resp_rdata,
     input  logic        io_resp_err,
 
-    output logic idle  // memory is up to date with every line that is not modified
+    output logic idle
 );
   typedef enum logic [2:0] {
     IDLE,
@@ -106,14 +109,14 @@ module coherent_bus
 
   assign snoop_valid = state_q == SNOOP ? ~data_port : '0;
   assign snoop_op    = req_q.op;
-  assign snoop_line  = req_q.addr[30:6];
+  assign snoop_addr  = req_q.addr[30:3];
   assign snooped     = (snoop_done | data_port) == '1;
   assign dirty       = (snoop_dirty & ~data_port) != '0;
 
   // ------------------------------------------------------------- the data
 
   logic        word_valid, last_word, evict_valid;
-  logic [2:0]  word_q;
+  logic [2:0]  word_q, words_q;
   logic [63:0] word, evict_word;
 
   always_comb begin
@@ -127,7 +130,7 @@ module coherent_bus
   assign evict_valid = (out_valid & data_port) != '0;
   assign word_valid  = state_q == DATA
       && (from_cache_q ? (out_valid & ~data_port) != '0 : mem_rvalid);
-  assign last_word   = word_valid && word_q == '1;
+  assign last_word   = word_valid && words_q == '1;
 
   // Lines on their way to memory: one evicted, and one passed from cache to cache.
   // They wait until the requester has its data.
@@ -143,7 +146,10 @@ module coherent_bus
 
   assign mem_req_valid = state_q inside {MEM_READ, MEM_WRITE};
   assign mem_req_we    = state_q == MEM_WRITE;
-  assign mem_req_addr  = {CACHEABLE, mem_req_we && evict_q ? req_q.victim : req_q.addr[30:6], 6'b0};
+  // While the others are snooped this has the address already, for a cache that looks
+  // it up.
+  assign mem_req_addr  = !mem_req_we ? req_q.addr[30:3]
+      : {evict_q ? req_q.victim : req_q.addr[30:6], 3'b0};
   assign mem_wvalid    = state_q == WRITE_DATA;
   assign mem_wdata     = evict_q ? evict_data[write_word_q] : copy_data[write_word_q];
 
@@ -173,8 +179,9 @@ module coherent_bus
         evict_q      <= chosen.evict;
         copy_q       <= 1'b0;
         done_err     <= 1'b0;
-        word_q       <= '0;
-        evict_word_q <= '0;
+        word_q       <= chosen.addr[5:3];
+        words_q      <= '0;
+        evict_word_q <= chosen.addr[5:3];
         write_word_q <= '0;
         if (grant != '0) begin
           later_q <= ~(grant | (grant - 1'b1));
@@ -195,7 +202,8 @@ module coherent_bus
       MEM_READ: if (mem_req_ready) state_q <= DATA;
       DATA: begin
         if (word_valid) begin
-          word_q <= word_q + 3'd1;
+          word_q  <= word_q + 3'd1;
+          words_q <= words_q + 3'd1;
           if (!from_cache_q && mem_rerr) done_err <= 1'b1;
         end
         if (last_word) begin

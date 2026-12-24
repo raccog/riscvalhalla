@@ -375,6 +375,7 @@ fn build_spike_shim(manifest_dir: &Path, out_dir: &Path) {
 }
 
 /// The sizes of machine to build: one core, two, and enough to test coherence with.
+/// The last has a tiny shared cache, so that lines have to leave it.
 const RTL_HARTS: [u32; 3] = [1, 2, 3];
 
 /// Verilates `rtl/`, compiles `rtl/tb/dut.cpp`, and links both, for the `rtl`
@@ -422,6 +423,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
             .args(["--top-module", "tb_top", "--prefix", &model, "--Mdir"])
             .arg(&obj)
             .arg(format!("-GHARTS={harts}"))
+            .arg(format!("-GL2_SETS={}", if harts == 3 { 16 } else { 1024 }))
             .args(&sources));
 
         let object = obj.join("dut.o");

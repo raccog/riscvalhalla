@@ -62,9 +62,11 @@ fn for_seeds(default: std::ops::Range<u64>, test: impl Fn(u64) + Sync) {
 /// Uncached RAM, a line for each hart.
 const IO_BASE: u64 = 0x1000;
 
-/// More lines than ways in each of two sets, so that they push each other out, and
-/// one beyond the end of RAM.
-const SETS: [u64; 2] = [3, 40];
+/// More lines than ways in each of these sets, so that they push each other out, and
+/// one beyond the end of RAM. In the tiny L2 cache of this machine, which has 16 sets,
+/// they are only two sets, so lines leave that all the time. They are next to each
+/// other, as the L2 cache reads the line after one that is asked for.
+const SETS: [u64; 4] = [3, 4, 19, 20];
 const TAGS: u64 = 6;
 
 #[derive(Clone, Copy, Default)]
@@ -111,6 +113,10 @@ fn size_mask(rng: &mut Rng) -> u8 {
     (((1u32 << size) - 1) << offset) as u8
 }
 
+fn random_set(rng: &mut Rng, hot: bool) -> u64 {
+    SETS[(rng.next() % if hot { 2 } else { 4 }) as usize]
+}
+
 fn random_access(rng: &mut Rng, hart: usize, driver: &Driver, hot: bool, slow_sc: bool) -> Access {
     let mut access = Access {
         op: DMEM_PLAIN,
@@ -124,7 +130,7 @@ fn random_access(rng: &mut Rng, hart: usize, driver: &Driver, hot: bool, slow_sc
         rng.next() % TAGS
     };
     let word = rng.next() % if hot { 2 } else { 8 };
-    access.addr = DRAM_BASE + tag * WAY + SETS[(rng.next() % 2) as usize] * LINE + 8 * word;
+    access.addr = DRAM_BASE + tag * WAY + random_set(rng, hot) * LINE + 8 * word;
     if driver.last != 0 && rng.next() % 2 == 0 {
         access.addr = driver.last & !(LINE - 1) | (8 * word);
     }
@@ -224,7 +230,7 @@ fn traffic(seed: u64, cycles: u64) -> Counts {
                 driver.last & !(LINE - 1)
             } else {
                 let tags = if hot { 2 } else { TAGS };
-                DRAM_BASE + rng.next() % tags * WAY + SETS[(rng.next() % 2) as usize] * LINE
+                DRAM_BASE + rng.next() % tags * WAY + random_set(&mut rng, hot) * LINE
             };
             let fetch_addr = base + 8 * (rng.next() % if hot { 2 } else { 8 });
             let fetching = rng.next() % 2 == 0;

@@ -11,6 +11,7 @@ module tb_top
   import riscv_pkg::*;
 #(
     parameter int HARTS = 1,
+    parameter int L2_SETS = 1024,
     localparam int WAYS = 4
 ) (
     input logic        clk,
@@ -87,13 +88,13 @@ module tb_top
 
     output logic        mem_req_valid,
     input  logic        mem_req_ready,
-    output logic        mem_req_we,
     output logic [63:0] mem_req_addr,
     input  logic        mem_rvalid,
     input  logic [63:0] mem_rdata,
     input  logic        mem_rerr,
     output logic        mem_wvalid,
     input  logic        mem_wready,
+    output logic [63:0] mem_waddr,
     output logic [63:0] mem_wdata,
     output logic        io_req_valid,
     input  logic        io_req_ready,
@@ -116,7 +117,13 @@ module tb_top
     input  logic [8:0]   cache_index,
     output logic [1:0]   cache_state[HARTS*WAYS],
     output logic [30:12] cache_tag[HARTS*WAYS],
-    output logic [63:0]  cache_data[HARTS*WAYS]
+    output logic [63:0]  cache_data[HARTS*WAYS],
+
+    // Selects a doubleword of memory, and says whether the shared cache has it.
+    input  logic [30:3]  l2_addr,
+    output logic         l2_present,
+    output logic         l2_dirty,
+    output logic [63:0]  l2_data
 );
   localparam logic [1:0] BARE = 2'd0;
   localparam logic [1:0] DRIVEN = 2'd2;
@@ -132,7 +139,8 @@ module tb_top
 
   memory_system #(
       .HARTS(HARTS),
-      .WAYS(WAYS)
+      .WAYS(WAYS),
+      .L2_SETS(L2_SETS)
   ) memory (
       .clk,
       .rst,
@@ -156,6 +164,29 @@ module tb_top
       .dmem_resp_sc_fail(cd_resp_sc_fail),
       .*
   );
+
+  localparam int L2_SET_BITS = $clog2(L2_SETS);
+  logic [L2_SET_BITS-1:0] l2_set;
+  logic [WAYS-1:0]        l2_match, l2_modified;
+  logic [63:0]            l2_words[WAYS];
+  assign l2_set = l2_addr[6+:L2_SET_BITS];
+  for (genvar w = 0; w < WAYS; w++) begin : g_l2_way
+    logic                    valid, dirty;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic                    ahead;
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic [30:6+L2_SET_BITS] tag;
+    assign {valid, dirty, ahead, tag} = memory.l2.g_way[w].tags.mem_q[l2_set];
+    assign l2_match[w]    = valid && tag == l2_addr[30:6+L2_SET_BITS];
+    assign l2_modified[w] = l2_match[w] && dirty;
+    assign l2_words[w]    = memory.l2.data.mem_q[{2'(w), l2_set, l2_addr[5:3]}];
+  end
+  assign l2_present = l2_match != '0;
+  assign l2_dirty   = l2_modified != '0;
+  always_comb begin
+    l2_data = '0;
+    for (int w = 0; w < WAYS; w++) if (l2_match[w]) l2_data = l2_data | l2_words[w];
+  end
 
   for (genvar h = 0; h < HARTS; h++) begin : g_hart
     logic        core_fence_i, core_imem_valid, core_dmem_valid, core_dmem_we;

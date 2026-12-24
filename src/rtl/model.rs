@@ -98,7 +98,6 @@ pub struct SystemInputs {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemOutputs {
     pub mem_req_valid: bool,
-    pub mem_req_we: bool,
     pub mem_wvalid: bool,
     pub io_req_valid: bool,
     pub io_req_fetch: bool,
@@ -106,6 +105,7 @@ pub struct SystemOutputs {
     pub io_req_be: u8,
     pub idle: bool,
     pub mem_req_addr: u64,
+    pub mem_waddr: u64,
     pub mem_wdata: u64,
     pub io_req_addr: u64,
     pub io_req_wdata: u64,
@@ -134,10 +134,11 @@ struct Functions {
     ),
     csr: unsafe extern "C" fn(*mut c_void, u32, u32, *mut u64) -> u32,
     caches: unsafe extern "C" fn(*mut c_void, u32, *mut u8, *mut u32, *mut u64),
+    l2: unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> u32,
 }
 
 macro_rules! functions {
-    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident) => {{
+    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident) => {{
         unsafe extern "C" {
             fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32) -> *mut c_void;
             fn $free(dut: *mut c_void);
@@ -156,6 +157,7 @@ macro_rules! functions {
                 tags: *mut u32,
                 data: *mut u64,
             );
+            fn $l2(dut: *mut c_void, addr: u64, data: *mut u64) -> u32;
         }
         Functions {
             new: $new,
@@ -163,6 +165,7 @@ macro_rules! functions {
             cycle: $cycle,
             csr: $csr,
             caches: $caches,
+            l2: $l2,
         }
     }};
 }
@@ -190,9 +193,9 @@ impl Model {
     /// `build.rs` builds models of one, two and three harts.
     pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
         let functions = match harts {
-            1 => functions!(dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches),
-            2 => functions!(dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches),
-            3 => functions!(dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches),
+            1 => functions!(dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2),
+            2 => functions!(dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches, dut2_l2),
+            3 => functions!(dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches, dut3_l2),
             _ => panic!("no model of {harts} harts"),
         };
         let vcd = vcd.map(|p| CString::new(p.to_string_lossy().as_bytes()).unwrap());
@@ -257,6 +260,17 @@ impl Model {
                 data: data[i],
             })
             .collect()
+    }
+
+    /// The doubleword at an address in the shared cache, if that has it, and whether it
+    /// is newer than memory.
+    pub fn l2(&mut self, addr: u64) -> Option<(u64, bool)> {
+        let mut data = 0;
+        // SAFETY: as in `cycle`.
+        match unsafe { (self.functions.l2)(self.dut, addr, &mut data) } {
+            0 => None,
+            state => Some((data, state == 2)),
+        }
     }
 }
 

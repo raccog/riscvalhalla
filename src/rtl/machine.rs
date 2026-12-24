@@ -612,7 +612,7 @@ impl Machine {
 
     /// Checks what the data caches hold in the lines with these address bits 11:6:
     /// no line that one may write to is anywhere else, and each is what programs
-    /// see and, if it is not modified, what memory has.
+    /// see and, if it is not modified, what the L2 cache or else memory has.
     pub fn check_set(&mut self, set: u64) -> Result<(), String> {
         const MODIFIED: u8 = 3;
         const EXCLUSIVE: u8 = 2;
@@ -629,7 +629,17 @@ impl Machine {
                     }
                 }
                 let seen = self.system.bus.read(a.addr, 8, Access::Load).ok();
-                let memory = self.memory.as_mut().unwrap().read(a.addr);
+                let l2 = self.model.l2(a.addr);
+                let ram = self.memory.as_mut().unwrap().read(a.addr);
+                if let (true, Some((data, false))) = (settled, l2)
+                    && ram != Some(data)
+                {
+                    return Err(format!(
+                        "cycle {}: the L2 cache has {data:#x} at {:#x} as unmodified, but memory has {ram:x?}",
+                        self.cycles, a.addr
+                    ));
+                }
+                let memory = l2.map(|(data, _)| data).or(ram);
                 if seen != Some(a.data) || (settled && a.state != MODIFIED && memory != seen) {
                     return Err(format!(
                         "cycle {}: {a:x?}, but programs see {seen:x?} and memory has {memory:x?}",

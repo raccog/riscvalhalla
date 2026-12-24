@@ -40,6 +40,7 @@ make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/de
 make fpga-tests            # device and memory checks and riscv-tests on the board
 make board-linux           # boot the RV64IMAC images on the board, and be its console
 make board-bench           # CoreMark and Dhrystone on the board
+make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
@@ -306,8 +307,10 @@ triggers. Misaligned loads and stores work; misaligned atomics trap.
 - `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
   every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
   compressed instructions first.
-- `memory_system.sv` — the caches of any number of cores: `icache.sv`, `dcache.sv`
-  and `coherent_bus.sv`, which joins them; see "Caches" below.
+- `memory_system.sv` — the caches of any number of cores: `icache.sv`, `dcache.sv`,
+  `coherent_bus.sv`, which joins them, and `l2cache.sv` behind that; see "Caches" below.
+- `block_ram.sv` — a block RAM for whatever is not plain words. Vivado made 150,000
+  flip-flops of an array of structs that was meant to be one.
 - `tb/` — the Verilator top level, for one to three cores, which reads the CSRs and
   cache states by hierarchical reference, and its C interface. `src/rtl/` drives
   that with this crate's `Bus` for memory and devices, and `src/rtl.rs` makes a
@@ -377,10 +380,21 @@ devices, one access for each of the core's.
   old code when the core runs some.
 - `dmem_req_ready` and the RAMs' addresses must not depend on the TLB, which is
   the core's slowest path.
+- A line comes from the word that was missed on, and round to the one before it. That
+  word is answered as it comes, and hits are answered while the rest does. Lines that are
+  written back go in the order in which their successors come, so as to stay ahead.
+- All caches replace by tree-PLRU. A counter for all sets, as there was before, threw
+  lines out of 8 KiB that a loop was reading.
+- `l2cache.sv` is one cache of 256 KiB for all cores, between the bus and memory. To the
+  bus it is memory, and has no part in coherence. It reads the next line ahead, up to the
+  end of the 4 KiB, for as long as that is used. Two reads and a write can be under way.
 
 DMA is not coherent: nothing snoops for a device that writes to memory. The
 testbench refuses a virtio disk unless the caches are off (`--no-caches`). AMOs and
 reservations are not atomic between harts on devices.
+
+The simulations with three cores have an L2 of 16 sets (`build.rs`), so that lines leave
+it often.
 
 `src/rtl/machine.rs` keeps RAM as programs see it apart from what the caches have
 written back, and compares every answer of every cache with the last store by any
@@ -441,7 +455,7 @@ This much is taken from the RTL:
 
 The Linux boot takes, in cycles per instruction, not counting those asleep in
 WFI, and with memory that answers after so many cycles (`--latency`; a line then
-comes in 8 more):
+comes in 8 more). This was before the L2; "Linux on the board" has figures with it:
 
 | memory | caches | none |
 | --- | --- | --- |
@@ -502,7 +516,8 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   press CPU_RESET or run `make fpga-program`.
 - `tests/soc/` — programs in C: `devices.c` checks the devices and address map,
   `sdcard.c` the SPI controller and a card (`make soc-sd-tests`, part of `soc-tests`),
-  `memory.c` checks the DRAM and measures it, and `hello.c` prints. Add a check to
+  `memory.c` checks the DRAM and measures it, `speed.c` measures all levels of memory
+  (`make board-speed`), and `hello.c` prints. Add a check to
   `devices.c` with any change to a device.
 - `tb/soc_sim.cpp` — the simulated board. `litedram_model.h` stands in for the
   controller and the DDR2, with rough timing, so the simulation says nothing about
@@ -515,15 +530,24 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 15,517 of 63,400 LUTs, of which LiteDRAM has 3,946 and the caches and
-their bus 1,689, and meets 48 MHz with 2.8 ns of slack. That is for `clk_mmcm` in
-`timing.rpt`: the figure for the whole design is LiteDRAM's, 1.2 ns at 75 MHz. On the board a program writes
-memory at 37 MB/s and reads it at 25 MB/s, a doubleword at a time, and a load that
-misses takes 31 cycles, or 27 if the DRAM has the row open.
+The design uses 16,582 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
+their bus 2,634, and 92 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
+1.4 ns of slack. That is for `clk_mmcm` in `timing.rpt`: the figure for the whole design is
+LiteDRAM's, 1.2 ns at 75 MHz.
+
+`make board-speed` measures memory, here in cycles for a load that depends on the one
+before, and in MB/s for whole lines in order:
+
+| | L1 | up to 256 KiB | 4 MiB | read | write | copy |
+| --- | --- | --- | --- | --- | --- | --- |
+| one core | 3 | 13 | 27 | 146 | 121 | 60 |
+| one of two, the other idle | 3 | 14 | 28 | 146 | 101 | 57 |
+| one of two, the other copying | 3 | 29 to 42 | 48 | 104 | 73 | 43 |
+| one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 26,374 LUTs, 9,050 for each core and 3,263 for the
-caches and their bus, and meets 48 MHz with 2.0 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
+kept in `target/fpga-2`. It uses 27,621 LUTs, 9,050 for each core and 4,355 for the
+caches and their bus, and meets 48 MHz with 1.8 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
 hart other than 0, so `board.py` sends those back to the ROM before the test starts.
 
 ### Benchmarks
@@ -592,24 +616,23 @@ Linux is up, type `reboot` or press CPU_RESET first.
 Linux reads the card at only 0.2 MB/s, as the CPU moves every byte and checks its CRC. The
 prompt comes 3.0 s after OpenSBI starts with two cores, in simulation.
 
-This has only run in simulation. Not checked: the pins, the real cards' timing, the reset of
-the DDR2 by a program, and the design's timing in Vivado.
+Booting from a card has only run in simulation. Not checked: the pins and the real cards'
+timing. `reboot` works on the board.
 
-The prompt comes 2.5 s after OpenSBI starts. Cycles per instruction, in all modes and
-without those asleep, on the board at 48 MHz:
+The prompt comes 2.0 s after OpenSBI starts. Cycles per instruction, in all modes and
+without those asleep, on the board at 48 MHz, and what they were before the L2:
 
-| | |
-| --- | --- |
-| boot, to the first command | 1.755 |
-| `md5sum` of 16 MiB | 1.20 |
-| `gunzip` of 3 MiB | 1.32 |
-| `sort` of BusyBox's binary | 1.52 |
-| 300 times fork, exec and exit | 2.37 |
-| `gzip` of 3 MiB | 2.86 |
+| | now | before |
+| --- | --- | --- |
+| boot, to the first command | 1.40 | 1.75 |
+| `md5sum` | 1.14 | 1.21 |
+| `gunzip` | 1.27 | 1.40 |
+| `sort` of BusyBox's binary | 1.39 | 1.52 |
+| 300 times fork, exec and exit | 1.87 | 2.67 |
+| `gzip` | 1.89 | 3.09 |
 
-With two cores the prompt comes after 2.9 s. Two `md5sum`s at once finish 1.94 times as
-fast as one after the other. One `gzip | gunzip | cmp` is only 1.12 times as fast as with
-one core, as `gzip` has most of the work.
+With two cores the prompt comes after 2.3 s. Two `gzip`s at once take 16.3 s, and one
+14.1 s; before the L2 it was 28.4 s and 23.0 s.
 
 ### The RV64IMAC profile
 

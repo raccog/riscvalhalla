@@ -41,9 +41,9 @@ static void report(const char *what, uint64_t bytes, uint64_t ticks) {
 
 // ------------------------------------------------------- address lines
 
-// Reads enough to put every modified line out of the cache.
+// Reads enough to put every modified line out of both levels of cache.
 static void clean(void) {
-  for (uint64_t p = END - 65536; p < END; p += 64) REG64(p);
+  for (uint64_t p = END - (1 << 20); p < END; p += 64) REG64(p);
 }
 
 // Words whose addresses differ in one bit. Blocks that are STRIDE apart may differ in
@@ -165,7 +165,7 @@ static void test_end(void) {
 // ------------------------------------------------------------- latency
 
 // Loads that each wait for the one before, from lines that are in no cache: in rows
-// that are not open, and then along one.
+// that are not open, and then line after line, which the L2 cache reads ahead.
 static uint64_t chase(uint64_t step) {
   enum { COUNT = 1000 };
   uint64_t p = START;
@@ -189,7 +189,7 @@ int main(void) {
   print_dec(chase(65536 + 64));
   print(" cycles, or ");
   print_dec(chase(64));
-  print(" in an open row\n");
+  print(" from the next line\n");
   print(failures ? "memory: FAILED, " : "memory: all checks passed");
   if (failures) print_dec(failures);
   print("\n");
