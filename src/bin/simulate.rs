@@ -14,7 +14,7 @@ const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 const USAGE: &str = "\
-Usage: simulate [--isa rva23|rv64gc] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
+Usage: simulate [--isa rva23|rtl] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
 
 Options:
   --isa <name>            Trap on what this ISA lacks (default: rva23)

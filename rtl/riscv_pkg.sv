@@ -39,6 +39,7 @@ package riscv_pkg;
   // the ALU and a register write is UNIT_ALU.
   typedef enum logic [4:0] {
     UNIT_ALU,
+    UNIT_BITS,
     UNIT_BRANCH,
     UNIT_JAL,
     UNIT_JALR,
@@ -71,8 +72,30 @@ package riscv_pkg;
     ALU_SRL,
     ALU_SRA,
     ALU_OR,
-    ALU_AND
+    ALU_AND,
+    ALU_ROL,
+    ALU_ROR
   } alu_op_t;
+
+  typedef enum logic [4:0] {
+    BITS_CLZ,
+    BITS_CTZ,
+    BITS_CPOP,
+    BITS_MIN,
+    BITS_MINU,
+    BITS_MAX,
+    BITS_MAXU,
+    BITS_ORC_B,
+    BITS_REV8,
+    BITS_SEXT_B,
+    BITS_SEXT_H,
+    BITS_SET,
+    BITS_CLR,
+    BITS_INV,
+    BITS_EXT,
+    BITS_ZERO_EQZ,  // czero.eqz: zero if the condition is
+    BITS_ZERO_NEZ
+  } bits_op_t;
 
   typedef enum logic [1:0] {
     A_RS1,
@@ -108,7 +131,11 @@ package riscv_pkg;
   typedef struct packed {
     unit_t       unit;
     alu_op_t     alu_op;
+    bits_op_t    bits_op;
     logic        word;     // 32-bit operation with a sign-extended result
+    logic        a_word;   // as the ALU's inputs of the same names
+    logic [1:0]  a_shift;
+    logic        b_invert;
     alu_a_t      a_sel;
     logic        b_imm;
     logic        rs1_re;   // reads the register, and so may have to wait for it

@@ -901,9 +901,91 @@ impl Generator<'_> {
         }
     }
 
+    /// Bit manipulation, Zicond and Zimop, now and then with a field wrong.
+    fn bits_insn(&mut self) -> u32 {
+        const OP_32: u32 = 0x3b;
+        const OP_IMM_32: u32 = 0x1b;
+        let (rd, rs1, rs2) = (self.rd(), self.reg(), self.reg());
+        let shamt = self.rng.below(64) as u32;
+        let insn = match self.rng.below(10) {
+            0..=1 => {
+                let funct3 = self.rng.pick(&[2, 4, 6]);
+                r_type(0x10, rs2, rs1, funct3, rd, self.rng.pick(&[OP, OP_32]))
+            }
+            2..=4 => {
+                let (funct7, funct3) = self.rng.pick(&[
+                    (0x20, 4),
+                    (0x20, 6),
+                    (0x20, 7),
+                    (0x05, 4),
+                    (0x05, 5),
+                    (0x05, 6),
+                    (0x05, 7),
+                    (0x07, 5),
+                    (0x07, 7),
+                    (0x14, 1),
+                    (0x24, 1),
+                    (0x24, 5),
+                    (0x34, 1),
+                ]);
+                r_type(funct7, rs2, rs1, funct3, rd, OP)
+            }
+            5 => {
+                let opcode = self.rng.pick(&[OP, OP_32]);
+                r_type(0x30, rs2, rs1, self.rng.pick(&[1, 5]), rd, opcode)
+            }
+            6 => match self.rng.below(4) {
+                0 => r_type(4, rs2, rs1, 0, rd, OP_32),
+                1 => r_type(4, 0, rs1, 4, rd, OP_32),
+                2 => r_type(4 | shamt >> 5, shamt & 31, rs1, 1, rd, OP_IMM_32),
+                // rori, and roriw half the time that this is not reserved
+                _ => {
+                    let opcode = self.rng.pick(&[OP_IMM, OP_IMM_32]);
+                    r_type(0x30 | shamt >> 5, shamt & 31, rs1, 5, rd, opcode)
+                }
+            },
+            7 => {
+                let (funct6, funct3) = self.rng.pick(&[(0x0a, 1), (0x12, 1), (0x12, 5), (0x1a, 1)]);
+                r_type(
+                    funct6 << 1 | shamt >> 5,
+                    shamt & 31,
+                    rs1,
+                    funct3,
+                    rd,
+                    OP_IMM,
+                )
+            }
+            8 => match self.rng.below(8) {
+                0 => i_type(0x287, rs1, 5, rd, OP_IMM),
+                1 => i_type(0x6b8, rs1, 5, rd, OP_IMM),
+                2 => i_type(self.rng.pick(&[0x604, 0x605]), rs1, 1, rd, OP_IMM),
+                _ => {
+                    let opcode = self.rng.pick(&[OP_IMM, OP_IMM_32]);
+                    i_type(self.rng.pick(&[0x600, 0x601, 0x602]), rs1, 1, rd, opcode)
+                }
+            },
+            // mop.r.n and mop.rr.n
+            _ => {
+                let n = self.rng.next() as u32 & 0x4c30_0000;
+                let kind = self.rng.pick(&[0x81c0_4073, 0x8200_4073 | rs2 << 20]);
+                n | kind | rs1 << 15 | rd << 7
+            }
+        };
+        if self.rng.chance(98) {
+            return insn;
+        }
+        insn ^ 1
+            << self
+                .rng
+                .pick(&[3, 12, 13, 14, 20, 22, 24, 25, 26, 27, 28, 29, 30, 31])
+    }
+
     fn insn(&mut self) -> u32 {
         if self.rng.chance(self.fp_share) {
             return self.fp_insn();
+        }
+        if self.rng.chance(15) {
+            return self.bits_insn();
         }
         let (rd, rs1, rs2) = (self.rd(), self.reg(), self.reg());
         let funct3 = self.rng.below(8) as u32;
@@ -981,6 +1063,8 @@ impl Generator<'_> {
                 SRET,
                 SFENCE_VMA | rs2 << 20 | rs1 << 15,
                 0x1050_0073, // wfi
+                0x00d0_0073, // wrs.nto
+                0x01d0_0073, // wrs.sto
             ]),
             _ => (self.rng.next() as u32 & !(31 << 7)) | rd << 7 | 3,
         }
@@ -1015,13 +1099,15 @@ impl Generator<'_> {
         let reserved = |r: u32| matches!(r, DATA_PTR | T0 | T1);
         match (quadrant, funct3) {
             (3, _) => None,
-            // A reserved row.
-            (0, 4) if self.rng.chance(95) => None,
+            // Half of this row, Zcb's, is reserved.
+            (0, 4) if raw >> 12 & 1 != 0 && self.rng.chance(90) => None,
             // Loads and stores: make x8, the data pointer, their base.
             (0, 1..) => (raw >> 2 & 7 != 0 || funct3 >= 4).then_some(raw & !(7 << 7)),
             (0, _) => (raw >> 2 & 7 != 0).then_some(raw),
             (1, 4) => (raw >> 7 & 7 != 0).then_some(raw),
             // Jumps and branches go forward by 8 or 16 bytes.
+            // c.lui, where Zcmop is a small part of the reserved encodings.
+            (1, 3) if self.rng.chance(20) => Some(0x6081 | raw & 0x700),
             (1, 5) => Some(0xa001 | self.rng.pick(&[0x20, 0x08, 0x10])),
             (1, 6 | 7) => Some(raw & 0xe381 | self.rng.pick(&[0x08, 0x10, 0x800])),
             // sp points at the data area too, but random code may have moved it.

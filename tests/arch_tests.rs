@@ -101,13 +101,13 @@ fn every_built_elf_has_a_test() {
 
 include!(concat!(env!("OUT_DIR"), "/arch_tests_gen.rs"));
 
-/// The tests built with ISA=rv64gc, on a hart that has only that.
+/// The tests built with ISA=rtl, on a hart that has only that.
 #[allow(dead_code)] // The tests are optional.
-mod rv64gc {
+mod rtl {
     use super::*;
 
     fn run_arch_test(rel_path: &str) {
-        run(ARCH_RTL_TESTS_DIR, rel_path, Some(IsaSubset::RV64GC));
+        run(ARCH_RTL_TESTS_DIR, rel_path, Some(IsaSubset::RTL));
     }
 
     #[test]

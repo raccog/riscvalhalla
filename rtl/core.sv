@@ -115,7 +115,11 @@ module core
   typedef struct packed {
     common_t     c;
     alu_op_t     alu_op;
+    bits_op_t    bits_op;
     logic        word;
+    logic        a_word;
+    logic [1:0]  a_shift;
+    logic        b_invert;
     alu_a_t      a_sel;
     logic        b_imm;
     logic [63:0] imm;
@@ -383,7 +387,11 @@ module core
         tval: f_fault_addr
     };
     d.alu_op     = ctrl.alu_op;
+    d.bits_op    = ctrl.bits_op;
     d.word       = ctrl.word;
+    d.a_word     = ctrl.a_word;
+    d.a_shift    = ctrl.a_shift;
+    d.b_invert   = ctrl.b_invert;
     d.a_sel      = ctrl.a_sel;
     d.b_imm      = ctrl.b_imm;
     d.imm        = ctrl.imm;
@@ -426,9 +434,22 @@ module core
   alu alu (
       .op(x_q.alu_op),
       .word(x_q.word),
+      .a_word(x_q.a_word),
+      .a_shift(x_q.a_shift),
+      .b_invert(x_q.b_invert),
       .a(alu_a),
       .b(alu_b),
       .result(alu_result)
+  );
+
+  logic [63:0] bits_result;
+
+  bitmanip bitmanip (
+      .op(x_q.bits_op),
+      .word(x_q.word),
+      .a(x_q.rs1_data),
+      .b(alu_b),
+      .result(bits_result)
   );
 
   // Every instruction is checked against its prediction, since the predictor may
@@ -562,9 +583,14 @@ module core
     x.c.next_pc = x_next_pc;
     x.irq       = irq_valid;
     x.irq_lines = irq_q;
-    // Decode does not take the results of the FPU from here, but from the next stage.
-    x.final_    = x_final || x_fp_final;
-    x.result    = x_is_fp ? fpu_x_result : x_result;
+    // Decode does not take the results of the FPU and `bitmanip` from here, but from the
+    // next stage.
+    x.final_    = x_final || x_fp_final || x_q.c.unit == UNIT_BITS;
+    unique case (x_q.c.unit)
+      UNIT_FP:   x.result = fpu_x_result;
+      UNIT_BITS: x.result = bits_result;
+      default:   x.result = x_result;
+    endcase
     x.rs2_data  = x_q.c.insn[6:0] == OP_STORE_FP ? x_q.frs2_data : x_q.rs2_data;
     if (irq_valid) begin
       x.c.trap    = 1'b1;

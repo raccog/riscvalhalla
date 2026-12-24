@@ -22,8 +22,9 @@ const ISA: &str = "rv64imafdcbvh\
     _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl\
     _sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
 
-/// `IsaSubset::RV64GC`.
-const RV64GC: &str = "rv64gc_zicsr_zifencei_zicntr\
+/// `IsaSubset::RTL`.
+const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr\
+    _zicond_zcb_zimop_zcmop_zawrs\
     _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
     _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
@@ -107,7 +108,7 @@ impl SpikeReference {
     pub fn new(hart: &Hart) -> Result<Self, String> {
         match hart.csrs.isa {
             None => Self::with_isa(hart, ISA, "MSU", PMP_COUNT),
-            Some(IsaSubset::RV64GC) => Self::with_isa(hart, RV64GC, "MSU", 0),
+            Some(IsaSubset::RTL) => Self::with_isa(hart, RTL, "MSU", 0),
             Some(other) => Err(format!("no Spike ISA string for {other:?}")),
         }
     }

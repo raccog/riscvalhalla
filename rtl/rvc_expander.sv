@@ -1,6 +1,5 @@
-// Rewrites a 16-bit instruction (Zca and Zcd) as the 32-bit one it stands for, so that
-// nothing after fetch has to know about C. Reserved encodings, and those of the
-// extensions the core lacks, become the all-zero word, which is illegal.
+// Rewrites a 16-bit instruction (Zca, Zcd, Zcb and Zcmop) as the 32-bit one it stands for, so that
+// nothing after fetch has to know about C. Reserved encodings become the all-zero word, which is illegal.
 module rvc_expander
   import riscv_pkg::*;
 (
@@ -43,6 +42,11 @@ module rvc_expander
     return {i[11:5], src, rs1, funct3, i[4:0], opcode};
   endfunction
 
+  // Zcb's, for a byte. A halfword uses only the upper bit.
+  logic [11:0] uimm_byte, uimm_half;
+  assign uimm_byte = {10'b0, c[5], c[6]};
+  assign uimm_half = {10'b0, c[5], 1'b0};
+
   function automatic logic [31:0] r_type(logic alternate, logic [4:0] src, logic [4:0] rs1,
                                          logic [2:0] funct3, logic [6:0] opcode);
     return {1'b0, alternate, 5'b0, src, rs1, funct3, rs1, opcode};
@@ -56,6 +60,14 @@ module rvc_expander
       {2'b00, 3'b001}: insn = i_type(uimm_double, rs1_short, 3'b011, rd_short, OP_LOAD_FP);
       {2'b00, 3'b010}: insn = i_type(uimm_word, rs1_short, 3'b010, rd_short, OP_LOAD);
       {2'b00, 3'b011}: insn = i_type(uimm_double, rs1_short, 3'b011, rd_short, OP_LOAD);
+      {2'b00, 3'b100}:
+      unique case (c[12:10])
+        3'b000: insn = i_type(uimm_byte, rs1_short, 3'b100, rd_short, OP_LOAD);
+        3'b001: insn = i_type(uimm_half, rs1_short, {!c[6], 2'b01}, rd_short, OP_LOAD);
+        3'b010: insn = s_type(uimm_byte, rs2_short, rs1_short, 3'b000, OP_STORE);
+        3'b011: if (!c[6]) insn = s_type(uimm_half, rs2_short, rs1_short, 3'b001, OP_STORE);
+        default: ;
+      endcase
       {2'b00, 3'b101}: insn = s_type(uimm_double, rs2_short, rs1_short, 3'b011, OP_STORE_FP);
       {2'b00, 3'b110}: insn = s_type(uimm_word, rs2_short, rs1_short, 3'b010, OP_STORE);
       {2'b00, 3'b111}: insn = s_type(uimm_double, rs2_short, rs1_short, 3'b011, OP_STORE);
@@ -68,7 +80,7 @@ module rvc_expander
       if (imm != '0) begin
         if (rd == SP) insn = i_type(imm_16sp, SP, 3'b000, SP, OP_IMM);
         else insn = {{8{imm[11]}}, imm, rd, OP_LUI};
-      end
+      end else if (!rd[4] && rd[0]) insn = i_type('0, X0, 3'b000, X0, OP_IMM);  // c.mop.n
       {2'b01, 3'b100}:
       unique case (c[11:10])
         2'b00: insn = i_type({6'b000000, c[12], c[6:2]}, rs1_short, 3'b101, rs1_short, OP_IMM);
@@ -82,6 +94,17 @@ module rvc_expander
           3'b011:  insn = r_type(1'b0, rs2_short, rs1_short, 3'b111, OP_REG);     // and
           3'b100:  insn = r_type(1'b1, rs2_short, rs1_short, 3'b000, OP_REG_32);  // subw
           3'b101:  insn = r_type(1'b0, rs2_short, rs1_short, 3'b000, OP_REG_32);  // addw
+          3'b110:  insn = {7'b0000001, rs2_short, rs1_short, 3'b000, rs1_short, OP_REG};  // mul
+          3'b111:
+          unique case (c[4:2])
+            3'b000: insn = i_type(12'h0ff, rs1_short, 3'b111, rs1_short, OP_IMM);     // zext.b
+            3'b001: insn = i_type(12'h604, rs1_short, 3'b001, rs1_short, OP_IMM);     // sext.b
+            3'b010: insn = i_type(12'h080, rs1_short, 3'b100, rs1_short, OP_REG_32);  // zext.h
+            3'b011: insn = i_type(12'h605, rs1_short, 3'b001, rs1_short, OP_IMM);     // sext.h
+            3'b100: insn = i_type(12'h080, rs1_short, 3'b000, rs1_short, OP_REG_32);  // zext.w
+            3'b101: insn = i_type('1, rs1_short, 3'b100, rs1_short, OP_IMM);          // not
+            default: ;
+          endcase
           default: ;
         endcase
       endcase

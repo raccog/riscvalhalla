@@ -442,8 +442,8 @@ mod tests {
 
     #[test]
     fn narrowed_hart_is_described_without_what_it_lacks() {
-        let isa = IsaSubset::from_name("rv64gc").unwrap();
-        assert_eq!(isa, Some(IsaSubset::RV64GC));
+        let isa = IsaSubset::from_name("rtl").unwrap();
+        assert_eq!(isa, Some(IsaSubset::RTL));
         let dtb = build_linux_dtb(&LinuxDtbConfig {
             dram_base: DRAM_BASE,
             dram_size: 256 * 1024 * 1024,

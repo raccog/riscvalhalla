@@ -145,8 +145,28 @@ const IGNORED_ARCH_RTL_TESTS: &[&str] = &[
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
 const RTL_RISCV_TEST_SUITES: &[&str] = &[
-    "rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uf-p", "rv64ud-p", "rv64uc-p", "rv64mi-p", "rv64si-p",
-    "rv64ui-v", "rv64um-v", "rv64ua-v", "rv64uf-v", "rv64ud-v", "rv64uc-v",
+    "rv64ui-p",
+    "rv64um-p",
+    "rv64ua-p",
+    "rv64uf-p",
+    "rv64ud-p",
+    "rv64uc-p",
+    "rv64mi-p",
+    "rv64si-p",
+    "rv64ui-v",
+    "rv64um-v",
+    "rv64ua-v",
+    "rv64uf-v",
+    "rv64ud-v",
+    "rv64uc-v",
+    "rv64uzba-p",
+    "rv64uzbb-p",
+    "rv64uzbs-p",
+    "rv64uzicond-p",
+    "rv64uzba-v",
+    "rv64uzbb-v",
+    "rv64uzbs-v",
+    "rv64uzicond-v",
 ];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.
@@ -264,7 +284,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
         println!("cargo::rerun-if-changed={}", arch_dir.display());
     } else if env::var_os("CARGO_FEATURE_RTL").is_some() {
         println!(
-            "cargo::warning=the RTL core will run no arch tests: none in {} (run `make riscv-arch-test ISA=rv64gc` first)",
+            "cargo::warning=the RTL core will run no arch tests: none in {} (run `make riscv-arch-test ISA=rtl` first)",
             arch_dir.display()
         );
     }

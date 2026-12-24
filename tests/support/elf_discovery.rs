@@ -9,7 +9,7 @@ use std::path::Path;
 
 pub const RISCV_TESTS_DIR: &str = "riscv-tests/isa";
 pub const ARCH_TESTS_DIR: &str = "riscv-arch-test/work/riscvalhalla-rv64gc/elfs";
-/// From `make riscv-arch-test ISA=rv64gc`.
+/// From `make riscv-arch-test ISA=rtl`.
 pub const ARCH_RTL_TESTS_DIR: &str = "riscv-arch-test/work/riscvalhalla-rtl/elfs";
 
 /// Names of the entries in `dir` that are directories or, if `dirs` is false,

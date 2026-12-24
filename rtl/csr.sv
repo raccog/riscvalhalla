@@ -59,7 +59,7 @@ module csr
     output logic [15:0] satp_asid,
     output logic [43:0] satp_ppn
 );
-  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
+  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
   localparam logic [63:0] S_IRQS = (1 << IRQ_SSI) | (1 << IRQ_STI) | (1 << IRQ_SEI);
   localparam logic [63:0] M_IRQS = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
   // Every cause up to 15 but the reserved ones and ecall from M-mode.

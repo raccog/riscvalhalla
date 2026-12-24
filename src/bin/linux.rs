@@ -31,7 +31,7 @@ Options:
   --disk <path>             Optional VirtIO-blk disk image
   --cmdline <text>          Kernel bootargs (default: \"console=ttyS0 earlycon=sbi\")
   --dram-mb <N>             DRAM size in MiB (default: 256)
-  --isa <name>              rva23 or rv64gc, which traps on the rest (default: rva23)
+  --isa <name>              rva23 or rtl, which traps on the rest (default: rva23)
   --max-steps <N>           Stop after N instructions (default: unlimited)
   --input <text>            Scripted console input (supports \\n, \\r, \\t escapes; repeatable)
   --until <text>            Exit 0 once UART output contains <text>
@@ -39,7 +39,7 @@ Options:
   --no-reboot               Exit 0 instead of rebooting on SBI/syscon reboot
   --trace                   Print instruction trace to stderr
   --lockstep <reference>    Check each step against spike or self (slow)
-  --rtl                     Run on the SystemVerilog core instead, which is rv64gc
+  --rtl                     Run on the SystemVerilog core instead, as --isa rtl is
                             (needs --features rtl; `self` is then the simulator)
   --harts <N>               With --rtl, how many cores (default: 1); the kernel has to
                             be one built with SMP=1 to use the others
@@ -209,7 +209,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--rtl" => {
                 rtl = true;
-                isa = Some(IsaSubset::RV64GC);
+                isa = Some(IsaSubset::RTL);
             }
             "--harts" => {
                 let raw = iter

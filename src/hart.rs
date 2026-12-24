@@ -2672,7 +2672,8 @@ impl Hart {
                         // is valid or an enabled interrupt is already pending (WFI rules).
                         let woke =
                             (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-                        if self.reserve_valid && !woke {
+                        // A narrowed hart never waits, so it has nothing to trap.
+                        if self.reserve_valid && !woke && self.csrs.isa.is_none() {
                             // mstatus.TW=1 in any mode below M traps WRS.NTO with IllegalInstr;
                             // otherwise hstatus.VTW=1 in VS/VU-mode traps with VirtualInstr.
                             if self.csrs.privilege < Privilege::Machine
