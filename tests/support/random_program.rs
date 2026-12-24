@@ -358,7 +358,7 @@ fn trap_handler() -> Asm {
     a.push(csr(CSRRW, 0x341, 3, 0));
     a.jump(0, "out");
     a.label("s_interrupt");
-    a.li(3, 0x222);
+    a.li(3, 0x2222);
     a.push(csr(CSRRC, 0x344, 3, 0));
     a.ld(3, ENABLES, T0);
     a.push(s_type(0x80, 0, 3, 2));
@@ -407,7 +407,7 @@ fn trap_handler() -> Asm {
 
     // Quiet every source, and set the timer a little ahead.
     a.label("interrupt");
-    a.li(1, 0x222);
+    a.li(1, 0x2222);
     a.push(csr(CSRRC, 0x344, 1, 0));
     a.ld(1, ENABLES, T0);
     a.push(s_type(0, 0, 1, 2));
@@ -494,7 +494,7 @@ fn trap_handler() -> Asm {
     a.branch(BLT, 3, 0, "flip");
 
     // Raise some interrupts.
-    a.li(1, 0x222);
+    a.li(1, 0x2222);
     a.op(AND, 1, 1, RANDOM);
     a.push(csr(CSRRS, 0x344, 1, 0));
     a.ld(4, ENABLES, T0);
@@ -507,6 +507,14 @@ fn trap_handler() -> Asm {
     a.ld(4, MSIP_TO_SET, T0);
     a.field(1, RANDOM, 40, 1);
     a.push(s_type(0, 1, 4, 2));
+    // Counters of cycles and of instructions that soon overflow.
+    for (event, counter) in [(1, 0), (2, 1)] {
+        a.op_imm(ADD, 1, 0, event);
+        a.push(csr(CSRRW, 0x323 + counter, 1, 0));
+        a.field(1, RANDOM, 42 + 4 * event, 7);
+        a.push(r_type(0x20, 1, 0, 0, 1, OP));
+        a.push(csr(CSRRW, 0xb03 + counter, 1, 0));
+    }
     a.ret(LINK);
 
     // The spaces have ASIDs of their own, so this needs no fence.
@@ -783,14 +791,15 @@ fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
 const WRITABLE_CSRS: &[u16] = &[
     0x300, 0x300, 0x304, 0x304, 0x306, 0x30a, 0x320, 0x340, 0x341, 0x342, 0x343, 0x344, 0xb00,
     0xb02, 0x100, 0x100, 0x104, 0x104, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14d,
+    0x323, 0x324, 0xb03, 0xb04,
 ];
 
 const FP_CSRS: &[u16] = &[0x001, 0x002, 0x003];
 
 /// CSRs that are read-only or do not exist, so writing them only traps.
 const READ_ONLY_CSRS: &[u16] = &[
-    0x301, 0xb03, 0x323, 0xc00, 0xc01, 0xc02, 0xc03, 0xf11, 0xf12, 0xf13, 0xf14, 0xf15, 0x3a0,
-    0x7a0, 0x600, 0x10c, 0x15d, 0xda0,
+    0x301, 0xb05, 0x325, 0xc00, 0xc01, 0xc02, 0xc03, 0xc04, 0xc05, 0xda0, 0xf11, 0xf12, 0xf13,
+    0xf14, 0xf15, 0x3a0, 0x7a0, 0x600, 0x10c, 0x15d,
 ];
 
 /// CSRs whose value the handler has to be able to rely on. The trap vectors are

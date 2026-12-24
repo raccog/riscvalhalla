@@ -23,9 +23,9 @@ const ISA: &str = "rv64imafdcbvh\
     _sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
 
 /// `IsaSubset::RTL`.
-const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr\
+const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr_zihpm\
     _zicond_zcb_zimop_zcmop_zawrs_zfa_zfhmin\
-    _zicbom_zicboz_svinval_svnapot_svpbmt_sstc_ssnpm\
+    _zicbom_zicboz_svinval_svnapot_svpbmt_sstc_ssnpm_sscofpmf\
     _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
     _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
@@ -49,6 +49,7 @@ unsafe extern "C" {
         privileges: *const c_char,
         pmp_regions: c_uint,
         cache_block: c_uint,
+        counters: u32,
     ) -> *mut Handle;
     fn spike_free(spike: *mut Handle);
     fn spike_add_ram(spike: *mut Handle, base: u64, len: u64);
@@ -130,6 +131,7 @@ impl SpikeReference {
                 privileges.as_ptr(),
                 pmp_regions as c_uint,
                 CACHE_BLOCK_SIZE as c_uint,
+                if hart.csrs.isa.is_some() { 0x1f } else { u32::MAX },
             )
         };
         if spike.is_null() {
@@ -337,6 +339,8 @@ impl Reference for SpikeReference {
             MTVEC | STVEC | VSTVEC => 1,
             // The hart has no event but cycles and retired instructions, and
             // holds zero for the rest. Spike's counters never overflow.
+            // Of a core's events only two exist.
+            MHPMEVENT3..=MHPMEVENT31 if self.narrowed && addr >= MHPMEVENT3 + 2 => u64::MAX,
             MHPMEVENT3..=MHPMEVENT31 => MHPMEVENT_OF | MHPMEVENT_SELECTOR,
             SCOUNTOVF => u64::MAX,
             // Spike keeps the bits for custom state and for scontext.

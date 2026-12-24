@@ -531,7 +531,7 @@ impl RtlCore {
                 cause: out.retire_trap_cause as u64,
                 tval: out.retire_trap_tval,
             }),
-            irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP) | line(3, MIP_SEIP),
+            irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP) | line(3, MIP_SEIP) | line(5, MIP_LCOFIP),
             time: out.retire_mtime,
             stimecmp_line: Some(out.retire_irq_lines >> 4 & 1 != 0),
             io,

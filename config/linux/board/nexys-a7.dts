@@ -7,6 +7,14 @@
 
 /dts-v1/;
 
+/* What narrowed_isa in src/fdt.rs has for the core. */
+#define ISA_STRING "rv64imafdcb_zicntr_zicsr_zifencei_zic64b_zicbom_zicbop_zicboz_zicond_zihintntl_zihintpause_zihpm_zimop_zcmop_zfa_zfhmin_zba_zbb_zbs_zawrs_sscofpmf_sstc_svinval_svnapot_svpbmt"
+#define ISA_EXTENSIONS \
+	"i", "m", "a", "f", "d", "c", "b", "zicntr", "zicsr", "zifencei", "zic64b", \
+	"zicbom", "zicbop", "zicboz", "zicond", "zihintntl", "zihintpause", "zihpm", \
+	"zimop", "zcmop", "zfa", "zfhmin", "zba", "zbb", "zbs", "zawrs", "sscofpmf", \
+	"sstc", "svinval", "svnapot", "svpbmt"
+
 / {
 	#address-cells = <2>;
 	#size-cells = <2>;
@@ -38,8 +46,11 @@
 			compatible = "riscv";
 			clock-frequency = <48000000>;
 			riscv,isa-base = "rv64i";
-			riscv,isa = "rv64imafdc_zicntr_zicsr_zifencei";
-			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei";
+			riscv,isa = ISA_STRING;
+			riscv,isa-extensions = ISA_EXTENSIONS;
+			riscv,cbom-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			riscv,cboz-block-size = <64>;
 			mmu-type = "riscv,sv39";
 			i-cache-size = <0x4000>;
 			i-cache-sets = <64>;
@@ -62,8 +73,11 @@
 			compatible = "riscv";
 			clock-frequency = <48000000>;
 			riscv,isa-base = "rv64i";
-			riscv,isa = "rv64imafdc_zicntr_zicsr_zifencei";
-			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei";
+			riscv,isa = ISA_STRING;
+			riscv,isa-extensions = ISA_EXTENSIONS;
+			riscv,cbom-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			riscv,cboz-block-size = <64>;
 			mmu-type = "riscv,sv39";
 			i-cache-size = <0x4000>;
 			i-cache-sets = <64>;

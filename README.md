@@ -59,7 +59,8 @@ has to be installed under `~/riscv/spike` (override with `SPIKE`):
 
 ## The SystemVerilog core
 
-`rtl/` is an RV64GC core with M, S and U modes and Sv39. It runs in
+`rtl/` is a core with M, S and U modes and Sv39: RV64GC and the smaller extensions of
+RVA23, but not yet V and H. It runs in
 [Verilator](https://www.veripool.org/verilator/), with the simulator repeating
 every instruction and stopping at the first difference:
 
@@ -71,9 +72,9 @@ every instruction and stopping at the first difference:
 The simulator can be cut down to what the core has, with images and tests to
 match. Without `ISA`, everything is built for the full RVA23 simulator:
 
-    make linux ISA=rv64gc                  # OpenSBI, Linux and BusyBox
-    make riscv-arch-test ISA=rv64gc        # then `cargo test` and `make rtl-tests` run these too
-    cargo run --bin simulate -- --isa rv64gc riscv-tests/isa/rv64ui-p-add
+    make linux ISA=rtl                     # OpenSBI, Linux and BusyBox
+    make riscv-arch-test ISA=rtl           # then `cargo test` and `make rtl-tests` run these too
+    cargo run --bin simulate -- --isa rtl riscv-tests/isa/rv64ui-p-add
 
 ## Measuring simulator speed
 

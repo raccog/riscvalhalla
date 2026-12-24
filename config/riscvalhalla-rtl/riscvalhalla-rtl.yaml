@@ -4,22 +4,41 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rtl
-description: RV64GC + Zicntr/Zicsr/Zifencei with S/U modes, Sv39 and Svade - the riscvalhalla RTL core, and the simulator with --isa rv64gc
+description: RVA23 without H, V and Ssstateen, and with two hpmcounters - the riscvalhalla RTL core, and the simulator with --isa rtl
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
   - { name: F, version: "= 2.2.0" }
   - { name: D, version: "= 2.2.0" }
+  - { name: Zfa, version: "= 1.0.0" }
+  - { name: Zfhmin, version: "= 1.0.0" }
+  - { name: B, version: "= 1.0.0" }
   - { name: C, version: "= 2.0" }
   - { name: Zca, version: "= 1.0.0" }
+  - { name: Zcb, version: "= 1.0.0" }
   - { name: Zcd, version: "= 1.0.0" }
+  - { name: Zcmop, version: "= 1.0.0" }
+  - { name: Zba, version: "= 1.0.0" }
+  - { name: Zbb, version: "= 1.0.0" }
+  - { name: Zbs, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
+  - { name: Zawrs, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
+  - { name: Zic64b, version: "= 1.0.0" }
+  - { name: Zicbom, version: "= 1.0.0" }
+  - { name: Zicbop, version: "= 1.0.0" }
+  - { name: Zicboz, version: "= 1.0.0" }
   - { name: Zicntr, version: "= 2.0" }
+  - { name: Zicond, version: "= 1.0" }
   - { name: Zicsr, version: "= 2.0" }
   - { name: Zifencei, version: "= 2.0.0" }
+  - { name: Zihintntl, version: "= 1.0.0" }
+  - { name: Zihintpause, version: "= 2.0.0" }
+  - { name: Zihpm, version: "= 2.0.0" }
+  - { name: Zimop, version: "= 1.0.0" }
+  - { name: Zkt, version: "= 1.0.0" }
   - { name: Ziccif, version: "= 1.0.0" }
   - { name: Ziccamoa, version: "= 1.0.0" }
   - { name: Zicclsm, version: "= 1.0.0" }
@@ -32,10 +51,18 @@ implemented_extensions:
   - { name: Sv39, version: "= 1.0" }
   - { name: Svade, version: "= 1.0" }
   - { name: Svbare, version: "= 1.0" }
+  - { name: Svinval, version: "= 1.0.0" }
+  - { name: Svnapot, version: "= 1.0.0" }
+  - { name: Svpbmt, version: "= 1.0.0" }
   - { name: Ssccptr, version: "= 1.0" }
+  - { name: Sscofpmf, version: "= 1.0.0" }
+  - { name: Sscounterenw, version: "= 1.0.0" }
+  - { name: Ssnpm, version: "= 1.0.0" }
+  - { name: Sstc, version: "= 1.0.0" }
   - { name: Sstvala, version: "= 1.0" }
   - { name: Sstvecd, version: "= 1.0" }
   - { name: Ssu64xl, version: "= 1.0" }
+  - { name: Supm, version: "= 1.0.0" }
 
 params:
   # M params
@@ -47,13 +74,22 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
   MISALIGNED_AMO: false
+  # Zawrs params
+  ZAWRS_NTO_IS_NOP: true
+  # UDB takes a single width. senvcfg.PMM supports 0, 7 and 16.
+  PMLEN: 16
   # F params
   MUTABLE_MISA_F: false
   HW_MSTATUS_FS_DIRTY_UPDATE: precise
   # D params
   MUTABLE_MISA_D: false
+  # B params
+  MUTABLE_MISA_B: false
   # C params
   MUTABLE_MISA_C: false
+  # CBO params
+  CACHE_BLOCK_SIZE: 64
+  FORCE_UPGRADE_CBO_INVAL_TO_FLUSH: false
   # Zicntr params
   TIME_CSR_IMPLEMENTED: true
   # Sm params
@@ -89,8 +125,8 @@ params:
       true,
       true,
       true,
-      false,
-      false,
+      true,
+      true,
       false,
       false,
       false,
@@ -166,8 +202,8 @@ params:
       true,
       false,
       true,
-      false,
-      false,
+      true,
+      true,
       false,
       false,
       false,
@@ -202,8 +238,8 @@ params:
       false,
       false,
       false,
-      false,
-      false,
+      true,
+      true,
       false,
       false,
       false,
@@ -232,13 +268,14 @@ params:
       false,
       false,
     ]
+  HPM_EVENTS: [0, 1, 2]
   MCOUNTENABLE_EN:
     [
       true,
       true,
       true,
-      false,
-      false,
+      true,
+      true,
       false,
       false,
       false,

@@ -186,6 +186,119 @@ fn fence_stops_a_speculative_walk() {
     assert_eq!((x[8], x[10]), (0, 1));
 }
 
+/// Lockstep takes the counters' values from the core, so this is what checks them.
+#[test]
+fn hpmcounters_count_and_overflow() {
+    const CODE: [u32; 73] = [
+        0x0010_0293, // addi t0,zero,1
+        0x3232_9073, // csrrw zero,mhpmevent3,t0
+        0x0020_0293, // addi t0,zero,2
+        0x3242_9073, // csrrw zero,mhpmevent4,t0
+        0x01d0_0293, // addi t0,zero,29
+        0x3202_9073, // csrrw zero,mcountinhibit,t0
+        0xb000_1073, // csrrw zero,mcycle,zero
+        0xb020_1073, // csrrw zero,minstret,zero
+        0xb030_1073, // csrrw zero,mhpmcounter3,zero
+        0xb040_1073, // csrrw zero,mhpmcounter4,zero
+        0x3200_1073, // csrrw zero,mcountinhibit,zero
+        0x0050_0313, // addi t1,zero,5
+        0x0000_0a97, // auipc s5,0x0
+        0x000a_b383, // ld t2,0(s5)
+        0x0263_c3b3, // div t2,t2,t1
+        0xfff3_0313, // addi t1,t1,-1
+        0xfe03_1ae3, // bne t1,zero,80000034
+        0x3202_9073, // csrrw zero,mcountinhibit,t0
+        0xb000_2573, // csrrs a0,mcycle,zero
+        0xb030_25f3, // csrrs a1,mhpmcounter3,zero
+        0xb020_2673, // csrrs a2,minstret,zero
+        0xb040_26f3, // csrrs a3,mhpmcounter4,zero
+        0x40b5_0533, // sub a0,a0,a1
+        0x40d6_0633, // sub a2,a2,a3
+        0x0030_0293, // addi t0,zero,3
+        0x03d2_9293, // slli t0,t0,0x3d
+        0x0022_8293, // addi t0,t0,2
+        0x3242_9073, // csrrw zero,mhpmevent4,t0
+        0xffd0_0293, // addi t0,zero,-3
+        0xb042_9073, // csrrw zero,mhpmcounter4,t0
+        0x0000_0317, // auipc t1,0x0
+        0x0703_0313, // addi t1,t1,112
+        0x3053_1073, // csrrw zero,mtvec,t1
+        0x0000_0317, // auipc t1,0x0
+        0x0243_0313, // addi t1,t1,36
+        0x3413_1073, // csrrw zero,mepc,t1
+        0x0000_22b7, // lui t0,0x2
+        0x3042_9073, // csrrw zero,mie,t0
+        0x0100_0293, // addi t0,zero,16
+        0x3062_9073, // csrrw zero,mcounteren,t0
+        0x3200_1073, // csrrw zero,mcountinhibit,zero
+        0x3020_0073, // mret
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x0000_0013, // addi zero,zero,0
+        0x3420_2773, // csrrs a4,mcause,zero
+        0x3410_27f3, // csrrs a5,mepc,zero
+        0x0000_0317, // auipc t1,0x0
+        0xfb83_0313, // addi t1,t1,-72
+        0x4067_87b3, // sub a5,a5,t1
+        0x0027_d793, // srli a5,a5,0x2
+        0xb040_2873, // csrrs a6,mhpmcounter4,zero
+        0x4107_87b3, // sub a5,a5,a6
+        0xda00_28f3, // csrrs a7,scountovf,zero
+        0x3240_2973, // csrrs s2,mhpmevent4,zero
+        0x3440_29f3, // csrrs s3,mip,zero
+        0x0000_22b7, // lui t0,0x2
+        0x3442_b073, // csrrc zero,mip,t0
+        0x3440_2a73, // csrrs s4,mip,zero
+        0x0000_006f, // jal zero,80000120
+    ];
+    // More than it takes to get to the loop at the end.
+    let x = run_program(&CODE, &[], 200);
+    assert_eq!(
+        (x[10], x[12]),
+        (0, 0),
+        "cycle and instret against hpmcounter 3 and 4"
+    );
+    assert_eq!(x[14], 1 << 63 | 13);
+    assert_eq!(x[15], 3, "instructions before the overflow");
+    assert_eq!(x[17], 1 << 4);
+    assert_eq!(x[18], 0b111 << 61 | 2);
+    assert_eq!((x[19], x[20]), (1 << 13, 0));
+}
+
+/// The time that `support/zkt.S` takes must not depend on its operands.
+#[test]
+fn zkt_instructions_take_the_same_time_for_any_operands() {
+    let mut system = Hart::new();
+    system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
+    let program = include_bytes!("support/zkt.bin");
+    system.bus.load_bytes_into_dram(DRAM_BASE, program).unwrap();
+    system.pc = DRAM_BASE;
+    let mut core = RtlCore::new(system, &options(false, None)).unwrap();
+    let mut x = [0; 32];
+    for _ in 0..3000 {
+        let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+        for (rd, value) in commit.expect("asleep").x_writes {
+            x[rd as usize] = value;
+        }
+    }
+    let [rounds_left, cycles, difference] = [x[19], x[21], x[18]];
+    assert_eq!((rounds_left, difference), (0, 0));
+    assert!(cycles > 60, "{cycles} cycles");
+}
+
 /// The second page of the store does not exist, so nothing may reach the first.
 #[test]
 fn store_that_faults_on_its_second_page_writes_nothing() {

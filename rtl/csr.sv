@@ -7,11 +7,11 @@ module csr
     input logic clk,
     input logic rst,
 
-    // Interrupt lines (Sstc's sti, sei, mei, mti, msi): as they are now, to decide whether to
+    // Interrupt lines (lcofi, Sstc's sti, sei, mei, mti, msi): as they are now, to decide whether to
     // interrupt the next instruction, and as they were when that was decided for
     // the instruction that is reading a CSR or waiting.
-    input logic [4:0]  irq_lines,
-    input logic [4:0]  irq_lines_seen,
+    input logic [5:0]  irq_lines,
+    input logic [5:0]  irq_lines_seen,
     input logic [63:0] mtime,
 
     // One Zicsr access. `illegal` is valid whenever `valid` is; the write
@@ -59,18 +59,20 @@ module csr
     output logic [2:0] cbo_on,     // see decoder.sv
     output logic [1:0] pmm,        // how the addresses of loads and stores are masked
     output logic [63:0] stimecmp,
+    output logic       lcofip,     // a counter has overflowed, or software says so
     output logic       satp_sv39,
     output logic [15:0] satp_asid,
     output logic [43:0] satp_ppn
 );
   localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
-  localparam logic [63:0] S_IRQS = (1 << IRQ_SSI) | (1 << IRQ_STI) | (1 << IRQ_SEI);
+  localparam logic [63:0] S_IRQS = (1 << IRQ_SSI) | (1 << IRQ_STI) | (1 << IRQ_SEI) | (1 << IRQ_LCOFI);
   localparam logic [63:0] M_IRQS = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
   // Every cause up to 15 but the reserved ones and ecall from M-mode.
   localparam logic [63:0] MEDELEG_MASK = 64'hb3ff;
-  // cycle, time and instret; the other hpmcounters do not exist.
-  localparam logic [63:0] COUNTER_MASK = 64'h7;
-  localparam logic [63:0] INHIBIT_MASK = 64'h5;
+  // cycle, time, instret and two hpmcounters; the others are always 0.
+  localparam logic [63:0] COUNTER_MASK = 64'h1f;
+  localparam logic [63:0] INHIBIT_MASK = 64'h1d;
+  localparam logic [1:0]  EVENT_CYCLES = 2'd1, EVENT_INSTRET = 2'd2;
 
   priv_t       priv_q;
   logic        mie_q, mpie_q, mprv_q, tw_q, tvm_q, tsr_q;
@@ -94,6 +96,58 @@ module csr
   logic [1:0]  fs_q;
   logic [4:0]  fflags_q;
   logic [2:0]  frm_q;
+
+  // hpmcounter3 and 4 with their events (Sscofpmf).
+  typedef struct packed {
+    logic       of;      // it has overflowed
+    logic       minh;    // not to count in this mode
+    logic       sinh;
+    logic       uinh;
+    logic [1:0] event_;  // or 0 to count nothing
+  } hpm_event_t;
+
+  logic             lcofip_q;
+  hpm_event_t [1:0] event_q;
+  logic [1:0][63:0] hpm_q;
+  logic [1:0]       tick_q, overflows;
+  assign lcofip = lcofip_q;
+
+  // An instruction counts in the cycle after it retires, since that it does so is known
+  // late. A CSR instruction that reads the counter comes later still.
+  for (genvar i = 0; i < 2; i++) begin : g_hpm
+    logic inhibited, counts;
+    assign inhibited = mcountinhibit_q[3+i] || (priv_q == PRIV_M && event_q[i].minh)
+        || (priv_q == PRIV_S && event_q[i].sinh) || (priv_q == PRIV_U && event_q[i].uinh);
+    // Not the instruction that writes the counter.
+    assign counts = event_q[i].event_ == EVENT_CYCLES
+        || (event_q[i].event_ == EVENT_INSTRET && retire
+            && !(we && addr == CSR_MHPMCOUNTER3 + 12'(i)));
+    assign overflows[i] = tick_q[i] && hpm_q[i] == '1 && !event_q[i].of;
+
+    always_ff @(posedge clk) begin
+      tick_q[i] <= !rst && counts && !inhibited;
+      if (rst) begin
+        hpm_q[i]   <= '0;
+        event_q[i] <= '0;
+      end else begin
+        if (tick_q[i]) hpm_q[i] <= hpm_q[i] + 64'd1;
+        if (overflows[i]) event_q[i].of <= 1'b1;
+        if (we && addr == CSR_MHPMCOUNTER3 + 12'(i)) hpm_q[i] <= wdata;
+        if (we && addr == CSR_MHPMEVENT3 + 12'(i))
+          event_q[i] <= '{
+              of: wdata[63],
+              minh: wdata[62],
+              sinh: wdata[61],
+              uinh: wdata[60],
+              event_: wdata[55:0] inside {56'd1, 56'd2} ? wdata[1:0] : 2'd0
+          };
+      end
+    end
+  end
+
+  function automatic logic [63:0] event_csr(hpm_event_t e);
+    return {e.of, e.minh, e.sinh, e.uinh, 58'b0, e.event_};
+  endfunction
 
   localparam logic [1:0] FS_OFF = 2'd0, FS_DIRTY = 2'd3;
 
@@ -173,11 +227,13 @@ module csr
     mip_stored[IRQ_SEI] = seip_q;
 
     mip = mip_stored;
+    mip[IRQ_LCOFI] = irq_lines_seen[5];
     if (stce_q) mip[IRQ_STI] = irq_lines_seen[4];
     if (irq_lines_seen[3]) mip[IRQ_SEI] = 1'b1;
     {mip[IRQ_MEI], mip[IRQ_MTI], mip[IRQ_MSI]} = irq_lines_seen[2:0];
 
     mip_live = mip_stored;
+    mip_live[IRQ_LCOFI] = irq_lines[5];
     if (stce_q) mip_live[IRQ_STI] = irq_lines[4];
     if (irq_lines[3]) mip_live[IRQ_SEI] = 1'b1;
     {mip_live[IRQ_MEI], mip_live[IRQ_MTI], mip_live[IRQ_MSI]} = irq_lines[2:0];
@@ -228,17 +284,22 @@ module csr
       CSR_MCAUSE:                rdata = mcause_q;
       CSR_MTVAL:                 rdata = mtval_q;
       CSR_MIP:                   rdata = mip;
-      // Machine counters 3 to 31 and their event selectors are mandatory but
-      // may be hardwired to zero.
-      [12'hb03 : 12'hb1f], [12'h323 : 12'h33f]: rdata = '0;
+      CSR_MHPMCOUNTER3, CSR_HPMCOUNTER3:                    rdata = hpm_q[0];
+      CSR_MHPMCOUNTER3 + 12'd1, CSR_HPMCOUNTER3 + 12'd1:    rdata = hpm_q[1];
+      CSR_MHPMEVENT3:                                       rdata = event_csr(event_q[0]);
+      CSR_MHPMEVENT3 + 12'd1:                               rdata = event_csr(event_q[1]);
+      CSR_SCOUNTOVF:
+      rdata = {59'b0, {event_q[1].of, event_q[0].of} & (mcounteren_q[4:3] | {2{priv_q == PRIV_M}}), 3'b0};
+      // The other counters and their events must be there but may be hardwired to zero.
+      [12'hb05 : 12'hb1f], [12'hc05 : 12'hc1f], [12'h325 : 12'h33f]: rdata = '0;
       default:                   exists = 1'b0;
     endcase
   end
 
   logic counter_denied;
-  assign counter_denied = addr inside {CSR_CYCLE, CSR_TIME, CSR_INSTRET}
-      && ((priv_q != PRIV_M && !mcounteren_q[addr[5:0]])
-          || (priv_q == PRIV_U && !scounteren_q[addr[5:0]]));
+  assign counter_denied = addr[11:5] == CSR_CYCLE[11:5]
+      && ((priv_q != PRIV_M && !mcounteren_q[{1'b0, addr[4:0]}])
+          || (priv_q == PRIV_U && !scounteren_q[{1'b0, addr[4:0]}]));
 
   assign illegal = valid && (!exists
       || priv_q < priv_t'(addr[9:8])
@@ -265,6 +326,21 @@ module csr
       default: wdata = operand;
     endcase
   end
+
+  // An overflow since the instruction read mip must not be lost, so this bit is changed
+  // where it is.
+  logic lcofip_next;
+  always_comb begin
+    lcofip_next = lcofip_q;
+    if (we && (addr == CSR_MIP || (addr == CSR_SIP && mideleg_q[IRQ_LCOFI])))
+      unique case (op)
+        2'b10:   lcofip_next = lcofip_q || operand[IRQ_LCOFI];
+        2'b11:   lcofip_next = lcofip_q && !operand[IRQ_LCOFI];
+        default: lcofip_next = operand[IRQ_LCOFI];
+      endcase
+  end
+
+  always_ff @(posedge clk) lcofip_q <= !rst && (lcofip_next || overflows != '0);
 
   // A reserved tvec mode leaves the old mode in place.
   function automatic logic [63:0] legal_tvec(logic [1:0] old_mode, logic [63:0] next);
@@ -463,6 +539,7 @@ module csr
     else if (taken[IRQ_MTI]) irq_cause = 6'(IRQ_MTI);
     else if (taken[IRQ_SEI]) irq_cause = 6'(IRQ_SEI);
     else if (taken[IRQ_SSI]) irq_cause = 6'(IRQ_SSI);
-    else irq_cause = 6'(IRQ_STI);
+    else if (taken[IRQ_STI]) irq_cause = 6'(IRQ_STI);
+    else irq_cause = 6'(IRQ_LCOFI);
   end
 endmodule

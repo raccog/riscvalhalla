@@ -15,7 +15,7 @@
     // (writable_hpm_counters[2 .. 0]) are ignored.
     "writable_hpm_counters": {
       "len": 32,
-      "value": "0x0000_0000"
+      "value": "0x0000_0018"
     },
     // The bits in this value control whether the corresponding bits
     // of the `scounteren` CSR that control access to HPM counters,
@@ -26,7 +26,7 @@
     // the top 29 bits of `writable_hpm_counters`.
     "scounteren_writable_bits": {
       "len": 32,
-      "value": "0x0000_0007"
+      "value": "0x0000_001F"
     },
     // The bits in this value control whether the corresponding bits
     // of the `mcounteren` CSR that control access to HPM counters,
@@ -36,7 +36,7 @@
     // bit is read-only zero.
     "mcounteren_writable_bits": {
       "len": 32,
-      "value": "0x0000_0007"
+      "value": "0x0000_001F"
     },
     // `mtvec.{direct,vectored}.supported` indicates whether the
     // corresponding mode is supported for `mtvec`.  At least one mode
@@ -365,7 +365,7 @@
           "misaligned_atomicity_granule_size_exp": 0,
           "vector_misaligned_atomicity_granule_size_exp": 0,
           "reservability": "RsrvEventual",
-          "supports_cbo_zero": false,
+          "supports_cbo_zero": true,
           "supports_pte_read": true,
           "supports_pte_write": true
         },
@@ -512,7 +512,7 @@
       }
     },
     "B": {
-      "supported": false
+      "supported": true
     },
     "S": {
       "supported": true
@@ -527,16 +527,16 @@
     // If you enable this you also need to ensure `platform.cache_block_size_exp`
     // is 6, otherwise you will get a config validation error.
     "Zic64b": {
-      "supported": false
+      "supported": true
     },
     "Zicbom": {
-      "supported": false
+      "supported": true
     },
     "Zicbop": {
-      "supported": false
+      "supported": true
     },
     "Zicboz": {
-      "supported": false
+      "supported": true
     },
     "Ziccamoa": {
       "supported": true
@@ -560,7 +560,7 @@
       "supported": false
     },
     "Zicond": {
-      "supported": false
+      "supported": true
     },
     "Zicntr": {
       "supported": true
@@ -572,16 +572,16 @@
       "supported": true
     },
     "Zihintntl": {
-      "supported": false
+      "supported": true
     },
     "Zihintpause": {
-      "supported": false
+      "supported": true
     },
     "Zihpm": {
-      "supported": false
+      "supported": true
     },
     "Zimop": {
-      "supported": false
+      "supported": true
     },
     "Zmmul": {
       "supported": true
@@ -607,20 +607,20 @@
       "supported": false
     },
     "Zawrs": {
-      "supported": false,
+      "supported": true,
       // Whether `WRS.NTO` and `WRS.STO` behave as NOPS.  If they do
       // not, see above note for `platform.max_time_to_wait`.  If
       // Zawrs is not supported, these `is_nop` fields need to be
       // present but their boolean values are ignored.
       "nto": {
-        "is_nop": false
+        "is_nop": true
       },
       "sto": {
-        "is_nop": false
+        "is_nop": true
       }
     },
     "Zfa": {
-      "supported": false
+      "supported": true
     },
     "Zfbfmin": {
       "supported": false
@@ -629,7 +629,7 @@
       "supported": false
     },
     "Zfhmin": {
-      "supported": false
+      "supported": true
     },
     "Zfinx": {
       "supported": false
@@ -647,19 +647,19 @@
       "supported": true
     },
     "Zcb": {
-      "supported": false
+      "supported": true
     },
     "Zcmop": {
-      "supported": false
+      "supported": true
     },
     "Zba": {
-      "supported": false
+      "supported": true
     },
     "Zbb": {
-      "supported": false
+      "supported": true
     },
     "Zbs": {
-      "supported": false
+      "supported": true
     },
     "Zbc": {
       "supported": false
@@ -698,7 +698,7 @@
       "supported": false
     },
     "Zkt": {
-      "supported": false
+      "supported": true
     },
     "Zhinx": {
       "supported": false
@@ -755,13 +755,13 @@
       "supported": true
     },
     "Sscofpmf": {
-      "supported": false
+      "supported": true
     },
     "Sscounterenw": {
-      "supported": false
+      "supported": true
     },
     "Sstc": {
-      "supported": false
+      "supported": true
     },
     "Sstvala": {
       "supported": true
@@ -773,16 +773,16 @@
       "supported": false
     },
     "Svinval": {
-      "supported": false
+      "supported": true
     },
     "Svrsw60t59b": {
       "supported": false
     },
     "Svnapot": {
-      "supported": false
+      "supported": true
     },
     "Ssnpm": {
-      "supported": false,
+      "supported": true,
       "supported_pmlen_7": true,
       "supported_pmlen_16": true
     },
@@ -834,7 +834,7 @@
       "mcid_length": 12
     },
     "Svpbmt": {
-      "supported": false
+      "supported": true
     },
     "Svvptc": {
       "supported": false

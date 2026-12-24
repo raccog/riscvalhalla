@@ -143,7 +143,8 @@ constexpr unsigned LOG_CSR = 4;  // the kind in the low bits of a log_reg_write 
 
 extern "C" {
 
-Spike *spike_new(const char *isa, const char *priv, unsigned pmp_regions, unsigned cache_block) {
+Spike *spike_new(const char *isa, const char *priv, unsigned pmp_regions, unsigned cache_block,
+                 uint32_t counters) {
     auto spike = std::make_unique<Spike>();
     spike->isa = isa;
     spike->cfg.isa = spike->isa.c_str();
@@ -166,6 +167,15 @@ Spike *spike_new(const char *isa, const char *priv, unsigned pmp_regions, unsign
     spike->proc->set_max_vaddr_bits(39);
     spike->proc->set_impl(IMPL_MMU_VMID, true);
     spike->proc->reset();
+    // Spike has all 32 counters or only the first 3.
+    state_t &state = spike->state();
+    auto limit = [&](unsigned addr, csr_t_p &csr, reg_t mask) {
+        csr = state.csrmap[addr] =
+            std::make_shared<masked_csr_t>(spike->proc.get(), addr, mask, 0);
+    };
+    limit(CSR_MCOUNTEREN, state.mcounteren, counters);
+    limit(CSR_SCOUNTEREN, state.scounteren, counters);
+    limit(CSR_MCOUNTINHIBIT, state.mcountinhibit, counters & ~2u);
     spike->proc->enable_log_commits();
     return spike.release();
 }

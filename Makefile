@@ -11,16 +11,16 @@ PROFILE_OUT  ?= target/profile
 SPIKE        ?= $(HOME)/riscv/spike
 LOCKSTEP_DIR := target/lockstep
 # What `make linux`, the image targets and `make riscv-arch-test` build for:
-# rva23, or rv64gc for what the RTL core has.
+# rva23, or rtl for what the RTL core has.
 ISA          ?= rva23
 ifeq ($(ISA),rva23)
 LINUX_OUT    := target/linux
 ARCH_CONFIG  := riscvalhalla-rv64gc
-else ifeq ($(ISA),rv64gc)
-LINUX_OUT    := target/linux/rv64gc
+else ifeq ($(ISA),rtl)
+LINUX_OUT    := target/linux/rtl
 ARCH_CONFIG  := riscvalhalla-rtl
 else
-$(error ISA=$(ISA) is neither rva23 nor rv64gc)
+$(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
 .PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test soc-sim soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
@@ -93,15 +93,15 @@ linux-kvm: linux-images
 	@cargo build --quiet --release --bin linux
 	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/kvm-initramfs.cpio.gz
 
-# The RV64GC images on the SystemVerilog core in rtl/. It takes minutes, so
+# The RTL core's images on the SystemVerilog core in rtl/. It takes minutes, so
 # script the console with LINUX_ARGS='--input "..."' if you will not wait. HARTS=2
 # boots a kernel built for several harts on that many cores.
 HARTS ?= 1
 LINUX_SMP = $(if $(filter-out 1,$(HARTS)),1)
 linux-rtl:
-	@$(MAKE) linux-images ISA=rv64gc SMP=$(LINUX_SMP)
+	@$(MAKE) linux-images ISA=rtl SMP=$(LINUX_SMP)
 	@cargo build --quiet --release --features rtl --bin linux
-	./$(LINUX_BIN) --rtl --harts $(HARTS) $(LINUX_ARGS) $(addprefix target/linux/rv64gc/,\
+	./$(LINUX_BIN) --rtl --harts $(HARTS) $(LINUX_ARGS) $(addprefix target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
@@ -306,6 +306,11 @@ tests/support/smp.bin: tests/soc/smp.c tests/soc/start.S tests/soc/link.ld tests
 	$(MAKE) $(SOC_DIR)/smp.elf
 	$(RISCV_PREFIX)objcopy -O binary $(SOC_DIR)/smp.elf $@
 
+tests/support/zkt.bin: tests/support/zkt.S
+	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zba_zbb_zbs_zicond_zcb -mabi=lp64 -nostdlib \
+		-Wl,-Ttext=0x80000000,-e,0x80000000 -o target/zkt.elf $<
+	$(RISCV_PREFIX)objcopy -O binary target/zkt.elf $@
+
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
 # HARTS=2 is for two cores, which are built, programmed and tested apart from one.
 FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
@@ -333,7 +338,7 @@ PROGRAM ?= $(SOC_DIR)/hello.elf
 fpga-run: $(PROGRAM)
 	tools/board.py --port $(PORT) run $(PROGRAM)
 
-# Boots the RV64GC images on the board, and stays on as its console. Reset the
+# Boots the RTL core's images on the board, and stays on as its console. Reset the
 # board first, with `make fpga-program` or CPU_RESET, if Linux is running on it.
 #
 #   make board-linux BOARD_ARGS='--times --input cpi'
@@ -345,7 +350,7 @@ fpga-run: $(PROGRAM)
 # which reads them.
 DTC          ?= dtc
 BOARD_SRC    := config/linux/board
-BOARD_IMAGES := target/linux/rv64gc
+BOARD_IMAGES := target/linux/rtl
 BOARD_DIR    := $(BOARD_IMAGES)/board
 BOARD_INITRD := 0x87a00000
 BOARD_DTB    := 0x87e00000
@@ -358,7 +363,7 @@ $(BOARD_DIR)/shim.bin: $(BOARD_SRC)/shim.S
 
 # The kernel unpacks archives that follow one another.
 $(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz
-	@ISA=rv64gc scripts/build-linux.sh board-cpi
+	@ISA=rtl scripts/build-linux.sh board-cpi
 	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz > $@
 
 $(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
@@ -372,7 +377,7 @@ BOARD_FILES = $(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x800
 	$(BOARD_DIR)/nexys-a7-$(HARTS).dtb@$(BOARD_DTB)
 
 board-images:
-	@$(MAKE) linux-images ISA=rv64gc SMP=$(LINUX_SMP)
+	@$(MAKE) linux-images ISA=rtl SMP=$(LINUX_SMP)
 	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7-$(HARTS).dtb
 
 board-linux: board-images
@@ -444,7 +449,7 @@ riscv-tests:
 # against: they probe for whatever it claims to implement, and the reference
 # signature they self-check against is compiled in. So they are built from
 # config/riscvalhalla-rv64gc, which describes this hart, and only for the
-# extensions it has. ISA=rv64gc uses config/riscvalhalla-rtl instead.
+# extensions it has. ISA=rtl uses config/riscvalhalla-rtl instead.
 #
 # Despite the name, EXTENSIONS selects by DIRECTORY under riscv-arch-test/tests
 # -- the generator globs "*/<name>/*" -- so these are test-group names, which is
@@ -454,8 +459,8 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG            := $(CURDIR)/config/$(ARCH_CONFIG)/test_config.yaml
-ifeq ($(ISA),rv64gc)
-ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl
+ifeq ($(ISA),rtl)
+ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Zba,Zbb,Zbs,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,ZawrsSm,ZawrsS,ZawrsU,ZfaF,ZfaD,Zfhmin,ZfhminD,Zihpm,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,SvZicbo,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSstc,Svinval,Svnapot,Svpbmt,Sscounterenw,Ssnpm,Supm,SscofpmfSm,SscofpmfS,SscofpmfU
 else
 ARCH_TEST_EXTENSIONS        := I,M,F,D,Vls8,Vls16,Vls32,Vls64,Vx8,Vx16,Vx32,Vx64,Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin,SmV,SmVF,UV,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svadu,SvaduPMP,Svinval,Svnapot,Svpbmt,SvPMP,SvPMPZicbo,SvZicbo,PMPSm,PMPS,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,Smstateen,Ssstateen,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
 endif
@@ -464,7 +469,7 @@ endif
 ARCH_VECTOR_TEST_EXTENSIONS := Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin
 
 riscv-arch-test:
-ifneq ($(ISA),rv64gc)
+ifneq ($(ISA),rtl)
 	make -C riscv-arch-test work/stamps/vector-testgen-unpriv.stamp \
 		EXTENSIONS=$(ARCH_VECTOR_TEST_EXTENSIONS)
 endif

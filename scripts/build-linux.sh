@@ -9,7 +9,7 @@ set -euo pipefail
 #   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|all]
 #
 # `board-cpi` is for the Makefile: the program config/linux/board/cpi.c, in an archive
-# to put after `initramfs.cpio.gz`. It needs ISA=rv64gc.
+# to put after `initramfs.cpio.gz`. It needs ISA=rtl.
 #
 # `kvm-initramfs` is not part of `all`: it appends the VMM in `config/linux/kvm/`
 # and a copy of the kernel and initramfs, for the guest, to `initramfs.cpio.gz`.
@@ -19,8 +19,8 @@ set -euo pipefail
 #   LINUX_BUILD_BACKEND  auto | native | docker (default: auto)
 #   DOCKER_IMAGE         Builder image tag (default: riscvalhalla-linux-builder:bookworm)
 #   JOBS                 Parallel make jobs (default: host CPU count)
-#   ISA                  rva23 (default), or rv64gc for images without later
-#                        extensions, which go in target/linux/rv64gc/
+#   ISA                  rva23 (default), or rtl for images without what the RTL core lacks,
+#                        which go in target/linux/rtl/
 #   SMP                  Set to 1 to build the kernel for several harts, as Image-smp
 #                        beside the usual Image. The other images serve both
 #   FORCE                Set to 1 to force rebuilding even if outputs exist
@@ -29,9 +29,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ISA="${ISA:-rva23}"
 case "${ISA}" in
     rva23)    OUT=target/linux ;;
-    rv64gc)   OUT=target/linux/rv64gc ;;
+    rtl)      OUT=target/linux/rtl ;;
     *)
-        echo "ERROR: invalid ISA=${ISA} (expected rva23|rv64gc)" >&2
+        echo "ERROR: invalid ISA=${ISA} (expected rva23|rtl)" >&2
         exit 1
         ;;
 esac
@@ -120,7 +120,7 @@ build_opensbi_cmd() {
 set -euo pipefail
 mkdir -p "${OUT}/build/opensbi"
 ARCH_FLAGS=()
-if [[ "${ISA}" == rv64gc ]]; then
+if [[ "${ISA}" == rtl ]]; then
     ARCH_FLAGS=(PLATFORM_RISCV_ISA=rv64gc PLATFORM_RISCV_ABI=lp64d)
 fi
 make -C opensbi \
@@ -159,8 +159,8 @@ set -euo pipefail
 KOUT="$(pwd)/${OUT}/build/kernel${KERNEL_SUFFIX}"
 mkdir -p "${KOUT}" "${OUT}"
 FRAGMENTS=("$(pwd)/config/linux/linux.config")
-if [[ "${ISA}" == rv64gc ]]; then
-    FRAGMENTS+=("$(pwd)/config/linux/rv64gc.config")
+if [[ "${ISA}" == rtl ]]; then
+    FRAGMENTS+=("$(pwd)/config/linux/rtl.config")
 fi
 if [[ -n "${KERNEL_SUFFIX}" ]]; then
     FRAGMENTS+=("$(pwd)/config/linux/smp.config")
@@ -186,7 +186,7 @@ build_kernel() {
     require_submodule linux
     local image="${OUT_DIR}/Image${KERNEL_SUFFIX}"
     if [[ -z "${FORCE:-}" && -f "${image}" && "${image}" -nt "${CFG_DIR}/linux.config" \
-        && ( "${ISA}" != rv64gc || "${image}" -nt "${CFG_DIR}/rv64gc.config" ) \
+        && ( "${ISA}" != rtl || "${image}" -nt "${CFG_DIR}/rtl.config" ) \
         && ( -z "${SMP}" || "${image}" -nt "${CFG_DIR}/smp.config" ) ]]; then
         echo "Up to date: ${image} (set FORCE=1 to rebuild)"
         return
@@ -307,8 +307,8 @@ EOF
 }
 
 build_kvm_initramfs() {
-    if [[ "${ISA}" == rv64gc ]]; then
-        echo "ERROR: KVM needs the H extension, which ISA=rv64gc leaves out" >&2
+    if [[ "${ISA}" == rtl ]]; then
+        echo "ERROR: KVM needs the H extension, which ISA=rtl leaves out" >&2
         exit 1
     fi
     build_kernel
@@ -345,8 +345,8 @@ EOF
 }
 
 build_board_cpi() {
-    if [[ "${ISA}" != rv64gc ]]; then
-        echo "ERROR: the board needs ISA=rv64gc" >&2
+    if [[ "${ISA}" != rtl ]]; then
+        echo "ERROR: the board needs ISA=rtl" >&2
         exit 1
     fi
     if use_docker_for_linux; then

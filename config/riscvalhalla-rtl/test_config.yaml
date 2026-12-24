@@ -1,6 +1,6 @@
-# riscv-arch-test configuration for `make riscv-arch-test ISA=rv64gc`: what the
-# RTL core has, which is also the simulator with --isa rv64gc. Keep
-# riscvalhalla-rtl.yaml and sail.json in step with IsaSubset::RV64GC and
+# riscv-arch-test configuration for `make riscv-arch-test ISA=rtl`: what the
+# RTL core has, which is also the simulator with --isa rtl. Keep
+# riscvalhalla-rtl.yaml and sail.json in step with IsaSubset::RTL and
 # Csrs::narrow. See riscvalhalla-rv64gc, which despite
 # its name describes the whole simulator, for how the tests work.
 name: riscvalhalla-rtl

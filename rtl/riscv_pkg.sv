@@ -277,6 +277,7 @@ package riscv_pkg;
   localparam int IRQ_STI = 5;
   localparam int IRQ_MTI = 7;
   localparam int IRQ_SEI = 9;
+  localparam int IRQ_LCOFI = 13;
   localparam int IRQ_MEI = 11;
 
   localparam logic [11:0] CSR_FFLAGS        = 12'h001;
@@ -296,6 +297,10 @@ package riscv_pkg;
   localparam logic [11:0] CSR_SCOUNTEREN    = 12'h106;
   localparam logic [11:0] CSR_SENVCFG       = 12'h10a;
   localparam logic [11:0] CSR_STIMECMP      = 12'h14d;
+  localparam logic [11:0] CSR_SCOUNTOVF     = 12'hda0;
+  localparam logic [11:0] CSR_MHPMEVENT3    = 12'h323;
+  localparam logic [11:0] CSR_MHPMCOUNTER3  = 12'hb03;
+  localparam logic [11:0] CSR_HPMCOUNTER3   = 12'hc03;
   localparam logic [11:0] CSR_SSCRATCH      = 12'h140;
   localparam logic [11:0] CSR_SEPC          = 12'h141;
   localparam logic [11:0] CSR_SCAUSE        = 12'h142;

@@ -72,6 +72,7 @@ pub const MSTATEEN2: u16 = 0x30e;
 pub const MSTATEEN3: u16 = 0x30f;
 pub const MCOUNTINHIBIT: u16 = 0x320;
 pub const MHPMEVENT3: u16 = 0x323;
+pub const MHPMEVENT4: u16 = 0x324;
 pub const MHPMEVENT31: u16 = 0x33f;
 pub const MSCRATCH: u16 = 0x340;
 pub const MEPC: u16 = 0x341;
@@ -83,6 +84,7 @@ pub const MTVAL2: u16 = 0x34b;
 pub const MCYCLE: u16 = 0xb00;
 pub const MINSTRET: u16 = 0xb02;
 pub const MHPMCOUNTER3: u16 = 0xb03;
+pub const MHPMCOUNTER4: u16 = 0xb04;
 pub const MHPMCOUNTER31: u16 = 0xb1f;
 
 // Hypervisor trap setup, handling, configuration & G-stage translation
@@ -826,12 +828,16 @@ impl Csrs {
 
     /// Leaves only the CSRs and fields of `isa`, and resets them all.
     pub fn narrow(&mut self, isa: IsaSubset) {
-        // cycle, time and instret; the other hpmcounters go away.
-        const COUNTERS: u64 = 0b111;
+        // cycle, time and instret, and with Sscofpmf two hpmcounters. The others are zero,
+        // and without it not even that.
+        let counters: u64 = if isa.b { 0b11111 } else { 0b111 };
         let mut mstatus = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV | MSTATUS_TW;
         let mut mstatus_fixed = MSTATUS_UXL_MASK;
         let mut interrupts = MIP_MSIP | MIP_MTIP | MIP_MEIP;
-        let s_interrupts = MIP_SSIP | MIP_STIP | MIP_SEIP;
+        let mut s_interrupts = MIP_SSIP | MIP_STIP | MIP_SEIP;
+        if isa.b {
+            s_interrupts |= MIP_LCOFIP;
+        }
         let mut sstatus = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
         if isa.f {
             mstatus |= MSTATUS_FS_MASK;
@@ -851,8 +857,18 @@ impl Csrs {
                 MIE => (interrupts, interrupts),
                 MIP if isa.s => (s_interrupts, interrupts),
                 MIP => (0, interrupts),
-                MCOUNTEREN => (COUNTERS, COUNTERS),
-                MCOUNTINHIBIT => (COUNTERS & !2, COUNTERS & !2),
+                MHPMCOUNTER3 | MHPMCOUNTER4 if isa.b => (u64::MAX, u64::MAX),
+                MHPMEVENT3 | MHPMEVENT4 if isa.b => {
+                    let mask = MHPMEVENT_OF
+                        | MHPMEVENT_MINH
+                        | MHPMEVENT_SINH
+                        | MHPMEVENT_UINH
+                        | MHPMEVENT_SELECTOR;
+                    (mask, u64::MAX)
+                }
+                HPMCOUNTER3..=HPMCOUNTER31 if isa.b => (entry.write_mask, entry.read_mask),
+                MCOUNTEREN => (counters, counters),
+                MCOUNTINHIBIT => (counters & !2, counters & !2),
                 MENVCFG if isa.b => {
                     let mask = ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
                     (mask, u64::MAX)
@@ -869,8 +885,9 @@ impl Csrs {
                 _ if !isa.s => return false,
                 SSTATUS => (sstatus, sstatus | mstatus_fixed & !MSTATUS_SXL_MASK),
                 SIE => (s_interrupts, s_interrupts),
-                SIP => (MIP_SSIP, s_interrupts),
-                SCOUNTEREN => (COUNTERS, COUNTERS),
+                SIP => (s_interrupts & SIP_WRITE_MASK, s_interrupts),
+                SCOUNTOVF if isa.b => (entry.write_mask, entry.read_mask),
+                SCOUNTEREN => (counters, counters),
                 SENVCFG if !isa.b => (MENVCFG_FIOM, u64::MAX),
                 STIMECMP if !isa.b => return false,
                 MIDELEG => (s_interrupts, s_interrupts),

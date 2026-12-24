@@ -232,8 +232,25 @@ fn narrowed_isa(isa: IsaSubset) -> (String, Vec<&'static str>) {
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name))
         .collect();
-    let string = format!("rv64{}_zicntr_zicsr_zifencei", names.concat());
-    names.extend(["zicntr", "zicsr", "zifencei"]);
+    if isa.b {
+        names.push("b");
+    }
+    let mut string = format!("rv64{}", names.concat());
+    let mut multi = vec!["zicntr", "zicsr", "zifencei"];
+    if isa.b {
+        // All but V, H and what needs them or PMP and hardware A/D updates.
+        multi.extend(ISA_EXTENSIONS.iter().filter(|name| {
+            name.len() > 1
+                && !name.starts_with("zv")
+                && !["zicntr", "zicsr", "zifencei"].contains(name)
+                && !["smstateen", "ssstateen", "svadu"].contains(name)
+        }));
+    }
+    for name in &multi {
+        string.push('_');
+        string.push_str(name);
+    }
+    names.extend(multi);
     (string, names)
 }
 
@@ -283,6 +300,8 @@ pub fn build_linux_dtb(cfg: &LinuxDtbConfig) -> Vec<u8> {
         } else {
             fdt.prop_str("riscv,isa", ISA_STRING);
             fdt.prop_str_list("riscv,isa-extensions", ISA_EXTENSIONS);
+        }
+        if cfg.isa.is_none_or(|isa| isa.b) {
             fdt.prop_u32("riscv,cbom-block-size", 64);
             fdt.prop_u32("riscv,cboz-block-size", 64);
             fdt.prop_u32("riscv,cbop-block-size", 64);
@@ -455,16 +474,11 @@ mod tests {
             has_virtio_blk: false,
         });
         let text = String::from_utf8_lossy(&dtb);
-        assert!(text.contains("rv64imafdc_"));
-        assert!(text.contains("\0zifencei\0"));
-        for absent in [
-            "\0zfa\0",
-            "\0zfhmin\0",
-            "\0v\0",
-            "\0h\0",
-            "\0sstc\0",
-            "cbom-block-size",
-        ] {
+        assert!(text.contains("rv64imafdcb_"));
+        for present in ["\0zifencei\0", "\0zfa\0", "\0sstc\0", "cbom-block-size"] {
+            assert!(text.contains(present), "no {present:?} in the device tree");
+        }
+        for absent in ["\0zvbb\0", "\0v\0", "\0h\0", "\0svadu\0", "stateen"] {
             assert!(!text.contains(absent), "{absent:?} in the device tree");
         }
     }

@@ -1,4 +1,4 @@
-// A pipelined RV64GC core with M, S and U modes and Sv39. Instructions issue
+// A pipelined core with M, S and U modes and Sv39: RVA23 without H and V. Instructions issue
 // and finish in order:
 //
 //   fetch    (frontend.sv) predict, translate the PC and ask for a doubleword,
@@ -89,8 +89,9 @@ module core
     output logic [63:0] retire_store_addr,
     output logic [3:0]  retire_store_len,
     output logic [63:0] retire_store_data,
-    // The interrupt lines (bit 0 up: msi, mti, mei, sei, and sti by stimecmp) and time it saw.
-    output logic [4:0]  retire_irq_lines,
+    // The interrupt lines (bit 0 up: msi, mti, mei, sei, sti by stimecmp, lcofi) and time
+    // it saw.
+    output logic [5:0]  retire_irq_lines,
     output logic [63:0] retire_mtime,
     output logic        sleeping           // waiting in WFI
 );
@@ -135,7 +136,7 @@ module core
   typedef struct packed {
     common_t     c;
     logic        irq;        // the trap is an interrupt
-    logic [4:0]  irq_lines;  // as they were when it was decided whether to interrupt
+    logic [5:0]  irq_lines;  // as they were when it was decided whether to interrupt
     logic        final_;     // `result` is what rd gets
     logic [63:0] result;     // or the address of a load or store
     logic [63:0] rs2_data;
@@ -172,12 +173,13 @@ module core
   assign flush = c_trap || c_refetch || trap_q;
 
   // The interrupt lines come in through a register.
-  logic [4:0]  irq_q;
+  logic [5:0]  irq_q;
+  logic        lcofip;
   logic [63:0] mtime_q, stimecmp;
 
   // A write to stimecmp shows a little later in `irq_q`, which is allowed.
   always_ff @(posedge clk) begin
-    irq_q   <= {mtime_q >= stimecmp, irq_sei, irq_mei, irq_mti, irq_msi};
+    irq_q   <= {lcofip, mtime_q >= stimecmp, irq_sei, irq_mei, irq_mti, irq_msi};
     mtime_q <= mtime;
   end
 
@@ -1011,6 +1013,7 @@ module core
       .cbo_on,
       .pmm,
       .stimecmp,
+      .lcofip,
       .satp_sv39,
       .satp_asid,
       .satp_ppn
