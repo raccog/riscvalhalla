@@ -102,13 +102,27 @@ module csr
   assign fp_on     = fs_q != FS_OFF;
   assign frm       = frm_q;
 
-  // These hold what the last instruction to finish left, a cycle before the registers
-  // do. A CSR instruction takes two cycles, and so can read the registers. Flags that were
-  // set already do not make the state dirty.
+  logic [1:0] fs;
+  logic [4:0] fflags, fflags_now;
+  logic [4:0] fp_flags_q;
+  logic       fp_written_q;
+
+  // What the FPU reports comes late, and takes effect from registers. A CSR instruction
+  // commits two cycles after a floating-point one at the earliest, so it sees that.
+  // Flags that were set already do not make the state dirty.
+  always_ff @(posedge clk) begin
+    fp_flags_q   <= rst ? '0 : fp_flags;
+    fp_written_q <= !rst && fp_written;
+  end
+  assign fflags = fflags_q | fp_flags_q;
+  assign fs     = fp_written_q || fflags != fflags_q ? FS_DIRTY : fs_q;
+
+  // Only the testbench reads these: the state with the instruction that retires.
+  /* verilator lint_off UNUSEDSIGNAL */
   logic [1:0] fs_now;
-  logic [4:0] fflags_now;
-  assign fflags_now = fflags_q | fp_flags;
-  assign fs_now     = fp_written || fflags_now != fflags_q ? FS_DIRTY : fs_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign fflags_now = fflags | fp_flags;
+  assign fs_now     = fp_written || fflags_now != fflags ? FS_DIRTY : fs;
 
   // ------------------------------------------------------------ read side
 
@@ -119,11 +133,11 @@ module csr
     sstatus[1] = sie_q;
     sstatus[5] = spie_q;
     sstatus[8] = spp_q;
-    sstatus[14:13] = fs_q;
+    sstatus[14:13] = fs;
     sstatus[18] = sum_q;
     sstatus[19] = mxr_q;
     sstatus[33:32] = 2'd2;  // UXL
-    sstatus[63] = fs_q == FS_DIRTY;  // SD
+    sstatus[63] = fs == FS_DIRTY;  // SD
 
     mstatus = sstatus;
     mstatus[3] = mie_q;
@@ -161,9 +175,9 @@ module csr
     exists = 1'b1;
     rdata  = '0;
     unique case (addr) inside
-      CSR_FFLAGS:                rdata = {59'b0, fflags_q};
+      CSR_FFLAGS:                rdata = {59'b0, fflags};
       CSR_FRM:                   rdata = {61'b0, frm_q};
-      CSR_FCSR:                  rdata = {56'b0, frm_q, fflags_q};
+      CSR_FCSR:                  rdata = {56'b0, frm_q, fflags};
       CSR_CYCLE, CSR_MCYCLE:     rdata = mcycle_q;
       CSR_TIME:                  rdata = mtime;
       CSR_INSTRET, CSR_MINSTRET: rdata = minstret_q;
@@ -292,8 +306,8 @@ module csr
       fflags_q        <= '0;
       frm_q           <= '0;
     end else begin
-      fs_q     <= fs_now;
-      fflags_q <= fflags_now;
+      fs_q     <= fs;
+      fflags_q <= fflags;
 
       if (!inhibit_cycle) mcycle_q <= mcycle_q + 64'd1;
       if (retire && !inhibit_instret) minstret_q <= minstret_q + 64'd1;

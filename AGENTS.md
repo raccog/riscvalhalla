@@ -306,9 +306,10 @@ Sv39 (Svade, 16-bit ASIDs). It has no PMP, Sstc or triggers. Misaligned loads an
 - `multiplier.sv`, `divider.sv` — both take the same time for any operands.
 - `fpu.sv` — F and D, spread over the stages from execute to write, one operation per
   cycle. Only `fpu_divider.sv`, for division and square root, holds execute up: 28
-  cycles for a double and 14 for a single. Results that are rounded are there in the
-  write stage, so an instruction that needs one waits in decode until then, and the
-  flags and `mstatus.FS` change in that stage too. `fregfile.sv` has the registers.
+  cycles for a double and 14 for a single. Rounded results are made in the
+  write stage and go into a register, from which the registers, `fflags` and
+  `mstatus.FS` are written, and an instruction that needs one waits in decode until
+  it is there. `fregfile.sv` has the registers.
 - `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
   every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
   compressed instructions first.

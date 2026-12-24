@@ -308,10 +308,12 @@ module core
   end
 
   // The same for the floating-point registers, but only from results that are in a
-  // register, so that the answer of the data cache has no more to drive. An operand can be
-  // had when its producer is in the write stage at the latest.
-  logic        w_fwe_q;
-  logic [63:0] w_fdata;
+  // register, so that the answer of the data cache and the FPU's rounding have no more to
+  // drive. For the latter the registers are written a cycle after the write stage, from
+  // `r_*`, when an operand can be had at the latest.
+  logic        w_fwe_q, w_fp_rounded_q, r_fwe_q;
+  logic [4:0]  r_rd_q;
+  logic [63:0] w_fdata, w_early_fdata, r_fdata_q;
   logic [63:0] file_frs1, file_frs2, file_frs3;
   logic [4:0]  frs[3];
   logic [63:0] ffile_data[3], foperand[3];
@@ -319,9 +321,9 @@ module core
 
   fregfile fregfile (
       .clk,
-      .we(w_fwe_q),
-      .rd(w_rd_q),
-      .rd_data(w_fdata),
+      .we(r_fwe_q),
+      .rd(r_rd_q),
+      .rd_data(r_fdata_q),
       .rs1(d_insn[19:15]),
       .rs2(d_insn[24:20]),
       .rs3(d_insn[31:27]),
@@ -344,7 +346,10 @@ module core
       end else if (c_valid_q && c_q.c.frd_we && c_q.c.insn[11:7] == frs[i]) begin
         foperand[i]      = c_q.result;
         foperand_wait[i] = !c_q.final_;
-      end else if (w_fwe_q && w_rd_q == frs[i]) foperand[i] = w_fdata;
+      end else if (w_fwe_q && w_rd_q == frs[i]) begin
+        foperand[i]      = w_early_fdata;
+        foperand_wait[i] = w_fp_rounded_q;
+      end else if (r_fwe_q && r_rd_q == frs[i]) foperand[i] = r_fdata_q;
     end
   end
 
@@ -844,7 +849,7 @@ module core
     endcase
   end
 
-  logic w_fp_q, w_fp_rounded_q, w_single_load_q;
+  logic w_fp_q, w_single_load_q;
 
   always_ff @(posedge clk) begin
     w_we_q   <= !rst && c_done && c_q.c.rd_we;
@@ -858,8 +863,15 @@ module core
 
   // A single is NaN-boxed.
   always_comb begin
-    w_fdata = w_fp_rounded_q ? fpu_w_result : w_data_q;
-    if (w_single_load_q) w_fdata[63:32] = '1;
+    w_early_fdata = w_data_q;
+    if (w_single_load_q) w_early_fdata[63:32] = '1;
+    w_fdata = w_fp_rounded_q ? fpu_w_result : w_early_fdata;
+  end
+
+  always_ff @(posedge clk) begin
+    r_fwe_q   <= !rst && w_fwe_q;
+    r_rd_q    <= w_rd_q;
+    r_fdata_q <= w_fdata;
   end
 
   // A trap is entered in the cycle after it is found. The rest of what it needs
