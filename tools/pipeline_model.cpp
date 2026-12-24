@@ -41,7 +41,18 @@ struct Config {
   bool stores_free = false;
   bool dual = false;
   bool dual_any = false;  // two memory accesses in a pair as well
+  // Or what the second of two pipes can do, of `Kind`. The first can do everything.
+  unsigned second_pipe = 0;
+  bool in_order = false;    // the second pipe has the younger of the pair
+  bool branch_alone = false;  // a branch or jump that is the older never has a pair
+  bool one_branch = false;    // not two in a pair
+  bool behind_all = false;    // the older may be a division, FP or atomic operation
+  bool one_doubleword = false;  // both have to end in the same doubleword
+  int front_extra = 0;      // more stages between fetch and decode
 };
+
+// What a second pipe may leave out.
+enum Kind : unsigned { SIMPLE = 1, SHIFT = 2, BIT = 4, CONTROL = 8, MEMORY = 16, PRODUCT = 32 };
 
 enum Unit : uint8_t { ALU, BITS, BRANCH, JAL, JALR, LOAD, STORE, MUL, DIV, FP, ATOMIC, CSR, REFETCH };
 
@@ -50,6 +61,17 @@ struct Op {
   uint8_t rd = 0, rs1 = 0, rs2 = 0, rs3 = 0;  // 1 to 31, or 32 up for f registers; 0 for none
   bool fp_late = false;                       // its result is rounded, and comes last
   uint8_t length = 4;
+  bool shift = false;
+  unsigned kind() const {
+    switch (unit) {
+      case ALU: return shift ? SHIFT : SIMPLE;
+      case BITS: return BIT;
+      case BRANCH: case JAL: case JALR: return CONTROL;
+      case LOAD: case STORE: return MEMORY;
+      case MUL: return PRODUCT;
+      default: return 0;  // never in a pair
+    }
+  }
 };
 
 int bits(uint32_t x, int hi, int lo) { return x >> lo & ((1u << (hi - lo + 1)) - 1); }
@@ -90,6 +112,8 @@ Op decode16(uint32_t c) {
       else op.rd = rd, op.rs2 = rs2, op.rs1 = bits(c, 12, 12) ? rd : 0;
     } else op.unit = STORE, op.rs1 = 2, op.rs2 = f3 == 5 ? 32 + rs2 : rs2;
   }
+  op.shift = op.unit == ALU && ((quadrant == 2 && f3 == 0)
+      || (quadrant == 1 && f3 == 4 && bits(c, 11, 10) <= 1));
   return op;
 }
 
@@ -139,6 +163,7 @@ Op decode32(uint32_t x) {
       break;
     case 0x0f: if (f3 == 1) op.unit = REFETCH; break;
   }
+  op.shift = op.unit == ALU && (opcode & 0x57) == 0x13 && (f3 == 1 || f3 == 5) && f7 != 7;
   return op;
 }
 
@@ -232,11 +257,11 @@ std::vector<Result> run(const Config &config, const Record *records, size_t coun
       slot = (slot + 1) & 3;
       asked = std::max(asked + 1, popped[slot] + 1);
       doubleword = last;
-      valid = asked + 2;
+      valid = asked + 2 + config.front_extra;
     }
     if (lost) {
       valid = std::max(valid, d + 1) + lost;
-      asked = std::max(asked, valid - 2);
+      asked = std::max(asked, valid - 2 - config.front_extra);
     }
     return valid;
   };
@@ -245,6 +270,8 @@ std::vector<Result> run(const Config &config, const Record *records, size_t coun
   while (i < count) {
     int64_t group_d = 0, execute = 0, memory = 0, commit = 0;
     Unit first = ALU;
+    unsigned first_kind = 0;
+    uint64_t first_doubleword = 0;
     uint8_t first_rd = 0;
     bool end = false, ends_part = false, redirect = false, refetch = false, trap = false, early = false;
     bool serial_group = false, store_group = false, late_branch = false;
@@ -252,15 +279,20 @@ std::vector<Result> run(const Config &config, const Record *records, size_t coun
 
     struct Written { uint8_t rd; Unit unit; bool late, fp_late; } written[2];
     int n_written = 0;
-    while (size < (config.dual ? 2 : 1) && i < count && !end) {
+    while (size < (config.dual || config.second_pipe ? 2 : 1) && i < count && !end) {
       const Record &r = records[i];
       Op op = (r.insn & 3) == 3 ? decode32(r.insn) : decode16(r.insn);
       if (size == 1) {
         bool is_memory = op.unit == LOAD || op.unit == STORE;
         bool had_memory = first == LOAD || first == STORE;
-        if (op.unit >= DIV || first >= DIV) break;
+        if (op.unit >= DIV || first >= (config.behind_all ? CSR : DIV)) break;
         if (is_memory && had_memory && !config.dual_any) break;
         if (op.unit == MUL && first == MUL) break;
+        if (config.second_pipe && !(op.kind() & config.second_pipe)
+            && (config.in_order || !(first_kind & config.second_pipe))) break;
+        if (config.one_branch && first_kind == CONTROL && op.kind() == CONTROL) break;
+        if (config.branch_alone && first_kind == CONTROL) break;
+        if (config.one_doubleword && (r.pc + op.length - 2) >> 3 != first_doubleword) break;
         if (first == JAL || first == JALR) break;
         if (first_rd && (op.rs1 == first_rd || op.rs2 == first_rd || op.rd == first_rd)) break;
         if (r.lost[kFetch] || r.lost[kMemory]) break;
@@ -313,7 +345,10 @@ std::vector<Result> run(const Config &config, const Record *records, size_t coun
       memory += r.lost[kMemory];
       if (!(op.unit == STORE && config.stores_free)) commit += r.lost[kCommit];
       if (op.rd) written[n_written++] = {op.rd, op.unit, late, op.fp_late};
-      if (size == 0) first = op.unit, first_rd = op.rd;
+      if (size == 0) {
+        first = op.unit, first_rd = op.rd, first_kind = op.kind();
+        first_doubleword = (r.pc + op.length - 2) >> 3;
+      }
       else part.pairs++;
       bool reads = (r.insn & 0xfffff07f) == 0xc0002073 || (r.insn & 0xfffff07f) == 0xb0002073;
       if (reads && r.priv != 1) ends_part = end = true;
@@ -376,6 +411,33 @@ std::vector<Config> configs() {
   add("two at once", [](Config &c) { c.dual = true; });
   add("  and load, mul sooner", [=](Config &c) { sooner(c), c.dual = true; });
   add("  and late ALU", [](Config &c) { c.dual = c.late_alu = true; });
+  // What the second pipe has to be able to do, with a stage more in front.
+  auto pipe = [&](const char *name, unsigned kinds, auto change) {
+    add(name, [=](Config &c) { c.second_pipe = kinds, c.front_extra = 1, change(c); });
+  };
+  constexpr unsigned ALL = SIMPLE | SHIFT | BIT | CONTROL;
+  auto same = [](Config &) {};
+  add("a stage more in front", [](Config &c) { c.front_extra = 1; });
+  add("two, a stage more", [](Config &c) { c.dual = true, c.front_extra = 1; });
+  pipe("2nd: ALU, bits, branches", ALL, same);
+  auto younger = [&](const char *name, unsigned kinds, auto change) {
+    pipe(name, kinds, [=](Config &c) { c.in_order = true, change(c); });
+  };
+  younger("2nd has the younger", ALL, same);
+  younger("  no stage more", ALL, [](Config &c) { c.front_extra = 0; });
+  younger("  nothing after a branch", ALL, [](Config &c) { c.branch_alone = true; });
+  younger("  in one doubleword", ALL, [](Config &c) { c.one_doubleword = true; });
+  younger("  no bits", ALL & ~BIT, same);
+  younger("  no bits, shifts", SIMPLE | CONTROL, same);
+  younger("  no branches", ALL & ~CONTROL, same);
+  younger("  no bits, one branch", ALL & ~BIT, [](Config &c) { c.one_branch = true; });
+  younger("  the design", ALL & ~BIT, [](Config &c) { c.one_branch = c.behind_all = true; });
+  younger("  the design, no stage more", ALL & ~BIT,
+          [](Config &c) { c.one_branch = c.behind_all = true, c.front_extra = 0; });
+  younger("  the design and late ALU", ALL & ~BIT,
+          [](Config &c) { c.one_branch = c.behind_all = c.late_alu = true; });
+  younger("  and memory", ALL | MEMORY, same);
+  younger("  and late ALU", ALL, [](Config &c) { c.late_alu = true; });
   return all;
 }
 }  // namespace
