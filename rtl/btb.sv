@@ -1,54 +1,78 @@
 // The branch predictor: a direct-mapped table with one branch or jump for each
-// doubleword of code, and a two-bit counter. It may be wrong in any way, even
-// about where there are branches, so execute checks every prediction. Hence
-// partial tags, and no reset, which lets an FPGA use LUT RAM.
-module btb #(
-    parameter int ENTRIES = 128,
+// doubleword of code, and a table of two-bit counters that say whether the branch there
+// is taken, looked up by its address and the way the last branches went. It may be wrong
+// in any way, even about where there are branches, so execute checks every prediction.
+// Hence partial tags, and no reset, which lets an FPGA use LUT RAM.
+module btb
+  import riscv_pkg::*;
+#(
+    parameter int ENTRIES  = 512,
     parameter int TAG_BITS = 10
 ) (
     input logic clk,
 
     /* verilator lint_off UNUSEDSIGNAL */  // the tag is partial
-    input  logic [63:3] lookup_addr,
-    output logic        hit,
-    output logic [1:0]  offset,   // the halfword the branch ends in
-    output logic [1:0]  count,    // 2 and 3 predict taken
-    output logic [63:0] target,
+    input  logic [63:3]           lookup_addr,
+    input  logic [HISTORY-1:0]    history,
+    output logic                  hit,
+    output flow_t                 flow,
+    output logic [1:0]            offset,   // the halfword the branch ends in
+    output logic [63:0]           target,
+    output logic [COUNT_BITS-1:0] index,    // of the counter
+    output logic [1:0]            count,    // 2 and 3 predict taken
 
     input logic        write,
-    input logic [63:1] write_addr,  // the last halfword of the branch
-    input logic [1:0]  write_count,
-    input logic [63:0] write_target
+    input logic        write_valid,  // or remove the entry
+    input logic [63:1] write_addr,   // the last halfword of the branch
+    input flow_t       write_flow,
+    input logic [63:0] write_target,
     /* verilator lint_on UNUSEDSIGNAL */
+
+    input logic                  count_write,
+    input logic [COUNT_BITS-1:0] count_index,
+    input logic [1:0]            count_new
 );
   localparam int INDEX_BITS = $clog2(ENTRIES);
   localparam int TAG_LOW = 3 + INDEX_BITS;
 
   // Sv39 addresses are 39 bits, sign-extended. Others are never predicted right.
   typedef struct packed {
+    logic                valid;
     logic [TAG_BITS-1:0] tag;
+    flow_t               flow;
     logic [1:0]          offset;
-    logic [1:0]          count;
     logic [38:1]         target;
   } entry_t;
 
-  entry_t entries[ENTRIES];
-  entry_t found;
+  (* ram_style = "distributed" *)logic [$bits(entry_t)-1:0] entries[ENTRIES];
+  (* ram_style = "distributed" *)logic [1:0] counts[2**COUNT_BITS];
+  entry_t found, written;
 
-  initial for (int i = 0; i < ENTRIES; i++) entries[i] = '0;
+  initial begin
+    for (int i = 0; i < ENTRIES; i++) entries[i] = '0;
+    for (int i = 0; i < 2 ** COUNT_BITS; i++) counts[i] = 2'd1;
+  end
 
   assign found  = entries[lookup_addr[3+:INDEX_BITS]];
-  assign hit    = found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
+  assign hit    = found.valid && found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
+  assign flow   = found.flow;
   assign offset = found.offset;
-  assign count  = found.count;
   assign target = {{25{found.target[38]}}, found.target, 1'b0};
 
-  always_ff @(posedge clk)
-    if (write)
-      entries[write_addr[3+:INDEX_BITS]] <= '{
-          tag: write_addr[TAG_LOW+:TAG_BITS],
-          offset: write_addr[2:1],
-          count: write_count,
-          target: write_target[38:1]
-      };
+  // The history goes to the upper bits, where addresses near each other are the same.
+  assign index = lookup_addr[3+:COUNT_BITS] ^ {history, {COUNT_BITS - HISTORY{1'b0}}};
+  assign count = counts[index];
+
+  assign written = '{
+      valid: write_valid,
+      tag: write_addr[TAG_LOW+:TAG_BITS],
+      flow: write_flow,
+      offset: write_addr[2:1],
+      target: write_target[38:1]
+  };
+
+  always_ff @(posedge clk) begin
+    if (write) entries[write_addr[3+:INDEX_BITS]] <= written;
+    if (count_write) counts[count_index] <= count_new;
+  end
 endmodule

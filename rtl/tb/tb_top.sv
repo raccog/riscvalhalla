@@ -12,6 +12,7 @@ module tb_top
 #(
     parameter int HARTS = 1,
     parameter int L2_SETS = 1024,
+    parameter int L2_TLB_ENTRIES = 512,
     localparam int WAYS = 4
 ) (
     input logic        clk,
@@ -201,7 +202,8 @@ module tb_top
     assign driven = hart_mode == DRIVEN;
 
     core #(
-        .HART_ID(64'(h))
+        .HART_ID(64'(h)),
+        .L2_TLB_ENTRIES(L2_TLB_ENTRIES)
     ) core (
         .clk,
         .rst(rst || driven),

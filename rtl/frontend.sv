@@ -42,11 +42,23 @@ module frontend
     output logic        fault_page,  // a page fault rather than an access fault
     output logic [63:0] fault_addr,
 
-    // What execute learned of a branch.
-    input logic        train,
-    input logic [63:1] train_addr,
-    input logic [1:0]  train_count,
-    input logic [63:0] train_target
+    // What execute learned of a branch or jump that was taken, and where it went, and of
+    // whether one was taken.
+    input logic                  train,
+    input logic                  train_keep,   // or there is none here: forget it
+    input logic [63:1]           train_addr,
+    input flow_t                 train_flow,
+    input logic [63:0]           train_target,
+    input logic                  train_count,
+    input logic [COUNT_BITS-1:0] train_index,
+    input logic [1:0]            train_new,
+
+    // With a `redirect` for a wrong prediction: what the predictor should have seen of
+    // the program by then, and, for a call, its return address.
+    input logic        repair,
+    input past_t       repair_past,
+    input logic        repair_call,
+    input logic [38:1] repair_return
 );
   localparam int DEPTH = 4;
   // Requests whose answers are still to come, wanted or not.
@@ -60,8 +72,10 @@ module frontend
     logic        branch;   // the predictor knows a branch here, ending at `offset`
     logic        taken;    // and what follows it in the queue is its target
     logic [1:0]  offset;
-    logic [1:0]  count;
     logic [63:0] target;
+    logic [COUNT_BITS-1:0] index;
+    logic [1:0]  count;
+    past_t       past;
     logic [63:0] data;
   } entry_t;
 
@@ -74,7 +88,7 @@ module frontend
 
   logic [63:1] fetch_pc_q;
   logic        stopped_q;  // after a fault there is nothing to fetch
-  logic        accept, response, push, push_fault;
+  logic        accept, response, push, push_fault, restart;
 
   assign tlb_req        = !stopped_q && used_q != 3'(DEPTH);
   assign tlb_va         = fetch_pc_q[63:3];
@@ -85,11 +99,43 @@ module frontend
   assign push           = accept || push_fault;
   assign response       = imem_resp_valid && unwanted_q == '0;
 
-  logic        btb_hit, btb_taken, btb_write;
-  logic [1:0]  btb_offset, btb_count;
-  logic [63:0] btb_target;
+  logic                  btb_hit, btb_here, btb_taken, btb_write;
+  flow_t                 btb_flow;
+  logic [1:0]            btb_offset, btb_count;
+  logic [COUNT_BITS-1:0] btb_index;
+  logic [63:0]           btb_target, target;
 
-  assign btb_taken = btb_hit && btb_count[1] && btb_offset >= fetch_pc_q[2:1];
+  assign btb_here  = btb_hit && btb_offset >= fetch_pc_q[2:1];
+  assign btb_taken = btb_here && (btb_flow != FLOW_BRANCH || btb_count[1]);
+
+  // Calls that are fetched leave their return addresses on a small stack, which wraps
+  // round, and returns take them off. Both may turn out not to be on the program's way.
+  // Then execute puts the top back where it was, though not what has been written over.
+  past_t       past_q, past_next;
+  logic [38:1] returns_q[RETURNS];
+  logic [38:1] return_top;
+  logic [38:1] after_call;
+
+  assign return_top = returns_q[past_q.return_top];
+  assign target     = btb_flow == FLOW_RETURN ? {{25{return_top[38]}}, return_top, 1'b0} : btb_target;
+  assign after_call = {fetch_pc_q[38:3] + 36'(btb_offset == 2'd3), btb_offset + 2'd1};
+
+  always_comb begin
+    past_next = past_q;
+    if (btb_here && btb_flow == FLOW_BRANCH)
+      past_next.history = {past_q.history[HISTORY-2:0], btb_taken};
+    if (btb_here && btb_flow == FLOW_CALL) past_next.return_top = past_q.return_top + 1'b1;
+    if (btb_here && btb_flow == FLOW_RETURN) past_next.return_top = past_q.return_top - 1'b1;
+  end
+
+  always_ff @(posedge clk) begin
+    if (rst) past_q <= '0;
+    else if (repair) past_q <= repair_past;
+    else if (accept && !restart) past_q <= past_next;
+    if (repair ? repair_call : accept && !restart && btb_here && btb_flow == FLOW_CALL)
+      returns_q[repair ? repair_past.return_top : past_next.return_top]
+          <= repair ? repair_return : after_call;
+  end
 
   // A misplaced prediction (below) is removed, or it would be made again.
   logic misplaced;
@@ -97,14 +143,21 @@ module frontend
   btb btb (
       .clk,
       .lookup_addr(fetch_pc_q[63:3]),
+      .history(past_q.history),
       .hit(btb_hit),
+      .flow(btb_flow),
       .offset(btb_offset),
-      .count(btb_count),
       .target(btb_target),
+      .index(btb_index),
+      .count(btb_count),
       .write(btb_write),
+      .write_valid(train && train_keep),
       .write_addr(train ? train_addr : pc[63:1]),
-      .write_count(train ? train_count : 2'd0),
-      .write_target(train_target)
+      .write_flow(train_flow),
+      .write_target(train_target),
+      .count_write(train_count),
+      .count_index(train_index),
+      .count_new(train_new)
   );
 
   // --------------------------------------------------------- instructions
@@ -142,11 +195,17 @@ module frontend
   assign next_pc = pc_q + (wide ? 64'd4 : 64'd2);
   assign insn    = {wide ? high : 16'b0, low};
 
+  /* verilator lint_off UNUSEDSIGNAL */
+  entry_t last;  // which has the end of it
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign last       = split ? second : head;
   assign prediction = '{
-      hit: split ? second.branch && second.offset == 2'd0 : head.branch && head.offset == last_half,
-      count: split ? second.count : head.count,
-      taken: split ? second.taken && second.offset == 2'd0 : head.taken && head.offset == last_half,
-      target: split ? second.target : head.target
+      hit: last.branch && last.offset == last_half,
+      taken: last.taken && last.offset == last_half,
+      target: last.target,
+      index: last.index,
+      count: last.count,
+      past: last.past
   };
 
   assign pop_head   = valid && ready && (split || last_half == 2'd3 || prediction.taken);
@@ -154,7 +213,6 @@ module frontend
 
   // -------------------------------------------------------------- control
 
-  logic        restart;
   logic [63:0] restart_pc;
   logic [2:0]  in_flight_next;
 
@@ -184,7 +242,7 @@ module frontend
       fill_q     <= '0;
       used_q     <= '0;
     end else begin
-      if (accept) fetch_pc_q <= btb_taken ? btb_target[63:1] : {fetch_pc_q[63:3] + 61'd1, 2'b00};
+      if (accept) fetch_pc_q <= btb_taken ? target[63:1] : {fetch_pc_q[63:3] + 61'd1, 2'b00};
       if (push_fault) stopped_q <= 1'b1;
       if (push) tail_q <= tail_q + 2'd1;
       if (response) fill_q <= fill_q + 2'd1;
@@ -201,8 +259,10 @@ module frontend
           branch: btb_hit,
           taken: btb_taken,
           offset: btb_offset,
+          target: target,
+          index: btb_index,
           count: btb_count,
-          target: btb_target,
+          past: past_q,
           data: '0
       };
     if (response) begin

@@ -1,11 +1,16 @@
 // The Sv39 page-table walker that fills both TLBs. A page whose A bit, or for a
 // store D bit, is clear faults (Svade); the walker never writes.
 //
+// It looks in the second-level TLB (l2tlb.sv) first. An entry there that forbids the access
+// may be out of date, as in tlb.sv, and gives way to a walk.
+//
 // Walks for fetches are speculative, which the ISA allows: they read only what
 // valid page tables point to.
 module ptw
   import riscv_pkg::*;
-(
+#(
+    parameter int L2_ENTRIES = 512
+) (
     input logic clk,
     input logic rst,
 
@@ -36,6 +41,10 @@ module ptw
     input logic fetch_cancel,
     // The page tables or address space have changed: forget what has been read.
     input logic abort,
+    // SFENCE.VMA, for the second-level TLB. `abort` comes with it.
+    input logic         fence,
+    input logic         fence_by_va,
+    input logic [38:12] fence_va,
 
     output logic        mem_valid,
     output logic [63:0] mem_addr,
@@ -44,8 +53,10 @@ module ptw
     input  logic [63:0] mem_rdata,
     input  logic        mem_err
 );
-  typedef enum logic [1:0] {
+  typedef enum logic [2:0] {
     IDLE,
+    LOOKUP,
+    FOUND,
     REQUEST,
     WAIT,
     CHECK
@@ -107,22 +118,48 @@ module ptw
   // `abort` comes from an instruction in commit, which is empty during a walk for
   // data. Keep it out of `data_fault`, which would lead it from the end of commit
   // back to the memory stage, late in the cycle.
-  logic fill, fault;
-  assign fill        = state_q == CHECK && !bad && is_leaf;
+  logic  fill, walked, fault, l2_found, l2_g, l2_usable;
+  leaf_t l2_leaf;
+  assign l2_usable   = l2_found && permits(l2_leaf.may, access_q, priv_q, sum, mxr);
+  assign walked      = state_q == CHECK && !bad && is_leaf;
+  assign fill        = walked || (state_q == FOUND && l2_usable);
   assign fault       = state_q == CHECK && bad;
   assign data_fill   = fill && !for_fetch_q;
   assign fetch_fill  = fill && for_fetch_q && !abort;
   assign data_fault  = fault && !for_fetch_q;
   assign fetch_fault = fault && for_fetch_q && !cancelled_q && !abort;
   assign fault_pte   = err_q;
-  assign fill_entry  = '{asid: asid, g: pte_q[5], vpn: vpn_q, leaf: pte};
+
+  tlb_entry_t walk_entry;
+  assign walk_entry = '{asid: asid, g: pte_q[5], vpn: vpn_q, leaf: pte};
+  assign fill_entry = state_q == FOUND
+      ? '{asid: asid, g: l2_g, vpn: vpn_q, leaf: l2_leaf} : walk_entry;
+
+  l2tlb #(
+      .ENTRIES(L2_ENTRIES)
+  ) l2tlb (
+      .clk,
+      .rst,
+      .vpn(vpn_q),
+      .asid,
+      .found(l2_found),
+      .leaf(l2_leaf),
+      .g(l2_g),
+      .fill(walked && !aborted_q && !abort),
+      .fill_entry(walk_entry),
+      .fence,
+      .fence_by_va,
+      .fence_va
+  );
 
   always_ff @(posedge clk) begin
     if (rst) state_q <= IDLE;
     else
       unique case (state_q)
         IDLE:
-        if (!abort && (data_req || (fetch_req && !fetch_cancel))) state_q <= REQUEST;
+        if (!abort && (data_req || (fetch_req && !fetch_cancel))) state_q <= LOOKUP;
+        LOOKUP: state_q <= abort ? IDLE : FOUND;
+        FOUND: state_q <= l2_usable || abort ? IDLE : REQUEST;
         REQUEST:
         if (mem_accept) state_q <= WAIT;
         else if (abort) state_q <= IDLE;

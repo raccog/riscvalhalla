@@ -445,6 +445,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
             .arg(&obj)
             .arg(format!("-GHARTS={harts}"))
             .arg(format!("-GL2_SETS={}", if harts == 3 { 16 } else { 1024 }))
+            .arg(format!("-GL2_TLB_ENTRIES={}", if harts == 3 { 16 } else { 512 }))
             .args(&sources));
 
         let object = obj.join("dut.o");

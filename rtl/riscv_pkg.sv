@@ -204,12 +204,34 @@ package riscv_pkg;
     return permitted && (!may.u || (sum && access != ACCESS_FETCH));
   endfunction
 
+  // How control leaves an instruction, for the branch predictor. The calling convention
+  // has x1 or x5 for the return address.
+  typedef enum logic [1:0] {
+    FLOW_BRANCH,
+    FLOW_JUMP,
+    FLOW_CALL,
+    FLOW_RETURN
+  } flow_t;
+
+  localparam int COUNT_BITS = 11;       // 2048 counters
+  localparam int HISTORY = 8;           // branches
+  localparam int RETURNS = 8;           // return addresses
+  localparam int RETURN_BITS = $clog2(RETURNS);
+
+  // What the predictor had seen before it came to a doubleword.
+  typedef struct packed {
+    logic [HISTORY-1:0]     history;    // which branches were taken, the last in bit 0
+    logic [RETURN_BITS-1:0] return_top; // where the last return address is
+  } past_t;
+
   // What the branch predictor said about an instruction.
   typedef struct packed {
-    logic        hit;     // it is the branch or jump of an entry
-    logic [1:0]  count;   // that entry's counter
-    logic        taken;
-    logic [63:0] target;
+    logic                  hit;     // it is the branch or jump of an entry
+    logic                  taken;
+    logic [63:0]           target;
+    logic [COUNT_BITS-1:0] index;   // of the counter for a branch in its doubleword
+    logic [1:0]            count;
+    past_t                 past;
   } prediction_t;
 
   // What a request on the core's data bus is part of, where that matters to a

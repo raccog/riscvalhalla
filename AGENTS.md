@@ -300,11 +300,18 @@ ASIDs): RVA23 without V, H and Ssstateen. It has no PMP or triggers. Misaligned 
   rules of the buses. An instruction samples the interrupt lines once, as it
   enters the memory stage, and is interrupted or not on that basis.
 - `frontend.sv` — fetch: a queue of doublewords, cut into instructions. `btb.sv` is
-  the branch predictor. Predictions may be wrong in any way; execute checks
+  the branch predictor: 512 branches and jumps, and 2048 counters looked up by address
+  and history. Beside it is a stack of eight return addresses. Fetch keeps the history and
+  the stack, and each instruction takes along what they were, so that execute can put them
+  right after a wrong prediction. Predictions may be wrong in any way; execute checks
   every instruction against its own.
 - `tlb.sv` — a 16-entry fully associative TLB for all page sizes, used once for
-  fetches and once for data. `ptw.sv` is the walker they share, on the data bus.
-- `multiplier.sv`, `divider.sv` — both take the same time for any operands.
+  fetches and once for data. `ptw.sv` is the walker they share, on the data bus. It
+  first looks in `l2tlb.sv`, which has 512 pages of 4 KiB in block RAM and answers in three
+  cycles. An SFENCE.VMA for more than one address empties that in 512 cycles, without holding
+  anything up. `tests/support/tlb.S` tries every kind of fence on it.
+- `multiplier.sv` takes the same time for any operands. `divider.sv` takes two cycles, and
+  8 for every 8 bits that the quotient may have.
 - `alu.sv`, `bitmanip.sv` — B and Zicond. What `alu.sv` does can be used in the next
   cycle; the results of `bitmanip.sv` are used a cycle later, as they come too late.
 - `fpu_misc.sv` — the parts of Zfa and Zfhmin that need shifts, in three cycles of
@@ -541,10 +548,11 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 24,192 of 63,400 LUTs, of which LiteDRAM has 3,867 and the caches and
-their bus 2,634, and 92 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
-0.7 ns of slack, the longest path being in `fpu_misc.sv`. That is for `clk_mmcm` in
-`timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns at 75 MHz.
+The design uses 25,471 of 63,400 LUTs, of which LiteDRAM has 3,869 and the caches and
+their bus 2,634, and 94 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
+0.8 ns of slack, the longest path being the FPU's rounding in the commit stage. That is
+for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns
+at 75 MHz.
 
 `make board-speed` measures memory, here in cycles for a load that depends on the one
 before, and in MB/s for whole lines in order:
@@ -557,10 +565,10 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 42,376 LUTs, about 16,400 for each core, and meets
-48 MHz with 0.9 ns of slack. The longest paths are the FPU's addition and shift count in
-the commit stage. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a
-hart other than 0, so `board.py` sends those back to the ROM before the test starts.
+kept in `target/fpga-2`. It uses 44,767 LUTs, about 17,600 for each core, and meets
+48 MHz with only 0.3 ns of slack, on the same path. `fpga-tests` then runs `smp.c` too. A
+riscv-test never lets go of a hart other than 0, so `board.py` sends those back to the ROM
+before the test starts.
 
 ### Benchmarks
 
@@ -571,7 +579,7 @@ them on hart 0 through `tools/bench.py`, long enough for a valid CoreMark, and
 
 | at 48 MHz | CoreMark/MHz | CoreMark | DMIPS/MHz | DMIPS |
 | --- | --- | --- | --- | --- |
-| this core | 2.39 | 114.7 | 0.968 | 46.5 |
+| this core | 2.41 | 115.8 | 1.176 | 56.4 |
 | the core on branch `aigen` | 1.90 | 91.1 | 0.759 | 36.4 |
 
 The code that is timed is the same for both, instruction for instruction: the other core
@@ -600,15 +608,15 @@ Of all cycles, in percent, with the RV64GC images of December 2026:
 
 | | cycles per instruction | finishing one | wrong predictions | load results | walks for data | instruction misses | load misses | store misses |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| CoreMark | 1.27 | 79 | 4 | 12 | 0 | 0 | 0 | 0 |
-| Dhrystone | 1.34 | 75 | 12 | 3 | 0 | 0 | 0 | 0 |
-| Linux boot | 1.37 | 73 | 9 | 4 | 0 | 4 | 3 | 5 |
-| `gzip` | 1.90 | 53 | 4 | 11 | 16 | 0 | 14 | 2 |
-| `gunzip` | 1.27 | 78 | 6 | 11 | 0 | 1 | 1 | 2 |
-| `sort` | 1.32 | 76 | 9 | 8 | 3 | 1 | 2 | 1 |
-| 30 times fork and exec | 1.64 | 61 | 6 | 7 | 0 | 7 | 6 | 8 |
+| CoreMark | 1.25 | 80 | 3 | 13 | 0 | 0 | 0 | 0 |
+| Dhrystone | 1.09 | 92 | 3 | 3 | 0 | 0 | 0 | 0 |
+| Linux boot | 1.33 | 76 | 5 | 4 | 0 | 4 | 3 | 5 |
+| `gzip` | 1.68 | 60 | 4 | 13 | 6 | 0 | 15 | 2 |
+| `gunzip` | 1.22 | 82 | 2 | 11 | 0 | 1 | 1 | 2 |
+| `sort` | 1.24 | 81 | 4 | 9 | 1 | 1 | 3 | 1 |
+| 30 times fork and exec | 1.59 | 63 | 4 | 7 | 0 | 7 | 6 | 8 |
 
-Dhrystone also spends 11% in the divider, and CoreMark 4% waiting for products.
+Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
 
 ### Linux on the board
 
@@ -682,6 +690,21 @@ All of these are with the soft-float RV64IMAC images there were before the core 
 D. The RV64GC ones hold a larger BusyBox, 1.8 MB instead of 1.1, which is also the file
 that `gzip` compresses: with two cores that takes 22.8 s, and the prompt comes after 3.7 s
 in images that hold some test programs too. The old images take as long as before.
+
+With those RV64GC images and one core, before and after the core got its return stack and
+history for branches, second-level TLB and divider that stops early:
+
+| cycles per instruction | before | after |
+| --- | --- | --- |
+| boot, to the first command | 1.37 | 1.32 |
+| `gzip` of BusyBox (21.3 s, then 19.1 s) | 1.86 | 1.67 |
+| `gunzip` | 1.27 | 1.23 |
+| `sort` | 1.33 | 1.24 |
+| `awk`, a loop over an array | 1.36 | 1.23 |
+| `ls -lR` | 1.84 | 1.67 |
+| `md5sum` | 1.20 | 1.17 |
+| `sha256sum` | 1.06 | 1.05 |
+| 30 times fork and exec | 1.64 | 1.59 |
 
 ### What the core has: the `rtl` profile
 

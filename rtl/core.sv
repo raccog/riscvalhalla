@@ -34,7 +34,8 @@
 module core
   import riscv_pkg::*;
 #(
-    parameter logic [63:0] HART_ID = 64'd0
+    parameter logic [63:0] HART_ID = 64'd0,
+    parameter int L2_TLB_ENTRIES = 512
 ) (
     input logic        clk,
     input logic        rst,
@@ -197,11 +198,14 @@ module core
   logic [63:3] itlb_va, itlb_pa;
   logic        fetch_walk_fault, walk_fault_pte, walk_cancel;
 
-  logic        train_q;
-  logic [63:1] train_next_q;
-  logic [63:0] train_target_q;
-  logic [1:0]  train_count_q;
-  logic [63:1] train_addr;
+  logic                  train_q, train_keep_q, train_count_q;
+  logic [63:1]           train_next_q, train_addr;
+  flow_t                 train_flow_q;
+  logic [63:0]           train_target_q;
+  logic [COUNT_BITS-1:0] train_index_q;
+  logic [1:0]            train_new_q;
+  past_t                 x_past;
+  logic                  x_call;
 
   assign redirect = flush || x_redirect;
 
@@ -241,9 +245,17 @@ module core
       .fault_page(f_fault_page),
       .fault_addr(f_fault_addr),
       .train(train_q),
+      .train_keep(train_keep_q),
       .train_addr,
+      .train_flow(train_flow_q),
+      .train_target(train_target_q),
       .train_count(train_count_q),
-      .train_target(train_target_q)
+      .train_index(train_index_q),
+      .train_new(train_new_q),
+      .repair(x_redirect && !flush),
+      .repair_past(x_past),
+      .repair_call(x_call),
+      .repair_return(x_q.c.next_pc[38:1])
   );
 
   // --------------------------------------------------------------- decode
@@ -492,15 +504,46 @@ module core
       ? !x_q.prediction.taken || !x_target_right : x_q.prediction.taken;
   assign x_redirect     = x_valid_q && x_first_q && !x_q.c.trap && x_mispredicted;
 
-  // A taken branch gets an entry; one that is not taken only wears its entry out.
+  flow_t x_flow;
+  logic  x_links, x_returns;
+  assign x_links   = x_q.c.insn[11:7] inside {5'd1, 5'd5};
+  assign x_returns = x_q.c.insn[19:15] inside {5'd1, 5'd5} && x_q.c.insn[11:7] == 5'd0;
+
+  always_comb begin
+    if (x_q.c.unit == UNIT_BRANCH) x_flow = FLOW_BRANCH;
+    else if (x_links) x_flow = FLOW_CALL;
+    else if (x_q.c.unit == UNIT_JALR && x_returns) x_flow = FLOW_RETURN;
+    else x_flow = FLOW_JUMP;
+  end
+
+  // What fetch should have made of it. This is used only if the prediction was wrong.
+  assign x_call = x_taken && x_flow == FLOW_CALL;
+  always_comb begin
+    x_past = x_q.prediction.past;
+    if (x_q.c.unit == UNIT_BRANCH) x_past.history = {x_past.history[HISTORY-2:0], x_taken};
+    if (x_call) x_past.return_top = x_past.return_top + 1'b1;
+    if (x_taken && x_flow == FLOW_RETURN) x_past.return_top = x_past.return_top - 1'b1;
+  end
+
+  // A branch or jump that is taken gets an entry. A branch that is not has nothing to
+  // learn unless it has one. An entry that says something is always taken when it is not
+  // is another program's, and goes.
+  logic x_ends, x_not_its_own;
+  assign x_ends = x_valid_q && x_first_q && !x_q.c.trap;
+  assign x_not_its_own = x_q.prediction.taken && !x_taken
+      && (x_q.c.unit != UNIT_BRANCH || !x_q.prediction.count[1]);
+
   always_ff @(posedge clk) begin
-    train_q        <= !rst && x_valid_q && x_first_q && !x_q.c.trap
-        && (x_taken || x_q.prediction.hit);
+    train_q        <= !rst && x_ends && (x_taken || x_not_its_own);
+    train_keep_q   <= x_taken;
     train_next_q   <= x_q.c.next_pc[63:1];
-    train_target_q <= x_taken ? x_target : x_q.prediction.target;
-    if (!x_q.prediction.hit) train_count_q <= 2'd2;
-    else if (x_taken) train_count_q <= x_q.prediction.count + 2'(x_q.prediction.count != 2'd3);
-    else train_count_q <= x_q.prediction.count - 2'(x_q.prediction.count != 2'd0);
+    train_flow_q   <= x_flow;
+    train_target_q <= x_target;
+    train_count_q  <= !rst && x_ends && x_q.c.unit == UNIT_BRANCH && (x_taken || x_q.prediction.hit);
+    train_index_q  <= x_q.prediction.index;
+    if (!x_q.prediction.hit) train_new_q <= 2'd2;
+    else if (x_taken) train_new_q <= x_q.prediction.count + 2'(x_q.prediction.count != 2'd3);
+    else train_new_q <= x_q.prediction.count - 2'(x_q.prediction.count != 2'd0);
   end
   assign train_addr = train_next_q - 63'd1;
 
@@ -1085,7 +1128,9 @@ module core
 
   // A walk for data waits until commit is empty: by then nothing can stop the
   // access, and earlier stores to the page tables have been made.
-  ptw ptw (
+  ptw #(
+      .L2_ENTRIES(L2_TLB_ENTRIES)
+  ) ptw (
       .clk,
       .rst,
       .asid(satp_asid),
@@ -1108,6 +1153,9 @@ module core
       .fill_entry,
       .fetch_cancel(walk_cancel),
       .abort(fence || (c_refetch && c_q.c.unit == UNIT_CSR)),
+      .fence,
+      .fence_by_va,
+      .fence_va(c_q.result[38:12]),
       .mem_valid(ptw_valid),
       .mem_addr(ptw_addr),
       .mem_accept(ptw_accept),

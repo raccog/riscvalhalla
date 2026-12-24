@@ -1,5 +1,8 @@
-// Restoring division of magnitudes, one quotient bit per cycle, in 65 cycles for
-// any operands. A new `start` abandons a division under way.
+// Restoring division of magnitudes, one quotient bit per cycle. The quotient has no more
+// bits than the dividend has over the divisor, and one; the zeros before them are left
+// out, eight at a time. So a division takes two cycles and one for each bit of the quotient,
+// of which there are 0, 8, 16 or so on up to 64. A new `start` abandons a division under
+// way.
 module divider (
     input  logic        clk,
     input  logic        rst,
@@ -26,12 +29,33 @@ module divider (
   logic [6:0]  count_q;
   logic [64:0] shifted, difference;
 
+  // How many quotient bits are known to be zero: all, if the divisor is the longer.
+  // Dividing by zero needs every step, to make the ones of its quotient.
+  function automatic logic [6:0] leading_zeros(logic [63:0] value);
+    leading_zeros = 7'd64;
+    for (int i = 0; i < 64; i++) if (value[i]) leading_zeros = 7'(63 - i);
+  endfunction
+
+  logic         skip_q;  // the cycle after `start`
+  logic [6:0]   a_zeros, b_zeros, known;
+  logic [3:0]   skipped;  // in eights
+  logic [127:0] skipping;
+
+  assign a_zeros  = leading_zeros(quotient_q);
+  assign b_zeros  = leading_zeros(divisor_q);
+  // The first 63 - b_zeros steps cannot reach the divisor, nor can the dividend's zeros.
+  assign known    = 7'd63 - b_zeros + a_zeros;
+  assign skipped  = b_zeros[6] ? 4'd0 : known >= 7'd64 ? 4'd8 : known[6:3];
+  assign skipping = {64'b0, quotient_q} << {skipped, 3'b000};
+
   assign shifted    = {remainder_q, quotient_q[63]};
   assign difference = shifted - {1'b0, divisor_q};
 
   always_ff @(posedge clk) begin
+    skip_q <= !rst && start;
     if (rst) count_q <= '0;
     else if (start) count_q <= 7'd64;
+    else if (skip_q) count_q <= 7'd64 - {skipped, 3'b000};
     else if (count_q != '0) count_q <= count_q - 7'd1;
 
     if (start) begin
@@ -41,6 +65,8 @@ module divider (
       // Dividing by zero leaves an all-ones quotient, whatever the signs.
       negate_quotient_q  <= (a_neg ^ b_neg) && b_ext != '0;
       negate_remainder_q <= a_neg;
+    end else if (skip_q) begin
+      {remainder_q, quotient_q} <= skipping;
     end else if (count_q != '0) begin
       quotient_q  <= {quotient_q[62:0], !difference[64]};
       remainder_q <= difference[64] ? shifted[63:0] : difference[63:0];

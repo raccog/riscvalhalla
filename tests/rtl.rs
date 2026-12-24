@@ -299,6 +299,34 @@ fn zkt_instructions_take_the_same_time_for_any_operands() {
     assert!(cycles > 60, "{cycles} cycles");
 }
 
+/// `support/tlb.S` changes page tables in every way that the second-level TLB has to hear
+/// of.
+#[test]
+fn fences_reach_the_second_level_tlb() {
+    for seed in 0..8 {
+        let mut system = Hart::new();
+        system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
+        let program = include_bytes!("support/tlb.bin");
+        system.bus.load_bytes_into_dram(DRAM_BASE, program).unwrap();
+        system.pc = DRAM_BASE;
+        let stall_seed = (seed > 1).then_some(seed | 1);
+        let mut core = RtlCore::new(system, &options(seed % 2 == 1, stall_seed)).unwrap();
+        let mut done = 0;
+        for _ in 0..60_000 {
+            let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+            for (rd, value) in commit.expect("asleep").x_writes {
+                if rd == 27 {
+                    done = value;
+                }
+            }
+            if done != 0 {
+                break;
+            }
+        }
+        assert_eq!(done, 1);
+    }
+}
+
 /// The second page of the store does not exist, so nothing may reach the first.
 #[test]
 fn store_that_faults_on_its_second_page_writes_nothing() {

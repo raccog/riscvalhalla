@@ -29,18 +29,16 @@
 namespace {
 struct Config {
   std::string name;
-  int btb = 128;          // entries, a branch for each doubleword
-  int gshare_bits = 0;    // 0: the direction is in the BTB, as two bits
-  int history = 0;
-  int ras = 0;            // entries of a return address stack
+  int btb = 512;          // entries, a branch for each doubleword
+  int gshare_bits = 11;   // for 2048 counters; 0: they are in the BTB
+  int history = 8;        // branches
+  int ras = 8;            // entries of a return address stack
   bool perfect = false;   // all branches and jumps
   bool early_jal = false; // decode sends fetch to the target of an unknown JAL
   int load_early = 0;     // cycles sooner that the result of a load, or MUL, can be used
   bool mul_early = false;
   bool late_alu = false;  // an ALU operation or branch may wait for a load in commit
-  bool fast_divide = false;
   bool stores_free = false;
-  bool second_tlb = false; // a walk that takes 8 cycles or more takes 3, from a large TLB
   bool dual = false;
   bool dual_any = false;  // two memory accesses in a pair as well
 };
@@ -159,7 +157,7 @@ class Predictor {
     bool control = op.unit == BRANCH || op.unit == JAL || op.unit == JALR;
     if (!control) return true;  // what the core calls misplaced is rare
     bool taken = op.unit != BRANCH || next != pc + op.length;
-    bool guess = known && (op.unit != BRANCH || !c_.gshare_bits ? e.count >= 2 : direction(pc) >= 2);
+    bool guess = known && (op.unit != BRANCH || !c_.gshare_bits ? e.count >= 2 : direction(last) >= 2);
     uint64_t target = e.target;
     bool is_return = op.unit == JALR && (op.rs1 == 1 || op.rs1 == 5) && op.rd == 0;
     if (c_.ras && is_return && known) target = ras_[ras_top_];
@@ -174,7 +172,7 @@ class Predictor {
     }
     if (op.unit == BRANCH) {
       if (c_.gshare_bits) {
-        uint8_t &d = direction(pc);
+        uint8_t &d = direction(last);
         d = taken ? std::min(d + 1, 3) : std::max(d - 1, 0);
       }
       history_ = history_ << 1 | taken;
@@ -194,7 +192,7 @@ class Predictor {
   };
   uint8_t &direction(uint64_t pc) {
     uint64_t h = history_ & ((1ull << c_.history) - 1);
-    return table_[(pc >> 1 ^ h << (c_.gshare_bits - c_.history)) & ((1ull << c_.gshare_bits) - 1)];
+    return table_[(pc >> 3 ^ h << (c_.gshare_bits - c_.history)) & ((1ull << c_.gshare_bits) - 1)];
   }
   const Config &c_;
   std::vector<Entry> btb_;
@@ -311,13 +309,8 @@ std::vector<Result> run(const Config &config, const Record *records, size_t coun
       if (op.unit >= CSR) serial_group = true, commit += 1;
       if (op.unit == STORE || op.unit == ATOMIC) store_group = true;
 
-      int divide = r.lost[kExecute];
-      if (op.unit == DIV && config.fast_divide && (bits(r.insn, 14, 12) & 2) == 0) {
-        uint64_t quotient = int64_t(r.address) < 0 && !(bits(r.insn, 12, 12)) ? -r.address : r.address;
-        divide = std::min(divide, 3 + (quotient ? 64 - __builtin_clzll(quotient) : 0));
-      }
-      execute += divide;
-      memory += config.second_tlb && r.lost[kMemory] >= 8 ? 3 : r.lost[kMemory];
+      execute += r.lost[kExecute];
+      memory += r.lost[kMemory];
       if (!(op.unit == STORE && config.stores_free)) commit += r.lost[kCommit];
       if (op.rd) written[n_written++] = {op.rd, op.unit, late, op.fp_late};
       if (size == 0) first = op.unit, first_rd = op.rd;
@@ -373,27 +366,16 @@ std::vector<Config> configs() {
     change(c);
     all.push_back(c);
   };
-  auto good_predictor = [](Config &c) { c.btb = 512, c.gshare_bits = 11, c.history = 8, c.ras = 8; };
-  auto small = [=](Config &c) { good_predictor(c), c.fast_divide = c.second_tlb = true; };
-  add("return stack", [](Config &c) { c.ras = 8; });
-  add("BTB of 512", [](Config &c) { c.btb = 512; });
-  add("gshare 2K", [](Config &c) { c.gshare_bits = 11, c.history = 8; });
-  add("BTB 512, gshare, returns", good_predictor);
-  add("BTB 512, returns", [](Config &c) { c.btb = 512, c.ras = 8; });
+  auto sooner = [](Config &c) { c.load_early = 1, c.mul_early = true; };
+  add("BTB of 2048", [](Config &c) { c.btb = 2048; });
   add("no wrong predictions", [](Config &c) { c.perfect = true; });
   add("load a cycle sooner", [](Config &c) { c.load_early = 1; });
-  add("load and mul sooner", [](Config &c) { c.load_early = 1, c.mul_early = true; });
+  add("load and mul sooner", sooner);
   add("late ALU", [](Config &c) { c.late_alu = true; });
-  add("fast divider", [](Config &c) { c.fast_divide = true; });
-  add("second-level TLB", [](Config &c) { c.second_tlb = true; });
   add("stores never wait", [](Config &c) { c.stores_free = true; });
-  add("small: predictor, div, TLB", small);
-  add("  and load, mul sooner", [=](Config &c) { small(c), c.load_early = 1, c.mul_early = true; });
-  add("  and late ALU", [=](Config &c) { small(c), c.late_alu = true; });
   add("two at once", [](Config &c) { c.dual = true; });
-  add("  and small", [=](Config &c) { small(c), c.dual = true; });
-  add("  and load, mul sooner", [=](Config &c) { small(c), c.dual = true, c.load_early = 1, c.mul_early = true; });
-  add("  and late ALU", [=](Config &c) { small(c), c.dual = true, c.late_alu = true; });
+  add("  and load, mul sooner", [=](Config &c) { sooner(c), c.dual = true; });
+  add("  and late ALU", [](Config &c) { c.dual = c.late_alu = true; });
   return all;
 }
 }  // namespace
