@@ -1,13 +1,16 @@
-// A pipelined RV64IMAC core with M, S and U modes and Sv39. Instructions issue
+// A pipelined RV64GC core with M, S and U modes and Sv39. Instructions issue
 // and finish in order:
 //
 //   fetch    (frontend.sv) predict, translate the PC and ask for a doubleword,
 //            then queue what comes back
 //   decode   expand, decode, and read registers, or take results on their way there
-//   execute  ALU, branches, divider
+//   execute  ALU, branches, dividers
 //   memory   translate the address of a load or store, and send its request
 //   commit   take the answer; do everything that changes CSRs, traps included
-//   write    the register file
+//   write    the register files
+//
+// Floating-point operations (fpu.sv) go through the same stages, and have their results
+// in the last.
 //
 // Nothing changes outside the core or in its CSRs before commit, except that a
 // load or store in memory sends its request, which it does only when the
@@ -80,6 +83,8 @@ module core
     output logic        retire_rd_we,
     output logic [4:0]  retire_rd,
     output logic [63:0] retire_rd_data,
+    output logic        retire_frd_we,
+    output logic [63:0] retire_frd_data,   // for the register `retire_rd`
     output logic        retire_store,
     output logic [63:0] retire_store_addr,
     output logic [3:0]  retire_store_len,
@@ -99,7 +104,9 @@ module core
     logic [31:0] insn;      // expanded if compressed
     unit_t       unit;
     logic        serial;
+    logic        memory;    // it is a load, a store or an atomic
     logic        rd_we;     // never for x0
+    logic        frd_we;
     logic        trap;      // it has trapped, and does nothing more
     logic [5:0]  cause;
     logic [63:0] tval;
@@ -114,6 +121,10 @@ module core
     logic [63:0] imm;
     logic [63:0] rs1_data;
     logic [63:0] rs2_data;
+    fpu_ctrl_t   fpu;
+    logic [63:0] frs1_data;
+    logic [63:0] frs2_data;
+    logic [63:0] frs3_data;
     prediction_t prediction;
   } execute_t;
 
@@ -242,8 +253,13 @@ module core
       .insn(expanded)
   );
 
+  logic       fp_on;
+  logic [2:0] frm;
+
   decoder decoder (
       .insn(d_insn),
+      .fp_on,
+      .frm,
       .ctrl
   );
 
@@ -291,6 +307,47 @@ module core
     end
   end
 
+  // The same for the floating-point registers, but only from results that are in a
+  // register, so that the answer of the data cache has no more to drive. An operand can be
+  // had when its producer is in the write stage at the latest.
+  logic        w_fwe_q;
+  logic [63:0] w_fdata;
+  logic [63:0] file_frs1, file_frs2, file_frs3;
+  logic [4:0]  frs[3];
+  logic [63:0] ffile_data[3], foperand[3];
+  logic [2:0]  foperand_wait;
+
+  fregfile fregfile (
+      .clk,
+      .we(w_fwe_q),
+      .rd(w_rd_q),
+      .rd_data(w_fdata),
+      .rs1(d_insn[19:15]),
+      .rs2(d_insn[24:20]),
+      .rs3(d_insn[31:27]),
+      .rs1_data(file_frs1),
+      .rs2_data(file_frs2),
+      .rs3_data(file_frs3)
+  );
+
+  assign frs        = '{d_insn[19:15], d_insn[24:20], d_insn[31:27]};
+  assign ffile_data = '{file_frs1, file_frs2, file_frs3};
+
+  for (genvar i = 0; i < 3; i++) begin : g_foperand
+    always_comb begin
+      foperand[i]      = ffile_data[i];
+      foperand_wait[i] = 1'b0;
+      if (x_valid_q && x_q.c.frd_we && x_q.c.insn[11:7] == frs[i]) foperand_wait[i] = 1'b1;
+      else if (m_valid_q && m_q.c.frd_we && m_q.c.insn[11:7] == frs[i]) begin
+        foperand[i]      = m_q.result;
+        foperand_wait[i] = !m_q.final_;
+      end else if (c_valid_q && c_q.c.frd_we && c_q.c.insn[11:7] == frs[i]) begin
+        foperand[i]      = c_q.result;
+        foperand_wait[i] = !c_q.final_;
+      end else if (w_fwe_q && w_rd_q == frs[i]) foperand[i] = w_fdata;
+    end
+  end
+
   assign serial_ahead = (x_valid_q && x_q.c.serial) || (m_valid_q && m_q.c.serial)
       || (c_valid_q && c_q.c.serial);
 
@@ -302,7 +359,8 @@ module core
       || (c_valid_q && is_store(c_q.c.unit));
 
   assign d_go = f_valid && x_ready && !serial_ahead && !(ctrl.serial && store_ahead)
-      && (f_fault || (!(ctrl.rs1_re && operand_wait[0]) && !(ctrl.rs2_re && operand_wait[1])));
+      && (f_fault || (!(ctrl.rs1_re && operand_wait[0]) && !(ctrl.rs2_re && operand_wait[1])
+          && (ctrl.frs_re & foperand_wait) == '0));
 
   always_comb begin
     d.c = '{
@@ -312,7 +370,9 @@ module core
         insn: d_insn,
         unit: f_fault ? UNIT_ALU : ctrl.unit,
         serial: ctrl.serial && !f_fault,
+        memory: is_memory(ctrl.unit) && !f_fault,
         rd_we: ctrl.rd_we && ctrl.unit != UNIT_ILLEGAL && d_insn[11:7] != 5'd0 && !f_fault,
+        frd_we: ctrl.frd_we && ctrl.unit != UNIT_ILLEGAL && !f_fault,
         trap: f_fault,
         cause: f_fault_page ? EXC_INSTR_PAGE : EXC_INSTR_ACCESS,
         tval: f_fault_addr
@@ -324,6 +384,10 @@ module core
     d.imm        = ctrl.imm;
     d.rs1_data   = operand[0];
     d.rs2_data   = operand[1];
+    d.fpu        = ctrl.fpu;
+    d.frs1_data  = foperand[0];
+    d.frs2_data  = foperand[1];
+    d.frs3_data  = foperand[2];
     d.prediction = f_prediction;
   end
 
@@ -437,8 +501,40 @@ module core
       .result(mul_result)
   );
 
-  logic x_done;
-  assign x_done  = x_q.c.unit != UNIT_DIV || (div_done && !x_first_q);
+  logic        x_done, x_is_fp, fpu_done, x_fp_final;
+  logic [63:0] fpu_x_result, fpu_int_result, fpu_w_result;
+  logic [4:0]  fpu_flags;
+
+  assign x_is_fp    = x_q.c.unit == UNIT_FP;
+  assign x_fp_final = x_is_fp
+      && x_q.fpu.op inside {FP_SIGN, FP_MINMAX, FP_COMPARE, FP_CLASS, FP_TO_X, FP_FROM_X};
+
+  // It counts on this: a floating-point operation always leaves commit after one cycle.
+  fpu fpu (
+      .clk,
+      .rst,
+      .x_start(x_valid_q && x_first_q && x_is_fp),
+      .x_ctrl(x_q.fpu),
+      .x_a(x_q.frs1_data),
+      .x_b(x_q.frs2_data),
+      .x_c(x_q.frs3_data),
+      .x_int(x_q.rs1_data),
+      .x_done(fpu_done),
+      .x_result(fpu_x_result),
+      .x_go,
+      .c_int_result(fpu_int_result),
+      .w_result(fpu_w_result),
+      .w_flags(fpu_flags)
+  );
+
+  always_comb begin
+    unique case (x_q.c.unit)
+      UNIT_DIV: x_done = div_done && !x_first_q;
+      UNIT_FP:  x_done = fpu_done;
+      default:  x_done = 1'b1;
+    endcase
+  end
+
   assign x_final = x_done && x_q.c.unit inside {UNIT_ALU, UNIT_JAL, UNIT_JALR, UNIT_DIV};
   assign x_go    = x_valid_q && x_done && m_ready;
 
@@ -461,9 +557,10 @@ module core
     x.c.next_pc = x_next_pc;
     x.irq       = irq_valid;
     x.irq_lines = irq_q;
-    x.final_    = x_final;
-    x.result    = x_result;
-    x.rs2_data  = x_q.rs2_data;
+    // Decode does not take the results of the FPU from here, but from the next stage.
+    x.final_    = x_final || x_fp_final;
+    x.result    = x_is_fp ? fpu_x_result : x_result;
+    x.rs2_data  = x_q.c.insn[6:0] == OP_STORE_FP ? x_q.frs2_data : x_q.rs2_data;
     if (irq_valid) begin
       x.c.trap    = 1'b1;
       x.c.cause   = irq_cause;
@@ -502,7 +599,7 @@ module core
   assign m_crosses_page = m_crosses && m_q.result[11:3] == '1;
   // Atomics must be aligned. Loads and stores need not be.
   assign m_misaligned = m_crosses || (m_q.c.insn[12] ? m_q.result[2:0] != '0 : m_q.result[1:0] != '0);
-  assign m_access = m_valid_q && !m_q.c.trap && is_memory(m_q.c.unit)
+  assign m_access = m_valid_q && !m_q.c.trap && m_q.c.memory
       && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || !m_misaligned);
   assign m_access_type = m_q.c.unit inside {UNIT_LOAD, UNIT_LR} ? ACCESS_LOAD : ACCESS_STORE;
   assign m_fault       = dtlb_fault || data_walk_fault;
@@ -538,7 +635,7 @@ module core
   memory_t m;
   always_comb begin
     m = m_q;
-    if (m_valid_q && !m_q.c.trap && is_memory(m_q.c.unit)) begin
+    if (m_valid_q && !m_q.c.trap && m_q.c.memory) begin
       if (!m_access) begin
         m.c.trap  = 1'b1;
         m.c.cause = m_q.c.unit == UNIT_LR ? EXC_LOAD_MISALIGNED : EXC_STORE_MISALIGNED;
@@ -583,7 +680,7 @@ module core
   assign c_be           = byte_enables(c_q.c.insn[13:12], c_q.result[2:0]);
   assign c_crosses      = c_be[15:8] != 8'b0;
   assign c_crosses_page = c_crosses && c_q.result[11:3] == '1;
-  assign c_access       = c_valid_q && !c_q.c.trap && is_memory(c_q.c.unit);
+  assign c_access       = c_valid_q && !c_q.c.trap && c_q.c.memory;
   assign c_load         = c_q.c.unit inside {UNIT_LOAD, UNIT_LR};
   assign c_request      = c_access && !sent_q;
 
@@ -684,7 +781,7 @@ module core
     c_cause       = c_q.c.cause;
     c_tval        = c_q.c.tval;
     if (c_q.c.trap) c_traps_alone = 1'b1;
-    else if (is_memory(c_q.c.unit)) begin
+    else if (c_q.c.memory) begin
       c_cause = c_load ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
       c_tval  = c_q.result;
       if (c_crosses_page && phase_q inside {P_PROBE2, P_MEM2})
@@ -737,10 +834,32 @@ module core
     endcase
   end
 
+  // Results that decode does not take from here.
+  logic [63:0] c_late_result;
+  always_comb begin
+    unique case (c_q.c.unit)
+      UNIT_CSR: c_late_result = csr_rdata;
+      UNIT_FP:  c_late_result = c_q.final_ ? c_q.result : fpu_int_result;
+      default:  c_late_result = c_result;
+    endcase
+  end
+
+  logic w_fp_q, w_fp_rounded_q, w_single_load_q;
+
   always_ff @(posedge clk) begin
     w_we_q   <= !rst && c_done && c_q.c.rd_we;
     w_rd_q   <= c_q.c.insn[11:7];
-    w_data_q <= c_q.c.unit == UNIT_CSR ? csr_rdata : c_result;
+    w_data_q <= c_late_result;
+    w_fwe_q  <= !rst && c_done && c_q.c.frd_we;
+    w_fp_q   <= !rst && c_done && c_q.c.unit == UNIT_FP;
+    w_fp_rounded_q <= c_q.c.unit == UNIT_FP && !c_q.final_;
+    w_single_load_q <= c_q.c.unit == UNIT_LOAD && !c_q.c.insn[12];
+  end
+
+  // A single is NaN-boxed.
+  always_comb begin
+    w_fdata = w_fp_rounded_q ? fpu_w_result : w_data_q;
+    if (w_single_load_q) w_fdata[63:32] = '1;
   end
 
   // A trap is entered in the cycle after it is found. The rest of what it needs
@@ -786,6 +905,10 @@ module core
       .mret(c_done && c_q.c.unit == UNIT_MRET),
       .sret(c_done && c_q.c.unit == UNIT_SRET),
       .retire(c_done),
+      .fp_flags(w_fp_q ? fpu_flags : 5'b0),
+      .fp_written(w_fwe_q),
+      .fp_on,
+      .frm,
       .trap_vector,
       .epc,
       .privilege(priv),
@@ -967,7 +1090,7 @@ module core
     retire_trap_tval  <= trap_tval_q;
     retire_rd_we      <= c_done && c_q.c.rd_we;
     retire_rd         <= c_q.c.insn[11:7];
-    retire_rd_data    <= c_q.c.unit == UNIT_CSR ? csr_rdata : c_result;
+    retire_rd_data    <= c_late_result;
     retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO}
         || (c_q.c.unit == UNIT_SC && sc_success));
     retire_store_addr <= c_q.result;
@@ -979,5 +1102,8 @@ module core
 
   // The mode changes on the edge that raises retire_valid.
   assign retire_next_priv = priv;
+  // An instruction is in the write stage then.
+  assign retire_frd_we    = w_fwe_q;
+  assign retire_frd_data  = w_fdata;
   assign sleeping         = waiting_q;
 endmodule

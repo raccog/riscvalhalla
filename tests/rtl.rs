@@ -11,7 +11,7 @@ mod elf_discovery;
 #[path = "support/random_program.rs"]
 mod random_program;
 
-use elf_discovery::{ARCH_RV64IMAC_TESTS_DIR, RISCV_TESTS_DIR};
+use elf_discovery::{ARCH_RTL_TESTS_DIR, RISCV_TESTS_DIR};
 use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
 };
@@ -71,10 +71,10 @@ mod arch_tests {
         if super::with_spike() && rel_path == "priv/Sm/Sm_mcsr_walk-00.elf" {
             return;
         }
-        super::run(super::ARCH_RV64IMAC_TESTS_DIR, rel_path);
+        super::run(super::ARCH_RTL_TESTS_DIR, rel_path);
     }
 
-    include!(concat!(env!("OUT_DIR"), "/arch_rv64imac_tests_gen.rs"));
+    include!(concat!(env!("OUT_DIR"), "/arch_rtl_tests_gen.rs"));
 }
 
 #[test]

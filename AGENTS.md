@@ -18,27 +18,28 @@ make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
 make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
 make xv6                   # build xv6-riscv and boot it in the simulator
-make riscv-arch-test ISA=rv64imac  # the same for RV64IMAC, which the RTL core runs too
+make riscv-arch-test ISA=rv64gc  # the same for RV64GC, which the RTL core runs too
 make opensbi               # build target/linux/fw_jump.bin from opensbi/
 make linux-kernel          # build target/linux/Image from linux/
 make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
 make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
 make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
-make linux ISA=rv64imac    # same, with soft-float images and the simulator cut to RV64IMAC
+make linux ISA=rv64gc      # same, with the images and the simulator cut to RV64GC
 make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
-make rtl-tests             # riscv-tests, RV64IMAC arch tests (if built), random programs and cache coherence
+make rtl-tests             # riscv-tests, RV64GC arch tests (if built), random programs and cache coherence
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
+make rtl-fpu-test          # the FPU alone against SoftFloat (FPU_ARGS='<cases> <seed>')
 make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
 make fpga                  # build the Nexys A7-100T bitstream (needs Vivado; about 10 minutes)
 make fpga-program          # load it into the board
 make fpga-run              # run a program on the board (PROGRAM=<elf>, PORT=/dev/ttyUSB1)
 make fpga-tests            # device and memory checks and riscv-tests on the board
-make board-linux           # boot the RV64IMAC images on the board, and be its console
+make board-linux           # boot the RV64GC images on the board, and be its console
 make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
@@ -290,9 +291,8 @@ to find where a failure starts.
 
 ## RTL
 
-`rtl/` holds a pipelined, in-order RV64IMAC core with Zicsr, Zicntr and Zifencei,
-M, S and U modes, and Sv39 (Svade, 16-bit ASIDs). It has no PMP, FPU, Sstc or
-triggers. Misaligned loads and stores work; misaligned atomics trap.
+`rtl/` holds a pipelined, in-order RV64GC core with Zicntr, M, S and U modes, and
+Sv39 (Svade, 16-bit ASIDs). It has no PMP, Sstc or triggers. Misaligned loads and stores work; misaligned atomics trap.
 
 - `core.sv` — the pipeline (decode, execute, memory, commit, write), the data bus and
   the retirement port. Its header says what each stage may do and gives the
@@ -304,6 +304,11 @@ triggers. Misaligned loads and stores work; misaligned atomics trap.
 - `tlb.sv` — a 16-entry fully associative TLB for all page sizes, used once for
   fetches and once for data. `ptw.sv` is the walker they share, on the data bus.
 - `multiplier.sv`, `divider.sv` — both take the same time for any operands.
+- `fpu.sv` — F and D, spread over the stages from execute to write, one operation per
+  cycle. Only `fpu_divider.sv`, for division and square root, holds execute up: 28
+  cycles for a double and 14 for a single. Results that are rounded are there in the
+  write stage, so an instruction that needs one waits in decode until then, and the
+  flags and `mstatus.FS` change in that stage too. `fregfile.sv` has the registers.
 - `csr.sv` — CSRs, trap entry and return, interrupt choice. `decoder.sv` turns
   every reserved encoding into `UNIT_ILLEGAL`; `rvc_expander.sv` rewrites
   compressed instructions first.
@@ -345,7 +350,7 @@ access to a device crosses a doubleword: the core makes two accesses. With Spike
 the tests also avoid stores that fault on their second page, which there have
 already written the first.
 
-`make linux-rtl` boots the RV64IMAC images on the core: `linux --rtl`, with the
+`make linux-rtl` boots the RV64GC images on the core: `linux --rtl`, with the
 devices, console and options of the simulator's boot. The core starts at
 `reset_pc`, in a boot ROM made by `rtl::add_boot_rom` that gives OpenSBI the hart
 ID and device tree in a0 and a1. The boot takes a few minutes and has no
@@ -580,7 +585,7 @@ line's speed), starts them, and is the console until Ctrl-]. `--input` types a l
 each shell prompt, `--until` ends the run, and `--times` stamps the lines. The
 console stays at the ROM's 3 Mbaud, so another terminal program has to be set to that.
 
-The kernel is the simulator's, from `make linux-images ISA=rv64imac`. `config/linux/board/`
+The kernel is the simulator's, from `make linux-images ISA=rv64gc`. `config/linux/board/`
 has the rest:
 
 - `nexys-a7.dts` — the device tree. A change to a device, a clock or the core's
@@ -598,7 +603,7 @@ CPU_RESET or `make fpga-program`.
 ### Booting from an SD card
 
 ```
-make sd-image              # target/linux/rv64imac/board/sdcard-1.img; HARTS=2 for two cores
+make sd-image              # target/linux/rv64gc/board/sdcard-1.img; HARTS=2 for two cores
 make board-console         # the terminal, for a board that boots by itself
 make soc-linux             # the same boot in simulation, a few minutes
 ```
@@ -634,23 +639,22 @@ without those asleep, on the board at 48 MHz, and what they were before the L2:
 With two cores the prompt comes after 2.3 s. Two `gzip`s at once take 16.3 s, and one
 14.1 s; before the L2 it was 28.4 s and 23.0 s.
 
-### The RV64IMAC profile
+### The RV64GC profile
 
-`IsaSubset::RV64IMAC` is what the core has. The simulator takes it as
-`--isa rv64imac` (`simulate` and `linux`), and the Makefile as `ISA=rv64imac`.
+`IsaSubset::RV64GC` is what the core has. The simulator takes it as
+`--isa rv64gc` (`simulate` and `linux`), and the Makefile as `ISA=rv64gc`.
 The default everywhere is the full hart, `rva23`. The profile has its own:
 
-- Linux images, in `target/linux/rv64imac/`. OpenSBI and BusyBox use the
-  soft-float ABI, and `scripts/musl-soft-float.sh` builds a C library for that,
-  since distributions have none. `config/linux/rv64imac.config` turns kernel
+- Linux images, in `target/linux/rv64gc/`. `config/linux/rv64gc.config` turns kernel
   options off. The device tree lists only what the narrowed hart has.
-- Arch tests, from `config/riscvalhalla-rv64imac/`. `tests/arch_tests.rs` runs
+- Arch tests, from `config/riscvalhalla-rtl/`; `config/riscvalhalla-rv64gc/` is the
+  full hart's. `tests/arch_tests.rs` runs
   them on the narrowed simulator, and `tests/rtl.rs` on the core. The ordinary
-  arch tests cannot run there, as they use floating point to start.
-- An ISA string for lockstep: `RV64IMAC` in `src/spike.rs`.
+  arch tests cannot run there, as they are built for what the full hart has.
+- An ISA string for lockstep: `RV64GC` in `src/spike.rs`.
 
 When the core gains something, update all of those, `src/isa.rs`,
-`Csrs::narrow`, `ARCH_TEST_EXTENSIONS` for `ISA=rv64imac` in the `Makefile`, and
+`Csrs::narrow`, `ARCH_TEST_EXTENSIONS` for `ISA=rv64gc` in the `Makefile`, and
 `RTL_RISCV_TEST_SUITES` in `build.rs`.
 
 ## Keeping the arch-test config in step

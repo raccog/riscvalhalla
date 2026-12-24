@@ -35,11 +35,12 @@ struct HartOutputs {
   uint8_t sleeping, retire_valid;
   uint8_t retire_priv, retire_next_priv, retire_trap, retire_trap_irq;
   uint8_t retire_trap_cause, retire_rd_we, retire_rd, retire_store, retire_store_len;
-  uint8_t retire_irq_lines;
+  uint8_t retire_irq_lines, retire_frd_we;
   uint32_t retire_insn;
   uint64_t imem_req_addr, imem_resp_rdata, dmem_req_addr, dmem_req_wdata;
   uint64_t dmem_resp_rdata, retire_pc, retire_next_pc, retire_trap_tval;
   uint64_t retire_rd_data, retire_store_addr, retire_store_data, retire_mtime;
+  uint64_t retire_frd_data;
 };
 
 struct SystemInputs {
@@ -206,6 +207,8 @@ void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_i
     o.retire_store_addr = t.retire_store_addr[h];
     o.retire_store_data = t.retire_store_data[h];
     o.retire_mtime = t.retire_mtime[h];
+    o.retire_frd_we = t.retire_frd_we[h];
+    o.retire_frd_data = t.retire_frd_data[h];
   }
 }
 

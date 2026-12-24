@@ -106,6 +106,37 @@ impl Rng {
             _ => (i64::MIN as u64) >> ((value & 1) * 32),
         }
     }
+
+    /// A single or a double. Most are near 1, so that sums cancel and products stay
+    /// numbers, and the rest near the ends of the exponents.
+    fn float(&mut self, double: bool) -> u64 {
+        let (fraction, bias) = if double { (52, 1023) } else { (23, 127) };
+        let max = 2 * bias + 1;
+        let exp = match self.below(16) {
+            0 => 0,
+            1 => max,
+            2 => 1 + self.below(2),
+            3 => max - 1 - self.below(2),
+            4 => self.below(max),
+            5 => self.below(fraction),
+            6..=8 => bias + self.below(66),
+            _ => bias - 4 + self.below(8),
+        };
+        // Few bits, so that some results are exact.
+        let bits = self.next() & (1 << fraction) - 1;
+        let bits = match self.below(4) {
+            0 => 0,
+            1 => bits & !0 << (fraction - 3),
+            2 => bits | (1 << (fraction - 1)) - 1,
+            _ => bits,
+        };
+        let value = self.below(2) << if double { 63 } else { 31 } | exp << fraction | bits;
+        if double {
+            value
+        } else {
+            0xffff_ffff << 32 | value
+        }
+    }
 }
 
 fn r_type(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
@@ -119,6 +150,11 @@ fn i_type(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
 fn s_type(imm: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
     let imm = imm as u32;
     (imm >> 5 & 0x7f) << 25 | rs2 << 20 | rs1 << 15 | funct3 << 12 | (imm & 0x1f) << 7 | 0x23
+}
+
+/// A fused multiply-add, or with `rs3` holding `funct5`, the rest of floating point.
+fn r4_type(rs3: u32, fmt: u32, rs2: u32, rs1: u32, rm: u32, rd: u32, opcode: u32) -> u32 {
+    r_type(rs3 << 2 | fmt, rs2, rs1, rm, rd, opcode)
 }
 
 fn b_type(imm: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
@@ -152,6 +188,8 @@ const CSRRS: u32 = 2;
 const CSRRC: u32 = 3;
 
 const LOAD: u32 = 0x03;
+const LOAD_FP: u32 = 0x07;
+const OP_FP: u32 = 0x53;
 const OP_IMM: u32 = 0x13;
 const OP: u32 = 0x33;
 const ADD: u32 = 0;
@@ -325,6 +363,10 @@ fn trap_handler() -> Asm {
 
     a.label("direct");
     a.jump(LINK, "advance");
+    // The code often turns floating point off. Mostly turn it on again.
+    a.li(3, 3 << 13);
+    a.op(AND, 3, 3, RANDOM);
+    a.push(csr(CSRRS, 0x300, 3, 0));
     a.op_imm(ADD, 4, 1, -8);
     a.op_imm(SLTU, 4, 4, 4);
     a.branch(BNE, 4, 0, "new_mode");
@@ -730,10 +772,12 @@ const WRITABLE_CSRS: &[u16] = &[
     0xb02, 0x100, 0x100, 0x104, 0x104, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144,
 ];
 
+const FP_CSRS: &[u16] = &[0x001, 0x002, 0x003];
+
 /// CSRs that are read-only or do not exist, so writing them only traps.
 const READ_ONLY_CSRS: &[u16] = &[
     0x301, 0xb03, 0x323, 0xc00, 0xc01, 0xc02, 0xc03, 0xf11, 0xf12, 0xf13, 0xf14, 0xf15, 0x3a0,
-    0x7a0, 0x001, 0x600, 0x10c, 0x14d, 0xda0,
+    0x7a0, 0x600, 0x10c, 0x14d, 0xda0,
 ];
 
 /// CSRs whose value the handler has to be able to rely on. The trap vectors are
@@ -743,6 +787,9 @@ const HANDLER_CSRS: &[u16] = &[0x180, 0x180, 0x302, 0x303];
 struct Generator<'a> {
     rng: &'a mut Rng,
     cross_pages: bool,
+    /// How much of the code is floating point, in percent. Little of it traps, so a
+    /// program with much of it runs further between traps.
+    fp_share: u64,
 }
 
 impl Generator<'_> {
@@ -788,7 +835,76 @@ impl Generator<'_> {
         4 * (1 + self.rng.below(12) as i32)
     }
 
+    /// Floating point. A single is a NaN to instructions on doubles, and the other way
+    /// round, so doubles are mostly in odd registers and doublewords, and singles in even
+    /// ones. Loads replace the NaNs that come up all the same.
+    fn fp_insn(&mut self) -> u32 {
+        let fmt = match self.rng.below(100) {
+            0..=48 => 0,
+            49..=97 => 1,
+            _ => self.rng.below(4) as u32,
+        };
+        let mut reg = |fmt: u32| {
+            let reg = self.reg();
+            if self.rng.chance(95) {
+                reg & !1 | fmt & 1
+            } else {
+                reg
+            }
+        };
+        let (frd, rs1, rs2, rs3) = (reg(fmt), reg(fmt), reg(fmt), reg(fmt));
+        let other = reg(fmt ^ 1);
+        let (x, int) = (self.rd(), self.reg());
+        let mut offset = self.data_offset();
+        if self.rng.chance(80) {
+            offset = offset & !15 | (fmt as i32 & 1) << 3;
+        }
+        // Mostly not from `frm`, which random code often sets to a reserved mode.
+        let rm = match self.rng.below(100) {
+            0..=79 => self.rng.below(5) as u32,
+            80..=97 => 7,
+            _ => self.rng.below(8) as u32,
+        };
+        let int_type = self.rng.below(4) as u32;
+        let op = |funct5, rs2, funct3, rd| r4_type(funct5, fmt, rs2, rs1, funct3, rd, OP_FP);
+        match self.rng.below(100) {
+            0..=17 => i_type(offset, DATA_PTR, 2 + (fmt & 1), frd, LOAD_FP),
+            18..=25 => s_type(offset, rs2, DATA_PTR, 2 + (fmt & 1)) | 4,
+            26..=41 => op(self.rng.pick(&[0, 0, 1, 1, 2]), rs2, rm, frd),
+            42..=53 => {
+                let opcode = self.rng.pick(&[0x43, 0x47, 0x4b, 0x4f]);
+                r4_type(rs3, fmt, rs2, rs1, rm, frd, opcode)
+            }
+            54..=56 => op(3, rs2, rm, frd),
+            57..=58 => op(11, 0, rm, frd),
+            59..=63 => op(4, rs2, self.rng.pick(&[0, 1, 2]), frd),
+            64..=67 => op(5, rs2, self.rng.pick(&[0, 1]), frd),
+            68..=73 => op(20, rs2, self.rng.pick(&[0, 1, 2]), x),
+            74..=77 => r4_type(8, fmt, fmt ^ 1, other, rm, frd, OP_FP),
+            78..=82 => op(24, int_type, rm, x),
+            83..=87 => r4_type(26, fmt, int_type, int, rm, frd, OP_FP),
+            88..=90 => op(28, 0, self.rng.pick(&[0, 1]), x),
+            91..=92 => r4_type(30, fmt, 0, int, 0, frd, OP_FP),
+            93..=96 => csr(
+                self.rng.pick(&[1, 2, 3, 5, 6, 7]),
+                self.rng.pick(FP_CSRS),
+                self.rng.pick(&[0, rs1]),
+                x,
+            ),
+            // Most of these are reserved, or belong to Zfa and Zfhmin.
+            _ => op(
+                self.rng.pick(&[4, 5, 8, 11, 20, 24, 26, 28, 30, rs3]),
+                rs2,
+                rm,
+                x,
+            ),
+        }
+    }
+
     fn insn(&mut self) -> u32 {
+        if self.rng.chance(self.fp_share) {
+            return self.fp_insn();
+        }
         let (rd, rs1, rs2) = (self.rd(), self.reg(), self.reg());
         let funct3 = self.rng.below(8) as u32;
         match self.rng.below(100) {
@@ -899,8 +1015,8 @@ impl Generator<'_> {
         let reserved = |r: u32| matches!(r, DATA_PTR | T0 | T1);
         match (quadrant, funct3) {
             (3, _) => None,
-            // FP loads and stores, and a reserved row.
-            (0, 1 | 4 | 5) | (2, 1 | 5) if self.rng.chance(95) => None,
+            // A reserved row.
+            (0, 4) if self.rng.chance(95) => None,
             // Loads and stores: make x8, the data pointer, their base.
             (0, 1..) => (raw >> 2 & 7 != 0 || funct3 >= 4).then_some(raw & !(7 << 7)),
             (0, _) => (raw >> 2 & 7 != 0).then_some(raw),
@@ -918,7 +1034,7 @@ impl Generator<'_> {
         for _ in 0..CODE_INSNS {
             // In pairs, so that branches in units of four bytes mostly land on
             // instructions. Sometimes not, to misalign what follows.
-            if self.rng.chance(40) {
+            if self.rng.chance(if self.fp_share > 50 { 5 } else { 40 }) {
                 let count = if self.rng.chance(90) { 2 } else { 1 };
                 for _ in 0..count {
                     let insn = loop {
@@ -981,6 +1097,12 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
     for reg in (1..30).filter(|&r| r != DATA_PTR) {
         start.ld(reg, 8 * reg as i32, DATA_PTR);
     }
+    start.li(T0, 3 << 13);
+    start.push(csr(CSRRS, 0x300, T0, 0));
+    for reg in 0..32 {
+        let offset = 256 + 8 * reg as i32;
+        start.push(i_type(offset, DATA_PTR, 3, reg, LOAD_FP));
+    }
     start.li(DATA_PTR, DATA_POINTER);
     start.li(T0, SCRATCH);
     start.csrr(T1, 0xf14);
@@ -995,7 +1117,13 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
     }
     s_handler.push(SRET);
 
-    let mut code = Generator { rng, cross_pages }.code();
+    let fp_share = rng.pick(&[25, 95]);
+    let mut generator = Generator {
+        rng,
+        cross_pages,
+        fp_share,
+    };
+    let mut code = generator.code();
     code.resize(code.len().next_multiple_of(4), 0xff);
     // Forward jumps near the end may pass the jump back; they land here.
     let landing = [0xff; 64];
@@ -1006,7 +1134,11 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
     let handler = trap_handler().finish();
     assert!(handler.len() as u64 <= CODE - HANDLER);
     assert!(code.len() as u64 <= CODE_PAGES * PAGE);
-    let data: Vec<u64> = (0..2 * PAGE / 8).map(|_| rng.operand()).collect();
+    let data = (0..2 * PAGE / 8).map(|i| match rng.below(3) {
+        0 => rng.operand(),
+        _ => rng.float(i % 2 == 1),
+    });
+    let data: Vec<u64> = data.collect();
     let bytes = |words: Vec<u64>| words.iter().flat_map(|w| w.to_le_bytes()).collect();
     vec![
         (DRAM_BASE, start.finish()),

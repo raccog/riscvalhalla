@@ -6,12 +6,15 @@ use crate::csr::*;
 use crate::decode::*;
 
 /// The integer base with U-mode, Zicsr, Zicntr and Zifencei, plus the
-/// extensions named here. PMP, H, F, D, V, B and the smaller RVA23 extensions
+/// extensions named here. PMP, H, V, B and the smaller RVA23 extensions
 /// are always left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IsaSubset {
     pub m: bool,
     pub a: bool,
+    pub f: bool,
+    /// Only with F.
+    pub d: bool,
     pub c: bool,
     /// S-mode with Sv39 and Svade.
     pub s: bool,
@@ -19,9 +22,11 @@ pub struct IsaSubset {
 
 impl IsaSubset {
     /// What the RTL core has.
-    pub const RV64IMAC: Self = Self {
+    pub const RV64GC: Self = Self {
         m: true,
         a: true,
+        f: true,
+        d: true,
         c: true,
         s: true,
     };
@@ -30,8 +35,8 @@ impl IsaSubset {
     pub fn from_name(name: &str) -> Result<Option<Self>, String> {
         match name {
             "rva23" => Ok(None),
-            "rv64imac" => Ok(Some(Self::RV64IMAC)),
-            _ => Err(format!("unknown ISA {name:?} (expected rva23 or rv64imac)")),
+            "rv64gc" => Ok(Some(Self::RV64GC)),
+            _ => Err(format!("unknown ISA {name:?} (expected rva23 or rv64gc)")),
         }
     }
 
@@ -39,6 +44,8 @@ impl IsaSubset {
         Self {
             m: misa & MISA_M != 0,
             a: misa & MISA_A != 0,
+            f: misa & MISA_F != 0,
+            d: misa & MISA_D != 0,
             c: misa & MISA_C != 0,
             s: misa & MISA_S != 0,
         }
@@ -48,6 +55,8 @@ impl IsaSubset {
         [
             (self.m, MISA_M),
             (self.a, MISA_A),
+            (self.f, MISA_F),
+            (self.d, MISA_D),
             (self.c, MISA_C),
             (self.s, MISA_S),
         ]
@@ -60,7 +69,7 @@ impl IsaSubset {
     /// full ISA may come out either way, since the hart rejects them itself.
     pub fn permits(&self, insn: Instr) -> bool {
         if insn.is_compressed() {
-            return self.c && Self::permits_compressed(insn);
+            return self.c && self.permits_compressed(insn);
         }
         let (funct3, funct7) = (insn.funct3(), insn.funct7());
         // The base ISA has one alternate funct7, for SUB, SRA and their W forms.
@@ -87,6 +96,13 @@ impl IsaSubset {
                 _ => false,
             },
             OPCODE_AMO => self.a,
+            OPCODE_LOAD_FP | OPCODE_STORE_FP => match funct3 {
+                FUNCT3_FLW => self.f,
+                FUNCT3_FLD => self.d,
+                _ => false,
+            },
+            OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => self.has_format(insn.fmt()),
+            OPCODE_OP_FP => self.permits_fp(insn),
             OPCODE_MISC_MEM => matches!(funct3, FUNCT3_FENCE | FUNCT3_FENCE_I),
             OPCODE_SYSTEM => match funct3 {
                 0 => match insn.funct12() {
@@ -101,10 +117,34 @@ impl IsaSubset {
         }
     }
 
-    fn permits_compressed(insn: Instr) -> bool {
+    fn has_format(&self, fmt: u32) -> bool {
+        match fmt {
+            FMT_S => self.f,
+            FMT_D => self.d,
+            _ => false,
+        }
+    }
+
+    /// OP-FP without half precision and Zfa.
+    fn permits_fp(&self, insn: Instr) -> bool {
+        const FMV_TO_FP: u32 = FUNCT7_FMVWX;
+        let (funct3, rs2) = (insn.funct3(), insn.rs2());
+        self.has_format(insn.fmt())
+            && match insn.funct7() & !0b11 {
+                FUNCT7_FMINMAXS => matches!(funct3, FUNCT3_FMIN | FUNCT3_FMAX),
+                FUNCT7_FCMPS => matches!(funct3, FUNCT3_FLE | FUNCT3_FLT | FUNCT3_FEQ),
+                FUNCT7_FCVT_S_FP => self.d && matches!(rs2, RS2_FCVT_S | RS2_FCVT_D),
+                FUNCT7_FCVT_INT_S => rs2 <= RS2_FCVT_LU,
+                FUNCT7_FMVXW_FCLASS | FMV_TO_FP => rs2 == 0,
+                _ => true,
+            }
+    }
+
+    fn permits_compressed(&self, insn: Instr) -> bool {
         match (insn.quadrant(), insn.funct3_c()) {
-            (QUADRANT0, FUNCT3C_FLD | FUNCT3C_FSD | FUNCT3C_ZCB) => false,
-            (QUADRANT2, FUNCT3C_FLDSP | FUNCT3C_FSDSP) => false,
+            (QUADRANT0, FUNCT3C_FLD | FUNCT3C_FSD) => self.d,
+            (QUADRANT2, FUNCT3C_FLDSP | FUNCT3C_FSDSP) => self.d,
+            (QUADRANT0, FUNCT3C_ZCB) => false,
             // Zcmop
             (QUADRANT1, FUNCT3C_LUI) => insn.rd() == 2 || insn.imm_lui_c() != 0,
             // Zcb's c.mul and unary operations

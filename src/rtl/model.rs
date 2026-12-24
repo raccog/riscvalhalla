@@ -64,6 +64,7 @@ pub struct HartOutputs {
     pub retire_store: bool,
     pub retire_store_len: u8,
     pub retire_irq_lines: u8,
+    pub retire_frd_we: bool,
     pub retire_insn: u32,
     pub imem_req_addr: u64,
     pub imem_resp_rdata: u64,
@@ -77,6 +78,7 @@ pub struct HartOutputs {
     pub retire_store_addr: u64,
     pub retire_store_data: u64,
     pub retire_mtime: u64,
+    pub retire_frd_data: u64,
 }
 
 #[repr(C)]

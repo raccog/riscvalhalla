@@ -29,8 +29,8 @@ pub use model::{HartInputs, HartOutputs, Mode};
 /// A core that retires nothing for this long has hung. WFI does not count.
 const HANG_CYCLES: u64 = 10_000;
 
-/// CSRs change only on traps and SYSTEM instructions, so they are read then,
-/// and this often in case the core changes one when it should not.
+/// CSRs change only on traps and on SYSTEM and floating-point instructions, so they are
+/// read then, and this often in case the core changes one when it should not.
 const CSR_SCAN_INTERVAL: u64 = 64;
 
 #[derive(Debug, Clone, Default)]
@@ -459,6 +459,7 @@ impl RtlCore {
 
     fn commit(&mut self, hart: usize) -> Commit {
         const OPCODE_SYSTEM: u32 = 0x73;
+        const OPCODE_OP_FP: u32 = 0x53;
         let io = self.machine.take_device_accesses(hart);
         let dma = self.machine.take_dma();
         let core = &mut self.cores[hart];
@@ -492,6 +493,9 @@ impl RtlCore {
         if out.retire_rd_we && out.retire_rd != 0 {
             commit.x_writes.push((out.retire_rd, out.retire_rd_data));
         }
+        if out.retire_frd_we {
+            commit.f_writes.push((out.retire_rd, out.retire_frd_data));
+        }
         if out.retire_store {
             commit.stores.push(Store::new(
                 out.retire_store_addr,
@@ -501,7 +505,8 @@ impl RtlCore {
         }
 
         if commit.trap.is_some()
-            || commit.insn & 0x7f == OPCODE_SYSTEM
+            || matches!(commit.insn & 0x7f, OPCODE_SYSTEM | OPCODE_OP_FP)
+            || out.retire_frd_we
             || core.retired.is_multiple_of(CSR_SCAN_INTERVAL)
         {
             for (addr, value) in self.machine.model.csrs(hart) {

@@ -78,6 +78,8 @@ module tb_top
     output logic         retire_rd_we[HARTS],
     output logic [4:0]  retire_rd[HARTS],
     output logic [63:0] retire_rd_data[HARTS],
+    output logic         retire_frd_we[HARTS],
+    output logic [63:0] retire_frd_data[HARTS],
     output logic         retire_store[HARTS],
     output logic [63:0] retire_store_addr[HARTS],
     output logic [3:0]  retire_store_len[HARTS],
@@ -240,6 +242,8 @@ module tb_top
         .retire_rd_we(retire_rd_we[h]),
         .retire_rd(retire_rd[h]),
         .retire_rd_data(retire_rd_data[h]),
+        .retire_frd_we(retire_frd_we[h]),
+        .retire_frd_data(retire_frd_data[h]),
         .retire_store(retire_store[h]),
         .retire_store_addr(retire_store_addr[h]),
         .retire_store_len(retire_store_len[h]),
@@ -280,6 +284,12 @@ module tb_top
     assign dmem_resp_sc_fail[h] = !bare && cd_resp_sc_fail[h];
     assign dmem_resp_walk[h]    = core.dmem_for_ptw_q;
 
+    // mstatus and sstatus as the last instruction to finish left them, which their
+    // registers show a cycle later.
+    logic [63:0] fs_mask, fs_now;
+    assign fs_mask = 64'h8000_0000_0000_6000;
+    assign fs_now  = {core.csr.fs_now == 2'd3, 48'b0, core.csr.fs_now, 13'b0};
+
     logic [11:0] addr;
     logic [63:0] value;
     assign csr_addr[h]  = addr;
@@ -290,7 +300,7 @@ module tb_top
       value = '0;
       case (csr_index)
         0: {addr, value} = {CSR_MISA, core.csr.MISA};
-        1: {addr, value} = {CSR_MSTATUS, core.csr.mstatus};
+        1: {addr, value} = {CSR_MSTATUS, (core.csr.mstatus & ~fs_mask) | fs_now};
         2: {addr, value} = {CSR_MIE, core.csr.mie_reg_q};
         3: {addr, value} = {CSR_MTVEC, core.csr.mtvec_q};
         4: {addr, value} = {CSR_MCOUNTEREN, core.csr.mcounteren_q};
@@ -301,7 +311,7 @@ module tb_top
         9: {addr, value} = {CSR_MCAUSE, core.csr.mcause_q};
         10: {addr, value} = {CSR_MTVAL, core.csr.mtval_q};
         11: {addr, value} = {CSR_MINSTRET, core.csr.minstret_q};
-        12: {addr, value} = {CSR_SSTATUS, core.csr.sstatus};
+        12: {addr, value} = {CSR_SSTATUS, (core.csr.sstatus & ~fs_mask) | fs_now};
         13: {addr, value} = {CSR_STVEC, core.csr.stvec_q};
         14: {addr, value} = {CSR_SCOUNTEREN, core.csr.scounteren_q};
         15: {addr, value} = {CSR_SENVCFG, core.csr.senvcfg};
@@ -313,6 +323,7 @@ module tb_top
         21: {addr, value} = {CSR_MEDELEG, core.csr.medeleg_q};
         22: {addr, value} = {CSR_MIDELEG, core.csr.mideleg_q};
         23: {addr, value} = {CSR_MIP, core.csr.mip_stored};
+        24: {addr, value} = {CSR_FCSR, 56'b0, core.csr.frm_q, core.csr.fflags_now};
         default: ;
       endcase
     end

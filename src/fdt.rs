@@ -220,7 +220,14 @@ const ISA_EXTENSIONS: &[&str] = &[
 
 /// The devicetree's names for a narrowed hart: single letters, then the rest.
 fn narrowed_isa(isa: IsaSubset) -> (String, Vec<&'static str>) {
-    let letters = [(true, "i"), (isa.m, "m"), (isa.a, "a"), (isa.c, "c")];
+    let letters = [
+        (true, "i"),
+        (isa.m, "m"),
+        (isa.a, "a"),
+        (isa.f, "f"),
+        (isa.d, "d"),
+        (isa.c, "c"),
+    ];
     let mut names: Vec<&str> = letters
         .into_iter()
         .filter_map(|(present, name)| present.then_some(name))
@@ -435,8 +442,8 @@ mod tests {
 
     #[test]
     fn narrowed_hart_is_described_without_what_it_lacks() {
-        let isa = IsaSubset::from_name("rv64imac").unwrap();
-        assert_eq!(isa, Some(IsaSubset::RV64IMAC));
+        let isa = IsaSubset::from_name("rv64gc").unwrap();
+        assert_eq!(isa, Some(IsaSubset::RV64GC));
         let dtb = build_linux_dtb(&LinuxDtbConfig {
             dram_base: DRAM_BASE,
             dram_size: 256 * 1024 * 1024,
@@ -448,9 +455,16 @@ mod tests {
             has_virtio_blk: false,
         });
         let text = String::from_utf8_lossy(&dtb);
-        assert!(text.contains("rv64imac_"));
+        assert!(text.contains("rv64imafdc_"));
         assert!(text.contains("\0zifencei\0"));
-        for absent in ["\0f\0", "\0d\0", "\0v\0", "\0h\0", "\0sstc\0", "cbom-block-size"] {
+        for absent in [
+            "\0zfa\0",
+            "\0zfhmin\0",
+            "\0v\0",
+            "\0h\0",
+            "\0sstc\0",
+            "cbom-block-size",
+        ] {
             assert!(!text.contains(absent), "{absent:?} in the device tree");
         }
     }

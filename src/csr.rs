@@ -828,7 +828,12 @@ impl Csrs {
         let mut mstatus_fixed = MSTATUS_UXL_MASK;
         let mut interrupts = MIP_MSIP | MIP_MTIP | MIP_MEIP;
         let s_interrupts = MIP_SSIP | MIP_STIP | MIP_SEIP;
-        let sstatus = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
+        let mut sstatus = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_SUM | MSTATUS_MXR;
+        if isa.f {
+            mstatus |= MSTATUS_FS_MASK;
+            mstatus_fixed |= MSTATUS_SD;
+            sstatus |= MSTATUS_FS_MASK;
+        }
         if isa.s {
             mstatus |= sstatus | MSTATUS_TVM | MSTATUS_TSR;
             mstatus_fixed |= MSTATUS_SXL_MASK;
@@ -852,8 +857,9 @@ impl Csrs {
                 | MISA | MTVEC | MSCRATCH | MCAUSE | MTVAL | MCYCLE | MINSTRET => {
                     (entry.write_mask, entry.read_mask)
                 }
+                FFLAGS | FRM | FCSR if isa.f => (entry.write_mask, entry.read_mask),
                 _ if !isa.s => return false,
-                SSTATUS => (sstatus, sstatus | MSTATUS_UXL_MASK),
+                SSTATUS => (sstatus, sstatus | mstatus_fixed & !MSTATUS_SXL_MASK),
                 SIE => (s_interrupts, s_interrupts),
                 SIP => (MIP_SSIP, s_interrupts),
                 SCOUNTEREN => (COUNTERS, COUNTERS),

@@ -96,6 +96,8 @@ module soc
         .retire_rd_we(),
         .retire_rd(),
         .retire_rd_data(),
+        .retire_frd_we(),
+        .retire_frd_data(),
         .retire_store(),
         .retire_store_addr(),
         .retire_store_len(),

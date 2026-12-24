@@ -33,6 +33,14 @@ module csr
     input  logic        mret,
     input  logic        sret,
     input  logic        retire,
+
+    // What an instruction that finished in the cycle before did to the floating-point
+    // state: the flags it raises, and whether it wrote a register.
+    input  logic [4:0]  fp_flags,
+    input  logic        fp_written,
+    output logic        fp_on,
+    output logic [2:0]  frm,
+
     output logic [63:0] trap_vector,
     output logic [63:0] epc,        // where MRET or, with `sret`, SRET goes
 
@@ -51,7 +59,7 @@ module csr
     output logic [15:0] satp_asid,
     output logic [43:0] satp_ppn
 );
-  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
+  localparam logic [63:0] MISA = {2'd2, 36'b0, 26'((1 << 0) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20))};
   localparam logic [63:0] S_IRQS = (1 << IRQ_SSI) | (1 << IRQ_STI) | (1 << IRQ_SEI);
   localparam logic [63:0] M_IRQS = (1 << IRQ_MSI) | (1 << IRQ_MTI) | (1 << IRQ_MEI);
   // Every cause up to 15 but the reserved ones and ecall from M-mode.
@@ -75,6 +83,11 @@ module csr
   logic [15:0] satp_asid_q;
   logic [43:0] satp_ppn_q;
   logic [63:0] mcycle_q, minstret_q;
+  logic [1:0]  fs_q;
+  logic [4:0]  fflags_q;
+  logic [2:0]  frm_q;
+
+  localparam logic [1:0] FS_OFF = 2'd0, FS_DIRTY = 2'd3;
 
   assign privilege = priv_q;
   assign tvm       = tvm_q;
@@ -86,6 +99,16 @@ module csr
   assign satp_sv39 = satp_sv39_q;
   assign satp_asid = satp_asid_q;
   assign satp_ppn  = satp_ppn_q;
+  assign fp_on     = fs_q != FS_OFF;
+  assign frm       = frm_q;
+
+  // These hold what the last instruction to finish left, a cycle before the registers
+  // do. A CSR instruction takes two cycles, and so can read the registers. Flags that were
+  // set already do not make the state dirty.
+  logic [1:0] fs_now;
+  logic [4:0] fflags_now;
+  assign fflags_now = fflags_q | fp_flags;
+  assign fs_now     = fp_written || fflags_now != fflags_q ? FS_DIRTY : fs_q;
 
   // ------------------------------------------------------------ read side
 
@@ -96,9 +119,11 @@ module csr
     sstatus[1] = sie_q;
     sstatus[5] = spie_q;
     sstatus[8] = spp_q;
+    sstatus[14:13] = fs_q;
     sstatus[18] = sum_q;
     sstatus[19] = mxr_q;
     sstatus[33:32] = 2'd2;  // UXL
+    sstatus[63] = fs_q == FS_DIRTY;  // SD
 
     mstatus = sstatus;
     mstatus[3] = mie_q;
@@ -136,6 +161,9 @@ module csr
     exists = 1'b1;
     rdata  = '0;
     unique case (addr) inside
+      CSR_FFLAGS:                rdata = {59'b0, fflags_q};
+      CSR_FRM:                   rdata = {61'b0, frm_q};
+      CSR_FCSR:                  rdata = {56'b0, frm_q, fflags_q};
       CSR_CYCLE, CSR_MCYCLE:     rdata = mcycle_q;
       CSR_TIME:                  rdata = mtime;
       CSR_INSTRET, CSR_MINSTRET: rdata = minstret_q;
@@ -183,6 +211,7 @@ module csr
       || priv_q < priv_t'(addr[9:8])
       || (writes && addr[11:10] == 2'b11)
       || (addr == CSR_SATP && priv_q == PRIV_S && tvm_q)
+      || (addr inside {CSR_FFLAGS, CSR_FRM, CSR_FCSR} && !fp_on)
       || counter_denied);
 
   // ----------------------------------------------------------- write side
@@ -259,14 +288,24 @@ module csr
       menvcfg_fiom_q  <= 1'b0;
       mcycle_q        <= '0;
       minstret_q      <= '0;
+      fs_q            <= FS_OFF;
+      fflags_q        <= '0;
+      frm_q           <= '0;
     end else begin
+      fs_q     <= fs_now;
+      fflags_q <= fflags_now;
+
       if (!inhibit_cycle) mcycle_q <= mcycle_q + 64'd1;
       if (retire && !inhibit_instret) minstret_q <= minstret_q + 64'd1;
 
       // Later assignments win, so a write to a counter replaces its increment.
       if (we)
         unique case (addr)
+          CSR_FFLAGS: {fs_q, fflags_q} <= {FS_DIRTY, wdata[4:0]};
+          CSR_FRM:    {fs_q, frm_q} <= {FS_DIRTY, wdata[2:0]};
+          CSR_FCSR:   {fs_q, frm_q, fflags_q} <= {FS_DIRTY, wdata[7:0]};
           CSR_SSTATUS, CSR_MSTATUS: begin
+            fs_q   <= wdata[14:13];
             sie_q  <= wdata[1];
             spie_q <= wdata[5];
             spp_q  <= wdata[8];

@@ -22,8 +22,8 @@ const ISA: &str = "rv64imafdcbvh\
     _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl\
     _sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
 
-/// `IsaSubset::RV64IMAC`.
-const RV64IMAC: &str = "rv64imac_zicsr_zifencei_zicntr\
+/// `IsaSubset::RV64GC`.
+const RV64GC: &str = "rv64gc_zicsr_zifencei_zicntr\
     _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
     _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
@@ -89,7 +89,7 @@ pub struct SpikeReference {
     hw_ad_update: bool,
     /// The block that a CBO.ZERO wrote in the last step. Spike does not log it.
     zeroed_block: Option<u64>,
-    /// The hart is a core with part of the ISA, and so without F.
+    /// The hart is a core with part of the ISA.
     narrowed: bool,
 }
 
@@ -107,7 +107,7 @@ impl SpikeReference {
     pub fn new(hart: &Hart) -> Result<Self, String> {
         match hart.csrs.isa {
             None => Self::with_isa(hart, ISA, "MSU", PMP_COUNT),
-            Some(IsaSubset::RV64IMAC) => Self::with_isa(hart, RV64IMAC, "MSU", 0),
+            Some(IsaSubset::RV64GC) => Self::with_isa(hart, RV64GC, "MSU", 0),
             Some(other) => Err(format!("no Spike ISA string for {other:?}")),
         }
     }
@@ -326,8 +326,6 @@ impl Reference for SpikeReference {
             // Plain storage on the hart. Spike has no triggers.
             TDATA2 => u64::MAX,
             MENVCFG if self.hw_ad_update => MENVCFG_ADUE,
-            // Without F, a hart with S-mode may keep FS or hold it at zero.
-            MSTATUS | SSTATUS if self.narrowed => MSTATUS_FS_MASK | MSTATUS_SD,
             // The hart marks the FP state Dirty when fflags changes, and Spike
             // when it could have changed.
             MSTATUS | SSTATUS | VSSTATUS

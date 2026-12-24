@@ -10,8 +10,7 @@ use std::process::Command;
 mod elf_discovery;
 
 use elf_discovery::{
-    ARCH_RV64IMAC_TESTS_DIR, ARCH_TESTS_DIR, RISCV_TESTS_DIR, discover_arch_tests,
-    discover_riscv_tests,
+    ARCH_RTL_TESTS_DIR, ARCH_TESTS_DIR, RISCV_TESTS_DIR, discover_arch_tests, discover_riscv_tests,
 };
 
 fn split_suite_and_case(name: &str) -> Option<(&str, &str)> {
@@ -130,7 +129,7 @@ const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
 
 // Sail 0.13.1 makes mhpmcounter3-31 and mhpmevent3-31 part of Zihpm, so without
 // it these expect traps. They belong to M-mode, and read as zero if unused.
-const IGNORED_ARCH_RV64IMAC_TESTS: &[&str] = &[
+const IGNORED_ARCH_RTL_TESTS: &[&str] = &[
     "priv/Sm/Sm_mcsr_access-00.elf",
     "priv/Sm/Sm_mcsr_cntr-00.elf",
     "priv/Sm/Sm_mcsr_walk-03.elf",
@@ -146,8 +145,8 @@ const IGNORED_ARCH_RV64IMAC_TESTS: &[&str] = &[
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
 const RTL_RISCV_TEST_SUITES: &[&str] = &[
-    "rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uc-p", "rv64mi-p", "rv64si-p", "rv64ui-v", "rv64um-v",
-    "rv64ua-v", "rv64uc-v",
+    "rv64ui-p", "rv64um-p", "rv64ua-p", "rv64uf-p", "rv64ud-p", "rv64uc-p", "rv64mi-p", "rv64si-p",
+    "rv64ui-v", "rv64um-v", "rv64ua-v", "rv64uf-v", "rv64ud-v", "rv64uc-v",
 ];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.
@@ -162,8 +161,8 @@ fn arch_ignore_reason(rel_path: &str) -> Option<&'static str> {
         .find_map(|&(test, reason)| (test == rel_path).then_some(reason))
 }
 
-fn arch_rv64imac_ignore_reason(rel_path: &str) -> Option<&'static str> {
-    IGNORED_ARCH_RV64IMAC_TESTS
+fn arch_rtl_ignore_reason(rel_path: &str) -> Option<&'static str> {
+    IGNORED_ARCH_RTL_TESTS
         .contains(&rel_path)
         .then_some("Sail 0.13.1 reference traps on the unused mhpmcounter and mhpmevent CSRs")
 }
@@ -259,20 +258,20 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     // These are optional, so their absence must not make Cargo rerun this
     // script every time. If they appear unnoticed, `every_built_elf_has_a_test`
     // says so.
-    let arch_dir = manifest_dir.join(ARCH_RV64IMAC_TESTS_DIR);
+    let arch_dir = manifest_dir.join(ARCH_RTL_TESTS_DIR);
     let elfs = discover_arch_tests(&arch_dir);
     if !elfs.is_empty() {
         println!("cargo::rerun-if-changed={}", arch_dir.display());
     } else if env::var_os("CARGO_FEATURE_RTL").is_some() {
         println!(
-            "cargo::warning=the RTL core will run no arch tests: none in {} (run `make riscv-arch-test ISA=rv64imac` first)",
+            "cargo::warning=the RTL core will run no arch tests: none in {} (run `make riscv-arch-test ISA=rv64gc` first)",
             arch_dir.display()
         );
     }
     write_arch_tests(
-        &out_dir.join("arch_rv64imac_tests_gen.rs"),
+        &out_dir.join("arch_rtl_tests_gen.rs"),
         &elfs,
-        arch_rv64imac_ignore_reason,
+        arch_rtl_ignore_reason,
     );
 }
 

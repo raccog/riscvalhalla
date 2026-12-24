@@ -155,7 +155,7 @@
       // - "ExtContext_FourState" allows all values {Off, Initial, Clean, Dirty}.
       // - "ExtContext_TwoState" allows {Off, Dirty}, and writes of Initial and Clean get written as Dirty.
       // - "ExtContext_Off" allows only {Off}.  This makes the field read-only zero.
-      "fs_legal_states": "ExtContext_Off",
+      "fs_legal_states": "ExtContext_FourState",
       "vs_legal_states": "ExtContext_Off"
     },
     // Set the version of the privileged ISA. `"Privileged_ISA_1_13"`
@@ -443,7 +443,7 @@
       "supported": true
     },
     "F": {
-      "supported": false,
+      "supported": true,
       // When to set mstatus[FS] and mstatus[SD] to 1, as a result of fflags
       // being set. There are three options:
       //
@@ -456,7 +456,7 @@
       "fflags_dirty_policy": "Fflags_Dirty_Precise"
     },
     "D": {
-      "supported": false
+      "supported": true
     },
     "V": {
       // `support_level` must be one of the below strings:
@@ -644,7 +644,7 @@
       "supported": false
     },
     "Zcd": {
-      "supported": false
+      "supported": true
     },
     "Zcb": {
       "supported": false

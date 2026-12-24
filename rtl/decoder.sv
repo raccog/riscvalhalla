@@ -4,6 +4,8 @@ module decoder
   import riscv_pkg::*;
 (
     input  logic [31:0] insn,
+    input  logic        fp_on,  // mstatus.FS lets floating-point instructions run
+    input  logic [2:0]  frm,
     output ctrl_t       ctrl
 );
   logic [6:0] opcode;
@@ -21,6 +23,13 @@ module decoder
   assign imm_u = {{32{insn[31]}}, insn[31:12], 12'b0};
   assign imm_j = {{43{insn[31]}}, insn[31], insn[19:12], insn[20], insn[30:21], 1'b0};
 
+  // What an instruction with a rounding mode in funct3 uses. The modes from 5 up are
+  // reserved, also for an operation that is always exact.
+  logic [2:0] rm;
+  logic       rm_legal;
+  assign rm       = funct3 == 3'b111 ? frm : funct3;
+  assign rm_legal = rm <= 3'd4;
+
   always_comb begin
     ctrl = '{
         unit: UNIT_ILLEGAL,
@@ -31,6 +40,9 @@ module decoder
         rs1_re: 1'b1,
         rs2_re: 1'b0,
         rd_we: 1'b0,
+        frs_re: 3'b000,
+        frd_we: 1'b0,
+        fpu: '{op: FP_ADD, dbl: insn[25], variant: funct3[1:0], rm: rm},
         serial: 1'b0,
         imm: imm_i
     };
@@ -86,6 +98,106 @@ module decoder
         ctrl.unit = UNIT_STORE;
         ctrl.imm  = imm_s;
         ctrl.rs2_re = 1'b1;
+      end
+
+      OP_LOAD_FP:
+      if (fp_on && funct3 inside {3'b010, 3'b011}) begin
+        ctrl.unit   = UNIT_LOAD;
+        ctrl.frd_we = 1'b1;
+      end
+
+      OP_STORE_FP:
+      if (fp_on && funct3 inside {3'b010, 3'b011}) begin
+        ctrl.unit   = UNIT_STORE;
+        ctrl.imm    = imm_s;
+        ctrl.frs_re = 3'b010;
+      end
+
+      OP_MADD, OP_MSUB, OP_NMSUB, OP_NMADD: begin
+        ctrl.rs1_re      = 1'b0;
+        ctrl.frs_re      = 3'b111;
+        ctrl.frd_we      = 1'b1;
+        ctrl.fpu.op      = FP_FMA;
+        ctrl.fpu.variant = opcode[3:2];
+        if (fp_on && !insn[26] && rm_legal) ctrl.unit = UNIT_FP;
+      end
+
+      OP_FP: begin
+        ctrl.rs1_re = 1'b0;
+        ctrl.frs_re = 3'b011;
+        ctrl.frd_we = 1'b1;
+        ctrl.unit   = UNIT_FP;
+        unique case (funct7[6:2])
+          5'b00000, 5'b00001: begin
+            ctrl.fpu.op      = FP_ADD;
+            ctrl.fpu.variant = {1'b0, funct7[2]};
+            if (!rm_legal) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b00010: begin
+            ctrl.fpu.op = FP_MUL;
+            if (!rm_legal) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b00011: begin
+            ctrl.fpu.op = FP_DIV;
+            if (!rm_legal) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b01011: begin
+            ctrl.fpu.op = FP_SQRT;
+            ctrl.frs_re = 3'b001;
+            if (!rm_legal || insn[24:20] != 5'd0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b00100: begin
+            ctrl.fpu.op = FP_SIGN;
+            if (funct3 > 3'd2) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b00101: begin
+            ctrl.fpu.op = FP_MINMAX;
+            if (funct3 > 3'd1) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b10100: begin
+            ctrl.fpu.op = FP_COMPARE;
+            ctrl.rd_we  = 1'b1;
+            ctrl.frd_we = 1'b0;
+            if (funct3 > 3'd2) ctrl.unit = UNIT_ILLEGAL;
+          end
+          // From the other of the two formats.
+          5'b01000: begin
+            ctrl.fpu.op = FP_CONVERT;
+            ctrl.frs_re = 3'b001;
+            if (!rm_legal || insn[24:20] != {4'b0, !insn[25]}) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b11000: begin
+            ctrl.fpu.op      = FP_TO_INT;
+            ctrl.fpu.variant = insn[21:20];
+            ctrl.frs_re      = 3'b001;
+            ctrl.rd_we       = 1'b1;
+            ctrl.frd_we      = 1'b0;
+            if (!rm_legal || insn[24:22] != 3'd0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b11010: begin
+            ctrl.fpu.op      = FP_FROM_INT;
+            ctrl.fpu.variant = insn[21:20];
+            ctrl.frs_re      = 3'b000;
+            ctrl.rs1_re      = 1'b1;
+            if (!rm_legal || insn[24:22] != 3'd0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b11100: begin
+            ctrl.fpu.op = funct3[0] ? FP_CLASS : FP_TO_X;
+            ctrl.frs_re = 3'b001;
+            ctrl.rd_we  = 1'b1;
+            ctrl.frd_we = 1'b0;
+            if (funct3 > 3'd1 || insn[24:20] != 5'd0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          5'b11110: begin
+            ctrl.fpu.op = FP_FROM_X;
+            ctrl.frs_re = 3'b000;
+            ctrl.rs1_re = 1'b1;
+            if (funct3 != 3'd0 || insn[24:20] != 5'd0) ctrl.unit = UNIT_ILLEGAL;
+          end
+          default: ctrl.unit = UNIT_ILLEGAL;
+        endcase
+        // Half and quad precision.
+        if (!fp_on || insn[26]) ctrl.unit = UNIT_ILLEGAL;
       end
 
       OP_IMM, OP_IMM_32: begin

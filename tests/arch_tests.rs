@@ -5,7 +5,7 @@ use std::path::Path;
 mod elf_discovery;
 
 use elf_discovery::{
-    ARCH_RV64IMAC_TESTS_DIR, ARCH_TESTS_DIR, assert_up_to_date, discover_arch_tests,
+    ARCH_RTL_TESTS_DIR, ARCH_TESTS_DIR, assert_up_to_date, discover_arch_tests,
 };
 use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::platform::{TOHOST_PASS, setup_arch_platform};
@@ -101,20 +101,20 @@ fn every_built_elf_has_a_test() {
 
 include!(concat!(env!("OUT_DIR"), "/arch_tests_gen.rs"));
 
-/// The tests built with ISA=rv64imac, on a hart that has only that.
+/// The tests built with ISA=rv64gc, on a hart that has only that.
 #[allow(dead_code)] // The tests are optional.
-mod rv64imac {
+mod rv64gc {
     use super::*;
 
     fn run_arch_test(rel_path: &str) {
-        run(ARCH_RV64IMAC_TESTS_DIR, rel_path, Some(IsaSubset::RV64IMAC));
+        run(ARCH_RTL_TESTS_DIR, rel_path, Some(IsaSubset::RV64GC));
     }
 
     #[test]
     fn every_built_elf_has_a_test() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(ARCH_RV64IMAC_TESTS_DIR);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(ARCH_RTL_TESTS_DIR);
         assert_up_to_date(GENERATED_FOR, &discover_arch_tests(&dir));
     }
 
-    include!(concat!(env!("OUT_DIR"), "/arch_rv64imac_tests_gen.rs"));
+    include!(concat!(env!("OUT_DIR"), "/arch_rtl_tests_gen.rs"));
 }

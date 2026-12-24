@@ -27,6 +27,13 @@ package riscv_pkg;
   localparam logic [6:0] OP_REG_32    = 7'b0111011;
   localparam logic [6:0] OP_MISC_MEM  = 7'b0001111;
   localparam logic [6:0] OP_SYSTEM    = 7'b1110011;
+  localparam logic [6:0] OP_LOAD_FP   = 7'b0000111;
+  localparam logic [6:0] OP_STORE_FP  = 7'b0100111;
+  localparam logic [6:0] OP_FP        = 7'b1010011;
+  localparam logic [6:0] OP_MADD      = 7'b1000011;
+  localparam logic [6:0] OP_MSUB      = 7'b1000111;
+  localparam logic [6:0] OP_NMSUB     = 7'b1001011;
+  localparam logic [6:0] OP_NMADD     = 7'b1001111;
 
   // What the pipeline has to do with an instruction. Anything that only needs
   // the ALU and a register write is UNIT_ALU.
@@ -39,6 +46,7 @@ package riscv_pkg;
     UNIT_STORE,
     UNIT_MUL,
     UNIT_DIV,
+    UNIT_FP,
     UNIT_LR,
     UNIT_SC,
     UNIT_AMO,
@@ -72,6 +80,31 @@ package riscv_pkg;
     A_ZERO
   } alu_a_t;
 
+  typedef enum logic [3:0] {
+    FP_ADD,
+    FP_MUL,
+    FP_FMA,
+    FP_DIV,
+    FP_SQRT,
+    FP_CONVERT,   // between single and double
+    FP_FROM_INT,
+    FP_TO_INT,
+    FP_SIGN,      // the operations below round nothing
+    FP_MINMAX,
+    FP_COMPARE,
+    FP_CLASS,
+    FP_TO_X,
+    FP_FROM_X
+  } fpu_op_t;
+
+  typedef struct packed {
+    fpu_op_t    op;
+    logic       dbl;      // the result is a double, or the operand if that is an integer
+    logic [1:0] variant;  // funct3 of FP_SIGN, FP_MINMAX and FP_COMPARE; the integer type,
+                          // W, WU, L or LU; what to negate, the product and the addend
+    logic [2:0] rm;       // never dynamic
+  } fpu_ctrl_t;
+
   typedef struct packed {
     unit_t       unit;
     alu_op_t     alu_op;
@@ -81,6 +114,9 @@ package riscv_pkg;
     logic        rs1_re;   // reads the register, and so may have to wait for it
     logic        rs2_re;
     logic        rd_we;
+    logic [2:0]  frs_re;   // the same for the floating-point registers
+    logic        frd_we;
+    fpu_ctrl_t   fpu;
     logic        serial;   // nothing younger may leave decode until it is done
     logic [63:0] imm;
   } ctrl_t;
@@ -190,6 +226,9 @@ package riscv_pkg;
   localparam int IRQ_SEI = 9;
   localparam int IRQ_MEI = 11;
 
+  localparam logic [11:0] CSR_FFLAGS        = 12'h001;
+  localparam logic [11:0] CSR_FRM           = 12'h002;
+  localparam logic [11:0] CSR_FCSR          = 12'h003;
   localparam logic [11:0] CSR_CYCLE         = 12'hc00;
   localparam logic [11:0] CSR_TIME          = 12'hc01;
   localparam logic [11:0] CSR_INSTRET       = 12'hc02;

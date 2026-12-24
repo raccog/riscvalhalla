@@ -38,8 +38,8 @@
 			compatible = "riscv";
 			clock-frequency = <48000000>;
 			riscv,isa-base = "rv64i";
-			riscv,isa = "rv64imac_zicntr_zicsr_zifencei";
-			riscv,isa-extensions = "i", "m", "a", "c", "zicntr", "zicsr", "zifencei";
+			riscv,isa = "rv64imafdc_zicntr_zicsr_zifencei";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei";
 			mmu-type = "riscv,sv39";
 			i-cache-size = <0x4000>;
 			i-cache-sets = <64>;
@@ -62,8 +62,8 @@
 			compatible = "riscv";
 			clock-frequency = <48000000>;
 			riscv,isa-base = "rv64i";
-			riscv,isa = "rv64imac_zicntr_zicsr_zifencei";
-			riscv,isa-extensions = "i", "m", "a", "c", "zicntr", "zicsr", "zifencei";
+			riscv,isa = "rv64imafdc_zicntr_zicsr_zifencei";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicntr", "zicsr", "zifencei";
 			mmu-type = "riscv,sv39";
 			i-cache-size = <0x4000>;
 			i-cache-sets = <64>;

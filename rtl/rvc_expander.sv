@@ -1,4 +1,4 @@
-// Rewrites a 16-bit instruction (Zca) as the 32-bit one it stands for, so that
+// Rewrites a 16-bit instruction (Zca and Zcd) as the 32-bit one it stands for, so that
 // nothing after fetch has to know about C. Reserved encodings, and those of the
 // extensions the core lacks, become the all-zero word, which is illegal.
 module rvc_expander
@@ -39,8 +39,8 @@ module rvc_expander
   endfunction
 
   function automatic logic [31:0] s_type(logic [11:0] i, logic [4:0] src, logic [4:0] rs1,
-                                         logic [2:0] funct3);
-    return {i[11:5], src, rs1, funct3, i[4:0], OP_STORE};
+                                         logic [2:0] funct3, logic [6:0] opcode);
+    return {i[11:5], src, rs1, funct3, i[4:0], opcode};
   endfunction
 
   function automatic logic [31:0] r_type(logic alternate, logic [4:0] src, logic [4:0] rs1,
@@ -53,10 +53,12 @@ module rvc_expander
     unique case ({c[1:0], c[15:13]})
       // ------------------------------------------------------- quadrant 0
       {2'b00, 3'b000}: if (uimm_4spn != '0) insn = i_type(uimm_4spn, SP, 3'b000, rd_short, OP_IMM);
+      {2'b00, 3'b001}: insn = i_type(uimm_double, rs1_short, 3'b011, rd_short, OP_LOAD_FP);
       {2'b00, 3'b010}: insn = i_type(uimm_word, rs1_short, 3'b010, rd_short, OP_LOAD);
       {2'b00, 3'b011}: insn = i_type(uimm_double, rs1_short, 3'b011, rd_short, OP_LOAD);
-      {2'b00, 3'b110}: insn = s_type(uimm_word, rs2_short, rs1_short, 3'b010);
-      {2'b00, 3'b111}: insn = s_type(uimm_double, rs2_short, rs1_short, 3'b011);
+      {2'b00, 3'b101}: insn = s_type(uimm_double, rs2_short, rs1_short, 3'b011, OP_STORE_FP);
+      {2'b00, 3'b110}: insn = s_type(uimm_word, rs2_short, rs1_short, 3'b010, OP_STORE);
+      {2'b00, 3'b111}: insn = s_type(uimm_double, rs2_short, rs1_short, 3'b011, OP_STORE);
 
       // ------------------------------------------------------- quadrant 1
       {2'b01, 3'b000}: insn = i_type(imm, rd, 3'b000, rd, OP_IMM);
@@ -93,14 +95,16 @@ module rvc_expander
 
       // ------------------------------------------------------- quadrant 2
       {2'b10, 3'b000}: insn = i_type({6'b0, c[12], c[6:2]}, rd, 3'b001, rd, OP_IMM);
+      {2'b10, 3'b001}: insn = i_type(uimm_double_sp, SP, 3'b011, rd, OP_LOAD_FP);
       {2'b10, 3'b010}: if (rd != X0) insn = i_type(uimm_word_sp, SP, 3'b010, rd, OP_LOAD);
       {2'b10, 3'b011}: if (rd != X0) insn = i_type(uimm_double_sp, SP, 3'b011, rd, OP_LOAD);
       {2'b10, 3'b100}:
       if (rs2 != X0) insn = {7'b0, rs2, c[12] ? rd : X0, 3'b000, rd, OP_REG};    // add, mv
       else if (rd != X0) insn = i_type('0, rd, 3'b000, c[12] ? RA : X0, OP_JALR);
       else if (c[12]) insn = 32'h0010_0073;                                     // ebreak
-      {2'b10, 3'b110}: insn = s_type(store_word_sp, rs2, SP, 3'b010);
-      {2'b10, 3'b111}: insn = s_type(store_double_sp, rs2, SP, 3'b011);
+      {2'b10, 3'b101}: insn = s_type(store_double_sp, rs2, SP, 3'b011, OP_STORE_FP);
+      {2'b10, 3'b110}: insn = s_type(store_word_sp, rs2, SP, 3'b010, OP_STORE);
+      {2'b10, 3'b111}: insn = s_type(store_double_sp, rs2, SP, 3'b011, OP_STORE);
       default: ;
     endcase
   end

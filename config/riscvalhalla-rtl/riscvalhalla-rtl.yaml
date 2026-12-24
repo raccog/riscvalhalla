@@ -3,14 +3,17 @@
 $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
-name: riscvalhalla-rv64imac
-description: RV64IMAC + Zicntr/Zicsr/Zifencei with S/U modes, Sv39 and Svade - the riscvalhalla RTL core, and the simulator with --isa rv64imac
+name: riscvalhalla-rtl
+description: RV64GC + Zicntr/Zicsr/Zifencei with S/U modes, Sv39 and Svade - the riscvalhalla RTL core, and the simulator with --isa rv64gc
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
+  - { name: F, version: "= 2.2.0" }
+  - { name: D, version: "= 2.2.0" }
   - { name: C, version: "= 2.0" }
   - { name: Zca, version: "= 1.0.0" }
+  - { name: Zcd, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zmmul, version: "= 1.0.0" }
@@ -44,6 +47,11 @@ params:
   LRSC_MISALIGNED_BEHAVIOR: always raise misaligned exception
   LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
   MISALIGNED_AMO: false
+  # F params
+  MUTABLE_MISA_F: false
+  HW_MSTATUS_FS_DIRTY_UPDATE: precise
+  # D params
+  MUTABLE_MISA_D: false
   # C params
   MUTABLE_MISA_C: false
   # Zicntr params
@@ -60,7 +68,7 @@ params:
   STVEC_BASE_ALIGNMENT_VECTORED: 4
   STVAL_WIDTH: 64
   TRAP_ON_ECALL_FROM_S: true
-  MSTATUS_FS_LEGAL_VALUES: [0]
+  MSTATUS_FS_LEGAL_VALUES: [0, 1, 2, 3]
   MSTATUS_VS_LEGAL_VALUES: [0]
   REPORT_VA_IN_STVAL_ON_BREAKPOINT: true
   REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED: true
