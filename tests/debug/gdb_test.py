@@ -2,6 +2,7 @@
 """Tests debugging as it is used: GDB, OpenOCD, and the simulated board's JTAG port.
 
     tests/debug/gdb_test.py --harts 2 target/soc/sim2/Vsoc target/debug-target.elf
+    tests/debug/gdb_test.py --harts 2 board target/debug-target.elf     # the real one
 
 dmi_test.py has the details; this is about whether OpenOCD agrees with the hardware on them.
 """
@@ -14,10 +15,13 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.join(HERE, "../../tools/openocd/sim.cfg")
+CONFIGS = os.path.join(HERE, "../../tools/openocd")
 
 # GDB's commands, and what has to come out, in this order. `$h` are the harts.
 SCRIPT = [
+    ("monitor reset halt", None),
+    ("maintenance flush register-cache", None),
+    ("p/x $pc", r"= 0x1000\b"),
     ("load", r"Loading section \.text"),
     ("compare-sections", r'Section \.text.*: matched'),
     ("monitor riscv.hart0 curstate", r"halted"),
@@ -84,18 +88,21 @@ def main():
     parser.add_argument("--harts", type=int, default=1)
     parser.add_argument("--gdb", default="gdb")
     parser.add_argument("--openocd", default="openocd")
-    parser.add_argument("sim")
+    parser.add_argument("sim", help="the simulated board, or `board`")
     parser.add_argument("elf")
     args = parser.parse_args()
 
-    sim = subprocess.Popen([args.sim, "--jtag", "0"], stdin=subprocess.PIPE,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    port = re.search(rb"port (\d+)", sim.stderr.readline())[1].decode()
+    settings, config, sim = f"set HARTS {args.harts}", "nexys_a7.cfg", None
+    if args.sim != "board":
+        sim = subprocess.Popen([args.sim, "--jtag", "0"], stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        port = re.search(rb"port (\d+)", sim.stderr.readline())[1].decode()
+        settings, config = f"{settings}; set JTAG_PORT {port}", "sim.cfg"
     gdb_port = free_port()
     log = open("target/openocd.log", "w+")
     openocd = subprocess.Popen(
-        [args.openocd, "-c", f"set HARTS {args.harts}; set JTAG_PORT {port}",
-         "-c", f"gdb_port {gdb_port}; tcl_port disabled; telnet_port disabled", "-f", CONFIG,
+        [args.openocd, "-c", settings,
+         "-c", f"gdb_port {gdb_port}; tcl_port disabled; telnet_port disabled", "-f", os.path.join(CONFIGS, config),
          "-c", "init; halt"], stdout=log, stderr=subprocess.STDOUT)
     failed = 0
     try:
@@ -111,7 +118,9 @@ def main():
         # A command that fails would end a script, but not commands from standard input.
         for i, (command, _) in enumerate(script):
             commands += [f"echo \\n@@{i}\\n", command]
-        commands += [f"echo \\n@@{len(script)}\\n", "detach", "quit"]
+        # Back to the boot ROM, which is what the next to use the board expects.
+        commands += [f"echo \\n@@{len(script)}\\n", "monitor reset halt",
+                     "maintenance flush register-cache", "detach", "quit"]
         gdb = subprocess.run([args.gdb, "-q", "-nx", args.elf], input="\n".join(commands) + "\n",
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              timeout=1200)
@@ -125,8 +134,10 @@ def main():
         print(f"{len(script) - failed} of {len(script)} commands did what they should")
     finally:
         openocd.terminate()
-        sim.stdin.close()
-        sim.wait(timeout=60)
+        openocd.wait(timeout=60)
+        if sim:
+            sim.stdin.close()
+            sim.wait(timeout=60)
     sys.exit(failed != 0)
 
 

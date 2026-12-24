@@ -622,7 +622,8 @@ on. Interrupts wait during a single step. A reset from the debugger (`monitor re
 what CPU_RESET does, but for the debug module.
 
 `tests/debug/dmi_test.py` tests all that by itself, `tests/debug/gdb_test.py` that OpenOCD
-and GDB agree. Add to the first with any change to these.
+and GDB agree. Add to the first with any change to these. The second also runs on the board,
+named `board` in place of the simulator.
 
 ### Benchmarks
 
