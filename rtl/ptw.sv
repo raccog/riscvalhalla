@@ -13,6 +13,7 @@ module ptw
     input logic [43:0] root,
     input logic        sum,
     input logic        mxr,
+    input logic        pbmte,
 
     // Requests, held until `fill` or `fault`. Data goes first.
     input logic         data_req,
@@ -74,26 +75,32 @@ module ptw
   assign mem_addr  = {8'b0, table_q, index, 3'b000};
 
   leaf_t pte;
-  logic  is_leaf, bad;
+  logic  is_leaf, bad, napot;
+
+  // One of the 16 PTEs of a 64 KiB page (Svnapot). It makes an entry for its own 4 KiB.
+  assign napot = pte_q[63];
 
   assign pte = '{
       level: level_q,
-      ppn: pte_q[53:10],
+      ppn: {pte_q[53:14], napot ? vpn_q[15:12] : pte_q[13:10]},
       may: '{d: pte_q[7], u: pte_q[4], x: pte_q[3], w: pte_q[2], r: pte_q[1]}
   };
   assign is_leaf = pte.may.r || pte.may.x;
 
   always_comb begin
-    // Not valid, writable but not readable, or using a reserved bit, which N
-    // and PBMT are without Svnapot and Svpbmt.
-    bad = err_q || !pte_q[0] || (pte.may.w && !pte.may.r) || pte_q[63:54] != '0;
+    // Not valid, writable but not readable, or using a reserved bit.
+    bad = err_q || !pte_q[0] || (pte.may.w && !pte.may.r) || pte_q[60:54] != '0;
     if (is_leaf) begin
+      // Svpbmt's memory types make no difference to a core that makes its accesses one
+      // at a time, and whose devices are never cached.
+      if (pte_q[62:61] != '0 && (!pbmte || pte_q[62:61] == 2'b11)) bad = 1'b1;
+      if (napot && (level_q != 2'd0 || pte_q[13:10] != 4'b1000)) bad = 1'b1;
       if (level_q != 2'd0 && pte.ppn[8:0] != '0) bad = 1'b1;
       if (level_q == 2'd2 && pte.ppn[17:9] != '0) bad = 1'b1;
       if (!permits(pte.may, access_q, priv_q, sum, mxr) || !pte_q[6]) bad = 1'b1;
     end else begin
-      // D, A and U are reserved in a pointer to the next table.
-      if (level_q == 2'd0 || pte_q[7:6] != '0 || pte_q[4]) bad = 1'b1;
+      // These, D, A and U are reserved in a pointer to the next table.
+      if (level_q == 2'd0 || pte_q[63:61] != '0 || pte_q[7:6] != '0 || pte_q[4]) bad = 1'b1;
     end
   end
 

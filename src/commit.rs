@@ -124,9 +124,16 @@ pub struct Commit {
     /// the wait.
     pub irq: u64,
     pub time: u64,
+    /// Whether the time had reached stimecmp when the hart looked, if that was not
+    /// exactly at `time`.
+    pub stimecmp_line: Option<bool>,
     pub io: Vec<DeviceAccess>,
     pub dma: Vec<DmaWrite>,
 }
+
+/// CBO.ZERO, and the bits that say so: all but rs1.
+pub const CBO_ZERO: u32 = 0x0040_200f;
+pub const CBO_MASK: u32 = 0xfff0_7fff;
 
 impl Commit {
     /// 2 or 4, or 0 when nothing was fetched.

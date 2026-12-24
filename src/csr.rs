@@ -610,6 +610,9 @@ pub struct Csrs {
     pmp_regions: [PmpRegion; PMP_COUNT as usize],
     pmp_active_mask: u64,
     table: BTreeMap<u16, CsrEntry>,
+    /// Whether Sstc's comparison held for the core that this hart is checked against,
+    /// which looks at the time a little before the instruction reads it.
+    pub stimecmp_line: Option<bool>,
     /// Set when the hart stands in for a core without the full ISA.
     pub isa: Option<IsaSubset>,
 }
@@ -633,6 +636,7 @@ impl Csrs {
             pmp_regions: [PmpRegion::default(); PMP_COUNT as usize],
             pmp_active_mask: 0,
             table: BTreeMap::new(),
+            stimecmp_line: None,
             isa: None,
         };
 
@@ -849,6 +853,10 @@ impl Csrs {
                 MIP => (0, interrupts),
                 MCOUNTEREN => (COUNTERS, COUNTERS),
                 MCOUNTINHIBIT => (COUNTERS & !2, COUNTERS & !2),
+                MENVCFG if isa.b => {
+                    let mask = ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
+                    (mask, u64::MAX)
+                }
                 MENVCFG => (MENVCFG_FIOM, u64::MAX),
                 MEPC if isa.c => (!1, u64::MAX),
                 MEPC => (!3, u64::MAX),
@@ -863,11 +871,12 @@ impl Csrs {
                 SIE => (s_interrupts, s_interrupts),
                 SIP => (MIP_SSIP, s_interrupts),
                 SCOUNTEREN => (COUNTERS, COUNTERS),
-                SENVCFG => (MENVCFG_FIOM, u64::MAX),
+                SENVCFG if !isa.b => (MENVCFG_FIOM, u64::MAX),
+                STIMECMP if !isa.b => return false,
                 MIDELEG => (s_interrupts, s_interrupts),
                 // Without H, ecall from VS-mode and the guest-page faults are gone.
                 MEDELEG => (0xb3ff, 0xb3ff),
-                STVEC | SSCRATCH | SEPC | SCAUSE | STVAL | SATP => {
+                STVEC | SSCRATCH | SEPC | SCAUSE | STVAL | SATP | SENVCFG | STIMECMP => {
                     (entry.write_mask, entry.read_mask)
                 }
                 _ => return false,
@@ -1043,7 +1052,8 @@ impl Csrs {
         // the `time >= stimecmp` comparator rather than software writes to mip.
         if self.sstc_active() {
             raw &= !MIP_STIP;
-            if self.regs[TIME as usize] >= self.regs[STIMECMP as usize] {
+            let reached = self.regs[TIME as usize] >= self.regs[STIMECMP as usize];
+            if self.stimecmp_line.unwrap_or(reached) {
                 raw |= MIP_STIP;
             }
         }

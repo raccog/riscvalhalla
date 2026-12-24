@@ -830,11 +830,18 @@ impl Reference for HartReference {
         });
         let mip = &mut self.hart.csrs.regs[MIP as usize];
         *mip = (*mip & !MIP_LCOFIP) | (commit.irq & MIP_LCOFIP);
+        self.hart.csrs.stimecmp_line = commit.stimecmp_line;
         if is_failed_sc(commit) {
             self.hart.reserve_valid = false;
         }
 
+        let pbmte = |hart: &Hart| hart.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE;
+        let old_pbmte = pbmte(&self.hart);
         let own = self.recorder.step_without_waiting(&mut self.hart);
+        // Software must fence after this. The RTL core does not need it to.
+        if pbmte(&self.hart) != old_pbmte {
+            self.hart.tlb.flush_all();
+        }
         self.hart.pinned.clear();
         self.csr_writes.clear();
         self.csr_writes.extend(own.csr_writes.iter().map(|w| w.0));

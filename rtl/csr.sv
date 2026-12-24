@@ -7,11 +7,11 @@ module csr
     input logic clk,
     input logic rst,
 
-    // Interrupt lines (sei, mei, mti, msi): as they are now, to decide whether to
+    // Interrupt lines (Sstc's sti, sei, mei, mti, msi): as they are now, to decide whether to
     // interrupt the next instruction, and as they were when that was decided for
     // the instruction that is reading a CSR or waiting.
-    input logic [3:0]  irq_lines,
-    input logic [3:0]  irq_lines_seen,
+    input logic [4:0]  irq_lines,
+    input logic [4:0]  irq_lines_seen,
     input logic [63:0] mtime,
 
     // One Zicsr access. `illegal` is valid whenever `valid` is; the write
@@ -55,6 +55,10 @@ module csr
     output priv_t      data_priv,  // the mode loads and stores are made in
     output logic       sum,
     output logic       mxr,
+    output logic       pbmte,
+    output logic [2:0] cbo_on,     // see decoder.sv
+    output logic [1:0] pmm,        // how the addresses of loads and stores are masked
+    output logic [63:0] stimecmp,
     output logic       satp_sv39,
     output logic [15:0] satp_asid,
     output logic [43:0] satp_ppn
@@ -78,7 +82,11 @@ module csr
   logic [63:0] stvec_q, sscratch_q, sepc_q, scause_q, stval_q, scounteren_q;
   // The bits of mip that software sets. SEIP is the OR of its bit and the line.
   logic        ssip_q, stip_q, seip_q;
-  logic        menvcfg_fiom_q, senvcfg_fiom_q;
+  // FIOM and the CBO bits, which are the lower 8 of both.
+  logic [7:0]  menvcfg_q, senvcfg_q;
+  logic        stce_q, pbmte_q;
+  logic [1:0]  pmm_q;
+  logic [63:0] stimecmp_q;
   logic        satp_sv39_q;
   logic [15:0] satp_asid_q;
   logic [43:0] satp_ppn_q;
@@ -101,6 +109,14 @@ module csr
   assign satp_ppn  = satp_ppn_q;
   assign fp_on     = fs_q != FS_OFF;
   assign frm       = frm_q;
+  assign pbmte     = pbmte_q;
+  assign stimecmp  = stimecmp_q;
+  // Of U-mode only, and not when MXR lets loads read code.
+  assign pmm       = data_priv == PRIV_U && !mxr_q ? pmm_q : 2'b00;
+
+  logic [7:4] envcfg;
+  assign envcfg = (menvcfg_q[7:4] | {4{priv_q == PRIV_M}}) & (senvcfg_q[7:4] | {4{priv_q != PRIV_U}});
+  assign cbo_on = {envcfg[7], envcfg[6], envcfg[5:4] != 2'b00};
 
   logic [1:0] fs;
   logic [4:0] fflags, fflags_now;
@@ -157,16 +173,18 @@ module csr
     mip_stored[IRQ_SEI] = seip_q;
 
     mip = mip_stored;
+    if (stce_q) mip[IRQ_STI] = irq_lines_seen[4];
     if (irq_lines_seen[3]) mip[IRQ_SEI] = 1'b1;
     {mip[IRQ_MEI], mip[IRQ_MTI], mip[IRQ_MSI]} = irq_lines_seen[2:0];
 
     mip_live = mip_stored;
+    if (stce_q) mip_live[IRQ_STI] = irq_lines[4];
     if (irq_lines[3]) mip_live[IRQ_SEI] = 1'b1;
     {mip_live[IRQ_MEI], mip_live[IRQ_MTI], mip_live[IRQ_MSI]} = irq_lines[2:0];
   end
 
-  assign menvcfg = {63'b0, menvcfg_fiom_q};
-  assign senvcfg = {63'b0, senvcfg_fiom_q};
+  assign menvcfg = {stce_q, pbmte_q, 54'b0, menvcfg_q};
+  assign senvcfg = {30'b0, pmm_q, 24'b0, senvcfg_q};
   assign satp    = {satp_sv39_q, 3'b0, satp_asid_q, satp_ppn_q};
 
   logic exists;
@@ -194,6 +212,7 @@ module csr
       CSR_SCAUSE:                rdata = scause_q;
       CSR_STVAL:                 rdata = stval_q;
       CSR_SIP:                   rdata = mip & mideleg_q;
+      CSR_STIMECMP:              rdata = stimecmp_q;
       CSR_SATP:                  rdata = satp;
       CSR_MSTATUS:               rdata = mstatus;
       CSR_MEDELEG:               rdata = medeleg_q;
@@ -226,6 +245,7 @@ module csr
       || (writes && addr[11:10] == 2'b11)
       || (addr == CSR_SATP && priv_q == PRIV_S && tvm_q)
       || (addr inside {CSR_FFLAGS, CSR_FRM, CSR_FCSR} && !fp_on)
+      || (addr == CSR_STIMECMP && priv_q != PRIV_M && !(stce_q && mcounteren_q[1]))
       || counter_denied);
 
   // ----------------------------------------------------------- write side
@@ -249,6 +269,11 @@ module csr
   // A reserved tvec mode leaves the old mode in place.
   function automatic logic [63:0] legal_tvec(logic [1:0] old_mode, logic [63:0] next);
     return {next[63:2], next[1] ? old_mode : next[1:0]};
+  endfunction
+
+  // The reserved CBIE turns into 0.
+  function automatic logic [7:0] legal_envcfg(logic [3:0] cbo, logic fiom);
+    return {cbo[3:2], cbo[1:0] == 2'b10 ? 2'b00 : cbo[1:0], 3'b0, fiom};
   endfunction
 
   // The write to mcountinhibit already governs the instruction that makes it.
@@ -287,7 +312,9 @@ module csr
       ssip_q          <= 1'b0;
       stip_q          <= 1'b0;
       seip_q          <= 1'b0;
-      senvcfg_fiom_q  <= 1'b0;
+      senvcfg_q       <= '0;
+      pmm_q           <= '0;
+      stimecmp_q      <= '1;
       satp_sv39_q     <= 1'b0;
       satp_asid_q     <= '0;
       satp_ppn_q      <= '0;
@@ -299,7 +326,9 @@ module csr
       mtval_q         <= '0;
       mcounteren_q    <= '0;
       mcountinhibit_q <= '0;
-      menvcfg_fiom_q  <= 1'b0;
+      menvcfg_q       <= '0;
+      stce_q          <= 1'b0;
+      pbmte_q         <= 1'b0;
       mcycle_q        <= '0;
       minstret_q      <= '0;
       fs_q            <= FS_OFF;
@@ -338,7 +367,11 @@ module csr
           CSR_SIE:           mie_reg_q <= (mie_reg_q & ~mideleg_q) | (wdata & mideleg_q);
           CSR_STVEC:         stvec_q <= legal_tvec(stvec_q[1:0], wdata);
           CSR_SCOUNTEREN:    scounteren_q <= wdata & COUNTER_MASK;
-          CSR_SENVCFG:       senvcfg_fiom_q <= wdata[0];
+          CSR_SENVCFG: begin
+            senvcfg_q <= legal_envcfg(wdata[7:4], wdata[0]);
+            if (wdata[33:32] != 2'b01) pmm_q <= wdata[33:32];
+          end
+          CSR_STIMECMP:      stimecmp_q <= wdata;
           CSR_SSCRATCH:      sscratch_q <= wdata;
           CSR_SEPC:          sepc_q <= {wdata[63:1], 1'b0};
           CSR_SCAUSE:        scause_q <= wdata;
@@ -351,13 +384,13 @@ module csr
           CSR_MIDELEG:       mideleg_q <= wdata & S_IRQS;
           CSR_MIP: begin
             ssip_q <= wdata[IRQ_SSI];
-            stip_q <= wdata[IRQ_STI];
+            if (!stce_q) stip_q <= wdata[IRQ_STI];
             seip_q <= wdata[IRQ_SEI];
           end
           CSR_MIE:           mie_reg_q <= wdata & (S_IRQS | M_IRQS);
           CSR_MTVEC:         mtvec_q <= legal_tvec(mtvec_q[1:0], wdata);
           CSR_MCOUNTEREN:    mcounteren_q <= wdata & COUNTER_MASK;
-          CSR_MENVCFG:       menvcfg_fiom_q <= wdata[0];
+          CSR_MENVCFG:       {stce_q, pbmte_q, menvcfg_q} <= {wdata[63:62], legal_envcfg(wdata[7:4], wdata[0])};
           CSR_MCOUNTINHIBIT: mcountinhibit_q <= wdata & INHIBIT_MASK;
           CSR_MSCRATCH:      mscratch_q <= wdata;
           CSR_MEPC:          mepc_q <= {wdata[63:1], 1'b0};

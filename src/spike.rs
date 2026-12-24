@@ -1,11 +1,11 @@
 //! Spike (riscv-isa-sim) as the lockstep reference, through `spike_shim.cpp`.
 
-use std::ffi::{CString, c_char, c_uint};
+use std::ffi::{CString, c_char, c_int, c_uint};
 
 use crate::Hart;
-use crate::commit::{Commit, IRQ_LINES, Store, reported_csrs};
+use crate::commit::{CBO_MASK, CBO_ZERO, Commit, IRQ_LINES, Store, reported_csrs};
 use crate::csr::*;
-use crate::decode::OPCODE_AMO;
+use crate::decode::{FUNCT12_WRS_NTO, OPCODE_AMO, OPCODE_SYSTEM};
 use crate::hart::CACHE_BLOCK_SIZE;
 use crate::isa::IsaSubset;
 use crate::lockstep::{ArchState, Reference, for_each_used_page, is_failed_sc};
@@ -25,12 +25,9 @@ const ISA: &str = "rv64imafdcbvh\
 /// `IsaSubset::RTL`.
 const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr\
     _zicond_zcb_zimop_zcmop_zawrs_zfa_zfhmin\
+    _zicbom_zicboz_svinval_svnapot_svpbmt_sstc_ssnpm\
     _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
     _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
-
-const CBO_ZERO: u32 = 0x0040_200f;
-/// Everything but rs1.
-const CBO_MASK: u32 = 0xfff0_7fff;
 
 #[repr(C)]
 struct Handle {
@@ -69,6 +66,7 @@ unsafe extern "C" {
         irq_mask: u64,
         irq: u64,
         time: u64,
+        stimecmp_line: c_int,
         io: *const Access,
         io_len: usize,
         io_used: *mut usize,
@@ -90,6 +88,8 @@ pub struct SpikeReference {
     hw_ad_update: bool,
     /// The block that a CBO.ZERO wrote in the last step. Spike does not log it.
     zeroed_block: Option<u64>,
+    /// Where the hart stored in the last step.
+    stored: Vec<u64>,
     /// The hart is a core with part of the ISA.
     narrowed: bool,
 }
@@ -139,6 +139,7 @@ impl SpikeReference {
             spike,
             hw_ad_update: hart.hw_ad_update,
             zeroed_block: None,
+            stored: Vec::new(),
             narrowed: hart.csrs.isa.is_some(),
         };
         for (base, size) in hart.bus.ram_ranges() {
@@ -194,6 +195,8 @@ impl Reference for SpikeReference {
             unsafe { spike_clear_reservation(self.spike) };
         }
         self.force_adue();
+        self.stored.clear();
+        self.stored.extend(commit.stores.iter().map(|s| s.vaddr));
         let cbo_zero = (commit.insn & CBO_MASK == CBO_ZERO).then(|| {
             let mut state = ArchState::default();
             self.read_state(&mut state);
@@ -217,6 +220,7 @@ impl Reference for SpikeReference {
                 IRQ_LINES,
                 commit.irq,
                 commit.time,
+                commit.stimecmp_line.map_or(-1, c_int::from),
                 io.as_ptr(),
                 io.len(),
                 &mut used,
@@ -296,7 +300,20 @@ impl Reference for SpikeReference {
                 .step_by(8)
                 .map(move |offset| Store::new(block + offset, 8, 0))
         });
-        logged.chain(zeroed).collect()
+        // Spike logs an address as it was before pointer masking, but goes by the masked
+        // one, which it also reports in traps.
+        let masked_bits = match self.raw_csr(SENVCFG).unwrap_or(0) & SENVCFG_PMM_MASK {
+            SENVCFG_PMM_7 => 7,
+            SENVCFG_PMM_16 => 16,
+            _ => 0,
+        };
+        let mut stores: Vec<Store> = logged.chain(zeroed).collect();
+        for (store, &hart) in stores.iter_mut().zip(&self.stored) {
+            if (store.vaddr ^ hart) << masked_bits == 0 {
+                store.vaddr = hart;
+            }
+        }
+        stores
     }
 
     fn write_memory(&mut self, paddr: u64, data: &[u8]) {
@@ -363,6 +380,11 @@ impl Reference for SpikeReference {
             .any(|cause| trap.cause == cause as u64)
             && trap.tval.is_multiple_of(PAGE_SIZE)
         {
+            return true;
+        }
+        // WRS.NTO may end its wait before mstatus.TW stops it, which the core always does
+        // and Spike never.
+        if self.narrowed && commit.insn == FUNCT12_WRS_NTO << 20 | OPCODE_SYSTEM {
             return true;
         }
         // A misaligned atomic may raise either exception. The hart checks the

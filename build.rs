@@ -167,6 +167,8 @@ const RTL_RISCV_TEST_SUITES: &[&str] = &[
     "rv64uzbb-v",
     "rv64uzbs-v",
     "rv64uzicond-v",
+    "rv64mzicbo-p",
+    "rv64ssvnapot-p",
 ];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.

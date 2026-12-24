@@ -6,6 +6,8 @@ module decoder
     input  logic [31:0] insn,
     input  logic        fp_on,  // mstatus.FS lets floating-point instructions run
     input  logic [2:0]  frm,
+    // Whether the envcfg CSRs let these run: CBO.ZERO, CBO.CLEAN and CBO.FLUSH, CBO.INVAL.
+    input  logic [2:0]  cbo_on,
     output ctrl_t       ctrl
 );
   logic [6:0] opcode;
@@ -386,6 +388,16 @@ module decoder
           ctrl.unit   = UNIT_FENCE_I;
           ctrl.serial = 1'b1;
         end
+        if (funct3 == 3'b010 && insn[11:7] == 5'd0) begin
+          ctrl.rs1_re = 1'b1;
+          ctrl.imm    = '0;
+          unique case (insn[31:20])
+            12'd0:        if (cbo_on[0]) ctrl.unit = UNIT_CBO;
+            12'd1, 12'd2: if (cbo_on[1]) ctrl.unit = UNIT_CBO;
+            12'd4:        if (cbo_on[2]) ctrl.unit = UNIT_CBO_ZERO;
+            default: ;
+          endcase
+        end
       end
 
       // The ALU passes on rs1, for the CSR operand or the address to fence.
@@ -393,7 +405,9 @@ module decoder
         ctrl.imm    = '0;
         ctrl.serial = 1'b1;
         if (funct3 == 3'b000) begin
-          if (insn[31:25] == 7'b0001001 && insn[11:7] == 5'b0) begin
+          // SFENCE.VMA, or Svinval's SINVAL.VMA, which does the same here. So the fences that
+          // go around that have nothing left to do.
+          if (insn[31:25] inside {7'b0001001, 7'b0001011} && insn[11:7] == 5'b0) begin
             ctrl.unit   = UNIT_SFENCE;
             ctrl.rs2_re = 1'b1;
           end
@@ -404,6 +418,7 @@ module decoder
               12'h102: ctrl.unit = UNIT_SRET;
               12'h302: ctrl.unit = UNIT_MRET;
               12'h105: ctrl.unit = UNIT_WFI;
+              12'h180, 12'h181: ctrl.unit = UNIT_SFENCE_ORDER;
               // WRS.NTO and WRS.STO may end their wait for any reason, and here they do
               // at once. So mstatus.TW never has to stop one.
               12'h00d, 12'h01d: begin

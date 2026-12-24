@@ -12,12 +12,13 @@ mod model;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::commit::{Commit, CommitTrap, Store};
+use crate::commit::{CBO_MASK, CBO_ZERO, Commit, CommitTrap, Store};
 use crate::csr::*;
 use crate::elf::PT_LOAD;
 use crate::isa::IsaSubset;
 use crate::lockstep::{ArchState, Checker, HartReference, Outcome, Reference, Translation};
 use crate::platform::{DRAM_BASE, DRAM_SIZE, TOHOST_PASS, setup_arch_platform};
+use crate::hart::CACHE_BLOCK_SIZE;
 use crate::{Access, Elf, Hart};
 
 pub use machine::{
@@ -94,6 +95,36 @@ struct Core {
     retired: u64,
     /// The last cycle in which it retired something or slept.
     active: u64,
+    /// The time and stimecmp with each of the last few instructions.
+    timer: VecDeque<(u64, u64)>,
+}
+
+impl Core {
+    /// The core looks whether the time has reached stimecmp when an instruction enters
+    /// its memory stage, and the reference is told what it saw. This checks that it was
+    /// true at some time since the instructions before were there.
+    fn check_timer(&mut self, commit: &Commit) -> Result<(), String> {
+        const BEFORE: usize = 4;
+        let stimecmps = || self.timer.iter().map(|t| t.1);
+        let (least, most) = (stimecmps().min(), stimecmps().max());
+        if let (BEFORE, Some(least), Some(most)) = (self.timer.len(), least, most) {
+            let right = match commit.stimecmp_line {
+                Some(true) => commit.time >= least,
+                Some(false) => self.timer[0].0 < most,
+                None => true,
+            };
+            if !right {
+                return Err(format!(
+                    "at time {:#x} stimecmp ({least:#x} to {most:#x}) was {:?}: {commit}",
+                    commit.time, commit.stimecmp_line
+                ));
+            }
+            self.timer.pop_front();
+        }
+        let stimecmp = self.csrs.get(&STIMECMP).copied().unwrap_or(u64::MAX);
+        self.timer.push_back((commit.time, stimecmp));
+        Ok(())
+    }
 }
 
 /// The RTL cores with their memory, devices, and references.
@@ -164,6 +195,7 @@ impl RtlCore {
                 csrs,
                 retired: 0,
                 active: 0,
+                timer: VecDeque::new(),
             });
         }
         Ok(Self {
@@ -256,16 +288,24 @@ impl RtlCore {
             }
         }
 
+        // The CBOs but CBO.ZERO report the faults of stores, and ask whether they could
+        // write, but need only read permission.
+        let is_cbo = commit.insn & 0x7fff == 0x200f;
+        let store_access = if is_cbo && commit.insn & CBO_MASK != CBO_ZERO {
+            Access::Load
+        } else {
+            Access::Store
+        };
         let addr = self.machine.harts_out(commit.hart).retire_store_addr;
         if let Some(trap) = commit.trap {
             let (access, outcome) = match trap.cause {
                 _ if trap.interrupt => return Vec::new(),
                 1 => (Access::Fetch, Outcome::AccessFault),
                 5 => (Access::Load, Outcome::AccessFault),
-                7 => (Access::Store, Outcome::AccessFault),
+                7 => (store_access, Outcome::AccessFault),
                 12 => (Access::Fetch, Outcome::PageFault),
                 13 => (Access::Load, Outcome::PageFault),
-                15 => (Access::Store, Outcome::PageFault),
+                15 => (store_access, Outcome::PageFault),
                 _ => return all,
             };
             // It got further than the first page if that is not where it stopped.
@@ -282,7 +322,9 @@ impl RtlCore {
 
         let made = self.machine.made(commit.hart);
         if let (Some(first), Some(last)) = (made.first(), made.last()) {
-            let writes = |m: &Made| m.request.write || m.request.op == DMEM_AMO;
+            let writes = |m: &Made| {
+                (m.request.write || m.request.op == DMEM_AMO) && store_access == Access::Store
+            };
             let access = if made.iter().any(writes) {
                 Access::Store
             } else {
@@ -293,6 +335,7 @@ impl RtlCore {
             // Of two doublewords, the second begins the next page.
             let is_atomic = first.request.op != DMEM_PLAIN;
             if !is_atomic
+                && !is_cbo
                 && made.len() > 1
                 && page(addr | 7).wrapping_add(PAGE_SIZE) == (addr | 7) + 1
             {
@@ -374,7 +417,9 @@ impl RtlCore {
         checker.check(commit).map_err(|d| d.to_string())?;
 
         const SFENCE_VMA: u32 = 0x1200_0073;
-        if several && commit.insn & 0xfe00_7fff == SFENCE_VMA && commit.trap.is_none() {
+        const SINVAL_VMA: u32 = 0x1600_0073;
+        let fences = matches!(commit.insn & 0xfe00_7fff, SFENCE_VMA | SINVAL_VMA);
+        if several && fences && commit.trap.is_none() {
             self.sfence(commit);
         }
 
@@ -445,7 +490,9 @@ impl RtlCore {
                 if out.retire_valid {
                     let commit = self.commit(hart);
                     self.retired += 1;
-                    self.check(&commit)
+                    self.cores[hart]
+                        .check_timer(&commit)
+                        .and_then(|()| self.check(&commit))
                         .map_err(|e| format!("hart {hart}, cycle {now}: {e}"))?;
                     self.done.push_back(commit);
                 }
@@ -486,6 +533,7 @@ impl RtlCore {
             }),
             irq: line(0, MIP_MSIP) | line(1, MIP_MTIP) | line(2, MIP_MEIP) | line(3, MIP_SEIP),
             time: out.retire_mtime,
+            stimecmp_line: Some(out.retire_irq_lines >> 4 & 1 != 0),
             io,
             dma,
             ..Commit::default()
@@ -496,7 +544,13 @@ impl RtlCore {
         if out.retire_frd_we {
             commit.f_writes.push((out.retire_rd, out.retire_frd_data));
         }
-        if out.retire_store {
+        if out.retire_store && commit.insn & CBO_MASK == CBO_ZERO {
+            let block = out.retire_store_addr & !(CACHE_BLOCK_SIZE - 1);
+            let words = (0..CACHE_BLOCK_SIZE).step_by(8);
+            commit
+                .stores
+                .extend(words.map(|offset| Store::new(block + offset, 8, 0)));
+        } else if out.retire_store {
             commit.stores.push(Store::new(
                 out.retire_store_addr,
                 out.retire_store_len as u64,

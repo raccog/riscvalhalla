@@ -89,8 +89,8 @@ module core
     output logic [63:0] retire_store_addr,
     output logic [3:0]  retire_store_len,
     output logic [63:0] retire_store_data,
-    // The interrupt lines (bit 0 up: msi, mti, mei, sei) and time it saw.
-    output logic [3:0]  retire_irq_lines,
+    // The interrupt lines (bit 0 up: msi, mti, mei, sei, and sti by stimecmp) and time it saw.
+    output logic [4:0]  retire_irq_lines,
     output logic [63:0] retire_mtime,
     output logic        sleeping           // waiting in WFI
 );
@@ -135,7 +135,7 @@ module core
   typedef struct packed {
     common_t     c;
     logic        irq;        // the trap is an interrupt
-    logic [3:0]  irq_lines;  // as they were when it was decided whether to interrupt
+    logic [4:0]  irq_lines;  // as they were when it was decided whether to interrupt
     logic        final_;     // `result` is what rd gets
     logic [63:0] result;     // or the address of a load or store
     logic [63:0] rs2_data;
@@ -143,19 +143,19 @@ module core
 
   // A multi-access instruction makes its accesses from commit.
   typedef enum logic [2:0] {
-    P_PROBE,   // see that both pages can be written, before writing either
+    P_PROBE,   // see that both pages, or a whole block, can be written, before writing any
     P_PROBE2,
-    P_MEM,     // the first or only access
+    P_MEM,     // the first or only access; for CBO.ZERO all of them
     P_MEM2,    // the rest of one that crosses a doubleword
     P_AMO      // the write of an AMO, after P_MEM has read
   } phase_t;
 
   function automatic logic is_memory(unit_t unit);
-    return unit inside {UNIT_LOAD, UNIT_STORE, UNIT_LR, UNIT_SC, UNIT_AMO};
+    return unit inside {UNIT_LOAD, UNIT_STORE, UNIT_LR, UNIT_SC, UNIT_AMO, UNIT_CBO, UNIT_CBO_ZERO};
   endfunction
 
   function automatic logic is_store(unit_t unit);
-    return unit inside {UNIT_STORE, UNIT_SC, UNIT_AMO};
+    return unit inside {UNIT_STORE, UNIT_SC, UNIT_AMO, UNIT_CBO_ZERO};
   endfunction
 
   logic     x_valid_q, m_valid_q, c_valid_q;
@@ -172,11 +172,12 @@ module core
   assign flush = c_trap || c_refetch || trap_q;
 
   // The interrupt lines come in through a register.
-  logic [3:0]  irq_q;
-  logic [63:0] mtime_q;
+  logic [4:0]  irq_q;
+  logic [63:0] mtime_q, stimecmp;
 
+  // A write to stimecmp shows a little later in `irq_q`, which is allowed.
   always_ff @(posedge clk) begin
-    irq_q   <= {irq_sei, irq_mei, irq_mti, irq_msi};
+    irq_q   <= {mtime_q >= stimecmp, irq_sei, irq_mei, irq_mti, irq_msi};
     mtime_q <= mtime;
   end
 
@@ -258,12 +259,14 @@ module core
   );
 
   logic       fp_on;
+  logic [2:0] cbo_on;
   logic [2:0] frm;
 
   decoder decoder (
       .insn(d_insn),
       .fp_on,
       .frm,
+      .cbo_on,
       .ctrl
   );
 
@@ -580,6 +583,24 @@ module core
   logic        irq_valid;
   logic [5:0]  irq_cause;
 
+  // Pointer masking (Ssnpm) replaces the upper 7 or 16 bits of an address by the one below
+  // them, or with no translation by zeros. What it depends on changes only with nothing
+  // else in the pipeline, long enough before the next access to come from registers.
+  logic [1:0]  pmm, pmm_q;
+  logic        pmm_signed_q;
+  logic [63:0] x_address;
+
+  always_ff @(posedge clk) begin
+    pmm_q        <= pmm;
+    pmm_signed_q <= satp_sv39;
+  end
+
+  always_comb begin
+    x_address = alu_result;
+    if (pmm_q == 2'b10) x_address[63:57] = {7{pmm_signed_q && alu_result[56]}};
+    if (pmm_q == 2'b11) x_address[63:48] = {16{pmm_signed_q && alu_result[47]}};
+  end
+
   always_comb begin
     x.c         = x_q.c;
     x.c.next_pc = x_next_pc;
@@ -591,9 +612,10 @@ module core
     unique case (x_q.c.unit)
       UNIT_FP:   x.result = fpu_x_result;
       UNIT_BITS: x.result = bits_result;
-      default:   x.result = x_result;
+      default:   x.result = x_q.c.memory ? x_address : x_result;
     endcase
     x.rs2_data  = x_q.c.insn[6:0] == OP_STORE_FP ? x_q.frs2_data : x_q.rs2_data;
+    if (x_q.c.unit == UNIT_CBO_ZERO) x.rs2_data = '0;
     if (irq_valid) begin
       x.c.trap    = 1'b1;
       x.c.cause   = irq_cause;
@@ -618,23 +640,29 @@ module core
     return 16'((16'd1 << (4'd1 << size)) - 16'd1) << offset;
   endfunction
 
+  logic        m_block;        // it is for a whole cache block, wherever in it the address is
   logic        m_access, m_misaligned, m_crosses, m_crosses_page, m_simple, m_request;
   logic        m_second_q;     // translating the second page of an access across two
   logic [63:0] m_va_q;         // the address to translate
   logic [15:0] m_be;
   access_t     m_access_type;
+  logic        m_loads;
   logic        dtlb_hit, dtlb_miss, dtlb_fault, dtlb_fill, data_walk_fault, m_fault;
   logic [63:3] dtlb_pa;
   priv_t       priv, data_priv;
 
+  assign m_block        = m_q.c.unit inside {UNIT_CBO, UNIT_CBO_ZERO};
   assign m_be           = byte_enables(m_q.c.insn[13:12], m_q.result[2:0]);
-  assign m_crosses      = m_be[15:8] != 8'b0;
+  assign m_crosses      = m_be[15:8] != 8'b0 && !m_block;
   assign m_crosses_page = m_crosses && m_q.result[11:3] == '1;
   // Atomics must be aligned. Loads and stores need not be.
   assign m_misaligned = m_crosses || (m_q.c.insn[12] ? m_q.result[2:0] != '0 : m_q.result[1:0] != '0);
   assign m_access = m_valid_q && !m_q.c.trap && m_q.c.memory
-      && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || !m_misaligned);
-  assign m_access_type = m_q.c.unit inside {UNIT_LOAD, UNIT_LR} ? ACCESS_LOAD : ACCESS_STORE;
+      && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || m_block || !m_misaligned);
+  // The CBOs but CBO.ZERO may be used on what can be read, but their faults are those of
+  // stores.
+  assign m_loads       = m_q.c.unit inside {UNIT_LOAD, UNIT_LR};
+  assign m_access_type = m_loads || m_q.c.unit == UNIT_CBO ? ACCESS_LOAD : ACCESS_STORE;
   assign m_fault       = dtlb_fault || data_walk_fault;
 
   // One access that needs nothing else is sent from here. The rest wait for
@@ -657,7 +685,7 @@ module core
   always_ff @(posedge clk) begin
     if (m_ready) begin
       m_second_q <= 1'b0;
-      m_va_q     <= alu_result;
+      m_va_q     <= x_address;
     end else if (m_access && dtlb_hit && m_crosses_page && !m_second_q) begin
       m_second_q   <= 1'b1;
       m_va_q       <= {m_va_q[63:12] + 52'd1, 12'b0};
@@ -677,8 +705,8 @@ module core
         m.c.trap = 1'b1;
         m.c.tval = m_va_q;
         if (!dtlb_fault && walk_fault_pte)
-          m.c.cause = m_access_type == ACCESS_LOAD ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
-        else m.c.cause = m_access_type == ACCESS_LOAD ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
+          m.c.cause = m_loads ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
+        else m.c.cause = m_loads ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
       end
     end
   end
@@ -688,6 +716,7 @@ module core
   phase_t      phase_q, phase_d;
   logic        sent_q;                   // the request of this phase
   logic [63:3] c_pa_q, c_second_pa_q;
+  logic [2:0]  c_word_q;                 // of the block that CBO.ZERO writes
   logic [15:0] c_be;
   logic        c_crosses, c_crosses_page, c_access, c_load, c_request, c_answer, c_last;
   logic        c_traps_alone, c_ends_alone;
@@ -700,18 +729,28 @@ module core
     if (c_ready) begin
       c_q     <= m;
       sent_q  <= m_simple;
-      phase_q <= m_q.c.unit == UNIT_STORE && m_crosses_page ? P_PROBE : P_MEM;
+      phase_q <= (m_q.c.unit == UNIT_STORE && m_crosses_page) || m_q.c.unit == UNIT_CBO_ZERO
+          ? P_PROBE : P_MEM;
+      c_word_q <= '0;
       c_pa_q  <= m_second_q ? m_first_pa_q : dtlb_pa;
       // On the same page unless that has been translated for itself.
       c_second_pa_q <= m_second_q ? dtlb_pa : {dtlb_pa[63:12], dtlb_pa[11:3] + 9'd1};
     end else if (c_answer) begin
       sent_q  <= 1'b0;
       phase_q <= phase_d;
+      if (phase_q == P_MEM) c_word_q <= c_word_q + 3'd1;
+      // Only RAM can be zeroed. The request that would find that out comes too late.
+      if (phase_q == P_PROBE && c_q.c.unit == UNIT_CBO_ZERO && c_pa_q[63:31] != CACHEABLE
+          && !dmem_resp_err) begin
+        c_q.c.trap  <= 1'b1;
+        c_q.c.cause <= EXC_STORE_ACCESS;
+        c_q.c.tval  <= c_q.result;
+      end
     end else if (c_accept) sent_q <= 1'b1;
   end
 
   assign c_be           = byte_enables(c_q.c.insn[13:12], c_q.result[2:0]);
-  assign c_crosses      = c_be[15:8] != 8'b0;
+  assign c_crosses      = c_be[15:8] != 8'b0 && !(c_q.c.unit inside {UNIT_CBO, UNIT_CBO_ZERO});
   assign c_crosses_page = c_crosses && c_q.result[11:3] == '1;
   assign c_access       = c_valid_q && !c_q.c.trap && c_q.c.memory;
   assign c_load         = c_q.c.unit inside {UNIT_LOAD, UNIT_LR};
@@ -721,11 +760,15 @@ module core
     c_last  = 1'b0;
     phase_d = P_MEM;
     unique case (phase_q)
-      P_PROBE:  phase_d = P_PROBE2;
+      P_PROBE:  phase_d = c_q.c.unit == UNIT_CBO_ZERO ? P_MEM : P_PROBE2;
       P_PROBE2: phase_d = P_MEM;
       P_MEM: begin
         c_last  = !c_crosses && c_q.c.unit != UNIT_AMO;
         phase_d = c_crosses ? P_MEM2 : P_AMO;
+        if (c_q.c.unit == UNIT_CBO_ZERO) begin
+          c_last  = c_word_q == '1;
+          phase_d = P_MEM;
+        end
       end
       default: c_last = 1'b1;
     endcase
@@ -795,6 +838,7 @@ module core
     unique case (c_q.c.unit)
       UNIT_CSR:    c_illegal = csr_illegal;
       UNIT_MRET:   c_illegal = priv != PRIV_M;
+      UNIT_SFENCE_ORDER: c_illegal = priv == PRIV_U;
       UNIT_SRET:   c_illegal = priv == PRIV_U || (priv == PRIV_S && tsr);
       UNIT_SFENCE: c_illegal = priv == PRIV_U || (priv == PRIV_S && tvm);
       // With TW the time S-mode may wait is none at all.
@@ -917,7 +961,7 @@ module core
     end
   end
 
-  logic        sum, mxr, satp_sv39;
+  logic        sum, mxr, pbmte, satp_sv39;
   logic [15:0] satp_asid;
   logic [43:0] satp_ppn;
   logic [2:0]  c_funct3;
@@ -963,6 +1007,10 @@ module core
       .data_priv,
       .sum,
       .mxr,
+      .pbmte,
+      .cbo_on,
+      .pmm,
+      .stimecmp,
       .satp_sv39,
       .satp_asid,
       .satp_ppn
@@ -975,10 +1023,14 @@ module core
   logic        ptw_valid, ptw_accept, ptw_answer;
   logic [63:0] ptw_addr;
 
-  assign fence         = c_done && c_q.c.unit == UNIT_SFENCE;
+  // A write to menvcfg may change what PTEs mean. Software has to fence after that, but
+  // tests are simpler if it need not.
+  logic fence_all;
+  assign fence_all     = c_q.c.unit == UNIT_CSR && c_q.c.insn[31:20] == CSR_MENVCFG;
+  assign fence         = c_done && (c_q.c.unit == UNIT_SFENCE || fence_all);
   assign fence_i       = c_done && c_q.c.unit == UNIT_FENCE_I;
-  assign fence_by_va   = c_q.c.insn[19:15] != 5'd0;
-  assign fence_by_asid = c_q.c.insn[24:20] != 5'd0;
+  assign fence_by_va   = c_q.c.insn[19:15] != 5'd0 && !fence_all;
+  assign fence_by_asid = c_q.c.insn[24:20] != 5'd0 && !fence_all;
 
   tlb itlb (
       .clk,
@@ -1037,6 +1089,7 @@ module core
       .root(satp_ppn),
       .sum,
       .mxr,
+      .pbmte,
       .data_req(dtlb_miss && !c_valid_q),
       .data_access(m_access_type),
       .data_priv,
@@ -1098,7 +1151,7 @@ module core
     dmem_req_be    = m_be[7:0];
     dmem_req_wdata = m_q.rs2_data << {m_q.result[2:0], 3'b000};
     if (c_request) begin
-      dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC} || phase_q == P_AMO;
+      dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC, UNIT_CBO, UNIT_CBO_ZERO} || phase_q == P_AMO;
       unique case (c_q.c.unit)
         UNIT_LR:  dmem_req_op = DMEM_LR;
         UNIT_SC:  dmem_req_op = DMEM_SC;
@@ -1106,8 +1159,11 @@ module core
         default:  ;
       endcase
       dmem_req_addr = {phase_q inside {P_PROBE2, P_MEM2} ? c_second_pa_q : c_pa_q, 3'b000};
+      if (c_q.c.unit == UNIT_CBO_ZERO) dmem_req_addr[5:3] = c_word_q;
       dmem_req_be   = phase_q == P_MEM2 ? c_be[15:8] : c_be[7:0];
-      if (phase_q inside {P_PROBE, P_PROBE2} || (c_q.c.unit == UNIT_SC && !sc_allowed))
+      if (c_q.c.unit == UNIT_CBO_ZERO) dmem_req_be = 8'hff;
+      // The CBOs that manage caches have nothing to do in coherent ones, but must fault.
+      if (phase_q inside {P_PROBE, P_PROBE2} || c_q.c.unit == UNIT_CBO || (c_q.c.unit == UNIT_SC && !sc_allowed))
         dmem_req_be = 8'b0;
       dmem_req_wdata = phase_q == P_MEM2 ? c_wdata[127:64] : c_wdata[63:0];
     end else if (ptw_request) begin
@@ -1133,7 +1189,7 @@ module core
     retire_rd_we      <= c_done && c_q.c.rd_we;
     retire_rd         <= c_q.c.insn[11:7];
     retire_rd_data    <= c_late_result;
-    retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO}
+    retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO, UNIT_CBO_ZERO}
         || (c_q.c.unit == UNIT_SC && sc_success));
     retire_store_addr <= c_q.result;
     retire_store_len  <= 4'd1 << c_funct3[1:0];

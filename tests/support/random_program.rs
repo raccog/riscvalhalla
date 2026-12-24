@@ -50,6 +50,9 @@ const MSIP: i32 = 0x40;
 const MTIMECMP: i32 = 0x48;
 const ENABLES: i32 = 0x50;
 const MSIP_TO_SET: i32 = 0x58;
+/// What these CSRs start with.
+const MENVCFG: i32 = 0x60;
+const SENVCFG: i32 = 0x68;
 const TABLES: u64 = DATA + 4 * PAGE;
 /// Off a superpage boundary, so that no pointer to one makes a valid superpage.
 const PAGE_TABLES: u64 = DRAM_BASE + 0x20_1000;
@@ -359,6 +362,9 @@ fn trap_handler() -> Asm {
     a.push(csr(CSRRC, 0x344, 3, 0));
     a.ld(3, ENABLES, T0);
     a.push(s_type(0x80, 0, 3, 2));
+    a.csrr(3, 0xc01);
+    a.op_imm(ADD, 3, 3, 300);
+    a.push(csr(CSRRW, 0x14d, 3, 0));
     a.jump(0, "s_return");
 
     a.label("direct");
@@ -415,6 +421,9 @@ fn trap_handler() -> Asm {
     a.op_imm(ADD, 2, 2, 50);
     a.ld(1, MTIMECMP, T0);
     a.sd(2, 0, 1);
+    // The same for stimecmp, a little later.
+    a.op_imm(ADD, 2, 2, 77);
+    a.push(csr(CSRRW, 0x14d, 2, 0));
     a.jump(0, "out");
 
     // Given a cause in x1 and pc in x2, makes x2 the physical address of the
@@ -670,31 +679,33 @@ fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
                 value,
             });
         };
+        // PTEs of 64 KiB pages, where the address and what it maps are the same within one,
+        // and memory types.
+        let variant = |rng: &mut Rng, va: u64, value: u64| {
+            let mut value = value;
+            if (va >> 12 ^ value >> 10) & 15 == 0 && rng.chance(25) {
+                value = value & !(15 << 10) | 8 << 10 | PTE_N;
+            }
+            if rng.chance(10) {
+                value |= rng.pick(&[1, 2]) * PTE_PBMT;
+            }
+            value
+        };
         for (window, middle, low, user) in [(DRAM_BASE, 1, 2, 0), (USER_WINDOW, 3, 4, PTE_U)] {
             for page in 0..CODE_PAGES {
                 let offset = CODE - DRAM_BASE + page * PAGE;
                 let flags = LEAF | PTE_X | rng.pick(&[0, PTE_W]) | user;
                 let entry = (offset / PAGE) as usize;
-                set(
-                    low,
-                    entry,
-                    pte(DRAM_BASE + offset, flags),
-                    window + offset,
-                    0,
-                );
+                let value = variant(rng, offset, pte(DRAM_BASE + offset, flags));
+                set(low, entry, value, window + offset, 0);
             }
             let swap = rng.below(2);
             for page in 0..2 {
                 let offset = DATA - DRAM_BASE + page * PAGE;
                 let flags = LEAF | rng.pick(&[PTE_W, PTE_W, PTE_W | PTE_X, PTE_X]) | user;
                 let entry = DATA_PAGE + page as usize;
-                set(
-                    low,
-                    entry,
-                    pte(DATA + (page ^ swap) * PAGE, flags),
-                    window + offset,
-                    0,
-                );
+                let value = variant(rng, offset, pte(DATA + (page ^ swap) * PAGE, flags));
+                set(low, entry, value, window + offset, 0);
             }
             // The same memory again, as superpages.
             let flags = LEAF | PTE_W | rng.pick(&[0, PTE_X]) | user;
@@ -740,10 +751,12 @@ fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
     let offset = DATA_POINTER - DRAM_BASE;
     let own = [USER_WINDOW + offset, DRAM_BASE + offset];
     for (mode, &pointer) in own.iter().enumerate() {
+        // For pointer masking, of either length.
+        let tag = rng.pick(&[0x5a << 56, 0xab54 << 48]);
         let others = [
             own[1 - mode],
             pointer + 0x40_0000,
-            pointer + 0x40_0000,
+            pointer | tag,
             own[1 - mode] + 0x40_0000,
             0xc000_0000 + offset,
             0xffff_ffff_c000_0000 + offset,
@@ -769,7 +782,7 @@ fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
 /// CSRs random code may write without losing control of the program.
 const WRITABLE_CSRS: &[u16] = &[
     0x300, 0x300, 0x304, 0x304, 0x306, 0x30a, 0x320, 0x340, 0x341, 0x342, 0x343, 0x344, 0xb00,
-    0xb02, 0x100, 0x100, 0x104, 0x104, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144,
+    0xb02, 0x100, 0x100, 0x104, 0x104, 0x106, 0x10a, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14d,
 ];
 
 const FP_CSRS: &[u16] = &[0x001, 0x002, 0x003];
@@ -777,7 +790,7 @@ const FP_CSRS: &[u16] = &[0x001, 0x002, 0x003];
 /// CSRs that are read-only or do not exist, so writing them only traps.
 const READ_ONLY_CSRS: &[u16] = &[
     0x301, 0xb03, 0x323, 0xc00, 0xc01, 0xc02, 0xc03, 0xf11, 0xf12, 0xf13, 0xf14, 0xf15, 0x3a0,
-    0x7a0, 0x600, 0x10c, 0x14d, 0xda0,
+    0x7a0, 0x600, 0x10c, 0x15d, 0xda0,
 ];
 
 /// CSRs whose value the handler has to be able to rely on. The trap vectors are
@@ -1047,7 +1060,13 @@ impl Generator<'_> {
             71..=78 => b_type(self.forward(), rs2, rs1, funct3),
             79..=80 => jal(self.forward(), rd),
             81 => i_type(self.imm(), rs1, 0, rd, 0x67),
-            82..=88 => self.amo(rd, rs2),
+            82..=87 => self.amo(rd, rs2),
+            // The CBOs, mostly cbo.zero, and one that does not exist.
+            88 => {
+                let funct12 = self.rng.pick(&[0, 1, 2, 4, 4, 4, 4, 3]);
+                let rs1 = if self.rng.chance(95) { DATA_PTR } else { rs1 };
+                i_type(funct12, rs1, 2, 0, 0x0f)
+            }
             89..=92 => csr(
                 self.rng.pick(&[1, 2, 3, 5, 6, 7]),
                 self.rng.pick(WRITABLE_CSRS),
@@ -1078,9 +1097,12 @@ impl Generator<'_> {
                 SRET,
                 SRET,
                 SFENCE_VMA | rs2 << 20 | rs1 << 15,
-                0x1050_0073, // wfi
-                0x00d0_0073, // wrs.nto
-                0x01d0_0073, // wrs.sto
+                0x1050_0073,                                  // wfi
+                0x00d0_0073,                                  // wrs.nto
+                0x01d0_0073,                                  // wrs.sto
+                SFENCE_VMA | 1 << 26 | rs2 << 20 | rs1 << 15, // sinval.vma
+                0x1800_0073,                                  // sfence.w.inval
+                0x1810_0073,                                  // sfence.inval.ir
             ]),
             _ => (self.rng.next() as u32 & !(31 << 7)) | rd << 7 | 3,
         }
@@ -1169,6 +1191,9 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
             CLINT_BASE + 0x4000 + 8 * hart,
             PLIC_BASE + 0x2000 + 0x100 * hart,
             CLINT_BASE + 4 * ((hart + 1) % harts),
+            // Mostly allow what these can.
+            rng.next() | rng.next(),
+            rng.next() | rng.next(),
         ]);
         scratch.resize((hart as usize + 1) << (SCRATCH_BITS - 3), 0);
     }
@@ -1210,6 +1235,10 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
     start.csrr(T1, 0xf14);
     start.op_imm(SLL, T1, T1, SCRATCH_BITS as i32);
     start.op(ADD, T0, T0, T1);
+    start.ld(T1, MENVCFG, T0);
+    start.push(csr(CSRRW, 0x30a, T1, 0));
+    start.ld(T1, SENVCFG, T0);
+    start.push(csr(CSRRW, 0x10a, T1, 0));
     start.op_imm(ADD, T1, 0, -1);
     start.push(MRET);
 

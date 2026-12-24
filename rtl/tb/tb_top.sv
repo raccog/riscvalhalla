@@ -84,7 +84,7 @@ module tb_top
     output logic [63:0] retire_store_addr[HARTS],
     output logic [3:0]  retire_store_len[HARTS],
     output logic [63:0] retire_store_data[HARTS],
-    output logic [3:0]  retire_irq_lines[HARTS],
+    output logic [4:0]  retire_irq_lines[HARTS],
     output logic [63:0] retire_mtime[HARTS],
     output logic        sleeping[HARTS],
 
@@ -324,6 +324,7 @@ module tb_top
         22: {addr, value} = {CSR_MIDELEG, core.csr.mideleg_q};
         23: {addr, value} = {CSR_MIP, core.csr.mip_stored};
         24: {addr, value} = {CSR_FCSR, 56'b0, core.csr.frm_q, core.csr.fflags_now};
+        25: {addr, value} = {CSR_STIMECMP, core.csr.stimecmp_q};
         default: ;
       endcase
     end

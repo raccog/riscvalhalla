@@ -51,12 +51,15 @@ package riscv_pkg;
     UNIT_LR,
     UNIT_SC,
     UNIT_AMO,
+    UNIT_CBO,       // CBO.CLEAN, CBO.FLUSH and CBO.INVAL
+    UNIT_CBO_ZERO,
     UNIT_CSR,
     UNIT_ECALL,
     UNIT_EBREAK,
     UNIT_MRET,
     UNIT_SRET,
     UNIT_SFENCE,
+    UNIT_SFENCE_ORDER,  // SFENCE.W.INVAL and SFENCE.INVAL.IR
     UNIT_FENCE_I,
     UNIT_WFI,
     UNIT_ILLEGAL
@@ -292,6 +295,7 @@ package riscv_pkg;
   localparam logic [11:0] CSR_STVEC         = 12'h105;
   localparam logic [11:0] CSR_SCOUNTEREN    = 12'h106;
   localparam logic [11:0] CSR_SENVCFG       = 12'h10a;
+  localparam logic [11:0] CSR_STIMECMP      = 12'h14d;
   localparam logic [11:0] CSR_SSCRATCH      = 12'h140;
   localparam logic [11:0] CSR_SEPC          = 12'h141;
   localparam logic [11:0] CSR_SCAUSE        = 12'h142;

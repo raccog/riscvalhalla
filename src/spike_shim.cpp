@@ -65,6 +65,8 @@ struct Spike : simif_t {
     bool io_differs = false;
     SpikeAccess io_actual{};
 
+    uint64_t stored_stip = 0;  // what software last wrote, without Sstc
+
     ~Spike() override {
         proc.reset();
         if (log) std::fclose(log);
@@ -257,15 +259,22 @@ void spike_clear_reservation(Spike *spike) {
 }
 
 // Runs one step with the `irq_mask` bits of mip set to `irq` and the time at
-// `time`. Returns false if a device access differed from `io`; `actual` is then
+// `time`. `stimecmp_line` says whether that has reached stimecmp, or -1 to compare them. Returns false if a device access differed from `io`; `actual` is then
 // what Spike did.
-bool spike_step(Spike *spike, uint64_t irq_mask, uint64_t irq, uint64_t time,
+bool spike_step(Spike *spike, uint64_t irq_mask, uint64_t irq, uint64_t time, int stimecmp_line,
                 const SpikeAccess *io, size_t io_len, size_t *io_used, SpikeAccess *actual) {
     state_t &s = spike->state();
     // Spike keeps the SEIP that software writes apart from the controller's,
     // which is the one set here.
     s.mip->backdoor_write_with_mask(irq_mask, irq);
     s.time->sync(time);  // also works out Sstc's STIP
+    const auto set_stip = [&] {
+        if (stimecmp_line >= 0 && (s.menvcfg->read() & MENVCFG_STCE))
+            s.mip->backdoor_write_with_mask(MIP_STIP, stimecmp_line ? MIP_STIP : 0);
+    };
+    set_stip();
+    const uint64_t old_envcfg = s.menvcfg->read();
+    if (!(old_envcfg & MENVCFG_STCE)) spike->stored_stip = s.mip->read() & MIP_STIP;
     // Executing an instruction clears these, but taking an interrupt does not.
     s.log_reg_write.clear();
     s.log_mem_read.clear();
@@ -276,6 +285,15 @@ bool spike_step(Spike *spike, uint64_t irq_mask, uint64_t irq, uint64_t time,
     spike->io_used = 0;
     spike->io_differs = false;
     spike->proc->step(1);
+    // A write to stimecmp or menvcfg has worked it out again.
+    set_stip();
+    // Software must fence after this. Our harts do not need it to.
+    const uint64_t envcfg = s.menvcfg->read();
+    if ((envcfg ^ old_envcfg) & MENVCFG_PBMTE) spike->proc->get_mmu()->flush_tlb();
+    // Without Sstc our harts go back to the STIP that software wrote before it, and Spike
+    // keeps the last of the comparisons.
+    if (old_envcfg & ~envcfg & MENVCFG_STCE)
+        s.mip->backdoor_write_with_mask(MIP_STIP, spike->stored_stip);
     spike->io = nullptr;
     spike->io_len = 0;
 

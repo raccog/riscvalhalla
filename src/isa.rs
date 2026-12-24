@@ -16,7 +16,8 @@ pub struct IsaSubset {
     pub d: bool,
     pub c: bool,
     /// B, and with it the small extensions of RVA23, which have no bits in misa:
-    /// Zicond, Zcb, Zimop, Zcmop, Zawrs, Zfa and Zfhmin.
+    /// Zicond, Zcb, Zimop, Zcmop, Zawrs, Zfa, Zfhmin, Zicbom and Zicboz, and with S-mode
+    /// Svinval, Svnapot, Svpbmt, Sstc and Ssnpm.
     pub b: bool,
     /// S-mode with Sv39 and Svade.
     pub s: bool,
@@ -110,13 +111,21 @@ impl IsaSubset {
             },
             OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => self.has_format(insn.fmt()),
             OPCODE_OP_FP => self.permits_fp(insn),
-            OPCODE_MISC_MEM => matches!(funct3, FUNCT3_FENCE | FUNCT3_FENCE_I),
+            OPCODE_MISC_MEM => match funct3 {
+                FUNCT3_FENCE | FUNCT3_FENCE_I => true,
+                FUNCT3_CBO => self.b,
+                _ => false,
+            },
             OPCODE_SYSTEM => match funct3 {
                 0 => match insn.funct12() {
                     FUNCT12_ECALL | FUNCT12_EBREAK | FUNCT12_MRET | FUNCT12_WFI => true,
                     FUNCT12_SRET => self.s,
                     FUNCT12_WRS_NTO | FUNCT12_WRS_STO => self.b,
-                    _ => self.s && funct7 == FUNCT7_SFENCE_VMA,
+                    FUNCT12_SFENCE_W_INVAL | FUNCT12_SFENCE_INVAL_IR => self.s && self.b,
+                    _ => {
+                        let inval = self.b && funct7 == FUNCT7_SINVAL_VMA;
+                        self.s && (funct7 == FUNCT7_SFENCE_VMA || inval)
+                    }
                 },
                 // H has the other half of these encodings.
                 FUNCT3_ZIMOP => self.b && insn.0 >> 31 == 1,
