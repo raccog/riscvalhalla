@@ -157,6 +157,7 @@ int main(void) {
   INT_SOURCE = RXF;
   REG32(PLIC + 0x2000) = 1 << ETH_IRQ;  // take it, so that the PLIC forgets it
   REG32(PLIC + 4 * ETH_IRQ) = 1;
+  REG32(PLIC + 0x200000) = 0;  // whatever another program has left there
   CHECK(REG32(PLIC + 0x200004), ETH_IRQ);
   REG32(PLIC + 0x200004) = ETH_IRQ;
   REG32(PLIC + 0x2000) = 0;

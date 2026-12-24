@@ -56,11 +56,13 @@ module nexys_a7 #(
     output logic        ddram_odt
 );
   // The oscillator's 100 MHz * 12 / 25, and * 12 / 24 twice for the Ethernet PHY: the
-  // clock of our side, and the one that it gets, 15 ns later (or 5 ns earlier).
+  // clock of our side, and the one that it gets, 16.5 ns later (or 3.5 ns earlier).
   //
   // Both sides change what they drive after a rising edge of their own clock and look at
   // it at the next. The PHY's data comes up to 14 ns after its edge, to which the way out
   // and back adds 5 or so, so its clock has to be early for us to have the data in time.
+  // Any earlier than this and its data goes too soon for us, and any later and ours does
+  // for the PHY: Vivado finds 0.4 ns to spare for each.
   logic clk, clk_mmcm, feedback, locked;
   logic eth_clk, eth_clk_mmcm, eth_ref, eth_ref_mmcm;
 
@@ -70,7 +72,7 @@ module nexys_a7 #(
       .CLKOUT0_DIVIDE_F(25.0),
       .CLKOUT1_DIVIDE(24),
       .CLKOUT2_DIVIDE(24),
-      .CLKOUT2_PHASE(270.0)
+      .CLKOUT2_PHASE(296.25)
   ) mmcm (
       .CLKIN1(clk100),
       .CLKFBIN(feedback),

@@ -108,7 +108,7 @@ set_output_delay -clock eth_refclk -max 5.0 [get_ports {eth_txen eth_txd[*]}]
 set_output_delay -clock eth_refclk -min -2.5 [get_ports {eth_txen eth_txd[*]}]
 set_input_delay -clock eth_refclk -max 15.0 [get_ports {eth_crsdv eth_rxd[*] eth_rxerr}]
 set_input_delay -clock eth_refclk -min 3.0 [get_ports {eth_crsdv eth_rxd[*] eth_rxerr}]
-# That clock comes 15 ns after ours and takes a while to get out, so what it brings is for
+# That clock comes 16.5 ns after ours and takes a while to get out, so what it brings is for
 # the edge after next.
 set_multicycle_path -setup 2 -from [get_clocks eth_refclk] -to [get_clocks -of_objects [get_pins mmcm/CLKOUT1]]
 # Its registers are slow: MDC has 416 ns.

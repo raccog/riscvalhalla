@@ -727,7 +727,7 @@ the part on the PHY's 50 MHz clock.
 - `make rtl-ethernet-test` sends random frames both ways through the controller alone,
   checked against what `rtl/tb/ethernet_tb.cpp` works out by itself. After a change, run
   more, `ETHERNET_ARGS='1000 1'`, then break the change on purpose and see that it fails.
-- The PHY gets a clock 15 ns after ours. `nexys_a7.sv` says why, and `nexys_a7.xdc` has the
+- The PHY gets a clock 16.5 ns after ours. `nexys_a7.sv` says why, and `nexys_a7.xdc` has the
   timing of the pins, which Vivado checks.
 - The MAC address is in `config/linux/board/nexys-a7.dts`, the same for every board.
 
