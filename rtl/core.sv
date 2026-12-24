@@ -307,32 +307,53 @@ module core
   logic [4:0]  rs[2];
   logic [63:0] file_data[2], operand[2];
   logic [1:0]  operand_wait;
+  logic [31:0] pending, pending_c, fpending;
+  logic        w_fwe_q, w_fp_rounded_q;
 
   assign rs        = '{d_insn[19:15], d_insn[24:20]};
   assign file_data = '{file_rs1, file_rs2};
 
   for (genvar i = 0; i < 2; i++) begin : g_operand
     always_comb begin
-      operand[i]      = file_data[i];
-      operand_wait[i] = 1'b0;
-      if (x_valid_q && x_q.c.rd_we && x_q.c.insn[11:7] == rs[i]) begin
-        operand[i]      = x_result;
-        operand_wait[i] = !x_final;
-      end else if (m_valid_q && m_q.c.rd_we && m_q.c.insn[11:7] == rs[i]) begin
-        operand[i]      = m_q.result;
-        operand_wait[i] = !m_q.final_;
-      end else if (c_valid_q && c_q.c.rd_we && c_q.c.insn[11:7] == rs[i]) begin
-        operand[i]      = c_result;
-        operand_wait[i] = !c_final;
-      end else if (w_we_q && w_rd_q == rs[i]) operand[i] = w_data_q;
+      operand[i] = file_data[i];
+      if (x_valid_q && x_q.c.rd_we && x_q.c.insn[11:7] == rs[i]) operand[i] = x_result;
+      else if (m_valid_q && m_q.c.rd_we && m_q.c.insn[11:7] == rs[i]) operand[i] = m_q.result;
+      else if (c_valid_q && c_q.c.rd_we && c_q.c.insn[11:7] == rs[i]) operand[i] = c_result;
+      else if (w_we_q && w_rd_q == rs[i]) operand[i] = w_data_q;
     end
+    assign operand_wait[i] = pending[rs[i]] || (pending_c[rs[i]] && !c_final);
+  end
+
+  // Which registers an instruction has to wait for. The number of the register is known
+  // last, after a compressed instruction has been expanded, and all of fetch waits for
+  // the answer. So it is worked out for every register first and the number only looks it
+  // up. Whether the result in commit is there comes from the data cache, late too, and
+  // is kept apart.
+  always_comb begin
+    pending   = '0;
+    pending_c = '0;
+    fpending  = '0;
+    if (c_valid_q && c_q.c.rd_we) pending_c[c_q.c.insn[11:7]] = 1'b1;
+    if (m_valid_q && m_q.c.rd_we) begin
+      pending[m_q.c.insn[11:7]]   = !m_q.final_;
+      pending_c[m_q.c.insn[11:7]] = 1'b0;
+    end
+    if (x_valid_q && x_q.c.rd_we) begin
+      pending[x_q.c.insn[11:7]]   = !x_final;
+      pending_c[x_q.c.insn[11:7]] = 1'b0;
+    end
+
+    if (w_fwe_q) fpending[w_rd_q] = w_fp_rounded_q;
+    if (c_valid_q && c_q.c.frd_we) fpending[c_q.c.insn[11:7]] = !c_q.final_;
+    if (m_valid_q && m_q.c.frd_we) fpending[m_q.c.insn[11:7]] = !m_q.final_;
+    if (x_valid_q && x_q.c.frd_we) fpending[x_q.c.insn[11:7]] = 1'b1;
   end
 
   // The same for the floating-point registers, but only from results that are in a
   // register, so that the answer of the data cache and the FPU's rounding have no more to
   // drive. For the latter the registers are written a cycle after the write stage, from
   // `r_*`, when an operand can be had at the latest.
-  logic        w_fwe_q, w_fp_rounded_q, r_fwe_q;
+  logic        r_fwe_q;
   logic [4:0]  r_rd_q;
   logic [63:0] w_fdata, w_early_fdata, r_fdata_q;
   logic [63:0] file_frs1, file_frs2, file_frs3;
@@ -358,20 +379,13 @@ module core
 
   for (genvar i = 0; i < 3; i++) begin : g_foperand
     always_comb begin
-      foperand[i]      = ffile_data[i];
-      foperand_wait[i] = 1'b0;
-      if (x_valid_q && x_q.c.frd_we && x_q.c.insn[11:7] == frs[i]) foperand_wait[i] = 1'b1;
-      else if (m_valid_q && m_q.c.frd_we && m_q.c.insn[11:7] == frs[i]) begin
-        foperand[i]      = m_q.result;
-        foperand_wait[i] = !m_q.final_;
-      end else if (c_valid_q && c_q.c.frd_we && c_q.c.insn[11:7] == frs[i]) begin
-        foperand[i]      = c_q.result;
-        foperand_wait[i] = !c_q.final_;
-      end else if (w_fwe_q && w_rd_q == frs[i]) begin
-        foperand[i]      = w_early_fdata;
-        foperand_wait[i] = w_fp_rounded_q;
-      end else if (r_fwe_q && r_rd_q == frs[i]) foperand[i] = r_fdata_q;
+      foperand[i] = ffile_data[i];
+      if (m_valid_q && m_q.c.frd_we && m_q.c.insn[11:7] == frs[i]) foperand[i] = m_q.result;
+      else if (c_valid_q && c_q.c.frd_we && c_q.c.insn[11:7] == frs[i]) foperand[i] = c_q.result;
+      else if (w_fwe_q && w_rd_q == frs[i]) foperand[i] = w_early_fdata;
+      else if (r_fwe_q && r_rd_q == frs[i]) foperand[i] = r_fdata_q;
     end
+    assign foperand_wait[i] = fpending[frs[i]];
   end
 
   assign serial_ahead = (x_valid_q && x_q.c.serial) || (m_valid_q && m_q.c.serial)

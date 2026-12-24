@@ -1,6 +1,6 @@
 // What Zfa and Zfhmin add that would be in the way of the main path through the FPU:
 // FROUND and FROUNDNX, FCVTMOD.W.D, and the conversions to and from half precision. Each
-// takes three cycles, and none starts before the last is done with.
+// takes four cycles, and none starts before the last is done with.
 module fpu_misc
   import riscv_pkg::*;
 (
@@ -28,9 +28,9 @@ module fpu_misc
 );
   localparam logic [4:0] NV = 5'b10000, OF = 5'b00100, UF = 5'b00010, NX = 5'b00001;
 
-  logic [1:0] steps_q;
-  always_ff @(posedge clk) steps_q <= start ? 2'b01 : {steps_q[0], 1'b1};
-  assign done = !start && steps_q[1];
+  logic [2:0] steps_q;
+  always_ff @(posedge clk) steps_q <= start ? 3'b001 : {steps_q[1:0], 1'b1};
+  assign done = !start && steps_q[2];
 
   // ------------------------------------------------ first: where to round
 
@@ -60,9 +60,14 @@ module fpu_misc
   always_ff @(posedge clk)
     magnitude_q <= exp < 0 || exp > 13'sd84 ? '0 : 32'({mant, 32'b0} >> int_shift);
 
-  // ------------------------------------------------- second: round and pack
+  // ------------------------------------------------- second: round
 
-  logic               guard, last, sticky, inexact, up;
+  logic               guard, last, sticky, up;
+  logic signed [12:0] exp_rounded;
+  logic [51:0]        frac_rounded;
+
+  // For the third.
+  logic               guard_q, inexact, vanishes;
   logic signed [12:0] exp_after;
   logic [51:0]        frac_after;
 
@@ -75,18 +80,24 @@ module fpu_misc
       last   = 1'b0;
       sticky = half_of_least_q ? mant[51:0] != '0 : !zero;
     end
-    inexact = guard || sticky;
-    up      = rounds_up(rm, sign, last, guard, sticky);
+    up = rounds_up(rm, sign, last, guard, sticky);
 
     // The bits that go are set, to pass a carry on. It may go as far as the exponent.
-    for (int i = 0; i < 52; i++) frac_after[i] = mask_q[i] ? up : mant[i];
-    {exp_after, frac_after} = {exp, frac_after} + 65'(up);
+    for (int i = 0; i < 52; i++) frac_rounded[i] = mask_q[i] ? up : mant[i];
+    {exp_rounded, frac_rounded} = {exp, frac_rounded} + 65'(up);
     // It is then 0 or the least.
-    if (less_q) {exp_after, frac_after} = {op == FP_TO_HALF ? -13'sd24 : 13'sd0, 52'b0};
+    if (less_q) {exp_rounded, frac_rounded} = {op == FP_TO_HALF ? -13'sd24 : 13'sd0, 52'b0};
   end
 
-  logic vanishes;
-  assign vanishes = less_q && !up;
+  always_ff @(posedge clk) begin
+    guard_q    <= guard;
+    inexact    <= guard || sticky;
+    vanishes   <= less_q && !up;
+    exp_after  <= exp_rounded;
+    frac_after <= frac_rounded;
+  end
+
+  // ---------------------------------------------------------- third: pack
 
   /* verilator lint_off UNUSEDSIGNAL */  // the exponent is known to fit
   function automatic logic [63:0] pack(logic d, logic s, logic signed [12:0] e, logic [51:0] f);
@@ -125,7 +136,7 @@ module fpu_misc
     // One that was rounded up to a normal number is tiny all the same, unless that
     // happens too when it is rounded to one more bit.
     tiny = vanishes || exp_after < -13'sd14
-        || (exp < -13'sd14 && !(guard && rounds_up(rm, sign, 1'b1, mant[41], mant[40:0] != '0)));
+        || (exp < -13'sd14 && !(guard_q && rounds_up(rm, sign, 1'b1, mant[41], mant[40:0] != '0)));
   end
 
   // From half precision, which is always exact.

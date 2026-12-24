@@ -591,32 +591,60 @@ module fpu
     w_headroom_q <= c_q.headroom;
   end
 
-  logic [163:0] normal;
-  logic         last, guard, next, sticky, up, inexact, tiny, overflow, to_infinity;
-  logic [12:0]  exp_before, exp_after;
-  logic [51:0]  frac_before, frac_after;
+  // Whether to round up is known only after all bits have been looked at, and the addition
+  // has the longest carry of this stage. So neither waits for the other: the sum with one
+  // more is always made, and `up` chooses. For the same reason the bits that only make a
+  // result inexact are found without normalizing, which would come first.
+
+  // Whether normal[108:0] will have a one. Those are the bits of the sum up to 108 less
+  // the shift. With three zeros below it that is a border between blocks of 16 bits, less
+  // the shift, so the upper half of the shift counts blocks and the lower one bits.
+  logic [111:0] w_low;
+  logic [15:0]  low_part;
+  logic         low_sticky;
 
   always_comb begin
-    normal = w_sum_q << w_shift_q;
+    w_low      = {w_sum_q[108:0], 3'b0};
+    low_part   = 16'hffff >> w_shift_q[3:0];
+    low_sticky = w_lost_q;
+    for (int i = 0; i < 7; i++) begin
+      if (w_shift_q[7:4] < 4'(6 - i)) low_sticky |= w_low[16*i+:16] != '0;
+      if (w_shift_q[7:4] == 4'(6 - i)) low_sticky |= (w_low[16*i+:16] & low_part) != '0;
+    end
+  end
+
+  logic [163:109] normal;
+  logic           last, guard, next, sticky, up, inexact, tiny, overflow, to_infinity;
+  logic [12:0]    exp_normal, exp_max;
+  logic [10:0]    exp_before, exp_after;
+  logic [51:0]    frac_before, frac_after;
+  logic [62:0]    one_more;
+
+  always_comb begin
+    normal = 55'((w_sum_q << w_shift_q) >> 109);
 
     // The bits of a double below those of a single are set, to pass a carry on.
     if (w_dbl_q) begin
       frac_before           = normal[162:111];
       {last, guard, next}   = normal[111:109];
-      sticky                = normal[108:0] != '0 || w_lost_q;
+      sticky                = low_sticky;
     end else begin
       frac_before           = {normal[162:140], 29'h1fff_ffff};
       {last, guard, next}   = normal[140:138];
-      sticky                = normal[137:0] != '0 || w_lost_q;
+      sticky                = normal[137:109] != '0 || low_sticky;
     end
     inexact = guard || next || sticky;
     up      = rounds_up(w_rm_q, w_sign_q, last, guard, next || sticky);
 
     // A carry out of the fraction makes the next exponent, also from subnormal to
     // normal and from the greatest to infinity.
-    exp_before              = normal[163] ? w_headroom_q - {5'b0, w_shift_q} + 13'd1 : '0;
-    {exp_after, frac_after} = {exp_before, frac_before} + 65'(up);
-    overflow                = exp_after >= (w_dbl_q ? 13'd2047 : 13'd255);
+    exp_normal              = w_headroom_q - {5'b0, w_shift_q} + 13'd1;
+    exp_before              = normal[163] ? exp_normal[10:0] : '0;
+    one_more                = {exp_before, frac_before} + 63'd1;
+    {exp_after, frac_after} = up ? one_more : {exp_before, frac_before};
+    exp_max                 = w_dbl_q ? 13'd2046 : 13'd254;
+    overflow                = normal[163]
+        && (exp_normal > exp_max || (exp_normal == exp_max && up && frac_before == '1));
 
     // A subnormal that was rounded up to a normal number is still tiny, unless that
     // happens too when it is rounded to one more bit, as it would be if exponents had no
@@ -636,7 +664,7 @@ module fpu
         w_result = w_dbl_q ? {w_sign_q, 11'h7fe, {52{1'b1}}}
             : {32'hffff_ffff, w_sign_q, 8'hfe, {23{1'b1}}};
     end else begin
-      w_result = w_dbl_q ? {w_sign_q, exp_after[10:0], frac_after}
+      w_result = w_dbl_q ? {w_sign_q, exp_after, frac_after}
           : {32'hffff_ffff, w_sign_q, exp_after[7:0], frac_after[51:29]};
       if (w_rounds_q && inexact) w_flags = tiny ? UF | NX : NX;
     end

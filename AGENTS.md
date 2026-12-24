@@ -314,7 +314,7 @@ ASIDs): RVA23 without V, H and Ssstateen. It has no PMP or triggers. Misaligned 
   8 for every 8 bits that the quotient may have.
 - `alu.sv`, `bitmanip.sv` — B and Zicond. What `alu.sv` does can be used in the next
   cycle; the results of `bitmanip.sv` are used a cycle later, as they come too late.
-- `fpu_misc.sv` — the parts of Zfa and Zfhmin that need shifts, in three cycles of
+- `fpu_misc.sv` — the parts of Zfa and Zfhmin that need shifts, in four cycles of
   execute.
 - `fpu.sv` — F and D, spread over the stages from execute to write, one operation per
   cycle. Only `fpu_divider.sv`, for division and square root, holds execute up: 28
@@ -492,6 +492,10 @@ own, with no snoop in the way; a TLB asks each entry whether it permits the acce
 before it picks one; and `c_done` and `m_go` take the cache's answer last, with all else
 worked out beside it. Keep it so when you change them.
 
+Two more that were in the way: decode knows the numbers of an instruction's registers
+late, so it works out for all 32 which have to be waited for and looks the answer up; and
+the FPU makes the rounded sum both ways while it finds out which it needs.
+
 Do not write functions that index module-level arrays. Vivado has built wrong
 hardware from one.
 
@@ -548,9 +552,9 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 25,471 of 63,400 LUTs, of which LiteDRAM has 3,869 and the caches and
+The design uses 25,458 of 63,400 LUTs, of which LiteDRAM has 3,885 and the caches and
 their bus 2,634, and 94 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
-0.8 ns of slack, the longest path being the FPU's rounding in the commit stage. That is
+2.1 ns of slack, the longest path being from the data cache's answer to the ITLB. That is
 for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns
 at 75 MHz.
 
@@ -565,10 +569,10 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 44,767 LUTs, about 17,600 for each core, and meets
-48 MHz with only 0.3 ns of slack, on the same path. `fpga-tests` then runs `smp.c` too. A
-riscv-test never lets go of a hart other than 0, so `board.py` sends those back to the ROM
-before the test starts.
+kept in `target/fpga-2`. It uses 44,791 LUTs, about 17,600 for each core, and meets
+48 MHz with 1.5 ns of slack. The longest path is from the data cache's answer to the pc
+of fetch. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a hart other
+than 0, so `board.py` sends those back to the ROM before the test starts.
 
 ### Benchmarks
 
