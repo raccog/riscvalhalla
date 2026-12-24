@@ -57,14 +57,24 @@ fn sanitize_ident(raw: &str) -> String {
 // ELFs that appear later with older timestamps (`cp -p`, `rsync -a`) would
 // be missed, so while there are none, watch a path that never exists: Cargo
 // treats that as always changed.
-fn rerun_until_found(out_dir: &Path) {
-    // The viewer runs none of the tests, and the core would be built again every time.
-    if env::var_os("CARGO_FEATURE_PROBE").is_some() {
+//
+// The same goes for a test directory that is missing, as in a fresh clone. The
+// viewer runs none of the tests, and would build the core again at every start.
+fn watch_elfs(dir: &Path, found: bool, out_dir: &Path, make: &str) {
+    if !found && env::var_os("CARGO_FEATURE_PROBE").is_some() {
+        return;
+    }
+    println!("cargo::rerun-if-changed={}", dir.display());
+    if found {
         return;
     }
     println!(
         "cargo::rerun-if-changed={}",
         out_dir.join("no-elfs-found").display()
+    );
+    println!(
+        "cargo::warning=no built ELFs found in {} (run `{make}` first)",
+        dir.display()
     );
 }
 
@@ -204,16 +214,8 @@ fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
 
 fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
     let isa_dir = manifest_dir.join(RISCV_TESTS_DIR);
-    println!("cargo::rerun-if-changed={}", isa_dir.display());
-
     let elfs = discover_riscv_tests(&isa_dir);
-    if elfs.is_empty() {
-        rerun_until_found(out_dir);
-        println!(
-            "cargo::warning=no built rv64 ELFs found in {} (run `make riscv-tests` first)",
-            isa_dir.display()
-        );
-    }
+    watch_elfs(&isa_dir, !elfs.is_empty(), out_dir, "make riscv-tests");
 
     write_riscv_tests(&out_dir.join("riscv_tests_gen.rs"), &elfs, ignore_reason);
     let rtl_elfs = elfs
@@ -265,16 +267,8 @@ fn write_riscv_tests(
 
 fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     let arch_dir = manifest_dir.join(ARCH_TESTS_DIR);
-    println!("cargo::rerun-if-changed={}", arch_dir.display());
-
     let elfs = discover_arch_tests(&arch_dir);
-    if elfs.is_empty() {
-        rerun_until_found(out_dir);
-        println!(
-            "cargo::warning=no built riscv-arch-test ELFs found in {} (run `make riscv-arch-test` first)",
-            arch_dir.display()
-        );
-    }
+    watch_elfs(&arch_dir, !elfs.is_empty(), out_dir, "make riscv-arch-test");
     write_arch_tests(
         &out_dir.join("arch_tests_gen.rs"),
         &elfs,
@@ -288,7 +282,9 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     let elfs = discover_arch_tests(&arch_dir);
     if !elfs.is_empty() {
         println!("cargo::rerun-if-changed={}", arch_dir.display());
-    } else if env::var_os("CARGO_FEATURE_RTL").is_some() {
+    } else if env::var_os("CARGO_FEATURE_RTL").is_some()
+        && env::var_os("CARGO_FEATURE_PROBE").is_none()
+    {
         println!(
             "cargo::warning=the RTL core will run no arch tests: none in {} (run `make riscv-arch-test ISA=rtl` first)",
             arch_dir.display()
