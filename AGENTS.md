@@ -617,6 +617,10 @@ address.
 - `csr.sv` — `dcsr`, `dpc` and the triggers, which exist in debug mode only. In M-mode they
   are illegal instructions, so the simulator needs none of this and lockstep is as before.
 
+An EBREAK is for the debugger only while GDB is connected, which `core.cfg` sees to: `detach`
+or `quit` hands it back to the program and lets the cores run on. If GDB is killed instead, the
+cores stay as they were, until a reset.
+
 What a debugger does in debug mode does not count in `mcycle` or `minstret`, but `mtime` runs
 on. Interrupts wait during a single step. A reset from the debugger (`monitor reset halt`) is
 what CPU_RESET does, but for the debug module.
