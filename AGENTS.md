@@ -557,9 +557,9 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 25,458 of 63,400 LUTs, of which LiteDRAM has 3,885 and the caches and
-their bus 2,634, and 94 of 135 block RAMs, 68 of them for the L2. It meets 48 MHz with
-2.1 ns of slack, the longest path being from the data cache's answer to the ITLB. That is
+The design uses 26,354 of 63,400 LUTs, of which LiteDRAM has 3,885, the caches and their
+bus 2,634 and Ethernet 924, and 102 of 135 block RAMs, 68 of them for the L2. It meets
+48 MHz with 2.0 ns of slack, the longest path being from fetch's queue to its pc. That is
 for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, 1.2 ns
 at 75 MHz.
 
@@ -574,9 +574,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 44,791 LUTs, about 17,600 for each core, and meets
-48 MHz with 1.5 ns of slack. The longest path is from the data cache's answer to the pc
-of fetch. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a hart other
+kept in `target/fpga-2`. It uses 45,711 LUTs, about 17,600 for each core, and meets
+48 MHz with 1.0 ns of slack. The longest path is within fetch's queue. `fpga-tests` then runs `smp.c` too. A riscv-test never lets go of a hart other
 than 0, so `board.py` sends those back to the ROM before the test starts.
 
 ### Benchmarks
