@@ -237,8 +237,10 @@ SOC_PROGRAMS := $(SOC_DIR)/devices.elf $(SOC_DIR)/hello.elf
 RISCV_TESTS_ISA ?= riscv-tests/isa
 soc_tests     = $(filter-out %.dump %/rv64mi-p-breakpoint %/rv64mi-p-pmpaddr,$(wildcard \
 	$(addprefix $(RISCV_TESTS_ISA)/,$(addsuffix -*,$(1)))))
-SOC_TESTS     = $(call soc_tests,rv64ui-p rv64um-p rv64ua-p rv64uf-p rv64ud-p rv64uc-p rv64mi-p rv64si-p)
-SOC_VM_TESTS  = $(call soc_tests,rv64ui-v rv64um-v rv64ua-v rv64uf-v rv64ud-v rv64uc-v)
+SOC_TESTS     = $(call soc_tests,rv64ui-p rv64um-p rv64ua-p rv64uf-p rv64ud-p rv64uc-p rv64mi-p rv64si-p \
+	rv64uzba-p rv64uzbb-p rv64uzbs-p rv64uzicond-p rv64mzicbo-p)
+SOC_VM_TESTS  = $(call soc_tests,rv64ui-v rv64um-v rv64ua-v rv64uf-v rv64ud-v rv64uc-v \
+	rv64uzba-v rv64uzbb-v rv64uzbs-v rv64uzicond-v)
 
 $(SOC_DIR)/bootrom.hex: rtl/fpga/bootrom.S rtl/fpga/sdboot.c rtl/fpga/romhex.py
 	@mkdir -p $(@D)
@@ -399,9 +401,10 @@ soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
 	tools/board.py --sim "$< --sd $(SD_CARD)" --timeout 1800 $(BOARD_ARGS) console
 
 FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
+# The simulation leaves out Svnapot's test, whose 2 MiB take it over 15 minutes to load.
 fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf
 	tools/board.py --port $(PORT) --timeout 300 test $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf \
-		$(SOC_TESTS) $(SOC_VM_TESTS)
+		$(SOC_TESTS) $(call soc_tests,rv64ssvnapot-p) $(SOC_VM_TESTS)
 
 # CoreMark and Dhrystone on the board, or, much shorter, in the simulation of the whole
 # design; bench/ has them. -march is all that differs from how the design before this

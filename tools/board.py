@@ -185,14 +185,24 @@ class Program:
     def patch(self, pc, instruction):
         struct.pack_into("<I", self.image, pc - self.base, instruction)
 
+    def add_stub(self, offset, code):
+        """Puts code in the page of tohost, which has nothing else past fromhost. After the
+        program would not do: a test may clear the cache block that its data ends in, and
+        a large one ends too far away for a jump."""
+        stub = self.symbols["tohost"] + offset
+        at = stub - self.base
+        self.image += bytes(max(0, at + len(code) - len(self.image)))
+        if any(self.image[at:at + len(code)]):
+            raise Error(f"there is something at {stub:#x}, where a stub should go")
+        self.image[at:at + len(code)] = code
+        return stub
+
     def finish_at_tohost(self):
         """A riscv-test ends in a loop once it has written tohost. This makes the loop
-        jump to code, put after the program, that finishes with tohost as the status."""
+        jump to code that finishes with tohost as the status."""
         virtual = "write_tohost" not in self.symbols
         start = self.symbols["terminate" if virtual else "write_tohost"]
-        self.image += bytes(-len(self.image) % 8)
-        stub = self.base + len(self.image)
-        for pc in range(start, min(start + 64, stub), 2):
+        for pc in range(start, min(start + 64, self.base + len(self.image) - 2), 2):
             word = struct.unpack_from("<I", self.image, pc - self.base)[0]
             if word & 0xfff == 0x06f and pc + jal_offset(word) in (start, pc):
                 break
@@ -203,8 +213,7 @@ class Program:
             # so it goes to M mode's trap vector, which is for failures.
             self.patch(pc, 0x00000073)
             pc = self.symbols["trap_vector"]
-        self.patch(pc, jal(stub - pc))
-        self.image += struct.pack(
+        stub = self.add_stub(0x100, struct.pack(
             "<IIIIIIQ",
             0x00000297,                  # auipc t0, 0
             0x0182b503,                  # ld    a0, 24(t0)
@@ -212,14 +221,13 @@ class Program:
             0x000012b7,                  # lui   t0, 1
             0x00828067,                  # jr    8(t0)
             0x00000013,                  # nop
-            self.symbols["tohost"])
+            self.symbols["tohost"]))
+        self.patch(pc, jal(stub - pc))
 
     def start_on_hart_0(self):
         """Any other hart that runs a riscv-test stays in it for ever, and so could not
         run the next program. This sends them back to the boot ROM instead."""
-        self.image += bytes(-len(self.image) % 8)
-        stub = self.base + len(self.image)
-        self.image += struct.pack(
+        self.entry = self.add_stub(0x180, struct.pack(
             "<IIIIIIQ",
             0x00051863,                  # bnez  a0, 1f    the hart's ID
             0x00000297,                  # auipc t0, 0
@@ -227,8 +235,7 @@ class Program:
             0x00028067,                  # jr    t0
             0x00008067,                  # 1: ret
             0x00000013,                  # nop
-            self.entry)
-        self.entry = stub
+            self.entry))
 
 
 def jal_offset(word):
