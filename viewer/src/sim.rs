@@ -69,6 +69,13 @@ pub enum Goal {
         count: u64,
         since: u64,
     },
+    /// Until a hart is about to finish the instruction at an address: it is in commit. All
+    /// before it have finished then, so the registers are as it finds them, and it is surely
+    /// on the program's way, which it may not be in the stages before.
+    Address {
+        hart: usize,
+        addr: u64,
+    },
 }
 
 impl Goal {
@@ -268,12 +275,25 @@ impl Sim {
         const BETWEEN_LOOKS: u64 = 64;
         let start = Instant::now();
         for n in 1.. {
-            if self.ended.is_some() || matches!(goal, Goal::Cycles(0)) {
+            let nothing = matches!(goal, Goal::Cycles(0) | Goal::Instructions { count: 0, .. });
+            if self.ended.is_some() || nothing {
                 return None;
             }
+            // An instruction that waits in commit has been reached already.
+            let stays = |sim: &Self, hart: usize| {
+                let commit = sim.probe(hart).stage(Stage::Commit);
+                commit.valid && !commit.moves
+            };
+            let stayed = matches!(goal, Goal::Address { hart, .. } if stays(self, hart));
             self.cycle();
             match &mut goal {
                 Goal::Forever => {}
+                Goal::Address { hart, addr } => {
+                    let commit = self.probe(*hart).stage(Stage::Commit);
+                    if commit.valid && !commit.dropped && commit.pc == *addr && !stayed {
+                        return None;
+                    }
+                }
                 Goal::Cycles(left) => *left -= 1,
                 Goal::Instructions { hart, count, since } => {
                     *since += 1;

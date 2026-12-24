@@ -59,6 +59,41 @@ impl Symbols {
             _ => None,
         }
     }
+
+    /// The address that someone typed: `main`, `main+0x10`, or a number in hexadecimal. A
+    /// name comes first, as `add` is both.
+    pub fn find(&self, text: &str) -> Result<u64, String> {
+        let hex = |text: &str| u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16);
+        let text = text.trim();
+        let (name, offset) = match text.split_once('+') {
+            Some((name, offset)) => {
+                let offset = hex(offset.trim()).map_err(|_| format!("{offset} is no number"))?;
+                (name.trim(), offset)
+            }
+            None => (text, 0),
+        };
+        let mut named: Vec<u64> = (self.all.iter())
+            .filter(|(.., known)| known == name)
+            .map(|(start, ..)| *start)
+            .collect();
+        named.dedup();
+        let start = match named[..] {
+            [] => hex(name).map_err(|_| format!("The program has no function {name}."))?,
+            [start] => start,
+            _ => {
+                let all: Vec<_> = named.iter().map(|start| format!("{start:x}")).collect();
+                let all = all.join(", ");
+                return Err(format!(
+                    "There is more than one {name}. Type an address: {all}."
+                ));
+            }
+        };
+        let addr = start.wrapping_add(offset);
+        match addr & 1 {
+            0 => Ok(addr),
+            _ => Err(format!("No instruction can be at {addr:x}, as it is odd.")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -75,5 +110,25 @@ mod tests {
         assert_eq!(symbols.at(0x11c).unwrap(), "main+0x1c");
         assert_eq!(symbols.at(0x120), None);
         assert_eq!(symbols.at(0x204).unwrap(), "loop+0x4");
+    }
+
+    #[test]
+    fn finds_what_someone_typed() {
+        let symbols = Symbols {
+            all: vec![
+                (0x100, 0x20, "main".into()),
+                (0x200, 0, "add".into()),
+                (0x300, 0, "init".into()),
+                (0x400, 0, "init".into()),
+            ],
+        };
+        assert_eq!(symbols.find(" main "), Ok(0x100));
+        assert_eq!(symbols.find("main+0x1c"), Ok(0x11c));
+        assert_eq!(symbols.find("add"), Ok(0x200));
+        assert_eq!(symbols.find("0x80000010"), Ok(0x8000_0010));
+        assert_eq!(symbols.find("80000010"), Ok(0x8000_0010));
+        for wrong in ["init", "nothing", "main+x", "101", ""] {
+            assert!(symbols.find(wrong).is_err(), "{wrong}");
+        }
     }
 }

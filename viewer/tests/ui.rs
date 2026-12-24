@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{Key, vec2};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use riscvalhalla::rtl::probe::{Reason, Stage};
@@ -127,6 +128,60 @@ fn steps_by_cycle_and_instruction() {
     harness.get_by_label("0000000000000003");
 }
 
+/// The field for an address. The other one is the console's, below it.
+fn target<'a>(harness: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+    (harness.get_all_by_role(Role::TextInput))
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap()
+}
+
+#[test]
+fn runs_to_an_address() {
+    let path = write_elf("address.elf");
+    let mut harness = window(App::new(Config::default(), Some(&path)));
+    harness.run();
+    let mut run_to = |text: &str| {
+        let field = target(&harness);
+        field.focus();
+        harness.run();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        target(&harness).type_text(text);
+        harness.run();
+        harness.key_press(Key::Enter);
+        for _ in 0..200 {
+            harness.step();
+            if !harness.state().is_running() {
+                break;
+            }
+        }
+        harness.run();
+        let sim = sim(&harness);
+        let commit = sim.probe(0).stage(Stage::Commit);
+        (commit.pc, sim.registers(0).x[12], sim.ended.clone())
+    };
+    // The add in the loop, each time before it has added its element to the sum.
+    for sum in [0, 5, 11] {
+        assert_eq!(run_to("80000014"), (BASE + 0x14, sum, None));
+    }
+    // It does not come there again.
+    assert_eq!(run_to("0x80000014").2, Some(Ended::Passed));
+}
+
+#[test]
+fn says_what_is_wrong_with_an_address() {
+    let path = write_elf("wrong.elf");
+    let mut harness = window(App::new(Config::default(), Some(&path)));
+    harness.run();
+    target(&harness).focus();
+    harness.run();
+    target(&harness).type_text("nowhere");
+    harness.run();
+    harness.get_by_label("Run to").click();
+    harness.run();
+    harness.get_by_label("The program has no function nowhere.");
+    assert!(!harness.state().is_running());
+}
+
 #[test]
 fn says_what_decode_waits_for() {
     let path = write_elf("waits.elf");
@@ -191,7 +246,7 @@ fn sums() {
 }
 
 /// Pictures of a program after some instructions and then cycles: VIEWER_ELF, VIEWER_STEPS,
-/// VIEWER_CYCLES, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
+/// VIEWER_CYCLES, all after running to VIEWER_TO, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -208,7 +263,14 @@ fn pictures() {
         };
         let mut app = App::new(config, Some(Path::new(&elf)));
         let sim = app.sim.as_mut().expect("the program does not load");
-        let goal = viewer::sim::Goal::instructions(0, steps - 1);
+        if let Ok(to) = std::env::var("VIEWER_TO") {
+            let goal = viewer::sim::Goal::Address {
+                hart: 0,
+                addr: sim.symbols.find(&to).unwrap(),
+            };
+            sim.run(goal, std::time::Duration::from_secs(600));
+        }
+        let goal = viewer::sim::Goal::instructions(0, steps.saturating_sub(1));
         sim.run(goal, std::time::Duration::from_secs(600));
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))
@@ -216,8 +278,10 @@ fn pictures() {
             .with_theme(theme)
             .wgpu()
             .build_eframe(|_| app);
-        harness.key_press(Key::ArrowDown);
-        harness.run();
+        if steps > 0 {
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+        }
         for _ in 0..std::env::var("VIEWER_CYCLES").map_or(0, |n| n.parse().unwrap()) {
             harness.key_press(Key::ArrowRight);
             harness.run();

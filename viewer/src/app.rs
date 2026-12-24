@@ -44,6 +44,9 @@ pub struct App {
     count: u64,
     tab: Tab,
     input: String,
+    /// The address or function to run to, as it was typed, and what is wrong with it.
+    target: String,
+    target_error: Option<String>,
 }
 
 /// The colours that carry a meaning, for a light or dark window.
@@ -110,6 +113,8 @@ impl App {
             count: 1,
             tab: Tab::Integer,
             input: String::new(),
+            target: String::new(),
+            target_error: None,
         };
         if let Some(path) = program {
             app.open(path);
@@ -119,6 +124,7 @@ impl App {
 
     pub fn open(&mut self, path: &Path) {
         self.goal = None;
+        self.target_error = None;
         match Sim::load(path, &self.config) {
             Ok(sim) => {
                 self.sim = Some(sim);
@@ -139,6 +145,20 @@ impl App {
             sim.mark();
             self.goal = Some(goal);
             self.owed = 0.0;
+        }
+    }
+
+    fn run_to_target(&mut self) {
+        let Some(sim) = &self.sim else { return };
+        match sim.symbols.find(&self.target) {
+            Ok(addr) => {
+                self.target_error = None;
+                self.start(Goal::Address {
+                    hart: self.hart,
+                    addr,
+                });
+            }
+            Err(message) => self.target_error = Some(message),
         }
     }
 
@@ -250,6 +270,23 @@ impl App {
                 .response
                 .on_hover_text("How fast Run goes");
 
+            ui.separator();
+            let edit = TextEdit::singleline(&mut self.target)
+                .hint_text("Function or address")
+                .desired_width(150.0);
+            let edit = ui.add_enabled(loaded, edit);
+            if edit.changed() {
+                self.target_error = None;
+            }
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let can_run_to = can_go && !running && !self.target.trim().is_empty();
+            let hint = "At full speed, until this core is about to finish the instruction there. \
+                        Takes main, main+0x10 or 80000010.";
+            let run_to = ui.add_enabled(can_run_to, Button::new("Run to"));
+            if run_to.on_hover_text(hint).clicked() || (entered && can_run_to) {
+                self.run_to_target();
+            }
+
             if let Some(sim) = &self.sim
                 && sim.config.harts > 1
             {
@@ -264,6 +301,9 @@ impl App {
     fn state_line(&self, ui: &mut Ui) {
         let palette = Palette::of(ui);
         if let Some(error) = &self.error {
+            ui.colored_label(palette.status(Status::Dropped), error);
+        }
+        if let Some(error) = &self.target_error {
             ui.colored_label(palette.status(Status::Dropped), error);
         }
         let Some(sim) = &self.sim else { return };
@@ -285,6 +325,11 @@ impl App {
                 "{} mode",
                 words::mode(sim.probe(self.hart).privilege)
             ));
+            if let Some(Goal::Address { addr, .. }) = self.goal {
+                ui.separator();
+                let name = sim.symbols.at(addr).unwrap_or(format!("{addr:x}"));
+                ui.colored_label(palette.status(Status::Waits), format!("Running to {name}"));
+            }
             if let Some(ended) = &sim.ended {
                 ui.separator();
                 let (status, text) = match ended {

@@ -633,7 +633,7 @@ Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
 from, the registers and CSRs with what has changed, and a diagram of the last instructions. It
-steps by cycle or by instruction. It is a workspace of its own, so that this crate has no
+steps by cycle or by instruction, and runs to a function or address. It is a workspace of its own, so that this crate has no
 dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
 
 - `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
@@ -645,6 +645,9 @@ dependencies. `--harts 2` shows either of two cores, and `--check` runs in locks
 - `tests/probe.rs` runs random programs and compares both with what the core retires. After
   a change to the pipeline, change the probe and run it.
 - Registers and CSRs are as the instruction in the write stage leaves them.
+- "Run to" stops when the instruction there reaches commit, not decode: what is in the stages
+  before may yet be dropped, and only then has everything older finished, so that the
+  registers are as it finds them.
 - `viewer/src/disasm.rs` names the instructions, from the expanded form. If the core gains
   some, add them to its table; `make viewer-tests` compares it with objdump.
 - `viewer/tests/ui.rs` drives the window without a screen, and `pictures` there draws it to
