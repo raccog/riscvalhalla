@@ -1,5 +1,7 @@
 //! The memory behind the caches, which reads and writes whole lines.
 
+#[cfg(feature = "probe")]
+use std::collections::HashMap;
 use std::collections::VecDeque;
 
 use super::model::{SystemInputs, SystemOutputs};
@@ -10,6 +12,7 @@ const LINE_WORDS: u64 = 8;
 /// The most reads that the L2 cache has under way.
 const MAX_READS: usize = 2;
 
+#[derive(Clone)]
 struct Read {
     addr: u64,
     /// Doublewords answered so far.
@@ -31,6 +34,20 @@ pub struct LineMemory {
     write_due: u64,
     pub reads: u64,
     pub writes: u64,
+    /// What was there before it was written, if anyone wants to go back.
+    #[cfg(feature = "probe")]
+    pub(super) overwritten: Option<HashMap<u64, u64>>,
+}
+
+/// All of it but its contents.
+#[cfg(feature = "probe")]
+pub struct SavedMemory {
+    now: u64,
+    under_way: VecDeque<Read>,
+    words_written: u64,
+    write_due: u64,
+    reads: u64,
+    writes: u64,
 }
 
 impl LineMemory {
@@ -50,7 +67,47 @@ impl LineMemory {
             write_due: 0,
             reads: 0,
             writes: 0,
+            #[cfg(feature = "probe")]
+            overwritten: None,
         }
+    }
+
+    #[cfg(feature = "probe")]
+    pub fn save(&self) -> SavedMemory {
+        // With all fields, so that a new one is not forgotten.
+        let Self {
+            ranges: _,
+            latency: _,
+            now,
+            ref under_way,
+            words_written,
+            write_due,
+            reads,
+            writes,
+            overwritten: _,
+        } = *self;
+        SavedMemory {
+            now,
+            under_way: under_way.clone(),
+            words_written,
+            write_due,
+            reads,
+            writes,
+        }
+    }
+
+    /// Puts back what `save` returned, and what was overwritten since.
+    #[cfg(feature = "probe")]
+    pub fn restore(&mut self, saved: &SavedMemory, overwritten: &HashMap<u64, u64>) {
+        for (&addr, old) in overwritten {
+            self.bytes(addr).unwrap().copy_from_slice(&old.to_le_bytes());
+        }
+        self.now = saved.now;
+        self.under_way.clone_from(&saved.under_way);
+        self.words_written = saved.words_written;
+        self.write_due = saved.write_due;
+        self.reads = saved.reads;
+        self.writes = saved.writes;
     }
 
     fn bytes(&mut self, addr: u64) -> Option<&mut [u8]> {
@@ -114,7 +171,13 @@ impl LineMemory {
             let bytes = self.bytes(at).ok_or(format!(
                 "a line was written back to {at:#x}, where there is no RAM"
             ))?;
+            #[cfg(feature = "probe")]
+            let old = u64::from_le_bytes((&*bytes).try_into().unwrap());
             bytes.copy_from_slice(&outputs.mem_wdata.to_le_bytes());
+            #[cfg(feature = "probe")]
+            if let Some(overwritten) = &mut self.overwritten {
+                overwritten.entry(at).or_insert(old);
+            }
             self.words_written = (self.words_written + 1) % LINE_WORDS;
             if self.words_written == 0 {
                 self.writes += 1;

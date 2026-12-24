@@ -513,8 +513,8 @@ fn translations(ui: &mut Ui, name: &str, entries: &[Translation], old: &[Transla
                     entry.asid.to_string()
                 };
                 // The TLB keeps the rest of the address of what missed, and does not look at it.
-            let start = entry.va & !(entry.size() - 1);
-            marked(ui, format!("{start:x}"), entry != old);
+                let start = entry.va & !(entry.size() - 1);
+                marked(ui, format!("{start:x}"), entry != old);
                 ui.label(mono(format!("{:x}", entry.pa)));
                 ui.label(mono(size));
                 ui.label(mono(entry.permissions()));

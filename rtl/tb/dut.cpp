@@ -1,8 +1,10 @@
 // A C interface to the Verilated tb_top.sv, for src/rtl/model.rs. The structs must
 // match the ones there. This is compiled once for each number of HARTS, and the
 // functions have that number in their names.
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include HEADER
 #include "verilated.h"
@@ -11,6 +13,7 @@
 #endif
 #if PROBE
 #include "probe.h"
+#include "verilated_save.h"
 #endif
 
 // Verilator's runtime asks for this when it is not driven by SystemC. Weak, since
@@ -58,6 +61,46 @@ struct SystemOutputs {
   uint64_t mem_req_addr, mem_waddr, mem_wdata, io_req_addr, io_req_wdata;
 };
 
+#if PROBE
+// Verilator can only save a model to a file. These two keep it in memory.
+class Save final : public VerilatedSerialize {
+  std::vector<uint8_t> &to;
+
+ public:
+  explicit Save(std::vector<uint8_t> &to) : to(to) { m_isOpen = true; }
+  ~Save() override { flush_all(); }
+  void flush() override { flush_all(); }
+
+ private:
+  void flush_all() {
+    to.insert(to.end(), m_bufp, m_cp);
+    m_cp = m_bufp;
+  }
+};
+
+class Restore final : public VerilatedDeserialize {
+  const uint8_t *from, *end;
+
+ public:
+  Restore(const uint8_t *from, size_t size) : from(from), end(from + size) {
+    m_isOpen = true;
+    m_endp = m_bufp;
+  }
+
+ private:
+  void fill() override {
+    m_endp = std::copy(m_cp, m_endp, m_bufp);
+    m_cp = m_bufp;
+    uint8_t *full = m_bufp + bufferSize();
+    size_t size = std::min(full - m_endp, end - from);
+    m_endp = std::copy(from, from + size, m_endp);
+    from += size;
+    // After the last byte it must still look full, or this is called for every value.
+    m_endp = std::fill_n(m_endp, full - m_endp, 0);
+  }
+};
+#endif
+
 struct Dut {
   VerilatedContext context;
   std::unique_ptr<MODEL> top;
@@ -68,6 +111,7 @@ struct Dut {
   Probe probes[HARTS] = {};
   Contents contents[HARTS] = {};
   SharedContents shared = {};
+  std::vector<uint8_t> saved;
 #endif
 
   void eval(bool clk) {
@@ -273,6 +317,26 @@ const Contents *NAME(contents)(void *handle, const SharedContents **shared) {
   }
   *shared = &dut->shared;
   return dut->contents;
+}
+
+// All that the model holds, and what the probe said last. Valid until the next call.
+const uint8_t *NAME(save)(void *handle, size_t *size) {
+  auto *dut = static_cast<Dut *>(handle);
+  dut->saved.clear();
+  {
+    Save save(dut->saved);
+    save << *dut->top;
+    save.write(dut->probes, sizeof dut->probes);
+  }
+  *size = dut->saved.size();
+  return dut->saved.data();
+}
+
+void NAME(restore)(void *handle, const uint8_t *saved, size_t size) {
+  auto *dut = static_cast<Dut *>(handle);
+  Restore restore(saved, size);
+  restore >> *dut->top;
+  restore.read(dut->probes, sizeof dut->probes);
 }
 #endif
 }

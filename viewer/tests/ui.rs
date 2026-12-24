@@ -2,6 +2,7 @@
 //! says.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Key, Modifiers, vec2};
@@ -10,12 +11,12 @@ use egui_kittest::kittest::Queryable;
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
-use viewer::sim::{Config, Ended, Sim};
+use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
 
 const BASE: u64 = 0x8000_0000;
 
 /// Sums an array of three through a loop with a load, then passes.
-const SUM: [u32; 17] = [
+const SUM: [u32; 19] = [
     0x0000_0517, // auipc a0,0
     0x0405_0513, // addi  a0,a0,64
     0x0030_0593, // li    a1,3
@@ -32,14 +33,34 @@ const SUM: [u32; 17] = [
     0x0000_006f, // j     .
     0,
     0,
-    5, // the array: 5, 6, 7
+    5, // the array
+    6,
+    7,
 ];
 
-/// The least of an ELF file that has the program and `.tohost`.
-fn write_elf(name: &str) -> PathBuf {
+/// Sends back what comes in at the console, and counts, in a place further on each time.
+const ECHO: [u32; 14] = [
+    0x1000_0537, // lui a0,0x10000
+    0x0001_0597, // auipc a1,0x10
+    0x0000_0613, // li a2,0
+    0x0055_4683, // lbu a3,5(a0)
+    0x0016_f693, // andi a3,a3,1
+    0x0006_8663, // beqz a3,none
+    0x0005_4703, // lbu a4,0(a0)
+    0x00e5_0023, // sb a4,0(a0)
+    0x0016_0613, // addi a2,a2,1
+    0x0316_1793, // slli a5,a2,0x31
+    0x02e7_d793, // srli a5,a5,0x2e
+    0x00b7_87b3, // add a5,a5,a1
+    0x00c7_b023, // sd a2,0(a5)
+    0xfd9f_f06f, // j loop
+];
+
+/// The least of an ELF file that has a program and `.tohost`.
+fn write_elf(name: &str, program: &[u32]) -> PathBuf {
     const TOHOST: u64 = BASE + 0x58;
-    let mut memory: Vec<u8> = SUM.iter().flat_map(|word| word.to_le_bytes()).collect();
-    memory.extend([6u32, 7].iter().flat_map(|word| word.to_le_bytes()));
+    let mut memory: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(memory.len() <= 0x58);
     memory.resize(0x60, 0);
 
     let names = b"\0.shstrtab\0.tohost\0";
@@ -100,7 +121,7 @@ fn sim<'a>(harness: &'a Harness<'_, App>) -> &'a Sim {
 
 #[test]
 fn steps_by_cycle_and_instruction() {
-    let path = write_elf("steps.elf");
+    let path = write_elf("steps.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     harness.run();
     let start = sim(&harness).cycles();
@@ -138,7 +159,7 @@ fn target<'a>(harness: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
 
 #[test]
 fn runs_to_an_address() {
-    let path = write_elf("address.elf");
+    let path = write_elf("address.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     harness.run();
     let mut run_to = |text: &str| {
@@ -170,7 +191,7 @@ fn runs_to_an_address() {
 
 #[test]
 fn says_what_is_wrong_with_an_address() {
-    let path = write_elf("wrong.elf");
+    let path = write_elf("wrong.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     harness.run();
     target(&harness).focus();
@@ -185,7 +206,7 @@ fn says_what_is_wrong_with_an_address() {
 
 #[test]
 fn says_what_decode_waits_for() {
-    let path = write_elf("waits.elf");
+    let path = write_elf("waits.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     for _ in 0..500 {
         harness.key_press(Key::ArrowRight);
@@ -203,7 +224,7 @@ fn says_what_decode_waits_for() {
 
 #[test]
 fn runs_to_the_end_and_starts_again() {
-    let path = write_elf("runs.elf");
+    let path = write_elf("runs.elf", &SUM);
     for config in [
         Config::default(),
         Config {
@@ -236,7 +257,7 @@ fn runs_to_the_end_and_starts_again() {
 
 #[test]
 fn shows_what_the_caches_and_predictor_hold() {
-    let path = write_elf("contents.elf");
+    let path = write_elf("contents.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     harness.key_press(Key::Space);
     for _ in 0..200 {
@@ -279,13 +300,135 @@ fn shows_what_the_caches_and_predictor_hold() {
 /// The sum shows that the core got the program's data.
 #[test]
 fn sums() {
-    let path = write_elf("sums.elf");
+    let path = write_elf("sums.elf", &SUM);
     let mut harness = window(App::new(Config::default(), Some(&path)));
     harness.key_press(Key::Space);
     for _ in 0..200 {
         harness.step();
     }
     assert_eq!(sim(&harness).registers(0).x[12], 5 + 6 + 7);
+}
+
+/// What there is to see of a machine.
+#[derive(PartialEq)]
+struct Look {
+    cycle: u64,
+    /// Of each hart, its registers, pipeline and last instructions.
+    harts: Vec<(Registers, String, String)>,
+    console: String,
+    ended: Option<Ended>,
+}
+
+fn look(sim: &Sim) -> Look {
+    let hart = |hart| {
+        let pipeline = format!("{:?}", sim.probe(hart));
+        let traced = format!("{} {:?}", sim.finished(hart), sim.timeline(hart).traced());
+        (sim.registers(hart), pipeline, traced)
+    };
+    Look {
+        cycle: sim.cycles(),
+        harts: (0..sim.config.harts).map(hart).collect(),
+        console: sim.console.clone(),
+        ended: sim.ended.clone(),
+    }
+}
+
+#[test]
+fn goes_back_the_way_it_came() {
+    let path = write_elf("back.elf", &SUM);
+    for config in [
+        Config::default(),
+        // This starts again, as the simulator that it is compared with cannot go back.
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            harts: 2,
+            ..Config::default()
+        },
+        Config {
+            caches: false,
+            ..Config::default()
+        },
+    ] {
+        for (there, back) in [
+            (Key::ArrowRight, Key::ArrowLeft),
+            (Key::ArrowDown, Key::ArrowUp),
+        ] {
+            let mut harness = window(App::new(config.clone(), Some(&path)));
+            harness.run();
+            let mut press = |key: Key| {
+                harness.key_press(key);
+                harness.run();
+                assert!(!harness.state().is_running());
+                (look(sim(&harness)), sim(&harness).contents().clone())
+            };
+            // Nothing is before the start.
+            let mut way = vec![press(back)];
+            while way.last().unwrap().0.ended.is_none() {
+                way.push(press(there));
+            }
+            assert_eq!(way.last().unwrap().0.ended, Some(Ended::Passed));
+            assert!(way.len() > 10);
+            for i in (0..way.len() - 1).rev() {
+                assert!(press(back) == way[i], "{config:?}, {back:?} to {i}");
+            }
+            assert!(press(back) == way[0]);
+            for (i, step) in way.iter().enumerate().skip(1) {
+                assert!(press(there) == *step, "{config:?}, {there:?} to {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn goes_back_a_long_way() {
+    const LONG: Duration = Duration::from_secs(600);
+    let path = write_elf("echo.elf", &ECHO);
+    let mut sim = Sim::load(&path, &Config::default()).unwrap();
+    let run_to = |sim: &mut Sim, cycle: u64| {
+        let left = sim.run(Goal::Cycles(cycle - sim.cycles()), LONG);
+        assert_eq!((left, sim.cycles()), (None, cycle));
+        look(sim)
+    };
+    let go_back = |sim: &mut Sim, back: Back| {
+        let goal = sim.go_back(back).unwrap();
+        assert_eq!(sim.run(goal, LONG), None);
+        look(sim)
+    };
+    run_to(&mut sim, 5_000);
+    sim.send("one ");
+    let early = run_to(&mut sim, 9_000);
+    run_to(&mut sim, 20_000);
+    sim.send("two ");
+    let middle = run_to(&mut sim, 20_123);
+    let late = run_to(&mut sim, 150_000);
+    assert_eq!(late.console, "one two ");
+
+    assert_eq!(go_back(&mut sim, Back::Cycles(1)).cycle, 149_999);
+    assert!(run_to(&mut sim, 150_000) == late);
+    assert!(go_back(&mut sim, Back::Cycles(150_000 - 20_123)) == middle);
+    assert!(go_back(&mut sim, Back::Cycles(20_123 - 9_000)) == early);
+    assert_eq!(early.console, "one ");
+    // What was typed comes again when it did.
+    assert!(run_to(&mut sim, 20_123) == middle);
+    assert!(run_to(&mut sim, 150_000) == late);
+
+    // Until something else is typed.
+    let finished = sim.finished(0);
+    let there = go_back(
+        &mut sim,
+        Back::Instructions {
+            hart: 0,
+            count: finished - 1_000,
+        },
+    );
+    assert_eq!((sim.finished(0), there.console.as_str()), (1_000, ""));
+    sim.send("three ");
+    assert_eq!(run_to(&mut sim, 150_000).console, "three ");
+    let start = go_back(&mut sim, Back::Cycles(u64::MAX));
+    assert_eq!((start.cycle, sim.can_go_back()), (sim.began, false));
 }
 
 /// Pictures of a program after some instructions and then cycles: VIEWER_ELF, VIEWER_STEPS,
@@ -307,13 +450,13 @@ fn pictures() {
         let mut app = App::new(config, Some(Path::new(&elf)));
         let sim = app.sim.as_mut().expect("the program does not load");
         if let Ok(to) = std::env::var("VIEWER_TO") {
-            let goal = viewer::sim::Goal::Address {
+            let goal = Goal::Address {
                 hart: 0,
                 addr: sim.symbols.find(&to).unwrap(),
             };
             sim.run(goal, std::time::Duration::from_secs(600));
         }
-        let goal = viewer::sim::Goal::instructions(0, steps.saturating_sub(1));
+        let goal = Goal::instructions(0, steps.saturating_sub(1));
         sim.run(goal, std::time::Duration::from_secs(600));
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))

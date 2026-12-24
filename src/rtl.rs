@@ -12,6 +12,8 @@ mod model;
 #[cfg(feature = "probe")]
 pub mod contents;
 #[cfg(feature = "probe")]
+pub mod history;
+#[cfg(feature = "probe")]
 pub mod probe;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -146,6 +148,22 @@ pub struct RtlCore {
     pub retired: u64,
     /// Checked, but not yet returned by `step`: cores can retire in the same cycle.
     done: VecDeque<Commit>,
+}
+
+/// All of an `RtlCore` but what is in its memories.
+#[cfg(feature = "probe")]
+pub struct SavedCore {
+    machine: machine::SavedMachine,
+    cores: Vec<SavedHart>,
+    retired: u64,
+}
+
+#[cfg(feature = "probe")]
+struct SavedHart {
+    csrs: BTreeMap<u16, u64>,
+    retired: u64,
+    active: u64,
+    timer: VecDeque<(u64, u64)>,
 }
 
 fn page(addr: u64) -> u64 {
@@ -513,6 +531,51 @@ impl RtlCore {
             }
         }
         Ok(all_asleep)
+    }
+
+    /// The references of a core that is checked cannot go back.
+    #[cfg(feature = "probe")]
+    pub fn can_save(&self) -> bool {
+        self.cores.iter().all(|core| core.checker.is_none())
+    }
+
+    /// Its state between two cycles, and what has been overwritten in memory since the last
+    /// time. All that has retired must have been taken.
+    #[cfg(feature = "probe")]
+    fn save(&mut self) -> (SavedCore, history::Overwritten) {
+        assert!(self.can_save() && self.done.is_empty());
+        let (machine, overwritten) = self.machine.save();
+        let cores = (self.cores.iter()).map(|core| SavedHart {
+            csrs: core.csrs.clone(),
+            retired: core.retired,
+            active: core.active,
+            timer: core.timer.clone(),
+        });
+        let saved = SavedCore {
+            machine,
+            cores: cores.collect(),
+            retired: self.retired,
+        };
+        (saved, overwritten)
+    }
+
+    #[cfg(feature = "probe")]
+    fn take_overwritten(&mut self) -> history::Overwritten {
+        self.machine.take_overwritten()
+    }
+
+    /// Goes back to what `save` returned. `overwritten` is all that was since.
+    #[cfg(feature = "probe")]
+    fn restore(&mut self, saved: &SavedCore, overwritten: &history::Overwritten) {
+        self.machine.restore(&saved.machine, overwritten);
+        for (core, saved) in self.cores.iter_mut().zip(&saved.cores) {
+            core.csrs.clone_from(&saved.csrs);
+            core.retired = saved.retired;
+            core.active = saved.active;
+            core.timer.clone_from(&saved.timer);
+        }
+        self.retired = saved.retired;
+        self.done.clear();
     }
 
     /// The next instruction or trap that `cycle` has seen retire.

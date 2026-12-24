@@ -448,6 +448,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
         run(Command::new(&verilator)
             .args(["--cc", "--build", "-j", "0", "-O3", "--trace", "-Wno-fatal"])
             .args(["-CFLAGS", "-O2 -std=c++20"])
+            .args(probe.then_some("--savable"))
             .args(["--top-module", "tb_top", "--prefix", &model, "--Mdir"])
             .arg(&obj)
             .arg(format!("-GHARTS={harts}"))

@@ -12,11 +12,15 @@ use riscvalhalla::rtl::probe::{End, Probe, Stage};
 
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
-use crate::sim::{Config, Ended, Goal, Sim};
+use crate::sim::{Back, Config, Ended, Goal, Sim};
 use crate::words::{self, Status};
 
 /// How long to simulate before the window is drawn again.
 const FRAME: Duration = Duration::from_millis(12);
+
+/// The same on the way back, which is nearly always shorter than this. So what is shown is
+/// where it leads to, and not what is on the way.
+const FRAME_BACK: Duration = Duration::from_millis(150);
 
 /// Cycles per second to run at, or as many as there can be.
 const SPEEDS: [(Option<u32>, &str); 4] = [
@@ -153,6 +157,18 @@ impl App {
         }
     }
 
+    fn start_back(&mut self, back: Back) {
+        if let Some(sim) = &mut self.sim
+            && sim.can_go_back()
+        {
+            sim.mark();
+            match sim.go_back(back) {
+                Ok(goal) => self.goal = Some(goal),
+                Err(message) => self.error = Some(message),
+            }
+        }
+    }
+
     fn run_to_target(&mut self) {
         let Some(sim) = &self.sim else { return };
         match sim.symbols.find(&self.target) {
@@ -190,6 +206,7 @@ impl App {
                 }
                 sim.ended.is_none().then_some(goal)
             }
+            _ if goal.is_back() => sim.run(goal, FRAME_BACK),
             _ => sim.run(goal, FRAME),
         };
         if self.goal.is_some() {
@@ -210,6 +227,13 @@ impl App {
                 self.start(Goal::Cycles(self.count));
             } else if pressed(Key::ArrowDown) {
                 self.start(Goal::instructions(self.hart, self.count));
+            } else if pressed(Key::ArrowLeft) {
+                self.start_back(Back::Cycles(self.count));
+            } else if pressed(Key::ArrowUp) {
+                self.start_back(Back::Instructions {
+                    hart: self.hart,
+                    count: self.count,
+                });
             }
         }
         if pressed(Key::R) {
@@ -261,9 +285,25 @@ impl App {
             if step(ui, "Step instruction", hint) {
                 self.start(Goal::instructions(self.hart, self.count));
             }
+            let can_go_back = self.sim.as_ref().is_some_and(Sim::can_go_back);
+            let back = |ui: &mut Ui, text: &str, hint: &str| {
+                let button = ui.add_enabled(can_go_back && !running, Button::new(text));
+                button.on_hover_text(hint).clicked()
+            };
+            if back(ui, "Back cycle", "Undoes one clock cycle (left arrow)") {
+                self.start_back(Back::Cycles(self.count));
+            }
+            let hint = "To where the instruction or trap before had just finished (up arrow)";
+            if back(ui, "Back instruction", hint) {
+                self.start_back(Back::Instructions {
+                    hart: self.hart,
+                    count: self.count,
+                });
+            }
             ui.label("by");
             let count = egui::DragValue::new(&mut self.count).range(1..=1_000_000_000);
-            ui.add(count).on_hover_text("How many to step at once");
+            ui.add(count)
+                .on_hover_text("How many to step at once, or to go back");
             let name = |speed| SPEEDS.iter().find(|(s, _)| *s == speed).unwrap().1;
             egui::ComboBox::from_id_salt("speed")
                 .selected_text(name(self.speed))
@@ -334,6 +374,10 @@ impl App {
                 ui.separator();
                 let name = sim.symbols.at(addr).unwrap_or(format!("{addr:x}"));
                 ui.colored_label(palette.status(Status::Waits), format!("Running to {name}"));
+            }
+            if self.goal.is_some_and(|goal| goal.is_back()) {
+                ui.separator();
+                ui.colored_label(palette.status(Status::Waits), "Going back");
             }
             if let Some(ended) = &sim.ended {
                 ui.separator();

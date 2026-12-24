@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use riscvalhalla::platform::{DRAM_BASE, SYSCON_BASE, TOHOST_PASS, setup_linux_platform};
 use riscvalhalla::rtl::contents::Contents;
+use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Access, Elf, Hart, Syscon, SysconAction};
@@ -70,6 +71,14 @@ pub enum Goal {
         count: u64,
         since: u64,
     },
+    /// To this cycle, on the way back to it.
+    ToCycle(u64),
+    /// To the cycle in which this instruction or trap of a hart finished, counted from 1, on
+    /// the way back to it.
+    ToFinish {
+        hart: usize,
+        nth: u64,
+    },
     /// Until a hart is about to finish the instruction at an address: it is in commit. All
     /// before it have finished then, so the registers are as it finds them, and it is surely
     /// on the program's way, which it may not be in the stages before.
@@ -87,6 +96,22 @@ impl Goal {
             since: 0,
         }
     }
+
+    /// Whether it is on the way back to somewhere.
+    pub fn is_back(&self) -> bool {
+        matches!(self, Self::ToCycle(_) | Self::ToFinish { .. })
+    }
+}
+
+/// How far to go back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    Cycles(u64),
+    /// To where this many instructions or traps of a hart ago one had just finished.
+    Instructions {
+        hart: usize,
+        count: u64,
+    },
 }
 
 /// The registers and CSRs of a hart, to see what has changed since.
@@ -98,6 +123,7 @@ pub struct Registers {
     pub privilege: u8,
 }
 
+#[derive(Clone)]
 struct HartView {
     timeline: Timeline,
     /// As the instruction in the write stage leaves them, like the probe's registers.
@@ -106,17 +132,35 @@ struct HartView {
     next_csrs: Vec<(u16, u64)>,
     /// Instructions that have reached the write stage, traps not included.
     finished: u64,
-    before: Registers,
+    /// The same with the traps.
+    written: u64,
+}
+
+/// What belongs to a state of the core in the `History`.
+struct View {
+    harts: Vec<HartView>,
+    /// How much of the console there was, and of what was typed.
+    console: usize,
+    typed: usize,
 }
 
 pub struct Sim {
     pub path: PathBuf,
     pub config: Config,
     pub symbols: Symbols,
+    elf: Elf,
     core: RtlCore,
     tohost: Option<u64>,
     harts: Vec<HartView>,
+    /// The registers at the last `mark`.
+    before: Vec<Registers>,
+    /// Empty if the core is checked, as what it is compared with cannot go back.
+    history: History<View>,
     pub console: String,
+    /// What was typed at the console and after which cycle, and how much of it the machine
+    /// has got. After going back it gets the rest when it did before.
+    typed: Vec<(u64, String)>,
+    typed_given: usize,
     pub ended: Option<Ended>,
     /// What the caches and predictors hold now, and what they held at the last `mark`.
     contents: Contents,
@@ -128,6 +172,10 @@ pub struct Sim {
 impl Sim {
     pub fn load(path: &Path, config: &Config) -> Result<Self, String> {
         let elf = Elf::load(path).map_err(|e| e.to_string())?;
+        Self::start(path, elf, config)
+    }
+
+    fn start(path: &Path, elf: Elf, config: &Config) -> Result<Self, String> {
         let mut system = Hart::new();
         system.load_elf_into_ram(&elf, DRAM_BASE, DRAM_SIZE)?;
         setup_linux_platform(&mut system, config.harts, None);
@@ -146,7 +194,7 @@ impl Sim {
                 csrs: core.csrs(hart).clone(),
                 next_csrs: Vec::new(),
                 finished: 0,
-                before: Registers::default(),
+                written: 0,
             })
             .collect();
         let mut sim = Self {
@@ -155,8 +203,13 @@ impl Sim {
             symbols: Symbols::of(&elf),
             core,
             tohost: elf.section(".tohost").map(|s| s.header.addr),
+            elf,
             harts,
+            before: Vec::new(),
+            history: History::default(),
             console: String::new(),
+            typed: Vec::new(),
+            typed_given: 0,
             ended: None,
             contents_before: contents.clone(),
             contents,
@@ -173,6 +226,7 @@ impl Sim {
         sim.began = sim.cycles();
         sim.contents = sim.core.machine.model.contents();
         sim.mark();
+        sim.keep();
         Ok(sim)
     }
 
@@ -213,26 +267,102 @@ impl Sim {
 
     /// The registers as they were at the last `mark`.
     pub fn before(&self, hart: usize) -> &Registers {
-        &self.harts[hart].before
+        &self.before[hart]
     }
 
     /// From here on, changes are changes from what there is now.
     pub fn mark(&mut self) {
-        for hart in 0..self.harts.len() {
-            self.harts[hart].before = self.registers(hart);
-        }
+        self.before = (0..self.harts.len())
+            .map(|hart| self.registers(hart))
+            .collect();
         self.contents_before.clone_from(&self.contents);
     }
 
-    /// Types something at the machine's console.
+    /// Types something at the machine's console. What was typed later, before going back, is
+    /// forgotten.
     pub fn send(&mut self, text: &str) {
-        if let Some(uart) = self.core.machine.system.bus.uart_mut() {
-            text.bytes().for_each(|byte| uart.push_rx(byte));
+        self.typed.truncate(self.typed_given);
+        self.typed.push((self.cycles(), text.into()));
+        self.give_typed();
+    }
+
+    fn give_typed(&mut self) {
+        while let Some((cycle, text)) = self.typed.get(self.typed_given)
+            && *cycle <= self.core.cycles()
+        {
+            if let Some(uart) = self.core.machine.system.bus.uart_mut() {
+                text.bytes().for_each(|byte| uart.push_rx(byte));
+            }
+            self.typed_given += 1;
+        }
+    }
+
+    /// Keeps the present state, to go back to.
+    fn keep(&mut self) {
+        if self.ended.is_none() && self.core.can_save() {
+            let view = View {
+                harts: self.harts.clone(),
+                console: self.console.len(),
+                typed: self.typed_given,
+            };
+            self.history.keep(&mut self.core, view);
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.cycles() > self.began
+    }
+
+    /// Goes back to a state from before the place to go to, or to the start. The goal that it
+    /// returns leads from there to that place.
+    pub fn go_back(&mut self, back: Back) -> Result<Goal, String> {
+        let goal = match back {
+            Back::Cycles(count) => {
+                let target = self.cycles().saturating_sub(count);
+                Goal::ToCycle(target.max(self.began))
+            }
+            Back::Instructions { hart, count } => {
+                // If none finishes just now, the last one that did is the first on the way.
+                let finishes = self.probe(hart).stage(Stage::Write).valid;
+                let next = self.harts[hart].written + !finishes as u64;
+                match next.saturating_sub(count) {
+                    0 => Goal::ToCycle(self.began),
+                    nth => Goal::ToFinish { hart, nth },
+                }
+            }
+        };
+        let is_before = |cycle: u64, view: &View| match goal {
+            Goal::ToFinish { hart, nth } => view.harts[hart].written < nth,
+            Goal::ToCycle(target) => cycle <= target,
+            _ => unreachable!("not a way back"),
+        };
+        if let Some(view) = self.history.go_back(&mut self.core, is_before) {
+            self.harts.clone_from(&view.harts);
+            self.console.truncate(view.console);
+            self.typed_given = view.typed;
+            self.ended = None;
+        } else {
+            let mut start = Self::start(&self.path, self.elf.clone(), &self.config)?;
+            start.typed = std::mem::take(&mut self.typed);
+            start.before = std::mem::take(&mut self.before);
+            start.contents_before = self.contents_before.clone();
+            *self = start;
+        }
+        Ok(goal)
+    }
+
+    /// Whether a goal on the way back has been reached.
+    fn is_back_at(&self, goal: &Goal) -> bool {
+        match *goal {
+            Goal::ToCycle(cycle) => self.cycles() >= cycle,
+            Goal::ToFinish { hart, nth } => self.harts[hart].written >= nth,
+            _ => false,
         }
     }
 
     /// One clock cycle.
     fn cycle(&mut self) {
+        self.give_typed();
         for hart in &mut self.harts {
             hart.csrs.extend(hart.next_csrs.drain(..));
         }
@@ -247,6 +377,7 @@ impl Sim {
             }
             let write = probe.stage(Stage::Write);
             hart.finished += (write.valid && !write.trap) as u64;
+            hart.written += write.valid as u64;
         }
         let mut stored = false;
         while let Some(commit) = self.core.take_retired() {
@@ -256,6 +387,10 @@ impl Sim {
         }
         if stored {
             self.look_outside();
+        }
+        // There is nothing to go back to before the first instruction.
+        if self.began > 0 && self.history.is_due(&self.core) {
+            self.keep();
         }
     }
 
@@ -299,7 +434,7 @@ impl Sim {
         let start = Instant::now();
         for n in 1.. {
             let nothing = matches!(goal, Goal::Cycles(0) | Goal::Instructions { count: 0, .. });
-            if self.ended.is_some() || nothing {
+            if self.ended.is_some() || nothing || self.is_back_at(&goal) {
                 return None;
             }
             // An instruction that waits in commit has been reached already.
@@ -310,7 +445,7 @@ impl Sim {
             let stayed = matches!(goal, Goal::Address { hart, .. } if stays(self, hart));
             self.cycle();
             match &mut goal {
-                Goal::Forever => {}
+                Goal::Forever | Goal::ToCycle(_) | Goal::ToFinish { .. } => {}
                 Goal::Address { hart, addr } => {
                     let commit = self.probe(*hart).stage(Stage::Commit);
                     if commit.valid && !commit.dropped && commit.pc == *addr && !stayed {
@@ -333,6 +468,6 @@ impl Sim {
                 break;
             }
         }
-        (goal != Goal::Cycles(0)).then_some(goal)
+        (goal != Goal::Cycles(0) && !self.is_back_at(&goal)).then_some(goal)
     }
 }

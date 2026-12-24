@@ -146,10 +146,14 @@ struct Functions {
     probe: unsafe extern "C" fn(*mut c_void, u32) -> *const Probe,
     #[cfg(feature = "probe")]
     contents: unsafe extern "C" fn(*mut c_void, *mut *const SharedContents) -> *const HartContents,
+    #[cfg(feature = "probe")]
+    save: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const u8,
+    #[cfg(feature = "probe")]
+    restore: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
 
 macro_rules! functions {
-    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $contents:ident) => {{
+    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $contents:ident, $save:ident, $restore:ident) => {{
         unsafe extern "C" {
             fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32) -> *mut c_void;
             fn $free(dut: *mut c_void);
@@ -176,6 +180,10 @@ macro_rules! functions {
                 dut: *mut c_void,
                 shared: *mut *const SharedContents,
             ) -> *const HartContents;
+            #[cfg(feature = "probe")]
+            fn $save(dut: *mut c_void, size: *mut usize) -> *const u8;
+            #[cfg(feature = "probe")]
+            fn $restore(dut: *mut c_void, saved: *const u8, size: usize);
         }
         Functions {
             new: $new,
@@ -188,6 +196,10 @@ macro_rules! functions {
             probe: $probe,
             #[cfg(feature = "probe")]
             contents: $contents,
+            #[cfg(feature = "probe")]
+            save: $save,
+            #[cfg(feature = "probe")]
+            restore: $restore,
         }
     }};
 }
@@ -211,21 +223,31 @@ pub struct Model {
     pub harts_out: Vec<HartOutputs>,
 }
 
+/// Everything that a model holds.
+#[cfg(feature = "probe")]
+pub struct SavedModel {
+    dut: Box<[u8]>,
+    inputs: SystemInputs,
+    harts_in: Vec<HartInputs>,
+    outputs: SystemOutputs,
+    harts_out: Vec<HartOutputs>,
+}
+
 impl Model {
     /// `build.rs` builds models of one, two and three harts.
     pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
         let functions = match harts {
             1 => functions!(
                 dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2, dut1_probe,
-                dut1_contents
+                dut1_contents, dut1_save, dut1_restore
             ),
             2 => functions!(
                 dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches, dut2_l2, dut2_probe,
-                dut2_contents
+                dut2_contents, dut2_save, dut2_restore
             ),
             3 => functions!(
                 dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches, dut3_l2, dut3_probe,
-                dut3_contents
+                dut3_contents, dut3_save, dut3_restore
             ),
             _ => panic!("no model of {harts} harts"),
         };
@@ -315,6 +337,36 @@ impl Model {
                 shared: std::slice::from_raw_parts(shared, 1).to_vec(),
             }
         }
+    }
+
+    #[cfg(feature = "probe")]
+    pub fn save(&mut self) -> SavedModel {
+        let mut size = 0;
+        // SAFETY: as in `cycle`. It returns `size` bytes, which are copied before the next
+        // call, which may change them.
+        let dut = unsafe {
+            let saved = (self.functions.save)(self.dut, &mut size);
+            std::slice::from_raw_parts(saved, size).into()
+        };
+        SavedModel {
+            dut,
+            inputs: self.inputs,
+            harts_in: self.harts_in.clone(),
+            outputs: self.outputs,
+            harts_out: self.harts_out.clone(),
+        }
+    }
+
+    /// Puts back what `save` returned, of this model.
+    #[cfg(feature = "probe")]
+    pub fn restore(&mut self, saved: &SavedModel) {
+        assert_eq!(saved.harts_out.len(), self.harts_out.len());
+        // SAFETY: as in `cycle`, and what it reads came from `save` of a model as large.
+        unsafe { (self.functions.restore)(self.dut, saved.dut.as_ptr(), saved.dut.len()) }
+        self.inputs = saved.inputs;
+        self.harts_in.clone_from(&saved.harts_in);
+        self.outputs = saved.outputs;
+        self.harts_out.clone_from(&saved.harts_out);
     }
 
     /// The doubleword at an address in the shared cache, if that has it, and whether it

@@ -8,9 +8,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+#[cfg(feature = "probe")]
+use super::history::Overwritten;
 use super::memory::LineMemory;
+#[cfg(feature = "probe")]
+use super::memory::SavedMemory;
+#[cfg(feature = "probe")]
+use super::model::SavedModel;
 use super::model::{HartInputs, HartOutputs, Mode, Model};
 use crate::bus::DeviceLog;
+#[cfg(feature = "probe")]
+use crate::bus::SavedDevices;
 use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::*;
 use crate::platform::MAX_HARTS;
@@ -85,6 +93,7 @@ impl Made {
 /// What a hart's page-table walker has read since its last SFENCE.VMA, by address.
 pub type Walked = HashMap<u64, Vec<u64>>;
 
+#[derive(Clone)]
 struct Fetch {
     addr: u64,
     at: u64,
@@ -101,13 +110,13 @@ pub struct Fetched {
 
 /// What a hart's instruction cache may hold: the lines it has asked for since the
 /// last FENCE.I, and the values that have since been overwritten there.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CodeHistory {
     lines: HashSet<u64>,
     old: HashMap<u64, Vec<u64>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HartState {
     fetches: VecDeque<Fetch>,
     data_request: Option<DataRequest>,
@@ -152,6 +161,25 @@ pub struct Machine {
     pub cycles: u64,
     /// Data accesses made outside the caches.
     pub io_accesses: u64,
+    /// What was in RAM before it was written, if anyone wants to go back.
+    #[cfg(feature = "probe")]
+    overwritten: Option<HashMap<u64, u64>>,
+}
+
+/// All of a machine but what is in its memories.
+#[cfg(feature = "probe")]
+pub struct SavedMachine {
+    model: SavedModel,
+    devices: SavedDevices,
+    stall_state: Option<u64>,
+    memory: Option<SavedMemory>,
+    io_request: Option<(DataRequest, bool)>,
+    io_log: Vec<DeviceAccess>,
+    stores: Vec<(usize, DataRequest)>,
+    harts: Vec<HartState>,
+    mtime: u64,
+    cycles: u64,
+    io_accesses: u64,
 }
 
 /// Makes an access on the bus. Returns what a load reads, or None if it fails.
@@ -234,6 +262,8 @@ impl Machine {
             mtime: 0,
             cycles: 0,
             io_accesses: 0,
+            #[cfg(feature = "probe")]
+            overwritten: None,
             system,
         })
     }
@@ -313,8 +343,96 @@ impl Machine {
         }
     }
 
+    /// Its state, for `restore`, and what has been overwritten since the last time.
+    #[cfg(feature = "probe")]
+    pub fn save(&mut self) -> (SavedMachine, Overwritten) {
+        let overwritten = self.take_overwritten();
+        // With all fields, so that a new one is not forgotten.
+        let Self {
+            model,
+            system,
+            mode: _,
+            stall_state,
+            latency: _,
+            check_code: _,
+            memory,
+            io_request,
+            io_log,
+            stores,
+            harts,
+            mtime,
+            cycles,
+            io_accesses,
+            overwritten: _,
+        } = self;
+        let saved = SavedMachine {
+            model: model.save(),
+            devices: system.bus.save_devices(),
+            stall_state: *stall_state,
+            memory: memory.as_ref().map(LineMemory::save),
+            io_request: *io_request,
+            io_log: io_log.clone(),
+            stores: stores.clone(),
+            harts: harts.clone(),
+            mtime: *mtime,
+            cycles: *cycles,
+            io_accesses: *io_accesses,
+        };
+        (saved, overwritten)
+    }
+
+    /// What has been overwritten since the last `save` or `restore`. From here on it is kept.
+    #[cfg(feature = "probe")]
+    pub fn take_overwritten(&mut self) -> Overwritten {
+        let seen = self.overwritten.replace(HashMap::new());
+        let memory = self.memory.as_mut();
+        let behind = memory.and_then(|memory| memory.overwritten.replace(HashMap::new()));
+        Overwritten {
+            seen: seen.unwrap_or_default(),
+            behind: behind.unwrap_or_default(),
+        }
+    }
+
+    /// Goes back to what `save` returned. `overwritten` is all that was since.
+    #[cfg(feature = "probe")]
+    pub fn restore(&mut self, saved: &SavedMachine, overwritten: &Overwritten) {
+        self.take_overwritten();
+        for (&addr, &old) in &overwritten.seen {
+            let written = self.system.bus.write(addr, 8, old, Access::Store);
+            written.expect("RAM that was written before");
+        }
+        self.model.restore(&saved.model);
+        self.system.bus.restore_devices(&saved.devices);
+        self.stall_state = saved.stall_state;
+        if let (Some(memory), Some(saved)) = (&mut self.memory, &saved.memory) {
+            memory.restore(saved, &overwritten.behind);
+        }
+        self.io_request = saved.io_request;
+        self.io_log.clone_from(&saved.io_log);
+        self.stores.clone_from(&saved.stores);
+        self.harts.clone_from(&saved.harts);
+        self.mtime = saved.mtime;
+        self.cycles = saved.cycles;
+        self.io_accesses = saved.io_accesses;
+    }
+
+    /// Before RAM is written.
+    #[cfg(feature = "probe")]
+    fn keep_old(&mut self, request: &DataRequest) {
+        if let Some(overwritten) = &mut self.overwritten
+            && request.write
+            && request.bytes != 0
+            && !self.system.bus.is_mmio(request.addr)
+            && let Ok(old) = self.system.bus.read(request.addr, 8, Access::Load)
+        {
+            overwritten.entry(request.addr).or_insert(old);
+        }
+    }
+
     /// Makes an access to RAM, with a note of the code that it changes.
     fn access(&mut self, request: &DataRequest) -> Option<u64> {
+        #[cfg(feature = "probe")]
+        self.keep_old(request);
         if self.check_code && request.write && request.bytes != 0 {
             let line = request.addr & !63;
             if self.harts.iter().any(|h| h.history.lines.contains(&line))
@@ -386,6 +504,8 @@ impl Machine {
                 fetch(&self.system, request.addr)
             } else {
                 self.io_accesses += 1;
+                #[cfg(feature = "probe")]
+                self.keep_old(&request);
                 let data = access(&mut self.system, &request);
                 self.log_device_accesses();
                 data

@@ -1,8 +1,12 @@
 //! What the probe says of the pipeline must be what the core does: random programs run
 //! while a `Timeline` follows every instruction, and what comes out at the end is compared
 //! with what the core retires.
+//!
+//! And a core that goes back to a cycle must be as it was then, and do the same again.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]
 #[path = "support/random_program.rs"]
@@ -13,9 +17,10 @@ use random_program::{
 };
 use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
 use riscvalhalla::rtl::contents::{Contents, Count, Flow, LineState, SharedCount};
+use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::probe::{End, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Clint, Hart, Plic, Uart16550};
+use riscvalhalla::{Access, Clint, Hart, Plic, Uart16550};
 
 const CYCLES: u64 = 30_000;
 
@@ -61,8 +66,8 @@ fn check_caches(core: &mut RtlCore, contents: &Contents, at: &str, seen: &mut BT
     }
 }
 
-/// Returns the ways that instructions ended, and the stages that something waited in.
-fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
+/// A core, or some, with a random program.
+fn load(seed: u64, harts: usize, no_caches: bool) -> RtlCore {
     let mut system = Hart::new();
     let bus = &mut system.bus;
     bus.init_dram(DRAM_BASE, DRAM_SIZE);
@@ -80,8 +85,12 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
         stall_seed: (seed % 2 == 1).then_some(seed),
         ..RtlOptions::default()
     };
-    let mut core = RtlCore::new(system, &options).unwrap();
+    RtlCore::new(system, &options).unwrap()
+}
 
+/// Returns the ways that instructions ended, and the stages that something waited in.
+fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
+    let mut core = load(seed, harts, no_caches);
     let mut seen = BTreeSet::new();
     let mut timelines = vec![Timeline::new(64); harts];
     // As the instructions retired so far leave them.
@@ -112,7 +121,10 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
             for (hart, contents) in contents.harts.iter().enumerate() {
                 assert_eq!(contents.count(Count::Fetches), fetches[hart], "{at}");
                 // One may still wait for its line.
-                assert!(contents.count(Count::FetchMisses) <= fetches[hart] + 1, "{at}");
+                assert!(
+                    contents.count(Count::FetchMisses) <= fetches[hart] + 1,
+                    "{at}"
+                );
                 let (hits, walks) = (
                     contents.count(Count::L2TlbHits),
                     contents.count(Count::Walks),
@@ -241,4 +253,102 @@ fn the_probe_shows_what_the_core_does() {
         "Trapped",
     ];
     assert_eq!(seen, expected.map(String::from).into());
+}
+
+fn hash(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Runs a core for a cycle. Returns what can be seen of it: always the pipeline, the buses
+/// and what retired; and now and then all of the caches and predictors, of RAM as programs see
+/// it and behind the caches, and of the devices.
+fn cycle_and_look(core: &mut RtlCore, harts: usize) -> u64 {
+    core.cycle().unwrap();
+    let mut seen = String::new();
+    while let Some(commit) = core.take_retired() {
+        seen += &format!("{commit:?}");
+    }
+    let machine = &mut core.machine;
+    for hart in 0..harts {
+        seen += &format!(
+            "{:?}{:?}",
+            machine.model.probe(hart),
+            machine.harts_out(hart)
+        );
+    }
+    seen += &format!("{:?}{:?}", machine.model.inputs, machine.model.outputs);
+    if !machine.cycles.is_multiple_of(500) {
+        return hash(seen);
+    }
+    let contents = hash(format!("{:?}", machine.model.contents()));
+    let bus = &mut machine.system.bus;
+    seen += &format!("{:?}{:?}{:?}", bus.clint(), bus.plic(), bus.uart());
+    let mut memory = DefaultHasher::new();
+    for addr in (DRAM_BASE..DRAM_BASE + DRAM_SIZE).step_by(8) {
+        bus.read(addr, 8, Access::Load).unwrap().hash(&mut memory);
+        if let Some(behind) = &mut machine.memory {
+            behind.read(addr).hash(&mut memory);
+        }
+    }
+    hash((seen, contents, memory.finish()))
+}
+
+#[test]
+fn goes_back_and_does_the_same_again() {
+    const LAST: u64 = 20_000;
+    for (seed, harts, no_caches) in [
+        (100, 1, false),
+        (101, 1, false),
+        (102, 1, true),
+        (103, 1, true),
+        (104, 2, false),
+        (105, 2, false),
+        (106, 2, false),
+    ] {
+        let mut core = load(seed, harts, no_caches);
+        let mut history = History::default();
+        // By cycle, from the first.
+        let mut looks = Vec::new();
+        history.keep(&mut core, 0);
+        let mut run_to = |core: &mut RtlCore, history: &mut History<u64>, end: u64| {
+            while core.cycles() < end {
+                let look = cycle_and_look(core, harts);
+                let cycle = core.cycles();
+                if looks.len() < cycle as usize {
+                    looks.push(look);
+                }
+                assert_eq!(
+                    looks[cycle as usize - 1],
+                    look,
+                    "seed {seed}, cycle {cycle}"
+                );
+                if history.is_due(core) {
+                    history.keep(core, cycle);
+                }
+            }
+        };
+        run_to(&mut core, &mut history, LAST);
+        let mut rng = Rng::new(seed);
+        for _ in 0..8 {
+            let now = core.cycles();
+            let target = rng.next() % now;
+            let kept: Vec<u64> = history.cycles().collect();
+            let from = *kept.iter().rfind(|&&cycle| cycle <= target).unwrap();
+            let with = history.go_back(&mut core, |cycle, _| cycle <= target);
+            assert_eq!(with, Some(&from));
+            assert_eq!(core.cycles(), from);
+            // What was kept is as far apart as it was from the last cycle, at most.
+            assert!(target - from <= 1000 + LAST / 8, "{target} from {kept:?}");
+            run_to(&mut core, &mut history, target);
+            // Some of the time it goes on from there, and some of the time further back.
+            if rng.next().is_multiple_of(2) {
+                run_to(&mut core, &mut history, (target + 6000).min(LAST));
+            }
+        }
+        run_to(&mut core, &mut history, LAST);
+        // Fewer than one for each interval.
+        assert!(history.cycles().count() < 20);
+    }
 }

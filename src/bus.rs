@@ -225,6 +225,17 @@ pub(crate) struct DeviceLog {
     pub dma: Vec<DmaWrite>,
 }
 
+/// The devices that `setup_linux_platform` attaches, as they were at some time. The power
+/// control has nothing to keep, and a disk is not kept.
+#[cfg(feature = "probe")]
+pub(crate) struct SavedDevices {
+    clint: Option<Clint>,
+    plic: Option<Plic>,
+    uart: Option<Uart16550>,
+    irq_state: BusIrqState,
+    irq_dirty: bool,
+}
+
 #[derive(Default)]
 pub struct Bus {
     /// Dedicated fast-path contiguous DRAM window (populated by
@@ -930,6 +941,33 @@ impl Bus {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "probe")]
+    pub(crate) fn save_devices(&self) -> SavedDevices {
+        assert!(self.virtio.is_none(), "a disk cannot be saved");
+        SavedDevices {
+            clint: self.clint.as_ref().map(|slot| slot.device.clone()),
+            plic: self.plic.as_ref().map(|slot| slot.device.clone()),
+            uart: self.uart.as_ref().map(|slot| slot.device.clone()),
+            irq_state: self.cached_irq_state,
+            irq_dirty: self.irq_dirty,
+        }
+    }
+
+    /// Puts back what `save_devices` returned, for the same devices.
+    #[cfg(feature = "probe")]
+    pub(crate) fn restore_devices(&mut self, saved: &SavedDevices) {
+        fn put<T: Clone>(slot: &mut Option<MappedSlot<T>>, saved: &Option<T>) {
+            if let (Some(slot), Some(saved)) = (slot, saved) {
+                slot.device.clone_from(saved);
+            }
+        }
+        put(&mut self.clint, &saved.clint);
+        put(&mut self.plic, &saved.plic);
+        put(&mut self.uart, &saved.uart);
+        self.cached_irq_state = saved.irq_state;
+        self.irq_dirty = saved.irq_dirty;
     }
 
     pub fn reset_devices(&mut self) {

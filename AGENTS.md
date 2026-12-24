@@ -633,9 +633,9 @@ Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
 from, the registers and CSRs with what has changed, a diagram of the last instructions, and
-what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, and runs
-to a function or address. It is a workspace of its own, so that this crate has no dependencies.
-`--harts 2` shows either of two cores, and `--check` runs in lockstep.
+what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, forwards
+and back, and runs to a function or address. It is a workspace of its own, so that this crate
+has no dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
 
 - `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
   whose reasons it uses. It calls C functions (`probe.cpp`) with what is in the pipeline
@@ -657,6 +657,13 @@ to a function or address. It is a workspace of its own, so that this crate has n
 - "Run to" stops when the instruction there reaches commit, not decode: what is in the stages
   before may yet be dropped, and only then has everything older finished, so that the
   registers are as it finds them.
+- To go back, `src/rtl/history.rs` puts back a state from before, and the core runs from there.
+  States are 1000 cycles apart, and further apart the longer ago they are. Each has the whole
+  Verilated model (`--savable`), the CLINT, PLIC and UART, and what has been overwritten in RAM
+  since. So a core that has gone back must do the same again: whatever else its state comes to
+  depend on has to be saved too. `tests/probe.rs` compares every cycle. With `--check` it
+  starts again instead, as the references cannot go back.
+- What was typed at the console comes again in the same cycle, until something else is typed.
 - `viewer/src/disasm.rs` names the instructions, from the expanded form. If the core gains
   some, add them to its table; `make viewer-tests` compares it with objdump.
 - `viewer/tests/ui.rs` drives the window without a screen, and `pictures` there draws it to
