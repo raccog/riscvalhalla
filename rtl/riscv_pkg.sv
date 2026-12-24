@@ -103,7 +103,7 @@ package riscv_pkg;
     A_ZERO
   } alu_a_t;
 
-  typedef enum logic [3:0] {
+  typedef enum logic [4:0] {
     FP_ADD,
     FP_MUL,
     FP_FMA,
@@ -117,16 +117,39 @@ package riscv_pkg;
     FP_COMPARE,
     FP_CLASS,
     FP_TO_X,
-    FP_FROM_X
+    FP_FROM_X,
+    FP_LOAD_IMM,
+    FP_ROUND,     // to an integer in the same format; this and the rest are in fpu_misc.sv
+    FP_TO_HALF,
+    FP_FROM_HALF,
+    FP_MOD_INT    // FCVTMOD.W.D
   } fpu_op_t;
 
   typedef struct packed {
     fpu_op_t    op;
-    logic       dbl;      // the result is a double, or the operand if that is an integer
+    logic       dbl;      // the result is a double, or the operand if the result is an
+                          // integer or in half precision
     logic [1:0] variant;  // funct3 of FP_SIGN, FP_MINMAX and FP_COMPARE; the integer type,
-                          // W, WU, L or LU; what to negate, the product and the addend
-    logic [2:0] rm;       // never dynamic
+                          // W, WU, L or LU; what to negate, the product and the addend;
+                          // for FP_TO_X and FP_FROM_X, 1 in half precision; for FP_ROUND,
+                          // 1 to report inexact results
+    logic [2:0] rm;       // never dynamic; for FP_COMPARE, 4 or more if it is quiet
   } fpu_ctrl_t;
+
+  localparam logic [2:0] RM_RNE = 3'd0, RM_RDN = 3'd2, RM_RUP = 3'd3, RM_RMM = 3'd4;
+
+  // Whether to round a magnitude up, by its last bit, the one after, and whether
+  // there is anything below that.
+  function automatic logic rounds_up(logic [2:0] rm, logic sign, logic last, logic guard,
+                                     logic sticky);
+    unique case (rm)
+      RM_RNE:  return guard && (last || sticky);
+      RM_RDN:  return sign && (guard || sticky);
+      RM_RUP:  return !sign && (guard || sticky);
+      RM_RMM:  return guard;
+      default: return 1'b0;
+    endcase
+  endfunction
 
   typedef struct packed {
     unit_t       unit;

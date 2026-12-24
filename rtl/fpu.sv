@@ -1,8 +1,9 @@
-// Floating point for F and D. An operation goes through the core's stages with its
+// Floating point for F and D, with Zfa and Zfhmin. An operation goes through the core's stages with its
 // instruction, and one can start in every cycle:
 //
 //   execute  unpack; all that needs no rounding (moves, signs, compares, minimum and
-//            maximum, classes); division and square roots, which take their time here
+//            maximum, classes); division and square roots, which take their time here,
+//            and what is in fpu_misc.sv
 //   memory   multiply the significands, and line the addend up with the product
 //   commit   add them; or round to an integer
 //   write    normalize, round and pack
@@ -33,6 +34,7 @@ module fpu
     input  logic [63:0] x_b,
     input  logic [63:0] x_c,
     input  logic [63:0] x_int,     // the operand from an integer register
+    input  logic [4:0]  x_imm,     // which constant to load
     output logic        x_done,
     output logic [63:0] x_result,  // of the operations that need no rounding
     input  logic        x_go,
@@ -47,7 +49,6 @@ module fpu
     output logic [63:0] w_result,      // of the operations that round, but for FP_TO_INT
     output logic [4:0]  w_flags        // of all operations
 );
-  localparam logic [2:0] RNE = 3'd0, RDN = 3'd2, RUP = 3'd3, RMM = 3'd4;
   localparam logic [4:0] NV = 5'b10000, DZ = 5'b01000, OF = 5'b00100, UF = 5'b00010, NX = 5'b00001;
 
   typedef logic signed [12:0] exp_t;
@@ -101,19 +102,6 @@ module fpu
     return n;
   endfunction
 
-  // Whether to round a magnitude up, by its last bit, the one after, and whether
-  // there is anything below that.
-  function automatic logic rounds_up(logic [2:0] rm, logic sign, logic last, logic guard,
-                                     logic sticky);
-    unique case (rm)
-      RNE:     return guard && (last || sticky);
-      RDN:     return sign && (guard || sticky);
-      RUP:     return !sign && (guard || sticky);
-      RMM:     return guard;
-      default: return 1'b0;
-    endcase
-  endfunction
-
   // -------------------------------------------------------------- execute
 
   logic        x_dbl, x_from_dbl;  // the formats of the result and of `a`
@@ -145,6 +133,67 @@ module fpu
   logic [4:0] x_flags;  // but for those of rounding
   logic       sign_injected;
 
+  // FLI's constants, in double precision but for all bits that are zero in each. The
+  // middle ones are 1/4 to 2 in quarters of their powers of two. The least normal
+  // number depends on the format.
+  logic        const_sign;
+  logic [10:0] const_exp;
+  logic [1:0]  const_frac;
+  logic [63:0] constant;
+
+  always_comb begin
+    const_sign = x_imm == 5'd0;
+    const_frac = x_imm inside {[5'd8 : 5'd22]} ? x_imm[1:0] : 2'b0;
+    unique case (x_imm)
+      5'd0:    const_exp = 11'd1023;
+      5'd1:    const_exp = x_dbl ? 11'd1 : 11'd897;  // 2^-126
+      5'd2:    const_exp = 11'd1007;
+      5'd3:    const_exp = 11'd1008;
+      5'd4:    const_exp = 11'd1015;
+      5'd5:    const_exp = 11'd1016;
+      5'd6:    const_exp = 11'd1019;
+      5'd7:    const_exp = 11'd1020;
+      5'd23:   const_exp = 11'd1025;
+      5'd24:   const_exp = 11'd1026;
+      5'd25:   const_exp = 11'd1027;
+      5'd26:   const_exp = 11'd1030;
+      5'd27:   const_exp = 11'd1031;
+      5'd28:   const_exp = 11'd1038;
+      5'd29:   const_exp = 11'd1039;
+      5'd30:   const_exp = 11'd2047;
+      5'd31:   {const_exp, const_frac} = {11'd2047, 2'b10};
+      default: const_exp = 11'd1021 + 11'(x_imm[4:2]) - 11'd2;
+    endcase
+    // A single has the top bit of the exponent and the lowest seven.
+    constant = x_dbl ? {const_sign, const_exp, const_frac, 50'b0}
+        : {32'hffff_ffff, const_sign, const_exp[10], const_exp[6:0], const_frac, 21'b0};
+  end
+
+  logic        x_misc, misc_done;
+  logic [63:0] misc_result;
+  logic [4:0]  misc_flags;
+  assign x_misc = x_ctrl.op inside {FP_ROUND, FP_TO_HALF, FP_FROM_HALF, FP_MOD_INT};
+
+  fpu_misc misc (
+      .clk,
+      .start(x_start),
+      .op(x_ctrl.op),
+      .dbl(x_dbl),
+      .tell(x_variant[0]),
+      .rm(x_ctrl.rm),
+      .sign(a.sign),
+      .zero(a.zero),
+      .inf(a.inf),
+      .nan(a.nan),
+      .snan(a.snan),
+      .exp(a.exp),
+      .mant(a.mant),
+      .half(x_a),
+      .done(misc_done),
+      .result(misc_result),
+      .flags(misc_flags)
+  );
+
   always_comb begin
     unique case (x_variant)
       2'b00:   sign_injected = b.sign;
@@ -155,7 +204,7 @@ module fpu
     unique case (x_ctrl.op)
       FP_SIGN: x_result = box(x_dbl, {sign_injected, a_bits[62:0]});
       FP_MINMAX:
-      if (a.nan && b.nan) x_result = box(x_dbl, x_dbl ? 64'h7ff8_0000_0000_0000 : 64'h7fc0_0000_0000_0000);
+      if ((a.nan && b.nan) || (x_variant[1] && any_nan)) x_result = box(x_dbl, x_dbl ? 64'h7ff8_0000_0000_0000 : 64'h7fc0_0000_0000_0000);
       else x_result = box(x_dbl, b.nan || (!a.nan && a_less_or_minus != x_variant[0]) ? a_bits : b_bits);
       FP_COMPARE:
       unique case (x_variant)
@@ -176,8 +225,14 @@ module fpu
         x_result[8] = a.snan;
         x_result[9] = a.nan && !a.snan;
       end
-      FP_TO_X:  x_result = x_dbl ? x_a : {{32{x_a[31]}}, x_a[31:0]};
-      default:  x_result = x_dbl ? x_int : {32'hffff_ffff, x_int[31:0]};  // FP_FROM_X
+      FP_TO_X:
+      if (x_variant[0]) x_result = {{48{x_a[15]}}, x_a[15:0]};
+      else x_result = x_dbl ? x_a : {{32{x_a[31]}}, x_a[31:0]};
+      FP_FROM_X:
+      if (x_variant[0]) x_result = {48'hffff_ffff_ffff, x_int[15:0]};
+      else x_result = x_dbl ? x_int : {32'hffff_ffff, x_int[31:0]};
+      FP_LOAD_IMM: x_result = constant;
+      default:     x_result = misc_result;
     endcase
   end
 
@@ -262,8 +317,9 @@ module fpu
         x_special = NAN;
         if (a.snan) x_flags = NV;
       end else if (a.inf) x_special = INFINITY;
-      FP_COMPARE:       if (x_variant[1] ? any_snan : any_nan) x_flags = NV;
+      FP_COMPARE:       if (x_variant[1] || x_ctrl.rm[2] ? any_snan : any_nan) x_flags = NV;
       FP_MINMAX:        if (any_snan) x_flags = NV;
+      FP_ROUND, FP_TO_HALF, FP_FROM_HALF, FP_MOD_INT: x_flags = misc_flags;
       default: ;
     endcase
   end
@@ -278,7 +334,11 @@ module fpu
   // nothing to divide.
   logic quotient_special_q;
   always_ff @(posedge clk) quotient_special_q <= quotient_special;
-  assign x_done = !x_divides || (!x_start && (quotient_special_q || div_done));
+  always_comb begin
+    x_done = 1'b1;
+    if (x_divides) x_done = !x_start && (quotient_special_q || div_done);
+    if (x_misc) x_done = misc_done;
+  end
 
   fpu_divider divider (
       .clk,
@@ -438,7 +498,7 @@ module fpu
       c_sign = c_q.product_sign;
     end
     c_zero = c_sum == '0 && !c_lost_q;
-    if (c_q.subtract && c_zero) c_sign = c_q.rm == RDN;
+    if (c_q.subtract && c_zero) c_sign = c_q.rm == RM_RDN;
   end
 
   // A tree: neighbouring blocks join into one, whose count is that of the upper one,
@@ -563,7 +623,7 @@ module fpu
     // limit.
     tiny = !normal[163]
         && !(exp_after[0] && guard && rounds_up(w_rm_q, w_sign_q, 1'b1, next, sticky));
-    to_infinity = w_rm_q inside {RNE, RMM} || w_rm_q == (w_sign_q ? RDN : RUP);
+    to_infinity = w_rm_q inside {RM_RNE, RM_RMM} || w_rm_q == (w_sign_q ? RM_RDN : RM_RUP);
 
     w_flags = w_flags_q;
     if (w_special_q == NAN) begin

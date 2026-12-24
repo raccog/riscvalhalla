@@ -16,7 +16,7 @@ pub struct IsaSubset {
     pub d: bool,
     pub c: bool,
     /// B, and with it the small extensions of RVA23, which have no bits in misa:
-    /// Zicond, Zcb, Zimop, Zcmop and Zawrs.
+    /// Zicond, Zcb, Zimop, Zcmop, Zawrs, Zfa and Zfhmin.
     pub b: bool,
     /// S-mode with Sv39 and Svade.
     pub s: bool,
@@ -103,6 +103,7 @@ impl IsaSubset {
             },
             OPCODE_AMO => self.a,
             OPCODE_LOAD_FP | OPCODE_STORE_FP => match funct3 {
+                FUNCT3_FLH => self.b,
                 FUNCT3_FLW => self.f,
                 FUNCT3_FLD => self.d,
                 _ => false,
@@ -133,8 +134,11 @@ impl IsaSubset {
         }
     }
 
-    /// OP-FP without half precision and Zfa.
+    /// OP-FP, without half precision and Zfa unless `b` is set.
     fn permits_fp(&self, insn: Instr) -> bool {
+        if self.b {
+            return true;
+        }
         const FMV_TO_FP: u32 = FUNCT7_FMVWX;
         let (funct3, rs2) = (insn.funct3(), insn.rs2());
         self.has_format(insn.fmt())

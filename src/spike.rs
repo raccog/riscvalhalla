@@ -24,7 +24,7 @@ const ISA: &str = "rv64imafdcbvh\
 
 /// `IsaSubset::RTL`.
 const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr\
-    _zicond_zcb_zimop_zcmop_zawrs\
+    _zicond_zcb_zimop_zcmop_zawrs_zfa_zfhmin\
     _ziccif_ziccrse_ziccamoa_zicclsm_za64rs\
     _svade_ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 

@@ -853,7 +853,7 @@ impl Generator<'_> {
             }
         };
         let (frd, rs1, rs2, rs3) = (reg(fmt), reg(fmt), reg(fmt), reg(fmt));
-        let other = reg(fmt ^ 1);
+        let (other, reg_d) = (reg(fmt ^ 1), reg(1));
         let (x, int) = (self.rd(), self.reg());
         let mut offset = self.data_offset();
         if self.rng.chance(80) {
@@ -867,6 +867,22 @@ impl Generator<'_> {
         };
         let int_type = self.rng.below(4) as u32;
         let op = |funct5, rs2, funct3, rd| r4_type(funct5, fmt, rs2, rs1, funct3, rd, OP_FP);
+        if self.rng.chance(12) {
+            // Zfa and Zfhmin. Halves are wherever these leave them.
+            return match self.rng.below(12) {
+                0 => i_type(offset, DATA_PTR, 1, frd, LOAD_FP),
+                1 => s_type(offset, rs2, DATA_PTR, 1) | 4,
+                2..=3 => op(8, self.rng.pick(&[4, 5]), rm, frd),
+                4 => op(8, 2, rm, frd),
+                5..=6 => r4_type(8, 2, fmt & 1, rs1, rm, frd, OP_FP),
+                7 => op(5, rs2, self.rng.pick(&[2, 3]), frd),
+                8 => op(20, rs2, self.rng.pick(&[4, 5]), x),
+                9 => r4_type(24, 1, 8, reg_d, self.rng.pick(&[1, 1, 1, rm]), x, OP_FP),
+                10 => r4_type(30, fmt, 1, rs1, 0, frd, OP_FP),
+                _ if self.rng.chance(50) => r4_type(28, 2, 0, rs1, 0, x, OP_FP),
+                _ => r4_type(30, 2, 0, int, 0, frd, OP_FP),
+            };
+        }
         match self.rng.below(100) {
             0..=17 => i_type(offset, DATA_PTR, 2 + (fmt & 1), frd, LOAD_FP),
             18..=25 => s_type(offset, rs2, DATA_PTR, 2 + (fmt & 1)) | 4,
@@ -891,7 +907,7 @@ impl Generator<'_> {
                 self.rng.pick(&[0, rs1]),
                 x,
             ),
-            // Most of these are reserved, or belong to Zfa and Zfhmin.
+            // Most of these are reserved.
             _ => op(
                 self.rng.pick(&[4, 5, 8, 11, 20, 24, 26, 28, 30, rs3]),
                 rs2,

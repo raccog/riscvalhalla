@@ -215,7 +215,7 @@ rtl-tests-spike: riscv-tests
 #   make rtl-fpu-test FPU_ARGS='<cases> <seed>'
 FPU_DIR  := target/fpu
 FPU_ARGS ?=
-$(FPU_DIR)/Vfpu: rtl/riscv_pkg.sv rtl/fpu.sv rtl/fpu_divider.sv rtl/tb/fpu_tb.cpp
+$(FPU_DIR)/Vfpu: rtl/riscv_pkg.sv rtl/fpu.sv rtl/fpu_divider.sv rtl/fpu_misc.sv rtl/tb/fpu_tb.cpp
 	verilator --cc --exe --build -j 0 -O3 -Wall -Wno-UNUSEDPARAM --top-module fpu --Mdir $(@D) \
 		-CFLAGS "-O2 -std=c++20 -I$(SPIKE)/include/softfloat" \
 		-LDFLAGS "-L$(SPIKE)/lib -Wl,-rpath,$(SPIKE)/lib -lsoftfloat" \

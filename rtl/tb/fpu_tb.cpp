@@ -5,6 +5,7 @@
 // the core, and wait at random where they can there.
 //
 //   fpu_test [CASES [SEED]]
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,9 +25,10 @@ namespace {
 
 // As in riscv_pkg.sv.
 enum Op { ADD, MUL, FMA, DIV, SQRT, CONVERT, FROM_INT, TO_INT, SIGN, MINMAX, COMPARE, CLASS,
-          TO_X, FROM_X, OPS };
+          TO_X, FROM_X, LOAD_IMM, ROUND, TO_HALF, FROM_HALF, MOD_INT, OPS };
 const char *const NAMES[] = {"add", "mul", "fma", "div", "sqrt", "convert", "from_int", "to_int",
-                             "sign", "minmax", "compare", "class", "to_x", "from_x"};
+                             "sign", "minmax", "compare", "class", "to_x", "from_x",
+                             "load_imm", "round", "to_half", "from_half", "mod_int"};
 
 // The stage whose result it is.
 enum Stage { EXECUTE, COMMIT, WRITE };
@@ -37,6 +39,7 @@ struct Case {
   bool dbl;
   unsigned variant, rm;
   uint64_t a, b, c, x;
+  unsigned imm;
 };
 
 struct Answer {
@@ -60,6 +63,7 @@ struct Single {
   static bool lt(F a, F b) { return f32_lt(a, b); }
   static bool le(F a, F b) { return f32_le(a, b); }
   static bool lt_quiet(F a, F b) { return f32_lt_quiet(a, b); }
+  static bool le_quiet(F a, F b) { return f32_le_quiet(a, b); }
   static uint64_t classify(F a) { return f32_classify(a); }
   static F from_int(unsigned type, uint64_t v) {
     switch (type) {
@@ -78,6 +82,10 @@ struct Single {
     }
   }
   static F convert(uint64_t v) { return f64_to_f32(float64_t{v}); }
+  static F round(F a, unsigned rm, bool exact) { return f32_roundToInt(a, rm, exact); }
+  static float16_t to_half(F a) { return f32_to_f16(a); }
+  static F from_half(float16_t a) { return f16_to_f32(a); }
+  static F constant(float32_t f) { return f; }
 };
 
 struct Double {
@@ -96,6 +104,7 @@ struct Double {
   static bool lt(F a, F b) { return f64_lt(a, b); }
   static bool le(F a, F b) { return f64_le(a, b); }
   static bool lt_quiet(F a, F b) { return f64_lt_quiet(a, b); }
+  static bool le_quiet(F a, F b) { return f64_le_quiet(a, b); }
   static uint64_t classify(F a) { return f64_classify(a); }
   static F from_int(unsigned type, uint64_t v) {
     switch (type) {
@@ -114,7 +123,29 @@ struct Double {
     }
   }
   static F convert(uint64_t v) { return f32_to_f64(Single::in(v)); }
+  static F round(F a, unsigned rm, bool exact) { return f64_roundToInt(a, rm, exact); }
+  static float16_t to_half(F a) { return f64_to_f16(a); }
+  static F from_half(float16_t a) { return f16_to_f64(a); }
+  static F constant(float32_t f) { return f32_to_f64(f); }
 };
+
+uint64_t box_half(uint64_t v) { return ~0xffffull | v; }
+
+// FLI's, but for the least normal number.
+const float CONSTANTS[] = {-1, 0, 0x1p-16, 0x1p-15, 0x1p-8, 0x1p-7, 0.0625, 0.125,
+                           0.25, 0.3125, 0.375, 0.4375, 0.5, 0.625, 0.75, 0.875,
+                           1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4,
+                           8, 16, 128, 256, 32768, 65536, INFINITY, NAN};
+
+// FCVTMOD.W.D by the definition: the integer modulo 2^32, and FCVT.W.D's flags.
+uint64_t mod_int(uint64_t v) {
+  f64_to_i32(float64_t{v}, softfloat_round_minMag, true);
+  const int exp = int(v >> 52 & 2047) - 1075;
+  const uint64_t mant = (v & ((1ull << 52) - 1)) | 1ull << 52;
+  if (exp == 2047 - 1075) return 0;
+  const uint64_t integer = exp <= -64 || exp >= 64 ? 0 : exp < 0 ? mant >> -exp : mant << exp;
+  return int64_t(int32_t(v >> 63 ? -integer : integer));
+}
 
 template <class T>
 Answer reference(const Case &k) {
@@ -140,18 +171,40 @@ Answer reference(const Case &k) {
       break;
     }
     case MINMAX: {
-      const F low = k.variant ? b : a, high = k.variant ? a : b;
+      const F low = k.variant & 1 ? b : a, high = k.variant & 1 ? a : b;
       F f = T::lt_quiet(low, high) || (T::eq(low, high) && (low.v & T::SIGN)) ? a : b;
       if (is_nan(a)) f = b;
       if (is_nan(b)) f = a;
-      if (is_nan(a) && is_nan(b)) f = F{decltype(a.v)(T::INF | T::QUIET)};
+      const bool nan = k.variant & 2 ? is_nan(a) || is_nan(b) : is_nan(a) && is_nan(b);
+      if (nan) f = F{decltype(a.v)(T::INF | T::QUIET)};
       r = T::out(f);
       break;
     }
-    case COMPARE: r = k.variant == 2 ? T::eq(a, b) : k.variant ? T::lt(a, b) : T::le(a, b); break;
+    case COMPARE:
+      if (k.rm & 4) r = k.variant ? T::lt_quiet(a, b) : T::le_quiet(a, b);
+      else r = k.variant == 2 ? T::eq(a, b) : k.variant ? T::lt(a, b) : T::le(a, b);
+      break;
     case CLASS: r = T::classify(a); break;
-    case TO_X: r = k.dbl ? k.a : uint64_t(int64_t(int32_t(k.a))); break;
-    default: r = k.dbl ? k.x : 0xffffffff00000000ull | uint32_t(k.x);
+    case TO_X:
+      r = k.variant ? int64_t(int16_t(k.a)) : k.dbl ? k.a : int64_t(int32_t(k.a));
+      break;
+    case FROM_X:
+      r = k.variant ? box_half(k.x & 0xffff) : k.dbl ? k.x : 0xffffffff00000000ull | uint32_t(k.x);
+      break;
+    case LOAD_IMM: {
+      union { float f; uint32_t v; } u{CONSTANTS[k.imm]};
+      F f = T::constant(float32_t{u.v});
+      if (k.imm == 1) f = F{decltype(a.v)(1ull << T::FRACTION)};
+      if (k.imm == 31) f = F{decltype(a.v)(T::INF | T::QUIET)};
+      r = T::out(f);
+      break;
+    }
+    case ROUND: r = T::out(T::round(a, k.rm, k.variant & 1)); break;
+    case TO_HALF: r = box_half(T::to_half(a).v); break;
+    case FROM_HALF:
+      r = T::out(T::from_half({uint16_t(k.a >> 16 == 0xffffffffffff ? k.a : 0x7e00)}));
+      break;
+    default: r = mod_int(k.a);
   }
   return {r, softfloat_exceptionFlags};
 }
@@ -219,6 +272,13 @@ struct Generator {
       case TO_INT: k.a = nudged(T::from_int(k.variant & 2, integer())); break;
       case COMPARE:
       case MINMAX: k.b = nudged(a); break;
+      case ROUND: case MOD_INT: k.a = nudged(T::from_int(2, integer())); break;
+      case TO_HALF: {
+        // Halfway between two of its numbers, or near that.
+        const uint64_t v = T::from_half({uint16_t(rng())}).v;
+        k.a = nudged(F{decltype(a.v)(v | (rng() & 15) << (T::FRACTION - 13))});
+        break;
+      }
       default: break;
     }
   }
@@ -231,9 +291,15 @@ struct Generator {
     k.dbl = below(2);
     k.rm = below(5);
     switch (k.op) {
-      case ADD: case MINMAX: k.variant = below(2); break;
-      case FMA: case FROM_INT: case TO_INT: k.variant = below(4); break;
-      case SIGN: case COMPARE: k.variant = below(3); break;
+      case ADD: case TO_X: case FROM_X: case ROUND: k.variant = below(2); break;
+      case FMA: case FROM_INT: case TO_INT: case MINMAX: k.variant = below(4); break;
+      case SIGN: k.variant = below(3); break;
+      case COMPARE:
+        k.variant = below(3);
+        k.rm = k.variant < 2 && below(2) ? 4 : 0;
+        break;
+      case LOAD_IMM: k.imm = below(32); break;
+      case MOD_INT: k.dbl = true; k.rm = softfloat_round_minMag; break;
       default: break;
     }
     const auto operand = [&](bool dbl) { return dbl ? number<Double>() : number<Single>(); };
@@ -241,6 +307,16 @@ struct Generator {
     k.b = operand(k.dbl);
     k.c = operand(k.dbl);
     k.x = integer();
+    if (k.op == FROM_HALF) {
+      k.a = (below(50) ? ~0xffffull : rng() & ~0xffffull) | (rng() & 0xffff);
+      if (below(4) == 0) k.a &= ~0x7c00ull;
+    }
+    if (k.op == TO_HALF && below(2)) {
+      // With an exponent that a half can have, or nearly.
+      const uint64_t exp = 14 + below(38);
+      if (k.dbl) k.a = (k.a & ~Double::INF) | (exp + 1023 - 40) << 52;
+      else k.a = (k.a & ~Single::INF) | (exp + 127 - 40) << 23;
+    }
     if (k.op == CONVERT && !k.dbl && below(2)) {
       // A double with the exponent of a single, or near the ends of those.
       const uint64_t exps[] = {0x381 - below(30), 0x380 + below(3), 0x47d + below(4)};
@@ -300,6 +376,7 @@ int main(int argc, char **argv) {
       started++;
       const Case &k = slot.k;
       top.x_ctrl = k.op << 6 | k.dbl << 5 | k.variant << 3 | k.rm;
+      top.x_imm = k.imm;
       top.x_a = k.a;
       top.x_b = k.b;
       top.x_c = k.c;

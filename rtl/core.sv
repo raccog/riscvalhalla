@@ -533,7 +533,8 @@ module core
 
   assign x_is_fp    = x_q.c.unit == UNIT_FP;
   assign x_fp_final = x_is_fp
-      && x_q.fpu.op inside {FP_SIGN, FP_MINMAX, FP_COMPARE, FP_CLASS, FP_TO_X, FP_FROM_X};
+      && !(x_q.fpu.op inside {FP_ADD, FP_MUL, FP_FMA, FP_DIV, FP_SQRT, FP_CONVERT, FP_FROM_INT,
+          FP_TO_INT});
 
   // It counts on this: a floating-point operation always leaves commit after one cycle.
   fpu fpu (
@@ -545,6 +546,7 @@ module core
       .x_b(x_q.frs2_data),
       .x_c(x_q.frs3_data),
       .x_int(x_q.rs1_data),
+      .x_imm(x_q.c.insn[19:15]),
       .x_done(fpu_done),
       .x_result(fpu_x_result),
       .x_go,
@@ -875,7 +877,7 @@ module core
     endcase
   end
 
-  logic w_fp_q, w_single_load_q;
+  logic w_fp_q, w_narrow_load_q, w_half_load_q;
 
   always_ff @(posedge clk) begin
     w_we_q   <= !rst && c_done && c_q.c.rd_we;
@@ -884,13 +886,15 @@ module core
     w_fwe_q  <= !rst && c_done && c_q.c.frd_we;
     w_fp_q   <= !rst && c_done && c_q.c.unit == UNIT_FP;
     w_fp_rounded_q <= c_q.c.unit == UNIT_FP && !c_q.final_;
-    w_single_load_q <= c_q.c.unit == UNIT_LOAD && !c_q.c.insn[12];
+    w_narrow_load_q <= c_q.c.unit == UNIT_LOAD && c_q.c.insn[13:12] != 2'b11;
+    w_half_load_q   <= c_q.c.unit == UNIT_LOAD && !c_q.c.insn[13];
   end
 
-  // A single is NaN-boxed.
+  // A single or a half is NaN-boxed.
   always_comb begin
     w_early_fdata = w_data_q;
-    if (w_single_load_q) w_early_fdata[63:32] = '1;
+    if (w_narrow_load_q) w_early_fdata[63:32] = '1;
+    if (w_half_load_q) w_early_fdata[31:16] = '1;
     w_fdata = w_fp_rounded_q ? fpu_w_result : w_early_fdata;
   end
 

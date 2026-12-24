@@ -105,13 +105,13 @@ module decoder
       end
 
       OP_LOAD_FP:
-      if (fp_on && funct3 inside {3'b010, 3'b011}) begin
+      if (fp_on && funct3 inside {3'b001, 3'b010, 3'b011}) begin
         ctrl.unit   = UNIT_LOAD;
         ctrl.frd_we = 1'b1;
       end
 
       OP_STORE_FP:
-      if (fp_on && funct3 inside {3'b010, 3'b011}) begin
+      if (fp_on && funct3 inside {3'b001, 3'b010, 3'b011}) begin
         ctrl.unit   = UNIT_STORE;
         ctrl.imm    = imm_s;
         ctrl.frs_re = 3'b010;
@@ -156,19 +156,32 @@ module decoder
           end
           5'b00101: begin
             ctrl.fpu.op = FP_MINMAX;
-            if (funct3 > 3'd1) ctrl.unit = UNIT_ILLEGAL;
+            if (funct3 > 3'd3) ctrl.unit = UNIT_ILLEGAL;
           end
           5'b10100: begin
             ctrl.fpu.op = FP_COMPARE;
+            ctrl.fpu.rm = funct3;
             ctrl.rd_we  = 1'b1;
             ctrl.frd_we = 1'b0;
-            if (funct3 > 3'd2) ctrl.unit = UNIT_ILLEGAL;
+            if (funct3 inside {3'd3, 3'd6, 3'd7}) ctrl.unit = UNIT_ILLEGAL;
           end
-          // From the other of the two formats.
+          // Between formats, and to integers in the same format.
           5'b01000: begin
-            ctrl.fpu.op = FP_CONVERT;
             ctrl.frs_re = 3'b001;
-            if (!rm_legal || insn[24:20] != {4'b0, !insn[25]}) ctrl.unit = UNIT_ILLEGAL;
+            unique case ({insn[26:25], insn[24:20]})
+              {2'b00, 5'd1}, {2'b01, 5'd0} : ctrl.fpu.op = FP_CONVERT;
+              {2'b00, 5'd2}, {2'b01, 5'd2} : ctrl.fpu.op = FP_FROM_HALF;
+              {2'b10, 5'd0}, {2'b10, 5'd1} : begin
+                ctrl.fpu.op  = FP_TO_HALF;
+                ctrl.fpu.dbl = insn[20];
+              end
+              {2'b00, 5'd4}, {2'b01, 5'd4}, {2'b00, 5'd5}, {2'b01, 5'd5} : begin
+                ctrl.fpu.op      = FP_ROUND;
+                ctrl.fpu.variant = insn[21:20];
+              end
+              default: ctrl.unit = UNIT_ILLEGAL;
+            endcase
+            if (!rm_legal) ctrl.unit = UNIT_ILLEGAL;
           end
           5'b11000: begin
             ctrl.fpu.op      = FP_TO_INT;
@@ -177,6 +190,11 @@ module decoder
             ctrl.rd_we       = 1'b1;
             ctrl.frd_we      = 1'b0;
             if (!rm_legal || insn[24:22] != 3'd0) ctrl.unit = UNIT_ILLEGAL;
+            // Its rounding mode has to be there, and to be toward zero.
+            if (insn[25:20] == {1'b1, 5'd8} && funct3 == 3'd1) begin
+              ctrl.unit   = UNIT_FP;
+              ctrl.fpu.op = FP_MOD_INT;
+            end
           end
           5'b11010: begin
             ctrl.fpu.op      = FP_FROM_INT;
@@ -186,22 +204,26 @@ module decoder
             if (!rm_legal || insn[24:22] != 3'd0) ctrl.unit = UNIT_ILLEGAL;
           end
           5'b11100: begin
-            ctrl.fpu.op = funct3[0] ? FP_CLASS : FP_TO_X;
-            ctrl.frs_re = 3'b001;
-            ctrl.rd_we  = 1'b1;
-            ctrl.frd_we = 1'b0;
+            ctrl.fpu.op      = funct3[0] ? FP_CLASS : FP_TO_X;
+            ctrl.fpu.variant = {1'b0, insn[26]};
+            ctrl.frs_re      = 3'b001;
+            ctrl.rd_we       = 1'b1;
+            ctrl.frd_we      = 1'b0;
             if (funct3 > 3'd1 || insn[24:20] != 5'd0) ctrl.unit = UNIT_ILLEGAL;
           end
           5'b11110: begin
-            ctrl.fpu.op = FP_FROM_X;
-            ctrl.frs_re = 3'b000;
-            ctrl.rs1_re = 1'b1;
-            if (funct3 != 3'd0 || insn[24:20] != 5'd0) ctrl.unit = UNIT_ILLEGAL;
+            ctrl.fpu.op      = insn[20] ? FP_LOAD_IMM : FP_FROM_X;
+            ctrl.fpu.variant = {1'b0, insn[26]};
+            ctrl.frs_re      = 3'b000;
+            ctrl.rs1_re      = !insn[20];
+            if (funct3 != 3'd0 || insn[24:21] != 4'd0) ctrl.unit = UNIT_ILLEGAL;
           end
           default: ctrl.unit = UNIT_ILLEGAL;
         endcase
-        // Half and quad precision.
-        if (!fp_on || insn[26]) ctrl.unit = UNIT_ILLEGAL;
+        // Of half precision only conversions and moves exist, and of quad nothing.
+        if (insn[26] && (insn[25] || !(ctrl.fpu.op inside {FP_TO_HALF, FP_TO_X, FP_FROM_X})))
+          ctrl.unit = UNIT_ILLEGAL;
+        if (!fp_on) ctrl.unit = UNIT_ILLEGAL;
       end
 
       OP_IMM, OP_IMM_32: begin
