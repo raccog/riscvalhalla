@@ -1,17 +1,25 @@
 // Runs rtl/soc/soc.sv with its serial line on standard input and output, for
 // tools/board.py, which talks to this as it does to the board. Ends when the input
-// does. The clocks are the board's: 48 MHz, and 75 MHz for the DRAM controller, which
-// litedram_model.h stands in for.
+// does. The clocks are the board's: 48 MHz, 75 MHz for the DRAM controller, which
+// litedram_model.h stands in for, and 50 MHz for the Ethernet PHY (ethernet_phy.h).
 //
-//   soc_sim [--vcd FILE] [--sd FILE]
+//   soc_sim [--vcd FILE] [--sd FILE] [--tap NAME]
 //
 // --sd puts a card in the slot, which reads and writes the file (sd_card.h). A program
 // can reset the design, as on the board. If one turns it off, it stays in reset.
 //
+// --tap connects the PHY to this machine's TAP interface of that name, which root can
+// make, or anybody in a network namespace of their own (tools/simnet.py). Without it the
+// cable leads nowhere, but the PHY says that there is a link.
+//
 // The line runs at the boot ROM's rate, a bit per 16 clocks, and the design has to
 // find that for itself: this end does not look at the UART's divisor. It runs a
 // little slow, as another crystal might.
+#include <fcntl.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,6 +29,7 @@
 #include <memory>
 
 #include "Vsoc.h"
+#include "ethernet_phy.h"
 #include "litedram_model.h"
 #include "sd_card.h"
 #include "verilated.h"
@@ -31,7 +40,7 @@ double sc_time_stamp() { return 0; }
 namespace {
 constexpr double kBit = 16 * 1.015;
 constexpr int kPollInterval = 1024;
-constexpr uint64_t kHalfClock = 10417, kHalfDramClock = 6667;  // ps
+constexpr uint64_t kHalfClock = 10417, kHalfDramClock = 6667, kHalfEthClock = 10000;  // ps
 
 // Bytes from standard input to the design.
 class Sender {
@@ -100,18 +109,58 @@ class Receiver {
   int bit_ = -1, frame_ = 0;
   double next_ = 0;
 };
+
+// Frames between the PHY and a TAP interface.
+class Tap {
+ public:
+  explicit Tap(const char *name) : fd_(open("/dev/net/tun", O_RDWR | O_NONBLOCK)) {
+    ifreq request{};
+    request.ifr_flags = IFF_TAP | IFF_NO_PI;
+    strncpy(request.ifr_name, name, IFNAMSIZ - 1);
+    if (fd_ < 0 || ioctl(fd_, TUNSETIFF, &request) != 0) {
+      perror(name);
+      exit(2);
+    }
+  }
+
+  void step(EthernetPhy &phy) {
+    while (!phy.sent.empty()) {
+      const Frame &f = phy.sent.front();
+      if (!crc_is_good(f) || f.size() < 64) {
+        fprintf(stderr, "soc_sim: a frame of %zu bytes is damaged\n", f.size());
+        exit(1);
+      }
+      // As on a cable, nobody knows of a frame that is not taken.
+      if (write(fd_, f.data(), f.size() - 4) < 0) dropped_++;
+      phy.sent.pop_front();
+    }
+    unsigned char buffer[2048];
+    while (phy.link() && phy.waiting() < 4) {
+      ssize_t n = read(fd_, buffer, sizeof buffer);
+      if (n <= 0) return;
+      Frame f(buffer, buffer + n);
+      if (f.size() < 60) f.resize(60);
+      phy.receive(with_crc(f));
+    }
+  }
+
+ private:
+  int fd_, dropped_ = 0;
+};
 }  // namespace
 
 int main(int argc, char **argv) {
   VerilatedContext context;
-  const char *vcd_path = nullptr, *sd_path = nullptr;
+  const char *vcd_path = nullptr, *sd_path = nullptr, *tap_name = nullptr;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--vcd") && i + 1 < argc) {
       vcd_path = argv[++i];
     } else if (!strcmp(argv[i], "--sd") && i + 1 < argc) {
       sd_path = argv[++i];
+    } else if (!strcmp(argv[i], "--tap") && i + 1 < argc) {
+      tap_name = argv[++i];
     } else {
-      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE]\n");
+      fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--tap NAME]\n");
       return 2;
     }
   }
@@ -129,14 +178,17 @@ int main(int argc, char **argv) {
   LiteDram dram;
   std::unique_ptr<SdCard> card;
   if (sd_path) card = std::make_unique<SdCard>(sd_path);
+  EthernetPhy phy;
+  std::unique_ptr<Tap> tap;
+  if (tap_name) tap = std::make_unique<Tap>(tap_name);
   uint64_t reset_until = 8;
   soc.uart_rxd = soc.spi_miso = 1;
   soc.rst = soc.dram_rst = 1;
-  soc.clk = soc.dram_clk = 0;
-  uint64_t cycle = 0, next_edge = kHalfClock, next_dram_edge = kHalfDramClock;
+  soc.clk = soc.dram_clk = soc.eth_clk = 0;
+  uint64_t cycle = 0, next_edge = kHalfClock, next_dram_edge = kHalfDramClock, next_eth_edge = kHalfEthClock;
   while (!sender.ended()) {
-    uint64_t now = std::min(next_edge, next_dram_edge);
-    bool edge = now == next_edge, dram_edge = now == next_dram_edge;
+    uint64_t now = std::min({next_edge, next_dram_edge, next_eth_edge});
+    bool edge = now == next_edge, dram_edge = now == next_dram_edge, eth_edge = now == next_eth_edge;
     bool rising = edge && !soc.clk, dram_rising = dram_edge && !soc.dram_clk;
     if (dram_rising && !soc.dram_rst) dram.before_edge(soc);
     if (edge) {
@@ -147,7 +199,19 @@ int main(int argc, char **argv) {
       soc.dram_clk = !soc.dram_clk;
       next_dram_edge += kHalfDramClock;
     }
+    bool eth_rising = eth_edge && !soc.eth_clk, tx_en = soc.eth_tx_en;
+    uint8_t txd = soc.eth_txd;
+    if (eth_edge) {
+      soc.eth_clk = !soc.eth_clk;
+      next_eth_edge += kHalfEthClock;
+    }
     soc.eval();
+    if (eth_rising && !soc.rst) {
+      EthernetPhy::Pins pins = phy.step(tx_en, txd);
+      soc.eth_crs_dv = pins.crs_dv;
+      soc.eth_rx_er = pins.rx_er;
+      soc.eth_rxd = pins.rxd;
+    }
     if (rising) {
       cycle++;
       if (soc.power_off) reset_until = UINT64_MAX;
@@ -158,13 +222,16 @@ int main(int argc, char **argv) {
       if (reset && !soc.rst) {
         if (card) card->power_on();
         dram.reset();
+        phy.reset();
       }
+      if (!reset) soc.eth_mdio_i = phy.step_mdio(soc.eth_mdc, soc.eth_mdio_o, soc.eth_mdio_oe);
+      if (tap && cycle % kPollInterval == 0) tap->step(phy);
       soc.rst = soc.dram_rst = reset;
       soc.uart_rxd = sender.step(cycle);
       if (!soc.rst) receiver.step(cycle, soc.uart_txd);
     }
     if (dram_rising) dram.after_edge(soc);
-    if (rising || dram_rising) soc.eval();
+    if (rising || dram_rising || eth_rising) soc.eval();
     if (vcd) vcd->dump(now);
   }
   if (vcd) vcd->close();

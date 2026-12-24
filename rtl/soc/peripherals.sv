@@ -7,6 +7,7 @@
 //   0x0c00_0000  PLIC, 4 MiB; the UART is source 10
 //   0x1000_0000  UART, 4 KiB
 //   0x1005_0000  SPI, 4 KiB, for the SD card; it is source 6. Not in the simulator
+//   0x1009_0000  Ethernet, 64 KiB, half of it packet memory; source 7. Not there either
 //
 // An access anywhere else, or of a kind that the device does not take, is answered
 // with an error. A write with no bytes enabled is one too if the write could not be.
@@ -47,11 +48,23 @@ module peripherals #(
     output logic spi_cs_n,
     input  logic spi_miso,
 
+    // The Ethernet PHY; see ethernet.sv.
+    output logic       eth_mdc,
+    output logic       eth_mdio_o,
+    output logic       eth_mdio_oe,
+    input  logic       eth_mdio_i,
+    input  logic       eth_clk,
+    output logic       eth_tx_en,
+    output logic [1:0] eth_txd,
+    input  logic       eth_crs_dv,
+    input  logic [1:0] eth_rxd,
+    input  logic       eth_rx_er,
+
     // A program has asked for these. They stay high until reset.
     output logic restart,
     output logic power_off
 );
-  localparam int UART_IRQ = 10, SPI_IRQ = 6;
+  localparam int UART_IRQ = 10, SPI_IRQ = 6, ETH_IRQ = 7;
 
   // -------------------------------------------------------------- request
 
@@ -70,8 +83,8 @@ module peripherals #(
     answer_q <= valid_q && !rst;
   end
 
-  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi;
-  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q;
+  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi, at_eth;
+  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q;
 
   assign at_rom   = addr_q[63:12] == 52'h1;
   assign at_power = !fetch_q && addr_q[63:12] == 52'h100;
@@ -79,23 +92,24 @@ module peripherals #(
   assign at_plic  = !fetch_q && addr_q[63:22] == 42'(32'h0c00_0000 >> 22);
   assign at_uart  = !fetch_q && addr_q[63:12] == 52'h1_0000;
   assign at_spi   = !fetch_q && addr_q[63:12] == 52'h1_0050;
+  assign at_eth   = !fetch_q && addr_q[63:16] == 48'h1009;
 
   always_ff @(posedge clk)
-    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q} <=
-        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi};
+    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q} <=
+        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi, at_eth};
 
   // --------------------------------------------------------------- answer
 
-  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata, spi_rdata;
-  logic        plic_err, uart_err, spi_err;
+  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata, spi_rdata, eth_rdata;
+  logic        plic_err, uart_err, spi_err, eth_err;
 
   always_ff @(posedge clk) begin
     resp_valid <= answer_q && !rst;
     resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
         | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata)
-        | ({64{spi_q}} & spi_rdata);
+        | ({64{spi_q}} & spi_rdata) | ({64{eth_q}} & eth_rdata);
     resp_err <= !(rom_q || power_q || clint_q || (plic_q && !plic_err)
-        || (uart_q && !uart_err) || (spi_q && !spi_err));
+        || (uart_q && !uart_err) || (spi_q && !spi_err) || (eth_q && !eth_err));
   end
 
   // ------------------------------------------------------------- boot ROM
@@ -141,13 +155,14 @@ module peripherals #(
       .irq_mti
   );
 
-  logic        uart_irq, spi_irq;
+  logic        uart_irq, spi_irq, eth_irq;
   logic [15:1] lines;
 
   always_comb begin
     lines           = '0;
     lines[UART_IRQ] = uart_irq;
     lines[SPI_IRQ]  = spi_irq;
+    lines[ETH_IRQ]  = eth_irq;
   end
 
   plic #(
@@ -221,5 +236,28 @@ module peripherals #(
       .mosi(spi_mosi),
       .cs_n(spi_cs_n),
       .miso(spi_miso)
+  );
+
+  ethernet ethernet (
+      .clk,
+      .rst,
+      .req(valid_q && at_eth),
+      .we(we_q),
+      .addr(addr_q[15:3]),
+      .be(be_q),
+      .wdata(wdata_q),
+      .rdata(eth_rdata),
+      .err(eth_err),
+      .irq(eth_irq),
+      .mdc(eth_mdc),
+      .mdio_o(eth_mdio_o),
+      .mdio_oe(eth_mdio_oe),
+      .mdio_i(eth_mdio_i),
+      .phy_clk(eth_clk),
+      .phy_tx_en(eth_tx_en),
+      .phy_txd(eth_txd),
+      .phy_crs_dv(eth_crs_dv),
+      .phy_rxd(eth_rxd),
+      .phy_rx_er(eth_rx_er)
   );
 endmodule

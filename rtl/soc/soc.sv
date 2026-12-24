@@ -21,6 +21,18 @@ module soc
     output logic spi_cs_n,
     input  logic spi_miso,
 
+    // The Ethernet PHY's: its registers, and RMII with its 50 MHz clock; see ethernet.sv.
+    output logic       eth_mdc,
+    output logic       eth_mdio_o,
+    output logic       eth_mdio_oe,
+    input  logic       eth_mdio_i,
+    input  logic       eth_clk,
+    output logic       eth_tx_en,
+    output logic [1:0] eth_txd,
+    input  logic       eth_crs_dv,
+    input  logic [1:0] eth_rxd,
+    input  logic       eth_rx_er,
+
     // A program has asked for a reset, or for the power to go off. High until reset.
     output logic restart,
     output logic power_off,
@@ -223,6 +235,16 @@ module soc
       .spi_mosi,
       .spi_cs_n,
       .spi_miso,
+      .eth_mdc,
+      .eth_mdio_o,
+      .eth_mdio_oe,
+      .eth_mdio_i,
+      .eth_clk,
+      .eth_tx_en,
+      .eth_txd,
+      .eth_crs_dv,
+      .eth_rxd,
+      .eth_rx_er,
       .restart,
       .power_off
   );

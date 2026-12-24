@@ -29,6 +29,17 @@ module nexys_a7 #(
     input  logic [2:0] sd_dat,     // 0 is data from it; 1 and 2 only have to be pulled up
     output logic       sd_dat3,    // its chip select
 
+    // The Ethernet PHY, a LAN8720A. Its interrupt goes nowhere: Linux polls it.
+    output logic       eth_rstn,
+    output logic       eth_refclk,
+    output logic       eth_mdc,
+    inout  wire        eth_mdio,
+    output logic       eth_txen,
+    output logic [1:0] eth_txd,
+    input  logic       eth_crsdv,
+    input  logic [1:0] eth_rxd,
+    input  logic       eth_rxerr,
+
     output logic [12:0] ddram_a,
     output logic [2:0]  ddram_ba,
     output logic        ddram_ras_n,
@@ -44,13 +55,22 @@ module nexys_a7 #(
     output logic        ddram_cke,
     output logic        ddram_odt
 );
-  // The oscillator's 100 MHz * 12 / 25.
+  // The oscillator's 100 MHz * 12 / 25, and * 12 / 24 twice for the Ethernet PHY: the
+  // clock of our side, and the one that it gets, 15 ns later (or 5 ns earlier).
+  //
+  // Both sides change what they drive after a rising edge of their own clock and look at
+  // it at the next. The PHY's data comes up to 14 ns after its edge, to which the way out
+  // and back adds 5 or so, so its clock has to be early for us to have the data in time.
   logic clk, clk_mmcm, feedback, locked;
+  logic eth_clk, eth_clk_mmcm, eth_ref, eth_ref_mmcm;
 
   MMCME2_BASE #(
       .CLKIN1_PERIOD(10.0),
       .CLKFBOUT_MULT_F(12.0),
-      .CLKOUT0_DIVIDE_F(25.0)
+      .CLKOUT0_DIVIDE_F(25.0),
+      .CLKOUT1_DIVIDE(24),
+      .CLKOUT2_DIVIDE(24),
+      .CLKOUT2_PHASE(270.0)
   ) mmcm (
       .CLKIN1(clk100),
       .CLKFBIN(feedback),
@@ -58,9 +78,9 @@ module nexys_a7 #(
       .CLKFBOUTB(),
       .CLKOUT0(clk_mmcm),
       .CLKOUT0B(),
-      .CLKOUT1(),
+      .CLKOUT1(eth_clk_mmcm),
       .CLKOUT1B(),
-      .CLKOUT2(),
+      .CLKOUT2(eth_ref_mmcm),
       .CLKOUT2B(),
       .CLKOUT3(),
       .CLKOUT3B(),
@@ -72,6 +92,21 @@ module nexys_a7 #(
       .RST(1'b0)
   );
   BUFG bufg (.I(clk_mmcm), .O(clk));
+  BUFG bufg_eth (.I(eth_clk_mmcm), .O(eth_clk));
+  BUFG bufg_eth_ref (.I(eth_ref_mmcm), .O(eth_ref));
+
+  // The PHY's clock leaves by the same kind of register as the data.
+  ODDR #(
+      .DDR_CLK_EDGE("SAME_EDGE")
+  ) eth_refclk_oddr (
+      .C(eth_ref),
+      .CE(1'b1),
+      .D1(1'b1),
+      .D2(1'b0),
+      .R(1'b0),
+      .S(1'b0),
+      .Q(eth_refclk)
+  );
 
   // ---------------------------------------------------------------- DDR2
 
@@ -161,6 +196,7 @@ module nexys_a7 #(
   end
 
   logic retire, soc_txd;
+  logic eth_mdio_o, eth_mdio_oe;
 
   soc #(
       .BOOT_ROM("bootrom.hex"),
@@ -176,6 +212,16 @@ module nexys_a7 #(
       .spi_mosi(sd_cmd),
       .spi_cs_n(sd_dat3),
       .spi_miso(sd_dat[0]),
+      .eth_mdc,
+      .eth_mdio_o,
+      .eth_mdio_oe,
+      .eth_mdio_i(eth_mdio),
+      .eth_clk,
+      .eth_tx_en(eth_txen),
+      .eth_txd,
+      .eth_crs_dv(eth_crsdv),
+      .eth_rxd,
+      .eth_rx_er(eth_rxerr),
       .restart,
       .power_off,
       .dram_clk,
@@ -196,6 +242,11 @@ module nexys_a7 #(
   // The card starts afresh too, as only a loss of power can make sure of. Reset lasts
   // for as long as the DDR2 takes, far more than the millisecond a card needs.
   always_ff @(posedge clk) sd_reset <= rst_q;
+
+  // As reset ends the PHY takes its settings from pins that it drives later: their
+  // pull-ups there tell it to agree on a speed with the other end.
+  always_ff @(posedge clk) eth_rstn <= !rst_q;
+  assign eth_mdio = eth_mdio_oe ? eth_mdio_o : 1'bz;
 
   // An event shows for a 45th of a second or more.
   logic [24:0] beat_q;

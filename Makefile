@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -224,6 +224,18 @@ $(FPU_DIR)/Vfpu: rtl/riscv_pkg.sv rtl/fpu.sv rtl/fpu_divider.sv rtl/fpu_misc.sv 
 rtl-fpu-test: $(FPU_DIR)/Vfpu
 	$< $(FPU_ARGS)
 
+# The Ethernet controller alone, with random traffic:
+#
+#   make rtl-ethernet-test ETHERNET_ARGS='<rounds> <seed>'
+ETHERNET_DIR  := target/ethernet
+ETHERNET_ARGS ?=
+$(ETHERNET_DIR)/Vethernet: $(addprefix rtl/soc/,afifo.sv rmii.sv ethernet.sv) rtl/tb/ethernet_tb.cpp rtl/tb/ethernet_phy.h
+	verilator --cc --exe --build -j 0 -O3 -Wall --top-module ethernet --Mdir $(@D) \
+		-CFLAGS "-O2 -std=c++20" $(filter %.sv,$^) $(CURDIR)/rtl/tb/ethernet_tb.cpp
+
+rtl-ethernet-test: $(ETHERNET_DIR)/Vethernet
+	$< $(ETHERNET_ARGS)
+
 # The core with its boot ROM, devices and RAM (rtl/soc), as on the board, simulated
 # from the serial line in. It has more RAM than the board: the riscv-tests that use
 # virtual memory need 2 MiB.
@@ -231,7 +243,7 @@ SOC_DIR      := target/soc
 SOC_SIM      := $(SOC_DIR)/sim/Vsoc
 SOC_CC       := $(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	-nostdlib -nostartfiles -ffreestanding -static -Wl,--no-warn-rwx-segments
-SOC_PROGRAMS := $(SOC_DIR)/devices.elf $(SOC_DIR)/hello.elf
+SOC_PROGRAMS := $(SOC_DIR)/devices.elf $(SOC_DIR)/ethernet.elf $(SOC_DIR)/hello.elf
 # The riscv-tests that the core can run; those left out are as in build.rs. Set
 # RISCV_TESTS_ISA to use tests built elsewhere.
 RISCV_TESTS_ISA ?= riscv-tests/isa
@@ -259,7 +271,7 @@ $(SOC_DIR)/memory-short.elf: tests/soc/memory.c tests/soc/start.S tests/soc/link
 	@mkdir -p $(@D)
 	$(SOC_CC) -O2 -Wall -DSTRIDE=0x101000 -T tests/soc/link.ld -o $@ tests/soc/start.S $<
 
-$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
+$(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
@@ -269,7 +281,7 @@ soc-sim: $(SOC_SIM)
 # The same with cycles.sv in the core, which says where its cycles go. Use it in place of
 # $(SOC_SIM), with CYCLES_OUT naming a file for the tables. One core only.
 CYCLES_SIM := $(SOC_DIR)/cycles/Vsoc
-$(CYCLES_SIM): $(SOC_SRC) $(wildcard rtl/tb/cycles.*) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
+$(CYCLES_SIM): $(SOC_SRC) $(wildcard rtl/tb/cycles.*) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20 -I$(CURDIR)/rtl/tb" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/cycles.sv \
@@ -309,7 +321,7 @@ soc-tests: soc-sd-tests $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 # tests for one core, which the second sits out.
 SOC_SMP_SIM := $(SOC_DIR)/sim2/Vsoc
 
-$(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
+$(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc -GHARTS=2 \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp

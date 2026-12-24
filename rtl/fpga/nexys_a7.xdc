@@ -20,6 +20,19 @@ set_property -dict {PACKAGE_PIN E1 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports {
 set_property -dict {PACKAGE_PIN F1 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports {sd_dat[2]}]
 set_property -dict {PACKAGE_PIN D2 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports sd_dat3]
 
+# The Ethernet PHY.
+set_property -dict {PACKAGE_PIN B3 IOSTANDARD LVCMOS33} [get_ports eth_rstn]
+set_property -dict {PACKAGE_PIN D5 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports eth_refclk]
+set_property -dict {PACKAGE_PIN C9 IOSTANDARD LVCMOS33} [get_ports eth_mdc]
+set_property -dict {PACKAGE_PIN A9 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports eth_mdio]
+set_property -dict {PACKAGE_PIN B9 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports eth_txen]
+set_property -dict {PACKAGE_PIN A10 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports {eth_txd[0]}]
+set_property -dict {PACKAGE_PIN A8 IOSTANDARD LVCMOS33 SLEW FAST} [get_ports {eth_txd[1]}]
+set_property -dict {PACKAGE_PIN D9 IOSTANDARD LVCMOS33} [get_ports eth_crsdv]
+set_property -dict {PACKAGE_PIN C11 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[0]}]
+set_property -dict {PACKAGE_PIN D10 IOSTANDARD LVCMOS33} [get_ports {eth_rxd[1]}]
+set_property -dict {PACKAGE_PIN C10 IOSTANDARD LVCMOS33} [get_ports eth_rxerr]
+
 # The DDR2 uses some of bank 34's VREF pins for signals, so the reference is internal.
 set_property INTERNAL_VREF 0.900 [get_iobanks 34]
 set_property -dict {PACKAGE_PIN M4 IOSTANDARD SSTL18_II SLEW FAST} [get_ports {ddram_a[0]}]
@@ -87,12 +100,27 @@ set_false_path -to [get_pins {reset_sync_q_reg[*]/PRE}]
 set_false_path -to [get_ports {sd_reset sd_sck sd_cmd sd_dat3}]
 set_false_path -from [get_ports {sd_dat[*]}]
 
-# Those two are taken as unrelated: what crosses goes through synchronizers or waits
+# RMII, against the clock as it arrives at the PHY, which wants data from 4 ns before its
+# edge to 1.5 ns after, and changes its own 3 to 14 ns after. A nanosecond is for the
+# board.
+create_generated_clock -name eth_refclk -source [get_pins eth_refclk_oddr/C] -divide_by 1 [get_ports eth_refclk]
+set_output_delay -clock eth_refclk -max 5.0 [get_ports {eth_txen eth_txd[*]}]
+set_output_delay -clock eth_refclk -min -2.5 [get_ports {eth_txen eth_txd[*]}]
+set_input_delay -clock eth_refclk -max 15.0 [get_ports {eth_crsdv eth_rxd[*] eth_rxerr}]
+set_input_delay -clock eth_refclk -min 3.0 [get_ports {eth_crsdv eth_rxd[*] eth_rxerr}]
+# Its registers are slow: MDC has 416 ns.
+set_false_path -to [get_ports {eth_rstn eth_mdc eth_mdio}]
+set_false_path -from [get_ports eth_mdio]
+
+# These clocks are taken as unrelated: what crosses goes through synchronizers or waits
 # for them (afifo.sv). But Gray code only works if its bits arrive within a cycle.
 set core_clk [get_clocks -of_objects [get_pins mmcm/CLKOUT0]]
 set dram_clk [get_clocks -of_objects [get_nets dram_clk]]
 set_max_delay -datapath_only 13.0 -from $core_clk -to $dram_clk
 set_max_delay -datapath_only 13.0 -from $dram_clk -to $core_clk
+set eth_clk [get_clocks -of_objects [get_pins mmcm/CLKOUT1]]
+set_max_delay -datapath_only 13.0 -from $core_clk -to $eth_clk
+set_max_delay -datapath_only 13.0 -from $eth_clk -to $core_clk
 
 # LiteDRAM's reset synchronizers, as its generator has them, and the start of the
 # chain that its PLL's reset goes through.
