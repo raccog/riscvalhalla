@@ -7,6 +7,9 @@ if [ -e /sys/class/net/eth0 ]; then
     ip link set eth0 up
     udhcpc -i eth0 -t 5 -T 2 -A 10 -b -S >/dev/null 2>&1 &
 fi
+if [ -x /usr/sbin/dropbear ]; then
+    dropbear 2>/dev/null
+fi
 echo ""
 echo "Welcome to riscvalhalla Linux ($(uname -r) $(uname -m))"
 echo "Type 'poweroff' or press Ctrl-A x to exit."

@@ -376,8 +376,9 @@ fpga-run: $(PROGRAM)
 # HARTS=2 boots a kernel for two cores, and so needs the board programmed with
 # `make fpga-program HARTS=2`.
 #
-# To the images it adds a device tree, a shim that turns the counters on, and `cpi`,
-# which reads them.
+# To the images it adds a device tree, a shim that turns the counters on, `cpi`, which
+# reads them, and an SSH server that lets in whoever has a key of SSH_KEYS, by default this
+# user's own.
 DTC          ?= dtc
 BOARD_SRC    := config/linux/board
 BOARD_IMAGES := target/linux/rtl
@@ -392,9 +393,12 @@ $(BOARD_DIR)/shim.bin: $(BOARD_SRC)/shim.S
 	$(RISCV_PREFIX)objcopy -O binary $(@D)/shim.elf $@
 
 # The kernel unpacks archives that follow one another.
-$(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz
+# After a change of SSH_KEYS, remove it.
+SSH_KEYS ?=
+$(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz scripts/build-linux.sh
 	@ISA=rtl scripts/build-linux.sh board-cpi
-	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz > $@
+	@ISA=rtl SSH_KEYS="$(SSH_KEYS)" scripts/build-linux.sh board-ssh
+	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz $(@D)/ssh.cpio.gz > $@
 
 $(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
 	$(RISCV_PREFIX)cpp -nostdinc -undef -x assembler-with-cpp -P -DHARTS=$(HARTS) -DINITRD_START=$(BOARD_INITRD) \

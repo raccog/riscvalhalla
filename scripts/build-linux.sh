@@ -6,10 +6,12 @@ set -euo pipefail
 # (`opensbi/`, `linux/`, `busybox/`).
 #
 # Usage:
-#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|all]
+#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|board-ssh|all]
 #
 # `board-cpi` is for the Makefile: the program config/linux/board/cpi.c, in an archive
-# to put after `initramfs.cpio.gz`. It needs ISA=rtl.
+# to put after `initramfs.cpio.gz`. It needs ISA=rtl. So is `board-ssh`: another archive,
+# with Dropbear (`dropbear/`), its host key, which is made once and kept, and the public keys
+# in the files SSH_KEYS, whose owners may log in as root.
 #
 # `kvm-initramfs` is not part of `all`: it appends the VMM in `config/linux/kvm/`
 # and a copy of the kernel and initramfs, for the guest, to `initramfs.cpio.gz`.
@@ -23,6 +25,7 @@ set -euo pipefail
 #                        which go in target/linux/rtl/
 #   SMP                  Set to 1 to build the kernel for several harts, as Image-smp
 #                        beside the usual Image. The other images serve both
+#   SSH_KEYS             For board-ssh: files of public keys (default: ~/.ssh/id_*.pub)
 #   FORCE                Set to 1 to force rebuilding even if outputs exist
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -364,19 +367,96 @@ build_board_cpi() {
     echo "Built ${OUT_DIR}/board/cpi.cpio.gz"
 }
 
+build_board_ssh_cmd() {
+    cat <<'EOF'
+set -euo pipefail
+SRC="$(pwd)/dropbear"
+BUILD="$(pwd)/${OUT}/build/dropbear"
+mkdir -p "${BUILD}"
+cd "${BUILD}"
+# Nobody has a password, so none is asked for.
+cat >localoptions.h <<'OPTIONS'
+#define DROPBEAR_SVR_PASSWORD_AUTH 0
+#define DROPBEAR_SFTPSERVER 0
+#define DEFAULT_PATH "/bin:/sbin:/usr/bin:/usr/sbin"
+#define DEFAULT_ROOT_PATH "/bin:/sbin:/usr/bin:/usr/sbin"
+OPTIONS
+if [[ ! -f Makefile ]]; then
+    "${SRC}/configure" --host=riscv64-linux-gnu CC="${LINUX_CROSS_COMPILE}gcc" --enable-static \
+        --disable-zlib --disable-pam --disable-lastlog --disable-utmp --disable-utmpx \
+        --disable-wtmp --disable-wtmpx >configure.log
+fi
+make -j"${JOBS}" PROGRAMS="dropbear dbclient dropbearkey scp" MULTI=1 >make.log 2>&1 \
+    || { tail -20 make.log; exit 1; }
+"${LINUX_CROSS_COMPILE}strip" -o dropbearmulti.stripped dropbearmulti
+EOF
+}
+
+build_board_ssh() {
+    if [[ "${ISA}" != rtl ]]; then
+        echo "ERROR: the board needs ISA=rtl" >&2
+        exit 1
+    fi
+    if [[ ! -f "${ROOT}/dropbear/configure" ]]; then
+        echo "ERROR: submodule 'dropbear' is not initialized. Run: git submodule update --init dropbear" >&2
+        exit 1
+    fi
+    if use_docker_for_linux; then
+        run_in_docker "$(build_board_ssh_cmd)"
+    else
+        (
+            cd "${ROOT}"
+            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
+            bash -euo pipefail -c "$(build_board_ssh_cmd)"
+        )
+    fi
+
+    # With a new key for each boot, ssh would complain each time.
+    local board="${OUT_DIR}/board" key="${OUT_DIR}/board/ssh_host_ed25519_key"
+    local root="${board}/ssh-root" program file keys
+    mkdir -p "${root}"/{usr/sbin,usr/bin,etc/dropbear,root/.ssh}
+    if [[ ! -f "${key}" ]]; then
+        ssh-keygen -q -t ed25519 -N "" -C riscvalhalla -f "${key}"
+    fi
+    install -m 0755 "${BUILD_DIR}/dropbear/dropbearmulti.stripped" "${root}/usr/sbin/dropbear"
+    for program in ssh dbclient scp dropbearkey; do
+        ln -sf ../sbin/dropbear "${root}/usr/bin/${program}"
+    done
+    python3 "${ROOT}/scripts/dropbear-key.py" "${key}" >"${root}/etc/dropbear/dropbear_ed25519_host_key"
+    echo 'root:*:0:0:root:/root:/bin/sh' >"${root}/etc/passwd"
+    if [[ -n "${SSH_KEYS:-}" ]]; then
+        read -ra keys <<<"${SSH_KEYS}"
+    else
+        keys=("${HOME}"/.ssh/id_*.pub)
+    fi
+    for file in "${keys[@]}"; do
+        if [[ -f "${file}" ]]; then cat "${file}"; fi
+    done >"${root}/root/.ssh/authorized_keys"
+    if [[ ! -s "${root}/root/.ssh/authorized_keys" ]]; then
+        echo "WARNING: no public keys in SSH_KEYS or ~/.ssh, so nobody can log in by ssh" >&2
+    fi
+    chmod 0700 "${root}/root" "${root}/root/.ssh"
+    chmod 0600 "${root}/root/.ssh/authorized_keys" "${root}/etc/dropbear/dropbear_ed25519_host_key"
+    # Dropbear wants these to be root's.
+    (cd "${root}" && find . -mindepth 1 | LC_ALL=C sort | cpio -o --format=newc --quiet --owner=+0:+0 \
+        | gzip -9) >"${board}/ssh.cpio.gz"
+    echo "Built ${board}/ssh.cpio.gz"
+}
+
 case "${TARGET}" in
     opensbi)   build_opensbi ;;
     kernel)    build_kernel ;;
     initramfs) build_initramfs ;;
     kvm-initramfs) build_kvm_initramfs ;;
     board-cpi) build_board_cpi ;;
+    board-ssh) build_board_ssh ;;
     all)
         build_opensbi
         build_kernel
         build_initramfs
         ;;
     *)
-        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|all]" >&2
+        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|board-ssh|all]" >&2
         exit 1
         ;;
 esac

@@ -19,3 +19,7 @@
 	path = linux
 	url = https://github.com/torvalds/linux.git
 	shallow = true
+[submodule "dropbear"]
+	path = dropbear
+	url = https://github.com/mkj/dropbear.git
+	shallow = true

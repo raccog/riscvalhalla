@@ -734,6 +734,16 @@ the part on the PHY's 50 MHz clock.
 Linux brings `eth0` up as it boots (`config/linux/rcS`), asks for an address by DHCP in the
 background and says on the console what it got.
 
+The board's images, unlike the simulator's, have an SSH server and client, Dropbear. Root may
+log in with a key from `SSH_KEYS`, by default this user's `~/.ssh/id_*.pub`, and nobody has a
+password. The host key is made once, in `target/linux/rtl/board/`, so these images hold a
+secret. There is no SFTP, so `scp` from OpenSSH needs `-O`:
+
+```
+ssh root@ADDRESS
+scp -O FILE root@ADDRESS:/tmp/
+```
+
 `make soc-linux NET=1` boots the simulated board with a network from `tools/simnet.py`:
 
 ```
