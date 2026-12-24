@@ -23,7 +23,8 @@ fn parse_args() -> Result<(Config, Option<PathBuf>), String> {
     while let Some(arg) = args.next() {
         let mut number = || {
             let raw = args.next().ok_or(format!("{arg} requires a number"))?;
-            raw.parse::<u64>().map_err(|_| format!("invalid number: {raw}"))
+            raw.parse::<u64>()
+                .map_err(|_| format!("invalid number: {raw}"))
         };
         match arg.as_str() {
             "--harts" => config.harts = number()? as usize,

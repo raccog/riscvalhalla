@@ -223,6 +223,8 @@ fn pictures() {
             harness.run();
         }
         let picture = harness.render().unwrap();
-        picture.save(format!("{out}-{theme:?}.png").to_lowercase()).unwrap();
+        picture
+            .save(format!("{out}-{theme:?}.png").to_lowercase())
+            .unwrap();
     }
 }

@@ -64,7 +64,11 @@ pub enum Goal {
     Forever,
     Cycles(u64),
     /// Until this many more instructions or traps of a hart have finished.
-    Instructions { hart: usize, count: u64, since: u64 },
+    Instructions {
+        hart: usize,
+        count: u64,
+        since: u64,
+    },
 }
 
 impl Goal {

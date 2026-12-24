@@ -212,7 +212,10 @@ impl App {
             let can_go = self.sim.as_ref().is_some_and(|sim| sim.ended.is_none());
             let running = self.goal.is_some();
             let restart = ui.add_enabled(loaded, Button::new("Restart"));
-            if restart.on_hover_text("From the program's first instruction (R)").clicked() {
+            if restart
+                .on_hover_text("From the program's first instruction (R)")
+                .clicked()
+            {
                 self.restart();
             }
             ui.separator();
@@ -278,7 +281,10 @@ impl App {
                 ui.label(format!("{each:.2} cycles each"));
             }
             ui.separator();
-            ui.label(format!("{} mode", words::mode(sim.probe(self.hart).privilege)));
+            ui.label(format!(
+                "{} mode",
+                words::mode(sim.probe(self.hart).privilege)
+            ));
             if let Some(ended) = &sim.ended {
                 ui.separator();
                 let (status, text) = match ended {
@@ -301,7 +307,11 @@ impl App {
         let probe = sim.probe(self.hart);
         let count = 1 + Stage::ALL.len();
         // Two rows where the cards would be too narrow for an instruction.
-        let columns = if ui.available_width() < 960.0 { 3 } else { count };
+        let columns = if ui.available_width() < 960.0 {
+            3
+        } else {
+            count
+        };
         let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
         ui.spacing_mut().item_spacing = Vec2::splat(GAP);
         let mut cards: Vec<Option<Stage>> = vec![None];
@@ -333,7 +343,14 @@ impl App {
                 .map(|i| (REG_NAMES[i].into(), format!("x{i}"), now.x[i], before.x[i]))
                 .collect(),
             Tab::Float => (0..32)
-                .map(|i| (FLOAT_NAMES[i].into(), format!("f{i}"), now.f[i], before.f[i]))
+                .map(|i| {
+                    (
+                        FLOAT_NAMES[i].into(),
+                        format!("f{i}"),
+                        now.f[i],
+                        before.f[i],
+                    )
+                })
                 .collect(),
             Tab::Csrs => (now.csrs.iter())
                 .map(|(&addr, &value)| {
@@ -388,7 +405,9 @@ impl App {
                 response.request_focus();
             }
         });
-        let scroll = ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false);
+        let scroll = ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink(false);
         scroll.show(ui, |ui| {
             if sim.console.is_empty() {
                 ui.weak("The program has written nothing yet.");
@@ -412,7 +431,10 @@ fn card(ui: &mut Ui, title: &str, status: Status, contents: impl FnOnce(&mut Ui)
     let size = ui.available_size();
     let frame = egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .stroke(Stroke::new(
+            1.0,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        ))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(8);
     frame.show(ui, |ui| {
@@ -502,11 +524,9 @@ fn values(stage: Stage, probe: &Probe) -> Vec<(String, String)> {
                     "not ready".into()
                 } else {
                     match operand.source() {
-                        Some(from) => format!(
-                            "{:x} from {}",
-                            operand.value,
-                            from.name().to_lowercase()
-                        ),
+                        Some(from) => {
+                            format!("{:x} from {}", operand.value, from.name().to_lowercase())
+                        }
                         None => hex(operand.value),
                     }
                 };
@@ -568,13 +588,18 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
     ui.horizontal(|ui| {
         ui.strong("Last cycles");
         for stage in Stage::ALL {
-            ui.colored_label(palette.stage(stage), format!("{} {}", letter(stage), stage.name()));
+            ui.colored_label(
+                palette.stage(stage),
+                format!("{} {}", letter(stage), stage.name()),
+            );
         }
         ui.weak("Pale cells are cycles of waiting.");
     });
     // The scroll area counts on this for the height of the rows that it leaves out.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let scroll = ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false);
+    let scroll = ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .auto_shrink(false);
     scroll.show_rows(ui, ROW, shown.len(), |ui, rows| {
         for traced in &shown[rows] {
             let size = vec2(TEXT + columns as f32 * CELL, ROW);
@@ -617,7 +642,13 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
                         ui.visuals().text_color()
                     };
                     let letter = letter(span.stage);
-                    painter.text(cell.center(), Align2::CENTER_CENTER, letter, font.clone(), ink);
+                    painter.text(
+                        cell.center(),
+                        Align2::CENTER_CENTER,
+                        letter,
+                        font.clone(),
+                        ink,
+                    );
                 }
             }
             // The present cycle.
@@ -667,8 +698,12 @@ fn letter(stage: Stage) -> &'static str {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let dropped: Option<PathBuf> =
-            ui.input(|i| i.raw.dropped_files.first().map(|file| file.path().to_path_buf()));
+        let dropped: Option<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_path_buf())
+        });
         if let Some(path) = dropped {
             self.open(&path);
         }
@@ -683,7 +718,9 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         if self.sim.is_some() {
-            let registers = Panel::right("registers").default_size(270.0).size_range(230.0..=420.0);
+            let registers = Panel::right("registers")
+                .default_size(270.0)
+                .size_range(230.0..=420.0);
             registers.show(ui, |ui| {
                 ui.add_space(4.0);
                 self.registers(ui);

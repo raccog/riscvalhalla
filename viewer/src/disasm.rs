@@ -157,7 +157,12 @@ const fn fc(name: &'static str, funct7: u32, rs2: u32, form: Form) -> Row {
 }
 
 const fn fma(name: &'static str, opcode: u32, format: u32) -> Row {
-    row(name, 0x0600_007f, format << 25 | opcode, Form::Regs("DSTRm"))
+    row(
+        name,
+        0x0600_007f,
+        format << 25 | opcode,
+        Form::Regs("DSTRm"),
+    )
 }
 
 const R: Form = Form::Regs("dst");
@@ -481,7 +486,12 @@ pub fn plain(insn: u32, pc: u64) -> String {
             format!("{},{:x}", REG_NAMES[rd], near(sext(offset, 21)))
         }
         Form::Upper => format!("{},{:#x}", REG_NAMES[rd], insn >> 12),
-        Form::Csr => format!("{},{},{}", REG_NAMES[rd], csr_name(insn >> 20), REG_NAMES[rs1]),
+        Form::Csr => format!(
+            "{},{},{}",
+            REG_NAMES[rd],
+            csr_name(insn >> 20),
+            REG_NAMES[rs1]
+        ),
         Form::CsrImm => format!("{},{},{rs1}", REG_NAMES[rd], csr_name(insn >> 20)),
         Form::Atomic(letters) => {
             name += ["", ".rl", ".aq", ".aqrl"][(insn >> 25 & 3) as usize];
@@ -490,7 +500,10 @@ pub fn plain(insn: u32, pc: u64) -> String {
         Form::Fence => {
             let set = |bits: u32| -> String {
                 let letters = "iorw".chars().enumerate();
-                letters.filter(|(i, _)| bits >> (3 - i) & 1 != 0).map(|(_, c)| c).collect()
+                letters
+                    .filter(|(i, _)| bits >> (3 - i) & 1 != 0)
+                    .map(|(_, c)| c)
+                    .collect()
             };
             format!("{},{}", set(insn >> 24 & 15), set(insn >> 20 & 15))
         }
@@ -610,7 +623,9 @@ mod tests {
             if code.trim().len() != 8 || name.starts_with('.') || *name == "unimp" {
                 continue;
             }
-            let operands = rest.first().map_or("", |r| r.split([' ', '#']).next().unwrap());
+            let operands = rest
+                .first()
+                .map_or("", |r| r.split([' ', '#']).next().unwrap());
             let operands = operands.trim_end_matches(",dyn");
             let theirs = format!("{name} {operands}");
             let ours = plain(insn, pc);
@@ -622,6 +637,10 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-        assert!(names.len() > 150, "only {} instructions compared", names.len());
+        assert!(
+            names.len() > 150,
+            "only {} instructions compared",
+            names.len()
+        );
     }
 }
