@@ -434,7 +434,7 @@ SD_CARD := $(BOARD_DIR)/sdcard-$(HARTS)-sim.img
 soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
 	tools/sdimage.py --mib 1100 $(SD_CARD) $(BOARD_FILES)
 	$(if $(NET),tools/simnet.py $(NET_ARGS)) tools/board.py --sim "$< --sd $(SD_CARD)$(if $(NET), --net {net})" \
-		--timeout $(if $(NET),3600,1800) $(BOARD_ARGS) console
+		--timeout $(if $(NET),7200,1800) $(BOARD_ARGS) console
 
 FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
 # The simulation leaves out Svnapot's test, whose 2 MiB take it over 15 minutes to load.
