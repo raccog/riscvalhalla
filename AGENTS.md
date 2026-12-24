@@ -43,6 +43,7 @@ make board-linux           # boot the ISA=rtl images on the board, and be its co
 make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
+make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
@@ -576,6 +577,38 @@ them on hart 0 through `tools/bench.py`, long enough for a valid CoreMark, and
 The code that is timed is the same for both, instruction for instruction: the other core
 had F, D and more, but these programs were built for RV64GC and use none of it. Do not
 build them with `-ffreestanding`, which costs Dhrystone GCC's string builtins.
+
+### Where the cycles go
+
+`make soc-cycles` builds `target/soc/cycles/Vsoc`, the simulated board of one core with
+`tb/cycles.sv` bound into it. That charges each cycle in which commit finishes nothing to
+one cause, and `tb/cycles.cpp` adds them up. It takes the place of `target/soc/sim/Vsoc`:
+
+```
+CYCLES_OUT=cycles.txt tools/bench.py --sim target/soc/cycles/Vsoc target/bench/rtl/coremark-10.elf
+CYCLES_TRACE=trace ...    # every instruction too, at 32 bytes each
+make target/pipeline_model && target/pipeline_model trace
+```
+
+A program that reads `cycle` or `mcycle` begins a new table, so the benchmarks' timed part
+and each `cpi COMMAND` in Linux have their own. `tools/pipeline_model.cpp` works out from a
+trace how long other pipelines would take. For this core it is within 1.1% of the
+simulation, which in turn is within 2% of the board for the Linux programs below. When you
+change the pipeline, change the model's first configuration to match and compare again.
+
+Of all cycles, in percent, with the RV64GC images of December 2026:
+
+| | cycles per instruction | finishing one | wrong predictions | load results | walks for data | instruction misses | load misses | store misses |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CoreMark | 1.27 | 79 | 4 | 12 | 0 | 0 | 0 | 0 |
+| Dhrystone | 1.34 | 75 | 12 | 3 | 0 | 0 | 0 | 0 |
+| Linux boot | 1.37 | 73 | 9 | 4 | 0 | 4 | 3 | 5 |
+| `gzip` | 1.90 | 53 | 4 | 11 | 16 | 0 | 14 | 2 |
+| `gunzip` | 1.27 | 78 | 6 | 11 | 0 | 1 | 1 | 2 |
+| `sort` | 1.32 | 76 | 9 | 8 | 3 | 1 | 2 | 1 |
+| 30 times fork and exec | 1.64 | 61 | 6 | 7 | 0 | 7 | 6 | 8 |
+
+Dhrystone also spends 11% in the divider, and CoreMark 4% waiting for products.
 
 ### Linux on the board
 

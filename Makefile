@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test soc-sim soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -265,6 +265,22 @@ $(SOC_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/boo
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
 
 soc-sim: $(SOC_SIM)
+
+# The same with cycles.sv in the core, which says where its cycles go. Use it in place of
+# $(SOC_SIM), with CYCLES_OUT naming a file for the tables. One core only.
+CYCLES_SIM := $(SOC_DIR)/cycles/Vsoc
+$(CYCLES_SIM): $(SOC_SRC) $(wildcard rtl/tb/cycles.*) rtl/tb/soc_sim.cpp rtl/tb/litedram_model.h $(SOC_DIR)/bootrom.hex
+	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc \
+		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
+		-CFLAGS "-O2 -std=c++20 -I$(CURDIR)/rtl/tb" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/cycles.sv \
+		$(CURDIR)/rtl/tb/cycles.cpp $(CURDIR)/rtl/tb/soc_sim.cpp
+
+soc-cycles: $(CYCLES_SIM)
+
+# What other pipelines would make of a trace from it (CYCLES_TRACE).
+target/pipeline_model: tools/pipeline_model.cpp rtl/tb/cycles.h
+	@mkdir -p $(@D)
+	$(CXX) -O2 -std=c++20 -Wall -pthread -o $@ $<
 
 # The program that checks the SD card has to have one.
 $(SOC_DIR)/blank-card.img:
