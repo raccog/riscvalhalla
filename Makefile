@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -192,6 +192,8 @@ rtl-lint:
 	for harts in 1 2 3; do \
 		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
 			$(CORE_SRC) rtl/tb/tb_top.sv || exit 1; \
+		verilator --lint-only -Wall --top-module tb_top -GHARTS=$$harts \
+			$(CORE_SRC) rtl/tb/tb_top.sv rtl/tb/cycles.sv rtl/tb/probe.sv || exit 1; \
 	done
 	for harts in 1 2; do \
 		verilator --lint-only -Wall --top-module soc -GHARTS=$$harts $(SOC_SRC) || exit 1; \
@@ -206,6 +208,19 @@ rtl:
 # simulator, then with Spike.
 rtl-tests: riscv-tests
 	cargo test --release --features rtl --test rtl --test coherence
+
+# The desktop viewer of the core's pipeline. VIEWER_ARGS takes its options, such as
+# --harts 2, and ELF= the program.
+viewer:
+	cd viewer && cargo run --release -- $(VIEWER_ARGS) $(abspath $(ELF))
+
+# The probe against the core, the viewer's window without a screen, and its disassembler
+# against binutils.
+viewer-tests: riscv-tests
+	cargo test --release --features probe --test probe
+	cd viewer && OBJDUMP=$(RISCV_PREFIX)objdump DISASM_ELFS="$(addprefix $(CURDIR)/,$(filter-out %.dump,\
+		$(wildcard $(foreach suite,$(DISASM_SUITES),riscv-tests/isa/$(suite)-p-*))))" cargo test --release
+DISASM_SUITES := $(addprefix rv64,ui um ua uc uf ud uzba uzbb uzbs uzicond uzfa mi si mzicbo ssvnapot)
 
 rtl-tests-spike: riscv-tests
 	RTL_REFERENCE=spike $(LOCKSTEP_CARGO) test --release --features rtl,spike --test rtl

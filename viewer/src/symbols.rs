@@ -1,0 +1,79 @@
+//! The names of a program's functions.
+
+use riscvalhalla::Elf;
+
+/// How far past a label that says nothing of its size an address may be.
+const REACH: u64 = 0x1_0000;
+
+#[derive(Debug, Clone, Default)]
+pub struct Symbols {
+    /// Address, size and name, by address.
+    all: Vec<(u64, u64, String)>,
+}
+
+impl Symbols {
+    pub fn of(elf: &Elf) -> Self {
+        const SHF_EXECINSTR: u64 = 4;
+        const NOTYPE: u8 = 0;
+        const FUNC: u8 = 2;
+        let mut all = Vec::new();
+        let Some(table) = elf.section(".symtab") else {
+            return Self::default();
+        };
+        let Some(names) = elf.sections.get(table.header.link as usize) else {
+            return Self::default();
+        };
+        for entry in table.data.as_chunks::<24>().0 {
+            let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+            let name_at = u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
+            let kind = entry[4] & 15;
+            let section = u16::from_le_bytes(entry[6..8].try_into().unwrap()) as usize;
+            let is_code = elf
+                .sections
+                .get(section)
+                .is_some_and(|s| s.header.flags & SHF_EXECINSTR != 0);
+            if !is_code || !matches!(kind, NOTYPE | FUNC) {
+                continue;
+            }
+            let name = names.data.get(name_at..).unwrap_or_default();
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let name = String::from_utf8_lossy(&name[..end]).into_owned();
+            // The assembler marks where code and data begin with `$x` and the like.
+            if !name.is_empty() && !name.starts_with(['$', '.']) {
+                all.push((word(8), word(16), name));
+            }
+        }
+        all.sort();
+        Self { all }
+    }
+
+    /// `name+0x10`, for the last symbol at or before an address.
+    pub fn at(&self, addr: u64) -> Option<String> {
+        let after = self.all.partition_point(|(start, ..)| *start <= addr);
+        let (start, size, name) = self.all[..after].last()?;
+        let offset = addr - start;
+        let reach = if *size == 0 { REACH } else { *size };
+        match offset {
+            0 => Some(name.clone()),
+            _ if offset < reach => Some(format!("{name}+{offset:#x}")),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_addresses_by_the_symbol_before() {
+        let symbols = Symbols {
+            all: vec![(0x100, 0x20, "main".into()), (0x200, 0, "loop".into())],
+        };
+        assert_eq!(symbols.at(0xff), None);
+        assert_eq!(symbols.at(0x100).unwrap(), "main");
+        assert_eq!(symbols.at(0x11c).unwrap(), "main+0x1c");
+        assert_eq!(symbols.at(0x120), None);
+        assert_eq!(symbols.at(0x204).unwrap(), "loop+0x4");
+    }
+}

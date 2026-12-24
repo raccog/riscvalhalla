@@ -58,6 +58,10 @@ fn sanitize_ident(raw: &str) -> String {
 // be missed, so while there are none, watch a path that never exists: Cargo
 // treats that as always changed.
 fn rerun_until_found(out_dir: &Path) {
+    // The viewer runs none of the tests, and the core would be built again every time.
+    if env::var_os("CARGO_FEATURE_PROBE").is_some() {
+        return;
+    }
     println!(
         "cargo::rerun-if-changed={}",
         out_dir.join("no-elfs-found").display()
@@ -431,6 +435,12 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
     sources.sort();
     sources.insert(0, package);
     sources.push(rtl.join("tb/tb_top.sv"));
+    let probe = env::var_os("CARGO_FEATURE_PROBE").is_some();
+    if probe {
+        // The probe uses what cycles.sv works out.
+        sources.push(rtl.join("tb/cycles.sv"));
+        sources.push(rtl.join("tb/probe.sv"));
+    }
 
     let root = run(Command::new(&verilator).args(["--getenv", "VERILATOR_ROOT"]));
     let include = Path::new(root.trim()).join("include");
@@ -452,6 +462,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
         run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
             .args(["-std=c++20", "-O2", "-fPIC", "-DVM_TRACE=1", "-c"])
             .arg(format!("-DHARTS={harts}"))
+            .arg(format!("-DPROBE={}", probe as u32))
             .arg(format!("-DMODEL={model}"))
             .arg(format!("-DHEADER=\"{model}.h\""))
             .arg("-isystem")
@@ -471,6 +482,19 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
         println!("cargo::rustc-link-search=native={}", obj.display());
         println!("cargo::rustc-link-lib=static=dut{harts}");
         println!("cargo::rustc-link-lib=static={model}");
+    }
+    if probe {
+        let object = out_dir.join("probe.o");
+        run(Command::new(env::var_os("CXX").unwrap_or("c++".into()))
+            .args(["-std=c++20", "-O2", "-fPIC", "-c"])
+            .arg(rtl.join("tb/probe.cpp"))
+            .arg("-o")
+            .arg(&object));
+        let library = out_dir.join("libprobe.a");
+        let _ = fs::remove_file(&library);
+        run(Command::new("ar").arg("crs").arg(&library).arg(&object));
+        println!("cargo::rustc-link-search=native={}", out_dir.display());
+        println!("cargo::rustc-link-lib=static=probe");
     }
     println!("cargo::rustc-link-lib=static=verilated");
     let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");

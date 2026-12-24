@@ -44,6 +44,8 @@ make board-linux           # boot the ISA=rtl images on the board, and be its co
 make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
+make viewer ELF=<elf>      # a window on the core's pipeline, to step through
+make viewer-tests          # what it shows, against the core
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
@@ -625,6 +627,31 @@ Of all cycles, in percent, with the RV64GC images of December 2026:
 | 30 times fork and exec | 1.59 | 63 | 4 | 7 | 0 | 7 | 6 | 8 |
 
 Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
+
+### The viewer
+
+`viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
+the instruction, why it waits or why there is none, its operands and where they are forwarded
+from, the registers and CSRs with what has changed, and a diagram of the last instructions. It
+steps by cycle or by instruction. It is a workspace of its own, so that this crate has no
+dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
+
+- `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
+  whose reasons it uses. It calls C functions (`probe.cpp`) with what is in the pipeline
+  before each clock edge, as only then the stalls can be explained. The core and the other
+  simulations have nothing of it.
+- `src/rtl/probe.rs` has that as `Probe`, and `Timeline`, which follows each instruction
+  through the stages. It is an error if a stage does not get what the one before it sent.
+- `tests/probe.rs` runs random programs and compares both with what the core retires. After
+  a change to the pipeline, change the probe and run it.
+- Registers and CSRs are as the instruction in the write stage leaves them.
+- `viewer/src/disasm.rs` names the instructions, from the expanded form. If the core gains
+  some, add them to its table; `make viewer-tests` compares it with objdump.
+- `viewer/tests/ui.rs` drives the window without a screen, and `pictures` there draws it to
+  PNG files.
+
+It loads ELF files at `0x80000000` with 128 MiB of RAM and the devices of the `linux` binary,
+and starts at the entry point, with nothing in a0 and a1. It does not boot Linux.
 
 ### Linux on the board
 

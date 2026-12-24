@@ -1,0 +1,710 @@
+//! The window.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align2, Button, CentralPanel, Color32, CornerRadius, FontId, Grid, Key, Label, Panel,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, vec2,
+};
+use riscvalhalla::regs::REG_NAMES;
+use riscvalhalla::rtl::probe::{End, Probe, Stage};
+
+use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
+use crate::sim::{Config, Ended, Goal, Sim};
+use crate::words::{self, Status};
+
+/// How long to simulate before the window is drawn again.
+const FRAME: Duration = Duration::from_millis(12);
+
+/// Cycles per second to run at, or as many as there can be.
+const SPEEDS: [(Option<u32>, &str); 4] = [
+    (Some(2), "2 cycles/s"),
+    (Some(10), "10 cycles/s"),
+    (Some(60), "60 cycles/s"),
+    (None, "Full speed"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Integer,
+    Float,
+    Csrs,
+}
+
+pub struct App {
+    config: Config,
+    pub sim: Option<Sim>,
+    error: Option<String>,
+    goal: Option<Goal>,
+    speed: Option<u32>,
+    /// Of a slow run, the time not yet simulated.
+    owed: f32,
+    hart: usize,
+    count: u64,
+    tab: Tab,
+    input: String,
+}
+
+/// The colours that carry a meaning, for a light or dark window.
+struct Palette {
+    dark: bool,
+}
+
+impl Palette {
+    fn of(ui: &Ui) -> Self {
+        Self {
+            dark: ui.visuals().dark_mode,
+        }
+    }
+
+    fn pick(&self, dark: u32, light: u32) -> Color32 {
+        let [_, r, g, b] = if self.dark { dark } else { light }.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    }
+
+    fn status(&self, status: Status) -> Color32 {
+        match status {
+            Status::Moves => self.pick(0x5fc98b, 0x1c7c45),
+            Status::Waits => self.pick(0xf0b14a, 0x9a5b00),
+            Status::Empty => self.pick(0x8a8f98, 0x6b7078),
+            Status::Dropped => self.pick(0xf0807a, 0xb3322b),
+            Status::Traps => self.pick(0xc79bf2, 0x7a3fb5),
+        }
+    }
+
+    fn stage(&self, stage: Stage) -> Color32 {
+        match stage {
+            Stage::Decode => self.pick(0x4f86c6, 0x3b74b8),
+            Stage::Execute => self.pick(0x3f9c8f, 0x23877a),
+            Stage::Memory => self.pick(0xb07a35, 0xa56a1c),
+            Stage::Commit => self.pick(0x9468b8, 0x8253a8),
+            Stage::Write => self.pick(0x57915a, 0x3f8043),
+        }
+    }
+
+    fn changed(&self) -> Color32 {
+        self.pick(0x5a4a12, 0xffe79a)
+    }
+}
+
+fn mono(text: impl Into<String>) -> RichText {
+    RichText::new(text).monospace()
+}
+
+/// A line of monospace text that ends in "…" where there is no more room.
+fn line(ui: &mut Ui, text: RichText) -> egui::Response {
+    ui.add(Label::new(text).truncate())
+}
+
+impl App {
+    pub fn new(config: Config, program: Option<&Path>) -> Self {
+        let mut app = Self {
+            config,
+            sim: None,
+            error: None,
+            goal: None,
+            speed: None,
+            owed: 0.0,
+            hart: 0,
+            count: 1,
+            tab: Tab::Integer,
+            input: String::new(),
+        };
+        if let Some(path) = program {
+            app.open(path);
+        }
+        app
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        self.goal = None;
+        match Sim::load(path, &self.config) {
+            Ok(sim) => {
+                self.sim = Some(sim);
+                self.error = None;
+            }
+            Err(message) => self.error = Some(format!("{}: {message}", path.display())),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.goal.is_some()
+    }
+
+    fn start(&mut self, goal: Goal) {
+        if let Some(sim) = &mut self.sim
+            && sim.ended.is_none()
+        {
+            sim.mark();
+            self.goal = Some(goal);
+            self.owed = 0.0;
+        }
+    }
+
+    fn restart(&mut self) {
+        if let Some(path) = self.sim.as_ref().map(|sim| sim.path.clone()) {
+            self.open(&path);
+        }
+    }
+
+    /// Simulates for a part of the time until the next frame.
+    fn advance(&mut self, ui: &Ui) {
+        let (Some(goal), Some(sim)) = (self.goal, &mut self.sim) else {
+            return;
+        };
+        self.goal = match (goal, self.speed) {
+            (Goal::Forever, Some(speed)) => {
+                self.owed += ui.input(|i| i.stable_dt).min(0.5) * speed as f32;
+                let cycles = self.owed as u64;
+                if cycles > 0 {
+                    self.owed -= cycles as f32;
+                    // As if each were a step of its own.
+                    sim.mark();
+                    sim.run(Goal::Cycles(cycles), FRAME);
+                }
+                sim.ended.is_none().then_some(goal)
+            }
+            _ => sim.run(goal, FRAME),
+        };
+        if self.goal.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn keys(&mut self, ui: &Ui) {
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = |key| ui.input(|i| i.key_pressed(key));
+        if pressed(Key::Space) {
+            self.toggle();
+        }
+        if self.goal.is_none() {
+            if pressed(Key::ArrowRight) {
+                self.start(Goal::Cycles(self.count));
+            } else if pressed(Key::ArrowDown) {
+                self.start(Goal::instructions(self.hart, self.count));
+            }
+        }
+        if pressed(Key::R) {
+            self.restart();
+        }
+    }
+
+    fn toggle(&mut self) {
+        match self.goal {
+            Some(_) => self.goal = None,
+            None => self.start(Goal::Forever),
+        }
+    }
+
+    // ------------------------------------------------------------- panels
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open…").on_hover_text("An ELF file").clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_file()
+            {
+                self.open(&path);
+            }
+            let loaded = self.sim.is_some();
+            let can_go = self.sim.as_ref().is_some_and(|sim| sim.ended.is_none());
+            let running = self.goal.is_some();
+            let restart = ui.add_enabled(loaded, Button::new("Restart"));
+            if restart.on_hover_text("From the program's first instruction (R)").clicked() {
+                self.restart();
+            }
+            ui.separator();
+
+            // Of one width, so that what is next to it stays put.
+            let run = Button::new(if running { "Pause" } else { "Run" }).min_size(vec2(56.0, 0.0));
+            if ui.add_enabled(can_go, run).on_hover_text("Space").clicked() {
+                self.toggle();
+            }
+            let step = |ui: &mut Ui, text: &str, hint: &str| {
+                let button = ui.add_enabled(can_go && !running, Button::new(text));
+                button.on_hover_text(hint).clicked()
+            };
+            if step(ui, "Step cycle", "One clock cycle (right arrow)") {
+                self.start(Goal::Cycles(self.count));
+            }
+            let hint = "Until the next instruction or trap finishes (down arrow)";
+            if step(ui, "Step instruction", hint) {
+                self.start(Goal::instructions(self.hart, self.count));
+            }
+            ui.label("by");
+            let count = egui::DragValue::new(&mut self.count).range(1..=1_000_000_000);
+            ui.add(count).on_hover_text("How many to step at once");
+            let name = |speed| SPEEDS.iter().find(|(s, _)| *s == speed).unwrap().1;
+            egui::ComboBox::from_id_salt("speed")
+                .selected_text(name(self.speed))
+                .show_ui(ui, |ui| {
+                    for (speed, name) in SPEEDS {
+                        ui.selectable_value(&mut self.speed, speed, name);
+                    }
+                })
+                .response
+                .on_hover_text("How fast Run goes");
+
+            if let Some(sim) = &self.sim
+                && sim.config.harts > 1
+            {
+                ui.separator();
+                for hart in 0..sim.config.harts {
+                    ui.selectable_value(&mut self.hart, hart, format!("Core {hart}"));
+                }
+            }
+        });
+    }
+
+    fn state_line(&self, ui: &mut Ui) {
+        let palette = Palette::of(ui);
+        if let Some(error) = &self.error {
+            ui.colored_label(palette.status(Status::Dropped), error);
+        }
+        let Some(sim) = &self.sim else { return };
+        ui.horizontal_wrapped(|ui| {
+            let name = sim.path.file_name().unwrap_or_default().to_string_lossy();
+            ui.strong(name);
+            ui.separator();
+            ui.label(format!("Cycle {}", sim.cycles()));
+            ui.separator();
+            let finished = sim.finished(self.hart);
+            ui.label(format!("{finished} instructions finished"));
+            if finished > 0 {
+                ui.separator();
+                let each = (sim.cycles() - sim.began) as f64 / finished as f64;
+                ui.label(format!("{each:.2} cycles each"));
+            }
+            ui.separator();
+            ui.label(format!("{} mode", words::mode(sim.probe(self.hart).privilege)));
+            if let Some(ended) = &sim.ended {
+                ui.separator();
+                let (status, text) = match ended {
+                    Ended::Passed => (Status::Moves, "The program passed.".to_string()),
+                    Ended::Failed(code) => (
+                        Status::Dropped,
+                        format!("The program failed with code {code}."),
+                    ),
+                    Ended::PoweredOff => (Status::Moves, "The machine is off.".into()),
+                    Ended::Reset => (Status::Waits, "The program asked for a reset.".into()),
+                    Ended::Error(message) => (Status::Dropped, message.clone()),
+                };
+                ui.colored_label(palette.status(status), text);
+            }
+        });
+    }
+
+    fn stages(&self, ui: &mut Ui, sim: &Sim) {
+        const GAP: f32 = 6.0;
+        let probe = sim.probe(self.hart);
+        let count = 1 + Stage::ALL.len();
+        // Two rows where the cards would be too narrow for an instruction.
+        let columns = if ui.available_width() < 960.0 { 3 } else { count };
+        let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
+        ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+        let mut cards: Vec<Option<Stage>> = vec![None];
+        cards.extend(Stage::ALL.map(Some));
+        for row in cards.chunks(columns) {
+            ui.horizontal(|ui| {
+                for card in row {
+                    ui.allocate_ui(vec2(width, CARD_HEIGHT), |ui| match card {
+                        None => fetch_card(ui, probe),
+                        Some(stage) => stage_card(ui, sim, self.hart, *stage),
+                    });
+                }
+            });
+        }
+    }
+
+    fn registers(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Integer, "Registers");
+            ui.selectable_value(&mut self.tab, Tab::Float, "Floating point");
+            ui.selectable_value(&mut self.tab, Tab::Csrs, "CSRs");
+        });
+        ui.separator();
+        let Some(sim) = &self.sim else { return };
+        let (now, before) = (sim.registers(self.hart), sim.before(self.hart));
+        // Name, number, value now and before.
+        let rows: Vec<(String, String, u64, u64)> = match self.tab {
+            Tab::Integer => (0..32)
+                .map(|i| (REG_NAMES[i].into(), format!("x{i}"), now.x[i], before.x[i]))
+                .collect(),
+            Tab::Float => (0..32)
+                .map(|i| (FLOAT_NAMES[i].into(), format!("f{i}"), now.f[i], before.f[i]))
+                .collect(),
+            Tab::Csrs => (now.csrs.iter())
+                .map(|(&addr, &value)| {
+                    let old = before.csrs.get(&addr).copied().unwrap_or(value);
+                    (csr_name(addr as u32), format!("{addr:#05x}"), value, old)
+                })
+                .collect(),
+        };
+        let palette = Palette::of(ui);
+        let is_float = self.tab == Tab::Float;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let grid = Grid::new(("registers", self.tab as u8)).num_columns(3);
+            grid.spacing(vec2(12.0, 2.0)).show(ui, |ui| {
+                for (name, number, value, old) in rows {
+                    let mut text = mono(format!("{value:016x}"));
+                    if value != old {
+                        text = text.background_color(palette.changed()).strong();
+                    }
+                    ui.label(mono(name).strong());
+                    ui.label(mono(number).weak());
+                    ui.label(text).on_hover_ui(|ui| {
+                        if is_float {
+                            let single = f32::from_bits(value as u32);
+                            ui.label(mono(format!("double {}", f64::from_bits(value))));
+                            if value >> 32 == 0xffff_ffff {
+                                ui.label(mono(format!("single {single}")));
+                            }
+                        } else {
+                            ui.label(mono(format!("{}", value as i64)));
+                        }
+                        if value != old {
+                            ui.label(mono(format!("was {old:016x}")));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn console(&mut self, ui: &mut Ui) {
+        let Some(sim) = &mut self.sim else { return };
+        ui.horizontal(|ui| {
+            ui.strong("Console");
+            let edit = TextEdit::singleline(&mut self.input)
+                .hint_text("Type a line for the program")
+                .desired_width(260.0);
+            let response = ui.add(edit);
+            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                sim.send(&format!("{}\n", self.input));
+                self.input.clear();
+                response.request_focus();
+            }
+        });
+        let scroll = ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false);
+        scroll.show(ui, |ui| {
+            if sim.console.is_empty() {
+                ui.weak("The program has written nothing yet.");
+            } else {
+                // All of a long boot would take too long to lay out in every frame.
+                const SHOWN: usize = 20_000;
+                let mut from = sim.console.len().saturating_sub(SHOWN);
+                while !sim.console.is_char_boundary(from) {
+                    from += 1;
+                }
+                ui.label(mono(&sim.console[from..]));
+            }
+        });
+    }
+}
+
+const CARD_HEIGHT: f32 = 172.0;
+
+fn card(ui: &mut Ui, title: &str, status: Status, contents: impl FnOnce(&mut Ui)) {
+    let colour = Palette::of(ui).status(status);
+    let size = ui.available_size();
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(8);
+    frame.show(ui, |ui| {
+        ui.set_width(size.x - 18.0);
+        ui.set_height(CARD_HEIGHT - 18.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+            ui.horizontal(|ui| {
+                ui.strong(title);
+                ui.colored_label(colour, status.name());
+            });
+            contents(ui);
+        });
+    });
+}
+
+fn fetch_card(ui: &mut Ui, probe: &Probe) {
+    let status = match probe {
+        _ if probe.restarts => Status::Dropped,
+        _ if probe.asks => Status::Moves,
+        _ if probe.stopped => Status::Empty,
+        _ => Status::Waits,
+    };
+    card(ui, "Fetch", status, |ui| {
+        line(ui, mono(format!("{:x}", probe.fetch_pc))).on_hover_text("The next address to fetch");
+        ui.label(words::fetch(probe));
+        ui.weak(format!(
+            "Queue {} of 4 full. Requests under way: {}.",
+            probe.queued, probe.in_flight
+        ));
+    });
+}
+
+fn stage_card(ui: &mut Ui, sim: &Sim, hart: usize, stage: Stage) {
+    let probe = sim.probe(hart);
+    let now = probe.stage(stage);
+    let status = Status::of(stage, now);
+    card(ui, stage.name(), status, |ui| {
+        if let Some(traced) = sim.timeline(hart).at(stage) {
+            let text = instruction(traced.insn, traced.fetched, traced.pc);
+            line(ui, mono(text).strong());
+            let place = match sim.symbols.at(now.pc) {
+                Some(name) => format!("{:x} {name}", now.pc),
+                None => format!("{:x}", now.pc),
+            };
+            line(ui, mono(&place).weak()).on_hover_text(mono(&place));
+        }
+        ui.label(words::stage(stage, probe));
+        for (name, value) in values(stage, probe) {
+            line(ui, mono(format!("{name} {value}")));
+        }
+    });
+}
+
+fn instruction(insn: u32, fetched: u32, pc: u64) -> String {
+    if fetched == 0 {
+        "not fetched".into()
+    } else {
+        disassemble(insn, pc)
+    }
+}
+
+/// The values that an instruction has with it in a stage.
+fn values(stage: Stage, probe: &Probe) -> Vec<(String, String)> {
+    const LOAD: u32 = 0x03;
+    const LOAD_FP: u32 = 0x07;
+    const STORE: u32 = 0x23;
+    const STORE_FP: u32 = 0x27;
+    const AMO: u32 = 0x2f;
+    const BRANCH: u32 = 0x63;
+    let now = probe.stage(stage);
+    if !now.valid || now.trap {
+        return Vec::new();
+    }
+    let opcode = now.insn & 0x7f;
+    let writes = matches!(opcode, STORE | STORE_FP | AMO);
+    let accesses = writes || matches!(opcode, LOAD | LOAD_FP);
+    let has_result = !matches!(opcode, STORE | STORE_FP | BRANCH) && now.insn >> 7 & 31 != 0;
+    let hex = |value: u64| format!("{value:x}");
+    let mut out = Vec::new();
+    let mut add = |name: &str, value: String| out.push((name.to_string(), value));
+    match stage {
+        Stage::Decode => {
+            for (i, operand) in probe.operands.iter().enumerate().filter(|(_, o)| o.used) {
+                let name = words::operand_name(i, operand);
+                let value = if operand.waits {
+                    "not ready".into()
+                } else {
+                    match operand.source() {
+                        Some(from) => format!(
+                            "{:x} from {}",
+                            operand.value,
+                            from.name().to_lowercase()
+                        ),
+                        None => hex(operand.value),
+                    }
+                };
+                add(name, value);
+            }
+        }
+        Stage::Execute => {
+            add("a", hex(now.a));
+            add("b", hex(now.b));
+            if now.moves || now.ahead {
+                match accesses {
+                    true => add("address", hex(now.result)),
+                    false if has_result => add("result", hex(now.result)),
+                    false => {}
+                }
+            }
+        }
+        Stage::Memory => {
+            if accesses {
+                add("virtual", hex(now.result));
+                if now.moves {
+                    add("physical", hex(now.a));
+                }
+            }
+            if writes {
+                add("data", hex(now.b));
+            }
+        }
+        Stage::Commit => {
+            if accesses {
+                add("address", hex(now.a));
+            }
+            if writes {
+                add("data", hex(now.b));
+            }
+            if now.moves && has_result {
+                add("result", hex(now.result));
+            }
+        }
+        Stage::Write => {}
+    }
+    out
+}
+
+/// Which instruction was where in each of the last cycles: a row for each instruction and
+/// a column for each cycle.
+fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
+    const ROW: f32 = 20.0;
+    const CELL: f32 = 20.0;
+    const TEXT: f32 = 340.0;
+    let palette = Palette::of(ui);
+    let last = sim.cycles();
+    let columns = ((ui.available_width() - TEXT - 16.0) / CELL).max(4.0) as u64;
+    let first = (last + 1).saturating_sub(columns).max(1);
+    let shown: Vec<_> = (sim.timeline(hart).traced().iter())
+        .filter(|t| t.spans.last().is_some_and(|span| span.last >= first))
+        .collect();
+
+    ui.horizontal(|ui| {
+        ui.strong("Last cycles");
+        for stage in Stage::ALL {
+            ui.colored_label(palette.stage(stage), format!("{} {}", letter(stage), stage.name()));
+        }
+        ui.weak("Pale cells are cycles of waiting.");
+    });
+    // The scroll area counts on this for the height of the rows that it leaves out.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let scroll = ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false);
+    scroll.show_rows(ui, ROW, shown.len(), |ui, rows| {
+        for traced in &shown[rows] {
+            let size = vec2(TEXT + columns as f32 * CELL, ROW);
+            let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter_at(rect);
+            let dropped = traced.end == Some(End::Dropped);
+            let colour = match traced.end {
+                Some(End::Dropped) => ui.visuals().weak_text_color(),
+                Some(End::Trapped) => palette.status(Status::Traps),
+                _ => ui.visuals().text_color(),
+            };
+            let font = FontId::monospace(12.0);
+            let text = format!(
+                "{:>10x} {}",
+                traced.pc,
+                instruction(traced.insn, traced.fetched, traced.pc)
+            );
+            let clip = Rect::from_min_size(rect.min, vec2(TEXT - 8.0, ROW));
+            let at = Pos2::new(rect.left(), rect.center().y);
+            ui.painter_at(clip)
+                .text(at, Align2::LEFT_CENTER, text, font.clone(), colour);
+
+            for span in &traced.spans {
+                for cycle in span.first.max(first)..=span.last {
+                    let x = rect.left() + TEXT + (cycle - first) as f32 * CELL;
+                    let min = Pos2::new(x, rect.top());
+                    let cell = Rect::from_min_size(min, vec2(CELL, ROW)).shrink(1.0);
+                    let still_here = cycle == last && !sim.probe(hart).stage(span.stage).moves;
+                    let waits = cycle < span.last || still_here;
+                    let strength = match (dropped, waits) {
+                        (true, _) => 0.15,
+                        (_, true) => 0.35,
+                        _ => 1.0,
+                    };
+                    let fill = palette.stage(span.stage).gamma_multiply(strength);
+                    painter.rect_filled(cell, 2.0, fill);
+                    let ink = if strength == 1.0 {
+                        Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    let letter = letter(span.stage);
+                    painter.text(cell.center(), Align2::CENTER_CENTER, letter, font.clone(), ink);
+                }
+            }
+            // The present cycle.
+            let x = rect.left() + TEXT + (last - first) as f32 * CELL;
+            let now = Rect::from_min_size(Pos2::new(x, rect.top()), vec2(CELL, ROW));
+            let edge = Stroke::new(1.0, ui.visuals().weak_text_color());
+            painter.vline(now.right() - 0.5, now.y_range(), edge);
+
+            response.on_hover_ui(|ui| {
+                ui.label(mono(instruction(traced.insn, traced.fetched, traced.pc)).strong());
+                if let Some(name) = sim.symbols.at(traced.pc) {
+                    ui.label(mono(name));
+                }
+                for span in &traced.spans {
+                    let waited = span.last - span.first;
+                    let mut text = format!("{}: cycle {}", span.stage.name(), span.first);
+                    if waited > 0 {
+                        text += &format!(" to {}", span.last);
+                    }
+                    if let Some(reason) = span.waited {
+                        text += &format!(", waited for {}", words::reason(reason));
+                    } else if waited > 0 {
+                        text += ", waited for the stage ahead";
+                    }
+                    ui.label(text);
+                }
+                match traced.end {
+                    Some(End::Dropped) => ui.label("Dropped: the program did not go this way."),
+                    Some(End::Trapped) => ui.label("Trapped."),
+                    Some(End::Retired) => ui.label("Finished."),
+                    None => ui.label("Still in the pipeline."),
+                };
+            });
+        }
+    });
+}
+
+fn letter(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Decode => "D",
+        Stage::Execute => "X",
+        Stage::Memory => "M",
+        Stage::Commit => "C",
+        Stage::Write => "W",
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let dropped: Option<PathBuf> =
+            ui.input(|i| i.raw.dropped_files.first().map(|file| file.path().to_path_buf()));
+        if let Some(path) = dropped {
+            self.open(&path);
+        }
+        self.keys(ui);
+
+        Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.toolbar(ui);
+            // The step that a button has asked for is made before anything is shown.
+            self.advance(ui);
+            self.state_line(ui);
+            ui.add_space(4.0);
+        });
+        if self.sim.is_some() {
+            let registers = Panel::right("registers").default_size(270.0).size_range(230.0..=420.0);
+            registers.show(ui, |ui| {
+                ui.add_space(4.0);
+                self.registers(ui);
+            });
+            let console = Panel::bottom("console").resizable(true).default_size(120.0);
+            console.show(ui, |ui| {
+                ui.add_space(4.0);
+                self.console(ui);
+            });
+        }
+        CentralPanel::default().show(ui, |ui| match &self.sim {
+            Some(sim) => {
+                self.stages(ui, sim);
+                ui.add_space(6.0);
+                diagram(ui, sim, self.hart);
+            }
+            None => {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Open an RV64 ELF file, or drop one here.");
+                });
+            }
+        });
+    }
+}

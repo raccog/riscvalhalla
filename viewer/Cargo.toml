@@ -1,0 +1,21 @@
+# The desktop viewer of the RTL core's pipeline. It is a workspace of its own, so that the
+# simulator needs none of its dependencies.
+[package]
+name = "viewer"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+eframe = "0.38"
+rfd = "0.18"
+riscvalhalla = { path = "..", features = ["probe"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The simulation is linked in, and is of no use when slow.
+[profile.dev]
+opt-level = 2

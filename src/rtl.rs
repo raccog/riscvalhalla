@@ -9,6 +9,8 @@
 mod machine;
 mod memory;
 mod model;
+#[cfg(feature = "probe")]
+pub mod probe;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -470,38 +472,55 @@ impl RtlCore {
     pub fn step(&mut self) -> Result<Option<Commit>, String> {
         let start = self.cycles();
         while self.done.is_empty() {
-            self.machine.cycle()?;
-            self.share_stores();
-            let now = self.cycles();
-            let mut all_asleep = true;
-            for hart in 0..self.cores.len() {
-                let out = self.machine.harts_out(hart);
-                let core = &mut self.cores[hart];
-                all_asleep &= out.sleeping;
-                if out.sleeping || out.retire_valid {
-                    core.active = now;
-                }
-                if now - core.active > HANG_CYCLES {
-                    return Err(format!(
-                        "core {hart} has retired nothing for {HANG_CYCLES} cycles, after {} steps",
-                        core.retired
-                    ));
-                }
-                if out.retire_valid {
-                    let commit = self.commit(hart);
-                    self.retired += 1;
-                    self.cores[hart]
-                        .check_timer(&commit)
-                        .and_then(|()| self.check(&commit))
-                        .map_err(|e| format!("hart {hart}, cycle {now}: {e}"))?;
-                    self.done.push_back(commit);
-                }
-            }
-            if self.done.is_empty() && all_asleep && now - start > HANG_CYCLES {
+            let all_asleep = self.cycle()?;
+            if self.done.is_empty() && all_asleep && self.cycles() - start > HANG_CYCLES {
                 return Ok(None);
             }
         }
         Ok(self.done.pop_front())
+    }
+
+    /// Runs the machine for one clock cycle, and checks what the cores retire at the end of
+    /// it, which `take_retired` then returns. Says whether they are all asleep in WFI.
+    pub fn cycle(&mut self) -> Result<bool, String> {
+        self.machine.cycle()?;
+        self.share_stores();
+        let now = self.cycles();
+        let mut all_asleep = true;
+        for hart in 0..self.cores.len() {
+            let out = self.machine.harts_out(hart);
+            let core = &mut self.cores[hart];
+            all_asleep &= out.sleeping;
+            if out.sleeping || out.retire_valid {
+                core.active = now;
+            }
+            if now - core.active > HANG_CYCLES {
+                return Err(format!(
+                    "core {hart} has retired nothing for {HANG_CYCLES} cycles, after {} steps",
+                    core.retired
+                ));
+            }
+            if out.retire_valid {
+                let commit = self.commit(hart);
+                self.retired += 1;
+                self.cores[hart]
+                    .check_timer(&commit)
+                    .and_then(|()| self.check(&commit))
+                    .map_err(|e| format!("hart {hart}, cycle {now}: {e}"))?;
+                self.done.push_back(commit);
+            }
+        }
+        Ok(all_asleep)
+    }
+
+    /// The next instruction or trap that `cycle` has seen retire.
+    pub fn take_retired(&mut self) -> Option<Commit> {
+        self.done.pop_front()
+    }
+
+    /// The CSRs of a core, as the last instruction that it retired left them.
+    pub fn csrs(&self, hart: usize) -> &BTreeMap<u16, u64> {
+        &self.cores[hart].csrs
     }
 
     fn commit(&mut self, hart: usize) -> Commit {

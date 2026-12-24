@@ -28,6 +28,8 @@ required-features = ["rtl"]
 # The SystemVerilog core in rtl/, run in lockstep with the simulator. Needs
 # Verilator 5 and a C++ compiler.
 rtl = []
+# Makes the core show its pipeline in each cycle, for the viewer in viewer/.
+probe = ["rtl"]
 # Lockstep comparison against Spike. Needs Spike installed under SPIKE
 # (default ~/riscv/spike) and a C++ compiler.
 spike = []
@@ -43,6 +45,10 @@ required-features = ["rtl"]
 [[test]]
 name = "coherence"
 required-features = ["rtl"]
+
+[[test]]
+name = "probe"
+required-features = ["probe"]
 
 [[bench]]
 name = "simulator"

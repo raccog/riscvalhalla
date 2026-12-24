@@ -9,6 +9,9 @@
 #if VM_TRACE
 #include "verilated_vcd_c.h"
 #endif
+#if PROBE
+#include "probe.h"
+#endif
 
 // Verilator's runtime asks for this when it is not driven by SystemC. Weak, since
 // every copy of this file has it.
@@ -61,8 +64,14 @@ struct Dut {
 #if VM_TRACE
   std::unique_ptr<VerilatedVcdC> vcd;
 #endif
+#if PROBE
+  Probe probes[HARTS] = {};
+#endif
 
   void eval(bool clk) {
+#if PROBE
+    probe_target = probes;
+#endif
     top->clk = clk;
     top->eval();
 #if VM_TRACE
@@ -243,4 +252,11 @@ uint32_t NAME(l2)(void *handle, uint64_t addr, uint64_t *data) {
   *data = t.l2_data;
   return t.l2_present ? 1 + t.l2_dirty : 0;
 }
+
+#if PROBE
+// The pipeline of a hart as it was in the last cycle.
+const Probe *NAME(probe)(void *handle, uint32_t hart) {
+  return &static_cast<Dut *>(handle)->probes[hart];
+}
+#endif
 }
