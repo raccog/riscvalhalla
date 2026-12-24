@@ -60,7 +60,7 @@ has to be installed under `~/riscv/spike` (override with `SPIKE`):
 ## The SystemVerilog core
 
 `rtl/` is a core with M, S and U modes and Sv39: RV64GC and the smaller extensions of
-RVA23, but not yet V and H. It runs in
+RVA23, without V and H, which are not planned. That covers what RVA22 requires. It runs in
 [Verilator](https://www.veripool.org/verilator/), with the simulator repeating
 every instruction and stopping at the first difference:
 

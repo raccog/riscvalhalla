@@ -652,7 +652,8 @@ in images that hold some test programs too. The old images take as long as befor
 
 ### What the core has: the `rtl` profile
 
-`IsaSubset::RTL` is RVA23 without V, H and Ssstateen. The simulator takes it as
+`IsaSubset::RTL` is RVA23 without V, H and Ssstateen, none of which are planned for the
+core. It has everything that RVA22U64 and RVA22S64 require. The simulator takes it as
 `--isa rtl` (`simulate` and `linux`), and the Makefile as `ISA=rtl`.
 The default everywhere is the full hart, `rva23`. The profile has its own:
 
