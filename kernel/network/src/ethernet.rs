@@ -3,7 +3,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::stand_in::Link;
+use ip::{FRAME, Link};
 
 /// What is on.
 const MODER: usize = 0x00;
@@ -38,13 +38,6 @@ const BUFFER: usize = 1536;
 const SENDERS: usize = 4;
 const RECEIVERS: usize = 17;
 const CRC: usize = 4;
-
-/// The longest frame, without its CRC.
-pub const FRAME: usize = 1514;
-
-/// Aligned, as that is faster to copy.
-#[repr(align(8))]
-pub struct Buffer(pub [u8; FRAME]);
 
 /// The one that the boot ROM and Linux use, so that the board stays the same to others.
 pub const MAC: [u8; 6] = [0x02, 0x72, 0x76, 0x68, 0x61, 0x37];

@@ -2,10 +2,10 @@
 //! The frames are of all kinds of lengths, as in `tests/soc/ethernet.c`.
 
 use abi::{TIME_HZ, TIMER, slot};
+use ip::{Buffer, FRAME, Link};
 use program::{Received, acknowledge, receive, set_timer, time};
 
-use crate::ethernet::{Buffer, Ethernet, FRAME, MAC};
-use crate::stand_in::Link;
+use crate::ethernet::{Ethernet, MAC};
 
 const FRAMES: usize = 400;
 /// No more are on their way than there are buffers for.

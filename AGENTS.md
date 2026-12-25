@@ -52,6 +52,7 @@ make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
 make viewer-kernel         # the microkernel in it, built first
 make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
+make ip-tests              # test the IP stack in kernel/ip on this machine
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
@@ -1086,11 +1087,15 @@ make viewer-kernel                               # build it and step through it
   source before it disables it: the PLIC ignores what completes a source that is not enabled, and
   that would then never interrupt again.
 - `network/` has the Ethernet driver in `ethernet.rs`, and in `stand_in.rs` what takes the place of
-  the IP stack: the trait `Link`, by which a stack gets and sends frames, and a `Stack` that sends
-  back frames of the EtherType 0x88b5, with the addresses swapped. The simulator and the viewer have
+  the IP stack: a `Stack` that sends back frames of the EtherType 0x88b5, with the addresses
+  swapped. `tools/board-frames` and `make kernel-net-tests` need that. The simulator and the viewer have
   no Ethernet, so there the kernel says at the start that program 3 was stopped, by a store access
   fault at the controller's first register, and the rest goes on. The first program then says that there
   is no network.
+- `ip/` is the IP stack, which Ryan writes: do not add protocols to it unasked. It has the trait
+  `Link`, by which a stack gets and sends frames, and a `Stack` whose functions do nothing yet.
+  `make ip-tests` runs its tests on the host, with the network in `fake.rs`. `make kernel STACK=ip`
+  has the network server use it in place of the stand-in.
 - The network server must not print while the controller is on. It would wait for the console server,
   which other programs can keep from running for longer than the 17 buffers last, some 2 ms. It
   counts instead, and answers the request `network::COUNTERS`. The controller does not say how many

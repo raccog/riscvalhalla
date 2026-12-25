@@ -12,6 +12,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# The IP stack in place of the stand-in: `make kernel STACK=ip`.
+ip-stack = []
+
 [dependencies]
 abi = { path = "../abi" }
+ip = { path = "../ip" }
 program = { path = "../program" }

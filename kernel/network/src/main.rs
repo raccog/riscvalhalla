@@ -9,15 +9,19 @@
 
 mod ethernet;
 mod loopback;
+#[cfg(not(feature = "ip-stack"))]
 mod stand_in;
 
 use core::fmt::Write;
 
 use abi::{DEVICES, TIME_HZ, TIMER, network, right, slot};
 use ethernet::{Ethernet, MAC};
+#[cfg(feature = "ip-stack")]
+use ip::Stack;
 use program::{
     Message, Received, Server, acknowledge, bind_irq, bind_thread, exit, map, receive, reply, time,
 };
+#[cfg(not(feature = "ip-stack"))]
 use stand_in::Stack;
 
 /// Where the capability to answer comes.

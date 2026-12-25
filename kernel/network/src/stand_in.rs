@@ -1,15 +1,7 @@
-//! What is in the place of the IP stack until there is one, behind the same functions. It sends
-//! back the frames of an experiment.
+//! What is in the place of the IP stack in `ip/` until that is ready, behind the same functions. It
+//! sends back the frames of an experiment.
 
-use crate::ethernet::{Buffer, FRAME};
-
-/// What the driver gives the stack. Frames come and go without their CRC.
-pub trait Link {
-    /// Copies out the oldest frame that has come. Returns its length.
-    fn receive(&mut self, frame: &mut [u8; FRAME]) -> Option<usize>;
-    /// Returns false if there is no room now.
-    fn send(&mut self, frame: &[u8]) -> bool;
-}
+use ip::{Buffer, FRAME, Link};
 
 /// Reserved for experiments.
 const ETHER_TYPE: [u8; 2] = [0x88, 0xb5];

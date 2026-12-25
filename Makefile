@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests kernel-net-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests kernel-net-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -226,13 +226,17 @@ viewer-linux:
 # The shell asks for the password in PASSWORD_FILE, which has to be outside of the repository, and
 # only its hash gets into the image. The tests have a password of their own, and a kernel without.
 PASSWORD_FILE ?=
+# STACK=ip has the network server use the IP stack in kernel/ip, not the stand-in that sends back
+# test frames.
+STACK ?=
 TEST_PASSWORD := $(CURDIR)/tests/support/shell-password.txt
 password = $(if $(filter $(CURDIR)/%,$(abspath $(PASSWORD_FILE))),$(error PASSWORD_FILE has to be \
 	outside of the repository, so that it is never committed),$(abspath $(PASSWORD_FILE)))
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
 	cd kernel && PASSWORD_FILE='$(password)' \
-		cargo build --release -p init -p console -p network -p shell && cargo build --release
+		cargo build --release -p init -p console -p network -p shell \
+		$(if $(STACK),--features network/$(STACK)-stack) && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
@@ -281,9 +285,14 @@ viewer-kernel: kernel
 # The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
+kernel-tests kernel-net-tests: override STACK :=
 kernel-tests: kernel kernel-testers target/kernel-login.elf
-	cd kernel && cargo test -p capability -p heap -p password --target $$(rustc --print host-tuple)
+	cd kernel && cargo test -p capability -p heap -p ip -p password --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
+
+# The IP stack on this machine, with a network that is not real.
+ip-tests:
+	cd kernel && cargo test -p ip --target $$(rustc --print host-tuple)
 
 # The network server, in the simulation of the whole design, which boots each kernel from a network
 # that then tests it.

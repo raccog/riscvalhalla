@@ -34,6 +34,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ip"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [
@@ -46,6 +50,7 @@ name = "network"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "ip",
  "program",
 ]
 
