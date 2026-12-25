@@ -179,9 +179,9 @@ def wait_for(board, text, seconds):
     return seen[:seen.index(text) + len(text)]
 
 
-def run(sim, action, server, rng=None, faults=0.0, sim_args=()):
+def run(sim, action, server, rng=None, faults=0.0, sim_args=(), network=Network):
     with tempfile.TemporaryDirectory(prefix="netboot") as directory:
-        network = Network(directory + "/net", server, rng, faults)
+        network = network(directory + "/net", server, rng, faults)
         network.start()
         line = SimLine([sim, "--net", directory + "/net", *sim_args])
         try:

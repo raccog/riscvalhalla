@@ -207,6 +207,31 @@ pub fn start_console_server() -> Result<(), Error> {
     start(slot::SECOND_THREAD).map(|_| ())
 }
 
+/// The same for the third program and the network server, which can also print.
+pub fn start_network_server() -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    label(LABELLED, slot::ENDPOINT, right::SEND, slot::THIRD_THREAD)?;
+    for (to, from, rights) in [
+        (slot::ENDPOINT, LABELLED, right::SEND),
+        (
+            slot::NETWORK_ENDPOINT,
+            slot::NETWORK_ENDPOINT,
+            right::RECEIVE,
+        ),
+        (slot::ETHERNET, slot::ETHERNET, right::READ | right::WRITE),
+        (slot::ETHERNET_IRQ, slot::ETHERNET_IRQ, right::CONTROL),
+        (
+            slot::NETWORK_NOTIFICATION,
+            slot::NETWORK_NOTIFICATION,
+            right::SIGNAL | right::WAIT,
+        ),
+    ] {
+        copy_into(slot::THIRD_CAP_TABLE, to, from, rights)?;
+    }
+    delete(LABELLED)?;
+    start(slot::THIRD_THREAD).map(|_| ())
+}
+
 /// What has been typed, by the console server. Waits until there is something.
 pub fn read() -> Result<([u8; console::MOST], usize), Error> {
     let [count, words @ ..] = call(slot::ENDPOINT, [console::READ, 0, 0, 0, 0])?;

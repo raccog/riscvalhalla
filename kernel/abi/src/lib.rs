@@ -131,6 +131,12 @@ pub mod slot {
     pub const THIRD_CAP_TABLE: usize = 32;
     pub const THIRD_ADDRESS_SPACE: usize = 33;
     pub const THIRD_THREAD: usize = 34;
+    /// What the network server gets: where it receives requests, the Ethernet controller, its
+    /// interrupt, and a notification for that.
+    pub const NETWORK_ENDPOINT: usize = 35;
+    pub const ETHERNET: usize = 36;
+    pub const ETHERNET_IRQ: usize = 37;
+    pub const NETWORK_NOTIFICATION: usize = 38;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
@@ -143,6 +149,16 @@ pub mod console {
     pub const LABEL: usize = 2;
     /// Answers with how many bytes are in a2 to a5, 1 to 32, once something has been typed.
     pub const READ: usize = 3;
+}
+
+/// What the network server is asked, in a1. It answers anything else with 0. It is to have the
+/// console server's requests too, for connections, so these are apart from them.
+pub mod network {
+    /// Answers with how many frames it has received and sent, how many came damaged, and how often
+    /// some were lost as there was no buffer.
+    pub const COUNTERS: usize = 64;
+    /// Has it fault, in the kernels that test.
+    pub const FAULT: usize = 65;
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.

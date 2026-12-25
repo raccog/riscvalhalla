@@ -1,11 +1,13 @@
 //! Checks what the first program and the console server do not try themselves. It is the first
-//! program and the third, and the console server is the second. What it checks is chosen by
+//! program and the third, and the console server is the second. For some the third is the network
+//! server instead. What it checks is chosen by
 //! `SCENARIO` when it is built.
 
 #![no_std]
 #![no_main]
 
 mod messages;
+mod network;
 mod reading;
 mod signals;
 mod tags;
@@ -17,7 +19,8 @@ use program::{copy_into, inspect, start_console_server, time, yield_turn};
 extern "C" fn _start() -> ! {
     // Only the first program has the others' threads.
     let is_first = inspect(slot::THIRD_THREAD).is_ok();
-    if is_first {
+    let with_network = matches!(env!("SCENARIO"), "network" | "loopback");
+    if is_first && !with_network {
         let print = right::SEND;
         let given = copy_into(slot::THIRD_CAP_TABLE, slot::ENDPOINT, slot::ENDPOINT, print);
         assert_eq!(given, Ok(0));
@@ -30,6 +33,7 @@ extern "C" fn _start() -> ! {
             match scenario {
                 "read" => reading::first(),
                 "tags" => tags::first(),
+                "network" | "loopback" => network::first(),
                 _ => messages::first(),
             }
         }

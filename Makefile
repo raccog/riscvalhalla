@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests kernel-net-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -220,15 +220,16 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, into target/kernel.elf, with its programs, init.elf and console.elf. It needs
-# `rustup target add riscv64imac-unknown-none-elf` once.
+# The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf and
+# network.elf. It needs `rustup target add riscv64imac-unknown-none-elf` once.
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
-	cd kernel && cargo build --release -p init -p console && cargo build --release
+	cd kernel && cargo build --release -p init -p console -p network && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
 
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
@@ -237,12 +238,18 @@ KERNEL_SCENARIOS := exit fault loop signals read tags
 KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
-.PHONY: $(KERNEL_TESTERS)
-$(KERNEL_TESTERS): target/kernel-%.elf:
+# These have the network server in place of the second tester, and turns as on the board, where they
+# are to run.
+KERNEL_NET_TESTERS := target/kernel-network.elf target/kernel-loopback.elf
+$(KERNEL_NET_TESTERS): KERNEL_TESTERS_HZ := 12000000
+$(KERNEL_NET_TESTERS): KERNEL_THIRD := network
+KERNEL_THIRD := tester
+.PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS)
+$(KERNEL_TESTERS) $(KERNEL_NET_TESTERS): target/kernel-%.elf:
 	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
-		cargo build --release --target-dir target/$* -p tester -p console
+		cargo build --release --target-dir target/$* -p tester -p console -p network
 	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$$programs/tester:$$programs/console:$$programs/tester \
+		KERNEL_PROGRAMS=$$programs/tester:$$programs/console:$$programs/$(KERNEL_THIRD) \
 		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
@@ -256,6 +263,11 @@ viewer-kernel: kernel
 kernel-tests: kernel kernel-testers
 	cd kernel && cargo test -p capability --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
+
+# The network server, in the simulation of the whole design, which boots each kernel from a network
+# that then tests it.
+kernel-net-tests: $(SOC_SMP_SIM) kernel $(KERNEL_NET_TESTERS)
+	tests/soc/kernel_net_test.py $(NET_TEST_ARGS) $(SOC_SMP_SIM) target
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
 # against binutils. The debug target has line numbers for the source view.

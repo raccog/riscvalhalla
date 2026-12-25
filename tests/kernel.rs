@@ -15,9 +15,13 @@ use riscvalhalla::{Access, Bus, Elf, Hart};
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
 const PROGRAM: &str = "\
+program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
 hello from user mode, by way of the console server
 type, and it comes back
 ";
+/// The last line of that. The network server ends at the first use of the Ethernet controller, as
+/// the simulator has none, and `without_pc` leaves out where that is.
+const READY: &str = "type, and it comes back\n";
 /// Only if nothing can interrupt any more either.
 const AFTER: &str = "no program can go on\n";
 /// Where programs can have device pages.
@@ -82,6 +86,18 @@ fn address(elf: &Elf, symbol: &str) -> u64 {
 
 fn output(bus: &Bus) -> String {
     bus.uart().unwrap().tx_string().replace("\r\n", "\n")
+}
+
+/// Where a program was stopped depends on the compiler.
+fn without_pc(said: &str) -> String {
+    let line = |line: &str| match line.split_once(", at 0x") {
+        Some((start, rest)) => {
+            let (_, end) = rest.split_once(',').unwrap();
+            format!("{start}, at 0x,{end}\n")
+        }
+        None => format!("{line}\n"),
+    };
+    said.lines().map(line).collect()
 }
 
 fn type_in(bus: &mut Bus, text: &str) {
@@ -158,9 +174,10 @@ fn clears_bss() {
 fn boots_in_the_simulator() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "done", has_said(PROGRAM));
+    run_until(&mut harts, "done", has_said(READY));
     type_in(&mut harts.current().bus, "abc\r");
-    assert_eq!(run_on(&mut harts), format!("{BEFORE}{PROGRAM}abc\n"));
+    let said = without_pc(&run_on(&mut harts));
+    assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"));
     // The harts must not share a stack. Hart 1 has hardly used its own.
     for id in 0..2 {
         let hart = harts.hart(id);
@@ -252,14 +269,14 @@ fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>)
 /// Every page that the first program can reach or that the kernel has beside it.
 #[test]
 fn maps_no_more_than_it_should() {
-    for (number, program) in [(1, "init.elf"), (2, "console.elf")] {
+    for (number, program) in [(1, "init.elf"), (2, "console.elf"), (3, "network.elf")] {
         check_pages(number, &load(program));
     }
 
     // Once it runs, the console server has the UART, and nothing else more.
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "done", has_said(PROGRAM));
+    run_until(&mut harts, "done", has_said(READY));
     run_until(&mut harts, "in the server", |hart| {
         type_in(&mut hart.bus, "a");
         in_program(hart, 2)
@@ -342,7 +359,7 @@ fn check_pages(number: u64, program: &Elf) {
         }
     }
     assert!(expected.len() >= 2, "it has less than it is to test");
-    for i in 1..=4 {
+    for i in 1..=16 {
         expected.insert(0x1_4000_0000 - 4096 * i, (0xd7, vec![0; 4096]));
     }
     let mut pages = BTreeSet::new();
@@ -416,13 +433,14 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
             *traps.entry(trap).or_insert(0) += 1;
         }
     }
-    let said = output(&core.machine.system.bus);
+    let said = without_pc(&output(&core.machine.system.bus));
     assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
     // Core 1's interrupt of core 0 in machine mode, and system calls. The kernel looks for its
     // own interrupts, so they do not trap.
     assert_eq!(traps.remove(&(0, true, 3)), Some(1));
     assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
+    assert_eq!(traps.remove(&(0, false, 7)), Some(1), "the network server");
     // The UART's, and the end of a turn, can come while a program runs, but need not.
     traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
     assert_eq!(traps, BTreeMap::new());
@@ -494,13 +512,13 @@ fn stops_a_program() {
             12,
             0x1_3fff_fff0,
         ),
-        // lui t0, 0xffffc; add t0, t0, sp; sd zero, -8(t0), just below the stack
+        // lui t0, 0xffff0; add t0, t0, sp; sd zero, -8(t0), just below the stack
         (
             "store page fault",
-            &[0xffff_c2b7, 0x0022_82b3, 0xfe02_bc23],
+            &[0xffff_02b7, 0x0022_82b3, 0xfe02_bc23],
             2,
             15,
-            0x1_3fff_bff8,
+            0x1_3ffe_fff8,
         ),
         // li t0, 3; slli t0, t0, 31; mv a2, t0; li a7, 0x50; li a0, 11; li a1, 2; li a3, 1; ecall;
         // sb zero, 1(t0), which maps the UART there without the right to write
@@ -781,21 +799,10 @@ fn keeps_registers_in_a_system_call() {
 /// `tester` checks all that it can by itself, and says when it is done.
 #[test]
 fn runs_the_testers() {
-    // Where it stops depends on the compiler.
     let stopped = |number, value| {
         format!(
             "program {number} was stopped: load page fault, cause 13, at 0x, value {value:#x}\n"
         )
-    };
-    let without_pc = |said: &str| {
-        let line = |line: &str| match line.split_once(", at 0x") {
-            Some((start, rest)) => {
-                let (_, end) = rest.split_once(',').unwrap();
-                format!("{start}, at 0x,{end}\n")
-            }
-            None => format!("{line}\n"),
-        };
-        said.lines().map(line).collect::<String>()
     };
     let line_status = DEVICES + 5;
     let scenarios = [

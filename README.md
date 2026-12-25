@@ -98,15 +98,16 @@ match. Without `ISA`, everything is built for the full simulator:
 ## The microkernel
 
 `kernel/` is the start of a microkernel in Rust that runs on the core without firmware
-below it. So far it has two programs, which can do only what they have capabilities for, and send
-each other messages. One of them is the driver of the serial line, and the other sends back what is
-typed there. It needs Rust's bare-metal RISC-V target:
+below it. So far it has three programs, which can do only what they have capabilities for, and send
+each other messages. One sends back what is typed, and the others are the drivers of the serial line
+and of the Ethernet controller. It needs Rust's bare-metal RISC-V target:
 
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf
     make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
     make run-kernel                        # build it and run it in this terminal; Ctrl-A x quits
     make run-kernel RUN_ARGS=--rtl         # the same on the RTL core, much slower
+    make kernel-net-tests                  # its Ethernet driver, on the simulated board
     make viewer-kernel                     # build it and step through it
 
 `make run ELF=<elf>` runs any other program that way, on two harts unless `HARTS` says otherwise.

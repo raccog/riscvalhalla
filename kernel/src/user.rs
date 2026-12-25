@@ -17,9 +17,9 @@ use crate::{plic, println, syscall, this_core, timer, trap};
 // has built before.
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
-/// The 16 KiB below this are a program's stack, and there is nothing below them.
+/// The 64 KiB below this are a program's stack, and there is nothing below them.
 const STACK_END: usize = 0x1_4000_0000;
-const STACK_SIZE: usize = 16 << 10;
+const STACK_SIZE: usize = 64 << 10;
 
 const ECALL: usize = 8;
 
@@ -64,6 +64,10 @@ unsafe extern "C" {
 /// The serial line's registers, and its source at the PLIC.
 const UART: Frame = Frame::new(0x1000_0000, 1);
 const UART_IRQ: usize = 10;
+
+/// The Ethernet controller: registers in the first page, and its packet memory in the last eight.
+const ETHERNET: Frame = Frame::new(0x1009_0000, 16);
+const ETHERNET_IRQ: usize = 7;
 
 /// Where the first program has what each program is: its table, address space and thread.
 const PROGRAMS: [[usize; 3]; 3] = [
@@ -112,21 +116,33 @@ pub fn run() -> ! {
             slot.copy_to(thread.table.slot(to).unwrap(), !0).unwrap();
         }
     }
-    for number in [slot::ENDPOINT, slot::ENDPOINT_2, slot::ENDPOINT_3] {
+    for number in [
+        slot::ENDPOINT,
+        slot::ENDPOINT_2,
+        slot::ENDPOINT_3,
+        slot::NETWORK_ENDPOINT,
+    ] {
         let endpoint = Object::Endpoint(place(Endpoint::new()), 0);
         create(number, endpoint, right::SEND | right::RECEIVE);
     }
-    create(slot::UART, Object::Frame(UART), read_write);
-    let irq = place(Irq::new(UART_IRQ));
-    scheduler.add_irq(irq);
-    create(slot::UART_IRQ, Object::Irq(irq), right::CONTROL);
-    let notification = place(Notification::new());
-    scheduler.add_notification(notification);
-    create(
-        slot::NOTIFICATION,
-        Object::Notification(notification),
-        right::SIGNAL | right::WAIT,
-    );
+    let create_device = |[at, irq_at, notification_at]: [usize; 3], frame, source| {
+        create(at, Object::Frame(frame), read_write);
+        let irq = place(Irq::new(source));
+        scheduler.add_irq(irq);
+        create(irq_at, Object::Irq(irq), right::CONTROL);
+        let notification = place(Notification::new());
+        scheduler.add_notification(notification);
+        let notification = Object::Notification(notification);
+        create(notification_at, notification, right::SIGNAL | right::WAIT);
+    };
+    let slots = [slot::UART, slot::UART_IRQ, slot::NOTIFICATION];
+    create_device(slots, UART, UART_IRQ);
+    let slots = [
+        slot::ETHERNET,
+        slot::ETHERNET_IRQ,
+        slot::NETWORK_NOTIFICATION,
+    ];
+    create_device(slots, ETHERNET, ETHERNET_IRQ);
 
     scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

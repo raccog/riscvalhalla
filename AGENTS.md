@@ -1045,8 +1045,9 @@ How the core does the small extensions:
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs two programs in user mode, of which one drives the UART, and prints and reads for the other.
-Once it has started, the first program sends back what is typed. The design,
+runs three programs in user mode. The first starts the others, and then sends back what is typed. The
+second drives the UART, and prints and reads for the others. The third drives the Ethernet controller,
+and is to have the IP stack. The design,
 with the steps still to come, is in a document of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
@@ -1075,9 +1076,9 @@ make viewer-kernel                               # build it and step through it
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
-- `init/` is the first program, and `console/` the second, which is the UART's driver. They
-  are crates of their own, with `program/` for what they share, and the kernel's image has their
-  ELF files. `user.rs` loads both and starts the first, which decides what the second may do. The
+- `init/` is the first program, `console/` the second, which is the UART's driver, and `network/` the
+  third. They are crates of their own, with `program/` for what they share, and the kernel's image has their
+  ELF files. `user.rs` loads all and starts the first, which decides what the others may do. The
   viewer does not know the names of their functions.
 - Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
   is for the end of a turn, if another thread is ready, and for the timers of notifications.
@@ -1085,6 +1086,23 @@ make viewer-kernel                               # build it and step through it
   `Notification`, which gets signals from the interrupt and its own timer. `plic.rs` completes a
   source before it disables it: the PLIC ignores what completes a source that is not enabled, and
   that would then never interrupt again.
+- `network/` has the Ethernet driver in `ethernet.rs`, and in `stand_in.rs` what takes the place of
+  the IP stack: the trait `Link`, by which a stack gets and sends frames, and a `Stack` that sends
+  back frames of the EtherType 0x88b5, with the addresses swapped. The simulator and the viewer have
+  no Ethernet, so there the kernel says at the start that program 3 was stopped, by a store access
+  fault at the controller's first register, and the rest goes on.
+- The network server must not print while the controller is on. It would wait for the console server,
+  which other programs can keep from running for longer than the 17 buffers last, some 2 ms. It
+  counts instead, and answers the request `network::COUNTERS`. The controller does not say how many
+  frames it had no buffer for, only that there were some.
+- Beside a program that never waits, 22 of 100 frames of 1,514 bytes without a pause are lost, and
+  24 of 100 of 60 bytes (simulated board, 2026-12-25), as drivers get half of the core. With
+  nothing else running, bursts of 14 lose none.
+- `make kernel-net-tests` boots three kernels over the network in the simulation of the whole
+  design, and checks what comes back: `kernel.elf`, `kernel-network.elf`, with a busy program and a
+  server that faults, and `kernel-loopback.elf`, which sends 400 frames through the PHY's loopback.
+  The last needs no network, so it is also the one for the board: `make netboot
+  ELF=target/kernel-loopback.elf`.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A

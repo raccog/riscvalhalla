@@ -1,6 +1,6 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
 //! it was loaded, and that its capabilities allow what they should and nothing else. Then it
-//! starts the console server, and prints by that.
+//! starts the console server, and prints by that, and the network server.
 
 #![no_std]
 #![no_main]
@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{Error, console, kind, operation, right, slot};
 use program::{
     Server, call, copy, delete, exit, inspect, label, move_slot, print, read, revoke, set_timer,
-    start, start_console_server, table,
+    start, start_console_server, start_network_server, table, yield_turn,
 };
 
 /// In .data and .bss, the latter longer than a page.
@@ -27,6 +27,9 @@ extern "C" fn _start() -> ! {
     check_capabilities();
     assert_eq!(start_console_server(), Ok(()));
     assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
+    // It ends at once where there is no Ethernet, and the kernel says so before anything else is said.
+    assert_eq!(start_network_server(), Ok(()));
+    yield_turn();
     let printed = writeln!(Server, "hello from user mode, by way of the console server");
     assert!(printed.is_ok());
     check_labels();
@@ -59,15 +62,17 @@ fn check_capabilities() {
             slot::CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
-            slot::ENDPOINT | slot::ENDPOINT_2 | slot::ENDPOINT_3 => {
+            slot::ENDPOINT | slot::ENDPOINT_2 | slot::ENDPOINT_3 | slot::NETWORK_ENDPOINT => {
                 has(kind::ENDPOINT, right::SEND | right::RECEIVE)
             }
-            slot::UART => has(kind::FRAME, READ_WRITE),
-            slot::UART_IRQ => has(kind::IRQ, right::CONTROL),
-            slot::NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
-            slot::SECOND_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
-            slot::SECOND_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
-            slot::SECOND_THREAD => has(kind::THREAD, right::CONTROL),
+            slot::UART | slot::ETHERNET => has(kind::FRAME, READ_WRITE),
+            slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
+            slot::NOTIFICATION | slot::NETWORK_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
+            slot::SECOND_CAP_TABLE | slot::THIRD_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            slot::SECOND_ADDRESS_SPACE | slot::THIRD_ADDRESS_SPACE => {
+                has(kind::ADDRESS_SPACE, right::MAP)
+            }
+            slot::SECOND_THREAD | slot::THIRD_THREAD => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");
