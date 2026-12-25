@@ -288,6 +288,8 @@ SOC_DIR      := target/soc
 SOC_SIM      := $(SOC_DIR)/sim/Vsoc
 SOC_CC       := $(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	-nostdlib -nostartfiles -ffreestanding -static -Wl,--no-warn-rwx-segments
+# For two cores.
+SOC_SMP_PROGRAMS := $(SOC_DIR)/smp.elf $(SOC_DIR)/tags.elf
 SOC_PROGRAMS := $(SOC_DIR)/devices.elf $(SOC_DIR)/ethernet.elf $(SOC_DIR)/hello.elf
 # The riscv-tests that the core can run; those left out are as in build.rs. Set
 # RISCV_TESTS_ISA to use tests built elsewhere.
@@ -375,8 +377,8 @@ $(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \
 		-CFLAGS "-O2 -std=c++20" --Mdir $(@D) $(SOC_SRC) $(CURDIR)/rtl/tb/soc_sim.cpp
 
-soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_DIR)/smp.elf
-	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_DIR)/smp.elf $(SOC_PROGRAMS) \
+soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_SMP_PROGRAMS)
+	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_SMP_PROGRAMS) $(SOC_PROGRAMS) \
 		$(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
 
 # Booting over a network that loses some of what it carries. NET_TEST_ARGS='--seeds 20' for more.
@@ -519,7 +521,7 @@ soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
 	$(if $(NET),tools/simnet.py $(NET_ARGS)) tools/board.py --sim "$< --sd $(SD_CARD)$(if $(NET), --net {net})" \
 		--timeout $(if $(NET),7200,1800) $(BOARD_ARGS) console
 
-FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_DIR)/smp.elf) $(SOC_PROGRAMS)
+FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_SMP_PROGRAMS)) $(SOC_PROGRAMS)
 # The simulation leaves out Svnapot's test, whose 2 MiB take it over 15 minutes to load.
 fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf
 	tools/board.py --port $(PORT) --timeout 300 test $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf \
