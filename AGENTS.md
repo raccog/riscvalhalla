@@ -311,18 +311,20 @@ for a debugger. Misaligned loads and stores work; misaligned atomics trap.
   and history. Beside it is a stack of eight return addresses. Fetch keeps the history and
   the stack, and each instruction takes along what they were, so that execute can put them
   right after a wrong prediction. Predictions may be wrong in any way; execute checks
-  every instruction against its own.
+  every instruction against its own. The branches and the counters are in block RAM, which
+  is read with the address that fetch will have in the next cycle.
 - `tlb.sv` — a 16-entry fully associative TLB for all page sizes, used once for
-  fetches and once for data. `ptw.sv` is the walker they share, on the data bus. It
+  fetches and once for data. Its entries have no ASID: a write to `satp` empties both, and a
+  fence empties the one for fetches, and the one for data too unless it names an address. `ptw.sv` is the walker they share, on the data bus. It
   first looks in `l2tlb.sv`, which has 512 pages of 4 KiB in block RAM and answers in three
   cycles. An SFENCE.VMA for more than one address empties that in 512 cycles, without holding
   anything up. `tests/support/tlb.S` tries every kind of fence on it.
-- `multiplier.sv` takes the same time for any operands. `divider.sv` takes two cycles, and
-  8 for every 8 bits that the quotient may have.
+- `multiplier.sv` takes the same time for any operands. `divider.sv` takes two to six
+  cycles, and 8 for every 8 bits that the quotient may have.
 - `alu.sv`, `bitmanip.sv` — B and Zicond. What `alu.sv` does can be used in the next
   cycle; the results of `bitmanip.sv` are used a cycle later, as they come too late.
 - `fpu_misc.sv` — the parts of Zfa and Zfhmin that need shifts, in four cycles of
-  execute.
+  execute, or 35 for FCVTMOD.W.D, which shifts a bit at a time.
 - `fpu.sv` — F and D, spread over the stages from execute to write, one operation per
   cycle. Only `fpu_divider.sv`, for division and square root, holds execute up: 28
   cycles for a double and 14 for a single. Rounded results are made in the
@@ -581,9 +583,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 47,019 LUTs, about 18,000 for each core and 1,300 in all
-for debugging, and meets 48 MHz with 1.5 ns of slack. The longest path is from the data
-cache's address to the pc of fetch. `fpga-tests` then runs `smp.c` too. A riscv-test never
+kept in `target/fpga-2`. It uses 38,312 LUTs, about 13,600 for each core, and 114
+block RAMs, and meets 48 MHz with 1.7 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never
 lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
 starts.
 
