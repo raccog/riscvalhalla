@@ -173,7 +173,13 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
             for hart in 0..harts {
                 let memory = core.machine.model.probe(hart).stage(Stage::Memory);
                 let (va, pa) = (memory.result, memory.a);
-                let accesses = memory.insn & 0x5f == 0x03;
+                // The reserved widths have no address.
+                let width = memory.insn >> 12 & 7;
+                let accesses = match memory.insn & 0x7f {
+                    0x03 => width < 7,
+                    0x23 => width < 4,
+                    _ => false,
+                };
                 // Of an access to two doublewords the stage has the second's address in `pa`.
                 let translated = va != pa && (va ^ pa) & 0xfff == 0;
                 if !(memory.valid && memory.moves && !memory.trap && accesses && translated) {

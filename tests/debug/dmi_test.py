@@ -473,12 +473,13 @@ def test_busy(d, at, harts):
 
 
 def test_reset(d, at, harts):
+    d.set_csr(MIE, 1 << 1)
     d.control(extra=1 << 3)
     d.control(ndmreset=1)
     d.control()
     d.wait("allhalted")
     equal(d.stopped(), (BY_RESET, 0x1000))
-    equal((d.csr(MTVEC), d.csr(MINSTRET)), (0, 0))
+    equal((d.csr(MIE), d.csr(MCAUSE), d.csr(MINSTRET)), (0, 0, 0))
     d.control(extra=1 << 2)
     d.resume()
     d.control(ndmreset=1)

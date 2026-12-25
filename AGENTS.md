@@ -565,12 +565,14 @@ try it there first. The simulation starts afresh for every program, but the boar
 them one after another, so what the core keeps from one (its TLBs, say) can break the
 next unless `setup` in the boot ROM clears it.
 
-The design uses 27,251 of 63,400 LUTs, of which LiteDRAM has 3,881, the caches and their
-bus 2,667, Ethernet 978 and debugging about 900, most of that in the core, and 102 of 135
-block RAMs, 68 of them for the L2. It meets 48 MHz with 0.35 ns of slack, the longest path
-being from the data cache's address to fetch's queue. Without debugging it was 2.0 ns. That
-is for `clk_mmcm` in `timing.rpt`: the figure for the whole design can be LiteDRAM's, at
-75 MHz.
+The sizes here were measured before the core became about 4,300 LUTs smaller, so take that
+off the total: the design used 27,251 of 63,400 LUTs, of which LiteDRAM has 3,881, the
+caches and their bus 2,667 and Ethernet 978, and 102 of 135 block RAMs, 68 of them for the
+L2. For the slack of the cores look at `clk_mmcm` in `timing.rpt`: the figure for the whole
+design can be LiteDRAM's, at 75 MHz.
+
+To see which module LUTs belong to, synthesize with `-flatten_hierarchy none`. In the usual
+build Vivado moves logic from one module to another.
 
 `make board-speed` measures memory, here in cycles for a load that depends on the one
 before, and in MB/s for whole lines in order:
@@ -583,8 +585,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 38,312 LUTs, about 13,600 for each core, and 114
-block RAMs, and meets 48 MHz with 1.7 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never
+kept in `target/fpga-2`. It uses 38,303 LUTs, about 13,600 for each core, and 114
+block RAMs, and meets 48 MHz with 1.0 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never
 lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
 starts.
 
@@ -640,7 +642,7 @@ them on hart 0 through `tools/bench.py`, long enough for a valid CoreMark, and
 
 | at 48 MHz | CoreMark/MHz | CoreMark | DMIPS/MHz | DMIPS |
 | --- | --- | --- | --- | --- |
-| this core | 2.41 | 115.8 | 1.176 | 56.4 |
+| this core | 2.41 | 115.8 | 1.166 | 56.0 |
 | the core on branch `aigen` | 1.90 | 91.1 | 0.759 | 36.4 |
 
 The code that is timed is the same for both, instruction for instruction: the other core
@@ -677,7 +679,7 @@ Of all cycles, in percent, with the RV64GC images of December 2026:
 | `sort` | 1.24 | 81 | 4 | 9 | 1 | 1 | 3 | 1 |
 | 30 times fork and exec | 1.59 | 63 | 4 | 7 | 0 | 7 | 6 | 8 |
 
-Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
+Dhrystone also spends 3% in the divider, and CoreMark 4% waiting for products.
 
 ### The viewer
 
