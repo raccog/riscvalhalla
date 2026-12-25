@@ -1662,3 +1662,71 @@ fn shows_what_cycles_went_to() {
         assert_eq!(shares(&harness), all);
     }
 }
+
+#[test]
+fn source_without_debug_info_shows_the_instructions() {
+    let elf = Source::Elf(write_elf("source.elf", &SUM));
+    let mut harness = window(App::new(Config::default(), Some(elf), None));
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_by_label_contains("No line information");
+    harness.get_by_label_contains("80000000  auipc");
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    sim.run(Goal::instructions(0, 6), Duration::MAX);
+    harness.run();
+    harness.get_by_label("80000000");
+    harness.get_by_label("80000004");
+}
+
+/// `make viewer-tests` builds tests/debug/target.S with line information. Both cores
+/// run its loop, but do not reach the same instructions at the same time.
+#[test]
+fn source_follows_both_cores_and_goes_back() {
+    let Ok(elf) = std::env::var("VIEWER_DEBUG_ELF") else {
+        return;
+    };
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut harness = window(App::new(config, Some(Source::Elf(elf.into())), None));
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    let source = include_str!("../../tests/debug/target.S");
+    let location = |code: &str| {
+        let line = source.lines().position(|s| s.trim() == code).unwrap() + 1;
+        format!("target.S:{line}")
+    };
+    let start = location("csrr  s0, mhartid");
+    harness.get_by_label(&start);
+
+    let work = location("slli  a0, a0, 1");
+    for hart in [0, 1] {
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        let addr = sim.program.symbols.find("work").unwrap();
+        assert_eq!(
+            sim.run(Goal::Address { hart, addr }, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(sim.probe(hart).stage(Stage::Commit).pc, addr);
+        harness.run();
+        let mut panes: Vec<_> = harness.get_all_by_label_contains("target.S:").collect();
+        panes.sort_by(|a, b| a.rect().left().total_cmp(&b.rect().left()));
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[hart].rect(), harness.get_by_label(&work).rect());
+        assert!(says(&harness, "slli  a0, a0, 1"));
+    }
+    // Selecting the other pane changes the pipeline above it.
+    harness.get_all_by_label("Core 1").last().unwrap().click();
+    harness.run();
+    assert_eq!(harness.state().hart(), 1);
+
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    let back = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
+    sim.run(back, Duration::MAX);
+    harness.run();
+    harness.get_by_label(&start);
+    assert!(harness.query_by_label(&work).is_none());
+}

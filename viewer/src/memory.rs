@@ -16,6 +16,7 @@ use crate::sim::Sim;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Cycles,
+    Source,
     Traps,
     Memory,
     Csr,
@@ -28,8 +29,9 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 10] = [
+    pub const ALL: [(Self, &str); 11] = [
         (Self::Cycles, "Last cycles"),
+        (Self::Source, "Source"),
         (Self::Traps, "Traps"),
         (Self::Memory, "Memory"),
         (Self::Csr, "CSR"),

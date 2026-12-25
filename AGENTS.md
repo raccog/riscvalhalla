@@ -704,6 +704,11 @@ shows either of two cores, and `--check` runs in lockstep.
   to, and with the jumps. After a change to the pipeline, the caches, the TLBs or the
   predictor, change `probe.sv` and `contents.sv`, and run it.
 - Registers and CSRs are as the instruction in the write stage leaves them.
+- "Source" (`viewer/src/source.rs`) follows each core's commit stage, then write, then the
+  oldest instruction still on its way. In an empty pipeline it keeps the last one that
+  finished. It looks up the PC in the ELF's DWARF line tables, or those of the symbol files
+  for Linux. Where there is no source it uses the instructions of the core's `Timeline`.
+  `make viewer-tests` builds `tests/debug/target.S` with line numbers to check both cores.
 - "Memory" shows what is at an address, function, variable or register, of which it follows
   the value, and `satp` stands for its page table. It is RAM as programs see it
   (`Machine::system`), so also what is only in a cache yet, and as the last cycle leaves it: a

@@ -9,8 +9,10 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
+addr2line = { version = "0.25", default-features = false, features = ["std"] }
 eframe = "0.38"
 egui_plot = "0.39"
+gimli = { version = "0.32", default-features = false, features = ["endian-reader"] }
 rfd = "0.18"
 riscvalhalla = { path = "..", features = ["probe"] }
 
