@@ -44,6 +44,8 @@ make soc-bench             # the same, much shorter, in simulation
 make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through; HARTS=1 for one
 make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
 make viewer-tests          # what it shows, against the core
+make kernel                # build the microkernel into target/kernel.elf
+make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
 make clean                 # cargo clean
@@ -907,6 +909,26 @@ How the core does the small extensions:
   Ziccrse, Ziccamoa, Zicclsm, Za64rs (a reservation is 8 bytes, lost with its line),
   Zic64b, and Ssccptr (the walker reads through the data cache). The arch tests check
   Svbare, Svade, Sstvala, Sstvecd, Sscounterenw and Ssu64xl.
+
+## The microkernel
+
+`kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
+project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
+core at once. So far core 0 prints a line and the others are parked.
+
+```
+rustup target add riscv64imac-unknown-none-elf   # once
+make viewer ELF=target/kernel.elf                # after `make kernel`
+```
+
+- It is a workspace of its own, as `viewer/` is, since `kernel/.cargo/config.toml` has it built
+  for another target. That one has no F and D, so the compiler uses no floating-point registers
+  in the kernel.
+- `entry.S` counts on nothing in the registers, as the viewer and the board differ in what they
+  leave there, and on nothing in RAM.
+- The UART's speed is what the boot ROM made it.
+- `tests/kernel.rs` boots it with junk in RAM. It expects the exact output, so change it when
+  that changes.
 
 ## Keeping the arch-test config in step
 
