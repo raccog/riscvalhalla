@@ -1113,9 +1113,21 @@ make viewer-kernel                               # build it and step through it
   with the program, all 0 at first, at the same addresses in every address space, the last 8 GiB
   below 256 GiB. `switch` turns the checks on for a program that has these and off for others. A
   wrong tag ends the program, as other faults do. `tags.rs` in `program/` has the instructions.
-  There is no allocator that uses them yet.
 - For a program without tags, all this adds 21 cycles to a call and its answer, of 2,342 with
   warm caches (2026-12-25).
+- `heap/` has the allocator for programs, apart from the hardware so that `make kernel-tests` can
+  test it on the host, and `memory.rs` in `program/` makes it a `#[global_allocator]` for `Box`,
+  `Vec` and so on. A program gives it a static in `.tagged`; `heap.rs` in `tester/` is an example.
+  - Each piece gets a random tag. The header before each piece and all free memory have tag 0,
+    which no piece has. So whoever runs past the end of a piece, or uses a freed one before its
+    memory is given out again, always gets to a wrong tag.
+  - Not noticed: up to 15 bytes past the end, to the next multiple of 16; a jump from one piece
+    into another that happens to have the same tag; and an old pointer once the memory is in use
+    again, if the tag is the same by chance, 1 in 15. The last cannot be for a piece at the same
+    place as the one freed there last, unless that became part of the free block before it.
+  - It takes the first free block that is large enough, so many small free ones make it slow.
+  - To allocate and free a piece takes about 410 cycles on the RTL without tagging. With it, that
+    is 670 to 790 for up to 1 KiB, and 1,080 for 4 KiB (2026-12-25, warm caches, one free block).
 - `clock.rs` in `capability/` decides who runs. A thread that an interrupt wakes is urgent until it
   waits again, and runs before all others, though all urgent ones together for at most 1 ms in each
   2 ms while a program is ready. Whoever it interrupts goes on first afterwards. Timers make nothing
@@ -1155,7 +1167,7 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages, input and tags by themselves, and also run on the board:
+  signals, device pages, input, tags and the allocator by themselves, and also run on the board:
   `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
   call takes, there and back: 2,397 cycles with warm caches (2026-12-25).

@@ -12,3 +12,4 @@ doctest = false
 
 [dependencies]
 abi = { path = "../abi" }
+heap = { path = "../heap" }

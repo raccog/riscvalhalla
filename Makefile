@@ -234,7 +234,7 @@ kernel:
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
 # sake.
-KERNEL_SCENARIOS := exit fault loop signals read tags
+KERNEL_SCENARIOS := exit fault loop signals read tags heap
 KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
@@ -261,7 +261,7 @@ viewer-kernel: kernel
 # The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
 kernel-tests: kernel kernel-testers
-	cd kernel && cargo test -p capability --target $$(rustc --print host-tuple)
+	cd kernel && cargo test -p capability -p heap --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
 # The network server, in the simulation of the whole design, which boots each kernel from a network

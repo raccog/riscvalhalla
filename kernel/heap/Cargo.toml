@@ -1,0 +1,11 @@
+# The allocator for programs. It has nothing of the hardware, so that `cargo test` can run it on
+# the host: `make kernel-tests`.
+[package]
+name = "heap"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+doctest = false

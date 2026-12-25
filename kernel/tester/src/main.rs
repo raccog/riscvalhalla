@@ -6,6 +6,7 @@
 #![no_std]
 #![no_main]
 
+mod heap;
 mod messages;
 mod network;
 mod reading;
@@ -34,11 +35,13 @@ extern "C" fn _start() -> ! {
                 "read" => reading::first(),
                 "tags" => tags::first(),
                 "network" | "loopback" => network::first(),
+                "heap" => heap::first(),
                 _ => messages::first(),
             }
         }
         ("read", false) => reading::other(),
         ("tags", false) => tags::other(),
+        ("heap", false) => heap::other(),
         _ => messages::other(),
     }
 }

@@ -22,6 +22,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "heap"
+version = "0.1.0"
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
@@ -50,6 +54,7 @@ name = "program"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "heap",
 ]
 
 [[package]]

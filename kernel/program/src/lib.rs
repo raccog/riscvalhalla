@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod memory;
 pub mod tags;
 
 use core::arch::asm;

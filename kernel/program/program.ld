@@ -22,7 +22,7 @@ SECTIONS {
 
   /* What has tags, at first all 0: TAGGED_SEGMENT of abi/. Most programs have nothing here. */
   . = ALIGN(4K);
-  .tagged (NOLOAD) : { *(.tagged) } :tagged
+  .tagged (NOLOAD) : { *(.tagged .tagged.*) } :tagged
 
   /DISCARD/ : { *(.eh_frame*) }
 }

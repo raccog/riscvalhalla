@@ -5,20 +5,15 @@
 
 use core::arch::asm;
 
-const SHIFT: usize = 60;
-pub const GRANULE: usize = 16;
+use heap::tag_of;
+pub use heap::{GRANULE, with_tag};
 
 /// A random tag, never 0, or `None` if the core has no memory tagging.
 pub fn random() -> Option<usize> {
     let tag: usize;
     // SAFETY: it only makes a number, which is 0 without memory tagging.
     unsafe { asm!(".insn r 0x73, 4, 0x43, {}, x0, x0", out(reg) tag) }; // GENTAG
-    (tag != 0).then_some(tag >> SHIFT)
-}
-
-/// The same address, for memory that has this tag.
-pub fn with_tag<T>(pointer: *mut T, tag: usize) -> *mut T {
-    pointer.map_addr(|address| address & !(0xf << SHIFT) | tag << SHIFT)
+    (tag != 0).then(|| tag_of(tag as *mut u8))
 }
 
 /// Gives the memory from here on the pointer's tag.

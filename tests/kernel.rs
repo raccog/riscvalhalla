@@ -843,6 +843,12 @@ fn runs_the_testers() {
             "tags",
             "there is no memory tagging\nprogram 1 exited with 0\n".into(),
         ),
+        (
+            "heap",
+            "the memory is right\nprogram 3 exited with 0\n\
+             there is no memory tagging\nprogram 1 exited with 0\n"
+                .into(),
+        ),
     ];
     let with_tags = "\
 the tags are right
@@ -850,9 +856,15 @@ program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 the first program has its tags still
 program 1 was stopped: load access fault, cause 5, at 0x, value 0x3e00000000
 ";
+    let heap_with_tags = "\
+the memory is right
+program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+";
     // The other programs do not notice that the cores have tagging.
     let expected = |scenario: &str, expected: &String, tagging| match scenario {
         "tags" if tagging => with_tags.into(),
+        "heap" if tagging => heap_with_tags.into(),
         _ => expected.clone(),
     };
     let runs = [false, true].into_iter().flat_map(|tagging| {
