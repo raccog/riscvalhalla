@@ -174,3 +174,9 @@ Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initram
 On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
 
 Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).
+
+## License
+
+Copyright 2026 Ryan Cohen. Licensed under the [Apache License, Version 2.0](LICENSE).
+Some files come from other projects and keep their licenses; [THIRD-PARTY.md](THIRD-PARTY.md)
+lists them.
