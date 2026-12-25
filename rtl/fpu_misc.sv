@@ -1,6 +1,6 @@
 // What Zfa and Zfhmin add that would be in the way of the main path through the FPU:
 // FROUND and FROUNDNX, FCVTMOD.W.D, and the conversions to and from half precision. Each
-// takes four cycles, and none starts before the last is done with.
+// takes four cycles, but FCVTMOD.W.D 35, and none starts before the last is done with.
 module fpu_misc
   import riscv_pkg::*;
 (
@@ -28,9 +28,11 @@ module fpu_misc
 );
   localparam logic [4:0] NV = 5'b10000, OF = 5'b00100, UF = 5'b00010, NX = 5'b00001;
 
-  logic [2:0] steps_q;
-  always_ff @(posedge clk) steps_q <= start ? 3'b001 : {steps_q[1:0], 1'b1};
-  assign done = !start && steps_q[2];
+  logic [5:0] left_q;  // cycles, after this one
+  always_ff @(posedge clk)
+    if (start) left_q <= op == FP_MOD_INT ? 6'd33 : 6'd2;
+    else if (left_q != '0) left_q <= left_q - 6'd1;
+  assign done = !start && left_q == '0;
 
   // ------------------------------------------------ first: where to round
 
@@ -53,12 +55,25 @@ module fpu_misc
     half_of_least_q <= drop == 13'sd53;
   end
 
-  // FCVTMOD.W.D takes the lower 32 bits of the integer, of any that a double can hold.
-  logic [6:0]  int_shift;
-  logic [31:0] magnitude_q;
-  assign int_shift = 7'(13'sd84 - exp);
+  // FCVTMOD.W.D takes the lower 32 bits of the integer, of any that a double can hold. It
+  // looks them up one by one, from the lowest, and negates them on the way.
+  logic [12:0] place_q;    // of the next one in `mant`
+  logic        carry_q, int_bit;
+  logic [31:0] integer_q;
+  logic [63:0] places;
+
+  assign places  = {11'b0, mant};
+  assign int_bit = (place_q[12:6] == '0 && places[place_q[5:0]]) ^ sign;
+
   always_ff @(posedge clk)
-    magnitude_q <= exp < 0 || exp > 13'sd84 ? '0 : 32'({mant, 32'b0} >> int_shift);
+    if (start) begin
+      place_q <= drop;
+      carry_q <= sign;
+    end else if (left_q > 6'd1) begin
+      place_q   <= place_q + 13'd1;
+      integer_q <= {int_bit ^ carry_q, integer_q[31:1]};
+      carry_q   <= int_bit && carry_q;
+    end
 
   // ------------------------------------------------- second: round
 
@@ -107,10 +122,6 @@ module fpu_misc
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
-  function automatic logic [63:0] canonical_nan(logic d);
-    return d ? 64'h7ff8_0000_0000_0000 : 64'hffff_ffff_7fc0_0000;
-  endfunction
-
   // To half precision. A subnormal result has been rounded to a multiple of 2^-24, and
   // only has to be moved into place.
   logic               too_big, to_infinity, tiny;
@@ -142,7 +153,7 @@ module fpu_misc
   // From half precision, which is always exact.
   logic               h_boxed, h_nan, h_inf, h_zero;
   logic signed [12:0] h_exp;
-  logic [51:0]        h_frac;
+  logic [9:0]         h_frac;
 
   always_comb begin
     h_boxed = half[63:16] == '1;
@@ -150,48 +161,59 @@ module fpu_misc
     h_inf   = half[14:10] == '1;
     h_zero  = half[14:0] == '0;
     h_exp   = 13'({8'b0, half[14:10]}) - 13'sd15;
-    h_frac  = {half[9:0], 42'b0};
+    h_frac  = half[9:0];
     if (h_inf) h_exp = dbl ? 13'sd1024 : 13'sd128;
     if (half[14:10] == '0)
       for (int i = 0; i < 10; i++)
         if (half[i]) begin
           h_exp  = 13'(i) - 13'sd24;
-          h_frac = 52'({half[9:0], 42'b0} << (10 - i));
+          h_frac = half[9:0] << (10 - i);
         end
   end
 
   // Infinities and NaNs have an exponent that leaves nothing of them.
-  logic        int_invalid;
-  logic [31:0] integer_part;
-  assign integer_part = sign ? -magnitude_q : magnitude_q;
+  logic int_invalid;
   assign int_invalid = nan || inf || exp > 13'sd31
       || (exp == 13'sd31 && !(sign && mant[51:21] == '0));
+
+  // The two that make a single or a double share what puts it together: the others choose
+  // only an exponent and a fraction. The exponent is one that is biased to 0 for a zero.
+  logic               from_half, makes_nan, makes_zero;
+  logic signed [12:0] exp_made;
+  logic [51:0]        frac_made;
+
+  always_comb begin
+    from_half  = op == FP_FROM_HALF;
+    makes_nan  = from_half ? h_nan : nan;
+    makes_zero = from_half ? h_zero : vanishes;
+    exp_made   = from_half ? h_exp : exp_after;
+    if (makes_zero) exp_made = dbl ? -13'sd1023 : -13'sd127;
+    if (makes_nan) exp_made = dbl ? 13'sd1024 : 13'sd128;
+    frac_made  = {from_half ? h_frac : frac_after[51:42], from_half ? 42'b0 : frac_after[41:0]};
+    if (makes_nan || makes_zero) frac_made = '0;
+    if (makes_nan) frac_made[51] = 1'b1;
+  end
 
   always_ff @(posedge clk) begin
     flags <= '0;
     unique case (op)
+      FP_TO_HALF:  result <= {48'hffff_ffff_ffff, to_half};
+      FP_MOD_INT:  result <= {{32{integer_q[31]}}, integer_q};
+      default:     result <= pack(dbl, (from_half ? half[15] : sign) && !makes_nan, exp_made, frac_made);
+    endcase
+    unique case (op)
       FP_ROUND: begin
-        result <= vanishes ? pack(dbl, sign, dbl ? -13'sd1023 : -13'sd127, '0)
-            : pack(dbl, sign, exp_after, frac_after);
-        if (nan) result <= canonical_nan(dbl);
         if (snan) flags <= NV;
         else if (tell && inexact && !nan) flags <= NX;
       end
       FP_TO_HALF: begin
-        result <= {48'hffff_ffff_ffff, to_half};
         if (snan) flags <= NV;
         else if (nan || inf) flags <= '0;
         else if (too_big) flags <= OF | NX;
         else if (inexact) flags <= tiny ? UF | NX : NX;
       end
-      FP_FROM_HALF: begin
-        result <= h_zero ? pack(dbl, half[15], dbl ? -13'sd1023 : -13'sd127, '0)
-            : pack(dbl, half[15], h_exp, h_frac);
-        if (h_nan) result <= canonical_nan(dbl);
-        if (h_nan && h_boxed && !half[9]) flags <= NV;
-      end
+      FP_FROM_HALF: if (h_nan && h_boxed && !half[9]) flags <= NV;
       default: begin  // FP_MOD_INT
-        result <= {{32{integer_part[31]}}, integer_part};
         if (int_invalid) flags <= NV;
         else if (inexact) flags <= NX;
       end

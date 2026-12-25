@@ -78,10 +78,6 @@ module fpu
     return {v[63:32] == '1 ? v[31:0] : 32'h7fc0_0000, 32'b0};
   endfunction
 
-  function automatic logic [63:0] box(logic dbl, logic [63:0] v);
-    return dbl ? v : {32'hffff_ffff, v[63:32]};
-  endfunction
-
   function automatic number_t unpack(logic dbl, logic [63:0] v);
     number_t     n;
     logic [10:0] e;
@@ -201,39 +197,94 @@ module fpu
       default: sign_injected = a.sign ^ b.sign;
     endcase
 
+  end
+
+  // The result is one of the operands as they came, or what fpu_misc.sv made of one, but for
+  // what is put in place of some of its bits. In that order every bit takes two of an FPGA's
+  // LUTs.
+  typedef enum logic [1:0] {
+    PICK_A,
+    PICK_B,
+    PICK_INT,
+    PICK_MISC
+  } pick_t;
+
+  pick_t       pick;
+  logic [63:0] picked, instead;
+  logic        a_lost;  // it is a single that is not NaN-boxed
+  logic        use_instead;
+  logic        fill_high, fill_middle, fill;  // bits 63:32 and 31:16
+
+  assign a_lost = !x_from_dbl && x_a[63:32] != '1;
+
+  always_comb begin
+    pick        = PICK_A;
+    use_instead = 1'b0;
+    instead     = '0;
+    fill_high   = !x_dbl;
+    fill_middle = 1'b0;
+    fill        = 1'b1;
+
     unique case (x_ctrl.op)
-      FP_SIGN: x_result = box(x_dbl, {sign_injected, a_bits[62:0]});
-      FP_MINMAX:
-      if ((a.nan && b.nan) || (x_variant[1] && any_nan)) x_result = box(x_dbl, x_dbl ? 64'h7ff8_0000_0000_0000 : 64'h7fc0_0000_0000_0000);
-      else x_result = box(x_dbl, b.nan || (!a.nan && a_less_or_minus != x_variant[0]) ? a_bits : b_bits);
+      FP_SIGN: use_instead = a_lost;
+      FP_MINMAX: begin  // one that is not NaN-boxed counts as a NaN, so it is not picked
+        use_instead = (a.nan && b.nan) || (x_variant[1] && any_nan);
+        if (!(b.nan || (!a.nan && a_less_or_minus != x_variant[0]))) pick = PICK_B;
+      end
+      FP_COMPARE, FP_CLASS, FP_LOAD_IMM: use_instead = 1'b1;
+      FP_TO_X: begin
+        fill        = x_variant[0] ? x_a[15] : x_a[31];
+        fill_middle = x_variant[0];
+        fill_high   = x_variant[0] || !x_dbl;
+      end
+      FP_FROM_X: begin
+        pick        = PICK_INT;
+        fill_middle = x_variant[0];
+        fill_high   = x_variant[0] || !x_dbl;
+      end
+      default: begin
+        pick      = PICK_MISC;
+        fill_high = 1'b0;
+      end
+    endcase
+
+    unique case (x_ctrl.op)
       FP_COMPARE:
       unique case (x_variant)
-        2'b10:   x_result = {63'b0, !any_nan && a_equal};
-        2'b01:   x_result = {63'b0, !any_nan && a_less};
-        default: x_result = {63'b0, !any_nan && (a_less || a_equal)};
+        2'b10:   instead[0] = !any_nan && a_equal;
+        2'b01:   instead[0] = !any_nan && a_less;
+        default: instead[0] = !any_nan && (a_less || a_equal);
       endcase
       FP_CLASS: begin
-        x_result    = '0;
-        x_result[0] = a.sign && a.inf;
-        x_result[1] = a.sign && !a.inf && !a.nan && !a.zero && !a.subnormal;
-        x_result[2] = a.sign && a.subnormal;
-        x_result[3] = a.sign && a.zero;
-        x_result[4] = !a.sign && a.zero;
-        x_result[5] = !a.sign && a.subnormal;
-        x_result[6] = !a.sign && !a.inf && !a.nan && !a.zero && !a.subnormal;
-        x_result[7] = !a.sign && a.inf;
-        x_result[8] = a.snan;
-        x_result[9] = a.nan && !a.snan;
+        instead[0] = a.sign && a.inf;
+        instead[1] = a.sign && !a.inf && !a.nan && !a.zero && !a.subnormal;
+        instead[2] = a.sign && a.subnormal;
+        instead[3] = a.sign && a.zero;
+        instead[4] = !a.sign && a.zero;
+        instead[5] = !a.sign && a.subnormal;
+        instead[6] = !a.sign && !a.inf && !a.nan && !a.zero && !a.subnormal;
+        instead[7] = !a.sign && a.inf;
+        instead[8] = a.snan;
+        instead[9] = a.nan && !a.snan;
       end
-      FP_TO_X:
-      if (x_variant[0]) x_result = {{48{x_a[15]}}, x_a[15:0]};
-      else x_result = x_dbl ? x_a : {{32{x_a[31]}}, x_a[31:0]};
-      FP_FROM_X:
-      if (x_variant[0]) x_result = {48'hffff_ffff_ffff, x_int[15:0]};
-      else x_result = x_dbl ? x_int : {32'hffff_ffff, x_int[31:0]};
-      FP_LOAD_IMM: x_result = constant;
-      default:     x_result = misc_result;
+      FP_LOAD_IMM: instead = constant;
+      // A NaN, which FP_SIGN gives a sign below.
+      default:     instead = x_dbl ? 64'h7ff8_0000_0000_0000 : 64'hffff_ffff_7fc0_0000;
     endcase
+
+    unique case (pick)
+      PICK_A:   picked = x_a;
+      PICK_B:   picked = x_b;
+      PICK_INT: picked = x_int;
+      default:  picked = misc_result;
+    endcase
+    if (fill_high) picked[63:32] = {32{fill}};
+    if (fill_middle) picked[31:16] = {16{fill}};
+    x_result = use_instead ? instead : picked;
+    if (x_ctrl.op == FP_SIGN) begin
+      if (x_dbl) x_result[63] = sign_injected;
+      else x_result[31] = sign_injected;
+    end
   end
 
   // The sum: a * times, or 0 if `alone`, and the addend.
@@ -355,14 +406,17 @@ module fpu
       .result_exp(quotient_exp)
   );
 
+  // A negative integer is negated by inverting it here and adding a one with the product.
+  localparam logic [52:0] HALF_OF_ONE = 53'd1 << 49;
   logic [63:0] int_value, addend;
-  logic        int_sign, addend_sign, x_to_int;
+  logic        int_sign, addend_sign, x_to_int, negates;
   exp_t        addend_exp, addend_room, product_room, fixed_ahead, product_ahead, exp_ahead;
   exp_t        least_exp;
   logic        x_product;
   logic [12:0] headroom;
 
   assign x_to_int  = x_ctrl.op == FP_TO_INT;
+  assign negates   = x_ctrl.op == FP_FROM_INT && int_sign;
   assign least_exp = x_dbl ? -13'sd1022 : -13'sd126;
 
   always_comb begin
@@ -373,7 +427,7 @@ module fpu
     addend_exp  = plus.exp;
     addend_sign = plus_sign;
     if (x_ctrl.op == FP_FROM_INT) begin
-      addend      = int_sign ? -int_value : int_value;
+      addend      = int_value ^ {64{int_sign}};
       addend_exp  = 13'sd63;
       addend_sign = int_sign;
     end else if (x_divides) begin
@@ -440,8 +494,8 @@ module fpu
           headroom: headroom
       };
       m_int_q    <= '{active: x_to_int, kind: x_variant, too_big: a.inf || exp_ahead < 0, nan: a.nan};
-      m_a_q      <= alone || product_zero ? '0 : a.mant;
-      m_b_q      <= times.mant;
+      m_a_q      <= negates ? HALF_OF_ONE : alone || product_zero ? '0 : a.mant;
+      m_b_q      <= negates ? HALF_OF_ONE : times.mant;
       m_addend_q <= addend;
       if (exp_ahead < 0) m_shift_q <= '0;
       else m_shift_q <= exp_ahead[11:8] != '0 ? 8'hff : exp_ahead[7:0];
@@ -449,18 +503,24 @@ module fpu
 
   // --------------------------------------------------------------- memory
 
+  logic [66:0]  m_by_3;  // the addend, moved by up to that, and with room for it
+  logic [78:0]  m_by_15;
+  logic [126:0] m_by_63;
   logic [163:0] m_aligned, c_aligned_q;
   logic         m_lost, c_lost_q;
   logic [105:0] c_product_q;
 
+  // The small steps come first, while there are few bits to move.
   always_comb begin
-    m_aligned = {m_addend_q, 100'b0};
-    m_lost    = 1'b0;
-    for (int i = 7; i >= 0; i--)
-      if (m_shift_q[i]) begin
-        m_lost    = m_lost || (m_aligned & ~({164{1'b1}} << (1 << i))) != '0;
-        m_aligned = m_aligned >> (1 << i);
-      end
+    m_by_3  = {m_addend_q, 3'b0} >> m_shift_q[1:0];
+    m_by_15 = {m_by_3, 12'b0} >> {m_shift_q[3:2], 2'b0};
+    m_by_63 = {m_by_15, 48'b0} >> {m_shift_q[5:4], 4'b0};
+    unique case (m_shift_q[7:6])
+      2'd0:    {m_aligned, m_lost} = {m_by_63, 37'b0, 1'b0};
+      2'd1:    {m_aligned, m_lost} = {64'b0, m_by_63[126:27], m_by_63[26:0] != '0};
+      2'd2:    {m_aligned, m_lost} = {128'b0, m_by_63[126:91], m_by_63[90:0] != '0};
+      default: {m_aligned, m_lost} = {164'b0, m_by_63 != '0};
+    endcase
   end
 
   always_ff @(posedge clk) begin
