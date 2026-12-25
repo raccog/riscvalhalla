@@ -67,8 +67,8 @@ every instruction and stopping at the first difference:
     make rtl RTL_ARGS="--vcd add.vcd" riscv-tests/isa/rv64ui-p-add
     make rtl-tests                                             # riscv-tests and random programs
     make rtl-tests-spike                                       # the same, against Spike
-    make viewer ELF=riscv-tests/isa/rv64ui-p-add               # step through its pipeline in a window
-    make viewer-linux HARTS=2                                  # the same with Linux, from its prompt on
+    make viewer ELF=riscv-tests/isa/rv64ui-p-add               # step through it on two cores in a window
+    make viewer-linux                                          # the same with Linux, from its prompt on
 
 The simulator can be cut down to what the core has, with images and tests to
 match. Without `ISA`, everything is built for the full simulator:

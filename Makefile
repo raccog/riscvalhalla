@@ -203,10 +203,13 @@ rtl:
 rtl-tests: riscv-tests
 	cargo test --release --features rtl --test rtl --test coherence --test handover
 
+# Two cores in the viewer, unless HARTS is given.
+viewer viewer-linux: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
+
 # The desktop viewer of the core's pipeline. VIEWER_ARGS takes its options, such as
-# --harts 2, and ELF= the program.
+# --check, and ELF= the program.
 viewer:
-	cd viewer && cargo run --release -- $(VIEWER_ARGS) $(abspath $(ELF))
+	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(abspath $(ELF))
 
 # Linux in the viewer, from the shell's prompt on, or with VIEWER_ARGS='--from start_kernel'
 # from a function of the kernel or OpenSBI. The simulator gets there in seconds.
