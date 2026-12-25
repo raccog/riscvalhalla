@@ -77,6 +77,16 @@ match. Without `ISA`, everything is built for the full simulator:
     make riscv-arch-test ISA=rtl           # then `cargo test` and `make rtl-tests` run these too
     cargo run --bin simulate -- --isa rtl riscv-tests/isa/rv64ui-p-add
 
+## The microkernel
+
+`kernel/` is the start of a microkernel in Rust that runs on the core without firmware
+below it. It needs Rust's bare-metal RISC-V target:
+
+    rustup target add riscv64imac-unknown-none-elf
+    make kernel                            # target/kernel.elf
+    make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
+    make viewer ELF=target/kernel.elf      # step through it
+
 ## Measuring simulator speed
 
     make bench                 # run all benchmarks
