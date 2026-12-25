@@ -606,8 +606,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 38,303 LUTs, about 13,600 for each core, and 114
-block RAMs, and meets 48 MHz with 1.0 ns of slack. `fpga-tests` then runs `smp.c` too. A riscv-test never
+kept in `target/fpga-2`. It uses 39,986 LUTs, about 14,400 for each core, and 114
+block RAMs, and meets 48 MHz with 0.6 ns of slack. `fpga-tests` then runs `smp.c` and `tags.c` too. A riscv-test never
 lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
 starts.
 

@@ -780,7 +780,7 @@ module core
   endfunction
 
   logic        m_block;        // it is for a whole cache block, wherever in it the address is
-  logic        m_access, m_misaligned, m_crosses, m_crosses_page, m_simple, m_request;
+  logic        m_access, m_misaligned, m_crosses, m_straddles, m_crosses_page, m_simple, m_request;
   logic        m_second_q;     // translating the second page of an access across two
   logic [63:0] m_va_q;         // the address to translate
   logic [15:0] m_be;
@@ -793,11 +793,15 @@ module core
   assign m_block        = m_q.c.unit inside {UNIT_CBO, UNIT_CBO_ZERO};
   assign m_be           = byte_enables(m_q.c.insn[13:12], m_q.result[2:0]);
   assign m_crosses      = m_be[15:8] != 8'b0 && !m_block && !m_is_tag;
+  // Whether the data are on two pages. The pipeline moves on this and not on
+  // m_crosses_page, which is late: by the time that a tag instruction may leave, all of its
+  // pages have been translated.
+  assign m_straddles    = m_crosses && m_q.result[11:3] == '1;
   always_comb begin
-    m_crosses_page = m_crosses && m_q.result[11:3] == '1;
+    m_crosses_page = m_straddles;
     // First that of the chunks, and then that of their tags.
     if (m_is_tag) m_crosses_page = m_tag_state_q == TAG_PAGES ? m_chunks_cross
-        : m_tag_crosses && m_tag_va[11:3] == '1;
+        : m_tag_crosses && m_tag_ends_page;
   end
   // Atomics must be aligned. Loads and stores need not be.
   assign m_misaligned = m_crosses || (m_q.c.insn[12] ? m_q.result[2:0] != '0 : m_q.result[1:0] != '0);
@@ -807,7 +811,6 @@ module core
   // stores.
   assign m_loads       = m_q.c.unit inside {UNIT_LOAD, UNIT_LR, UNIT_CHECKTAG}
       || (m_tag_lookup && m_q.c.unit != UNIT_SETTAG);
-  assign m_access_type = m_loads || m_q.c.unit == UNIT_CBO ? ACCESS_LOAD : ACCESS_STORE;
   // While the pages are looked at, whether the access is to the tag table comes first.
   assign m_fault       = (dtlb_fault && !m_tag_pages) || data_walk_fault;
 
@@ -841,7 +844,7 @@ module core
 
   assign m_sends      = m_access && m_simple && dtlb_hit && !c_request && !ptw_request;
   assign m_goes_alone = m_valid_q && ((!m_access && !m_tag_busy) || m_fault || m_tag_ends
-      || (!m_simple && !m_tag_busy && dtlb_hit && (!m_crosses_page || m_second_q)));
+      || (!m_simple && !m_tag_busy && dtlb_hit && (!m_straddles || m_second_q)));
   assign m_go         = c_ready && (m_goes_alone || (m_sends && dmem_free && dmem_req_ready));
 
   logic [63:3] m_first_pa_q;
@@ -865,7 +868,7 @@ module core
       if (m_tag_second || m_tag_to_half) m_va_q <= m_va_next;
       if (m_tag_to_table) m_va_q <= m_tag_va;
       if (m_tag_to_data) m_va_q <= m_q.result;
-    end else if (m_access && dtlb_hit && m_crosses_page && !m_second_q) begin
+    end else if (m_access && dtlb_hit && m_straddles && !m_second_q) begin
       m_second_q   <= 1'b1;
       m_va_q       <= m_va_next;
       m_first_pa_q <= dtlb_pa;
@@ -914,8 +917,9 @@ module core
   logic         m_is_tag, m_draws, m_tag_skip_q;
   logic         m_tag_pages, m_tag_lookup, m_tag_busy, m_tag_request, m_tag_ends;
   logic         m_tag_second, m_tag_to_table, m_tag_to_half, m_tag_to_data;
+  logic         m_has_va;  // there is an address to translate in this state
 
-  assign m_is_tag = m_q.c.unit inside {UNIT_SETTAG, UNIT_CHECKTAG};
+  always_ff @(posedge clk) if (m_ready) m_is_tag <= x_is_tag;
   assign m_draws  = m_valid_q && !m_q.c.trap && m_q.c.unit == UNIT_GENTAG;
 
   typedef enum logic [2:0] {
@@ -932,7 +936,6 @@ module core
   logic [5:0] m_tag_cause_q, m_tag_cause_d;
 
   assign m_tag_pages  = m_tag_state_q == TAG_PAGES;
-  assign m_tag_lookup = m_tag_state_q == TAG_LOOKUP;
   assign m_tag_busy   = m_tag_state_q != TAG_DONE && (m_access || m_draws);
   assign m_tag_ends   = m_access && (m_tag_state_q == TAG_TRAP
       || (m_tag_state_q == TAG_DONE && m_q.c.unit == UNIT_CHECKTAG));
@@ -945,7 +948,7 @@ module core
   logic [3:0]   m_tag_more;
   logic [31:0]  m_tags;
   logic [63:0]  m_tag_va;
-  logic         m_chunks_cross, m_tag_crosses, m_in_table, m_upper;
+  logic         m_chunks_cross, m_tag_crosses, m_tag_ends_page, m_in_table, m_upper;
 
   always_comb begin
     m_tag_first = m_q.result;
@@ -954,8 +957,12 @@ module core
     if (m_block) {m_tag_first[5:4], m_tag_more} = {2'd0, 4'd3};
   end
   assign m_tag_va       = {tag_table + 52'(m_tag_first[63:17]), m_tag_first[16:5]};
-  assign m_tags         = tag_mask(m_tag_first[7:4], m_tag_more);
   assign m_tag_crosses  = m_tags[31:16] != '0;
+  // Not right yet in the first cycle of an instruction, when TAG_PAGES has no use for them.
+  always_ff @(posedge clk) begin
+    m_tags          <= tag_mask(m_tag_first[7:4], m_tag_more);
+    m_tag_ends_page <= m_tag_va[11:3] == '1;
+  end
   assign m_chunks_cross = 9'(m_q.result[11:4]) + 9'(m_tag_more) > 9'd255;
 
   // The table is as large as its part of the address space needs: the lower half of
@@ -1065,6 +1072,25 @@ module core
     if (dmem_resp_valid && !dmem_for_ptw_q) begin
       tag_data_q  <= dmem_resp_rdata;
       m_tag_err_q <= dmem_resp_err;
+    end
+  end
+
+  // What the TLB is asked goes on through it to the stalls and to fetch in the same cycle, so
+  // none of it is worked out from the state there.
+  always_ff @(posedge clk) begin
+    if (m_ready) begin
+      m_tag_lookup  <= 1'b0;
+      m_has_va      <= !x_is_tag;
+      m_access_type <= x_q.c.unit inside {UNIT_LOAD, UNIT_LR, UNIT_CHECKTAG, UNIT_CBO}
+          ? ACCESS_LOAD : ACCESS_STORE;
+    end else if (m_tag_busy) begin
+      m_tag_lookup <= m_tag_state_d == TAG_LOOKUP;
+      m_has_va     <= m_tag_state_d == TAG_LOOKUP || (m_tag_state_d == TAG_PAGES && !m_is_tag)
+          || (m_tag_state_d == TAG_DONE && m_q.c.unit != UNIT_CHECKTAG);
+      if (m_tag_to_table && m_q.c.unit != UNIT_SETTAG) m_access_type <= ACCESS_LOAD;
+      if (m_tag_to_data)
+        m_access_type <= m_q.c.unit inside {UNIT_LOAD, UNIT_LR, UNIT_CHECKTAG, UNIT_CBO}
+            ? ACCESS_LOAD : ACCESS_STORE;
     end
   end
 
@@ -1502,8 +1528,7 @@ module core
   end
 
   logic m_translates;
-  assign m_translates = m_access && !m_watches && (m_tag_lookup
-      || (m_tag_pages && !m_is_tag) || (m_tag_state_q == TAG_DONE && m_q.c.unit != UNIT_CHECKTAG));
+  assign m_translates = m_access && !m_watches && m_has_va;
 
   tlb dtlb (
       .clk,
