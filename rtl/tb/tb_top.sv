@@ -19,6 +19,7 @@ module tb_top
     input logic        rst,
     input logic [63:0] reset_pc,
     input logic [1:0]  hart_mode,
+    input logic        zimt,       // the cores have memory tagging
 
     // From the testbench: requests if DRIVEN, answers if BARE.
     input logic        tb_fence_i[HARTS],
@@ -58,6 +59,7 @@ module tb_top
     output logic        dmem_resp_err[HARTS],
     output logic        dmem_resp_sc_fail[HARTS],
     output logic        dmem_resp_walk[HARTS],     // for the page-table walker
+    output logic        dmem_resp_tag[HARTS],      // to look at tags
     output logic        fence_i[HARTS],
 
     input logic        irq_msi[HARTS],
@@ -213,6 +215,7 @@ module tb_top
         .clk,
         .rst(rst || driven),
         .reset_pc,
+        .zimt,
         .fence_i(core_fence_i),
         .imem_req_valid(core_imem_valid),
         .imem_req_ready(imem_req_ready[h]),
@@ -299,6 +302,7 @@ module tb_top
     assign dmem_resp_err[h]     = bare ? tb_dmem_resp_err[h] : cd_resp_err[h];
     assign dmem_resp_sc_fail[h] = !bare && cd_resp_sc_fail[h];
     assign dmem_resp_walk[h]    = core.dmem_for_ptw_q;
+    assign dmem_resp_tag[h]     = core.m_tag_answer;
 
     // mstatus and sstatus as the last instruction to finish left them, which their
     // registers show a cycle later.
@@ -356,6 +360,8 @@ module tb_top
         25: {addr, value} = {CSR_STIMECMP, core.csr.stimecmp_q};
         26: {addr, value} = {CSR_MHPMEVENT3, core.csr.event_csr(core.csr.event_q[0])};
         27: {addr, value} = {CSR_MHPMEVENT3 + 12'd1, core.csr.event_csr(core.csr.event_q[1])};
+        28: if (zimt) {addr, value} = {CSR_SVITTU, core.csr.svittu_q, 12'b0};
+        29: if (zimt) {addr, value} = {CSR_SENVMTAGEXCLUDE0, 48'b0, core.csr.exclude_q};
         // A list of its own, as nothing can be compared with counts of cycles. The counters
         // of events are a cycle late, and here they have caught up.
         32: {addr, value} = {CSR_MCYCLE, core.csr.mcycle_q};

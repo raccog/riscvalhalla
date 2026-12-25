@@ -58,6 +58,8 @@ pub struct RtlOptions {
     pub unchecked: bool,
     /// Cores: 1 at least, and if this is 0. More than one need their caches.
     pub harts: usize,
+    /// Gives the cores memory tagging, as `Csrs::enable_zimt` does the simulator.
+    pub zimt: bool,
 }
 
 const BOOT_ROM_BASE: u64 = 0x1000;
@@ -174,6 +176,11 @@ struct SavedHart {
     timer: VecDeque<(u64, u64)>,
 }
 
+/// Of the MOP.RRs, which without memory tagging make no accesses.
+fn is_settag(insn: u32) -> bool {
+    insn & 0xff00_7fff == 0x8200_4073
+}
+
 fn page(addr: u64) -> u64 {
     addr & !(PAGE_SIZE - 1)
 }
@@ -200,6 +207,7 @@ impl RtlCore {
                 },
                 stall_seed: options.stall_seed,
                 latency: options.latency,
+                zimt: options.zimt,
                 check_code: !options.unchecked,
                 vcd: options.vcd.as_deref(),
             },
@@ -209,6 +217,9 @@ impl RtlCore {
             let csrs: BTreeMap<u16, u64> = machine.model.csrs(hart).into_iter().collect();
             let system = &mut machine.system;
             system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
+            if options.zimt {
+                system.csrs.enable_zimt();
+            }
             system.csrs.regs[MHARTID as usize] = hart as u64;
             let state = ArchState::of(system);
             let checker = if options.unchecked {
@@ -329,6 +340,25 @@ impl RtlCore {
             Access::Store
         };
         let addr = self.machine.harts_out(commit.hart).retire_store_addr;
+        // For SETTAG that is the address of the tags.
+        let settag = is_settag(commit.insn);
+        let made = self.machine.made(commit.hart);
+        let mut tags = made.iter().filter(|m| m.response.tag);
+        if let Some(first) = tags.next() {
+            let page_of = |m: &Made| Outcome::Page(vec![page(m.request.addr)]);
+            let svittu = self.cores[commit.hart].csrs.get(&SVITTU);
+            // Of a cache block all tags are in one doubleword.
+            let vaddr = svittu.map_or(0, |svittu| svittu.wrapping_add(addr >> 5));
+            add(vaddr, Access::Load, page_of(first));
+            if let Some(second) = tags.next() {
+                add((vaddr | 7).wrapping_add(1), Access::Load, page_of(second));
+            }
+            // The access itself was translated before that.
+            if commit.trap.is_some() {
+                add(addr, Access::Load, Outcome::Mapped);
+                add(addr, Access::Store, Outcome::Mapped);
+            }
+        }
         if let Some(trap) = commit.trap {
             let (access, outcome) = match trap.cause {
                 _ if trap.interrupt => return Vec::new(),
@@ -348,16 +378,26 @@ impl RtlCore {
             if page(start) != page(trap.tval) {
                 add(start, access, Outcome::Mapped);
             }
+            // The table for all of the lower half of Sv39's addresses.
+            const TABLE_SIZE: u64 = 1 << 33;
+            let svittu = self.cores[commit.hart].csrs.get(&SVITTU);
+            let of_tag = svittu.is_some_and(|&svittu| trap.tval.wrapping_sub(svittu) < TABLE_SIZE);
+            let outcome = match outcome {
+                Outcome::AccessFault if of_tag && access != Access::Fetch => Outcome::NoTags,
+                outcome => outcome,
+            };
             add(trap.tval, access, outcome);
             return all;
         }
 
-        let made = self.machine.made(commit.hart);
-        if let (Some(first), Some(last)) = (made.first(), made.last()) {
+        let mut made = made.iter().filter(|m| !m.response.tag).peekable();
+        if let Some(&first) = made.peek() {
+            let made: Vec<&Made> = made.collect();
+            let last = made[made.len() - 1];
             let writes = |m: &Made| {
                 (m.request.write || m.request.op == DMEM_AMO) && store_access == Access::Store
             };
-            let access = if made.iter().any(writes) {
+            let access = if made.iter().any(|m| writes(m)) {
                 Access::Store
             } else {
                 Access::Load
@@ -366,7 +406,7 @@ impl RtlCore {
             add(addr, access, page_of(first));
             // Of two doublewords, the second begins the next page.
             let is_atomic = first.request.op != DMEM_PLAIN;
-            if !is_atomic
+            if (!is_atomic || settag)
                 && !is_cbo
                 && made.len() > 1
                 && page(addr | 7).wrapping_add(PAGE_SIZE) == (addr | 7) + 1
@@ -440,7 +480,9 @@ impl RtlCore {
         // Nor does it make an access in two parts, between which others can write. They
         // must not do that to an AMO, so that gets nothing but what is in memory.
         for made in self.machine.made(hart) {
-            let is_load = !made.request.write && made.request.op == DMEM_PLAIN;
+            // SETTAG is two of them if its tags cross a doubleword.
+            let is_load =
+                !made.request.write && (made.request.op == DMEM_PLAIN || is_settag(commit.insn));
             if made.overwritten && is_load && !made.response.error {
                 checker.write_memory(made.request.addr, &made.response.data.to_le_bytes());
                 restore.push(made.request.addr);
@@ -646,6 +688,18 @@ impl RtlCore {
             commit
                 .stores
                 .extend(words.map(|offset| Store::new(block + offset, 8, 0)));
+        } else if out.retire_store && is_settag(commit.insn) {
+            let written = self.machine.made(hart).iter().filter(|m| m.is_store());
+            let writes: Vec<(u8, u64)> =
+                written.map(|m| (m.request.bytes, m.request.data)).collect();
+            for (i, (bytes, data)) in writes.into_iter().enumerate() {
+                let start = (out.retire_store_addr & !7).wrapping_add(8 * i as u64);
+                for byte in (0..8).filter(|byte| bytes >> byte & 1 != 0) {
+                    let tags = data >> (8 * byte) & 0xff;
+                    let vaddr = start.wrapping_add(byte);
+                    commit.stores.push(Store::new(vaddr, 1, tags));
+                }
+            }
         } else if out.retire_store {
             commit.stores.push(Store::new(
                 out.retire_store_addr,

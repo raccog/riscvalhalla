@@ -68,6 +68,8 @@ pub struct DataResponse {
     pub sc_fail: bool,
     /// It was the page-table walker that asked.
     pub walk: bool,
+    /// It was to compare tags with those of a pointer.
+    pub tag: bool,
 }
 
 /// An access that a hart has made for an instruction not yet retired.
@@ -139,6 +141,8 @@ pub struct MachineOptions<'a> {
     pub mode: Mode,
     pub stall_seed: Option<u64>,
     pub latency: u64,
+    /// The cores have memory tagging.
+    pub zimt: bool,
     /// Keeps track of code that is overwritten, to check what is fetched.
     pub check_code: bool,
     pub vcd: Option<&'a Path>,
@@ -255,7 +259,7 @@ impl Machine {
         }
         system.bus.device_log = Some(Box::new(DeviceLog::default()));
         Ok(Self {
-            model: Model::new(options.harts, options.mode, options.vcd, system.pc),
+            model: Model::new(options.harts, options.mode, options.vcd, system.pc, options.zimt),
             mode: options.mode,
             stall_state: options.stall_seed.map(|seed| seed | 1),
             latency: options.latency.max(1),
@@ -662,10 +666,11 @@ impl Machine {
             error: bus.dmem_resp_err,
             sc_fail: bus.dmem_resp_sc_fail,
             walk: bus.dmem_resp_walk,
+            tag: bus.dmem_resp_tag,
         };
         state.answered = Some((request, response));
         if self.mode != Mode::Driven {
-            self.note(hart, request, response);
+            self.note(hart, request, response)?;
         }
         if self.mode == Mode::Bare || !is_cacheable(request.addr) {
             return Ok(());
@@ -691,7 +696,12 @@ impl Machine {
     }
 
     /// Keeps what a lockstep check of the hart, and of the others, will need.
-    fn note(&mut self, hart: usize, request: DataRequest, response: DataResponse) {
+    fn note(
+        &mut self,
+        hart: usize,
+        request: DataRequest,
+        response: DataResponse,
+    ) -> Result<(), String> {
         let several = self.harts.len() > 1;
         let state = &mut self.harts[hart];
         if self.mode == Mode::Bare || !is_cacheable(request.addr) {
@@ -699,13 +709,20 @@ impl Machine {
             state.device_accesses.append(&mut self.io_log);
         }
         if response.walk {
+            // The cache keeps the line of an AMO's read for the next access only.
+            let last = state.made.last();
+            if last.is_some_and(|m| m.request.op == DMEM_AMO && !m.request.write) {
+                return Err(format!(
+                    "hart {hart} walked page tables between the read and write of an AMO"
+                ));
+            }
             if several && self.check_code && !response.error {
                 let values = state.walked.entry(request.addr).or_default();
                 if !values.contains(&response.data) {
                     values.push(response.data);
                 }
             }
-            return;
+            return Ok(());
         }
         let made = Made {
             request,
@@ -721,6 +738,7 @@ impl Machine {
                 }
             }
         }
+        Ok(())
     }
 
     fn watch_fetches(&mut self, hart: usize) -> Result<(), String> {

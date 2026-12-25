@@ -25,6 +25,8 @@ module tlb
     output logic        miss,   // needs a walk
     output logic        fault,  // a page fault that needs no walk
     output logic [63:3] pa,
+    output logic        mtag,   // of the page, or 0 without paging
+    output logic        io,
 
     input logic        fill,
     input logic [38:12] fill_vpn,
@@ -46,7 +48,7 @@ module tlb
   } tag_t;
 
   tag_t                  tags_q[ENTRIES];
-  (* ram_style = "distributed" *)logic [45:0] pages_q[ENTRIES];
+  (* ram_style = "distributed" *)logic [47:0] pages_q[ENTRIES];
   logic [ENTRIES-1:0]    valid_q, match, usable;
   logic [INDEX_BITS-1:0] victim_q, match_index;
   logic [1:0]            level;
@@ -67,7 +69,8 @@ module tlb
     match_index = '0;
     for (int i = 0; i < ENTRIES; i++) if (usable[i]) match_index = INDEX_BITS'(i);
   end
-  assign {level, ppn} = pages_q[match_index];
+  logic page_mtag, page_io;
+  assign {page_mtag, page_io, level, ppn} = pages_q[match_index];
 
   logic bypass, canonical;
   assign bypass    = !sv39 || priv == PRIV_M;
@@ -76,6 +79,8 @@ module tlb
   assign hit   = req && (bypass || (canonical && usable != '0));
   assign miss  = req && !bypass && canonical && usable == '0;
   assign fault = req && !bypass && !canonical;
+  assign mtag  = page_mtag && !bypass;
+  assign io    = page_io && !bypass;
 
   always_comb begin
     pa = {8'b0, ppn, va[11:3]};
@@ -107,6 +112,6 @@ module tlb
           below_2m: fill_leaf.level == 2'd0,
           may: fill_leaf.may
       };
-      pages_q[victim_q] <= {fill_leaf.level, fill_leaf.ppn};
+      pages_q[victim_q] <= {fill_leaf.mtag, fill_leaf.io, fill_leaf.level, fill_leaf.ppn};
     end
 endmodule

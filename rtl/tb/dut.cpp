@@ -38,7 +38,7 @@ struct HartOutputs {
   uint8_t fence_i, imem_req_valid, imem_req_ready, imem_resp_valid, imem_resp_err;
   uint8_t dmem_req_valid, dmem_req_ready, dmem_req_we, dmem_req_op, dmem_req_be;
   uint8_t dmem_resp_valid, dmem_resp_err, dmem_resp_sc_fail, dmem_resp_walk;
-  uint8_t sleeping, retire_valid;
+  uint8_t dmem_resp_tag, sleeping, retire_valid;
   uint8_t retire_priv, retire_next_priv, retire_trap, retire_trap_irq;
   uint8_t retire_trap_cause, retire_rd_we, retire_rd, retire_store, retire_store_len;
   uint8_t retire_irq_lines, retire_frd_we;
@@ -131,7 +131,7 @@ struct Dut {
 
 extern "C" {
 
-void *NAME(new)(const char *vcd_path, uint64_t reset_pc, uint32_t mode) {
+void *NAME(new)(const char *vcd_path, uint64_t reset_pc, uint32_t mode, bool zimt) {
   auto *dut = new Dut;
   dut->context.traceEverOn(vcd_path != nullptr);
   dut->top = std::make_unique<MODEL>(&dut->context);
@@ -145,6 +145,7 @@ void *NAME(new)(const char *vcd_path, uint64_t reset_pc, uint32_t mode) {
   dut->top->rst = 1;
   dut->top->reset_pc = reset_pc;
   dut->top->hart_mode = mode;
+  dut->top->zimt = zimt;
   for (int i = 0; i < 2; i++) {
     dut->eval(false);
     dut->eval(true);
@@ -232,6 +233,7 @@ void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_i
     o.dmem_resp_err = t.dmem_resp_err[h];
     o.dmem_resp_sc_fail = t.dmem_resp_sc_fail[h];
     o.dmem_resp_walk = t.dmem_resp_walk[h];
+    o.dmem_resp_tag = t.dmem_resp_tag[h];
     o.imem_req_addr = t.imem_req_addr[h];
     o.imem_resp_rdata = t.imem_resp_rdata[h];
     o.dmem_req_addr = t.dmem_req_addr[h];

@@ -26,6 +26,7 @@ module frontend
     input  logic        tlb_hit,
     input  logic        tlb_fault,
     input  logic [63:3] tlb_pa,
+    input  logic        tlb_mtag,
     // Its walk ended in a fault, of either kind.
     input  logic        walk_fault,
     input  logic        walk_fault_pte,
@@ -38,6 +39,7 @@ module frontend
     output logic [63:0] next_pc,     // of the instruction after it in memory
     output logic [31:0] insn,        // the upper half is 0 if compressed
     output prediction_t prediction,
+    output logic        mtag,        // all of it is from pages with MTAG
     output logic        fault,       // it could not be fetched
     output logic        fault_page,  // a page fault rather than an access fault
     output logic [63:0] fault_addr,
@@ -76,6 +78,7 @@ module frontend
     logic [COUNT_BITS-1:0] index;
     logic [1:0]  count;
     past_t       past;
+    logic        mtag;
     logic [63:0] data;
   } entry_t;
 
@@ -199,6 +202,7 @@ module frontend
   assign pc      = pc_q;
   assign next_pc = pc_q + (wide ? 64'd4 : 64'd2);
   assign insn    = {wide ? high : 16'b0, low};
+  assign mtag    = head.mtag && (!split || second.mtag);
 
   /* verilator lint_off UNUSEDSIGNAL */
   entry_t last;  // which has the end of it
@@ -275,6 +279,7 @@ module frontend
           index: btb_index,
           count: btb_count,
           past: past_q,
+          mtag: tlb_mtag,
           data: '0
       };
     if (response) begin

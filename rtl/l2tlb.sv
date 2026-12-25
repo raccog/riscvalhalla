@@ -37,6 +37,8 @@ module l2tlb
     logic [TAG_BITS-1:0] tag;
     logic [43:0]         ppn;
     permissions_t        may;
+    logic                mtag;
+    logic                io;
   } entry_t;
 
   entry_t                read, written;
@@ -59,7 +61,7 @@ module l2tlb
   assign found = !clearing_q && read.valid && read.tag == tag_q
       && (read.g || read.asid == asid);
   assign g     = read.g;
-  assign leaf  = '{level: 2'd0, ppn: read.ppn, may: read.may};
+  assign leaf  = '{level: 2'd0, ppn: read.ppn, may: read.may, mtag: read.mtag, io: read.io};
 
   always_comb begin
     written = '{
@@ -68,7 +70,9 @@ module l2tlb
         asid: fill_entry.asid,
         tag: fill_entry.vpn[26-:TAG_BITS],
         ppn: fill_entry.leaf.ppn,
-        may: fill_entry.leaf.may
+        may: fill_entry.leaf.may,
+        mtag: fill_entry.leaf.mtag,
+        io: fill_entry.leaf.io
     };
     waddr = fill_entry.vpn[INDEX_BITS-1:0];
     we    = fill && fill_entry.leaf.level == 2'd0;

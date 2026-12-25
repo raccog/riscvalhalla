@@ -8,6 +8,8 @@ module decoder
     input  logic [2:0]  frm,
     // Whether the envcfg CSRs let these run: CBO.ZERO, CBO.CLEAN and CBO.FLUSH, CBO.INVAL.
     input  logic [2:0]  cbo_on,
+    input  logic        zimt,     // the core has memory tagging
+    input  logic        tags_on,  // and it is on
     output ctrl_t       ctrl
 );
   logic [6:0] opcode;
@@ -428,13 +430,30 @@ module decoder
               default: ;
             endcase
         end else if (funct3 == 3'b100) begin
-          // Zimop's MOP.R.n and MOP.RR.n, which write zero.
+          // Zimop's MOP.R.n and MOP.RR.n, which write zero, but for what Zimt makes of some.
           ctrl.serial = 1'b0;
           ctrl.a_sel  = A_ZERO;
           ctrl.rs1_re = 1'b0;
           ctrl.rd_we  = 1'b1;
           if (insn[31] && insn[29:28] == 2'b00 && (insn[25] || insn[24:22] == 3'b111))
             ctrl.unit = UNIT_ALU;
+          if (zimt && {insn[31:26], insn[25:24]} == 8'b1000_0010 && insn[11:7] == 5'd0 && tags_on) begin
+            ctrl.unit   = UNIT_SETTAG;
+            ctrl.a_sel  = A_RS1;
+            ctrl.rs1_re = 1'b1;
+          end
+          if (zimt && {insn[31:26], insn[25:24]} == 8'b1000_0110) begin
+            if (insn[11:7] == 5'd0) begin
+              if (tags_on) ctrl.unit = UNIT_CHECKTAG;
+              ctrl.a_sel  = A_RS1;
+              ctrl.rs1_re = 1'b1;
+            end else if (insn[23:20] != 4'd0) begin
+              // ADDTAG, which copies the pointer even while tagging is off.
+              ctrl.a_sel       = A_RS1;
+              ctrl.rs1_re      = 1'b1;
+              ctrl.imm[63:60]  = tags_on ? insn[23:20] : 4'd0;
+            end else if (insn[19:15] == 5'd0 && tags_on) ctrl.unit = UNIT_GENTAG;
+          end
         end else begin
           ctrl.unit   = UNIT_CSR;
           ctrl.rd_we  = 1'b1;
