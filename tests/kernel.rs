@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use riscvalhalla::csr::{MSCRATCH, Privilege, SATP};
+use riscvalhalla::csr::{MSCRATCH, Privilege, SATP, SENVCFG};
 use riscvalhalla::elf::PT_LOAD;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::isa::IsaSubset;
@@ -57,6 +57,14 @@ fn system(elf: &Elf) -> Hart {
     system.csrs.narrow(IsaSubset::RTL);
     assert_eq!(elf.header.entry, DRAM_BASE, "where the cores begin");
     system.pc = elf.header.entry;
+    system
+}
+
+/// The same with memory tagging in the harts. The kernel has to do without it too, so most tests
+/// have none.
+fn system_with_tags(elf: &Elf) -> Hart {
+    let mut system = system(elf);
+    system.csrs.enable_zimt();
     system
 }
 
@@ -203,11 +211,14 @@ fn interrupts_a_program() {
 /// A leaf of a page table: where it is, the size of the page, what it maps to, and its flags.
 type Leaf = (u64, u64, u64, u64);
 
+/// In a page table entry: tags are checked there.
+const MTAG: u64 = 1 << 58;
+
 fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>) {
     let size = 4096 << (9 * level);
     for i in 0..512 {
         let entry = bus.read(table + 8 * i, 8, Access::Load).unwrap();
-        let (to, flags) = (entry >> 10 << 12, entry & 0x3ff);
+        let (to, flags) = (entry << 10 >> 20 << 12, entry & (MTAG | 0x3ff));
         match flags {
             0 => assert_eq!(entry, 0),
             0x01 => leaves(bus, to, base + i * size, level - 1, all),
@@ -333,6 +344,7 @@ fn two_cores(system: Hart, latency: u64) -> RtlCore {
     let options = RtlOptions {
         harts: 2,
         latency,
+        zimt: system.csrs.zimt,
         ..RtlOptions::default()
     };
     RtlCore::new(system, &options).unwrap()
@@ -791,16 +803,46 @@ fn runs_the_testers() {
                 stopped(2, line_status)
             ),
         ),
+        (
+            "tags",
+            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+        ),
     ];
+    let with_tags = "\
+the tags are right
+program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+the first program has its tags still
+program 1 was stopped: load access fault, cause 5, at 0x, value 0x3e00000000
+";
+    // The other programs do not notice that the cores have tagging.
+    let expected = |scenario: &str, expected: &String, tagging| match scenario {
+        "tags" if tagging => with_tags.into(),
+        _ => expected.clone(),
+    };
+    let runs = [false, true].into_iter().flat_map(|tagging| {
+        (scenarios.iter())
+            .map(move |(scenario, said)| (*scenario, tagging, expected(scenario, said, tagging)))
+    });
     std::thread::scope(|scope| {
-        for (scenario, expected) in &scenarios {
-            let start = move || system(&load(&format!("kernel-{scenario}.elf")));
+        for (scenario, tagging, expected) in runs {
+            let start = move || {
+                let elf = load(&format!("kernel-{scenario}.elf"));
+                match tagging {
+                    true => system_with_tags(&elf),
+                    false => system(&elf),
+                }
+            };
             let expected = &*format!("{BEFORE}{expected}").leak();
             let last = expected.lines().last().unwrap();
+            let last = last.split_once(", at 0x,").map_or(last, |(_, end)| end);
             scope.spawn(move || {
                 let mut harts = Harts::new(start(), 2);
                 run_until(&mut harts, "done", has_said(&format!("{last}\n")));
-                assert_eq!(without_pc(&run_on(&mut harts)), expected, "{scenario}");
+                assert_eq!(
+                    without_pc(&run_on(&mut harts)),
+                    expected,
+                    "{scenario}, {tagging}"
+                );
             });
             scope.spawn(move || {
                 let mut core = two_cores(start(), 1);
@@ -810,11 +852,60 @@ fn runs_the_testers() {
                     sleeps += u32::from(commit.is_none());
                 }
                 let said = output(&core.machine.system.bus);
-                assert_eq!(without_pc(&said), expected, "{scenario} on the RTL");
-                assert!(sleeps > 0 || *scenario == "loop");
+                assert_eq!(
+                    without_pc(&said),
+                    expected,
+                    "{scenario} on the RTL, {tagging}"
+                );
+                assert!(sleeps > 0 || scenario == "loop");
             });
         }
     });
+}
+
+/// Only what asks for tags is mapped with them, and has a table of them.
+#[test]
+fn maps_tags() {
+    /// The program has 256 KiB, and 4 KiB of tags are for 128 KiB.
+    const PAGES: u64 = 64;
+    const TABLE: u64 = 248 << 30;
+    let elf = load("kernel-tags.elf");
+    for tagging in [false, true] {
+        let start = if tagging { system_with_tags } else { system };
+        let mut harts = Harts::new(start(&elf), 2);
+        run_until(&mut harts, "in user mode", |hart| in_program(hart, 1));
+        let hart = harts.current();
+        let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
+        let mut all = Vec::new();
+        leaves(&mut hart.bus, root, 0, 2, &mut all);
+        let tagged: Vec<u64> = (all.iter().filter(|leaf| leaf.3 & MTAG != 0))
+            .map(|leaf| leaf.0)
+            .collect();
+        let tables: Vec<_> = (all.iter().filter(|leaf| leaf.0 >= 0x2_0000_0000))
+            .map(|&(at, size, _, flags)| (at, size, flags))
+            .collect();
+        if !tagging {
+            assert_eq!((tagged, tables), (vec![], vec![]));
+            continue;
+        }
+        let first = tagged[0];
+        let expected = (0..PAGES).map(|i| first + 4096 * i);
+        assert!(tagged.iter().copied().eq(expected), "{tagged:x?}");
+        let last = first + 4096 * (PAGES - 1);
+        // The outer two are for accesses that are partly beside the memory with tags.
+        let expected = [first - 4096, first, last, last + 4096]
+            .map(|at| ((TABLE + (at >> 5)) & !0xfff, 4096, 0xd7));
+        assert_eq!(tables, expected);
+
+        // The console server has no tags, so its accesses are not even looked at.
+        const MT_MODE: u64 = 0b10 << 34;
+        let on = |hart: &Hart| hart.csrs.regs[SENVCFG as usize] & MT_MODE != 0;
+        assert!(on(hart));
+        run_until(&mut harts, "in the server", |hart| in_program(hart, 2));
+        assert!(!on(harts.current()));
+        run_until(&mut harts, "back", |hart| in_program(hart, 1));
+        assert!(on(harts.current()));
+    }
 }
 
 /// A program waits for keys while another prints, and then while that one never lets go of the

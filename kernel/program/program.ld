@@ -6,6 +6,7 @@ PHDRS {
   text   PT_LOAD FLAGS(5);
   rodata PT_LOAD FLAGS(4);
   data   PT_LOAD FLAGS(6);
+  tagged PT_LOAD FLAGS(0x100006);
 }
 
 SECTIONS {
@@ -18,6 +19,10 @@ SECTIONS {
   . = ALIGN(4K);
   .data : { *(.sdata .sdata.*) *(.data .data.*) } :data
   .bss (NOLOAD) : { *(.sbss .sbss.*) *(.bss .bss.*) *(COMMON) } :data
+
+  /* What has tags, at first all 0: TAGGED_SEGMENT of abi/. Most programs have nothing here. */
+  . = ALIGN(4K);
+  .tagged (NOLOAD) : { *(.tagged) } :tagged
 
   /DISCARD/ : { *(.eh_frame*) }
 }

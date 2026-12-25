@@ -7,8 +7,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{DEVICES, Error};
 use capability::Frame;
 
-use crate::csr;
 use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, physical, pointer};
+use crate::{csr, tagging};
 
 const VALID: usize = 1 << 0;
 const READ: usize = 1 << 1;
@@ -20,6 +20,8 @@ const GLOBAL: usize = 1 << 5;
 /// set from the start: A always, and D where writes are allowed.
 const ACCESSED: usize = 1 << 6;
 const DIRTY: usize = 1 << 7;
+/// The tags of what is in the page are checked. Reserved on a core without memory tagging.
+const TAGGED: usize = 1 << 58;
 
 /// What a page may be used for, as the bits of its entry.
 #[derive(Clone, Copy)]
@@ -32,6 +34,7 @@ impl Permissions {
     pub const USER_CODE: Self = Self(VALID | READ | EXECUTE | USER | ACCESSED);
     pub const USER_CONSTANTS: Self = Self(VALID | READ | USER | ACCESSED);
     pub const USER_DATA: Self = Self(VALID | READ | WRITE | USER | ACCESSED | DIRTY);
+    const USER_TAGGED: Self = Self(Self::USER_DATA.0 | TAGGED);
 }
 
 /// The bytes that an entry of a table stands for: level 0 has the pages of 4 KiB.
@@ -41,7 +44,14 @@ const fn size(level: usize) -> usize {
 const BIG_PAGE: usize = size(1);
 
 /// Where programs are.
-pub const USER_ADDRESSES: Range<usize> = 4 << 30..256 << 30;
+pub const USER_ADDRESSES: Range<usize> = 4 << 30..TAGS.start;
+
+/// Where a program's tags are: 4 bits for each 16 bytes below 256 GiB, themselves included. There
+/// is a root entry for them only if the program has tagged pages. The program cannot load or store
+/// here while tagging is on, though the pages have to be user pages.
+pub const TAGS: Range<usize> = 248 << 30..256 << 30;
+/// How many bytes one has a tag for.
+const BYTES_FOR_ONE_OF_TAGS: usize = 32;
 
 unsafe extern "C" {
     // In kernel.ld, each at the start of a page.
@@ -92,6 +102,25 @@ impl AddressSpace {
         self.map(address, page, permissions, 0);
     }
 
+    /// The same for data whose tags are checked, which are all 0 at first. On a core without memory
+    /// tagging it is like other data.
+    pub fn map_tagged_page(&mut self, address: usize, page: usize) {
+        if !tagging::is_available() {
+            return self.map_user_page(address, page, Permissions::USER_DATA);
+        }
+        self.map_user_page(address, page, Permissions::USER_TAGGED);
+        // An access that is partly in a page beside this one has its tags checked there too.
+        for address in [address - PAGE, address, address + PAGE] {
+            let tags = (TAGS.start + address / BYTES_FOR_ONE_OF_TAGS) & !(PAGE - 1);
+            // SAFETY: as in `map`.
+            let mapped = unsafe { *entry(self.table_for(tags, 0), tags, 0) != 0 };
+            // One page has the tags for 32 others.
+            if !mapped {
+                self.map(tags, allocate(), Permissions::USER_DATA, 0);
+            }
+        }
+    }
+
     /// Maps the page of this level's size. It is a mistake if there is something already.
     fn map(&mut self, address: usize, page: usize, permissions: Permissions, level: usize) {
         assert!(
@@ -134,16 +163,21 @@ impl AddressSpace {
     }
 }
 
-/// Has this core use the address space that has this `satp`.
+/// Has this core use the address space that has this `satp`, and check tags if it has any.
 pub fn switch(satp: usize) {
+    // SAFETY: the root table of an address space is there for good.
+    tagging::turn(unsafe { *entry(root(satp), TAGS.start, 2) != 0 });
     // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
     unsafe { csr::write!("satp", satp) };
 }
 
+fn root(satp: usize) -> usize {
+    satp << 20 >> 8
+}
+
 /// The entries for a frame at this address in the address space that has this `satp`.
 fn device_entries(satp: usize, address: usize, pages: usize) -> impl Iterator<Item = *mut usize> {
-    let root = satp << 20 >> 8;
-    let table = (1..=2).rev().fold(root, |table, level| {
+    let table = (1..=2).rev().fold(root(satp), |table, level| {
         // SAFETY: `AddressSpace::new` has made the tables for all addresses in `DEVICES`.
         unsafe { *entry(table, address, level) >> 10 << 12 }
     });

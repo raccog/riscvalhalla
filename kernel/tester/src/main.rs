@@ -8,6 +8,7 @@
 mod messages;
 mod reading;
 mod signals;
+mod tags;
 
 use abi::{TIME_HZ, right, slot};
 use program::{copy_into, inspect, start_console_server, time, yield_turn};
@@ -28,10 +29,12 @@ extern "C" fn _start() -> ! {
             assert_eq!(start_console_server(), Ok(()));
             match scenario {
                 "read" => reading::first(),
+                "tags" => tags::first(),
                 _ => messages::first(),
             }
         }
         ("read", false) => reading::other(),
+        ("tags", false) => tags::other(),
         _ => messages::other(),
     }
 }

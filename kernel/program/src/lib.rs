@@ -2,6 +2,8 @@
 
 #![no_std]
 
+pub mod tags;
+
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;

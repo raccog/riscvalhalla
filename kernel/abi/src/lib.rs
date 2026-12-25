@@ -72,6 +72,10 @@ pub mod operation {
 /// Where a program can have device pages.
 pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
 
+/// In the flags of a segment of a program's ELF file, among those that are for the system: the
+/// tags of what is there are checked, if the core has memory tagging.
+pub const TAGGED_SEGMENT: usize = 1 << 20;
+
 /// The signal of a notification's own timer.
 pub const TIMER: usize = 1 << 63;
 

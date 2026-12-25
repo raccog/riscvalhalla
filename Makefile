@@ -218,7 +218,7 @@ kernel:
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
 # sake.
-KERNEL_SCENARIOS := exit fault loop signals read
+KERNEL_SCENARIOS := exit fault loop signals read tags
 KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
