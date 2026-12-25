@@ -2,7 +2,6 @@ RISCV_PREFIX ?= riscv64-elf-
 BENCH_CC     ?= riscv64-unknown-elf-gcc
 BENCH_SRC    := $(CURDIR)/riscv-tests/benchmarks
 SIM_BIN      := target/debug/simulate
-XV6_BIN      := target/release/xv6
 LINUX_BIN    := target/release/linux
 PROFILE_SECS ?= 5
 PROFILER     ?= auto
@@ -23,7 +22,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -31,26 +30,15 @@ all:
 tests: riscv-tests riscv-arch-test
 	cargo test
 
-# Keep the timed runs sequential even under make -j.
-bench: bench-elfs xv6-riscv
-	@cargo bench --quiet --bench simulator
+bench: bench-cpu
 
 bench-cpu: bench-elfs
 	@cargo bench --quiet --bench simulator -- cpu
 
-bench-xv6: xv6-riscv
-	@cargo bench --quiet --bench simulator -- xv6
-
-# Keep profiled runs sequential even under make -j.
-profile: bench-elfs xv6-riscv
-	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench cpu
-	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench xv6
+profile: profile-cpu
 
 profile-cpu: bench-elfs
 	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench $(or $(PROFILE_BENCH),cpu)
-
-profile-xv6: xv6-riscv
-	@scripts/profile.sh --profiler "$(PROFILER)" --secs "$(PROFILE_SECS)" --out "$(PROFILE_OUT)" --bench xv6
 
 # The Berkeley benchmarks need C headers but supply their own runtime.
 # Preserve the declaration order of tohost and fromhost in common/syscalls.c.
@@ -66,10 +54,6 @@ bench-elfs:
 sim: riscv-tests riscv-arch-test
 	@cargo build --quiet --bin simulate
 	./$(SIM_BIN) $(SIM_ARGS) $(filter-out $@,$(MAKECMDGOALS))
-
-xv6: xv6-riscv
-	@cargo build --quiet --release --bin xv6
-	./$(XV6_BIN) $(XV6_ARGS) $(XV6_DIR)/kernel/kernel $(XV6_DIR)/fs.img
 
 opensbi:
 	@ISA=$(ISA) scripts/build-linux.sh opensbi
@@ -545,16 +529,3 @@ endif
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
-
-# Built from a copy with a patch, as xv6 expects PMP and Svadu. The copy is made anew when
-# the submodule's commit or the patch changes.
-XV6_DIR   := target/xv6
-XV6_PATCH := config/xv6/rva22.patch
-xv6-riscv:
-	@want="$$(git -C xv6-riscv rev-parse HEAD) $$(git hash-object $(XV6_PATCH))"; \
-	if [ "$$(cat $(XV6_DIR)/.source 2>/dev/null)" != "$$want" ]; then \
-		rm -rf $(XV6_DIR) && mkdir -p $(XV6_DIR) && \
-		git -C xv6-riscv archive HEAD | tar -x -C $(XV6_DIR) && \
-		patch -s -p1 -d $(XV6_DIR) <$(XV6_PATCH) && echo "$$want" >$(XV6_DIR)/.source; \
-	fi
-	$(MAKE) -C $(XV6_DIR) TOOLPREFIX=$(RISCV_PREFIX) kernel/kernel fs.img

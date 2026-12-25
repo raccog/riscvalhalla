@@ -8,16 +8,12 @@ repository. It is the single source of truth for agent instructions;
 
 ```
 make tests                 # build ISA suites and run cargo test
-make bench                 # run the CPU and xv6 benchmarks
+make bench                 # run the CPU benchmarks
 make bench-cpu             # Berkeley qsort and mm (BENCH_CC needs C library headers)
-make bench-xv6             # time boot to shell and a cat | grep | wc pipeline
-make profile               # profile CPU and xv6 benchmarks into target/profile/
-make profile-cpu           # profile qsort and mm (override with PROFILE_BENCH=qsort|mm)
-make profile-xv6           # profile xv6 boot and pipeline (PROFILE_SECS, PROFILER)
+make profile               # profile the CPU benchmarks into target/profile/
+make profile-cpu           # profile qsort and mm (PROFILE_BENCH=qsort|mm, PROFILE_SECS, PROFILER)
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
-make xv6-riscv             # build target/xv6/kernel/kernel and target/xv6/fs.img
-make xv6                   # build xv6-riscv and boot it in the simulator
 make riscv-arch-test ISA=rtl  # the same for what the RTL core has, which runs them too
 make opensbi               # build target/linux/fw_jump.bin from opensbi/
 make linux-kernel          # build target/linux/Image from linux/
@@ -70,14 +66,6 @@ anything starting with a dash, so options go through `SIM_ARGS`):
 cargo run --bin simulate -- --trace riscv-tests/isa/rv64ui-p-add
 cargo run --bin simulate -- --max-steps N <elf>
 make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
-```
-
-Boot an xv6-riscv kernel and disk image with the `xv6` binary target (or `make xv6`):
-
-```
-make xv6-riscv
-make xv6
-cargo run --release --bin xv6 -- target/xv6/kernel/kernel target/xv6/fs.img
 ```
 
 Boot OpenSBI and Linux with the `linux` binary target (or `make linux`):
@@ -198,11 +186,11 @@ below.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
 - `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`,
-  `setup_xv6_platform`, `load_xv6`, `setup_linux_platform`, `load_linux`) and
+  `setup_linux_platform`, `load_linux`) and
   memory-map constants (DRAM at `0x8000_0000`, Syscon at `0x0010_0000`, CLINT
   at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC
   IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1, HTIF `TOHOST_PASS`) shared
-  by `simulate`, `xv6`, `linux`, and the test harnesses.
+  by `simulate`, `linux`, and the test harnesses.
 - `src/commit.rs`, `src/lockstep.rs`, `src/spike.rs`, `src/spike_shim.cpp`,
   `tests/lockstep.rs` — lockstep comparison; see "Lockstep" below.
 - `src/bin/simulate.rs` — standalone CLI runner
@@ -210,13 +198,6 @@ below.
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
-- `src/bin/xv6.rs` — CLI runner (`xv6 [OPTIONS] <kernel-elf> [fs.img]`) that
-  boots xv6-riscv with 128 MiB contiguous DRAM, CLINT, PLIC, 16550 UART
-  console (interactive TTY with `Ctrl-A x` exit or scripted `--input`/`--until`),
-  VirtIO-blk disk image (in-memory by default, `--persist` to write back),
-  and Sstc (`stimecmp`). `make xv6-riscv` builds a copy of the submodule in
-  `target/xv6/` with `config/xv6/rva22.patch`: xv6 as it is writes to PMP CSRs and
-  relies on Svadu to set A and D, and the hart has neither.
 - `src/bin/linux.rs` — CLI runner (`linux [OPTIONS] <opensbi> <kernel> [initrd]`)
   that boots OpenSBI (`fw_jump.bin`/`.elf`) and a Linux `Image` (at
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom

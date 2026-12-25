@@ -12,7 +12,6 @@ pub const MAX_HARTS: usize = 4;
 pub const DRAM_BASE: u64 = 0x8000_0000;
 // rv64ssvnapot places its 64 KiB test region 2 MiB above DRAM_BASE.
 pub const DRAM_SIZE: u64 = 0x0040_0000;
-pub const XV6_DRAM_SIZE: u64 = 128 * 1024 * 1024;
 pub const LINUX_DRAM_SIZE: u64 = 256 * 1024 * 1024;
 // Standard RV64 OpenSBI `fw_jump` next-stage jump offset (2 MiB above DRAM_BASE).
 pub const LINUX_KERNEL_OFFSET: u64 = 0x0020_0000;
@@ -72,37 +71,6 @@ pub fn setup_arch_platform(hart: &mut Hart) {
         Box::new(Uart16550::new()),
     );
     hart.sync_bus_state();
-}
-
-/// Configure a hart for booting xv6-riscv on a QEMU-virt-compatible memory map:
-/// CLINT, PLIC, 16550 UART (IRQ 10), VirtIO-blk MMIO v2 (IRQ 1).
-pub fn setup_xv6_platform(hart: &mut Hart, disk: Vec<u8>) {
-    hart.bus
-        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
-    hart.bus
-        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
-    hart.bus.attach_with_irq(
-        UART_BASE,
-        UART_SIZE,
-        UART_IRQ,
-        Box::new(Uart16550::new()),
-    );
-    hart.bus.attach_with_irq(
-        VIRTIO0_BASE,
-        VIRTIO0_SIZE,
-        VIRTIO0_IRQ,
-        Box::new(VirtioBlk::new(disk)),
-    );
-    hart.sync_bus_state();
-}
-
-/// Allocate contiguous DRAM, load the xv6 kernel ELF, and attach all xv6
-/// peripherals.
-pub fn load_xv6(elf: &Elf, disk: Vec<u8>, dram_size: u64) -> Result<Hart, &'static str> {
-    let mut hart = Hart::new();
-    hart.load_elf_into_ram(elf, DRAM_BASE, dram_size)?;
-    setup_xv6_platform(&mut hart, disk);
-    Ok(hart)
 }
 
 /// Configuration for loading an OpenSBI + Linux boot environment.

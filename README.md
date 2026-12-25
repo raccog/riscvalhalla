@@ -17,7 +17,7 @@ suite needs a little more:
 
 ## Setup
 
-Initialize `riscv-tests`, `riscv-arch-test`, `xv6-riscv`, `opensbi`, `linux`, and `busybox`:
+Initialize `riscv-tests`, `riscv-arch-test`, `opensbi`, `linux`, and `busybox`:
 
     git submodule update --init --recursive --recommend-shallow
 
@@ -81,7 +81,6 @@ match. Without `ISA`, everything is built for the full simulator:
 
     make bench                 # run all benchmarks
     make bench-cpu             # Berkeley quicksort and matrix multiplication
-    make bench-xv6             # boot to the shell and run a Unix pipeline
 
 Each benchmark reports host wall time and millions of retired guest
 instructions per second (MIPS) using an optimized simulator. Build time
@@ -95,16 +94,10 @@ matrices and checks the result against a reference calculation. Each
 time covers guest entry through successful exit, including verification.
 The reported run is the median of 21 runs after one warmup.
 
-`bench-xv6` times one boot from loading the kernel and disk image to the
-first `$ ` prompt. It then separately times `cat README | grep xv6 | wc`
-through the next prompt and checks the line, word and byte counts.
-The disk runs in memory. Neither measurement requires interactive input.
-
 ### Profiling
 
-    make profile               # profile CPU and xv6 benchmarks
+    make profile               # profile the CPU benchmarks
     make profile-cpu           # profile Berkeley qsort and mm (or PROFILE_BENCH=qsort|mm)
-    make profile-xv6           # profile xv6 boot and pipeline
 
 Profiling builds the benchmark binary with the `profiling` Cargo profile
 (release optimizations plus debug info and frame pointers), loops the workload
@@ -152,16 +145,6 @@ wraps with `OF` clear sets `OF` and requests interrupt 13. Counting continues.
 Clear `mip.LCOFIP` (or delegated `sip.LCOFIP`) to acknowledge the interrupt.
 Read `scountovf` to identify the counters, reload them, and clear their
 `OF` bits to rearm.
-
-## Booting xv6-riscv
-
-Build the `xv6-riscv` kernel and filesystem image, from a patched copy in `target/xv6/`, and boot it (`Ctrl-A x` exits interactive mode):
-
-    make xv6-riscv
-    make xv6
-    cargo run --release --bin xv6 -- target/xv6/kernel/kernel target/xv6/fs.img
-
-Pass `--help` for scripted/headless options (`--input`, `--until`, `--max-steps`, `--persist`, `--dram-mb`, `--trace`), or pass them through `XV6_ARGS` (e.g. `make xv6 XV6_ARGS="--until 'init: starting sh'"`).
 
 ## Booting OpenSBI and Linux
 

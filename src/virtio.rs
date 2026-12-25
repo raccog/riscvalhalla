@@ -31,7 +31,7 @@ pub const VIRTIO_MMIO_CONFIG: u64 = 0x100;
 pub const VIRTIO_MAGIC: u32 = 0x7472_6976; // "virt"
 pub const VIRTIO_VERSION_MODERN: u32 = 2;
 pub const VIRTIO_DEVICE_ID_BLK: u32 = 2;
-// QEMU's vendor ID ("QEMU"), which xv6-riscv explicitly probes in virtio_disk_init.
+// QEMU's vendor ID ("QEMU"), which some drivers check.
 pub const VIRTIO_VENDOR_ID_QEMU: u32 = 0x554d_4551;
 
 pub const VIRTIO_QUEUE_NUM_MAX: u32 = 128;
@@ -516,7 +516,7 @@ mod tests {
         let data_addr = RAM_BASE + 0x5000;
         let status_addr = RAM_BASE + 0x6000;
 
-        // Configure queue 0 with size 8 (matching xv6).
+        // Configure queue 0 with size 8.
         bus.write(VIRTIO_BASE + VIRTIO_MMIO_QUEUE_SEL, 4, 0, Access::Store)
             .unwrap();
         bus.write(VIRTIO_BASE + VIRTIO_MMIO_QUEUE_NUM, 4, 8, Access::Store)

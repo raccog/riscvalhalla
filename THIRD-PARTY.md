@@ -17,7 +17,7 @@ listed here, which stays under its own license.
 
 ## Submodules
 
-`riscv-tests`, `riscv-arch-test`, `xv6-riscv`, `opensbi`, `busybox`, `linux` and `dropbear`
+`riscv-tests`, `riscv-arch-test`, `opensbi`, `busybox`, `linux` and `dropbear`
 are separate projects with licenses of their own, which are in their directories. Linux
 and BusyBox are under the GPL, version 2: whoever passes on the images that
 `make linux-images` or `make board-linux` builds has to offer their source too.

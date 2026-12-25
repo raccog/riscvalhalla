@@ -30,7 +30,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--bench cpu|qsort|mm|xv6] [--secs N] [--profiler auto|sample|perf|samply|xctrace] [--out DIR] [--top N]"
+      echo "Usage: $0 [--bench cpu|qsort|mm] [--secs N] [--profiler auto|sample|perf|samply|xctrace] [--out DIR] [--top N]"
       exit 0
       ;;
     *)
