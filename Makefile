@@ -240,10 +240,12 @@ kernel-tests: kernel kernel-testers
 	cargo test --release --features rtl --test kernel
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
-# against binutils.
-viewer-tests: riscv-tests
+# against binutils. The debug target has line numbers for the source view.
+DEBUG_TARGET := target/debug-target.elf
+viewer-tests: riscv-tests $(DEBUG_TARGET)
 	cargo test --release --features probe --test probe
-	cd viewer && OBJDUMP=$(RISCV_PREFIX)objdump DISASM_ELFS="$(addprefix $(CURDIR)/,$(filter-out %.dump,\
+	cd viewer && VIEWER_DEBUG_ELF=$(CURDIR)/$(DEBUG_TARGET) OBJDUMP=$(RISCV_PREFIX)objdump \
+		DISASM_ELFS="$(addprefix $(CURDIR)/,$(filter-out %.dump,\
 		$(wildcard $(foreach suite,$(DISASM_SUITES),riscv-tests/isa/$(suite)-p-*))))" cargo test --release
 DISASM_SUITES := $(addprefix rv64,ui um ua uc uf ud uzba uzbb uzbs uzicond uzfa mi si mzicbo ssvnapot)
 
@@ -390,7 +392,6 @@ tests/support/zkt.bin tests/support/tlb.bin tests/support/disk.bin: tests/suppor
 	$(RISCV_PREFIX)objcopy -O binary target/$*.elf $@
 
 # The debug module and the cores' debug mode, over the simulated JTAG port.
-DEBUG_TARGET := target/debug-target.elf
 $(DEBUG_TARGET): tests/debug/target.S
 	@mkdir -p $(@D)
 	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -g -nostdlib -static \
@@ -560,6 +561,8 @@ board-speed: $(SOC_DIR)/speed.elf
 soc-bench: $(SOC_SIM) $(RTL_BENCH_SIM)
 	tools/bench.py --sim $(SOC_SIM) $(RTL_BENCH_SIM)
 
+# Keep the assembler's line numbers for the viewer.
+riscv-tests: export RISCV_GCC ?= $(RISCV_PREFIX)gcc -g
 riscv-tests:
 	make -k -C riscv-tests/isa XLEN=64 RISCV_PREFIX=$(RISCV_PREFIX)
 

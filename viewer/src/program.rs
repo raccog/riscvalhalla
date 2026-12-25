@@ -13,6 +13,7 @@ use riscvalhalla::platform::{
 use riscvalhalla::{Access, Bus, Elf, Hart, Syscon, SysconAction};
 
 use crate::sim::{Config, Ended, Sim};
+use crate::source::Lines;
 use crate::symbols::Symbols;
 
 const DRAM_SIZE: u64 = 128 << 20;
@@ -43,6 +44,7 @@ enum Image {
 pub struct Program {
     pub name: String,
     pub symbols: Symbols,
+    pub(crate) lines: Vec<Lines>,
     pub tohost: Option<u64>,
     /// Linux's table of the functions that its system calls go to.
     pub system_calls: Option<u64>,
@@ -63,6 +65,7 @@ impl Program {
                     name: name(path),
                     tohost: elf.section(".tohost").map(|s| s.header.addr),
                     system_calls: system_calls(&symbols),
+                    lines: Lines::of(&elf, path).into_iter().collect(),
                     symbols,
                     image: Image::Elf(Box::new(elf)),
                 })
@@ -74,9 +77,15 @@ impl Program {
                 symbols,
             } => {
                 let elves: Vec<Elf> = symbols.iter().map(elf).collect::<Result<_, _>>()?;
+                let lines = elves
+                    .iter()
+                    .zip(symbols)
+                    .filter_map(|(elf, path)| Lines::of(elf, path))
+                    .collect();
                 let symbols = Symbols::of_all(&elves);
                 Ok(Self {
                     name: format!("Linux ({})", name(kernel)),
+                    lines,
                     tohost: None,
                     system_calls: system_calls(&symbols),
                     symbols,

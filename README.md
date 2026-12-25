@@ -70,6 +70,16 @@ every instruction and stopping at the first difference:
     make viewer ELF=riscv-tests/isa/rv64ui-p-add               # step through it on two cores in a window
     make viewer-linux                                          # the same with Linux, from its prompt on
 
+Open **Source** below the pipeline to follow all cores side by side. Click a core
+in its pane to see its pipeline and registers. **Center** returns to the current
+line after scrolling. The highlight follows commit, as **Run to** does. Each pane
+names the stage it shows when commit is empty.
+
+The viewer reads DWARF line numbers from the ELF (or Linux's `--symbols` files)
+and opens the source files on disk. Build with `-g` and keep those files available.
+Use `make -B riscv-tests` once to rebuild older test binaries with line numbers.
+Where a line or file is missing, the pane shows recent instructions instead.
+
 The simulator can be cut down to what the core has, with images and tests to
 match. Without `ISA`, everything is built for the full simulator:
 

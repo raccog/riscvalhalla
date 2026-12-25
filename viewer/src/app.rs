@@ -19,6 +19,7 @@ use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
 use crate::ram::{Format, Memory};
 use crate::sim::{Back, Config, Ended, Goal, Sim};
+use crate::source::SourceView;
 use crate::traps::Traps;
 use crate::words::{self, Status};
 
@@ -64,6 +65,7 @@ pub struct App {
     count: u64,
     tab: Tab,
     view: View,
+    code: SourceView,
     selected: Selected,
     pub memory: Memory,
     pub traps: Traps,
@@ -101,7 +103,7 @@ impl Palette {
         }
     }
 
-    fn stage(&self, stage: Stage) -> Color32 {
+    pub(crate) fn stage(&self, stage: Stage) -> Color32 {
         match stage {
             Stage::Decode => self.pick(0x4f86c6, 0x3b74b8),
             Stage::Execute => self.pick(0x3f9c8f, 0x23877a),
@@ -141,6 +143,7 @@ impl App {
             count: 1,
             tab: Tab::Integer,
             view: View::Cycles,
+            code: SourceView::default(),
             selected: [None; 2],
             memory: Memory::default(),
             traps: Traps::default(),
@@ -181,6 +184,7 @@ impl App {
                 self.skip = None;
             }
         }
+        self.code = SourceView::default();
         Ok(())
     }
 
@@ -1103,6 +1107,7 @@ impl eframe::App for App {
                         ui.weak("The core runs without its caches.");
                     }
                     View::Cycles => diagram(ui, sim, self.hart),
+                    View::Source => self.code.show(ui, sim, &mut self.hart),
                     View::Traps => {
                         if let Some((addr, space)) = self.traps.show(ui, sim, self.hart) {
                             (self.memory).go_in(&format!("{addr:x}"), space, Format::Doublewords);

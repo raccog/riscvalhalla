@@ -11,6 +11,7 @@ pub mod paging;
 pub mod program;
 pub mod ram;
 pub mod sim;
+mod source;
 pub mod symbols;
 pub mod traps;
 pub mod words;
