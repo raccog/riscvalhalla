@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, vec2};
+use eframe::egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
+use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
 use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
 
@@ -56,6 +57,33 @@ const ECHO: [u32; 14] = [
     0x00b7_87b3, // add a5,a5,a1
     0x00c7_b023, // sd a2,0(a5)
     0xfd9f_f06f, // j loop
+];
+
+/// Makes a page table of two pages of 1 GiB, each for the start of RAM: the one at 0 is for
+/// data. Then, in supervisor mode, it stores through that, makes it read-only, and only then
+/// tells the TLB.
+const PAGED: [u32; 21] = [
+    0x0001_0297, // auipc t0,0x10
+    0x2000_0337, // lui t1,0x20000
+    0x0cf3_031b, // addiw t1,t1,0xcf
+    0x0062_b823, // sd t1,16(t0)
+    0xb023_1361, // addi t1,t1,-8; sd t1,0(t0)
+    0x43a1_0062, // li t2,8
+    0xde13_13f2, // slli t2,t2,60; srli t3,t0,12
+    0xe3b3_00c2, // or t2,t2,t3
+    0x9073_01c3, // csrw satp,t2
+    0x4e05_1803, // li t3,1
+    0x1073_0e2e, // slli t3,t3,11; csrw mstatus,t3
+    0x0e97_300e, // auipc t4,0
+    0x0eb9_0000, // addi t4,t4,14
+    0x341e_9073, // csrw mepc,t4
+    0x3020_0073, // mret
+    0x0001_1137, // lui sp,0x11
+    0x0610_0513, // li a0,0x61
+    0x1371_e42a, // sd a0,8(sp); addi t1,t1,-4
+    0x0062_b023, // sd t1,0(t0)
+    0x1200_0073, // sfence.vma
+    0x0000_a001, // j .
 ];
 
 /// The least of an ELF file that has a program and `.tohost`.
@@ -571,6 +599,194 @@ fn shows_what_the_caches_and_predictor_hold() {
     }
 }
 
+/// Whether a text with this in it is on the screen.
+fn says(harness: &Harness<'_, App>, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).count() > 0
+}
+
+#[test]
+fn shows_memory_through_the_page_table() {
+    const TABLE: u64 = BASE + 0x1_0000;
+    let path = write_elf("paged.elf", &PAGED);
+    for config in [
+        Config::default(),
+        // This goes back by starting again.
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            caches: false,
+            ..Config::default()
+        },
+    ] {
+        let mut harness = window(App::new(
+            config.clone(),
+            Some(Source::Elf(path.clone())),
+            None,
+        ));
+        harness.run();
+        // Not the card of the stage.
+        harness
+            .get_by_role_and_label(Role::Button, "Memory")
+            .click();
+        harness.run();
+        let step = |harness: &mut Harness<'_, App>, key: Key, count: u32| {
+            for _ in 0..count {
+                harness.key_press(key);
+                harness.run();
+            }
+        };
+        assert!(says(&harness, "Machine mode uses physical addresses."));
+        assert!(says(&harness, "no memory"));
+
+        // The store of 0x61 at sp+8.
+        step(&mut harness, Key::ArrowDown, 21);
+        let place = "11000 is at 80011000, in a page of 1 GiB: rw---ad";
+        assert!(says(&harness, place), "{config:?}");
+        assert!(says(&harness, "0000000000000061"));
+        assert!(says(&harness, "........a......."));
+        // How a doubleword was before the last step, and is.
+        let old_and_new = |harness: &Harness<'_, App>, addr: u64| {
+            let (mut old, mut new) = ([0; 8], [0; 8]);
+            assert!(sim(harness).read_ram_before(addr, &mut old));
+            assert!(sim(harness).read_ram(addr, &mut new));
+            (u64::from_le_bytes(old), u64::from_le_bytes(new))
+        };
+        let stored = BASE + 0x1_1008;
+        assert_eq!(old_and_new(&harness, stored), (0, 0x61), "{config:?}");
+        step(&mut harness, Key::ArrowUp, 1);
+        assert_eq!(old_and_new(&harness, stored), (0x61, 0), "{config:?}");
+        step(&mut harness, Key::ArrowDown, 2);
+        assert_eq!(old_and_new(&harness, stored), (0x61, 0x61), "{config:?}");
+
+        // The page is read-only now, but not to the TLB.
+        step(&mut harness, Key::ArrowDown, 1);
+        assert!(says(&harness, "in a page of 1 GiB: r----ad"));
+        let outdated = "The data TLB still has 80011000 rw--d for it";
+        assert!(says(&harness, outdated), "{config:?}");
+        let (old, new) = (0x2000_00c7, 0x2000_00c3);
+        assert_eq!(old_and_new(&harness, TABLE), (old, new));
+        step(&mut harness, Key::ArrowDown, 2);
+        assert!(!says(&harness, outdated));
+
+        // From the entry to its table, and back.
+        harness.get_by_label_contains("in a page of 1 GiB").click();
+        harness.run();
+        harness.get_by_label("Show table").click();
+        harness.run();
+        assert!(says(&harness, "These are physical addresses."));
+        assert!(says(&harness, "  0 80000000 r----ad"));
+        assert!(says(&harness, "  2 80000000 rwx--ad"));
+        assert!(says(
+            &harness,
+            "510 of the 512 entries are 0, and left out."
+        ));
+        harness.get_by_label("Previous place").click();
+        harness.run();
+        assert!(says(&harness, "in a page of 1 GiB"));
+
+        // An address that nothing is mapped at, and one that cannot be.
+        for (text, answer) in [
+            (
+                "40000000",
+                "is not mapped: the entry of level 2 is not valid.",
+            ),
+            (
+                "8000000000",
+                "is not mapped: bits 63 to 39 are not all the same as bit 38.",
+            ),
+            ("t0", "80010000 is at 80010000"),
+            (
+                "nowhere",
+                "The program has no register, function or variable nowhere.",
+            ),
+        ] {
+            harness.state_mut().memory.go(text);
+            harness.run();
+            assert!(says(&harness, answer), "{text}");
+        }
+    }
+}
+
+/// To what a register that was clicked on points to, and to what that points to.
+#[test]
+fn follows_registers_and_pointers() {
+    let path = write_elf("follows.elf", &SUM);
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
+    harness.run();
+    for _ in 0..2 {
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+    }
+    harness.get_by_label("0000000080000040").click();
+    harness.run();
+    assert!(says(&harness, "80000040"));
+    assert!(says(&harness, "0000000600000005"));
+    // It moves with the register, by four each time.
+    for _ in 0..5 {
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+    }
+    assert_eq!(sim(&harness).registers(0).x[10], BASE + 0x44);
+    harness.get_by_label("4 bytes").click();
+    harness.run();
+    assert!(says(&harness, "80000044"));
+    harness.get_by_label("00000006");
+    harness.get_by_label("Bytes").click();
+    harness.run();
+    assert!(harness.query_all_by_label("06").count() == 1);
+
+    // Scrolling, by a page and with the wheel, and back. The first row says where it is: only its
+    // address has a space after it.
+    let first = |harness: &Harness<'_, App>| {
+        let rows = harness.query_all_by_label_contains("80000");
+        let addrs = rows.filter_map(|row| {
+            let text = NodeT::accesskit_node(&row).value()?;
+            u64::from_str_radix(text.strip_suffix(' ')?, 16).ok()
+        });
+        addrs.min().unwrap()
+    };
+    let start = first(&harness);
+    assert_eq!(start, BASE + 0x44);
+    harness.get_by_label("Page down").click();
+    harness.run();
+    let page = first(&harness) - start;
+    assert!(page > 0 && page.is_multiple_of(16), "{page:x}");
+    harness.key_press(Key::PageUp);
+    harness.run();
+    assert_eq!(first(&harness), start);
+    harness.get_by_label("06").hover();
+    harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Wheel,
+    });
+    harness.run_steps(10);
+    assert!(first(&harness) > start);
+    harness.get_by_label("Unscroll").click();
+    harness.run_steps(10);
+    assert_eq!(first(&harness), start);
+
+    // With the next load, the line of the first has long come. The mouse has to come from
+    // somewhere else, and be still for longer than `run` takes.
+    for _ in 0..5 {
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+    }
+    harness.get_by_label("Page up").hover();
+    harness.run_steps(1);
+    harness.get_by_label("07").hover();
+    harness.run_steps(10);
+    assert!(says(&harness, "In core 0's data cache, exclusive."));
+}
+
 /// The sum shows that the core got the program's data.
 #[test]
 fn sums() {
@@ -713,6 +929,27 @@ fn goes_back_a_long_way() {
     assert_eq!((start.cycle, sim.can_go_back()), (sim.began, false));
 }
 
+/// Follows the addresses that the TLBs of a core have through the page table. Returns how many
+/// there are, and for how many the TLB has something else.
+fn follow_tlbs(sim: &Sim, hart: usize) -> (usize, usize) {
+    let table = Table::of(&sim.registers(hart), Space::Paged).unwrap();
+    let core = &sim.contents().harts[hart];
+    let entries = (core.tlbs.iter().flatten()).chain(&core.l2_tlb);
+    let walks = entries.filter(|entry| entry.valid).map(|entry| {
+        let va = entry.va & !(entry.size() - 1);
+        let walk = table.walk(va, |addr| {
+            let mut bytes = [0; 8];
+            (sim.read_ram(addr, &mut bytes)).then_some(u64::from_le_bytes(bytes))
+        });
+        !table.outdated(va, &walk, core).is_empty()
+    });
+    let walks: Vec<bool> = walks.collect();
+    (
+        walks.len(),
+        walks.iter().filter(|outdated| **outdated).count(),
+    )
+}
+
 /// Needs the images: VIEWER_LINUX is the directory. With VIEWER_CHECK every instruction is
 /// compared with the simulator.
 #[test]
@@ -776,6 +1013,14 @@ fn linux_takes_commands() {
         let decode = now.probe(hart).stage(Stage::Decode);
         assert_eq!(now.program.symbols.at(decode.pc).unwrap(), "vfs_mkdir");
         println!("{harts} cores, vfs_mkdir: {:?}", start.elapsed());
+        // Its first argument is a variable of the kernel.
+        assert_eq!(now.registers(hart).privilege, 1);
+        harness
+            .get_by_role_and_label(Role::Button, "Memory")
+            .click();
+        harness.state_mut().memory.go("a0");
+        harness.run();
+        assert!(says(&harness, "(nop_mnt_idmap) is at 80"));
         harness.key_press(Key::Space);
         wait(&mut harness, "made2");
         harness.key_press(Key::Space);
@@ -788,6 +1033,12 @@ fn linux_takes_commands() {
         wait(&mut harness, "gone2");
         harness.key_press(Key::Space);
         harness.run();
+        for hart in 0..harts {
+            let (count, outdated) = follow_tlbs(self::sim(&harness), hart);
+            println!("core {hart}: {outdated} of {count} in the TLBs are outdated");
+            // Linux may be late to tell a TLB that a page can do more, but that is rare.
+            assert!(count > 0 && outdated * 10 <= count);
+        }
         // Back over both skips.
         let sim = harness.state_mut().sim.as_mut().unwrap();
         for _ in 0..2 {
@@ -803,7 +1054,8 @@ fn linux_takes_commands() {
 }
 
 /// Pictures of a program after some instructions and then cycles, with something open:
-/// VIEWER_ELF, VIEWER_STEPS, VIEWER_CYCLES and VIEWER_VIEW, and where to put them, VIEWER_OUT.
+/// VIEWER_ELF, VIEWER_STEPS, VIEWER_CYCLES and VIEWER_VIEW, which is what to click on, with
+/// commas between, and where to put them, VIEWER_OUT. VIEWER_AT is for the view of memory.
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
 /// VIEWER_SKIP and ran to VIEWER_TO. This needs a GPU or a software Vulkan.
 #[test]
@@ -857,6 +1109,9 @@ fn pictures() {
         }
         let goal = Goal::instructions(hart, steps.saturating_sub(1));
         sim.run(goal, std::time::Duration::from_secs(600));
+        if let Ok(at) = std::env::var("VIEWER_AT") {
+            app.memory.go_to_register(&at);
+        }
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))
             .with_pixels_per_point(2.0)
@@ -875,8 +1130,14 @@ fn pictures() {
             harness.run();
         }
         if let Ok(view) = std::env::var("VIEWER_VIEW") {
-            harness.get_by_label(&view).click();
-            harness.run();
+            for label in view.split(',') {
+                // A button rather than a text that says the same.
+                (harness.get_all_by_label_contains(label))
+                    .min_by_key(|node| NodeT::accesskit_node(node).role() == Role::Label)
+                    .unwrap()
+                    .click();
+                harness.run();
+            }
         }
         let picture = harness.render().unwrap();
         picture

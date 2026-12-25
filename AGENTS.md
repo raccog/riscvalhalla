@@ -682,8 +682,8 @@ Dhrystone also spends 2% in the divider, and CoreMark 4% waiting for products.
 
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
-from, the registers and CSRs with what has changed, a diagram of the last instructions, and
-what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, forwards
+from, the registers and CSRs with what has changed, a diagram of the last instructions,
+memory, and what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, forwards
 and back, and runs to a function or address. It is a workspace of its own, so that this crate
 has no dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
 
@@ -704,6 +704,16 @@ has no dependencies. `--harts 2` shows either of two cores, and `--check` runs i
   to, and with the jumps. After a change to the pipeline, the caches, the TLBs or the
   predictor, change `probe.sv` and `contents.sv`, and run it.
 - Registers and CSRs are as the instruction in the write stage leaves them.
+- "Memory" shows what is at an address, function, variable or register, of which it follows
+  the value, and `satp` stands for its page table. It is RAM as programs see it
+  (`Machine::system`), so also what is only in a cache yet, and as the last cycle leaves it: a
+  store is made in commit, before its instruction is in the write stage. Devices are not read.
+- What has changed in memory comes from `Machine::mark_ram`, which has pages copied before they
+  are written. Where another `Sim` takes the place of the one from before, on some ways back,
+  that one's memory is kept until the next step.
+- `viewer/src/paging.rs` goes through the page table by the rules of `ptw.sv`, and says what is
+  wrong if that fails. Its test compares it with the simulator. If the walker changes, change
+  it too. It also finds what a TLB still has from before the page table was changed.
 - "Run to" stops when the instruction there reaches commit, not decode: what is in the stages
   before may yet be dropped, and only then has everything older finished, so that the
   registers are as it finds them.

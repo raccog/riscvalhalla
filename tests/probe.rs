@@ -2,7 +2,8 @@
 //! while a `Timeline` follows every instruction, and what comes out at the end is compared
 //! with what the core retires.
 //!
-//! And a core that goes back to a cycle must be as it was then, and do the same again.
+//! And a core that goes back to a cycle must be as it was then, and do the same again. What
+//! it says that RAM held before is compared with a copy of it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, VecDeque};
@@ -295,6 +296,13 @@ fn cycle_and_look(core: &mut RtlCore, harts: usize) -> u64 {
     hash((seen, contents, memory.finish()))
 }
 
+fn ram(core: &RtlCore) -> Vec<u8> {
+    let mut bytes = vec![0; DRAM_SIZE as usize];
+    let bus = &core.machine.system.bus;
+    bus.dma_read_bytes(DRAM_BASE, &mut bytes).unwrap();
+    bytes
+}
+
 #[test]
 fn goes_back_and_does_the_same_again() {
     const LAST: u64 = 20_000;
@@ -331,11 +339,15 @@ fn goes_back_and_does_the_same_again() {
         };
         run_to(&mut core, &mut history, LAST);
         let mut rng = Rng::new(seed);
+        let mut changed = 0;
         for _ in 0..8 {
             let now = core.cycles();
             let target = rng.next() % now;
             let kept: Vec<u64> = history.cycles().collect();
             let from = *kept.iter().rfind(|&&cycle| cycle <= target).unwrap();
+            // The way back changes RAM too.
+            let marked = ram(&core);
+            core.machine.mark_ram();
             let with = history.go_back(&mut core, |cycle, _| cycle <= target);
             assert_eq!(with, Some(&from));
             assert_eq!(core.cycles(), from);
@@ -346,7 +358,14 @@ fn goes_back_and_does_the_same_again() {
             if rng.next().is_multiple_of(2) {
                 run_to(&mut core, &mut history, (target + 6000).min(LAST));
             }
+            let mut before = vec![0; DRAM_SIZE as usize];
+            for (page, bytes) in before.chunks_mut(4096).enumerate() {
+                assert!((core.machine).read_marked(DRAM_BASE + 4096 * page as u64, bytes));
+            }
+            assert!(before == marked, "seed {seed}, back to {target}");
+            changed += (before != ram(&core)) as u32;
         }
+        assert!(changed > 0, "seed {seed}");
         run_to(&mut core, &mut history, LAST);
         // Fewer than one for each interval.
         assert!(history.cycles().count() < 20);

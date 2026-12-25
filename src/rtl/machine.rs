@@ -90,6 +90,9 @@ impl Made {
     }
 }
 
+#[cfg(feature = "probe")]
+type Page = [u8; PAGE_SIZE as usize];
+
 /// What a hart's page-table walker has read since its last SFENCE.VMA, by address.
 pub type Walked = HashMap<u64, Vec<u64>>;
 
@@ -164,6 +167,9 @@ pub struct Machine {
     /// What was in RAM before it was written, if anyone wants to go back.
     #[cfg(feature = "probe")]
     overwritten: Option<HashMap<u64, u64>>,
+    /// The pages of RAM written since `mark_ram`, as they were then. None before the first.
+    #[cfg(feature = "probe")]
+    marked: Option<HashMap<u64, Box<Page>>>,
 }
 
 /// All of a machine but what is in its memories.
@@ -264,6 +270,8 @@ impl Machine {
             io_accesses: 0,
             #[cfg(feature = "probe")]
             overwritten: None,
+            #[cfg(feature = "probe")]
+            marked: None,
             system,
         })
     }
@@ -371,6 +379,7 @@ impl Machine {
             cycles,
             io_accesses,
             overwritten: _,
+            marked: _,
         } = self;
         let saved = SavedMachine {
             model: model.save(),
@@ -405,6 +414,7 @@ impl Machine {
     pub fn restore(&mut self, saved: &SavedMachine, overwritten: &Overwritten) {
         self.take_overwritten();
         for (&addr, &old) in &overwritten.seen {
+            self.keep_marked(addr);
             let written = self.system.bus.write(addr, 8, old, Access::Store);
             written.expect("RAM that was written before");
         }
@@ -426,14 +436,50 @@ impl Machine {
     /// Before RAM is written.
     #[cfg(feature = "probe")]
     fn keep_old(&mut self, request: &DataRequest) {
+        if !request.write || request.bytes == 0 || self.system.bus.is_mmio(request.addr) {
+            return;
+        }
+        self.keep_marked(request.addr);
         if let Some(overwritten) = &mut self.overwritten
-            && request.write
-            && request.bytes != 0
-            && !self.system.bus.is_mmio(request.addr)
             && let Ok(old) = self.system.bus.read(request.addr, 8, Access::Load)
         {
             overwritten.entry(request.addr).or_insert(old);
         }
+    }
+
+    /// Whole pages, as a long run writes to the same ones again and again: there are never
+    /// more of them than RAM has.
+    #[cfg(feature = "probe")]
+    fn keep_marked(&mut self, addr: u64) {
+        let page = addr & !(PAGE_SIZE - 1);
+        let Some(marked) = &mut self.marked else {
+            return;
+        };
+        if marked.contains_key(&page) {
+            return;
+        }
+        let mut old = Box::new([0; PAGE_SIZE as usize]);
+        if self.system.bus.dma_read_bytes(page, &mut old[..]).is_ok() {
+            marked.insert(page, old);
+        }
+    }
+
+    /// From here on, `read_marked` tells what RAM held now.
+    #[cfg(feature = "probe")]
+    pub fn mark_ram(&mut self) {
+        self.marked = Some(HashMap::new());
+    }
+
+    /// What was in a part of a page of RAM at the last `mark_ram`, as programs saw it. False
+    /// if there is no RAM.
+    #[cfg(feature = "probe")]
+    pub fn read_marked(&self, addr: u64, bytes: &mut [u8]) -> bool {
+        let (page, at) = (addr & !(PAGE_SIZE - 1), (addr % PAGE_SIZE) as usize);
+        match self.marked.as_ref().and_then(|marked| marked.get(&page)) {
+            Some(old) => bytes.copy_from_slice(&old[at..at + bytes.len()]),
+            None => return self.system.bus.dma_read_bytes(addr, bytes).is_ok(),
+        }
+        true
     }
 
     /// Makes an access to RAM, with a note of the code that it changes.

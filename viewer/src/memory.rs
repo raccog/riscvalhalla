@@ -1,5 +1,5 @@
 //! What the caches, the TLBs and the branch predictor hold: a view for each, below the
-//! stages. It is what the last cycle left, and what has changed since the last step stands out.
+//! stages. That of memory itself is in `ram.rs`. It is what the last cycle left, and what has changed since the last step stands out.
 
 use eframe::egui::{
     Align2, Color32, FontId, Grid, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
@@ -15,6 +15,7 @@ use crate::sim::Sim;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Cycles,
+    Memory,
     Data,
     Instructions,
     Shared,
@@ -23,8 +24,9 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 6] = [
+    pub const ALL: [(Self, &str); 7] = [
         (Self::Cycles, "Last cycles"),
+        (Self::Memory, "Memory"),
         (Self::Data, "Data cache"),
         (Self::Instructions, "Instruction cache"),
         (Self::Shared, "Shared cache"),
@@ -94,8 +96,26 @@ fn outline_key(ui: &mut Ui) {
     });
 }
 
+/// The caches of the cores that have the line at an address, in words.
+pub(crate) fn held_by(sim: &Sim, addr: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for (hart, contents) in sim.contents().harts.iter().enumerate() {
+        for (cache, name) in contents.caches.iter().zip(["instruction", "data"]) {
+            let same = |l: &&Line| l.is_valid() && l.addr == addr;
+            if let Some(found) = cache.iter().flatten().find(same) {
+                let state = match name {
+                    "data" => format!(", {}", state_name(found.state())),
+                    _ => String::new(),
+                };
+                out.push(format!("In core {hart}'s {name} cache{state}."));
+            }
+        }
+    }
+    out
+}
+
 /// A text that stands out if it is about something that has changed.
-fn marked(ui: &mut Ui, text: String, changed: bool) {
+pub(crate) fn marked(ui: &mut Ui, text: String, changed: bool) {
     let mut text = mono(text);
     if changed {
         text = text.background_color(Palette::of(ui).changed()).strong();
@@ -430,17 +450,8 @@ pub fn shared(ui: &mut Ui, sim: &Sim) {
                     SharedLine { ahead: true, .. } => "Read ahead, not used yet.",
                     _ => "As in memory.",
                 });
-                for (hart, contents) in sim.contents().harts.iter().enumerate() {
-                    for (cache, name) in contents.caches.iter().zip(["instruction", "data"]) {
-                        let same = |l: &&Line| l.is_valid() && l.addr == line.addr;
-                        if let Some(found) = cache.iter().flatten().find(same) {
-                            let state = match name {
-                                "data" => format!(", {}", state_name(found.state())),
-                                _ => String::new(),
-                            };
-                            ui.label(format!("Also in core {hart}'s {name} cache{state}."));
-                        }
-                    }
+                for holder in held_by(sim, line.addr) {
+                    ui.label(holder);
                 }
             });
         }

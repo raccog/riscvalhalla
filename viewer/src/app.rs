@@ -15,6 +15,7 @@ use riscvalhalla::rtl::probe::{End, Probe, Stage};
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
+use crate::ram::Memory;
 use crate::sim::{Back, Config, Ended, Goal, Sim};
 use crate::words::{self, Status};
 
@@ -61,6 +62,7 @@ pub struct App {
     tab: Tab,
     view: View,
     selected: Selected,
+    pub memory: Memory,
     input: String,
     /// The address or function to run to, as it was typed, and what is wrong with it.
     target: String,
@@ -84,7 +86,7 @@ impl Palette {
         Color32::from_rgb(r, g, b)
     }
 
-    fn status(&self, status: Status) -> Color32 {
+    pub(crate) fn status(&self, status: Status) -> Color32 {
         match status {
             Status::Moves => self.pick(0x5fc98b, 0x1c7c45),
             Status::Waits => self.pick(0xf0b14a, 0x9a5b00),
@@ -135,6 +137,7 @@ impl App {
             tab: Tab::Integer,
             view: View::Cycles,
             selected: [None; 2],
+            memory: Memory::default(),
             input: String::new(),
             target: String::new(),
             target_error: None,
@@ -242,7 +245,6 @@ impl App {
             && self.skip.is_none()
         {
             self.error = None;
-            sim.mark();
             match sim.go_back(back) {
                 Ok(goal) => self.goal = Some(goal),
                 Err(message) => self.error = Some(message),
@@ -604,6 +606,7 @@ impl App {
         };
         let palette = Palette::of(ui);
         let is_float = self.tab == Tab::Float;
+        let mut clicked = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let grid = Grid::new(("registers", self.tab as u8)).num_columns(3);
             grid.spacing(vec2(12.0, 2.0)).show(ui, |ui| {
@@ -612,9 +615,17 @@ impl App {
                     if value != old {
                         text = text.background_color(palette.changed()).strong();
                     }
-                    ui.label(mono(name).strong());
+                    ui.label(mono(&name).strong());
                     ui.label(mono(number).weak());
-                    ui.label(text).on_hover_ui(|ui| {
+                    let sense = match is_float {
+                        true => Sense::hover(),
+                        false => Sense::click(),
+                    };
+                    let shown = ui.add(Label::new(text).sense(sense));
+                    if shown.clicked() {
+                        clicked = Some(name);
+                    }
+                    shown.on_hover_ui(|ui| {
                         if is_float {
                             let single = f32::from_bits(value as u32);
                             ui.label(mono(format!("double {}", f64::from_bits(value))));
@@ -627,11 +638,18 @@ impl App {
                         if value != old {
                             ui.label(mono(format!("was {old:016x}")));
                         }
+                        if !is_float {
+                            ui.weak("Click to see the memory there.");
+                        }
                     });
                     ui.end_row();
                 }
             });
         });
+        if let Some(name) = clicked {
+            self.memory.go_to_register(&name);
+            self.view = View::Memory;
+        }
     }
 
     fn console(&mut self, ui: &mut Ui) {
@@ -1011,6 +1029,7 @@ impl eframe::App for App {
                         ui.weak("The core runs without its caches.");
                     }
                     View::Cycles => diagram(ui, sim, self.hart),
+                    View::Memory => self.memory.show(ui, sim, self.hart),
                     View::Data => memory::cache(ui, sim, self.hart, 1, &mut self.selected),
                     View::Instructions => memory::cache(ui, sim, self.hart, 0, &mut self.selected),
                     View::Shared => memory::shared(ui, sim),

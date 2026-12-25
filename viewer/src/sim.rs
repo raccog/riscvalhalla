@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use riscvalhalla::Hart;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::rtl::contents::Contents;
 use riscvalhalla::rtl::handover::{ROM, can_hand_back, hand_back, hand_over};
 use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
+use riscvalhalla::{Bus, Hart};
 
 use crate::program::{Program, Skip, look_outside};
 
@@ -177,6 +177,9 @@ pub struct Sim {
     /// What the caches and predictors hold now, and what they held at the last `mark`.
     contents: Contents,
     contents_before: Contents,
+    /// The RAM and devices of the machine at the last `mark`, if this has taken its place
+    /// since. Otherwise the machine knows what its RAM held.
+    ram_before: Option<Bus>,
     /// The cycle in which the first instruction reached decode.
     pub began: u64,
 }
@@ -274,6 +277,7 @@ impl Sim {
             typed_given: 0,
             ended: None,
             contents_before: contents.clone(),
+            ram_before: None,
             contents,
             began: 0,
         };
@@ -345,6 +349,36 @@ impl Sim {
             .map(|hart| self.registers(hart))
             .collect();
         self.contents_before.clone_from(&self.contents);
+        self.core.machine.mark_ram();
+        self.ram_before = None;
+    }
+
+    /// Reads RAM as programs see it, even if that is only in a cache yet. The part may not
+    /// cross pages. Returns false where there is none.
+    pub fn read_ram(&self, addr: u64, bytes: &mut [u8]) -> bool {
+        let bus = &self.core.machine.system.bus;
+        bus.dma_read_bytes(addr, bytes).is_ok()
+    }
+
+    /// As it was at the last `mark`.
+    pub fn read_ram_before(&self, addr: u64, bytes: &mut [u8]) -> bool {
+        match &self.ram_before {
+            Some(bus) => bus.dma_read_bytes(addr, bytes).is_ok(),
+            None => self.core.machine.read_marked(addr, bytes),
+        }
+    }
+
+    /// Whether there is a device, which a read could change.
+    pub fn is_device(&self, addr: u64) -> bool {
+        self.core.machine.system.bus.is_mmio(addr)
+    }
+
+    /// Puts another in its place, which shows what has changed since this one's last `mark`.
+    fn replace(&mut self, with: Self) {
+        let old = std::mem::replace(self, with);
+        self.before = old.before;
+        self.contents_before = old.contents_before;
+        self.ram_before = Some(old.core.machine.system.bus);
     }
 
     /// Types something at the machine's console. What was typed later, before going back, is
@@ -392,16 +426,15 @@ impl Sim {
 
     /// Goes back to a state from before the place to go to, or to the start. The goal that it
     /// returns leads from there to that place. If it is at the start already, that is before
-    /// the skip there.
+    /// the skip there. Changes are changes from what there is now.
     pub fn go_back(&mut self, back: Back) -> Result<Goal, String> {
+        self.mark();
         let first = self.first();
         if self.cycles() <= first {
             if let Way::From(earlier, _) = &mut self.way
-                && let Some(mut earlier) = earlier.take()
+                && let Some(earlier) = earlier.take()
             {
-                earlier.before = std::mem::take(&mut self.before);
-                earlier.contents_before = self.contents_before.clone();
-                *self = *earlier;
+                self.replace(*earlier);
             }
             return Ok(Goal::ToCycle(self.cycles()));
         }
@@ -447,9 +480,7 @@ impl Sim {
                 }
             };
             start.typed = std::mem::take(&mut self.typed);
-            start.before = std::mem::take(&mut self.before);
-            start.contents_before = self.contents_before.clone();
-            *self = start;
+            self.replace(start);
         }
         Ok(goal)
     }
