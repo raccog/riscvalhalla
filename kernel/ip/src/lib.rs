@@ -4,9 +4,12 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod arp;
+pub mod checksum;
 pub mod ethernet;
 #[cfg(test)]
 mod fake;
+pub mod icmp;
+pub mod ipv4;
 mod link;
 #[cfg(test)]
 mod tests;
@@ -30,18 +33,24 @@ pub struct Connection(pub usize);
 pub struct Stack {
     mac: [u8; 6],
     address: Option<[u8; 4]>,
+    ip_id: u16,
     arp: arp::Arp,
     frame: Buffer,
+    tx: Buffer,
+    tx_len: usize,
 }
 
 impl Stack {
     /// So far `random` is only the time since the start, so others may guess it.
-    pub fn new(mac: [u8; 6], _random: u64) -> Self {
+    pub fn new(mac: [u8; 6], random: u64) -> Self {
         Self {
             mac,
             address: FIXED_ADDRESS,
+            ip_id: random as u16,
             arp: arp::Arp::new(),
             frame: Buffer([0; FRAME]),
+            tx: Buffer([0; FRAME]),
+            tx_len: 0,
         }
     }
 
@@ -56,6 +65,7 @@ impl Stack {
     pub fn set_address(&mut self, address: Option<[u8; 4]>) {
         if self.address != address {
             self.address = address;
+            self.tx_len = 0;
             self.arp.on_address_change(address);
         }
     }
@@ -63,13 +73,17 @@ impl Stack {
     /// Handles every frame that has come, and sends what is due. Returns the time at which it has
     /// to be called again even if nothing comes.
     pub fn poll(&mut self, link: &mut impl Link, now: u64) -> Option<u64> {
+        self.flush_tx(link);
         self.arp.flush_replies(link, self.mac, self.address);
         // All have to be taken, or the driver runs out of buffers.
         while let Some(length) = link.receive(&mut self.frame.0) {
             self.handle_frame(length, now);
+            self.flush_tx(link);
             self.arp.flush_replies(link, self.mac, self.address);
         }
-        self.arp.flush_requests(link, self.mac, self.address, now);
+        if self.tx_len == 0 {
+            self.arp.flush_requests(link, self.mac, self.address, now);
+        }
         self.arp.next_timer(self.address, now)
     }
 
@@ -112,6 +126,12 @@ impl Stack {
     /// Sends what was written before, and then closes.
     pub fn close(&mut self, _connection: Connection) {}
 
+    fn flush_tx(&mut self, link: &mut impl Link) {
+        if self.tx_len > 0 && link.send(&self.tx.0[..self.tx_len]) {
+            self.tx_len = 0;
+        }
+    }
+
     fn handle_frame(&mut self, length: usize, now: u64) {
         let Some(frame) = ethernet::Frame::parse(&self.frame.0[..length]) else {
             return;
@@ -119,8 +139,64 @@ impl Stack {
         if !ethernet::is_for(frame.dst, self.mac) {
             return;
         }
-        if frame.ethertype == ethernet::ETHERTYPE_ARP {
-            self.arp.receive(frame.payload, self.mac, self.address, now);
+        let src_mac = frame.src;
+        match frame.ethertype {
+            ethernet::ETHERTYPE_ARP => {
+                self.arp.receive(frame.payload, self.mac, self.address, now);
+            }
+            ethernet::ETHERTYPE_IPV4 => {
+                self.handle_ipv4(src_mac, length);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ipv4(&mut self, src_mac: [u8; 6], frame_len: usize) {
+        let Some(our_ip) = self.address else {
+            return;
+        };
+        let Some(packet) = ipv4::Packet::parse(&self.frame.0[ethernet::HEADER_LEN..frame_len])
+        else {
+            return;
+        };
+        if packet.dst != our_ip
+            || !ethernet::is_unicast(src_mac)
+            || src_mac == self.mac
+            || !ipv4::is_unicast(packet.src)
+            || packet.src == our_ip
+        {
+            return;
+        }
+        if packet.protocol != ipv4::PROTO_ICMP {
+            return;
+        }
+        let Some(icmp::Packet::EchoRequest { id, seq, data }) = icmp::Packet::parse(packet.payload)
+        else {
+            return;
+        };
+        if self.tx_len > 0 {
+            return;
+        }
+        let Some(icmp_len) = icmp::HEADER_LEN.checked_add(data.len()) else {
+            return;
+        };
+        let ip_id = self.ip_id;
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let reply = icmp::Packet::EchoReply { id, seq, data };
+        let Some(ip_payload) = ipv4::write_frame(
+            &mut self.tx.0,
+            src_mac,
+            self.mac,
+            our_ip,
+            packet.src,
+            ipv4::PROTO_ICMP,
+            ip_id,
+            icmp_len,
+        ) else {
+            return;
+        };
+        if reply.write(ip_payload).is_some() {
+            self.tx_len = ethernet::HEADER_LEN + ipv4::HEADER_LEN + icmp_len;
         }
     }
 }

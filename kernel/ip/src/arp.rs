@@ -442,9 +442,5 @@ impl Arp {
 
 /// Whether `ip` is a valid unicast peer IPv4 address suitable for caching or resolution.
 fn is_cacheable_ip(ip: [u8; 4], own_ip: Option<[u8; 4]>) -> bool {
-    ip != [0, 0, 0, 0]
-        && ip != [255, 255, 255, 255]
-        && ip[0] != 127
-        && ip[0] & 0xf0 != 0xe0
-        && Some(ip) != own_ip
+    crate::ipv4::is_unicast(ip) && Some(ip) != own_ip
 }
