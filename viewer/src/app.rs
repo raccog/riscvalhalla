@@ -18,10 +18,13 @@ use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
 use crate::ram::{Format, Memory};
-use crate::sim::{Back, Config, Ended, Goal, Sim};
+use crate::sim::{Back, Config, Ended, Goal, Search, Sim, Watch};
 use crate::source::SourceView;
 use crate::traps::Traps;
 use crate::words::{self, Status};
+
+mod watch;
+pub(crate) use watch::watch_menu;
 
 /// How long to simulate before the window is drawn again.
 const FRAME: Duration = Duration::from_millis(12);
@@ -58,6 +61,8 @@ pub struct App {
     pub skip: Option<Skip>,
     error: Option<String>,
     goal: Option<Goal>,
+    search: Option<Search>,
+    report: Option<watch::Report>,
     speed: Option<u32>,
     /// Of a slow run, the time not yet simulated.
     owed: f32,
@@ -137,6 +142,8 @@ impl App {
             skip: None,
             error: None,
             goal: None,
+            search: None,
+            report: None,
             speed: None,
             owed: 0.0,
             hart: 0,
@@ -162,6 +169,8 @@ impl App {
     /// on.
     pub fn open(&mut self, source: Source, place: Option<Place>) {
         self.goal = None;
+        self.search = None;
+        self.report = None;
         self.target_error = None;
         self.error = None;
         // Whatever it was, it may be right after a restart.
@@ -231,7 +240,7 @@ impl App {
     }
 
     pub fn is_running(&self) -> bool {
-        self.goal.is_some()
+        self.goal.is_some() || self.search.is_some()
     }
 
     fn has_ended(&self) -> bool {
@@ -244,6 +253,7 @@ impl App {
             && self.skip.is_none()
         {
             self.error = None;
+            self.report = None;
             sim.mark();
             self.goal = Some(goal);
             self.owed = 0.0;
@@ -256,6 +266,7 @@ impl App {
             && self.skip.is_none()
         {
             self.error = None;
+            self.report = None;
             match sim.go_back(back) {
                 Ok(goal) => self.goal = Some(goal),
                 Err(message) => self.error = Some(message),
@@ -290,6 +301,7 @@ impl App {
     fn skip_to_target(&mut self) {
         let Some(sim) = &mut self.sim else { return };
         self.error = None;
+        self.report = None;
         match Skip::onward(sim, &Place::Code(self.target.clone())) {
             Ok(skip) => self.skip = Some(skip),
             Err(message) => self.target_error = Some(message),
@@ -595,7 +607,7 @@ impl App {
 
     /// While the simulator goes on, what is shown is where it began.
     fn fade(&self, ui: &mut Ui) {
-        if self.skip.is_some() {
+        if self.skip.is_some() || self.search.is_some() {
             ui.disable();
         }
     }
@@ -626,14 +638,17 @@ impl App {
         }
     }
 
-    fn registers(&mut self, ui: &mut Ui) {
+    fn registers(&mut self, ui: &mut Ui) -> Option<Watch> {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Integer, "Registers");
             ui.selectable_value(&mut self.tab, Tab::Float, "Floating point");
             ui.selectable_value(&mut self.tab, Tab::Csrs, "CSRs");
         });
         ui.separator();
-        let Some(sim) = &self.sim else { return };
+        let sim = self.sim.as_ref()?;
+        if self.tab != Tab::Csrs {
+            ui.weak("Right-click to find the last change.");
+        }
         let (now, before) = (sim.registers(self.hart), sim.before(self.hart));
         // Name, number, value now and before.
         let rows: Vec<(String, String, u64, u64)> = match self.tab {
@@ -665,6 +680,7 @@ impl App {
             _ => Vec::new(),
         };
         let mut clicked = None;
+        let mut search = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let grid = Grid::new(("registers", self.tab as u8)).num_columns(3);
             grid.spacing(vec2(12.0, 2.0)).show(ui, |ui| {
@@ -680,18 +696,24 @@ impl App {
                         title = title.background_color(ui.visuals().selection.bg_fill);
                     }
                     // The name and number of a CSR can be clicked as its value can.
-                    let mut label = |text: RichText| match csr {
-                        Some(_) => ui.add(Label::new(text).sense(Sense::click())),
-                        None => ui.label(text),
-                    };
+                    let mut label = |text: RichText| ui.add(Label::new(text).sense(Sense::click()));
                     let (title, number) = (label(title), label(mono(number).weak()));
-                    let sense = match is_float {
-                        true => Sense::hover(),
-                        false => Sense::click(),
-                    };
-                    let shown = ui.add(Label::new(text).sense(sense));
-                    if shown.clicked() || title.clicked() || number.clicked() {
+                    let shown = label(text);
+                    if !is_float && (shown.clicked() || title.clicked() || number.clicked()) {
                         clicked = Some((name, csr));
+                    }
+                    if csr.is_none() && (i != 0 || is_float) {
+                        let hart = self.hart;
+                        let watch = if is_float {
+                            Watch::Float { hart, reg: i }
+                        } else {
+                            Watch::Integer { hart, reg: i }
+                        };
+                        for response in [&title, &number, &shown] {
+                            if watch_menu(response, watch) {
+                                search = Some(watch);
+                            }
+                        }
                     }
                     shown.on_hover_ui(|ui| {
                         if is_float {
@@ -727,6 +749,7 @@ impl App {
             }
             None => {}
         }
+        search
     }
 
     fn console(&mut self, ui: &mut Ui) {
@@ -736,8 +759,11 @@ impl App {
             let edit = TextEdit::singleline(&mut self.input)
                 .hint_text("Type a line for the program")
                 .desired_width(260.0);
-            let response = ui.add_enabled(self.skip.is_none(), edit);
-            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let response = ui.add_enabled(self.skip.is_none() && self.search.is_none(), edit);
+            if response.enabled()
+                && response.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
                 sim.send(&format!("{}\n", self.input));
                 self.input.clear();
                 response.request_focus();
@@ -1057,17 +1083,24 @@ impl eframe::App for App {
         if let Some(path) = dropped {
             self.open(Source::Elf(path), None);
         }
-        self.keys(ui);
+        if self.search.is_none() {
+            self.keys(ui);
+        }
         self.advance_skip(ui);
+        self.advance_search(ui);
 
         Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
-            self.toolbar(ui);
+            if self.search.is_none() {
+                self.toolbar(ui);
+            }
             // The step that a button has asked for is made before anything is shown.
             self.advance(ui);
             self.state_line(ui);
+            self.watch_controls(ui);
             ui.add_space(4.0);
         });
+        let mut watch = None;
         if self.sim.is_some() {
             let registers = Panel::right("registers")
                 .default_size(270.0)
@@ -1075,7 +1108,7 @@ impl eframe::App for App {
             registers.show(ui, |ui| {
                 ui.add_space(4.0);
                 self.fade(ui);
-                self.registers(ui);
+                watch = self.registers(ui);
             });
             let console = Panel::bottom("console").resizable(true).default_size(120.0);
             console.show(ui, |ui| {
@@ -1107,14 +1140,19 @@ impl eframe::App for App {
                         ui.weak("The core runs without its caches.");
                     }
                     View::Cycles => diagram(ui, sim, self.hart),
-                    View::Source => self.code.show(ui, sim, &mut self.hart),
+                    View::Source => {
+                        let writer = self.writer();
+                        self.code.show(ui, sim, &mut self.hart, writer);
+                    }
                     View::Traps => {
                         if let Some((addr, space)) = self.traps.show(ui, sim, self.hart) {
                             (self.memory).go_in(&format!("{addr:x}"), space, Format::Doublewords);
                             self.view = View::Memory;
                         }
                     }
-                    View::Memory => self.memory.show(ui, sim, self.hart),
+                    View::Memory => {
+                        watch = self.memory.show(ui, sim, self.hart).or(watch);
+                    }
                     View::Csr => {
                         if self.csrs.show(ui, sim, self.hart) {
                             self.memory
@@ -1136,5 +1174,8 @@ impl eframe::App for App {
                 });
             }
         });
+        if let Some(watch) = watch {
+            self.start_search(ui, watch, false);
+        }
     }
 }

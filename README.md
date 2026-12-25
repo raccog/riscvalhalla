@@ -80,6 +80,14 @@ and opens the source files on disk. Build with `-g` and keep those files availab
 Use `make -B riscv-tests` once to rebuild older test binaries with line numbers.
 Where a line or file is missing, the pane shows recent instructions instead.
 
+Right-click an integer or floating-point register or a value in **Memory** and
+choose **Find last change**. The viewer goes back to the cycle the value changed,
+selects the core that changed it and highlights the instruction in **Source**.
+Use **Previous change** to follow the value further back. A memory search follows
+the selected physical bytes across all cores, even if the mapping changes.
+The search stops at the start of the current RTL run. If it finds nothing or
+you press Escape to cancel, you return to the cycle where you started.
+
 The simulator can be cut down to what the core has, with images and tests to
 match. Without `ISA`, everything is built for the full simulator:
 

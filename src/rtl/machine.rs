@@ -413,6 +413,14 @@ impl Machine {
         }
     }
 
+    /// Whether the current interval of the history includes a store to this doubleword.
+    #[cfg(feature = "probe")]
+    pub(super) fn wrote_since_save(&self, addr: u64) -> bool {
+        self.overwritten
+            .as_ref()
+            .is_some_and(|old| old.contains_key(&addr))
+    }
+
     /// Goes back to what `save` returned. `overwritten` is all that was since.
     #[cfg(feature = "probe")]
     pub fn restore(&mut self, saved: &SavedMachine, overwritten: &Overwritten) {

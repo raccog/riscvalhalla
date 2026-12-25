@@ -18,6 +18,9 @@ use crate::costs::{Costs, Part, Record};
 use crate::program::{Program, Skip, look_outside};
 use crate::traps::{Found, Kinds, Trap};
 
+mod watch;
+pub use watch::{Change, Search, Watch};
+
 /// Instructions that the pipeline diagram can go back to.
 const HISTORY: usize = 256;
 
@@ -149,6 +152,10 @@ impl Registers {
 #[derive(Clone)]
 struct HartView {
     timeline: Timeline,
+    /// Last cycle that a change to each register reaches Write. The latest
+    /// retirement may still be one cycle ahead of the probe.
+    changed_x: [u64; 32],
+    changed_f: [u64; 32],
     /// As the instruction in the write stage leaves them, like the probe's registers.
     csrs: BTreeMap<u16, u64>,
     /// Written by what retired at the end of the last cycle, which is in write in the next.
@@ -291,6 +298,8 @@ impl Sim {
         let harts = (0..config.harts)
             .map(|hart| HartView {
                 timeline: Timeline::new(HISTORY),
+                changed_x: [0; 32],
+                changed_f: [0; 32],
                 csrs: core.csrs(hart).clone(),
                 next_csrs: Vec::new(),
                 traps: VecDeque::new(),
@@ -630,6 +639,16 @@ impl Sim {
             stored |= !commit.stores.is_empty() || !commit.io.is_empty();
             let probe = self.core.machine.model.probe(commit.hart);
             let hart = &mut self.harts[commit.hart];
+            for &(reg, value) in &commit.x_writes {
+                if probe.x[reg as usize] != value {
+                    hart.changed_x[reg as usize] = cycle + 1;
+                }
+            }
+            for &(reg, value) in &commit.f_writes {
+                if probe.f[reg as usize] != value {
+                    hart.changed_f[reg as usize] = cycle + 1;
+                }
+            }
             hart.next_csrs.extend(&commit.csr_writes);
             if commit.trap.is_some() {
                 let registers = Registers {

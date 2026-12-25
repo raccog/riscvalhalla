@@ -123,6 +123,27 @@ impl<T> History<T> {
         self.points.first().map(|point| (point.cycle, &point.with))
     }
 
+    /// Skip intervals in which no hart wrote to the doubleword containing `addr`.
+    /// Returns an upper bound on the last change at or before `through`. The
+    /// caller still has to replay to check the bytes and whether they changed.
+    pub fn last_possible_write(&self, core: &RtlCore, addr: u64, through: u64) -> u64 {
+        let addr = addr & !7;
+        let mut end = core.cycles();
+        for (i, point) in self.points.iter().enumerate().rev() {
+            let written = if i + 1 == self.points.len() {
+                core.machine.wrote_since_save(addr)
+            } else {
+                point.overwritten.seen.contains_key(&addr)
+            };
+            if point.cycle < through && written {
+                break;
+            }
+            end = point.cycle;
+        }
+        // Before the oldest checkpoint, or without any, we know nothing.
+        end.min(through)
+    }
+
     /// The cycles that it can go back to at once.
     pub fn cycles(&self) -> impl Iterator<Item = u64> + '_ {
         self.points.iter().map(|point| point.cycle)

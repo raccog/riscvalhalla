@@ -22,7 +22,7 @@ use viewer::csrs;
 use viewer::disasm::csr_name;
 use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
-use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
+use viewer::sim::{Back, Change, Config, Ended, Goal, Registers, Search, Sim, Watch};
 use viewer::traps::{Kind, Kinds};
 
 mod programs;
@@ -1336,7 +1336,8 @@ fn linux_takes_commands() {
 /// commas between, and where to put them, VIEWER_OUT. VIEWER_AT is for the view of memory.
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
 /// VIEWER_SKIP, took VIEWER_TRAPS traps, of the kind VIEWER_KIND if there is one, and ran to
-/// VIEWER_TO. This needs a GPU or a software Vulkan.
+/// VIEWER_TO. VIEWER_WATCH finds the last change to the named register or memory value.
+/// This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -1427,6 +1428,9 @@ fn pictures() {
                     .click();
                 harness.run();
             }
+        }
+        if let Ok(label) = std::env::var("VIEWER_WATCH") {
+            find_last_change(&mut harness, &label);
         }
         let picture = harness.render().unwrap();
         picture
@@ -1729,4 +1733,224 @@ fn source_follows_both_cores_and_goes_back() {
     harness.run();
     harness.get_by_label(&start);
     assert!(harness.query_by_label(&work).is_none());
+}
+
+fn last_change(sim: &mut Sim, watch: Watch, previous: bool) -> Option<Change> {
+    let mut search = Search::new(sim, watch, previous).unwrap();
+    while !search.advance(sim, Duration::from_millis(5)).unwrap() {}
+    if let Some(change) = search.change() {
+        assert_eq!(sim.cycles(), change.cycle);
+    }
+    search.change()
+}
+
+#[test]
+fn goes_back_to_register_changes() {
+    let path = write_elf("changes.elf", &SUM);
+    for config in [
+        Config::default(),
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            caches: false,
+            ..Config::default()
+        },
+    ] {
+        let program = Program::load(&Source::Elf(path.clone())).unwrap();
+        let mut sim = Sim::new(Rc::new(program), &config).unwrap();
+        sim.run(Goal::Forever, Duration::from_secs(1));
+        let end = look(&sim);
+        assert_eq!(end.ended, Some(Ended::Passed));
+        let watch = Watch::Integer { hart: 0, reg: 12 };
+        for (before, after) in [(11, 18), (5, 11), (0, 5)] {
+            let change = last_change(&mut sim, watch, after != 18).unwrap();
+            assert_eq!((change.before, change.after), (before, after));
+            assert_eq!(sim.before(0).x[12], before);
+            assert_eq!(sim.registers(0).x[12], after);
+            assert_eq!(sim.probe(0).stage(Stage::Write).pc, BASE + 20);
+        }
+        let first = look(&sim);
+        assert_eq!(last_change(&mut sim, watch, true), None);
+        assert!(first == look(&sim));
+        sim.run(Goal::Forever, Duration::from_secs(1));
+        assert!(look(&sim) == end);
+        // The store which ended the program is itself a possible answer.
+        let tohost = Watch::Memory {
+            pa: BASE + 0x58,
+            size: 8,
+        };
+        let change = last_change(&mut sim, tohost, false).unwrap();
+        assert_eq!((change.cycle, change.after), (end.cycle, 1));
+        assert!(look(&sim) == end);
+    }
+}
+
+#[test]
+fn goes_back_to_a_float_change() {
+    let path = write_elf(
+        "float-change.elf",
+        &[
+            0x0000_22b7,
+            0x3002_a073, // enable floating point
+            0xfff0_0313,
+            0xf203_0553,
+            0xf203_0553, // move -1 to fa0 twice
+            0x0000_006f,
+        ],
+    );
+    let mut sim = load(&path);
+    sim.run(Goal::Cycles(200), Duration::MAX);
+    let watch = Watch::Float { hart: 0, reg: 10 };
+    let change = last_change(&mut sim, watch, false).unwrap();
+    assert_eq!(change.after, u64::MAX);
+    assert_eq!(sim.probe(0).stage(Stage::Write).pc, BASE + 12);
+}
+
+const STORES: [u32; 9] = [
+    0xf140_22f3,
+    0x0002_8e63, // core 0 goes to the loop
+    0x0000_0517,
+    0x0050_0313, // a0 = BASE + 8, t1 = 5
+    0x0265_0ca3,
+    0x0265_0ca3, // store 5 at BASE + 65, twice
+    0x0265_0d23,
+    0x0205_0ca3, // store 5 next to it, then clear it
+    0x0000_006f, // loop
+];
+
+#[test]
+fn goes_back_to_the_core_that_changed_a_byte() {
+    let elf = Source::Elf(write_elf("byte-changes.elf", &STORES));
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut sim = Sim::new(Rc::new(Program::load(&elf).unwrap()), &config).unwrap();
+    sim.run(Goal::Cycles(12_345), Duration::MAX);
+    let end = look(&sim);
+    let watch = Watch::Memory {
+        pa: BASE + 65,
+        size: 1,
+    };
+    let mut search = Search::new(&sim, watch, false).unwrap();
+    assert!(!search.advance(&mut sim, Duration::ZERO).unwrap());
+    search.cancel();
+    assert!(search.advance(&mut sim, Duration::MAX).unwrap());
+    assert!(look(&sim) == end);
+
+    let change = last_change(&mut sim, watch, false).unwrap();
+    assert_eq!((change.hart, change.before, change.after), (1, 5, 0));
+    assert_eq!(sim.probe(1).stage(Stage::Commit).pc, BASE + 28);
+    let change = last_change(&mut sim, watch, true).unwrap();
+    assert_eq!((change.hart, change.before, change.after), (1, 0, 5));
+    assert_eq!(sim.probe(1).stage(Stage::Commit).pc, BASE + 16);
+    sim.run(Goal::ToCycle(end.cycle), Duration::MAX);
+    assert!(look(&sim) == end);
+}
+
+fn find_last_change(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_label(label).click_secondary();
+    harness.run();
+    harness.get_by_label("Find last change").click();
+    harness.run();
+}
+
+#[test]
+fn finds_the_writer_from_the_register_and_memory_panels() {
+    let elf = Source::Elf(write_elf("watch-reg.elf", &SUM));
+    let mut harness = window(App::new(Config::default(), Some(elf), None));
+    harness
+        .state_mut()
+        .sim
+        .as_mut()
+        .unwrap()
+        .run(Goal::Forever, Duration::from_secs(1));
+    harness.run();
+    find_last_change(&mut harness, "a2");
+    harness.get_by_label("000000000000000b → 0000000000000012");
+    harness.get_by_label("80000014  add a2,a2,a3");
+    harness.get_by_label("Previous change").click();
+    harness.run();
+    harness.get_by_label("0000000000000005 → 000000000000000b");
+    for _ in 0..2 {
+        harness.get_by_label("Previous change").click();
+        harness.run();
+    }
+    harness.get_by_label("No earlier change in this RTL run.");
+    harness.get_by_label("0000000000000000 → 0000000000000005");
+    harness.get_by_label("80000014  add a2,a2,a3");
+    assert_eq!(sim(&harness).before(0).x[12], 0);
+    harness.key_press(Key::ArrowRight);
+    harness.run();
+    assert!(!says(&harness, "No earlier change"));
+
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let elf = Source::Elf(write_elf("watch-ram.elf", &STORES));
+    let mut harness = window(App::new(config, Some(elf), None));
+    harness
+        .state_mut()
+        .sim
+        .as_mut()
+        .unwrap()
+        .run(Goal::Cycles(200), Duration::MAX);
+    harness.state_mut().memory.go("80000040");
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Memory")
+        .click();
+    harness.run();
+    find_last_change(&mut harness, "0000000000050000");
+    assert_eq!(harness.state().hart(), 1);
+    harness.get_by_label("Physical 80000040 · 8 bytes");
+    harness.get_by_label("0000000000050500 → 0000000000050000");
+    assert!(says(&harness, "Core 1 · 8000001c"));
+    harness.get_by_label("Previous change").click();
+    harness.run();
+    assert!(says(&harness, "Core 1 · 80000018"));
+}
+
+#[test]
+fn finds_the_store_through_a_virtual_address() {
+    let elf = Source::Elf(write_elf("watch-paged.elf", &PAGED));
+    let mut harness = window(App::new(Config::default(), Some(elf), None));
+    harness
+        .state_mut()
+        .sim
+        .as_mut()
+        .unwrap()
+        .run(Goal::instructions(0, 25), Duration::MAX);
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Memory")
+        .click();
+    harness.run();
+    assert!(says(&harness, "11000 is at 80011000"));
+    // a0 has the same value in the register pane.
+    harness.get_by_label("Floating point").click();
+    harness.run();
+    find_last_change(&mut harness, "0000000000000061");
+    harness.get_by_label("Physical 80011008 · 8 bytes");
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, BASE + 68);
+}
+
+#[test]
+fn searches_only_since_the_last_skip() {
+    let elf = Source::Elf(write_elf("watch-skip.elf", &SUM));
+    let mut harness = window(App::new(Config::default(), Some(elf), None));
+    harness.run();
+    skip_to(&mut harness, "80000014");
+    skip_to(&mut harness, "80000014");
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    assert_eq!(sim.registers(0).x[12], 5);
+    sim.run(Goal::instructions(0, 2), Duration::MAX);
+    let watch = Watch::Integer { hart: 0, reg: 12 };
+    let change = last_change(sim, watch, false).unwrap();
+    assert_eq!((change.before, change.after), (5, 11));
+    assert_eq!(last_change(sim, watch, true), None);
+    assert_eq!(sim.cycles(), change.cycle);
 }

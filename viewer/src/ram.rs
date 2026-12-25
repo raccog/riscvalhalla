@@ -12,11 +12,11 @@ use eframe::egui::{
 use riscvalhalla::csr::{PAGE_SIZE, SATP};
 use riscvalhalla::regs::REG_NAMES;
 
-use crate::app::{Palette, mono};
+use crate::app::{Palette, mono, watch_menu};
 use crate::disasm::csr_name;
 use crate::memory::{held_by, marked};
 use crate::paging::{Entry, Space, Table, Walk, root};
-use crate::sim::{Registers, Sim};
+use crate::sim::{Registers, Sim, Watch};
 use crate::words::Status;
 
 /// What memory is shown as.
@@ -137,7 +137,7 @@ impl Memory {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, sim: &Sim, hart: usize) {
+    pub fn show(&mut self, ui: &mut Ui, sim: &Sim, hart: usize) -> Option<Watch> {
         let registers = sim.registers(hart);
         self.choose(ui);
         let found = (sim.program.symbols).find_any(&self.at.text, |name| value(&registers, name));
@@ -145,7 +145,7 @@ impl Memory {
             Ok(addr) => addr,
             Err(message) => {
                 ui.colored_label(Palette::of(ui).status(Status::Dropped), message);
-                return;
+                return None;
             }
         };
         let now = Reader::new(sim, &registers, self.at.space, false);
@@ -153,8 +153,12 @@ impl Memory {
         let table = translation(ui, sim, hart, addr, (&now, &before));
         ui.add_space(4.0);
         let clicked = self.rows(ui, sim, addr, (&now, &before));
-        if let Some(Link(addr, space, format)) = table.or(clicked) {
-            self.go_in(&format!("{addr:x}"), space.unwrap_or(self.at.space), format);
+        match table.or(clicked)? {
+            Link::Go(addr, space, format) => {
+                self.go_in(&format!("{addr:x}"), space.unwrap_or(self.at.space), format);
+                None
+            }
+            Link::Watch(watch) => Some(watch),
         }
     }
 
@@ -220,6 +224,7 @@ impl Memory {
                 "In the last step. Memory is as this cycle leaves it. A store is made while it is in commit, so \
                  it can be here a cycle before its instruction finishes.",
             );
+            ui.weak("Right-click a value to find its last change.");
         });
     }
 
@@ -314,9 +319,12 @@ impl Memory {
     }
 }
 
-/// An address that was clicked on, where it is one if not where the others are, and what to
-/// show there.
-struct Link(u64, Option<Space>, Format);
+enum Link {
+    /// Follow a pointer, possibly into a different address space.
+    Go(u64, Option<Space>, Format),
+    /// Find the instruction that changed the cell itself.
+    Watch(Watch),
+}
 
 /// The value of a register or CSR.
 fn value(registers: &Registers, name: &str) -> Option<u64> {
@@ -418,7 +426,7 @@ impl Cell {
         let (text, link) = match format {
             Format::Entries => {
                 let entry = Entry(value);
-                let to = |format| Link(entry.pa(), Some(Space::Physical), format);
+                let to = |format| Link::Go(entry.pa(), Some(Space::Physical), format);
                 let link = match entry {
                     _ if !entry.is_valid() => None,
                     _ if entry.is_page() => Some(to(Format::Doublewords)),
@@ -444,18 +452,19 @@ impl Cell {
                     add(ui, &mut text, &digits, changed, value == 0);
                 }
                 let is_pointer = format == Format::Doublewords && now.value(value & !7, 8).is_ok();
-                (text, is_pointer.then_some(Link(value, None, format)))
+                (text, is_pointer.then_some(Link::Go(value, None, format)))
             }
         };
-        let sense = match link {
-            Some(_) => Sense::click(),
-            None => Sense::hover(),
-        };
-        let mut response = ui.add(Label::new(text).sense(sense));
+        let mut response = ui.add(Label::new(text).sense(Sense::click()));
         if link.is_some() {
             response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
         let clicked = response.clicked();
+        let watch = Watch::Memory {
+            pa: now.physical(self.at)?,
+            size,
+        };
+        let search = watch_menu(&response, watch);
         self.details(response, sim, format, now, link.is_some());
         if format == Format::Doublewords {
             // Of one width, so that the columns stay where they are.
@@ -466,7 +475,11 @@ impl Cell {
             }
             ui.label(mono(format!("{name:WIDTH$}")).weak());
         }
-        link.filter(|_| clicked)
+        if search {
+            Some(Link::Watch(watch))
+        } else {
+            link.filter(|_| clicked)
+        }
     }
 
     fn details(&self, response: Response, sim: &Sim, format: Format, now: &Reader, link: bool) {
@@ -597,7 +610,7 @@ fn translation(
                     marked(ui, format!("{:016x}", entry.0), changed);
                     ui.label(mono(entry.describe()));
                     if ui.small_button("Show table").clicked() {
-                        link = Some(Link(step.addr, Some(Space::Physical), Format::Entries));
+                        link = Some(Link::Go(step.addr, Some(Space::Physical), Format::Entries));
                     }
                     ui.end_row();
                 }

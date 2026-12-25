@@ -75,6 +75,7 @@ fn current(timeline: &Timeline) -> Option<(&Traced, Option<Stage>)> {
 pub(crate) struct SourceView {
     files: HashMap<PathBuf, Result<Vec<String>, String>>,
     panes: Vec<Pane>,
+    center: Option<usize>,
 }
 
 #[derive(Default)]
@@ -96,24 +97,50 @@ fn read(path: &Path) -> Result<Vec<String>, String> {
 }
 
 impl SourceView {
-    pub fn show(&mut self, ui: &mut Ui, sim: &Sim, selected: &mut usize) {
+    /// Show the result even if the user scrolled away from the same line.
+    pub fn center(&mut self, hart: usize) {
+        self.center = Some(hart);
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        sim: &Sim,
+        selected: &mut usize,
+        writer: Option<(usize, Stage)>,
+    ) {
         let count = sim.config.harts;
         self.panes.resize_with(count, Pane::default);
         ui.columns(count, |columns| {
             for (hart, ui) in columns.iter_mut().enumerate() {
                 Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.push_id(hart, |ui| self.pane(ui, sim, hart, selected));
+                    let stage = writer.filter(|(h, _)| *h == hart).map(|(_, stage)| stage);
+                    ui.push_id(hart, |ui| self.pane(ui, sim, hart, selected, stage));
                 });
             }
         });
     }
 
-    fn pane(&mut self, ui: &mut Ui, sim: &Sim, hart: usize, selected: &mut usize) {
+    fn pane(
+        &mut self,
+        ui: &mut Ui,
+        sim: &Sim,
+        hart: usize,
+        selected: &mut usize,
+        writer: Option<Stage>,
+    ) {
         let timeline = sim.timeline(hart);
-        let now = current(timeline);
+        // A register change is visible in Write even if the next instruction
+        // is already in Commit.
+        let now = writer
+            .and_then(|stage| timeline.at(stage).map(|t| (t, Some(stage))))
+            .or_else(|| current(timeline));
         let palette = Palette::of(ui);
-        let mut center = false;
+        let mut center = self.center == Some(hart);
+        if center {
+            self.center = None;
+        }
         ui.horizontal(|ui| {
             ui.selectable_value(selected, hart, format!("Core {hart}"))
                 .on_hover_text("Show this core's pipeline and registers");
@@ -122,11 +149,13 @@ impl SourceView {
                     Some(stage) => ui.colored_label(palette.stage(stage), stage.name()),
                     None => ui.weak("Last finished"),
                 };
-                label.on_hover_text(
-                    "Follows commit, then write, then the oldest instruction still on its way.",
-                );
+                label.on_hover_text(if writer.is_some() {
+                    "The instruction that changed the watched value."
+                } else {
+                    "Follows commit, then write, then the oldest instruction still on its way."
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    center = ui
+                    center |= ui
                         .small_button("Center")
                         .on_hover_text("Return to the current instruction")
                         .clicked();

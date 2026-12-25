@@ -787,6 +787,12 @@ shows either of two cores, and `--check` runs in lockstep.
   since. So a core that has gone back must do the same again: whatever else its state comes to
   depend on has to be saved too. `tests/probe.rs` compares every cycle. With `--check` it
   starts again instead, as the references cannot go back.
+- "Find last change" (`viewer/src/sim/watch.rs`) searches the current RTL run back to its
+  start. For a register, `HartView` records when a change reaches write, one cycle after
+  retirement. For memory, the overwritten doublewords in the history tell which intervals
+  can have stores to the selected physical bytes, from any core. Replay checks each change
+  within an interval, even if a later instruction puts the old value back. "Source" shows
+  the writer in write for registers and in commit for memory.
 - What was typed at the console comes again in the same cycle, until something else is typed.
 - `viewer/src/disasm.rs` names the instructions, from the expanded form. If the core gains
   some, add them to its table; `make viewer-tests` compares it with objdump.
