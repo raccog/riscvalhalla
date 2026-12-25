@@ -1,0 +1,81 @@
+//! The part in machine mode. It sets each core up for the kernel, and then only passes on
+//! interrupts from other cores, which the hardware has no way to send to supervisor mode.
+
+use crate::trap::{INTERRUPT, Registers, report};
+use crate::{csr, kernel_main, park};
+
+const CLINT: usize = 0x0200_0000;
+
+/// Software interrupts, in `mip` and `mie`.
+const MSI: usize = 1 << 3;
+const SSI: usize = 1 << 1;
+
+unsafe extern "C" {
+    /// In trap.S.
+    fn supervisor_vector();
+}
+
+/// The register with which any core, in either mode, interrupts another.
+fn msip(core: usize) -> *mut u32 {
+    (CLINT + 4 * core) as *mut u32
+}
+
+/// Interrupts a core: with a supervisor software interrupt, or if it still waits in entry.S,
+/// by having it start.
+pub fn interrupt(core: usize) {
+    // SAFETY: a register of the CLINT; that of a core which does not exist does nothing. The
+    // fence has the other core see all that was written to memory before.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw");
+        msip(core).write_volatile(1);
+    }
+}
+
+/// Called by entry.S on each core, which then executes MRET.
+#[unsafe(no_mangle)]
+extern "C" fn machine_setup() {
+    // SAFETY: nothing here has an effect on machine mode before that MRET.
+    unsafe {
+        // Every exception goes to the kernel, but for an ECALL from the kernel itself, as it
+        // never asks for anything here. So do the supervisor's software, timer and external
+        // interrupts.
+        csr::write!("medeleg", 0xb1ff);
+        csr::write!("mideleg", 0x222);
+        csr::write!("mie", MSI);
+        // Sstc: the kernel sets its own timer. A program that ran before may have left a time.
+        csr::write!("stimecmp", usize::MAX);
+        csr::write!("menvcfg", 1usize << 63);
+        // The kernel may read cycle, time and instret.
+        csr::write!("mcounteren", 0b111);
+        csr::write!("sie", 0);
+        csr::write!("stvec", supervisor_vector as *const () as usize);
+        // MRET goes to supervisor mode, with interrupts off there.
+        csr::write!("mstatus", 1 << 11);
+        csr::write!("mepc", kernel_main as *const () as usize);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn machine_trap(registers: &Registers) {
+    let cause = csr::read!("mcause");
+    if cause == INTERRUPT | 3 {
+        let own = msip(csr::read!("mhartid"));
+        // SAFETY: a register of the CLINT. It is cleared first, as a second interrupt that
+        // comes in between would be lost otherwise.
+        unsafe {
+            own.write_volatile(0);
+            csr::set!("mip", SSI);
+        }
+        return;
+    }
+    // SAFETY: a trap in the report only stops the core.
+    unsafe { csr::write!("mtvec", park as *const () as usize) };
+    report(
+        "machine",
+        cause,
+        csr::read!("mepc"),
+        csr::read!("mtval"),
+        registers,
+    );
+    park()
+}

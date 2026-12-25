@@ -27,11 +27,14 @@ SECTIONS {
     __bss_end = .;
   } :data
 
-  /* Core 0's stack, which grows down. Nothing catches an overflow yet: it would run into
-     .bss. */
-  .stack (NOLOAD) : ALIGN(16) {
-    . += 16K;
-    __stack_top = .;
+  /* For each core of the two, as entry.S counts them, below which there is a page that is
+     to be unmapped: 16 KiB for the kernel, and 4 KiB for traps in machine mode. Until there
+     are page tables, nothing catches an overflow. */
+  .stacks (NOLOAD) : ALIGN(4K) {
+    __kernel_stacks = .;
+    . += 2 * (4K + 16K);
+    __panic_stacks = .;
+    . += 2 * (4K + 4K);
   } :data
 
   /DISCARD/ : { *(.eh_frame*) }

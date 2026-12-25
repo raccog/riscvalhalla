@@ -917,7 +917,8 @@ How the core does the small extensions:
 
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
-core at once. So far core 0 prints a line and the others are parked.
+core at once, and goes on in S-mode. So far both of two cores get there, core 0 takes five
+timer interrupts, and then they wait.
 
 ```
 rustup target add riscv64imac-unknown-none-elf   # once
@@ -928,10 +929,19 @@ make viewer-kernel                               # build it and step through it
   for another target. That one has no F and D, so the compiler uses no floating-point registers
   in the kernel.
 - `entry.S` counts on nothing in the registers, as the viewer and the board differ in what they
-  leave there, and on nothing in RAM.
+  leave there, and on nothing in RAM. Core 1 waits there until core 0 interrupts it, and a third
+  is parked.
+- `machine.rs` is all that there is in M-mode. It delegates every trap but the interrupt from
+  another core, which it passes on, and ECALLs from S-mode, which are a mistake.
+- `trap.S` and `trap.rs` have the handlers of both modes. What they do not expect they report,
+  with the registers, and stop that core. In the viewer, "Run to trap" gets there too.
+- S-mode has interrupts on only in `idle`. `println!` has no lock, so only core 0 may use it.
+- Nothing tells the kernel how fast `time` runs. It is built for the board's 12 MHz, or for
+  what `KERNEL_TIME_HZ` says.
 - The UART's speed is what the boot ROM made it.
-- `tests/kernel.rs` boots it with junk in RAM. It expects the exact output, so change it when
-  that changes.
+- `tests/kernel.rs` boots it with junk in RAM. It expects the exact output and traps, so change
+  it when they change. It also puts instructions that trap in place of the kernel's, and checks
+  the reports.
 
 ## Keeping the arch-test config in step
 
