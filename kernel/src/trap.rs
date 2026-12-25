@@ -122,6 +122,8 @@ pub fn describe(cause: usize) -> &'static str {
         12 => "instruction page fault",
         13 => "load page fault",
         15 => "store page fault",
+        // Of the reasons for a software check, the cores have only this one.
+        18 => "wrong memory tag",
         _ if cause & INTERRUPT != 0 => "unexpected interrupt",
         _ => "unknown exception",
     }

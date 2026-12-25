@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 
-use abi::{right, slot};
+use abi::{TAGGED_SEGMENT, right, slot};
 use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
 use capability::{Capability, Frame, Object, Table};
@@ -191,7 +191,9 @@ fn load(space: &mut AddressSpace, file: &[u8]) -> usize {
         }
         let [offset, address] = [8, 16].map(|at| number(header + at, 8));
         let [file_size, memory_size] = [32, 40].map(|at| number(header + at, 8));
-        let permissions = match number(header + 4, 4) & 0b111 {
+        let flags = number(header + 4, 4);
+        let tagged = flags & TAGGED_SEGMENT != 0;
+        let permissions = match flags & 0b111 {
             0b101 => Permissions::USER_CODE,
             0b100 => Permissions::USER_CONSTANTS,
             0b110 => Permissions::USER_DATA,
@@ -199,13 +201,17 @@ fn load(space: &mut AddressSpace, file: &[u8]) -> usize {
         };
         let data = &file[offset..offset + file_size];
         assert!(address % PAGE == 0 && file_size <= memory_size);
+        assert!(!tagged || flags & 0b111 == 0b110, "tags are for data");
         assert!(memory_size <= USER_ADDRESSES.end - USER_ADDRESSES.start);
         for at in (0..memory_size).step_by(PAGE) {
             let page = allocate();
             let part = &data[at.min(file_size)..(at + PAGE).min(file_size)];
             // SAFETY: the page is new, and the rest of it stays zero.
             unsafe { pointer::<u8>(page).copy_from_nonoverlapping(part.as_ptr(), part.len()) };
-            space.map_user_page(address + at, page, permissions);
+            match tagged {
+                true => space.map_tagged_page(address + at, page),
+                false => space.map_user_page(address + at, page, permissions),
+            }
         }
     }
     number(24, 8)

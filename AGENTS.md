@@ -1081,6 +1081,15 @@ make viewer-kernel                               # build it and step through it
   that would then never interrupt again.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
+- `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
+  program asks for it by its ELF file: what is in the section `.tagged` gets a segment with the
+  flag `TAGGED_SEGMENT` of `abi/`, and only its pages are checked. The kernel loads the tags' pages
+  with the program, all 0 at first, at the same addresses in every address space, the last 8 GiB
+  below 256 GiB. `switch` turns the checks on for a program that has these and off for others. A
+  wrong tag ends the program, as other faults do. `tags.rs` in `program/` has the instructions.
+  There is no allocator that uses them yet.
+- For a program without tags, all this adds 21 cycles to a call and its answer, of 2,342 with
+  warm caches (2026-12-25).
 - `clock.rs` in `capability/` decides who runs. A thread that an interrupt wakes is urgent until it
   waits again, and runs before all others, though all urgent ones together for at most 1 ms in each
   2 ms while a program is ready. Whoever it interrupts goes on first afterwards. Timers make nothing
@@ -1112,10 +1121,10 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages and input by themselves, and also run on the board:
+  signals, device pages, input and tags by themselves, and also run on the board:
   `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 2,321 cycles with warm caches (2026-12-25).
+  call takes, there and back: 2,342 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 

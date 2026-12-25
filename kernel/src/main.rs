@@ -10,6 +10,7 @@ mod memory;
 mod paging;
 mod plic;
 mod syscall;
+mod tagging;
 mod timer;
 mod trap;
 mod uart;
@@ -65,6 +66,7 @@ extern "C" fn kernel_main() -> ! {
     paging::make_kernel_tables();
     paging::enable();
     plic::reset();
+    tagging::detect();
     trap::enable_interrupts();
     machine::interrupt(1);
     // Not for longer than a turn, as a design with one core has no core 1.

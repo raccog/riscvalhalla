@@ -39,7 +39,7 @@ extern "C" fn machine_setup() {
         // Every exception goes to the kernel, but for an ECALL from the kernel itself, as it
         // never asks for anything here. So do the supervisor's software, timer and external
         // interrupts.
-        csr::write!("medeleg", 0xb1ff);
+        csr::write!("medeleg", 0x4_b1ff);
         csr::write!("mideleg", 0x222);
         csr::write!("mie", MSI);
         // Sstc: the kernel sets its own timer. A program that ran before may have left a time.
