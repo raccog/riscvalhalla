@@ -13,6 +13,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
+Changed for riscvalhalla from the version in EEMBC's barebones/ directory.
+
 Original Author: Shay Gal-on
 */
 /* Topic : Description

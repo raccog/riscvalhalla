@@ -1,4 +1,4 @@
-// See LICENSE for license details.
+// See LICENSE.riscv-tests for license details. Changed slightly for riscvalhalla.
 
 #pragma GCC optimize ("no-inline")
 

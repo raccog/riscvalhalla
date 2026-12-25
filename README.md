@@ -215,3 +215,9 @@ Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-
     make linux-kvm
 
 boots the same kernel with a small KVM VMM (`config/linux/kvm/vmm.c`) in its initramfs. Type `kvm` at the shell to boot the same `Image` and initramfs again as a guest, in VS-mode behind Sv39x4. `poweroff` in the guest (or `Ctrl-]`) returns to the host's shell. `kvm -m <MiB> -a <bootargs> [Image [initrd]]` changes the defaults (64 MiB, `console=ttyS0 earlycon=sbi`). Scripted: `make linux-kvm LINUX_ARGS='--input "kvm; poweroff\nuname -a\npoweroff\n"'`.
+
+## License
+
+Copyright 2026 Ryan Cohen. Licensed under the [Apache License, Version 2.0](LICENSE).
+Some files come from other projects and keep their licenses; [THIRD-PARTY.md](THIRD-PARTY.md)
+lists them.

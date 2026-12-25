@@ -58,7 +58,9 @@ void vfmt(const char *f, va_list ap)
 
 int bench_printf(const char *f, ...) { va_list ap; va_start(ap, f); vfmt(f, ap); va_end(ap); return 0; }
 
-// riscv-tests' versions (benchmarks/common/syscalls.c), as the earlier runs used.
+// riscv-tests' versions (benchmarks/common/syscalls.c), as the earlier runs used. From
+// here on: Copyright (c) 2012-2015, The Regents of the University of California; see
+// ../dhrystone/LICENSE.riscv-tests.
 void *memcpy(void *dest, const void *src, size_t len)
 {
     if ((((uintptr_t)dest | (uintptr_t)src | len) & (sizeof(uintptr_t) - 1)) == 0) {

@@ -992,3 +992,8 @@ or drop the claims, and the RTL will have to meet them in hardware.
 Comments carry the reasoning, not the mechanics: they say which spec rule
 forces a piece of code, or why a case that looks wrong is right. Match that —
 a comment restating what the line does is noise here.
+
+## Third-party code
+
+The project is under Apache 2.0. When a file is copied or adapted from elsewhere, keep
+its notices, check that its license allows that, and list it in `THIRD-PARTY.md`.
