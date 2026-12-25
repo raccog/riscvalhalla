@@ -45,8 +45,8 @@ make board-linux           # boot the ISA=rtl images on the board, and be its co
 make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
-make viewer ELF=<elf>      # a window on the core's pipeline, to step through
-make viewer-linux HARTS=2  # Linux in it, from the shell's prompt on
+make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through; HARTS=1 for one
+make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
 make viewer-tests          # what it shows, against the core
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
