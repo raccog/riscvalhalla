@@ -2,9 +2,6 @@
 
 use crate::csr;
 
-/// How long a program's turn is: 10 ms.
-pub const TURN: usize = abi::TIME_HZ / 100;
-
 pub fn now() -> usize {
     csr::read!("time")
 }

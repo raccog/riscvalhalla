@@ -1,9 +1,11 @@
 //! Threads, whose turn it is, and the messages between them.
 //!
-//! A thread is always in one place: it runs, is in the ready queue, is in one of the queues of an
-//! endpoint, is named by the one capability to answer it, or waits for signals. A message goes straight from the
-//! registers of one thread to those of another once both are there, so there are no buffers.
+//! A thread is always in one place: it runs, is in the ready queue or the urgent one, is in one of
+//! the queues of an endpoint, is named by the one capability to answer it, or waits for signals. A
+//! message goes straight from the registers of one thread to those of another once both are there,
+//! so there are no buffers.
 
+mod clock;
 pub mod signal;
 
 use core::cell::Cell;
@@ -11,6 +13,7 @@ use core::cell::Cell;
 use abi::{Error, right};
 
 use crate::{Capability, Frame, Object, Slot, Table};
+pub use clock::{PERIOD, SHARE, TURN};
 use signal::{Irq, Notification};
 
 /// The number of a0. a1 to a5 have the message, and a6 the label.
@@ -64,6 +67,8 @@ pub struct Thread<'a> {
     reply: Cell<Option<&'a Slot<'a>>>,
     /// Whose signals it gets.
     notification: Cell<Option<&'a Notification<'a>>>,
+    /// An interrupt came for it, and it has not waited since.
+    urgent: Cell<bool>,
 }
 
 impl<'a> Thread<'a> {
@@ -79,6 +84,7 @@ impl<'a> Thread<'a> {
             through: Cell::new(None),
             reply: Cell::new(None),
             notification: Cell::new(None),
+            urgent: Cell::new(false),
         }
     }
 
@@ -124,6 +130,16 @@ impl<'a> Queue<'a> {
         match last {
             Some(last) => last.next.set(Some(thread)),
             None => self.first.set(Some(thread)),
+        }
+    }
+
+    fn push_first(&self, thread: &'a Thread<'a>) {
+        let first = self.first.replace(Some(thread));
+        thread.previous.set(None);
+        thread.next.set(first);
+        match first {
+            Some(first) => first.previous.set(Some(thread)),
+            None => self.last.set(Some(thread)),
         }
     }
 
@@ -188,8 +204,19 @@ pub trait Hardware {
 /// slots go through this.
 pub struct Scheduler<'a, H> {
     ready: Queue<'a>,
+    /// Those that are ready and urgent.
+    urgent: Queue<'a>,
     running: Cell<Option<&'a Thread<'a>>>,
     turns: Cell<usize>,
+    /// At the last trap.
+    time: Cell<usize>,
+    /// Of the turn.
+    left: Cell<usize>,
+    /// The first in `ready` has yet to finish the turn, once no urgent thread runs.
+    interrupted: Cell<bool>,
+    /// Until when the period lasts, and how much of it urgent threads have had.
+    period_end: Cell<usize>,
+    spent: Cell<usize>,
     /// All that there are.
     notifications: Cell<Option<&'a Notification<'a>>>,
     irqs: Cell<Option<&'a Irq<'a>>>,
@@ -200,8 +227,14 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     pub const fn new(hardware: H) -> Self {
         Self {
             ready: Queue::new(),
+            urgent: Queue::new(),
             running: Cell::new(None),
             turns: Cell::new(0),
+            time: Cell::new(0),
+            left: Cell::new(0),
+            interrupted: Cell::new(false),
+            period_end: Cell::new(0),
+            spent: Cell::new(0),
             notifications: Cell::new(None),
             irqs: Cell::new(None),
             hardware,
@@ -213,20 +246,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         self.running.get()
     }
 
-    /// How many turns have begun. One goes on when a thread calls another that waits for that.
-    pub fn turns(&self) -> usize {
+    /// How many turns have begun. One goes on when a thread calls another that waits for that, and
+    /// after an urgent thread.
+    #[cfg(test)]
+    fn turns(&self) -> usize {
         self.turns.get()
-    }
-
-    pub fn others_are_ready(&self) -> bool {
-        self.ready.first.get().is_some()
-    }
-
-    /// Has the next thread run if none does.
-    pub fn schedule(&self) {
-        if self.running().is_none() {
-            self.next_turn();
-        }
     }
 
     /// Of a thread that has never run.
@@ -239,18 +263,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         Ok(())
     }
 
-    /// The running thread goes behind all that are ready.
-    pub fn end_turn(&self) {
-        if let Some(thread) = self.running() {
-            self.make_ready(thread);
-            self.next_turn();
-        }
-    }
-
     /// The running thread ends, and with it the answers that it owes.
     pub fn exit(&self) {
         let Some(thread) = self.running() else { return };
         thread.state.set(State::Ended);
+        thread.urgent.set(false);
         self.unbind_thread();
         for slot in thread.table.slots() {
             if let Some(Capability {
@@ -269,6 +286,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     /// and waits for the answer.
     pub fn call(&self, through: &'a Slot<'a>, endpoint: &'a Endpoint<'a>, label: usize) {
         let Some(caller) = self.running() else { return };
+        let was_urgent = caller.urgent.replace(false);
         while let Some(receiver) = endpoint.receivers.pop() {
             receiver.through.set(None);
             let Some(slot) = receiver.reply.take() else {
@@ -279,7 +297,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 continue;
             }
             Self::deliver(caller, label, receiver, slot);
-            self.switch_to(receiver);
+            self.hand_over(was_urgent, receiver);
             return;
         }
         self.wait(caller, State::Calling, through, &endpoint.callers);
@@ -317,10 +335,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         endpoint: &'a Endpoint<'a>,
     ) {
         self.answer(slot, caller);
+        let was_urgent = self.running().is_some_and(|thread| thread.urgent.get());
         if self.take_or_wait(through, endpoint, slot) {
             self.make_ready(caller);
         } else {
-            self.switch_to(caller);
+            self.hand_over(was_urgent, caller);
         }
     }
 
@@ -433,6 +452,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     fn wait(&self, thread: &'a Thread<'a>, state: State, through: &'a Slot<'a>, queue: &Queue<'a>) {
         thread.state.set(state);
+        thread.urgent.set(false);
         thread.through.set(Some(through));
         queue.push(thread);
     }
@@ -449,22 +469,20 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         self.make_ready(thread);
     }
 
-    fn make_ready(&self, thread: &'a Thread<'a>) {
-        thread.state.set(State::Ready);
-        self.ready.push(thread);
+    /// The running thread now waits, and has given this one something to do, which goes on at
+    /// once in the same turn. But that turn is another's if the running one was urgent.
+    fn hand_over(&self, was_urgent: bool, thread: &'a Thread<'a>) {
+        if was_urgent {
+            self.make_ready(thread);
+            self.next_turn();
+        } else {
+            self.switch_to(thread);
+        }
     }
 
     fn switch_to(&self, thread: &'a Thread<'a>) {
         thread.state.set(State::Running);
         self.running.set(Some(thread));
-    }
-
-    fn next_turn(&self) {
-        self.running.set(None);
-        if let Some(thread) = self.ready.pop() {
-            self.switch_to(thread);
-            self.turns.set(self.turns.get() + 1);
-        }
     }
 }
 

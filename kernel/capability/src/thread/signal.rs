@@ -137,6 +137,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         let signals = notification.take();
         if signals.is_none() {
             thread.state.set(State::Waiting);
+            thread.urgent.set(false);
             thread.through.set(Some(through));
             self.next_turn();
         }
@@ -160,12 +161,13 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             let timer = notification.timer.get();
             if timer != NEVER && timer <= now {
                 notification.timer.set(NEVER);
-                self.signal(notification, TIMER);
+                self.signal(notification, TIMER, false);
             }
         }
     }
 
-    fn signal(&self, notification: &'a Notification<'a>, signals: usize) {
+    /// Only interrupts are urgent. Otherwise every program with a timer could get ahead of others.
+    fn signal(&self, notification: &'a Notification<'a>, signals: usize, urgent: bool) {
         (notification.signals).set(notification.signals.get() | signals);
         let Some((thread, _)) = notification.bound.get() else {
             return;
@@ -174,11 +176,17 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             State::Waiting => 0,
             State::Receiving => Error::Signalled as usize,
             // It will find them when it waits.
-            _ => return,
+            _ => {
+                if urgent {
+                    self.hurry(thread);
+                }
+                return;
+            }
         };
         if let Some(signals) = notification.take() {
             self.leave_queue(thread);
             thread.set_status(status, signals);
+            thread.urgent.set(urgent);
             self.end_wait(thread);
         }
     }
@@ -225,7 +233,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     pub fn interrupt(&self, source: usize) {
         let mut irqs = self.irqs().filter(|irq| irq.source == source);
         match irqs.next().and_then(|irq| irq.bound.get()) {
-            Some(bound) => self.signal(bound.notification, bound.signal),
+            Some(bound) => self.signal(bound.notification, bound.signal, true),
             // Nobody would.
             None => self.hardware.complete(source),
         }

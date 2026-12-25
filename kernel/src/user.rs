@@ -53,20 +53,8 @@ impl Hardware for Board {
     }
 }
 
-/// What this core is set up for.
-struct Current {
-    /// Which of the scheduler's turns it is, and when that ends.
-    turn: Cell<usize>,
-    end: Cell<usize>,
-    /// The `satp`.
-    space: Cell<usize>,
-}
-
-static CURRENT: Core0<Current> = Core0(Current {
-    turn: Cell::new(0),
-    end: Cell::new(0),
-    space: Cell::new(0),
-});
+/// The address space that this core is set up for.
+static SPACE: Core0<Cell<usize>> = Core0(Cell::new(0));
 
 unsafe extern "C" {
     /// In trap.S.
@@ -229,6 +217,7 @@ fn load(space: &mut AddressSpace, file: &[u8]) -> usize {
 extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
     let scheduler = &SCHEDULER.0;
     let thread = scheduler.running().expect("nothing ran");
+    scheduler.clock(timer::now());
     if cause & INTERRUPT != 0 {
         take_interrupts(trap::take_interrupts());
     } else if cause == ECALL {
@@ -246,48 +235,38 @@ extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
 }
 
 fn take_interrupts(pending: trap::Pending) {
-    let (scheduler, current) = (&SCHEDULER.0, &CURRENT.0);
+    let scheduler = &SCHEDULER.0;
     if pending.external {
         while let Some(source) = plic::claim() {
             scheduler.interrupt(source);
         }
     }
     if pending.timer {
-        let now = timer::now();
-        scheduler.expire(now);
-        if now >= current.end.get() {
-            scheduler.end_turn();
-        }
         // `next` sets the timer again.
+        scheduler.expire(timer::now());
     }
 }
 
 /// Sets this core up for the thread that is to run, and waits until there is one.
 fn next() -> *const Context {
-    let (scheduler, current) = (&SCHEDULER.0, &CURRENT.0);
+    let scheduler = &SCHEDULER.0;
     let thread = loop {
         scheduler.schedule();
         if let Some(thread) = scheduler.running() {
             break thread;
         }
-        timer::set(scheduler.next_timer());
+        timer::set(scheduler.deadline());
         if !scheduler.can_be_woken() {
             println!("no program can go on");
             trap::idle()
         }
-        take_interrupts(trap::wait());
+        let pending = trap::wait();
+        scheduler.clock(timer::now());
+        take_interrupts(pending);
     };
-    if current.space.replace(thread.space) != thread.space {
+    if SPACE.0.replace(thread.space) != thread.space {
         paging::switch(thread.space);
     }
-    if current.turn.replace(scheduler.turns()) != scheduler.turns() {
-        current.end.set(timer::now() + timer::TURN);
-    }
-    // One that is alone can go on. If its turn is over when another gets ready, that is next.
-    let end = match scheduler.others_are_ready() {
-        true => current.end.get(),
-        false => usize::MAX,
-    };
-    timer::set(end.min(scheduler.next_timer()));
+    timer::set(scheduler.deadline());
     &thread.context
 }

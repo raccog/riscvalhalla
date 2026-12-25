@@ -68,7 +68,7 @@ extern "C" fn kernel_main() -> ! {
     trap::enable_interrupts();
     machine::interrupt(1);
     // Not for longer than a turn, as a design with one core has no core 1.
-    timer::set(timer::now() + timer::TURN);
+    timer::set(timer::now() + capability::thread::TURN);
     while !CORE_1_IS_UP.load(Relaxed) && !trap::wait().timer {
         core::hint::spin_loop();
     }

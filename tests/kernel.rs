@@ -853,10 +853,16 @@ fn reads_what_is_typed() {
             }
             for key in KEYS.split_inclusive(|_| true) {
                 type_in(&mut core.machine.system.bus, key);
-                let end = core.cycles() + 2 * 2 * TURN;
-                while core.cycles() < end {
+                let start = core.cycles();
+                let mut read = None;
+                while core.cycles() < start + 2 * 2 * TURN {
                     step(&mut core);
+                    if core.machine.system.bus.uart().unwrap().rx_len() == 0 {
+                        read = read.or(Some(core.cycles() - start));
+                    }
                 }
+                // The driver does not wait for the end of the other's turn.
+                assert!(read.is_some_and(|cycles| cycles < TURN / 2), "{read:?}");
             }
             let end = core.cycles() + 4 * 2 * TURN;
             while core.cycles() < end {

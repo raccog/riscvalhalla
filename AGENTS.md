@@ -1040,11 +1040,15 @@ make viewer-kernel                               # build it and step through it
   that would then never interrupt again.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
-- A thread that an interrupt wakes waits for its turn like any other. While another program never
-  waits, the driver runs once each 10 ms: it then sends 16 bytes a turn, and of what is typed at
-  full speed all but the 16 bytes of the UART's FIFO are lost. With nothing else to do it sent
-  146 kB/s of the line's 300, and 167 of 200 bytes typed at full speed came back (simulated board,
-  2026-12-25). `board.py` leaves pauses, so what a person types or pastes is far from that.
+- `clock.rs` in `capability/` decides who runs. A thread that an interrupt wakes is urgent until it
+  waits again, and runs before all others, though all urgent ones together for at most 1 ms in each
+  2 ms while a program is ready. Whoever it interrupts has the rest of the turn afterwards. Timers
+  make nothing urgent, so what a driver answers can still take a turn of 10 ms to get to its client.
+- Of 200 bytes typed at full speed, 143 to 150 came back, whether or not another program is busy
+  (simulated board, 2026-12-25). The driver needs some 80 us for each time around, and the UART
+  holds what comes in 53 us. `board.py` leaves pauses, so what a person types or pastes is far from
+  that. To measure this, begin the bytes early in the busy program's turn: when it has run alone for
+  longer than a turn, the driver would get in at once even if it were not urgent.
 - `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
   rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
   calls. Each names a capability, and is checked in the order that the design says.
@@ -1064,7 +1068,7 @@ make viewer-kernel                               # build it and step through it
   signals, device pages and input by themselves, and also run on the board:
   `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 1,941 cycles with warm caches (2026-12-25).
+  call takes, there and back: 2,283 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 

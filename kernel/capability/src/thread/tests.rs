@@ -14,6 +14,8 @@ use abi::TIMER;
 const THREADS: usize = 4;
 /// Of each table, so that they are often in use.
 const SLOTS: usize = 13;
+/// How late a trap can be.
+const LATE: usize = 50;
 /// Slots 1 and 2 of each table have the endpoints at first, and these the rest.
 const NOTIFICATIONS: usize = 3;
 const IRQS: usize = 5;
@@ -83,6 +85,9 @@ struct Counts {
     waited: usize,
     waits_gone: usize,
     released: usize,
+    /// Turns that an urgent thread interrupted, and times that those had used up their share.
+    interrupted: usize,
+    limited: usize,
 }
 
 struct World {
@@ -95,6 +100,8 @@ struct World {
     /// When the timer of each is due.
     timers: [usize; 2],
     time: usize,
+    /// By how much urgent threads have had more than half of any time in which others were ready.
+    excess: usize,
     threads: Vec<&'static Thread<'static>>,
     endpoints: [&'static Endpoint<'static>; 2],
     waits: [Waits; THREADS],
@@ -141,6 +148,7 @@ impl World {
             signals: [0; 2],
             timers: [usize::MAX; 2],
             time: 0,
+            excess: 0,
             threads: (0..THREADS).map(new_thread).collect(),
             endpoints: [leak(Endpoint::new()), leak(Endpoint::new())],
             waits: [Waits::No; THREADS],
@@ -231,7 +239,7 @@ impl World {
                         assert!(matches!(bound, Ok(()) | Err(Error::SlotInUse)));
                     }
                     2 => {
-                        let time = self.time + random.below(40);
+                        let time = self.time + random.below(4 * PERIOD);
                         let same = |of: &&Notification<'static>| std::ptr::eq(*of, notification);
                         self.timers[self.notifications.iter().position(same).unwrap()] = time;
                         scheduler.set_timer(notification, time);
@@ -288,7 +296,7 @@ impl World {
 
     /// What comes from outside. The kernel looks at that at each trap.
     fn interrupts(&mut self, random: &mut Random, counts: &mut Counts) {
-        self.time += 1;
+        self.let_time_pass(random, counts);
         let next = *self.timers.iter().min().unwrap();
         assert_eq!(self.scheduler.next_timer(), next);
         for (timer, signals) in self.timers.iter_mut().zip(&mut self.signals) {
@@ -317,7 +325,50 @@ impl World {
                 assert!(!source.claimed.get(), "it would never come again");
             }
         }
+        let ran = self.scheduler.running();
         self.scheduler.schedule();
+        let runs = self.scheduler.running();
+        let is_urgent = |thread: Option<&Thread>| thread.is_some_and(|thread| thread.urgent.get());
+        counts.interrupted += usize::from(self.scheduler.interrupted.get());
+        counts.limited += usize::from(is_urgent(ran) && runs.is_some() && !is_urgent(runs));
+        let nobody_can = |queue: &Queue| queue.first.get().is_none();
+        let nobody_can = nobody_can(&self.scheduler.ready) && nobody_can(&self.scheduler.urgent);
+        assert!(runs.is_some() || nobody_can);
+        // An urgent one waits only for the limit.
+        let urgent_waits = self.scheduler.urgent.first.get().is_some();
+        assert!(is_urgent(runs) || !urgent_waits || !self.scheduler.has_share());
+    }
+
+    /// Until the next trap, which comes at the deadline or before.
+    fn let_time_pass(&mut self, random: &mut Random, counts: &Counts) {
+        let scheduler = self.scheduler;
+        let until = (scheduler.deadline().saturating_sub(self.time)).min(2 * TURN);
+        let mut elapsed = match random.below(4) {
+            0 => until,
+            1 => random.below(until + 1),
+            _ => random.below(until.min(SHARE / 10) + 1),
+        };
+        // The kernel takes some time too.
+        elapsed += random.below(LATE);
+        self.time += elapsed;
+        let urgent = scheduler
+            .running()
+            .is_some_and(|thread| thread.urgent.get());
+        if !urgent {
+            self.excess = self.excess.saturating_sub(elapsed);
+        } else if scheduler.ready.first.get().is_some() {
+            self.excess += elapsed;
+            // Twice what they have more than half, as they can have the end of one period and the
+            // start of the next.
+            assert!(
+                self.excess <= 2 * SHARE + 40 * LATE,
+                "{} {counts:?}",
+                self.excess
+            );
+        } else {
+            self.excess = 0;
+        }
+        scheduler.clock(self.time);
     }
 
     /// The thread has just been given these signals of the notification that is bound to it.
@@ -390,6 +441,8 @@ impl World {
     }
 
     fn check(&mut self, took_away: bool, counts: &mut Counts) {
+        let ready = self.scheduler.ready.first.get();
+        assert!(!self.scheduler.interrupted.get() || ready.is_some());
         let mut places = [0; THREADS];
         let mut put = |thread: &Thread, state| {
             assert_eq!(thread.state.get(), state);
@@ -398,10 +451,16 @@ impl World {
         if let Some(thread) = self.scheduler.running() {
             put(thread, State::Running);
         }
-        self.scheduler
-            .ready
-            .iter()
-            .for_each(|thread| put(thread, State::Ready));
+        let queues = [
+            (&self.scheduler.ready, false),
+            (&self.scheduler.urgent, true),
+        ];
+        for (queue, urgent) in queues {
+            for thread in queue.iter() {
+                put(thread, State::Ready);
+                assert_eq!(thread.urgent.get(), urgent);
+            }
+        }
         for endpoint in self.endpoints {
             let queues = [
                 (&endpoint.callers, State::Calling),
@@ -453,6 +512,8 @@ impl World {
             }
         }
         for thread in &self.threads {
+            let can_run = matches!(thread.state.get(), State::Ready | State::Running);
+            assert!(can_run || !thread.urgent.get());
             let ended = usize::from(thread.state.get() == State::Ended);
             assert_eq!(places[thread.id] + ended, 1, "{:?}", thread.state.get());
         }
@@ -503,6 +564,8 @@ fn loses_no_thread_and_no_message() {
         waited,
         waits_gone,
         released,
+        interrupted,
+        limited,
     } = counts;
     for count in [
         answered,
@@ -515,6 +578,8 @@ fn loses_no_thread_and_no_message() {
         waited,
         waits_gone,
         released,
+        interrupted,
+        limited,
     ] {
         assert!(count > 100, "{counts:?}");
     }
@@ -547,4 +612,126 @@ fn shares_a_turn() {
     scheduler.end_turn();
     assert_eq!((running(), scheduler.turns()), (1, 5));
     assert_eq!(scheduler.start(world.threads[3]), Err(Error::BadArgument));
+}
+
+/// A program that is interrupted has the rest of its turn, and the driver at most its share.
+#[test]
+fn interrupts_a_turn() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let running = || scheduler.running().unwrap().id;
+    let mut now = 0;
+    let mut pass = |time: usize| {
+        now += time;
+        scheduler.clock(now);
+        scheduler.schedule();
+    };
+    let left = || scheduler.deadline() - scheduler.time.get();
+    let slot = |number| world.threads[0].table.slot(number).unwrap();
+    let (notification, irq) = (world.notifications[0], world.irqs[0]);
+    let slots = [slot(IRQS), slot(NOTIFICATIONS)];
+    scheduler.bind_thread(slots[1], notification).unwrap();
+    scheduler.bind_irq(irq, notification, 1, slots).unwrap();
+    let wait = || scheduler.wait_for_signals(slots[1], notification);
+    assert_eq!(wait(), Ok(None));
+    assert_eq!((running(), left()), (1, TURN));
+
+    pass(TURN / 4);
+    scheduler.interrupt(0);
+    pass(0);
+    assert_eq!((running(), left()), (0, SHARE));
+    pass(SHARE / 2);
+    assert_eq!(wait(), Ok(None));
+    assert_eq!((running(), left()), (1, TURN - TURN / 4));
+
+    // The rest of its share, and then not before the next period.
+    scheduler.interrupt(0);
+    pass(0);
+    assert_eq!((running(), left()), (0, SHARE / 2));
+    pass(SHARE / 2);
+    assert_eq!((running(), left()), (1, SHARE));
+    pass(SHARE);
+    assert_eq!((running(), left()), (0, SHARE));
+    // It has its signal, and waits for the next.
+    assert_eq!(wait(), Ok(None));
+    assert_eq!((running(), left()), (1, TURN - TURN / 4 - SHARE));
+
+    // A timer does not interrupt.
+    scheduler.set_timer(notification, scheduler.time.get() + 1);
+    pass(1);
+    scheduler.expire(scheduler.time.get());
+    pass(0);
+    assert_eq!(running(), 1);
+    // But an interrupt gets it out of the ready queue.
+    scheduler.interrupt(0);
+    pass(0);
+    assert_eq!(running(), 0);
+    assert_eq!(wait(), Ok(Some(1)));
+    assert_eq!(wait(), Ok(None));
+    let rest = left();
+    pass(rest);
+    assert_eq!((running(), left()), (2, TURN));
+}
+
+/// The caller that an urgent driver answers gets a turn of its own, and not that of whoever was
+/// interrupted.
+#[test]
+fn answers_while_urgent() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let running = || scheduler.running().unwrap().id;
+    let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+    let endpoint = world.endpoints[0];
+    let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
+    let notification = world.notifications[0];
+    scheduler.bind_thread(slots[1], notification).unwrap();
+    scheduler
+        .bind_irq(world.irqs[0], notification, 1, slots)
+        .unwrap();
+    let receive = |reply| scheduler.receive(slot(0, 1), endpoint, slot(0, reply));
+    receive(9).unwrap();
+    // It has the message, and waits for its device before it answers.
+    scheduler.call(slot(1, 1), endpoint, 10);
+    receive(10).unwrap();
+    assert_eq!(running(), 2);
+    scheduler.clock(TURN / 4);
+    scheduler.interrupt(0);
+    scheduler.schedule();
+    assert_eq!(running(), 0);
+    scheduler.reply_and_receive(slot(0, 9), world.threads[1], slot(0, 1), endpoint);
+    assert_eq!(running(), 2);
+    assert_eq!(scheduler.deadline(), TURN);
+}
+
+/// While no program is ready, an urgent thread uses up nothing.
+#[test]
+fn has_no_limit_when_alone() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let table = world.threads[0].table;
+    let slots = [IRQS, NOTIFICATIONS].map(|number| table.slot(number).unwrap());
+    let (notification, other) = (world.notifications[0], world.notifications[1]);
+    scheduler.bind_thread(slots[1], notification).unwrap();
+    scheduler
+        .bind_irq(world.irqs[0], notification, 1, slots)
+        .unwrap();
+    let wait = |slot, notification| scheduler.wait_for_signals(slot, notification).unwrap();
+    wait(slots[1], notification);
+    let by = world.threads[1].table.slot(NOTIFICATIONS + 1).unwrap();
+    scheduler.bind_thread(by, other).unwrap();
+    scheduler.set_timer(other, SHARE + SHARE / 2);
+    wait(by, other);
+    scheduler.exit();
+    scheduler.exit();
+    assert!(scheduler.running().is_none());
+
+    scheduler.interrupt(0);
+    scheduler.schedule();
+    assert_eq!(scheduler.deadline(), SHARE + SHARE / 2);
+    scheduler.clock(scheduler.deadline());
+    scheduler.expire(scheduler.time.get());
+    scheduler.schedule();
+    assert_eq!(scheduler.running().unwrap().id, 0);
+    // The period's end, as the share is still whole.
+    assert_eq!(scheduler.deadline(), PERIOD);
 }
