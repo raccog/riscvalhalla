@@ -842,6 +842,7 @@ make fpga-program HARTS=2         # once after the power has come on
 make netboot ELF=kernel.elf       # on a computer in the same network; runs until Ctrl-C
 make board-console                # the terminal
 make fpga-reset HARTS=2           # or CPU_RESET, to boot again, with the kernel as it is now
+                                  # (it cannot have the cable while Vivado's hw_server runs)
 make netboot-linux HARTS=2        # Linux, with the files of `make board-linux`
 ```
 
@@ -861,6 +862,8 @@ controller is off. `.bss` is zeroed. A byte from the serial line stops all this,
   its code and stack while it loads.
 - The image is that of an SD card's boot partition (`boot_image` in `tools/sdimage.py`), with a
   sum for each file. If one is wrong, the ROM starts over.
+- On the board the images of Linux, 7.8 MB, take 0.7 s, against 18 s over the serial line. The
+  program starts 3 to 6 s after a reset, most of which is the link coming up.
 - There is no authentication: whoever answers first decides what the board runs. That is for a
   network whose users you trust.
 - `tests/soc/netboot_test.py` (`make soc-net-tests`) is a network for the simulation, with a

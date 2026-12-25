@@ -75,8 +75,11 @@ class Server:
         self.images[ident] = image
         while len(self.images) > 4:
             del self.images[next(iter(self.images))]
-        self.log(f"{client}: loading {len(image) - BLOCK} bytes")
-        self.began[client] = time.monotonic()
+        # While this read the files, the board may have asked again.
+        now = time.monotonic()
+        if now - self.began.get(client, -9) > 1:
+            self.log(f"{client}: loading {len(image) - BLOCK} bytes")
+            self.began[client] = now
         return ident
 
     def answer(self, request, client):
