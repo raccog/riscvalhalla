@@ -342,7 +342,7 @@ tests/support/smp.bin: tests/soc/smp.c tests/soc/start.S tests/soc/link.ld tests
 	$(MAKE) $(SOC_DIR)/smp.elf
 	$(RISCV_PREFIX)objcopy -O binary $(SOC_DIR)/smp.elf $@
 
-tests/support/zkt.bin tests/support/tlb.bin: tests/support/%.bin: tests/support/%.S
+tests/support/zkt.bin tests/support/tlb.bin tests/support/disk.bin: tests/support/%.bin: tests/support/%.S
 	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zba_zbb_zbs_zicond_zcb -mabi=lp64 -nostdlib \
 		-Wl,-Ttext=0x80000000,-e,0x80000000 -o target/$*.elf $<
 	$(RISCV_PREFIX)objcopy -O binary target/$*.elf $@

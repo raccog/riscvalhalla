@@ -203,6 +203,9 @@ below.
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
   `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`, SiFive syscon
   poweroff/reboot, interactive TTY (`Ctrl-A x`), and scripted `--input`/`--until`.
+- `tests/disk.rs` — the virtio disk from a guest's side: `tests/support/disk.S` is a
+  driver that copies half of the disk to the other, inverted, with an interrupt for
+  each request. After a change to it, run `make tests/support/disk.bin`.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test
