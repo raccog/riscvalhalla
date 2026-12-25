@@ -702,6 +702,11 @@ shows either of two cores, and `--check` runs in lockstep.
   change it too. For Linux it takes the names of system calls from `sys_call_table`.
 - The program in `viewer/tests/programs/mod.rs` traps in every way that one can make a program do, and
   `explains_what_traps` in `viewer/tests/ui.rs` checks what is said of each.
+- A click on a CSR opens "CSR", which says what each of its bits means now
+  (`viewer/src/csrs.rs`). It describes the fields that `rtl/csr.sv` has, so a new field or CSR
+  belongs there too: `describes_the_bits_that_csrs_have` compares them with the bits that a
+  program can change in the simulator. For `mip` it adds what the devices ask for, which the
+  list of CSRs leaves out.
 - To go back, `src/rtl/history.rs` puts back a state from before, and the core runs from there.
   States are 1000 cycles apart, and further apart the longer ago they are. Each has the whole
   Verilated model (`--savable`), the CLINT, PLIC and UART, and what has been overwritten in RAM
