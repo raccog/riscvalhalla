@@ -18,6 +18,7 @@ pub enum View {
     Cycles,
     Traps,
     Memory,
+    Csr,
     Data,
     Instructions,
     Shared,
@@ -26,10 +27,11 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 8] = [
+    pub const ALL: [(Self, &str); 9] = [
         (Self::Cycles, "Last cycles"),
         (Self::Traps, "Traps"),
         (Self::Memory, "Memory"),
+        (Self::Csr, "CSR"),
         (Self::Data, "Data cache"),
         (Self::Instructions, "Instruction cache"),
         (Self::Shared, "Shared cache"),

@@ -9,10 +9,13 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use riscvalhalla::csr::{MCAUSE, MEPC, MINSTRET, MTVAL, SCAUSE, SEPC, STVAL};
+use riscvalhalla::Hart;
+use riscvalhalla::csr::*;
+use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
+use viewer::csrs;
 use viewer::disasm::csr_name;
 use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
@@ -1281,6 +1284,24 @@ fn linux_takes_commands() {
     harness.key_press(Key::Space);
     harness.run();
     // The last command was one of the shell's own programs, so there were system calls.
+    // Whatever Linux and OpenSBI have put into the CSRs is explained.
+    for hart in 0..harts {
+        let now = self::sim(&harness);
+        for (&addr, &value) in &now.registers(hart).csrs {
+            let csr = csrs::describe(addr).unwrap();
+            let described = csr.fields.iter().fold(0, |all, field| all | field.mask());
+            assert_eq!(value & !described, 0, "{}", csr.title);
+            let meanings = csrs::meanings(now, hart, csr);
+            for (field, (value, text)) in csr.fields.iter().zip(meanings) {
+                println!(
+                    "{hart} {}.{} {value:x}: {text}",
+                    csr_name(addr as u32),
+                    field.name
+                );
+                assert!(!text.is_empty());
+            }
+        }
+    }
     let traps: Vec<_> = (0..harts)
         .flat_map(|hart| self::sim(&harness).traps(hart))
         .collect();
@@ -1408,4 +1429,132 @@ fn pictures() {
             .save(format!("{out}-{theme:?}.png").to_lowercase())
             .unwrap();
     }
+}
+
+/// The bits that a program can change in the simulator, which is as the core is, are the
+/// bits that are described, but for those that are always the same.
+#[test]
+fn describes_the_bits_that_csrs_have() {
+    // UXL and SXL, SD that follows FS, and the interrupts that only devices ask for.
+    let fixed = |csr| match csr {
+        SSTATUS => MSTATUS_UXL_MASK | MSTATUS_SD,
+        MSTATUS => MSTATUS_UXL_MASK | MSTATUS_SXL_MASK | MSTATUS_SD,
+        MIP => MIP_MSIP | MIP_MTIP | MIP_MEIP,
+        MISA => u64::MAX,
+        // Parts of a field that are always 0: of modes that there are not, and of addresses.
+        STVEC | MTVEC => 2,
+        SATP => 7 << SATP_MODE_SHIFT,
+        SEPC | MEPC => 1,
+        _ => 0,
+    };
+    let path = write_elf("fields.elf", &SUM);
+    let program = Rc::new(Program::load(&Source::Elf(path)).unwrap());
+    let sim = Sim::new(program, &Config::default()).unwrap();
+    let mut invented = Vec::new();
+    for &addr in sim.registers(0).csrs.keys() {
+        let name = csr_name(addr as u32);
+        let csr = csrs::describe(addr).unwrap_or_else(|| panic!("{name} is not described"));
+        let mut described = 0;
+        for field in csr.fields {
+            assert_eq!(described & field.mask(), 0, "{name}.{}", field.name);
+            described |= field.mask();
+        }
+        let mut hart = Hart::new();
+        hart.csrs.narrow(IsaSubset::RTL);
+        // Without floating point there is no fcsr.
+        hart.csrs.write(MSTATUS, MSTATUS_FS_INITIAL).unwrap();
+        let (mut on, mut off) = (0, 0);
+        let ones = (0..64).map(|bit| 1 << bit);
+        // satp takes nothing with a mode that there is not.
+        for value in ones.chain([0, u64::MAX, 3 << 11, SATP_MODE_SV39 << 60 | u64::MAX >> 4]) {
+            let _ = hart.csrs.write(addr, value);
+            let now = hart.csrs.peek(addr).unwrap();
+            on |= now;
+            off |= !now;
+        }
+        let changes = on & off;
+        let missing = changes & !described;
+        assert_eq!(missing, 0, "{name} has {missing:x}, which is not described");
+        let extra = described & !changes & !fixed(addr);
+        if extra != 0 {
+            invented.push(format!("{name} {extra:x}"));
+        }
+        assert_eq!(sim.registers(0).csr(addr) & !described, 0, "{name}");
+    }
+    assert_eq!(invented, [""; 0]);
+}
+
+#[test]
+fn explains_a_csr() {
+    let path = write_elf("csrs.elf", &programs::TRAPS);
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut app = App::new(config, Some(Source::Elf(path)), None);
+    let faults = Goal::Trap {
+        hart: 0,
+        kinds: Kinds::only(Kind::PageFault),
+    };
+    let sim = app.sim.as_mut().unwrap();
+    assert_eq!(sim.run(faults, Duration::from_secs(60)), None);
+    let (fault, registers) = (sim.traps(0).back().unwrap().clone(), sim.registers(0));
+    let mut harness = window(app);
+    harness.run();
+    harness.get_by_label("CSRs").click();
+    harness.run();
+    for (csr, says_so) in [
+        (SCAUSE, "Load page fault.".to_string()),
+        (SCAUSE, "An exception, which an instruction caused.".into()),
+        (
+            STVAL,
+            format!("The address that it is about: {:x}", fault.value),
+        ),
+        (SEPC, format!("SRET goes to {:x}", fault.pc)),
+        (SATP, "Sv39: three levels".into()),
+        (
+            STVEC,
+            format!("Traps to supervisor mode go to {:x}", fault.handler),
+        ),
+        (SSTATUS, "SRET goes to supervisor mode.".into()),
+        (MSTATUS, "Machine interrupt enable".into()),
+        (
+            MEDELEG,
+            "Load page fault: supervisor mode handles it".into(),
+        ),
+    ] {
+        // By its name, its number and its value, of which there may be more than one.
+        let name = csr_name(csr as u32);
+        for part in 0..3 {
+            harness.get_by_label("Last cycles").click();
+            harness.run();
+            assert!(!says(&harness, &says_so), "{name}");
+            let number = harness.get_by_label(&format!("{csr:#05x}")).rect();
+            let x = [
+                number.left() - 40.0,
+                number.center().x,
+                number.right() + 40.0,
+            ][part];
+            // The names are as wide as the longest, and only the text can be clicked.
+            let at = match part {
+                0 => harness.get_by_label(&name).rect().center(),
+                _ => eframe::egui::pos2(x, number.center().y),
+            };
+            click(&mut harness, at);
+            assert!(says(&harness, &says_so), "{name}, {part}: {says_so}");
+        }
+    }
+    assert_eq!(registers.csr(SCAUSE), 13);
+
+    // To the page table that satp has.
+    let number = harness
+        .get_by_label(&format!("{SATP:#05x}"))
+        .rect()
+        .center();
+    click(&mut harness, number);
+    harness.get_by_label("Show in Memory").click();
+    harness.run();
+    let table = viewer::paging::root(registers.csr(SATP));
+    assert!(says(&harness, &format!("{table:x}")));
+    assert!(!says(&harness, "Sv39: three levels"));
 }

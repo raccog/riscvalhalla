@@ -1,8 +1,9 @@
 //! A desktop viewer of the RTL core's pipeline: it runs the Verilated core of `rtl/` cycle
 //! by cycle, and shows what is in each stage, what holds it up, the registers, memory, what made
-//! it trap, and what the caches, TLBs and branch predictors hold.
+//! it trap, what the bits of its CSRs mean, and what the caches, TLBs and branch predictors hold.
 
 pub mod app;
+pub mod csrs;
 pub mod disasm;
 pub mod memory;
 pub mod paging;

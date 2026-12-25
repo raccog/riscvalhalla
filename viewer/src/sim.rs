@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use riscvalhalla::csr::MINSTRET;
+use riscvalhalla::csr::{MINSTRET, MIP, MIP_LCOFIP};
 use riscvalhalla::harts::Harts;
 use riscvalhalla::rtl::contents::Contents;
 use riscvalhalla::rtl::handover::{ROM, can_hand_back, hand_back, hand_over};
@@ -200,6 +200,8 @@ pub struct Sim {
     /// What the caches and predictors hold now, and what they held at the last `mark`.
     contents: Contents,
     contents_before: Contents,
+    /// Whether a counter of each hart has overflowed: LCOFIP, which `registers` do not have.
+    overflowed: Vec<bool>,
     /// The RAM and devices of the machine at the last `mark`, if this has taken its place
     /// since. Otherwise the machine knows what its RAM held.
     ram_before: Option<Bus>,
@@ -260,7 +262,7 @@ impl Sim {
             }
             self.cycle();
         }
-        self.contents = self.core.machine.model.contents();
+        self.look_inside();
         let mut harts = hand_back(&mut self.core)?;
         if let Some(uart) = harts.current().bus.uart_mut() {
             let left = self.typed[self.typed_given..].iter();
@@ -311,6 +313,7 @@ impl Sim {
             contents_before: contents.clone(),
             ram_before: None,
             contents,
+            overflowed: vec![false; config.harts],
             began: 0,
             earlier: vec![0; config.harts],
         };
@@ -331,7 +334,7 @@ impl Sim {
             hart.slept = 0;
         }
         sim.began = sim.cycles();
-        sim.contents = sim.core.machine.model.contents();
+        sim.look_inside();
         sim.mark();
         sim.keep();
         Ok(sim)
@@ -386,6 +389,21 @@ impl Sim {
         }
     }
 
+    /// Sees what the probe does not show in each cycle.
+    fn look_inside(&mut self) {
+        let model = &mut self.core.machine.model;
+        self.contents = model.contents();
+        for (hart, overflowed) in self.overflowed.iter_mut().enumerate() {
+            let counters = model.counters(hart);
+            *overflowed =
+                (counters.iter()).any(|(csr, value)| *csr == MIP && value & MIP_LCOFIP != 0);
+        }
+    }
+
+    pub fn has_overflowed(&self, hart: usize) -> bool {
+        self.overflowed[hart]
+    }
+
     pub fn contents(&self) -> &Contents {
         &self.contents
     }
@@ -422,6 +440,11 @@ impl Sim {
             Some(bus) => bus.dma_read_bytes(addr, bytes).is_ok(),
             None => self.core.machine.read_marked(addr, bytes),
         }
+    }
+
+    /// The devices of the machine, to look at.
+    pub fn bus(&self) -> &Bus {
+        &self.core.machine.system.bus
     }
 
     /// Whether there is a device, which a read could change.
@@ -619,7 +642,7 @@ impl Sim {
     /// has been reached or the program has ended.
     pub fn run(&mut self, goal: Goal, budget: Duration) -> Option<Goal> {
         let left = self.run_cycles(goal, budget);
-        self.contents = self.core.machine.model.contents();
+        self.look_inside();
         left
     }
 

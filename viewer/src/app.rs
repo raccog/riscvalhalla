@@ -12,6 +12,7 @@ use riscvalhalla::regs::REG_NAMES;
 use riscvalhalla::rtl::handover::ROM;
 use riscvalhalla::rtl::probe::{End, Probe, Stage};
 
+use crate::csrs::Csrs;
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
@@ -65,6 +66,7 @@ pub struct App {
     selected: Selected,
     pub memory: Memory,
     pub traps: Traps,
+    csrs: Csrs,
     input: String,
     /// The address or function to run to, as it was typed, and what is wrong with it.
     target: String,
@@ -141,6 +143,7 @@ impl App {
             selected: [None; 2],
             memory: Memory::default(),
             traps: Traps::default(),
+            csrs: Csrs::default(),
             input: String::new(),
             target: String::new(),
             target_error: None,
@@ -651,24 +654,39 @@ impl App {
         };
         let palette = Palette::of(ui);
         let is_float = self.tab == Tab::Float;
+        // Which CSR each row has.
+        let csrs: Vec<u16> = match self.tab {
+            Tab::Csrs => now.csrs.keys().copied().collect(),
+            _ => Vec::new(),
+        };
         let mut clicked = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let grid = Grid::new(("registers", self.tab as u8)).num_columns(3);
             grid.spacing(vec2(12.0, 2.0)).show(ui, |ui| {
-                for (name, number, value, old) in rows {
+                for (i, (name, number, value, old)) in rows.into_iter().enumerate() {
+                    let csr = csrs.get(i).copied();
+                    let is_shown = self.view == View::Csr && csr == Some(self.csrs.selected);
                     let mut text = mono(format!("{value:016x}"));
                     if value != old {
                         text = text.background_color(palette.changed()).strong();
                     }
-                    ui.label(mono(&name).strong());
-                    ui.label(mono(number).weak());
+                    let mut title = mono(&name).strong();
+                    if is_shown {
+                        title = title.background_color(ui.visuals().selection.bg_fill);
+                    }
+                    // The name and number of a CSR can be clicked as its value can.
+                    let mut label = |text: RichText| match csr {
+                        Some(_) => ui.add(Label::new(text).sense(Sense::click())),
+                        None => ui.label(text),
+                    };
+                    let (title, number) = (label(title), label(mono(number).weak()));
                     let sense = match is_float {
                         true => Sense::hover(),
                         false => Sense::click(),
                     };
                     let shown = ui.add(Label::new(text).sense(sense));
-                    if shown.clicked() {
-                        clicked = Some(name);
+                    if shown.clicked() || title.clicked() || number.clicked() {
+                        clicked = Some((name, csr));
                     }
                     shown.on_hover_ui(|ui| {
                         if is_float {
@@ -683,7 +701,9 @@ impl App {
                         if value != old {
                             ui.label(mono(format!("was {old:016x}")));
                         }
-                        if !is_float {
+                        if csr.is_some() {
+                            ui.weak("Click to see what its bits mean.");
+                        } else if !is_float {
                             ui.weak("Click to see the memory there.");
                         }
                     });
@@ -691,9 +711,16 @@ impl App {
                 }
             });
         });
-        if let Some(name) = clicked {
-            self.memory.go_to_register(&name);
-            self.view = View::Memory;
+        match clicked {
+            Some((_, Some(csr))) => {
+                self.csrs.selected = csr;
+                self.view = View::Csr;
+            }
+            Some((name, None)) => {
+                self.memory.go_to_register(&name);
+                self.view = View::Memory;
+            }
+            None => {}
         }
     }
 
@@ -1082,6 +1109,13 @@ impl eframe::App for App {
                         }
                     }
                     View::Memory => self.memory.show(ui, sim, self.hart),
+                    View::Csr => {
+                        if self.csrs.show(ui, sim, self.hart) {
+                            self.memory
+                                .go_to_register(&csr_name(self.csrs.selected as u32));
+                            self.view = View::Memory;
+                        }
+                    }
                     View::Data => memory::cache(ui, sim, self.hart, 1, &mut self.selected),
                     View::Instructions => memory::cache(ui, sim, self.hart, 0, &mut self.selected),
                     View::Shared => memory::shared(ui, sim),
