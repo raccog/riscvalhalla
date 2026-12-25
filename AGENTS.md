@@ -269,6 +269,8 @@ the test bench has `RtlOptions::zimt`, off by default since the arch tests expec
   if they differ in that alone.
   `RTL_HARTS=2` leaves out the runs on one core. SETTAG has
   `harts_set_tags_in_one_byte` and `walks_wait_for_settag`.
+- `tests/soc/tags.c` uses tags on two cores, with and without paging. `make soc-smp-tests` and
+  `make fpga-tests HARTS=2` run it.
 - `rtl::handover` refuses a hart with memory tagging.
 
 ## Lockstep
