@@ -12,6 +12,7 @@ use riscvalhalla::regs::REG_NAMES;
 use riscvalhalla::rtl::handover::ROM;
 use riscvalhalla::rtl::probe::{End, Probe, Stage};
 
+use crate::costs;
 use crate::csrs::Csrs;
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
@@ -1121,6 +1122,7 @@ impl eframe::App for App {
                     View::Shared => memory::shared(ui, sim),
                     View::Tlbs => memory::tlbs(ui, sim, self.hart),
                     View::Predictor => memory::predictor(ui, sim, self.hart),
+                    View::Performance => costs::show(ui, sim, self.hart),
                 }
             }
             (None, None) => {

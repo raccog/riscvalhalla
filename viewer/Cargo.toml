@@ -10,6 +10,7 @@ license = "Apache-2.0"
 
 [dependencies]
 eframe = "0.38"
+egui_plot = "0.39"
 rfd = "0.18"
 riscvalhalla = { path = "..", features = ["probe"] }
 

@@ -68,7 +68,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 29] = [
+    pub const ALL: [Self; 29] = [
         Self::Retired,
         Self::BranchWrong,
         Self::BranchUnknown,

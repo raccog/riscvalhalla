@@ -14,6 +14,7 @@ use riscvalhalla::rtl::probe::{Probe, Reason, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Bus, Hart};
 
+use crate::costs::{Costs, Part, Record};
 use crate::program::{Program, Skip, look_outside};
 use crate::traps::{Found, Kinds, Trap};
 
@@ -155,10 +156,9 @@ struct HartView {
     /// The last traps, oldest first, and one that will be in write in the next cycle.
     traps: VecDeque<Rc<Trap>>,
     next_trap: Option<Found>,
-    /// Instructions of the program that have reached the write stage, traps not included.
-    finished: u64,
-    /// Cycles in which it slept in a WFI.
-    slept: u64,
+    /// What its cycles went to. The instructions in it are those of the program that have
+    /// reached the write stage, traps not included.
+    costs: Costs,
     /// All that have since `began`, with the traps.
     written: u64,
 }
@@ -187,6 +187,8 @@ pub struct Sim {
     way: Way,
     core: RtlCore,
     harts: Vec<HartView>,
+    /// What the cycles of each went to, over time.
+    records: Vec<Record>,
     /// The registers at the last `mark`.
     before: Vec<Registers>,
     /// Empty if the core is checked, as what it is compared with cannot go back.
@@ -293,8 +295,7 @@ impl Sim {
                 next_csrs: Vec::new(),
                 traps: VecDeque::new(),
                 next_trap: None,
-                finished: 0,
-                slept: 0,
+                costs: Costs::default(),
                 written: 0,
             })
             .collect();
@@ -304,6 +305,7 @@ impl Sim {
             way: Way::Start,
             core,
             harts,
+            records: vec![Record::default(); config.harts],
             before: Vec::new(),
             history: History::default(),
             console,
@@ -331,7 +333,7 @@ impl Sim {
         }
         for hart in &mut sim.harts {
             hart.written = 0;
-            hart.slept = 0;
+            hart.costs = Costs::default();
         }
         sim.began = sim.cycles();
         sim.look_inside();
@@ -366,7 +368,7 @@ impl Sim {
 
     /// Instructions of a hart since it began on the RTL core.
     pub fn finished(&self, hart: usize) -> u64 {
-        self.harts[hart].finished
+        self.harts[hart].costs.finished
     }
 
     /// Instructions of a hart from before that.
@@ -376,7 +378,18 @@ impl Sim {
 
     /// Cycles since it began in which a hart slept until an interrupt.
     pub fn slept(&self, hart: usize) -> u64 {
-        self.harts[hart].slept
+        self.harts[hart].costs.of(Reason::Sleep)
+    }
+
+    /// What the cycles of a hart went to since it began.
+    pub fn costs(&self, hart: usize) -> &Costs {
+        &self.harts[hart].costs
+    }
+
+    /// The same for some of them, counted from there, in at most about this many parts.
+    pub fn cost_parts(&self, hart: usize, from: u64, to: u64, most: u64) -> Vec<Part> {
+        let now = self.cycles() - self.began;
+        self.records[hart].parts(from, to, most, now, &self.harts[hart].costs)
     }
 
     pub fn registers(&self, hart: usize) -> Registers {
@@ -546,6 +559,10 @@ impl Sim {
             self.console.truncate(view.console);
             self.typed_given = view.typed;
             self.ended = None;
+            let now = self.core.cycles() - self.began;
+            self.records
+                .iter_mut()
+                .for_each(|record| record.go_back(now));
         } else {
             let program = self.program.clone();
             let mut start = match &mut self.way {
@@ -600,9 +617,12 @@ impl Sim {
             }
             let write = probe.stage(Stage::Write);
             let finishes = write.valid && !write.trap && !ROM.contains(&write.pc);
-            hart.finished += finishes as u64;
+            hart.costs.finished += finishes as u64;
             hart.written += write.valid as u64;
-            hart.slept += (probe.stage(Stage::Commit).reason() == Reason::Sleep) as u64;
+            hart.costs.add(probe.stage(Stage::Commit).reason());
+            if self.began > 0 {
+                self.records[i].observe(cycle - self.began, &hart.costs);
+            }
         }
         let mut stored = false;
         while let Some(commit) = self.core.take_retired() {
