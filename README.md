@@ -80,7 +80,8 @@ match. Without `ISA`, everything is built for the full simulator:
 ## The microkernel
 
 `kernel/` is the start of a microkernel in Rust that runs on the core without firmware
-below it, with one program in user mode so far, which can do only what it has capabilities for. It needs Rust's bare-metal RISC-V target:
+below it. So far it has two programs, which can do only what they have capabilities for, and send
+each other messages. It needs Rust's bare-metal RISC-V target:
 
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf

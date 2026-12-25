@@ -1,0 +1,432 @@
+//! Threads, whose turn it is, and the messages between them.
+//!
+//! A thread is always in one place: it runs, is in the ready queue, is in one of the queues of an
+//! endpoint, or is named by the one capability to answer it. A message goes straight from the
+//! registers of one thread to those of another once both are there, so there are no buffers.
+
+use core::cell::Cell;
+
+use abi::{Error, right};
+
+use crate::{Capability, Object, Slot, Table};
+
+/// The number of a0. a1 to a5 have the message, and a6 the label.
+const A0: usize = 10;
+const MESSAGE: core::ops::Range<usize> = 11..16;
+const LABEL: usize = 16;
+
+/// What a thread's registers have while it does not run. trap.S knows this layout.
+#[repr(C)]
+pub struct Context {
+    /// By number. That of x0 has no meaning.
+    pub registers: [Cell<usize>; 32],
+    pub pc: Cell<usize>,
+    pub status: Cell<usize>,
+    /// What trap.S loads into sp and tp for the kernel.
+    pub kernel_sp: usize,
+    pub kernel_tp: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// It never ran.
+    Stopped,
+    Ready,
+    Running,
+    /// In the queue of callers of an endpoint.
+    Calling,
+    /// In the queue of receivers of an endpoint.
+    Receiving,
+    AwaitingReply,
+    Ended,
+}
+
+#[repr(C)]
+pub struct Thread<'a> {
+    pub context: Context,
+    /// The kernel's own number for it.
+    pub id: usize,
+    /// What the kernel switches to its address space with.
+    pub space: usize,
+    pub table: &'a Table<'a>,
+    state: Cell<State>,
+    /// Its neighbours in the queue that it is in.
+    previous: Cell<Option<&'a Thread<'a>>>,
+    next: Cell<Option<&'a Thread<'a>>>,
+    /// While it is in a queue of an endpoint, the slot by which it got there.
+    through: Cell<Option<&'a Slot<'a>>>,
+    /// While it receives, the slot for the capability to answer.
+    reply: Cell<Option<&'a Slot<'a>>>,
+}
+
+impl<'a> Thread<'a> {
+    pub fn new(id: usize, space: usize, table: &'a Table<'a>, context: Context) -> Self {
+        Self {
+            context,
+            id,
+            space,
+            table,
+            state: Cell::new(State::Stopped),
+            previous: Cell::new(None),
+            next: Cell::new(None),
+            through: Cell::new(None),
+            reply: Cell::new(None),
+        }
+    }
+
+    /// Writes what its system call returns.
+    pub fn set_result(&self, result: Result<usize, Error>) {
+        let (status, result) = match result {
+            Ok(result) => (0, result),
+            Err(error) => (error as usize, 0),
+        };
+        self.context.registers[A0].set(status);
+        self.context.registers[A0 + 1].set(result);
+    }
+
+    fn send_message(&self, to: &Self) {
+        for x in MESSAGE {
+            to.context.registers[x].set(self.context.registers[x].get());
+        }
+        to.context.registers[A0].set(0);
+    }
+}
+
+/// First in, first out.
+struct Queue<'a> {
+    first: Cell<Option<&'a Thread<'a>>>,
+    last: Cell<Option<&'a Thread<'a>>>,
+}
+
+impl<'a> Queue<'a> {
+    const fn new() -> Self {
+        Self {
+            first: Cell::new(None),
+            last: Cell::new(None),
+        }
+    }
+
+    fn push(&self, thread: &'a Thread<'a>) {
+        let last = self.last.replace(Some(thread));
+        thread.previous.set(last);
+        thread.next.set(None);
+        match last {
+            Some(last) => last.next.set(Some(thread)),
+            None => self.first.set(Some(thread)),
+        }
+    }
+
+    fn pop(&self) -> Option<&'a Thread<'a>> {
+        let first = self.first.get()?;
+        self.remove(first);
+        Some(first)
+    }
+
+    /// The thread has to be in this queue.
+    fn remove(&self, thread: &'a Thread<'a>) {
+        let (previous, next) = (thread.previous.take(), thread.next.take());
+        match previous {
+            Some(previous) => previous.next.set(next),
+            None => self.first.set(next),
+        }
+        match next {
+            Some(next) => next.previous.set(previous),
+            None => self.last.set(previous),
+        }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &'a Thread<'a>> + use<'a> {
+        core::iter::successors(self.first.get(), |thread| thread.next.get())
+    }
+}
+
+/// A place where threads exchange messages. Only one of the queues has anything at a time.
+pub struct Endpoint<'a> {
+    callers: Queue<'a>,
+    receivers: Queue<'a>,
+}
+
+impl Endpoint<'_> {
+    pub const fn new() -> Self {
+        Self {
+            callers: Queue::new(),
+            receivers: Queue::new(),
+        }
+    }
+}
+
+impl Default for Endpoint<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Which thread runs, and which could. What waits is made to go on here too, so all changes to
+/// slots that may hold an endpoint or an answer go through this.
+pub struct Scheduler<'a> {
+    ready: Queue<'a>,
+    running: Cell<Option<&'a Thread<'a>>>,
+    turns: Cell<usize>,
+}
+
+impl<'a> Scheduler<'a> {
+    pub const fn new() -> Self {
+        Self {
+            ready: Queue::new(),
+            running: Cell::new(None),
+            turns: Cell::new(0),
+        }
+    }
+
+    /// The thread to run. If there is none, there never will be: all wait for one another, or
+    /// have ended.
+    pub fn running(&self) -> Option<&'a Thread<'a>> {
+        self.running.get()
+    }
+
+    /// How many turns have begun. One goes on when a thread calls another that waits for that.
+    pub fn turns(&self) -> usize {
+        self.turns.get()
+    }
+
+    pub fn others_are_ready(&self) -> bool {
+        self.ready.first.get().is_some()
+    }
+
+    /// Of a thread that has never run. It is to be the first there is, or another one runs.
+    pub fn start(&self, thread: &'a Thread<'a>) -> Result<(), Error> {
+        if thread.state.get() != State::Stopped {
+            return Err(Error::BadArgument);
+        }
+        self.make_ready(thread);
+        if self.running().is_none() {
+            self.next_turn();
+        }
+        Ok(())
+    }
+
+    /// The running thread goes behind all that are ready.
+    pub fn end_turn(&self) {
+        if let Some(thread) = self.running() {
+            self.make_ready(thread);
+            self.next_turn();
+        }
+    }
+
+    /// The running thread ends, and with it the answers that it owes.
+    pub fn exit(&self) {
+        let Some(thread) = self.running() else { return };
+        thread.state.set(State::Ended);
+        for slot in thread.table.slots() {
+            if let Some(Capability {
+                object: Object::Reply(_),
+                ..
+            }) = slot.get()
+            {
+                // It is not empty.
+                let _ = self.delete(slot);
+            }
+        }
+        self.next_turn();
+    }
+
+    /// The running thread sends its message through the slot, which has this endpoint and label,
+    /// and waits for the answer.
+    pub fn call(&self, through: &'a Slot<'a>, endpoint: &'a Endpoint<'a>, label: usize) {
+        let Some(caller) = self.running() else { return };
+        while let Some(receiver) = endpoint.receivers.pop() {
+            receiver.through.set(None);
+            let Some(slot) = receiver.reply.take() else {
+                unreachable!("it does not receive")
+            };
+            if slot.expect_empty().is_err() {
+                self.wake(receiver, Err(Error::SlotInUse));
+                continue;
+            }
+            Self::deliver(caller, label, receiver, slot);
+            self.switch_to(receiver);
+            return;
+        }
+        self.wait(caller, State::Calling, through, &endpoint.callers);
+        self.next_turn();
+    }
+
+    /// The running thread takes a message through the slot, which has this endpoint, or waits for
+    /// one. The capability to answer goes into the slot `reply`.
+    pub fn receive(
+        &self,
+        through: &'a Slot<'a>,
+        endpoint: &'a Endpoint<'a>,
+        reply: &'a Slot<'a>,
+    ) -> Result<(), Error> {
+        reply.expect_empty()?;
+        if !self.take_or_wait(through, endpoint, reply) {
+            self.next_turn();
+        }
+        Ok(())
+    }
+
+    /// The running thread answers `caller`, by the capability in this slot, which is used up.
+    pub fn reply(&self, slot: &'a Slot<'a>, caller: &'a Thread<'a>) {
+        self.answer(slot, caller);
+        self.make_ready(caller);
+    }
+
+    /// The same, and then `receive`.
+    pub fn reply_and_receive(
+        &self,
+        slot: &'a Slot<'a>,
+        caller: &'a Thread<'a>,
+        through: &'a Slot<'a>,
+        endpoint: &'a Endpoint<'a>,
+    ) {
+        self.answer(slot, caller);
+        if self.take_or_wait(through, endpoint, slot) {
+            self.make_ready(caller);
+        } else {
+            self.switch_to(caller);
+        }
+    }
+
+    /// `Slot::delete`
+    pub fn delete(&self, slot: &'a Slot<'a>) -> Result<(), Error> {
+        let capability = slot.get().ok_or(Error::BadSlot)?;
+        slot.delete()?;
+        self.emptied(slot, capability);
+        Ok(())
+    }
+
+    /// `Slot::revoke`
+    pub fn revoke(&self, slot: &'a Slot<'a>, stop: impl Fn() -> bool) -> Result<bool, Error> {
+        slot.revoke(stop, |slot, capability| self.emptied(slot, capability))
+    }
+
+    /// `Slot::move_to`
+    pub fn move_slot(&self, from: &'a Slot<'a>, to: &'a Slot<'a>) -> Result<(), Error> {
+        let capability = from.get();
+        from.move_to(to)?;
+        match capability {
+            // Whoever waits for the answer still can get it.
+            None
+            | Some(Capability {
+                object: Object::Reply(_),
+                ..
+            }) => {}
+            Some(capability) => self.emptied(from, capability),
+        }
+        Ok(())
+    }
+
+    /// Ends the waits that needed what this slot had.
+    fn emptied(&self, slot: &'a Slot<'a>, capability: Capability<'a>) {
+        match capability.object {
+            Object::Endpoint(endpoint, _) => {
+                for queue in [&endpoint.callers, &endpoint.receivers] {
+                    let mut next = queue.first.get();
+                    while let Some(thread) = next {
+                        // Before it goes into another queue.
+                        next = thread.next.get();
+                        if thread
+                            .through
+                            .get()
+                            .is_some_and(|by| core::ptr::eq(by, slot))
+                        {
+                            queue.remove(thread);
+                            self.wake(thread, Err(Error::Gone));
+                        }
+                    }
+                }
+            }
+            Object::Reply(caller) => self.wake(caller, Err(Error::Gone)),
+            _ => {}
+        }
+    }
+
+    /// Returns whether there was a message.
+    fn take_or_wait(
+        &self,
+        through: &'a Slot<'a>,
+        endpoint: &'a Endpoint<'a>,
+        reply: &'a Slot<'a>,
+    ) -> bool {
+        let Some(receiver) = self.running() else {
+            return false;
+        };
+        let Some(caller) = endpoint.callers.pop() else {
+            receiver.reply.set(Some(reply));
+            self.wait(receiver, State::Receiving, through, &endpoint.receivers);
+            return false;
+        };
+        // It would not wait any more if its capability had gone.
+        let through = caller.through.take().and_then(Slot::get);
+        let Some(Object::Endpoint(_, label)) = through.map(|capability| capability.object) else {
+            unreachable!("it waits through no endpoint")
+        };
+        Self::deliver(caller, label, receiver, reply);
+        true
+    }
+
+    /// The slot is empty.
+    fn deliver(caller: &'a Thread<'a>, label: usize, receiver: &Thread<'a>, slot: &Slot<'a>) {
+        let capability = Capability {
+            object: Object::Reply(caller),
+            rights: right::SEND,
+        };
+        let created = slot.create(capability);
+        debug_assert!(created.is_ok());
+        caller.send_message(receiver);
+        receiver.context.registers[LABEL].set(label);
+        caller.state.set(State::AwaitingReply);
+    }
+
+    fn answer(&self, slot: &'a Slot<'a>, caller: &'a Thread<'a>) {
+        if let Some(thread) = self.running() {
+            thread.send_message(caller);
+        }
+        // Not that of this type, which would take the answer for lost.
+        let deleted = slot.delete();
+        debug_assert!(deleted.is_ok());
+    }
+
+    fn wait(&self, thread: &'a Thread<'a>, state: State, through: &'a Slot<'a>, queue: &Queue<'a>) {
+        thread.state.set(state);
+        thread.through.set(Some(through));
+        queue.push(thread);
+    }
+
+    /// Of one that waited, and is in no queue any more.
+    fn wake(&self, thread: &'a Thread<'a>, result: Result<usize, Error>) {
+        thread.through.set(None);
+        thread.reply.set(None);
+        thread.set_result(result);
+        self.make_ready(thread);
+    }
+
+    fn make_ready(&self, thread: &'a Thread<'a>) {
+        thread.state.set(State::Ready);
+        self.ready.push(thread);
+    }
+
+    fn switch_to(&self, thread: &'a Thread<'a>) {
+        thread.state.set(State::Running);
+        self.running.set(Some(thread));
+    }
+
+    fn next_turn(&self) {
+        self.running.set(None);
+        if let Some(thread) = self.ready.pop() {
+            self.switch_to(thread);
+            self.turns.set(self.turns.get() + 1);
+        }
+    }
+}
+
+impl Default for Scheduler<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests;

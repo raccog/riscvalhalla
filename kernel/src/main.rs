@@ -64,12 +64,13 @@ extern "C" fn kernel_main() -> ! {
     paging::make_kernel_tables();
     paging::enable();
     trap::enable_interrupts();
-    timer::start();
     machine::interrupt(1);
-    // Until the first tick, as a design with one core has no core 1.
-    while !CORE_1_IS_UP.load(Relaxed) && timer::ticks() == 0 {
-        trap::wait();
+    // Not for longer than a turn, as a design with one core has no core 1.
+    timer::set(timer::now() + timer::TURN);
+    while !CORE_1_IS_UP.load(Relaxed) && !trap::wait() {
+        core::hint::spin_loop();
     }
+    timer::stop();
     user::run()
 }
 

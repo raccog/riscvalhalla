@@ -17,12 +17,13 @@ const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode t
 const PROGRAM: &str = "\
 hello from user mode
 a copy was revoked
-without the console, nothing can print
-the program exited with 0
+the console server prints this, and more than 32 bytes
+program 1 exited with 0
 ";
-const AFTER: &str = "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\n";
+const AFTER: &str = "no program can go on\n";
 const MAX_STEPS: u64 = 10_000_000;
-/// The last tick is at 1.2 million cycles, and there is to be nothing for long after it.
+/// Three turns of 240,000 cycles are the longest that a program waits, and there is to be nothing
+/// for long after it.
 const MAX_CYCLES: u64 = 1_500_000;
 
 fn load(name: &str) -> Elf {
@@ -108,7 +109,7 @@ fn run_until(harts: &mut Harts, what: &str, mut so: impl FnMut(&mut Hart) -> boo
     panic!("not {what}: {}", output(&harts.current().bus));
 }
 
-fn has_said(end: &str) -> impl FnMut(&mut Hart) -> bool {
+fn has_said(end: &str) -> impl FnMut(&mut Hart) -> bool + use<'_> {
     // To look at the output is slow.
     let mut steps = 0;
     move |hart| {
@@ -163,8 +164,13 @@ fn boots_in_the_simulator() {
     }
 }
 
-/// A program that uses no system call loses nothing to interrupts: those of the timer, and one
-/// from another core, which comes by way of machine mode.
+/// What another core does to interrupt hart 0.
+fn interrupt(hart: &mut Hart) {
+    hart.bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();
+}
+
+/// A program that uses no system call loses nothing to an interrupt from another core, which comes
+/// by way of machine mode.
 #[test]
 fn interrupts_a_program() {
     const LOOP: u32 = 0x0000_006f; // j .
@@ -179,13 +185,11 @@ fn interrupts_a_program() {
         hart.regs.set(x, 0x0101_0101_0101_0101 * x as u64);
     }
     let (pc, before) = (hart.pc, hart.regs.snapshot());
-    hart.bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();
-    run_until(&mut harts, "done", has_said(AFTER));
-    run_on(&mut harts);
+    interrupt(hart);
+    let (_, again) = BEFORE.split_once('\n').unwrap();
+    run_until(&mut harts, "interrupted", has_said(&again.repeat(2)));
     run_until(&mut harts, "in user mode", in_user_mode);
     let hart = harts.current();
-    let (_, again) = BEFORE.split_once('\n').unwrap();
-    assert_eq!(output(&hart.bus), format!("{BEFORE}{again}{AFTER}"));
     assert_eq!(hart.pc, pc);
     assert_eq!(hart.regs.snapshot(), before);
 }
@@ -209,13 +213,21 @@ fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>)
 /// Every page that the first program can reach or that the kernel has beside it.
 #[test]
 fn maps_no_more_than_it_should() {
+    for (number, program) in [(1, "init.elf"), (2, "console.elf")] {
+        check_pages(number, &load(program));
+    }
+}
+
+/// As the program with this number starts.
+fn check_pages(number: u64, program: &Elf) {
     const CODE: u64 = 0x6b;
     const CONSTANTS: u64 = 0x63;
     const DATA: u64 = 0xe7;
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "in user mode", |hart| {
-        hart.csrs.privilege == Privilege::User
+        let asid = hart.csrs.regs[SATP as usize] >> 44 & 0xffff;
+        hart.csrs.privilege == Privilege::User && asid == number
     });
     let hart = harts.current();
     let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
@@ -255,7 +267,6 @@ fn maps_no_more_than_it_should() {
     assert_eq!(ranges, expected);
 
     // The program: its segments, with zeroes after what the file has of them, and the stack.
-    let program = load("init.elf");
     let mut expected = BTreeMap::new();
     for segment in &program.segments {
         let header = &segment.header;
@@ -274,7 +285,7 @@ fn maps_no_more_than_it_should() {
             expected.insert(header.vaddr + 4096 * i as u64, (flags, page.to_vec()));
         }
     }
-    assert!(expected.len() >= 4, "it has less than it is to test");
+    assert!(expected.len() >= 2, "it has less than it is to test");
     for i in 1..=4 {
         expected.insert(0x1_4000_0000 - 4096 * i, (0xd7, vec![0; 4096]));
     }
@@ -435,7 +446,7 @@ fn stops_a_program() {
             start + 4 * at
         };
         format!(
-            "{BEFORE}the program was stopped: {name}, cause {cause}, at {pc:#x}, value {value:#x}\n"
+            "{BEFORE}program 1 was stopped: {name}, cause {cause}, at {pc:#x}, value {value:#x}\n"
         )
     };
     std::thread::scope(|scope| {
@@ -455,12 +466,15 @@ fn stops_a_program() {
                 let mut core = two_cores(system, 1);
                 while core.cycles() < MAX_CYCLES {
                     let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
-                    // Both sleep until the first tick.
+                    // Both sleep, for good.
                     if commit.is_none() {
                         break;
                     }
                 }
-                assert_eq!(output(&core.machine.system.bus), expect(attempt));
+                assert_eq!(
+                    output(&core.machine.system.bus),
+                    format!("{}{AFTER}", expect(attempt))
+                );
             });
         }
     });
@@ -499,10 +513,10 @@ fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32, input: &[u8]) -> u6
         system.bus.uart_mut().unwrap().push_rx(byte);
     }
     let mut harts = Harts::new(system, 2);
-    run_until(&mut harts, "done", has_said("tick 1\n"));
+    run_until(&mut harts, "done", has_said(AFTER));
     let said = output(&harts.current().bus);
-    let code = said.strip_prefix(&format!("{BEFORE}the program exited with "));
-    let code = code.and_then(|rest| rest.strip_suffix("\ntick 1\n"));
+    let code = said.strip_prefix(&format!("{BEFORE}program 1 exited with "));
+    let code = code.and_then(|rest| rest.strip_suffix(&format!("\n{AFTER}")));
     code.unwrap_or_else(|| panic!("{said}")).parse().unwrap()
 }
 
@@ -525,10 +539,12 @@ fn refuses_system_calls() {
     let last = |program: Vec<u32>| vec![program];
     let attempts = [
         // Operations that there are not, with a capability and without.
-        (last(call(0x15, 1, &[])), bad_argument),
+        (last(call(0x16, 1, &[])), bad_argument),
+        (last(call(0x33, 3, &[])), bad_argument),
+        (last(call(0x62, 5, &[])), bad_argument),
         (last(call(0, 4, &[])), bad_argument),
         (last(call(-1, 4, &[])), bad_argument),
-        (last(call(-1, 5, &[])), bad_slot),
+        (last(call(-1, 7, &[])), bad_slot),
         // Slots that there are not.
         (last(call(0x20, 64, &[1])), bad_slot),
         (last(call(0x20, -1, &[1])), bad_slot),
@@ -549,6 +565,9 @@ fn refuses_system_calls() {
         (last(call(0x20, 3, &[0])), wrong_kind),
         (last(call(0x21, 1, &[])), wrong_kind),
         (last(call(0x30, 4, &[])), wrong_kind),
+        (last(call(0x60, 4, &[])), wrong_kind),
+        (last(call(0x61, 1, &[16])), wrong_kind),
+        (last(call(0x90, 5, &[])), wrong_kind),
         // The right comes before the arguments.
         (vec![copy(1), call(0x20, 16, &[0])], no_right),
         (vec![copy(2), call(0x21, 16, &[])], no_right),
@@ -564,7 +583,30 @@ fn refuses_system_calls() {
             vec![call(0x10, 1, &[16, 3, 0]), call(0x30, 16, &[9])],
             no_right,
         ),
+        (
+            vec![
+                call(0x10, 1, &[16, 5, 2]),
+                call(0x60, 16, &[0, 0, 0, 0, 0, 1]),
+            ],
+            no_right,
+        ),
+        (
+            vec![call(0x10, 1, &[16, 5, 1]), call(0x61, 16, &[0, 1])],
+            no_right,
+        ),
         // Arguments.
+        (last(call(0x60, 5, &[0, 0, 0, 0, 0, 1])), bad_argument),
+        (last(call(0x61, 5, &[16, 1])), bad_argument),
+        (last(call(0x61, 5, &[0, 0])), bad_slot),
+        (last(call(0x61, 5, &[64, 0])), bad_slot),
+        (last(call(0x61, 5, &[4, 0])), slot_in_use),
+        // Only an endpoint gets a label, and that is not 0.
+        (last(call(0x15, 1, &[16, 4, 3, 7])), bad_argument),
+        (last(call(0x15, 1, &[16, 5, 3, 0])), bad_argument),
+        // A thread ends only itself, and starts once.
+        (last(call(0x30, 10, &[9])), bad_argument),
+        (last(call(0x32, 10, &[])), bad_argument),
+        (last(call(0x31, 3, &[])), bad_argument),
         (last(call(0x20, 4, &[0])), bad_argument),
         (last(call(0x20, 4, &[17])), bad_argument),
         (last(call(0x20, 4, &[-1])), bad_argument),
@@ -624,18 +666,100 @@ fn keeps_registers_in_a_system_call() {
     assert_eq!(harts.current().regs.snapshot(), expected);
 }
 
+/// `tester` checks all that it can by itself, and says when it is done.
+#[test]
+fn exchanges_messages() {
+    const RIGHT: &str = "the messages are right\n";
+    let page_fault = "program 2 was stopped: load page fault, cause 13, at ";
+    std::thread::scope(|scope| {
+        for (scenario, end) in [
+            ("exit", "program 2 exited with 7\nits answer is gone\n"),
+            ("fault", page_fault),
+            (
+                "loop",
+                "the first program still gets its turns\nprogram 1 exited with 0\n",
+            ),
+        ] {
+            let check = move |on: &str, said: &str| {
+                let said = said.strip_prefix(&format!("{BEFORE}{RIGHT}"));
+                let said = said.unwrap_or_else(|| panic!("{scenario} on {on}: {said:?}"));
+                let expected = match scenario {
+                    // Where it is depends on the compiler.
+                    "fault" => {
+                        let (_, rest) = said.split_once(", value 0x0\n").unwrap();
+                        assert_eq!(rest, format!("its answer is gone\n{AFTER}"));
+                        return assert!(said.starts_with(end), "{said}");
+                    }
+                    // The second program does.
+                    "loop" => end.to_string(),
+                    _ => format!("{end}{AFTER}"),
+                };
+                assert_eq!(said, expected, "{scenario} on {on}");
+            };
+            let start = move || system(&load(&format!("kernel-{scenario}.elf")));
+            scope.spawn(move || {
+                let mut harts = Harts::new(start(), 2);
+                let done = if scenario == "loop" { end } else { AFTER };
+                run_until(&mut harts, "done", has_said(done));
+                check("the simulator", &run_on(&mut harts));
+            });
+            scope.spawn(move || {
+                let mut core = two_cores(start(), 1);
+                while core.cycles() < MAX_CYCLES {
+                    core.step().unwrap_or_else(|message| panic!("{message}"));
+                }
+                check("the RTL", &output(&core.machine.system.bus));
+            });
+        }
+    });
+}
+
+/// From the ECALL of a call to the first instruction after it, with the other program's answer in
+/// between. `cargo test --release --features rtl --test kernel cycles -- --ignored --nocapture`
+#[test]
+#[ignore = "it measures"]
+fn counts_the_cycles_of_a_call() {
+    let mut core = two_cores(system(&load("kernel-exit.elf")), 16);
+    let program = |core: &RtlCore| core.csrs(0)[&SATP] >> 44 & 0xffff;
+    let mut calls = Vec::new();
+    // The cycle and the instructions so far, and whether the other program has run.
+    let mut call = None;
+    while core.cycles() < 400_000 {
+        let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+        let Some(commit) = commit.filter(|commit| commit.hart == 0) else {
+            continue;
+        };
+        let (cycle, instructions) = (core.cycles(), core.retired_by(0));
+        let user = commit.privilege == 0;
+        if user && program(&core) == 1 {
+            if let Some((start, before, true)) = call.take() {
+                calls.push((cycle - start, instructions - before));
+            }
+            if commit.trap.as_ref().is_some_and(|trap| trap.cause == 8) {
+                call = Some((cycle, instructions, false));
+            }
+        } else if let Some((_, _, other)) = &mut call
+            && user
+        {
+            *other = true;
+        }
+    }
+    println!("cycles and instructions of each call: {calls:?}");
+    assert!(calls.len() > 10);
+}
+
 /// A stack that is full gets to the page below it, and is reported from another.
 #[test]
 fn reports_a_full_stack() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "done", has_said("exited with 0\n"));
-    run_until(&mut harts, "waiting", |hart| hart.is_wfi());
+    let trap = address(&elf, "user_trap");
+    run_until(&mut harts, "in a system call", |hart| hart.pc == trap);
     let bottom = address(&elf, "__kernel_stacks") + 4096;
     harts.current().regs.set(2, bottom + 32);
     run_until(&mut harts, "stopped", has_said(LAST_REGISTER));
     let said = run_on(&mut harts);
-    let report = said.strip_prefix(&format!("{BEFORE}{PROGRAM}")).unwrap();
+    let report = said.strip_prefix(BEFORE).unwrap();
     let first = "core 0: trap in supervisor mode: store page fault\ncause 0xf, at ";
     assert!(report.starts_with(first), "{said}");
     let (_, value) = report.split_once("value 0x").unwrap();

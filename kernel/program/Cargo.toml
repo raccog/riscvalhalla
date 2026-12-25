@@ -1,0 +1,14 @@
+# What programs have in common: system calls, ways to print, and how they are linked.
+[package]
+name = "program"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+abi = { path = "../abi" }

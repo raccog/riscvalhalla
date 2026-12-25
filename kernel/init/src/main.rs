@@ -1,83 +1,18 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
-//! it was loaded, and that its capabilities allow what they should and nothing else.
+//! it was loaded, and that its capabilities allow what they should and nothing else. Then it
+//! starts the console server, and prints by that.
 
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
-use core::fmt::{self, Write};
-use core::panic::PanicInfo;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use abi::{Error, kind, operation, right, slot};
-
-/// Uses the capability in this slot.
-fn system_call(operation: usize, slot: usize, arguments: [usize; 3]) -> Result<usize, Error> {
-    let [a1, a2, a3] = arguments;
-    let status: usize;
-    let result;
-    // SAFETY: the kernel changes no memory of ours, and no registers but these two.
-    unsafe {
-        asm!("ecall", in("a7") operation, inlateout("a0") slot => status,
-            inlateout("a1") a1 => result, in("a2") a2, in("a3") a3);
-    }
-    match status {
-        0 => Ok(result),
-        _ => Err(Error::ALL[status - 1]),
-    }
-}
-
-/// Writes at most 16 bytes, all at once or not at all.
-fn try_write(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
-    let mut words = [0; 16];
-    words[..bytes.len()].copy_from_slice(bytes);
-    let words = u128::from_le_bytes(words);
-    let arguments = [bytes.len(), words as usize, (words >> 64) as usize];
-    system_call(operation::CONSOLE_WRITE, slot, arguments)
-}
-
-fn write(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
-    loop {
-        // The serial line is slow.
-        match try_write(slot, bytes) {
-            Err(Error::WouldBlock) => {}
-            result => return result,
-        }
-    }
-}
-
-fn copy(to: usize, from: usize, rights: u8) -> Result<usize, Error> {
-    let arguments = [to, from, rights.into()];
-    system_call(operation::CAP_TABLE_COPY, slot::CAP_TABLE, arguments)
-}
-
-/// One of the operations on the program's own table that take a slot and maybe another.
-fn table(operation: usize, slot: usize, source: usize) -> Result<usize, Error> {
-    system_call(operation, slot::CAP_TABLE, [slot, source, 0])
-}
-
-fn exit(code: usize) -> ! {
-    let _ = system_call(operation::THREAD_EXIT, slot::THREAD, [code, 0, 0]);
-    unreachable!()
-}
-
-struct Console;
-
-impl Write for Console {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        // A terminal goes down a line at \n, but not back to its start.
-        for line in text.split_inclusive('\n') {
-            let (line, end) = match line.strip_suffix('\n') {
-                Some(line) => (line, "\r\n"),
-                None => (line, ""),
-            };
-            for part in line.as_bytes().chunks(16).chain(end.as_bytes().chunks(16)) {
-                write(slot::CONSOLE, part).map_err(|_| fmt::Error)?;
-            }
-        }
-        Ok(())
-    }
-}
+use abi::{Error, console, kind, operation, right, slot};
+use program::{
+    Console, Server, call, copy, copy_into, delete, exit, inspect, label, move_slot, revoke, start,
+    table, write,
+};
 
 /// In .data and .bss, the latter longer than a page.
 static GIVEN: AtomicUsize = AtomicUsize::new(0x0123_4567_89ab_cdef);
@@ -91,13 +26,13 @@ extern "C" fn _start() -> ! {
     assert_eq!(GIVEN.swap(1, Relaxed), 0x0123_4567_89ab_cdef);
     assert!(ZEROED.iter().all(|word| word.swap(1, Relaxed) == 0));
     check_capabilities();
+    start_console_server();
+    check_labels();
     exit(0)
 }
 
-/// Ends without the console, so that nothing can be printed.
 fn check_capabilities() {
     const READ_WRITE: u8 = right::READ | right::WRITE;
-    let inspect = |slot| table(operation::CAP_TABLE_INSPECT, slot, 0);
     let has = |kind, rights: u8| Ok(usize::from(rights) << 8 | kind);
     for slot in 0..70 {
         let expected = match slot {
@@ -105,6 +40,10 @@ fn check_capabilities() {
             slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
             slot::CONSOLE => has(kind::CONSOLE, READ_WRITE),
+            slot::ENDPOINT | slot::ENDPOINT_2 => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
+            slot::SECOND_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            slot::SECOND_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
+            slot::SECOND_THREAD => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");
@@ -125,32 +64,57 @@ fn check_capabilities() {
 
     // Nor can what has only the right to read the table change it.
     assert_eq!(copy(18, slot::CAP_TABLE, right::READ), Ok(0));
-    let delete = system_call(operation::CAP_TABLE_DELETE, 18, [17, 0, 0]);
-    assert_eq!(delete, Err(Error::NoRight));
+    let deleted = table(operation::CAP_TABLE_DELETE, 18, [17, 0, 0, 0]);
+    assert_eq!(deleted, Err(Error::NoRight));
 
     // One that was moved is still revoked with the rest.
-    assert_eq!(table(operation::CAP_TABLE_MOVE, 63, 17), Ok(0));
+    assert_eq!(move_slot(63, 17), Ok(0));
     assert_eq!(write(17, b"no"), Err(Error::BadSlot));
     assert_eq!(write(63, b"no"), Err(Error::NoRight));
     // So is one whose source was deleted.
-    assert_eq!(table(operation::CAP_TABLE_DELETE, 16, 0), Ok(0));
+    assert_eq!(delete(16), Ok(0));
     assert_eq!(copy(16, slot::CONSOLE, READ_WRITE), Ok(0));
     assert_eq!(write(16, b"a copy "), Ok(7));
-    assert_eq!(table(operation::CAP_TABLE_REVOKE, slot::CONSOLE, 0), Ok(0));
+    assert_eq!(revoke(slot::CONSOLE), Ok(0));
     for slot in [16, 63] {
         assert_eq!(write(slot, b"no"), Err(Error::BadSlot));
     }
     assert_eq!(write(slot::CONSOLE, b"was revoked\r\n"), Ok(13));
     // That was not a copy of the console.
     assert_eq!(inspect(18), has(kind::CAP_TABLE, right::READ));
-
-    let _ = writeln!(Console, "without the console, nothing can print");
-    assert_eq!(table(operation::CAP_TABLE_DELETE, slot::CONSOLE, 0), Ok(0));
-    assert_eq!(write(slot::CONSOLE, b"no"), Err(Error::BadSlot));
 }
 
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    let _ = writeln!(Console, "{info}");
-    exit(101)
+/// Gives the second program what it needs to be one, and starts it. Then this one lets go of the
+/// console, so that it can print only by the server.
+fn start_console_server() {
+    let give = |slot, rights| copy_into(slot::SECOND_CAP_TABLE, slot, slot, rights);
+    assert_eq!(give(slot::CONSOLE, right::READ | right::WRITE), Ok(0));
+    assert_eq!(give(slot::ENDPOINT, right::RECEIVE), Ok(0));
+    assert!(start(slot::SECOND_THREAD).is_ok());
+    assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
+
+    assert_eq!(delete(slot::CONSOLE), Ok(0));
+    assert_eq!(write(slot::CONSOLE, b"no"), Err(Error::BadSlot));
+    let printed = writeln!(
+        Server,
+        "the console server prints this, and more than 32 bytes"
+    );
+    assert!(printed.is_ok());
+}
+
+/// The server sees by which capability it is called.
+fn check_labels() {
+    let ask = |slot| call(slot, [console::LABEL, 0, 0, 0, 0]).map(|answer| answer[0]);
+    for (slot, number) in [(21, 21), (22, 22)] {
+        assert_eq!(label(slot, slot::ENDPOINT, right::SEND, number), Ok(0));
+    }
+    assert_eq!(copy(23, 22, right::SEND), Ok(0));
+    assert_eq!(
+        [21, 22, 23, slot::ENDPOINT].map(ask),
+        [Ok(21), Ok(22), Ok(22), Ok(0)]
+    );
+    // A label stays as it is.
+    assert_eq!(label(24, 21, right::SEND, 9), Err(Error::BadArgument));
+    // Not a request.
+    assert_eq!(call(slot::ENDPOINT, [0; 5]), Ok([0; 5]));
 }

@@ -964,9 +964,10 @@ How the core does the small extensions:
 
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
-core at once, and goes on in S-mode with paging. So far both of two cores get there, core 0 runs
-one program in user mode, and the timer ticks five times. The design, with the steps still to
-come, is in a document of its own: https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
+core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
+runs two programs in user mode, of which one prints by sending messages to the other. The design,
+with the steps still to come, is in a document of its own:
+https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
 ```
 rustup target add riscv64imac-unknown-none-elf   # once
@@ -989,19 +990,28 @@ make viewer-kernel                               # build it and step through it
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
-- `init/` is the first program. It is a crate of its own, and the kernel's image has its ELF file.
-  `user.rs` loads it. The viewer does not know the names of its functions.
+- `init/` is the first program, and `console/` the second, which prints what others send it. They
+  are crates of their own, with `program/` for what they share, and the kernel's image has their
+  ELF files. `user.rs` loads both and starts the first, which decides what the second may do. The
+  viewer does not know the names of their functions.
+- Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms, and the
+  timer is on only while another thread is ready.
 - `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
   rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
   calls. Each names a capability, and is checked in the order that the design says.
-- `capability/` has the tables, and the list by which a capability's copies are revoked. It has
-  nothing of the hardware, so its tests run on the host, against a simple model of the tree.
+- `capability/` has the tables, the list by which a capability's copies are revoked, and in
+  `thread.rs` the threads, their queues and the messages between them. It has nothing of the
+  hardware, so its tests run on the host, with random operations. A slot that may have an endpoint
+  or an answer is only to be emptied by `Scheduler`, which wakes who waits by it.
 - Nothing tells the kernel how fast `time` runs. It is built for the board's 12 MHz, or for
   what `KERNEL_TIME_HZ` says.
 - The UART's speed is what the boot ROM made it.
 - `tests/kernel.rs` boots it with junk in RAM. It expects the exact output and traps, so change
   it when they change. It also puts instructions that trap in place of the kernel's and the
   program's, checks what is said of them, and goes through the page tables.
+- `make kernel-tests` also builds kernels that have `tester/` as both programs. It checks messages
+  by itself. `counts_the_cycles_of_a_call` says how long one takes, there and back: 1,728 cycles
+  with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load.
 

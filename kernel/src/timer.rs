@@ -1,8 +1,6 @@
 //! The timer of supervisor mode (Sstc): an interrupt comes once `time` has reached `stimecmp`.
 
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-use crate::{csr, println};
+use crate::csr;
 
 /// Ticks of `time` in a second. Nothing tells the kernel, so it is a build setting: 12 MHz is
 /// the board's. In simulation a second means nothing.
@@ -14,37 +12,19 @@ const FREQUENCY: usize = match option_env!("KERNEL_TIME_HZ") {
     },
 };
 
-/// 10 ms.
-const INTERVAL: usize = FREQUENCY / 100;
+/// How long a program's turn is: 10 ms.
+pub const TURN: usize = FREQUENCY / 100;
 
-/// It has nothing to do yet but to show that it works, so it stops after so many.
-const TICKS: usize = 5;
-
-pub fn start() {
-    set(csr::read!("time") + INTERVAL);
+pub fn now() -> usize {
+    csr::read!("time")
 }
 
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// How many there have been.
-pub fn ticks() -> usize {
-    COUNT.load(Relaxed)
-}
-
-/// The interrupt.
-pub fn tick() {
-    let count = COUNT.fetch_add(1, Relaxed) + 1;
-    println!("tick {count}");
-    set(if count < TICKS {
-        // From when it was due, not from now, so that it does not fall behind.
-        csr::read!("stimecmp") + INTERVAL
-    } else {
-        usize::MAX
-    });
-}
-
-/// This also ends the interrupt, if the time is yet to come.
-fn set(time: usize) {
+/// Has the interrupt come at this time, and ends one that has come.
+pub fn set(time: usize) {
     // SAFETY: the kernel is ready for the interrupt whenever it has them on.
     unsafe { csr::write!("stimecmp", time) };
+}
+
+pub fn stop() {
+    set(usize::MAX);
 }

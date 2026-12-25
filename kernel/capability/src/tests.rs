@@ -12,7 +12,7 @@ const COUNT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Entry {
-    /// The number that its thread has here, which says which tree it is of.
+    /// The number that its address space has here, which says which tree it is of.
     object: usize,
     rights: u8,
     parent: Option<usize>,
@@ -79,7 +79,7 @@ impl Pair {
 
     fn create(&mut self, slot: usize, object: usize) {
         let capability = Capability {
-            object: Object::Thread(object),
+            object: Object::AddressSpace(object),
             rights: 0xff,
         };
         let created = self.slots[slot].create(capability);
@@ -138,12 +138,15 @@ impl Pair {
     /// Returns how often it was stopped.
     fn revoke(&mut self, slot: usize) -> usize {
         if self.model[slot].is_none() {
-            assert_eq!(self.slots[slot].revoke(|| true), Err(Error::BadSlot));
+            assert_eq!(
+                self.slots[slot].revoke(|| true, |_, _| {}),
+                Err(Error::BadSlot)
+            );
             return 0;
         }
         let gone: Vec<usize> = (0..COUNT).filter(|&of| self.descends(of, slot)).collect();
         let mut stopped = 0;
-        while !self.slots[slot].revoke(|| true).unwrap() {
+        while !self.slots[slot].revoke(|| true, |_, _| {}).unwrap() {
             stopped += 1;
         }
         assert_eq!(stopped, gone.len().saturating_sub(1) / REVOKED_AT_ONCE);
@@ -166,7 +169,9 @@ impl Pair {
                 continue;
             };
             let capability = slot.get().unwrap();
-            assert!(matches!(capability.object, Object::Thread(object) if object == entry.object));
+            assert!(
+                matches!(capability.object, Object::AddressSpace(object) if object == entry.object)
+            );
             assert_eq!(capability.rights, entry.rights);
             assert_eq!(slot.depth.get() as usize, self.depth(first));
             if slot.previous.get().is_some() {

@@ -22,7 +22,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -205,22 +205,37 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, into target/kernel.elf, with its first program, init.elf. It needs `rustup target add
-# riscv64imac-unknown-none-elf` once.
+# The microkernel, into target/kernel.elf, with its programs, init.elf and console.elf. It needs
+# `rustup target add riscv64imac-unknown-none-elf` once.
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
-	cd kernel && cargo build --release -p init && cargo build --release
+	cd kernel && cargo build --release -p init -p console && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
+
+# The same kernel with other programs, kernel/tester, which check messages. It is in three files,
+# target/kernel-exit.elf and so on, as a program can end in only one way.
+KERNEL_SCENARIOS := exit fault loop
+KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
+kernel-testers: $(KERNEL_TESTERS)
+.PHONY: $(KERNEL_TESTERS)
+$(KERNEL_TESTERS): target/kernel-%.elf:
+	cd kernel && SCENARIO=$* cargo build --release --target-dir target/$* -p tester
+	cd kernel && FIRST_ELF=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release/tester \
+		SECOND_ELF=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release/tester \
+		cargo build --release --target-dir target/$*
+	@mkdir -p target
+	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
 viewer-kernel: kernel
 	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel.elf
 
-# The lists of capabilities on this machine, and then the kernel on two harts of the simulator,
+# The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
-kernel-tests: kernel
+kernel-tests: kernel kernel-testers
 	cd kernel && cargo test -p capability --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 

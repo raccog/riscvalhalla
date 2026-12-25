@@ -13,9 +13,9 @@ pub const INTERRUPT: usize = 1 << 63;
 const SOFTWARE: usize = 1;
 const TIMER: usize = 5;
 
-/// x0 to x31 as a trap found them. trap.S saves them, and restores them from here.
+/// x0 to x31 as a trap found them, where trap.S has saved them.
 #[repr(C)]
-pub struct Registers(pub [usize; 32]);
+pub struct Registers([usize; 32]);
 
 /// Chooses the interrupts that end a `wait` or a program's turn. The kernel itself always runs
 /// with them off.
@@ -24,11 +24,11 @@ pub fn enable_interrupts() {
     unsafe { csr::write!("sie", 1 << SOFTWARE | 1 << TIMER) };
 }
 
-/// Waits for an interrupt, and does what it asks for.
-pub fn wait() {
+/// Waits for an interrupt, and does as `take_interrupts`.
+pub fn wait() -> bool {
     // SAFETY: it only waits. WFI also ends for an interrupt that could not be taken now.
     unsafe { core::arch::asm!("wfi") };
-    take_interrupts();
+    take_interrupts()
 }
 
 /// For a core that has nothing to run.
@@ -43,17 +43,20 @@ pub fn interrupt_is_pending() -> bool {
     csr::read!("sip") & csr::read!("sie") != 0
 }
 
-/// Does what the pending interrupts ask for, if there are any.
-pub fn take_interrupts() {
+/// Does what the pending interrupts ask for, if there are any. Returns whether the timer's was
+/// one of them, and stops it.
+pub fn take_interrupts() -> bool {
     let pending = csr::read!("sip");
     if pending & 1 << SOFTWARE != 0 {
         // SAFETY: before anything is done about it, so that no second one is lost.
         unsafe { csr::clear!("sip", 1 << SOFTWARE) };
         crate::interrupted();
     }
-    if pending & 1 << TIMER != 0 {
-        timer::tick();
+    let timer = pending & 1 << TIMER != 0;
+    if timer {
+        timer::stop();
     }
+    timer
 }
 
 /// Called by trap.S when the kernel itself has trapped.

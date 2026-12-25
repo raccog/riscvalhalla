@@ -52,8 +52,11 @@ unsafe extern "C" {
 type Table = [usize; 512];
 
 pub struct AddressSpace {
-    /// Its physical address.
+    /// The physical address of its root table.
     root: usize,
+    /// The ASID, by which the TLBs tell its translations from those of others. No two have the
+    /// same, so switching from one to another needs no SFENCE.VMA. The kernel's own is 0.
+    number: usize,
 }
 
 /// The kernel's own, which core 0 makes.
@@ -61,7 +64,9 @@ static KERNEL: AtomicUsize = AtomicUsize::new(0);
 
 impl AddressSpace {
     /// With nothing but the kernel in it.
-    pub fn new() -> Self {
+    pub fn new(number: usize) -> Self {
+        // The bits that the cores have for it. What a write leaves out would go unnoticed.
+        assert!((1..1 << 16).contains(&number));
         let root = allocate();
         let kernel = pointer::<Table>(KERNEL.load(Relaxed));
         // SAFETY: both are root tables, and nothing changes the kernel's any more.
@@ -70,12 +75,7 @@ impl AddressSpace {
                 (*pointer::<Table>(root))[entry] = (*kernel)[entry];
             }
         }
-        Self { root }
-    }
-
-    /// The physical address of its root table, which says which one it is.
-    pub fn root(&self) -> usize {
-        self.root
+        Self { root, number }
     }
 
     pub fn map_user_page(&mut self, address: usize, page: usize, permissions: Permissions) {
@@ -116,15 +116,17 @@ impl AddressSpace {
         }
     }
 
-    /// Has this core use it.
-    pub fn activate(&self) {
+    /// What `switch` takes for it.
+    pub fn satp(&self) -> usize {
         const SV39: usize = 8 << 60;
-        // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
-        unsafe {
-            csr::write!("satp", SV39 | self.root >> 12);
-            core::arch::asm!("sfence.vma");
-        }
+        SV39 | self.number << 44 | self.root >> 12
     }
+}
+
+/// Has this core use the address space that has this `satp`.
+pub fn switch(satp: usize) {
+    // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
+    unsafe { csr::write!("satp", satp) };
 }
 
 /// The entry for an address in a table of this level.
@@ -134,7 +136,10 @@ fn entry(table: usize, address: usize, level: usize) -> *mut usize {
 
 /// Makes the kernel's page tables. Core 0 does that once.
 pub fn make_kernel_tables() {
-    let mut kernel = AddressSpace { root: allocate() };
+    let mut kernel = AddressSpace {
+        root: allocate(),
+        number: 0,
+    };
     let mut map = |range: Range<usize>, permissions, level| {
         for page in range.step_by(size(level)) {
             kernel.map(page, page, permissions, level);
@@ -177,8 +182,11 @@ pub fn make_kernel_tables() {
 
 /// Turns paging on, on this core.
 pub fn enable() {
-    AddressSpace {
+    let kernel = AddressSpace {
         root: KERNEL.load(Relaxed),
-    }
-    .activate();
+        number: 0,
+    };
+    switch(kernel.satp());
+    // SAFETY: it only has the TLBs forget what they may have from before.
+    unsafe { core::arch::asm!("sfence.vma") };
 }

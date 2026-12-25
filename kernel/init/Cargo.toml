@@ -1,9 +1,10 @@
-# The first user program, which is in the kernel's image.
+# The first program that the kernel runs.
 [package]
 name = "init"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+build = "../program/link.rs"
 
 [[bin]]
 name = "init"
@@ -13,3 +14,4 @@ bench = false
 
 [dependencies]
 abi = { path = "../abi" }
+program = { path = "../program" }

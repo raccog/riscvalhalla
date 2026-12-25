@@ -1,7 +1,7 @@
 # The microkernel, and the first program that it runs. They are a workspace of their own, as
 # they are built for another target than the simulator.
 [workspace]
-members = ["abi", "capability", "init"]
+members = ["abi", "capability", "console", "init", "program", "tester"]
 
 [package]
 name = "kernel"

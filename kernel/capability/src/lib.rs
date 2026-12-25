@@ -8,9 +8,12 @@
 
 #![no_std]
 
+pub mod thread;
+
 use core::cell::Cell;
 
 use abi::{Error, kind};
+use thread::{Endpoint, Thread};
 
 /// What a capability names.
 #[derive(Clone, Copy)]
@@ -18,10 +21,13 @@ pub enum Object<'a> {
     CapTable(&'a Table<'a>),
     /// The serial line, which the kernel drives.
     Console,
-    /// The physical address of the kernel's record of it.
-    Thread(usize),
-    /// The physical address of its root page table.
+    Thread(&'a Thread<'a>),
+    /// By what the kernel switches to it with.
     AddressSpace(usize),
+    /// With a label, or 0. It tells who receives a message which capability it came through.
+    Endpoint(&'a Endpoint<'a>, usize),
+    /// The answer that this thread waits for. There is never a second one for the same.
+    Reply(&'a Thread<'a>),
 }
 
 impl Object<'_> {
@@ -31,6 +37,8 @@ impl Object<'_> {
             Object::Console => kind::CONSOLE,
             Object::Thread(_) => kind::THREAD,
             Object::AddressSpace(_) => kind::ADDRESS_SPACE,
+            Object::Endpoint(..) => kind::ENDPOINT,
+            Object::Reply(_) => kind::REPLY,
         }
     }
 }
@@ -87,7 +95,7 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
-    fn expect_empty(&self) -> Result<(), Error> {
+    pub fn expect_empty(&self) -> Result<(), Error> {
         match self.get() {
             None => Ok(()),
             Some(_) => Err(Error::SlotInUse),
@@ -97,12 +105,34 @@ impl<'a> Slot<'a> {
     /// Copies it to an empty slot. The copy has no right that this has not.
     pub fn copy_to(&'a self, to: &'a Self, rights: u8) -> Result<(), Error> {
         to.expect_empty()?;
+        let capability = self.get().ok_or(Error::BadSlot)?;
+        if let Object::Reply(_) = capability.object {
+            return Err(Error::BadArgument);
+        }
+        self.derive(to, capability, rights);
+        Ok(())
+    }
+
+    /// As `copy_to`, of an endpoint that has no label, which the copy gets.
+    pub fn label_to(&'a self, to: &'a Self, rights: u8, label: usize) -> Result<(), Error> {
+        to.expect_empty()?;
         let mut capability = self.get().ok_or(Error::BadSlot)?;
+        let Object::Endpoint(endpoint, 0) = capability.object else {
+            return Err(Error::BadArgument);
+        };
+        if label == 0 {
+            return Err(Error::BadArgument);
+        }
+        capability.object = Object::Endpoint(endpoint, label);
+        self.derive(to, capability, rights);
+        Ok(())
+    }
+
+    fn derive(&'a self, to: &'a Self, mut capability: Capability<'a>, rights: u8) {
         capability.rights &= rights;
         to.capability.set(Some(capability));
         to.depth.set(self.depth.get() + 1);
         to.link(Some(self), self.next.get());
-        Ok(())
     }
 
     /// Moves it to an empty slot, with its place among the copies.
@@ -128,9 +158,14 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
-    /// Deletes all that descends from it. That may take long, so it asks now and then whether to
-    /// stop. It returns whether it has finished; if not, it is to be called again.
-    pub fn revoke(&'a self, stop: impl Fn() -> bool) -> Result<bool, Error> {
+    /// Deletes all that descends from it, and calls `emptied` for each. That may take long, so it
+    /// asks now and then whether to stop. It returns whether it has finished; if not, it is to be
+    /// called again.
+    pub fn revoke(
+        &'a self,
+        stop: impl Fn() -> bool,
+        emptied: impl Fn(&'a Self, Capability<'a>),
+    ) -> Result<bool, Error> {
         self.get().ok_or(Error::BadSlot)?;
         let mut deleted = 0;
         // Not `delete`, as the descendants of that slot are next.
@@ -141,8 +176,12 @@ impl<'a> Slot<'a> {
                 }
                 deleted = 0;
             }
+            let capability = descendant.get();
             descendant.unlink();
             deleted += 1;
+            if let Some(capability) = capability {
+                emptied(descendant, capability);
+            }
         }
         Ok(true)
     }
@@ -197,6 +236,10 @@ impl<'a> Table<'a> {
             0 => Err(Error::BadSlot),
             _ => self.0.get(number).ok_or(Error::BadSlot),
         }
+    }
+
+    fn slots(&self) -> impl Iterator<Item = &Slot<'a>> {
+        self.0.iter()
     }
 
     /// The capability in the slot of this number.

@@ -1,5 +1,5 @@
 # Where traps go, in each mode: they save the registers, call Rust, and put them back. The
-# registers are a `Registers` of trap.rs: 32 of 8 bytes, by number, and x0's is only written.
+# registers are 32 of 8 bytes, by number, and x0's is only written.
 
     .equ FRAME, 256
 
@@ -28,8 +28,8 @@ machine_vector:
     ld    sp, 16(sp)
     mret
 
-# While a program runs, sscratch has the address of its `Context` of user.rs, which begins with
-# its registers. While the kernel runs, it is 0.
+# While a program runs, sscratch has the address of its `Context` of capability/src/thread.rs,
+# which begins with its registers. While the kernel runs, it is 0.
     .balign 4
     .globl supervisor_vector
 supervisor_vector:
@@ -43,11 +43,10 @@ supervisor_vector:
     sd    t0, 256(sp)
     csrr  t0, sstatus
     sd    t0, 264(sp)
-    mv    a0, sp
-    csrr  a1, scause
-    csrr  a2, stval
-    ld    sp, 272(a0)
-    ld    tp, 280(a0)
+    csrr  a0, scause
+    csrr  a1, stval
+    ld    tp, 280(sp)
+    ld    sp, 272(sp)
     call  user_trap             # returns the `Context` to go on with
 
 # a0 = a `Context`. Has the program run on from there.
