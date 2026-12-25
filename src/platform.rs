@@ -5,8 +5,7 @@ use crate::{Clint, Elf, Hart, Plic, Syscon, Uart16550, VirtioBlk};
 
 pub const TOHOST_PASS: u64 = 1;
 
-/// The most harts that the CLINT and PLIC models can serve. The simulator itself has
-/// one; the others are RTL cores.
+/// The most harts that the CLINT and PLIC models can serve.
 pub const MAX_HARTS: usize = 4;
 
 pub const DRAM_BASE: u64 = 0x8000_0000;
@@ -121,6 +120,24 @@ pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>
         );
     }
     hart.sync_bus_state();
+}
+
+/// A machine with `elf` in its RAM and Linux's devices, whose harts are to start at its entry
+/// point with nothing below it. The `Hart` that comes back is the first of them.
+pub fn load_program(
+    elf: &Elf,
+    dram_size: u64,
+    isa: Option<IsaSubset>,
+    harts: usize,
+    disk: Option<Vec<u8>>,
+) -> Result<Hart, String> {
+    let mut hart = Hart::new();
+    if let Some(isa) = isa {
+        hart.csrs.narrow(isa);
+    }
+    hart.load_elf_into_ram(elf, DRAM_BASE, dram_size)?;
+    setup_linux_platform(&mut hart, harts, disk);
+    Ok(hart)
 }
 
 /// Allocate contiguous DRAM, load OpenSBI, Linux `Image`, optional initrd and

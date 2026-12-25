@@ -22,6 +22,8 @@ make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
 make linux ISA=rtl         # same, with the images and the simulator cut to what the RTL core has
 make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
+make run ELF=<elf>         # run a program with its serial line on this terminal, on two harts
+make run-kernel            # the microkernel that way, built first; RUN_ARGS=--rtl for the RTL core
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
@@ -81,6 +83,14 @@ Boot OpenSBI and Linux with the `linux` binary target (or `make linux`):
 make linux-images
 make linux
 cargo run --release --bin linux -- target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
+```
+
+Any other program that uses the serial line runs with `run` (or `make run`), which `linux` is
+a shorthand for: they differ in what they load and share the rest, options included. Ctrl-A x
+quits.
+
+```
+cargo run --release --bin run -- --isa rtl --harts 2 target/kernel.elf
 ```
 
 When a failing test does not say enough to localize itself, diff our PC stream
@@ -195,11 +205,11 @@ below.
 - `src/elf.rs` — a self-contained ELF64 reader (no external crates), parsing
   headers, segments, sections, and entry point.
 - `src/platform.rs` — shared platform helpers (`add_dram`, `setup_arch_platform`,
-  `setup_linux_platform`, `load_linux`) and
+  `setup_linux_platform`, `load_program`, `load_linux`) and
   memory-map constants (DRAM at `0x8000_0000`, Syscon at `0x0010_0000`, CLINT
   at `0x0200_0000`, PLIC at `0x0C00_0000`, 16550 UART at `0x1000_0000` on PLIC
   IRQ 10, VirtIO-blk at `0x1000_1000` on PLIC IRQ 1, HTIF `TOHOST_PASS`) shared
-  by `simulate`, `linux`, and the test harnesses.
+  by `simulate`, `run`, `linux`, and the test harnesses.
 - `src/commit.rs`, `src/lockstep.rs`, `src/spike.rs`, `src/spike_shim.cpp`,
   `tests/lockstep.rs` — lockstep comparison; see "Lockstep" below.
 - `src/bin/simulate.rs` — standalone CLI runner
@@ -207,11 +217,16 @@ below.
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
+- `src/console.rs` — what `run` and `linux` share: their options (`Options`), and `run`, which
+  steps the simulator's harts or the RTL cores with the UART on the terminal (`Ctrl-A x`) or
+  on scripted `--input`/`--until`, and does the syscon's poweroff and reboot.
+- `src/bin/run.rs` — CLI runner (`run [OPTIONS] <elf>`) for a program with nothing below it.
+  Every hart starts at its entry point in M-mode, with its number in a0 and 0 in a1, as after
+  a network boot of the board. The devices are Linux's.
 - `src/bin/linux.rs` — CLI runner (`linux [OPTIONS] <opensbi> <kernel> [initrd]`)
   that boots OpenSBI (`fw_jump.bin`/`.elf`) and a Linux `Image` (at
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
-  `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`, SiFive syscon
-  poweroff/reboot, interactive TTY (`Ctrl-A x`), and scripted `--input`/`--until`.
+  `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`.
 - `tests/disk.rs` — the virtio disk from a guest's side: `tests/support/disk.S` is a
   driver that copies half of the disk to the other, inverted, with an interrupt for
   each request. After a change to it, run `make tests/support/disk.bin`.
@@ -229,7 +244,7 @@ below.
 
 ## Memory tagging
 
-`--zimt` (`simulate`, `linux` and `rtl`), or `Csrs::enable_zimt` after any `narrow`, adds the
+`--zimt` (`simulate`, `run`, `linux` and `rtl`), or `Csrs::enable_zimt` after any `narrow`, adds the
 draft Zimt extension v0.51 with 4-bit tags kept in a table in virtual memory (Svatag).
 Only U-mode's loads and stores are checked, and precisely. There is no 7-bit mode, and
 no tagging for S-mode or M-mode. The RTL core has it too, where its input `zimt` is 1.
@@ -458,11 +473,12 @@ Then break what you changed on purpose, and see that a test fails.
 `HARTS` is a parameter of `soc.sv`, `memory_system.sv`, `clint.sv`, `plic.sv` and
 `tb_top.sv`, and 1 by default. Hart `h` has `msip` at `4*h`, `mtimecmp` at
 `0x4000 + 8*h`, and PLIC contexts `2*h` (M) and `2*h + 1` (S), in the RTL and in
-`Clint::with_harts` and `Plic::with_harts`. There is one `mtime`. The simulator itself
-has one hart; `Bus::hart_lines` is for the RTL's others.
+`Clint::with_harts` and `Plic::with_harts`. There is one `mtime`. A `Hart` of the simulator
+is one hart, and `Harts` has several take turns; `Bus::hart_lines` is for the RTL's others.
 
-- `linux --rtl --harts 2` and `rtl --harts 2` run two cores, up to 3 (`RTL_HARTS` in
-  `build.rs`). They need the caches, and Spike cannot be their reference.
+- `run --rtl --harts 2`, the same with `linux`, and `rtl --harts 2` run two cores, up to 3
+  (`RTL_HARTS` in `build.rs`). They need the caches, and Spike cannot be their reference.
+  Without `--rtl`, `run` and `linux` have the simulator's harts take turns.
 - `make linux-rtl HARTS=2` boots `Image-smp`, which `SMP=1` makes
   `scripts/build-linux.sh` build with `config/linux/smp.config`. The firmware and
   initramfs are those of one hart: OpenSBI finds the harts in the device tree, where
@@ -985,7 +1001,7 @@ Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf with two hpmcounters, Ssnpm and S
 full hart has the same extensions and counters, but also `tselect`, `tdata1` and `tdata2`
 (with no trigger behind them), waits in WRS.NTO, and can delegate two more exceptions. Neither has PMP, Smstateen, Ssstateen or
 Svadu. The simulator takes the profile as
-`--isa rtl` (`simulate` and `linux`), and the Makefile as `ISA=rtl`.
+`--isa rtl` (`simulate`, `run` and `linux`), and the Makefile as `ISA=rtl`.
 The default everywhere is the full hart, `rva22`. The profile has its own:
 
 - Linux images, in `target/linux/rtl/`. `config/linux/rtl.config` turns kernel

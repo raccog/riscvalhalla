@@ -3,6 +3,7 @@ BENCH_CC     ?= riscv64-unknown-elf-gcc
 BENCH_SRC    := $(CURDIR)/riscv-tests/benchmarks
 SIM_BIN      := target/debug/simulate
 LINUX_BIN    := target/release/linux
+RUN_BIN      := target/release/run
 PROFILE_SECS ?= 5
 PROFILER     ?= auto
 PROFILE_OUT  ?= target/profile
@@ -22,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -80,6 +81,20 @@ linux-rtl:
 	@cargo build --quiet --release --features rtl --bin linux
 	./$(LINUX_BIN) --rtl --harts $(HARTS) $(LINUX_ARGS) $(addprefix target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
+
+# Runs a program with its serial line on this terminal, until Ctrl-A x:
+#
+#   make run ELF=target/kernel.elf
+#
+# RUN_ARGS takes its options, such as --rtl, which runs it on the SystemVerilog core. It has
+# two harts, unless HARTS is given.
+run run-kernel: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
+run-kernel: ISA := rtl
+run-kernel: ELF := target/kernel.elf
+run-kernel: kernel
+run run-kernel:
+	@cargo build --quiet --release $(if $(filter --rtl,$(RUN_ARGS)),--features rtl) --bin run
+	./$(RUN_BIN) --isa $(ISA) --harts $(HARTS) $(RUN_ARGS) $(ELF)
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add

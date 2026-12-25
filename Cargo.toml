@@ -13,6 +13,10 @@ name = "simulate"
 path = "src/bin/simulate.rs"
 
 [[bin]]
+name = "run"
+path = "src/bin/run.rs"
+
+[[bin]]
 name = "linux"
 path = "src/bin/linux.rs"
 

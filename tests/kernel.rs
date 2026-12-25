@@ -170,6 +170,28 @@ fn boots_in_the_simulator() {
     }
 }
 
+/// The `run` binary, on two harts and on two cores: what the kernel says comes out, and what is
+/// typed goes in.
+#[test]
+fn runs_on_the_console() {
+    std::thread::scope(|scope| {
+        for machine in [&["--isa", "rtl"][..], &["--rtl"]] {
+            scope.spawn(move || {
+                let run = std::process::Command::new(env!("CARGO_BIN_EXE_run"))
+                    .args(machine)
+                    .args(["--harts", "2", "--max-steps", "20000000"])
+                    .args(["--input", r"abc\r", "--until", "abc\r\n", "target/kernel.elf"])
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+                assert!(run.status.success(), "{machine:?}: {said}{:?}", run.stderr);
+                assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"), "{machine:?}");
+            });
+        }
+    });
+}
+
 /// What another core does to interrupt hart 0.
 fn interrupt(hart: &mut Hart) {
     hart.bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();

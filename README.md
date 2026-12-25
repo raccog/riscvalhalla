@@ -97,7 +97,11 @@ typed there. It needs Rust's bare-metal RISC-V target:
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf
     make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
+    make run-kernel                        # build it and run it in this terminal; Ctrl-A x quits
+    make run-kernel RUN_ARGS=--rtl         # the same on the RTL core, much slower
     make viewer-kernel                     # build it and step through it
+
+`make run ELF=<elf>` runs any other program that way, on two harts unless `HARTS` says otherwise.
 
 ## Measuring simulator speed
 
@@ -157,7 +161,7 @@ even in Bare mode. Instruction fetches always use the full address.
 
 ## Memory tagging
 
-`--zimt` (for `simulate` and `linux`) adds the draft
+`--zimt` (for `simulate`, `run` and `linux`) adds the draft
 [Zimt](https://github.com/riscv/riscv-memory-tagging) extension, v0.51: each 16 bytes of
 memory have a 4-bit tag, and a U-mode load or store traps if the top four bits of its
 pointer differ. The draft can still change, so it is off by default. "Memory tagging" in

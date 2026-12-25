@@ -1,6 +1,7 @@
 pub mod bus;
 pub mod clint;
 pub mod commit;
+pub mod console;
 pub mod csr;
 pub mod decode;
 pub mod elf;
