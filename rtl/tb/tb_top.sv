@@ -306,6 +306,19 @@ module tb_top
     assign fs_mask = 64'h8000_0000_0000_6000;
     assign fs_now  = {core.csr.fs_now == 2'd3, 48'b0, core.csr.fs_now, 13'b0};
 
+    // The same for what a trap writes in the two cycles after it.
+    /* verilator lint_off UNUSEDSIGNAL */  // some are not there, and dpc is not looked at
+    logic [15:0][63:0] saved;
+    /* verilator lint_on UNUSEDSIGNAL */
+    always_comb begin
+      for (int i = 0; i < 16; i++) saved[i] = core.csr.saved_q[i];
+      if (core.csr.save_q == core.csr.SAVE_CAUSE)
+        saved[{core.csr.save_m_q, core.csr.CAUSE}] =
+            {core.csr.save_irq_q, 57'b0, core.csr.trap_cause};
+      if (core.csr.save_q != core.csr.SAVE_NONE)
+        saved[{core.csr.save_m_q, core.csr.TVAL}] = core.csr.trap_tval;
+    end
+
     logic [11:0] addr;
     logic [63:0] value;
     assign csr_addr[h]  = addr;
@@ -318,23 +331,23 @@ module tb_top
         0: {addr, value} = {CSR_MISA, core.csr.MISA};
         1: {addr, value} = {CSR_MSTATUS, (core.csr.mstatus & ~fs_mask) | fs_now};
         2: {addr, value} = {CSR_MIE, core.csr.mie_reg_q};
-        3: {addr, value} = {CSR_MTVEC, core.csr.mtvec_q};
+        3: {addr, value} = {CSR_MTVEC, saved[12]};
         4: {addr, value} = {CSR_MCOUNTEREN, core.csr.mcounteren_q};
         5: {addr, value} = {CSR_MENVCFG, core.csr.menvcfg};
         6: {addr, value} = {CSR_MCOUNTINHIBIT, core.csr.mcountinhibit_q};
-        7: {addr, value} = {CSR_MSCRATCH, core.csr.mscratch_q};
-        8: {addr, value} = {CSR_MEPC, core.csr.mepc_q};
-        9: {addr, value} = {CSR_MCAUSE, core.csr.mcause_q};
-        10: {addr, value} = {CSR_MTVAL, core.csr.mtval_q};
+        7: {addr, value} = {CSR_MSCRATCH, saved[8]};
+        8: {addr, value} = {CSR_MEPC, saved[9]};
+        9: {addr, value} = {CSR_MCAUSE, saved[10]};
+        10: {addr, value} = {CSR_MTVAL, saved[11]};
         11: {addr, value} = {CSR_MINSTRET, core.csr.minstret_q};
         12: {addr, value} = {CSR_SSTATUS, (core.csr.sstatus & ~fs_mask) | fs_now};
-        13: {addr, value} = {CSR_STVEC, core.csr.stvec_q};
+        13: {addr, value} = {CSR_STVEC, saved[4]};
         14: {addr, value} = {CSR_SCOUNTEREN, core.csr.scounteren_q};
         15: {addr, value} = {CSR_SENVCFG, core.csr.senvcfg};
-        16: {addr, value} = {CSR_SSCRATCH, core.csr.sscratch_q};
-        17: {addr, value} = {CSR_SEPC, core.csr.sepc_q};
-        18: {addr, value} = {CSR_SCAUSE, core.csr.scause_q};
-        19: {addr, value} = {CSR_STVAL, core.csr.stval_q};
+        16: {addr, value} = {CSR_SSCRATCH, saved[0]};
+        17: {addr, value} = {CSR_SEPC, saved[1]};
+        18: {addr, value} = {CSR_SCAUSE, saved[2]};
+        19: {addr, value} = {CSR_STVAL, saved[3]};
         20: {addr, value} = {CSR_SATP, core.csr.satp};
         21: {addr, value} = {CSR_MEDELEG, core.csr.medeleg_q};
         22: {addr, value} = {CSR_MIDELEG, core.csr.mideleg_q};
@@ -346,8 +359,8 @@ module tb_top
         // A list of its own, as nothing can be compared with counts of cycles. The counters
         // of events are a cycle late, and here they have caught up.
         32: {addr, value} = {CSR_MCYCLE, core.csr.mcycle_q};
-        33: {addr, value} = {CSR_MHPMCOUNTER3, core.csr.hpm_q[0] + 64'(core.csr.tick_q[0])};
-        34: {addr, value} = {CSR_MHPMCOUNTER3 + 12'd1, core.csr.hpm_q[1] + 64'(core.csr.tick_q[1])};
+        33: {addr, value} = {CSR_MHPMCOUNTER3, core.csr.hpm[0] + 64'(core.csr.tick_q[0])};
+        34: {addr, value} = {CSR_MHPMCOUNTER3 + 12'd1, core.csr.hpm[1] + 64'(core.csr.tick_q[1])};
         35: {addr, value} = {CSR_MHPMEVENT3, core.csr.event_csr(core.csr.event_q[0])
             | {core.csr.overflows[0], 63'b0}};
         36: {addr, value} = {CSR_MHPMEVENT3 + 12'd1, core.csr.event_csr(core.csr.event_q[1])

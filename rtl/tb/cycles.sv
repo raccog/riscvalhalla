@@ -168,7 +168,7 @@ module cycles
     else if (core.c_q.c.unit == UNIT_WFI) commit = SLEEP;
     else if (core.c_access) begin
       if (core.c_pa_q[63:31] != CACHEABLE) commit = DEVICE;
-      else if (core.c_crosses) commit = MISALIGNED;
+      else if (core.c_crosses_q) commit = MISALIGNED;
       else if (core.c_q.c.unit == UNIT_LOAD) commit = LOAD_MISS;
       else if (core.c_q.c.unit inside {UNIT_STORE, UNIT_CBO_ZERO}) commit = STORE_MISS;
       else commit = ATOMIC;

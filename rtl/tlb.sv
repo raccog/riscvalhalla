@@ -1,5 +1,10 @@
 // A fully associative TLB for Sv39 pages of all sizes. It answers in the cycle it
 // is asked. On a miss the core has the walker (ptw.sv) fill it, and asks again.
+//
+// It holds translations of the current address space only. The core empties it whenever
+// that may change, as the second-level TLB behind the walker, which knows of others, brings
+// back in a few cycles what is still wanted. So entries need no ASID, which would have to be
+// compared in each.
 module tlb
   import riscv_pkg::*;
 #(
@@ -8,10 +13,9 @@ module tlb
     input logic clk,
     input logic rst,
 
-    input logic        sv39,  // satp, sstatus
-    input logic [15:0] asid,
-    input logic        sum,
-    input logic        mxr,
+    input logic sv39,  // satp, sstatus
+    input logic sum,
+    input logic mxr,
 
     input  logic        req,
     input  access_t     access,
@@ -22,38 +26,39 @@ module tlb
     output logic        fault,  // a page fault that needs no walk
     output logic [63:3] pa,
 
-    input logic       fill,
-    input tlb_entry_t fill_entry,
+    input logic        fill,
+    input logic [38:12] fill_vpn,
+    input leaf_t       fill_leaf,
 
-    // SFENCE.VMA, for one address, one address space, both or neither.
-    input logic         fence,
-    input logic         fence_by_va,
-    input logic [38:12] fence_va,
-    input logic         fence_by_asid,
-    input logic [15:0]  fence_asid
+    // Forget everything, or what translates `va`.
+    input logic flush,
+    input logic flush_va
 );
   localparam int INDEX_BITS = $clog2(ENTRIES);
 
-  tlb_entry_t            entries_q[ENTRIES];
-  logic [ENTRIES-1:0]    valid_q, match, usable, fence_match;
+  // What every entry is asked for at once is in registers. The rest is only read from the
+  // entry that is found, and so can be in LUT RAM.
+  typedef struct packed {
+    logic [26:0]  vpn;
+    logic         below_1g;  // the page is smaller than that
+    logic         below_2m;
+    permissions_t may;
+  } tag_t;
+
+  tag_t                  tags_q[ENTRIES];
+  (* ram_style = "distributed" *)logic [45:0] pages_q[ENTRIES];
+  logic [ENTRIES-1:0]    valid_q, match, usable;
   logic [INDEX_BITS-1:0] victim_q, match_index;
-  /* verilator lint_off UNUSEDSIGNAL */  // `usable` has seen to `may`
-  leaf_t                 found;
-  /* verilator lint_on UNUSEDSIGNAL */
+  logic [1:0]            level;
+  logic [43:0]           ppn;
 
   for (genvar i = 0; i < ENTRIES; i++) begin : g_match
     logic [26:0] mask;
-    assign mask = {
-      9'h1ff, {9{entries_q[i].leaf.level != 2'd2}}, {9{entries_q[i].leaf.level == 2'd0}}
-    };
-    assign match[i] = valid_q[i]
-        && ((entries_q[i].vpn ^ va[38:12]) & mask) == '0
-        && (entries_q[i].g || entries_q[i].asid == asid);
+    assign mask = {9'h1ff, {9{tags_q[i].below_1g}}, {9{tags_q[i].below_2m}}};
+    assign match[i] = valid_q[i] && ((tags_q[i].vpn ^ va[38:12]) & mask) == '0;
     // An entry that forbids the access may be out of date, so it is a miss. This is
     // asked of every entry because there is no time to pick one first.
-    assign usable[i] = match[i] && permits(entries_q[i].leaf.may, access, priv, sum, mxr);
-    assign fence_match[i] = (!fence_by_va || ((entries_q[i].vpn ^ fence_va) & mask) == '0)
-        && (!fence_by_asid || (!entries_q[i].g && entries_q[i].asid == fence_asid));
+    assign usable[i] = match[i] && permits(tags_q[i].may, access, priv, sum, mxr);
   end
 
   // Software that turns pages into a superpage may leave both here for a while.
@@ -62,7 +67,7 @@ module tlb
     match_index = '0;
     for (int i = 0; i < ENTRIES; i++) if (usable[i]) match_index = INDEX_BITS'(i);
   end
-  assign found = entries_q[match_index].leaf;
+  assign {level, ppn} = pages_q[match_index];
 
   logic bypass, canonical;
   assign bypass    = !sv39 || priv == PRIV_M;
@@ -73,9 +78,9 @@ module tlb
   assign fault = req && !bypass && !canonical;
 
   always_comb begin
-    pa = {8'b0, found.ppn, va[11:3]};
-    if (found.level != 2'd0) pa[20:12] = va[20:12];
-    if (found.level == 2'd2) pa[29:21] = va[29:21];
+    pa = {8'b0, ppn, va[11:3]};
+    if (level != 2'd0) pa[20:12] = va[20:12];
+    if (level == 2'd2) pa[29:21] = va[29:21];
     if (bypass) pa = va;
   end
 
@@ -85,13 +90,23 @@ module tlb
       victim_q <= '0;
     end else begin
       // The entry a miss found was no use, and the walk brings another.
-      if (miss) valid_q <= valid_q & ~match;
+      if (miss || flush_va) valid_q <= valid_q & ~match;
       if (fill) begin
         valid_q[victim_q] <= 1'b1;
         victim_q          <= victim_q + 1'b1;
       end
-      if (fence) valid_q <= valid_q & ~fence_match;
+      if (flush) valid_q <= '0;
     end
-    if (fill) entries_q[victim_q] <= fill_entry;
   end
+
+  always_ff @(posedge clk)
+    if (fill) begin
+      tags_q[victim_q] <= '{
+          vpn: fill_vpn,
+          below_1g: fill_leaf.level != 2'd2,
+          below_2m: fill_leaf.level == 2'd0,
+          may: fill_leaf.may
+      };
+      pages_q[victim_q] <= {fill_leaf.level, fill_leaf.ppn};
+    end
 endmodule

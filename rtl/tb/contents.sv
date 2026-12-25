@@ -178,22 +178,26 @@ module contents
       logic [38:1] target;
     } btb_entry_t;
 
-    tlb_entry_t    entry;
     l2_tlb_entry_t l2_entry;
     btb_entry_t    branch;
     logic [31:0]   counters;
     longint        returns[RETURNS];
 
     always @(posedge show) begin
+      // These hold only the current address space, whose number they do not know.
       for (int i = 0; i < 16; i++) begin
-        entry = g_hart[h].core.itlb.entries_q[i];
-        contents_translation(h, 0, i, g_hart[h].core.itlb.valid_q[i], entry.g,
-                             32'(entry.leaf.level), 32'(entry.leaf.may), 32'(entry.asid),
-                             sign_extend({entry.vpn, 12'b0}), {8'b0, entry.leaf.ppn, 12'b0});
-        entry = g_hart[h].core.dtlb.entries_q[i];
-        contents_translation(h, 1, i, g_hart[h].core.dtlb.valid_q[i], entry.g,
-                             32'(entry.leaf.level), 32'(entry.leaf.may), 32'(entry.asid),
-                             sign_extend({entry.vpn, 12'b0}), {8'b0, entry.leaf.ppn, 12'b0});
+        contents_translation(h, 0, i, g_hart[h].core.itlb.valid_q[i], 1'b0,
+                             32'(g_hart[h].core.itlb.pages_q[i][45:44]),
+                             32'(g_hart[h].core.itlb.tags_q[i].may),
+                             32'(g_hart[h].core.satp_asid),
+                             sign_extend({g_hart[h].core.itlb.tags_q[i].vpn, 12'b0}),
+                             {8'b0, g_hart[h].core.itlb.pages_q[i][43:0], 12'b0});
+        contents_translation(h, 1, i, g_hart[h].core.dtlb.valid_q[i], 1'b0,
+                             32'(g_hart[h].core.dtlb.pages_q[i][45:44]),
+                             32'(g_hart[h].core.dtlb.tags_q[i].may),
+                             32'(g_hart[h].core.satp_asid),
+                             sign_extend({g_hart[h].core.dtlb.tags_q[i].vpn, 12'b0}),
+                             {8'b0, g_hart[h].core.dtlb.pages_q[i][43:0], 12'b0});
       end
       for (int i = 0; i < L2_TLB_ENTRIES; i++) begin
         l2_entry = g_hart[h].core.ptw.l2tlb.ram.mem_q[i];

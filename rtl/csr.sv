@@ -1,4 +1,11 @@
 // CSRs, trap entry and return, and the choice of which interrupt to take.
+//
+// The CSRs that hold 64 bits for software and are needed one at a time are in a small RAM,
+// `saved_q`: xtvec, xscratch, xepc, xcause, xtval and dpc. It has one port to write, so a trap
+// takes three cycles to write its three, starting in the one with `trap`. Nothing can read them
+// before that is over, since the first instruction of the handler has yet to be fetched. Of
+// these only mcause has a value after reset. The RAM also has copies of stimecmp and tdata2, to
+// read those from; what is compared with them all the time is in registers.
 module csr
   import riscv_pkg::*;
 #(
@@ -53,8 +60,7 @@ module csr
     output logic        debug_step,
     output trigger_t [TRIGGERS-1:0] triggers,
 
-    output logic [63:0] trap_vector,    // or where `debug_launch` goes
-    output logic [63:0] epc,        // where MRET or, with `sret`, SRET goes
+    output logic [63:0] target,     // where `trap`, `debug_launch`, MRET or SRET goes
 
     output priv_t      privilege,
     output logic       irq_valid,  // the next instruction must be interrupted
@@ -90,10 +96,10 @@ module csr
   logic        mie_q, mpie_q, mprv_q, tw_q, tvm_q, tsr_q;
   logic        sie_q, spie_q, spp_q, sum_q, mxr_q;
   logic [1:0]  mpp_q;
-  logic [63:0] mie_reg_q, mtvec_q, mscratch_q, mepc_q, mcause_q, mtval_q;
+  logic [63:0] mie_reg_q;
   logic [63:0] mcounteren_q, mcountinhibit_q;
   logic [63:0] medeleg_q, mideleg_q;
-  logic [63:0] stvec_q, sscratch_q, sepc_q, scause_q, stval_q, scounteren_q;
+  logic [63:0] scounteren_q;
   // The bits of mip that software sets. SEIP is the OR of its bit and the line.
   logic        ssip_q, stip_q, seip_q;
   // FIOM and the CBO bits, which are the lower 8 of both.
@@ -104,7 +110,7 @@ module csr
   logic        satp_sv39_q;
   logic [15:0] satp_asid_q;
   logic [43:0] satp_ppn_q;
-  logic [63:0] mcycle_q, minstret_q;
+  (* use_dsp = "yes" *)logic [63:0] mcycle_q, minstret_q;
   logic [1:0]  fs_q;
   logic [4:0]  fflags_q;
   logic [2:0]  frm_q;
@@ -120,38 +126,43 @@ module csr
 
   logic             lcofip_q;
   hpm_event_t [1:0] event_q;
-  logic [1:0][63:0] hpm_q;
   logic [1:0]       tick_q, overflows;
+  logic [1:0][63:0] hpm;
   assign lcofip = lcofip_q;
+
+  logic known_event;
+  assign known_event = wdata[55:2] == '0 && wdata[1:0] != 2'd3;
 
   // An instruction counts in the cycle after it retires, since that it does so is known
   // late. A CSR instruction that reads the counter comes later still.
   for (genvar i = 0; i < 2; i++) begin : g_hpm
+    (* use_dsp = "yes" *)logic [63:0] hpm_q;
     logic inhibited, counts;
+    assign hpm[i] = hpm_q;
     assign inhibited = mcountinhibit_q[3+i] || (priv_q == PRIV_M && event_q[i].minh)
         || (priv_q == PRIV_S && event_q[i].sinh) || (priv_q == PRIV_U && event_q[i].uinh);
     // Not the instruction that writes the counter.
     assign counts = (event_q[i].event_ == EVENT_CYCLES && !debug_mode)
         || (event_q[i].event_ == EVENT_INSTRET && retire
             && !(we && addr == CSR_MHPMCOUNTER3 + 12'(i)));
-    assign overflows[i] = tick_q[i] && hpm_q[i] == '1 && !event_q[i].of;
+    assign overflows[i] = tick_q[i] && hpm_q == '1 && !event_q[i].of;
 
     always_ff @(posedge clk) begin
       tick_q[i] <= !rst && counts && !inhibited;
       if (rst) begin
-        hpm_q[i]   <= '0;
+        hpm_q      <= '0;
         event_q[i] <= '0;
       end else begin
-        if (tick_q[i]) hpm_q[i] <= hpm_q[i] + 64'd1;
+        if (tick_q[i]) hpm_q <= hpm_q + 64'd1;
         if (overflows[i]) event_q[i].of <= 1'b1;
-        if (we && addr == CSR_MHPMCOUNTER3 + 12'(i)) hpm_q[i] <= wdata;
+        if (we && addr == CSR_MHPMCOUNTER3 + 12'(i)) hpm_q <= wdata;
         if (we && addr == CSR_MHPMEVENT3 + 12'(i))
           event_q[i] <= '{
               of: wdata[63],
               minh: wdata[62],
               sinh: wdata[61],
               uinh: wdata[60],
-              event_: wdata[55:0] inside {56'd1, 56'd2} ? wdata[1:0] : 2'd0
+              event_: known_event ? wdata[1:0] : 2'd0
           };
       end
     end
@@ -260,7 +271,7 @@ module csr
   logic        dcsr_ebreakm_q, dcsr_ebreaks_q, dcsr_ebreaku_q, dcsr_step_q;
   logic [2:0]  dcsr_cause_q;
   logic [1:0]  dcsr_prv_q;
-  logic [63:0] dpc_q, dcsr, tdata1;
+  logic [63:0] dcsr, tdata1;
 
   assign dcsr = {32'b0, 4'd4, 12'b0, dcsr_ebreakm_q, 1'b0, dcsr_ebreaks_q, dcsr_ebreaku_q,
                  1'b0, 1'b1, 1'b0, dcsr_cause_q, 3'b0, dcsr_step_q, dcsr_prv_q};
@@ -272,10 +283,90 @@ module csr
   // debugger's alone: programs, in M-mode too, find that the core has none.
   localparam int TRIGGER_BITS = $clog2(TRIGGERS);
   logic [TRIGGER_BITS-1:0] tselect_q;
+  /* verilator lint_off UNUSEDSIGNAL */  // the address is read elsewhere
   trigger_t                trigger;
+  /* verilator lint_on UNUSEDSIGNAL */
   assign trigger = triggers[tselect_q];
   assign tdata1  = {4'd6, 1'b1, 43'b0, 4'd1, 5'b0, trigger.m, 1'b0, trigger.s, trigger.u,
                     trigger.execute, trigger.store, trigger.load};
+
+  // ------------------------------------------------------------ saved CSRs
+
+  // Where they are: bit 3 is set for M-mode's. xscratch is 0.
+  localparam logic [2:0] EPC = 3'd1, CAUSE = 3'd2, TVAL = 3'd3, TVEC = 3'd4;
+  localparam logic [3:0] DPC = 4'd5, STIMECMP = 4'd6, TDATA2 = 4'd14;  // and 15
+
+  // The last digit and the bit above it tell most apart.
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic logic [3:0] saved_index(logic [11:0] csr_addr);
+    if (csr_addr[10]) return csr_addr[4] ? DPC : TDATA2 | 4'(tselect_q);
+    if (csr_addr[3:2] == 2'b11) return STIMECMP;
+    return {csr_addr[9], csr_addr[6] ? {1'b0, csr_addr[1:0]} : TVEC};
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  typedef enum logic [1:0] {
+    SAVE_NONE,
+    SAVE_CAUSE,
+    SAVE_TVAL
+  } save_t;
+
+  (* ram_style = "distributed" *)logic [63:0] saved_q[16];
+  save_t       save_q;
+  logic        save_m_q, save_irq_q;
+  logic        is_saved, saved_we, trap_to_s;
+  logic [3:0]  saved_raddr, saved_waddr;
+  logic [63:0] saved, saved_wdata;
+
+  initial for (int i = 0; i < 16; i++) saved_q[i] = 4'(i) == STIMECMP ? '1 : '0;
+
+  assign is_saved = addr inside {CSR_MTVEC, CSR_MSCRATCH, CSR_MEPC, CSR_MCAUSE, CSR_MTVAL,
+                                 CSR_STVEC, CSR_SSCRATCH, CSR_SEPC, CSR_SCAUSE, CSR_STVAL, CSR_DPC,
+                                 CSR_STIMECMP, CSR_TDATA2};
+
+  // MRET and SRET have the bit that tells the modes apart where a CSR's address has it.
+  always_comb begin
+    if (trap) saved_raddr = {!trap_to_s, TVEC};
+    else if (debug_launch) saved_raddr = DPC;
+    else if (valid) saved_raddr = saved_index(addr);
+    else saved_raddr = {addr[9], EPC};
+  end
+  assign saved = saved_q[saved_raddr];
+
+  always_comb begin
+    saved_we    = 1'b1;
+    saved_waddr = saved_index(addr);
+    saved_wdata = wdata;
+    if (save_q == SAVE_CAUSE) begin
+      saved_waddr = {save_m_q, CAUSE};
+      saved_wdata = {save_irq_q, 57'b0, trap_cause};
+    end else if (save_q == SAVE_TVAL) begin
+      saved_waddr = {save_m_q, TVAL};
+      saved_wdata = trap_tval;
+    end else if (trap || debug_enter) begin
+      saved_waddr = debug_enter ? DPC : {!trap_to_s, EPC};
+      saved_wdata = trap_pc;
+    end else begin
+      saved_we = we && is_saved;
+      // A reserved tvec mode leaves the old mode in place.
+      if (saved_waddr[2:0] == TVEC && wdata[1]) saved_wdata[1:0] = saved[1:0];
+      if (saved_waddr[2:0] == EPC || saved_waddr == DPC) saved_wdata[0] = 1'b0;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (saved_we) saved_q[saved_waddr] <= saved_wdata;
+
+    // As reset ends `trap_cause` is 0.
+    if (rst) {save_q, save_m_q, save_irq_q} <= {SAVE_CAUSE, 1'b1, 1'b0};
+    else begin
+      unique case (save_q)
+        SAVE_CAUSE: save_q <= SAVE_TVAL;
+        SAVE_TVAL:  save_q <= SAVE_NONE;
+        default: if (trap) {save_q, save_m_q, save_irq_q} <= {SAVE_CAUSE, !trap_to_s, trap_irq};
+      endcase
+    end
+  end
 
   logic exists;
 
@@ -294,39 +385,30 @@ module csr
       CSR_MARCHID:               rdata = 64'd1;
       CSR_SSTATUS:               rdata = sstatus;
       CSR_SIE:                   rdata = mie_reg_q & mideleg_q;
-      CSR_STVEC:                 rdata = stvec_q;
       CSR_SCOUNTEREN:            rdata = scounteren_q;
       CSR_SENVCFG:               rdata = senvcfg;
-      CSR_SSCRATCH:              rdata = sscratch_q;
-      CSR_SEPC:                  rdata = sepc_q;
-      CSR_SCAUSE:                rdata = scause_q;
-      CSR_STVAL:                 rdata = stval_q;
       CSR_SIP:                   rdata = mip & mideleg_q;
-      CSR_STIMECMP:              rdata = stimecmp_q;
       CSR_SATP:                  rdata = satp;
       CSR_MSTATUS:               rdata = mstatus;
       CSR_MEDELEG:               rdata = medeleg_q;
       CSR_MIDELEG:               rdata = mideleg_q;
       CSR_MISA:                  rdata = MISA;
       CSR_MIE:                   rdata = mie_reg_q;
-      CSR_MTVEC:                 rdata = mtvec_q;
       CSR_MCOUNTEREN:            rdata = mcounteren_q;
       CSR_MENVCFG:               rdata = menvcfg;
       CSR_MCOUNTINHIBIT:         rdata = mcountinhibit_q;
-      CSR_MSCRATCH:              rdata = mscratch_q;
-      CSR_MEPC:                  rdata = mepc_q;
-      CSR_MCAUSE:                rdata = mcause_q;
-      CSR_MTVAL:                 rdata = mtval_q;
+      CSR_MTVEC, CSR_MSCRATCH, CSR_MEPC, CSR_MCAUSE, CSR_MTVAL, CSR_STVEC, CSR_SSCRATCH,
+      CSR_SEPC, CSR_SCAUSE, CSR_STVAL, CSR_STIMECMP:        rdata = saved;
       CSR_MIP:                   rdata = mip;
-      CSR_MHPMCOUNTER3, CSR_HPMCOUNTER3:                    rdata = hpm_q[0];
-      CSR_MHPMCOUNTER3 + 12'd1, CSR_HPMCOUNTER3 + 12'd1:    rdata = hpm_q[1];
+      CSR_MHPMCOUNTER3, CSR_HPMCOUNTER3:                    rdata = hpm[0];
+      CSR_MHPMCOUNTER3 + 12'd1, CSR_HPMCOUNTER3 + 12'd1:    rdata = hpm[1];
       CSR_MHPMEVENT3:                                       rdata = event_csr(event_q[0]);
       CSR_MHPMEVENT3 + 12'd1:                               rdata = event_csr(event_q[1]);
       CSR_DCSR:                  {exists, rdata} = {debug_mode, dcsr};
-      CSR_DPC:                   {exists, rdata} = {debug_mode, dpc_q};
+      CSR_DPC:                   {exists, rdata} = {debug_mode, saved};
       CSR_TSELECT:               {exists, rdata} = {debug_mode, 64'(tselect_q)};
       CSR_TDATA1:                {exists, rdata} = {debug_mode, tdata1};
-      CSR_TDATA2:                {exists, rdata} = {debug_mode, trigger.address};
+      CSR_TDATA2:                {exists, rdata} = {debug_mode, saved};
       CSR_TINFO:                 {exists, rdata} = {debug_mode, 64'h0100_0040};
       CSR_SCOUNTOVF:
       rdata = {59'b0, {event_q[1].of, event_q[0].of} & (mcounteren_q[4:3] | {2{priv_q == PRIV_M}}), 3'b0};
@@ -382,11 +464,6 @@ module csr
 
   always_ff @(posedge clk) lcofip_q <= !rst && (lcofip_next || overflows != '0);
 
-  // A reserved tvec mode leaves the old mode in place.
-  function automatic logic [63:0] legal_tvec(logic [1:0] old_mode, logic [63:0] next);
-    return {next[63:2], next[1] ? old_mode : next[1:0]};
-  endfunction
-
   // The reserved CBIE turns into 0.
   function automatic logic [7:0] legal_envcfg(logic [3:0] cbo, logic fiom);
     return {cbo[3:2], cbo[1:0] == 2'b10 ? 2'b00 : cbo[1:0], 3'b0, fiom};
@@ -398,7 +475,6 @@ module csr
       ? {wdata[2], wdata[0]} : {mcountinhibit_q[2], mcountinhibit_q[0]};
 
   // Traps from S and U go to S-mode if delegated.
-  logic trap_to_s;
   assign trap_to_s = priv_q != PRIV_M
       && (trap_irq ? mideleg_q[trap_cause] : medeleg_q[trap_cause]);
 
@@ -419,27 +495,17 @@ module csr
       mxr_q           <= 1'b0;
       medeleg_q       <= '0;
       mideleg_q       <= '0;
-      stvec_q         <= '0;
-      sscratch_q      <= '0;
-      sepc_q          <= '0;
-      scause_q        <= '0;
-      stval_q         <= '0;
       scounteren_q    <= '0;
       ssip_q          <= 1'b0;
       stip_q          <= 1'b0;
       seip_q          <= 1'b0;
       senvcfg_q       <= '0;
       pmm_q           <= '0;
-      stimecmp_q      <= '1;
+      stimecmp_q      <= '1;  // though its copy keeps what it was, until it is written
       satp_sv39_q     <= 1'b0;
       satp_asid_q     <= '0;
       satp_ppn_q      <= '0;
       mie_reg_q       <= '0;
-      mtvec_q         <= '0;
-      mscratch_q      <= '0;
-      mepc_q          <= '0;
-      mcause_q        <= '0;
-      mtval_q         <= '0;
       mcounteren_q    <= '0;
       mcountinhibit_q <= '0;
       menvcfg_q       <= '0;
@@ -452,7 +518,6 @@ module csr
       frm_q           <= '0;
       {dcsr_ebreakm_q, dcsr_ebreaks_q, dcsr_ebreaku_q, dcsr_step_q, dcsr_cause_q} <= '0;
       dcsr_prv_q      <= PRIV_M;
-      dpc_q           <= '0;
       tselect_q       <= '0;
       triggers        <= '0;
     end else begin
@@ -486,17 +551,12 @@ module csr
             end
           end
           CSR_SIE:           mie_reg_q <= (mie_reg_q & ~mideleg_q) | (wdata & mideleg_q);
-          CSR_STVEC:         stvec_q <= legal_tvec(stvec_q[1:0], wdata);
           CSR_SCOUNTEREN:    scounteren_q <= wdata & COUNTER_MASK;
           CSR_SENVCFG: begin
             senvcfg_q <= legal_envcfg(wdata[7:4], wdata[0]);
             if (wdata[33:32] != 2'b01) pmm_q <= wdata[33:32];
           end
           CSR_STIMECMP:      stimecmp_q <= wdata;
-          CSR_SSCRATCH:      sscratch_q <= wdata;
-          CSR_SEPC:          sepc_q <= {wdata[63:1], 1'b0};
-          CSR_SCAUSE:        scause_q <= wdata;
-          CSR_STVAL:         stval_q <= wdata;
           CSR_SIP:           if (mideleg_q[IRQ_SSI]) ssip_q <= wdata[IRQ_SSI];
           // A write with an unsupported mode has no effect at all.
           CSR_SATP:
@@ -509,14 +569,9 @@ module csr
             seip_q <= wdata[IRQ_SEI];
           end
           CSR_MIE:           mie_reg_q <= wdata & (S_IRQS | M_IRQS);
-          CSR_MTVEC:         mtvec_q <= legal_tvec(mtvec_q[1:0], wdata);
           CSR_MCOUNTEREN:    mcounteren_q <= wdata & COUNTER_MASK;
           CSR_MENVCFG:       {stce_q, pbmte_q, menvcfg_q} <= {wdata[63:62], legal_envcfg(wdata[7:4], wdata[0])};
           CSR_MCOUNTINHIBIT: mcountinhibit_q <= wdata & INHIBIT_MASK;
-          CSR_MSCRATCH:      mscratch_q <= wdata;
-          CSR_MEPC:          mepc_q <= {wdata[63:1], 1'b0};
-          CSR_MCAUSE:        mcause_q <= wdata;
-          CSR_MTVAL:         mtval_q <= wdata;
           CSR_MCYCLE:        mcycle_q <= wdata;
           CSR_MINSTRET:      minstret_q <= wdata;
           CSR_DCSR: begin
@@ -524,29 +579,25 @@ module csr
             dcsr_step_q <= wdata[2];
             if (wdata[1:0] != 2'b10) dcsr_prv_q <= wdata[1:0];
           end
-          CSR_DPC:           dpc_q <= {wdata[63:1], 1'b0};
           CSR_TSELECT:
           if (wdata < 64'(TRIGGERS)) tselect_q <= wdata[TRIGGER_BITS-1:0];
-          CSR_TDATA1: begin
-            {triggers[tselect_q].m, triggers[tselect_q].s, triggers[tselect_q].u} <= {wdata[6], wdata[4:3]};
-            {triggers[tselect_q].execute, triggers[tselect_q].store, triggers[tselect_q].load} <= wdata[2:0];
-          end
-          CSR_TDATA2:        triggers[tselect_q].address <= wdata;
+          CSR_TDATA1:
+          for (int i = 0; i < TRIGGERS; i++)
+            if (tselect_q == TRIGGER_BITS'(i))
+              {triggers[i].m, triggers[i].s, triggers[i].u, triggers[i].execute, triggers[i].store,
+               triggers[i].load} <= {wdata[6], wdata[4:0]};
+          CSR_TDATA2:
+          for (int i = 0; i < TRIGGERS; i++)
+            if (tselect_q == TRIGGER_BITS'(i)) triggers[i].address <= wdata;
           default: ;
         endcase
 
       if (trap && trap_to_s) begin
-        sepc_q   <= trap_pc;
-        scause_q <= {trap_irq, 57'b0, trap_cause};
-        stval_q  <= trap_tval;
         spp_q    <= priv_q == PRIV_S;
         spie_q   <= sie_q;
         sie_q    <= 1'b0;
         priv_q   <= PRIV_S;
       end else if (trap) begin
-        mepc_q   <= trap_pc;
-        mcause_q <= {trap_irq, 57'b0, trap_cause};
-        mtval_q  <= trap_tval;
         mpp_q    <= priv_q;
         mpie_q   <= mie_q;
         mie_q    <= 1'b0;
@@ -562,7 +613,6 @@ module csr
       end
 
       if (debug_enter) begin
-        dpc_q        <= trap_pc;
         dcsr_cause_q <= debug_cause;
         dcsr_prv_q   <= priv_q;
         priv_q       <= PRIV_M;
@@ -582,14 +632,11 @@ module csr
     end
   end
 
-  logic [63:2] tvec_base;
-  logic        tvec_vectored;
-  assign epc = sret ? sepc_q : mepc_q;
-  assign tvec_base     = trap_to_s ? stvec_q[63:2] : mtvec_q[63:2];
-  assign tvec_vectored = trap_to_s ? stvec_q[0] : mtvec_q[0];
   always_comb begin
-    trap_vector = {tvec_base, 2'b00} + (trap_irq && tvec_vectored ? {56'b0, trap_cause, 2'b00} : '0);
-    if (debug_launch) trap_vector = debug_resume ? dpc_q : DEBUG_PROGRAM;
+    target = saved;
+    if (trap) target[1:0] = 2'b00;
+    target[63:2] = target[63:2] + (trap && trap_irq && saved[0] ? {56'b0, trap_cause} : '0);
+    if (debug_launch && !debug_resume) target = DEBUG_PROGRAM;
   end
 
   // ---------------------------------------------------------- interrupts

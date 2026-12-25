@@ -28,40 +28,64 @@ module alu
     endcase
   end
 
-  // One shifter does all the shifts and rotations. It goes right over the operand and
-  // what comes in from the left; going left by n is going right by 64 - n, which is one
-  // more than the inverse of n.
-  logic         left, rotate;
-  logic [5:0]   shamt;
-  logic [63:0]  shift_in, shifted;
-  logic [126:0] shift_over;
+  // One rotation to the right does all the shifts and rotations. Going left by n is going right
+  // by 64 - n. For a W shift both halves are the lower one, which makes it a rotation of
+  // that. A shift then replaces what has come round by zeros or the sign: with the bits
+  // numbered from 0, those from `limit` up for a shift to the right, or below it for one to
+  // the left.
+  logic        left, rotate, sign;
+  logic [5:0]  shamt, turn;
+  logic [6:0]  limit;
+  logic [63:0] turned, keep;
+  logic [7:0]  keep_all, keep_some, keep_in_byte;
 
   assign left   = op inside {ALU_SLL, ALU_ROL};
   assign rotate = op inside {ALU_ROL, ALU_ROR};
+  assign shamt  = {b[5] && !word, b[4:0]};
+  assign turn   = left ? -shamt : shamt;
+  assign sign   = op == ALU_SRA && (word ? a[31] : a[63]);
 
   always_comb begin
-    // The W shifts use only five bits of the amount and must not see the upper
-    // half of rs1. For a rotation that is another copy of the lower half.
-    shamt    = word ? {1'b0, b[4:0]} : b[5:0];
-    shift_in = a_ext;
-    if (word) shift_in[63:32] = rotate ? a[31:0] : {32{op == ALU_SRA && a[31]}};
+    // SLLI.UW shifts all 64 bits, of which the upper ones are zero. For a W shift those of the
+    // result do not count.
+    turned = {word ? a[31:0] : a_ext[63:32], a[31:0]};
+    turned = 64'({turned[47:0], turned, turned} >> {turn[5:4], 4'b0});
+    turned = 64'({turned[11:0], turned} >> {turn[3:2], 2'b0});
+    turned = 64'({turned[2:0], turned} >> turn[1:0]);
 
-    if (left) shift_over = {shift_in, rotate ? shift_in[63:1] : 63'b0};
-    else shift_over = {rotate ? shift_in[62:0] : {63{op == ALU_SRA && shift_in[63]}}, shift_in};
-    shifted = 64'(shift_over >> (left ? ~shamt : shamt));
+    limit = left ? {1'b0, shamt} : (word ? 7'd32 : 7'd64) - {1'b0, shamt};
+    for (int i = 0; i < 8; i++) begin
+      keep_in_byte[i] = (3'(i) < limit[2:0]) ^ left;
+      keep_all[i]     = rotate || (left ? 4'(i) > limit[6:3] : 4'(i) < limit[6:3]);
+      keep_some[i]    = 4'(i) == limit[6:3];
+    end
+    for (int i = 0; i < 64; i++) keep[i] = keep_all[i/8] || (keep_some[i/8] && keep_in_byte[i%8]);
   end
+
+  // One adder adds, subtracts and compares. `a` is as it came for the last two.
+  logic        subtract, carry, less;
+  logic [63:0] sum, logical;
+
+  assign subtract     = op != ALU_ADD;
+  assign {carry, sum} = {1'b0, addend} + {1'b0, b ^ {64{subtract}}} + 65'(subtract);
+  assign less         = a[63] == b[63] ? !carry : op == ALU_SLT ? a[63] : b[63];
+
+  // A bit comes from the rotation, the adder or the rest.
+  logic use_sum, use_turned;
+  assign use_sum    = op inside {ALU_ADD, ALU_SUB};
+  assign use_turned = op inside {ALU_SLL, ALU_SRL, ALU_SRA, ALU_ROL, ALU_ROR};
 
   always_comb begin
     unique case (op)
-      ALU_ADD:  full = addend + b;
-      ALU_SUB:  full = a - b;
-      ALU_SLT:  full = {63'b0, $signed(a) < $signed(b)};
-      ALU_SLTU: full = {63'b0, a < b};
-      ALU_XOR:  full = a ^ b_logic;
-      ALU_OR:   full = a | b_logic;
-      ALU_AND:  full = a & b_logic;
-      default:  full = shifted;
+      ALU_XOR:           logical = a ^ b_logic;
+      ALU_OR:            logical = a | b_logic;
+      ALU_AND:           logical = a & b_logic;
+      ALU_SLT, ALU_SLTU: logical = {63'b0, less};
+      default:           logical = {64{sign}};
     endcase
+
+    for (int i = 0; i < 64; i++)
+      full[i] = use_sum ? sum[i] : use_turned && keep[i] ? turned[i] : logical[i];
 
     result = word ? {{32{full[31]}}, full[31:0]} : full;
   end
