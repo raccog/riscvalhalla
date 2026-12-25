@@ -24,10 +24,11 @@ pub enum View {
     Shared,
     Tlbs,
     Predictor,
+    Performance,
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 9] = [
+    pub const ALL: [(Self, &str); 10] = [
         (Self::Cycles, "Last cycles"),
         (Self::Traps, "Traps"),
         (Self::Memory, "Memory"),
@@ -37,6 +38,7 @@ impl View {
         (Self::Shared, "Shared cache"),
         (Self::Tlbs, "TLBs"),
         (Self::Predictor, "Branch predictor"),
+        (Self::Performance, "Performance"),
     ];
 }
 

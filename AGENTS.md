@@ -707,6 +707,11 @@ shows either of two cores, and `--check` runs in lockstep.
   belongs there too: `describes_the_bits_that_csrs_have` compares them with the bits that a
   program can change in the simulator. For `mip` it adds what the devices ask for, which the
   list of CSRs leaves out.
+- "Performance" has the cycles per instruction of each core over time, and what the cycles of
+  the core shown went to (`viewer/src/costs.rs`), by the reasons of `rtl/tb/cycles.sv`, which
+  charges each cycle to one thing. A new reason needs a place in `GROUPS`. What is recorded are
+  sums at regular cycles, so on the way back the later ones are just dropped. The graphs are
+  `egui_plot`'s, whose version goes with egui's: update both together.
 - To go back, `src/rtl/history.rs` puts back a state from before, and the core runs from there.
   States are 1000 cycles apart, and further apart the longer ago they are. Each has the whole
   Verilated model (`--savable`), the CLINT, PLIC and UART, and what has been overwritten in RAM

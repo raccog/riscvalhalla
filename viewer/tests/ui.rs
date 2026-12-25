@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2,
+};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use riscvalhalla::Hart;
@@ -15,6 +17,7 @@ use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
+use viewer::costs::Part;
 use viewer::csrs;
 use viewer::disasm::csr_name;
 use viewer::paging::{Space, Table};
@@ -1284,6 +1287,7 @@ fn linux_takes_commands() {
     harness.key_press(Key::Space);
     harness.run();
     // The last command was one of the shell's own programs, so there were system calls.
+    adds_up(self::sim(&harness));
     // Whatever Linux and OpenSBI have put into the CSRs is explained.
     for hart in 0..harts {
         let now = self::sim(&harness);
@@ -1557,4 +1561,104 @@ fn explains_a_csr() {
     let table = viewer::paging::root(registers.csr(SATP));
     assert!(says(&harness, &format!("{table:x}")));
     assert!(!says(&harness, "Sv39: three levels"));
+}
+
+/// Every cycle went to something, and those that finished an instruction are as many.
+fn adds_up(sim: &Sim) {
+    let now = sim.cycles() - sim.began;
+    for hart in 0..sim.config.harts {
+        let costs = sim.costs(hart);
+        assert_eq!(costs.all(), now);
+        assert!(costs.of(Reason::Retired).abs_diff(sim.finished(hart)) <= 1);
+        let parts = sim.cost_parts(hart, 0, now, 100);
+        let sum = |of: fn(&Part) -> u64| parts.iter().map(of).sum::<u64>();
+        assert_eq!(sum(|part| part.costs.all()), now);
+        assert_eq!(sum(|part| part.costs.finished), sim.finished(hart));
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.costs.all() == part.end - part.start)
+        );
+    }
+}
+
+#[test]
+fn shows_what_cycles_went_to() {
+    let path = write_elf("costs.elf", &programs::TRAPS);
+    for check in [false, true] {
+        let config = Config {
+            harts: 2,
+            check,
+            ..Config::default()
+        };
+        let source = Source::Elf(path.clone());
+        let mut harness = window(App::new(config, Some(source), None));
+        harness.run();
+        harness.get_by_label("Performance").click();
+        harness.run();
+        harness.get_by_label("Nothing has run yet.");
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        let long = Duration::from_secs(60);
+        assert_eq!(sim.run(Goal::Cycles(6_000), long), None);
+        adds_up(sim);
+        let parts =
+            |sim: &Sim| [0, 1].map(|hart| format!("{:?}", sim.cost_parts(hart, 0, u64::MAX, 100)));
+        let there = parts(sim);
+        // The same again after the way back, and nothing of what has not come yet.
+        let way = sim.go_back(Back::Cycles(3_333)).unwrap();
+        assert_eq!(sim.run(way, long), None);
+        adds_up(sim);
+        assert_eq!(sim.run(Goal::Cycles(3_333), long), None);
+        assert_eq!(parts(sim), there);
+
+        let each = [0, 1].map(|hart| sim.costs(hart).per_instruction().unwrap());
+        harness.run();
+        for (hart, each) in each.iter().enumerate() {
+            harness.get_by_label(&format!("Core {hart}: {each:.2} on average"));
+        }
+        harness.get_by_label("Where the cycles of core 0 went");
+        harness.get_by_label("Wrong branch guesses");
+        // The mouse on each graph says more of the cycles there.
+        for heading in ["Cycles per instruction", "Where the cycles of core 0 went"] {
+            assert!(!says(&harness, "Cycles 3"));
+            let at = harness.get_by_label(heading).rect().left_bottom() + vec2(480.0, 60.0);
+            harness.hover_at(at);
+            harness.run_steps(60);
+            assert!(says(&harness, " to "), "{heading}");
+            harness.hover_at(eframe::egui::pos2(5.0, 5.0));
+            harness.run_steps(60);
+        }
+        // The shares are those of the cycles that the graphs show.
+        let shares = |harness: &Harness<'_, App>| {
+            let labels = harness.query_all_by_label_contains("%");
+            let texts = labels.filter_map(|node| NodeT::accesskit_node(&node).value());
+            texts.collect::<Vec<_>>()
+        };
+        let all = shares(&harness);
+        assert!(all.len() >= 9, "{all:?}");
+        let heading = harness.get_by_label("Cycles per instruction").rect();
+        let at = heading.left_bottom() + vec2(100.0, 60.0);
+        harness.hover_at(at);
+        harness.run_steps(5);
+        harness.event(Event::Zoom(4.0));
+        harness.run_steps(60);
+        assert_ne!(shares(&harness), all);
+        // A frame of the test takes 0.25 s: too long for a double-click otherwise.
+        let options = |options: &mut eframe::egui::Options| {
+            options.input_options.max_double_click_delay = 1.0;
+        };
+        harness.ctx.options_mut(options);
+        for pressed in [true, false, true, false] {
+            harness.event(Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.step();
+        }
+        harness.hover_at(eframe::egui::pos2(5.0, 5.0));
+        harness.run_steps(60);
+        assert_eq!(shares(&harness), all);
+    }
 }
