@@ -4988,9 +4988,9 @@ mod tests {
         hart.csrs.write(STVEC, 0x101).unwrap();
         hart.csrs.write(MIDELEG, MIP_LCOFIP).unwrap();
         hart.csrs.write(SIE, MIP_LCOFIP).unwrap();
-        hart.csrs.write(MCOUNTEREN, 1 << 31).unwrap();
-        hart.csrs.write(MHPMEVENT31, HPM_INSTRET).unwrap();
-        hart.csrs.write(MHPMCOUNTER31, u64::MAX).unwrap();
+        hart.csrs.write(MCOUNTEREN, 1 << 4).unwrap();
+        hart.csrs.write(MHPMEVENT4, HPM_INSTRET).unwrap();
+        hart.csrs.write(MHPMCOUNTER4, u64::MAX).unwrap();
         hart.csrs.privilege = Privilege::User;
         hart.step();
         assert_eq!(hart.pc, 4);
@@ -4999,10 +4999,10 @@ mod tests {
         assert_eq!(hart.pc, 0x100 + 4 * 13);
         assert_eq!(hart.csrs.read(SCAUSE), Ok((1 << 63) | 13));
         assert_eq!(hart.csrs.read(SEPC), Ok(4));
-        assert_eq!(hart.csrs.read(HPMCOUNTER31), Ok(0));
+        assert_eq!(hart.csrs.read(HPMCOUNTER3 + 1), Ok(0));
         assert_eq!(hart.csrs.bitclear(SIP, MIP_LCOFIP), Ok(MIP_LCOFIP));
         assert_eq!(hart.csrs.read(SIP), Ok(0));
-        assert_eq!(hart.csrs.read(SCOUNTOVF), Ok(1 << 31));
+        assert_eq!(hart.csrs.read(SCOUNTOVF), Ok(1 << 4));
     }
 
     #[test]
@@ -5018,7 +5018,7 @@ mod tests {
             .write(MHPMEVENT3, HPM_CYCLES | MHPMEVENT_MINH)
             .unwrap();
         hart.csrs
-            .write(MHPMEVENT31, HPM_INSTRET | MHPMEVENT_UINH)
+            .write(MHPMEVENT4, HPM_INSTRET | MHPMEVENT_UINH)
             .unwrap();
         hart.step(); // MRET retires in M-mode.
         assert_eq!(hart.csrs.privilege, Privilege::User);
@@ -5026,7 +5026,7 @@ mod tests {
         hart.step(); // The illegal instruction in U-mode consumes a cycle.
         assert_eq!(hart.csrs.privilege, Privilege::Machine);
         assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(1));
-        assert_eq!(hart.csrs.read(MHPMCOUNTER31), Ok(1));
+        assert_eq!(hart.csrs.read(MHPMCOUNTER4), Ok(1));
     }
 
     #[test]

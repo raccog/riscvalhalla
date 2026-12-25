@@ -111,13 +111,17 @@ struct Core {
 impl Core {
     /// The core looks whether the time has reached stimecmp when an instruction enters
     /// its memory stage, and the reference is told what it saw. This checks that it was
-    /// true at some time since the instructions before were there.
+    /// true at some time since the instructions before were there. If the time went
+    /// backwards since then, software wrote mtime or it wrapped, and what the core saw in
+    /// between is not known.
     fn check_timer(&mut self, commit: &Commit) -> Result<(), String> {
         const BEFORE: usize = 4;
         let stimecmps = || self.timer.iter().map(|t| t.1);
         let (least, most) = (stimecmps().min(), stimecmps().max());
         if let (BEFORE, Some(least), Some(most)) = (self.timer.len(), least, most) {
+            let times = self.timer.iter().map(|t| t.0).chain([commit.time]);
             let right = match commit.stimecmp_line {
+                _ if !times.is_sorted() => true,
                 Some(true) => commit.time >= least,
                 Some(false) => self.timer[0].0 < most,
                 None => true,

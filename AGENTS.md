@@ -873,8 +873,10 @@ make soc-linux NET=1 NET_ARGS='--www DIR' BOARD_ARGS="--input 'wget http://10.0.
 
 `IsaSubset::RTL` has everything that RVA22U64 and RVA22S64 require. V and H are not
 planned, for the core or the simulator. Beyond RVA22 it has Zicond, Zimop, Zcmop, Zcb,
-Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf, Ssnpm and Supm. The full hart adds
-27 more hpmcounters. Neither has PMP, Smstateen, Ssstateen or Svadu. The simulator takes the profile as
+Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf with two hpmcounters, Ssnpm and Supm. The
+full hart has the same extensions and counters, but also `tselect`, `tdata1` and `tdata2`
+(with no trigger behind them), waits in WRS.NTO, and can delegate two more exceptions. Neither has PMP, Smstateen, Ssstateen or
+Svadu. The simulator takes the profile as
 `--isa rtl` (`simulate` and `linux`), and the Makefile as `ISA=rtl`.
 The default everywhere is the full hart, `rva22`. The profile has its own:
 

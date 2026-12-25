@@ -118,21 +118,6 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
 // not yet implemented.
 const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
 
-// Sail 0.13.1 makes mhpmcounter3-31 and mhpmevent3-31 part of Zihpm, so without
-// it these expect traps. They belong to M-mode, and read as zero if unused.
-const IGNORED_ARCH_RTL_TESTS: &[&str] = &[
-    "priv/Sm/Sm_mcsr_access-00.elf",
-    "priv/Sm/Sm_mcsr_cntr-00.elf",
-    "priv/Sm/Sm_mcsr_walk-03.elf",
-    "priv/Sm/Sm_mcsr_walk-04.elf",
-    "priv/Sm/Sm_mcsr_walk-05.elf",
-    "priv/Sm/Sm_mcsr_walk-06.elf",
-    "priv/Sm/Sm_mcsr_walk-07.elf",
-    "priv/Sm/Sm_mcsr_walk-08.elf",
-    "priv/Sm/Sm_mcsr_walk-09.elf",
-    "priv/Sm/Sm_mcsr_walk-10.elf",
-];
-
 // What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
 // tests at all.
 const RTL_RISCV_TEST_SUITES: &[&str] = &[
@@ -167,12 +152,6 @@ const RTL_SKIPPED_TESTS: &[&str] = &[
     // Tests PMP.
     "rv64mi-p-pmpaddr",
 ];
-
-fn arch_rtl_ignore_reason(rel_path: &str) -> Option<&'static str> {
-    IGNORED_ARCH_RTL_TESTS
-        .contains(&rel_path)
-        .then_some("Sail 0.13.1 reference traps on the unused mhpmcounter and mhpmevent CSRs")
-}
 
 fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
     if !ENABLED_RISCV_TEST_SUITES.contains(&suite) {
@@ -240,7 +219,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     let arch_dir = manifest_dir.join(ARCH_TESTS_DIR);
     let elfs = discover_arch_tests(&arch_dir);
     watch_elfs(&arch_dir, !elfs.is_empty(), out_dir, "make riscv-arch-test");
-    write_arch_tests(&out_dir.join("arch_tests_gen.rs"), &elfs, |_| None);
+    write_arch_tests(&out_dir.join("arch_tests_gen.rs"), &elfs);
 
     // These are optional, so their absence must not make Cargo rerun this
     // script every time. If they appear unnoticed, `every_built_elf_has_a_test`
@@ -257,14 +236,10 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
             arch_dir.display()
         );
     }
-    write_arch_tests(
-        &out_dir.join("arch_rtl_tests_gen.rs"),
-        &elfs,
-        arch_rtl_ignore_reason,
-    );
+    write_arch_tests(&out_dir.join("arch_rtl_tests_gen.rs"), &elfs);
 }
 
-fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Option<&'static str>) {
+fn write_arch_tests(path: &Path, elfs: &[String]) {
     let mut suites: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     for rel_path in elfs {
         let mut parts = rel_path.splitn(3, '/');
@@ -295,9 +270,6 @@ fn write_arch_tests(path: &Path, elfs: &[String], ignore_reason: fn(&str) -> Opt
                 let fn_name = sanitize_ident(stem);
                 let rel_path = format!("{suite}/{group}/{file_name}");
                 writeln!(out, "        #[test]").unwrap();
-                if let Some(reason) = ignore_reason(&rel_path) {
-                    writeln!(out, "        #[ignore = {reason:?}]").unwrap();
-                }
                 writeln!(out, "        fn {fn_name}() {{").unwrap();
                 writeln!(
                     out,

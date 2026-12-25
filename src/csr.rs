@@ -91,7 +91,9 @@ pub const TIME: u16 = 0xc01;
 pub const INSTRET: u16 = 0xc02;
 pub const HPMCOUNTER3: u16 = 0xc03;
 pub const HPMCOUNTER31: u16 = 0xc1f;
-pub const HPM_COUNT: u16 = 29;
+/// How many hpmcounters count, from `hpmcounter3`, as in the RTL. The others are zero.
+pub const HPM_COUNT: u16 = 2;
+const HPM_CSRS: u16 = HPMCOUNTER31 - HPMCOUNTER3 + 1;
 
 pub const MHPMEVENT_OF: u64 = 1 << 63;
 pub const MHPMEVENT_MINH: u64 = 1 << 62;
@@ -218,9 +220,10 @@ pub const S_INT_MASK: u64 = MIP_SSIP | MIP_STIP | MIP_SEIP | MIP_LCOFIP;
 pub const ALL_INT_MASK: u64 = S_INT_MASK | MIP_MSIP | MIP_MTIP | MIP_MEIP;
 pub const HW_MIP_MASK: u64 = MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_MEIP;
 pub const SIP_WRITE_MASK: u64 = MIP_SSIP | MIP_LCOFIP;
+const HPM_MASK: u64 = ((1 << HPM_COUNT) - 1) << 3;
+pub const COUNTEREN_MASK: u64 = HPM_MASK | 0b111;
 // Bit 1 of mcountinhibit is hardwired to 0 because time cannot be inhibited.
-pub const COUNTEREN_MASK: u64 = 0xffff_ffff;
-pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
+pub const MCOUNTINHIBIT_MASK: u64 = COUNTEREN_MASK & !0b10;
 pub const MENVCFG_FIOM: u64 = 1 << 0;
 pub const ENVCFG_CBIE_SHIFT: u32 = 4;
 pub const ENVCFG_CBIE_MASK: u64 = 0b11 << ENVCFG_CBIE_SHIFT;
@@ -421,7 +424,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(CYCLE, 0, 0, u64::MAX).alias(MCYCLE));
         csrs.implement(CsrEntry::new(TIME, 0, 0, u64::MAX));
         csrs.implement(CsrEntry::new(INSTRET, 0, 0, u64::MAX).alias(MINSTRET));
-        for i in 0..HPM_COUNT {
+        for i in 0..HPM_CSRS {
             csrs.implement(
                 CsrEntry::new(HPMCOUNTER3 + i, 0, 0, u64::MAX).alias(MHPMCOUNTER3 + i),
             );
@@ -433,7 +436,7 @@ impl Csrs {
         );
         csrs.implement(CsrEntry::new(SIE, 0, S_INT_MASK, S_INT_MASK).alias(MIE));
         csrs.implement(CsrEntry::new(STVEC, 0, u64::MAX, u64::MAX).legalize(legalize_tvec));
-        csrs.implement(CsrEntry::new(SCOUNTOVF, 0, 0, 0xffff_fff8));
+        csrs.implement(CsrEntry::new(SCOUNTOVF, 0, 0, HPM_MASK));
         csrs.implement(CsrEntry::new(SCOUNTEREN, 0, COUNTEREN_MASK, COUNTEREN_MASK));
         csrs.implement(
             CsrEntry::new(SENVCFG, 0, SENVCFG_WRITE_MASK, u64::MAX).legalize(legalize_senvcfg),
@@ -484,10 +487,11 @@ impl Csrs {
             MCOUNTINHIBIT_MASK,
             MCOUNTINHIBIT_MASK,
         ));
-        for i in 0..HPM_COUNT {
-            csrs.implement(CsrEntry::new(MHPMCOUNTER3 + i, 0, u64::MAX, u64::MAX));
+        for i in 0..HPM_CSRS {
+            let mask = if i < HPM_COUNT { u64::MAX } else { 0 };
+            csrs.implement(CsrEntry::new(MHPMCOUNTER3 + i, 0, mask, mask));
             csrs.implement(
-                CsrEntry::new(MHPMEVENT3 + i, 0, u64::MAX, u64::MAX).legalize(legalize_mhpmevent),
+                CsrEntry::new(MHPMEVENT3 + i, 0, mask, mask).legalize(legalize_mhpmevent),
             );
         }
         csrs.implement(CsrEntry::new(TSELECT, 0, 0, u64::MAX));
@@ -504,9 +508,8 @@ impl Csrs {
 
     /// Leaves only the CSRs and fields of `isa`, and resets them all.
     pub fn narrow(&mut self, isa: IsaSubset) {
-        // cycle, time and instret, and with Sscofpmf two hpmcounters. The others are zero,
-        // and without it not even that.
-        let counters: u64 = if isa.b { 0b11111 } else { 0b111 };
+        // cycle, time and instret, and with Sscofpmf the hpmcounters.
+        let counters: u64 = if isa.b { COUNTEREN_MASK } else { 0b111 };
         let mut mstatus = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV | MSTATUS_TW;
         let mut mstatus_fixed = MSTATUS_UXL_MASK;
         let mut interrupts = MIP_MSIP | MIP_MTIP | MIP_MEIP;
@@ -533,11 +536,13 @@ impl Csrs {
                 MIE => (interrupts, interrupts),
                 MIP if isa.s => (s_interrupts, interrupts),
                 MIP => (0, interrupts),
-                MHPMCOUNTER3 | MHPMCOUNTER4 if isa.b => (u64::MAX, u64::MAX),
-                MHPMEVENT3 | MHPMEVENT4 if isa.b => {
-                    (MHPMEVENT_CONTROL | MHPMEVENT_SELECTOR, u64::MAX)
+                MHPMCOUNTER3..=MHPMCOUNTER31
+                | MHPMEVENT3..=MHPMEVENT31
+                | HPMCOUNTER3..=HPMCOUNTER31
+                    if isa.b =>
+                {
+                    (entry.write_mask, entry.read_mask)
                 }
-                HPMCOUNTER3..=HPMCOUNTER31 if isa.b => (entry.write_mask, entry.read_mask),
                 MCOUNTEREN => (counters, counters),
                 MCOUNTINHIBIT => (counters & !2, counters & !2),
                 MENVCFG if isa.b => {
@@ -1039,7 +1044,7 @@ mod tests {
             Err(Trap::exception(Exception::IllegalInstr, 0))
         );
 
-        // All 32 counteren bits (CY/TM/IR + HPM3..HPM31) are writable;
+        // The counteren bits of CY, TM, IR, HPM3 and HPM4 are writable;
         // reset is 0 so lower modes trap until enabled.
         csrs.privilege = Privilege::Supervisor;
         assert_eq!(
@@ -1085,7 +1090,7 @@ mod tests {
     fn zihpm_counters_events_and_gating() {
         let mut csrs = Csrs::new();
 
-        // mcountinhibit exposes CY, IR, and HPM3..HPM31; bit 1 (time) stays 0.
+        // mcountinhibit exposes CY, IR, HPM3 and HPM4; bit 1 (time) stays 0.
         csrs.write(MCOUNTINHIBIT, u64::MAX).unwrap();
         assert_eq!(csrs.read(MCOUNTINHIBIT).unwrap(), MCOUNTINHIBIT_MASK);
 
@@ -1151,8 +1156,31 @@ mod tests {
             );
         }
 
-        // RV32-only high-half HPM CSRs must trap on RV64.
+        // The other counters exist in M-mode, but are zero. Below it they trap, since
+        // mcounteren has no bits for them.
+        for i in HPM_COUNT..HPM_CSRS {
+            csrs.privilege = Privilege::Machine;
+            csrs.write(MCOUNTEREN, u64::MAX).unwrap();
+            csrs.write(SCOUNTEREN, u64::MAX).unwrap();
+            for addr in [MHPMCOUNTER3 + i, MHPMEVENT3 + i] {
+                csrs.write(addr, u64::MAX).unwrap();
+                assert_eq!(csrs.read(addr), Ok(0));
+            }
+            csrs.tick_counters(true, true);
+            assert_eq!(csrs.read(MHPMCOUNTER3 + i), Ok(0));
+            assert_eq!(csrs.read(HPMCOUNTER3 + i), Ok(0));
+            for privilege in [Privilege::Supervisor, Privilege::User] {
+                csrs.privilege = privilege;
+                assert_eq!(
+                    csrs.read(HPMCOUNTER3 + i),
+                    Err(Trap::exception(Exception::IllegalInstr, 0))
+                );
+            }
+        }
         csrs.privilege = Privilege::Machine;
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(HPM_MASK));
+
+        // RV32-only high-half HPM CSRs must trap on RV64.
         for addr in (0xb83..=0xb9f).chain(0xc83..=0xc9f) {
             assert_eq!(
                 csrs.read(addr),
@@ -1166,16 +1194,16 @@ mod tests {
         let mut csrs = Csrs::new();
         let illegal = Trap::exception(Exception::IllegalInstr, 0);
         csrs.write(MHPMEVENT3, MHPMEVENT_OF).unwrap();
-        csrs.write(MHPMEVENT31, MHPMEVENT_OF).unwrap();
-        csrs.write(MCOUNTEREN, 1 << 31).unwrap();
-        assert_eq!(csrs.read(SCOUNTOVF), Ok((1 << 31) | (1 << 3)));
+        csrs.write(MHPMEVENT4, MHPMEVENT_OF).unwrap();
+        csrs.write(MCOUNTEREN, 1 << 4).unwrap();
+        assert_eq!(csrs.read(SCOUNTOVF), Ok((1 << 4) | (1 << 3)));
         assert_eq!(csrs.write(SCOUNTOVF, 0), Err(illegal));
         assert_eq!(csrs.read(MIP), Ok(0));
 
         csrs.privilege = Privilege::Supervisor;
-        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 31));
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 4));
         csrs.write(SCOUNTEREN, u64::MAX).unwrap();
-        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 31));
+        assert_eq!(csrs.read(SCOUNTOVF), Ok(1 << 4));
         assert_eq!(csrs.write(SCOUNTOVF, 0), Err(illegal));
         csrs.privilege = Privilege::User;
         assert_eq!(csrs.read(SCOUNTOVF), Err(illegal));
@@ -1191,7 +1219,7 @@ mod tests {
         ] {
             csrs.reset();
             csrs.write(MHPMEVENT3, HPM_CYCLES | filter).unwrap();
-            csrs.write(MHPMEVENT31, HPM_INSTRET | filter).unwrap();
+            csrs.write(MHPMEVENT4, HPM_INSTRET | filter).unwrap();
             for privilege in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
                 csrs.privilege = privilege;
                 csrs.tick_counters(false, true);
@@ -1201,18 +1229,18 @@ mod tests {
                     if privilege == mode { 0 } else { 2 }
                 );
                 assert_eq!(
-                    csrs.regs[MHPMCOUNTER31 as usize],
+                    csrs.regs[MHPMCOUNTER4 as usize],
                     u64::from(privilege != mode)
                 );
                 csrs.privilege = Privilege::Machine;
                 csrs.write(MHPMCOUNTER3, 0).unwrap();
-                csrs.write(MHPMCOUNTER31, 0).unwrap();
+                csrs.write(MHPMCOUNTER4, 0).unwrap();
             }
         }
-        csrs.write(MCOUNTINHIBIT, 1 << 31).unwrap();
+        csrs.write(MCOUNTINHIBIT, 1 << 4).unwrap();
         csrs.tick_counters(true, true);
         assert_eq!(csrs.read(MHPMCOUNTER3), Ok(1));
-        assert_eq!(csrs.read(MHPMCOUNTER31), Ok(0));
+        assert_eq!(csrs.read(MHPMCOUNTER4), Ok(0));
     }
 
     #[test]
@@ -1248,7 +1276,7 @@ mod tests {
         csrs.privilege = Privilege::Supervisor;
 
         // Sscounterenw requires scounteren bits for all non-RO-zero counters
-        // (CY/TM/IR + HPM3..HPM31) to be writable; upper 32 bits stay 0.
+        // (CY/TM/IR + HPM3 and HPM4) to be writable; the rest stay 0.
         for bit in 0..64u32 {
             let mask = 1u64 << bit;
             let expected = mask & COUNTEREN_MASK;

@@ -135,8 +135,9 @@ even in Bare mode. Instruction fetches always use the full address.
 
 ## Performance monitoring
 
-All 29 RV64 HPM counters support Sscofpmf. In the low 56 bits of
-`mhpmevent3` through `mhpmevent31`, select `1` for cycles (one per hart
+There are two HPM counters, `hpmcounter3` and `hpmcounter4`, as in the RTL core. The
+others read as zero. Both support Sscofpmf. In the low 56 bits of
+`mhpmevent3` and `mhpmevent4`, select `1` for cycles (one per hart
 step, including stalls and traps) or `2` for retired instructions. Selector
 `0` disables counting. Unsupported selectors read back as `0`.
 
