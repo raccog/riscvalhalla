@@ -1,6 +1,9 @@
 //! Whose turn it is. Programs take turns, but a thread that an interrupt wakes is urgent, and runs
 //! before them until it waits again: a device's buffers are full long before a turn is over. A
 //! device that never stops would then leave nothing to the programs, so there is a limit.
+//!
+//! Each thread has its own rest of a turn, and gets a new one only at the back of the queue. Whoever
+//! serves another does so in that one's turn.
 
 use abi::TIME_HZ;
 
@@ -12,6 +15,34 @@ pub const TURN: usize = TIME_HZ / 100;
 /// 2 ms. The Ethernet's packet memory holds what comes in the pause.
 pub const SHARE: usize = TIME_HZ / 1000;
 pub const PERIOD: usize = 2 * SHARE;
+
+impl<'a> Thread<'a> {
+    /// It works for this caller now, or for whoever that one works for.
+    pub(super) fn serve(&'a self, caller: &'a Thread<'a>) {
+        let whose = caller.turn();
+        let same = core::ptr::eq(whose, caller);
+        let serves = if same {
+            Some((caller, caller.calls.get()))
+        } else {
+            caller.serves.get()
+        };
+        // Without anything left there, it has its own.
+        self.serves.set(serves.filter(|_| whose.left.get() > 0));
+    }
+
+    /// Whose turn it runs in. That one still waits for the answer to the same call, or it is this
+    /// thread itself.
+    pub(super) fn turn(&'a self) -> &'a Thread<'a> {
+        match self.serves.get() {
+            Some((of, call))
+                if of.state.get() == State::AwaitingReply && of.calls.get() == call =>
+            {
+                of
+            }
+            _ => self,
+        }
+    }
+}
 
 impl<'a, H: Hardware> Scheduler<'a, H> {
     /// To be called at each trap, before anything else, with the time.
@@ -25,7 +56,10 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 }
                 self.renew_share();
             }
-            Some(_) => self.left.set(self.left.get().saturating_sub(elapsed)),
+            Some(thread) => {
+                let left = &thread.turn().left;
+                left.set(left.get().saturating_sub(elapsed));
+            }
             None => {}
         }
     }
@@ -56,9 +90,8 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             // It goes on where it was.
             thread.state.set(State::Ready);
             self.ready.push_first(thread);
-            self.interrupted.set(true);
             self.next_turn();
-        } else if others && self.left.get() == 0 {
+        } else if others && thread.turn().left.get() == 0 {
             self.end_turn();
         }
     }
@@ -74,7 +107,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             }
             Some(thread) if !thread.urgent.get() => {
                 let urgent = self.urgent.first.get().map(|_| self.period_end.get());
-                let turn = others.then_some(now + self.left.get());
+                let turn = others.then_some(now + thread.turn().left.get());
                 urgent.into_iter().chain(turn).min().unwrap_or(usize::MAX)
             }
             _ => usize::MAX,
@@ -99,34 +132,37 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             self.switch_to(thread);
         } else if let Some(thread) = self.ready.pop() {
             self.switch_to(thread);
-            // The one that was interrupted is always the first.
-            if !self.interrupted.replace(false) {
-                self.left.set(TURN);
-                self.turns.set(self.turns.get() + 1);
-            }
         }
     }
 
+    /// It goes behind the others, and so gets a new turn if it is not urgent.
     pub(super) fn make_ready(&self, thread: &'a Thread<'a>) {
         thread.state.set(State::Ready);
-        match thread.urgent.get() {
-            true => self.urgent.push(thread),
-            false => self.ready.push(thread),
+        if thread.urgent.get() {
+            self.urgent.push(thread);
+        } else {
+            thread.serves.set(None);
+            thread.left.set(TURN);
+            #[cfg(test)]
+            thread.turns.set(thread.turns.get() + 1);
+            self.ready.push(thread);
         }
+    }
+
+    /// It has its answer, and goes before the others with what it has left of its turn. Otherwise
+    /// it would wait for all of them whenever its driver has more to do.
+    pub(super) fn go_on_with_turn(&self, thread: &'a Thread<'a>) {
+        if thread.turn().left.get() == 0 {
+            return self.make_ready(thread);
+        }
+        thread.state.set(State::Ready);
+        self.ready.push_first(thread);
     }
 
     /// An interrupt has come for this thread, which is not waiting for it.
     pub(super) fn hurry(&self, thread: &'a Thread<'a>) {
         match thread.state.get() {
             State::Ready if !thread.urgent.get() => {
-                if self
-                    .ready
-                    .first
-                    .get()
-                    .is_some_and(|first| core::ptr::eq(first, thread))
-                {
-                    self.interrupted.set(false);
-                }
                 self.ready.remove(thread);
                 thread.urgent.set(true);
                 self.make_ready(thread);

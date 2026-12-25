@@ -1067,8 +1067,14 @@ make viewer-kernel                               # build it and step through it
   with the address space, so mapping needs no memory.
 - `clock.rs` in `capability/` decides who runs. A thread that an interrupt wakes is urgent until it
   waits again, and runs before all others, though all urgent ones together for at most 1 ms in each
-  2 ms while a program is ready. Whoever it interrupts has the rest of the turn afterwards. Timers
-  make nothing urgent, so what a driver answers can still take a turn of 10 ms to get to its client.
+  2 ms while a program is ready. Whoever it interrupts goes on first afterwards. Timers make nothing
+  urgent.
+- Each thread keeps its own rest of a turn, also while it waits for an answer, and gets a new 10 ms
+  only at the back of the queue. A server runs in its caller's turn unless it is urgent. So a client
+  goes on before the others when its driver has answered, however often the device interrupts, and
+  still never has more than a turn. With a program that never waits beside it, printing 1,792 bytes
+  takes 11.8 ms on the simulated board, and 12,288 bytes take 104 ms (2026-12-25). It was 290 ms for
+  the 1,792 when the client went to the back.
 - Of 200 bytes typed at full speed, 143 to 150 came back, whether or not another program is busy
   (simulated board, 2026-12-25). The driver needs some 80 us for each time around, and the UART
   holds what comes in 53 us. `board.py` leaves pauses, so what a person types or pastes is far from
@@ -1093,7 +1099,7 @@ make viewer-kernel                               # build it and step through it
   signals, device pages and input by themselves, and also run on the board:
   `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 2,283 cycles with warm caches (2026-12-25).
+  call takes, there and back: 2,321 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 

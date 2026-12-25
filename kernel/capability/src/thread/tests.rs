@@ -88,6 +88,8 @@ struct Counts {
     /// Turns that an urgent thread interrupted, and times that those had used up their share.
     interrupted: usize,
     limited: usize,
+    /// Times that a caller went on with its turn, before others.
+    went_on: usize,
 }
 
 struct World {
@@ -102,6 +104,16 @@ struct World {
     time: usize,
     /// By how much urgent threads have had more than half of any time in which others were ready.
     excess: usize,
+    /// How much of its turn each thread has had since it was at the back of the queue.
+    used: [usize; THREADS],
+    /// In whose turn each runs, if not in its own, and until the answer to which message.
+    serves: [Option<(usize, usize)>; THREADS],
+    /// Who ran at the last check.
+    ran: Option<usize>,
+    /// The turns that each has got.
+    turns: [usize; THREADS],
+    /// Who was in the queue.
+    line: Vec<usize>,
     threads: Vec<&'static Thread<'static>>,
     endpoints: [&'static Endpoint<'static>; 2],
     waits: [Waits; THREADS],
@@ -149,6 +161,11 @@ impl World {
             timers: [usize::MAX; 2],
             time: 0,
             excess: 0,
+            used: [0; THREADS],
+            serves: [None; THREADS],
+            ran: None,
+            turns: [0; THREADS],
+            line: Vec::new(),
             threads: (0..THREADS).map(new_thread).collect(),
             endpoints: [leak(Endpoint::new()), leak(Endpoint::new())],
             waits: [Waits::No; THREADS],
@@ -296,6 +313,9 @@ impl World {
 
     /// What comes from outside. The kernel looks at that at each trap.
     fn interrupts(&mut self, random: &mut Random, counts: &mut Counts) {
+        // As the kernel does before a program goes on.
+        self.scheduler.schedule();
+        self.check(false, counts);
         self.let_time_pass(random, counts);
         let next = *self.timers.iter().min().unwrap();
         assert_eq!(self.scheduler.next_timer(), next);
@@ -329,7 +349,7 @@ impl World {
         self.scheduler.schedule();
         let runs = self.scheduler.running();
         let is_urgent = |thread: Option<&Thread>| thread.is_some_and(|thread| thread.urgent.get());
-        counts.interrupted += usize::from(self.scheduler.interrupted.get());
+        counts.interrupted += usize::from(is_urgent(runs) && ran.is_some() && !is_urgent(ran));
         counts.limited += usize::from(is_urgent(ran) && runs.is_some() && !is_urgent(runs));
         let nobody_can = |queue: &Queue| queue.first.get().is_none();
         let nobody_can = nobody_can(&self.scheduler.ready) && nobody_can(&self.scheduler.urgent);
@@ -356,6 +376,14 @@ impl World {
             .is_some_and(|thread| thread.urgent.get());
         if !urgent {
             self.excess = self.excess.saturating_sub(elapsed);
+            if let Some(thread) = scheduler.running() {
+                let whose = thread.turn();
+                let serves = self.serves(thread.id).map(|(whose, _)| whose);
+                assert_eq!(whose.id, serves.unwrap_or(thread.id));
+                self.used[whose.id] += elapsed.min(whose.left.get());
+                let others = scheduler.ready.first.get().is_some();
+                assert!(!others || elapsed <= whose.left.get() + LATE);
+            }
         } else if scheduler.ready.first.get().is_some() {
             self.excess += elapsed;
             // Twice what they have more than half, as they can have the end of one period and the
@@ -369,6 +397,57 @@ impl World {
             self.excess = 0;
         }
         scheduler.clock(self.time);
+    }
+
+    fn serves(&self, id: usize) -> Option<(usize, usize)> {
+        self.serves[id].filter(|&(whose, call)| {
+            matches!(self.waits[whose], Waits::ForAnswer { message, .. } if message == call)
+        })
+    }
+
+    /// Nobody gets more than a turn between two times at the back of the queue, and all that wait
+    /// there keep their order.
+    fn check_turns(&mut self, counts: &mut Counts) {
+        let line: Vec<usize> = self.scheduler.ready.iter().map(|of| of.id).collect();
+        let old = std::mem::replace(&mut self.line, line.clone());
+        let is_old = |id: &usize| old.contains(id);
+        let stay: Vec<usize> = line.iter().copied().filter(is_old).collect();
+        let stayed: Vec<usize> = old.iter().copied().filter(|id| line.contains(id)).collect();
+        assert_eq!(stay, stayed);
+        let turns: Vec<usize> = self.threads.iter().map(|of| of.turns.get()).collect();
+        for (place, &id) in line.iter().enumerate() {
+            let is_new_turn = turns[id] != self.turns[id];
+            if is_old(&id) {
+                assert!(!is_new_turn);
+            } else if is_new_turn {
+                assert!(!line[place..].iter().any(is_old), "it goes to the back");
+            } else {
+                assert!(!line[..place].iter().any(is_old), "it goes on");
+                let has_time = self.threads[id].turn().left.get() > 0;
+                assert!(has_time || self.ran == Some(id), "it goes to the back");
+                counts.went_on += usize::from(!stay.is_empty());
+            }
+        }
+        for (id, turns) in turns.into_iter().enumerate() {
+            if std::mem::replace(&mut self.turns[id], turns) != turns {
+                self.used[id] = 0;
+                self.serves[id] = None;
+            }
+        }
+        self.ran = self.scheduler.running().map(|thread| thread.id);
+        if let Some(thread) = self.scheduler.running()
+            && let Some(place) = old.iter().position(|&id| id == thread.id)
+            && !thread.urgent.get()
+        {
+            assert!(
+                !old[..place].iter().any(|id| line.contains(id)),
+                "out of turn"
+            );
+        }
+        for thread in &self.threads {
+            let (left, used) = (thread.left.get(), self.used[thread.id]);
+            assert!(left + used <= TURN, "{left} after {used}");
+        }
     }
 
     /// The thread has just been given these signals of the notification that is bound to it.
@@ -414,9 +493,12 @@ impl World {
                 });
                 let caller = caller.expect("the message is nobody's");
                 assert_eq!(caller.state.get(), State::AwaitingReply);
-                let Waits::ForAnswer { label, .. } = self.waits[caller.id] else {
+                let Waits::ForAnswer { label, message } = self.waits[caller.id] else {
                     unreachable!()
                 };
+                let whose = self.serves(caller.id).unwrap_or((caller.id, message));
+                let has_time = self.threads[whose.0].left.get() > 0;
+                self.serves[id] = has_time.then_some(whose);
                 assert_eq!(thread.context.registers[LABEL].get(), label);
                 assert!(thread.table.slots().any(|slot| matches!(
                     slot.get().map(|capability| capability.object),
@@ -441,8 +523,7 @@ impl World {
     }
 
     fn check(&mut self, took_away: bool, counts: &mut Counts) {
-        let ready = self.scheduler.ready.first.get();
-        assert!(!self.scheduler.interrupted.get() || ready.is_some());
+        self.check_turns(counts);
         let mut places = [0; THREADS];
         let mut put = |thread: &Thread, state| {
             assert_eq!(thread.state.get(), state);
@@ -566,6 +647,7 @@ fn loses_no_thread_and_no_message() {
         released,
         interrupted,
         limited,
+        went_on,
     } = counts;
     for count in [
         answered,
@@ -580,6 +662,7 @@ fn loses_no_thread_and_no_message() {
         released,
         interrupted,
         limited,
+        went_on,
     ] {
         assert!(count > 100, "{counts:?}");
     }
@@ -590,27 +673,31 @@ fn loses_no_thread_and_no_message() {
 fn shares_a_turn() {
     let world = World::new();
     let scheduler = world.scheduler;
-    let running = || scheduler.running().unwrap().id;
+    let state = || {
+        let left = scheduler.deadline() - scheduler.time.get();
+        (scheduler.running().unwrap().id, left)
+    };
     let [server, client] = [0, 1].map(|id| {
         let slot = world.threads[id].table.slot(1).unwrap();
         (slot, world.threads[id])
     });
     let reply = server.1.table.slot(9).unwrap();
     let endpoint = world.endpoints[0];
-    assert_eq!((running(), scheduler.turns()), (0, 1));
+    assert_eq!(state(), (0, TURN));
     scheduler.receive(server.0, endpoint, reply).unwrap();
-    assert_eq!((running(), scheduler.turns()), (1, 2));
-    for _ in 0..3 {
+    assert_eq!(state(), (1, TURN));
+    for i in 1..4 {
         scheduler.call(client.0, endpoint, 10);
-        assert_eq!((running(), scheduler.turns()), (0, 2));
+        scheduler.clock(i * 100);
+        assert_eq!(state(), (0, TURN - i * 100));
         scheduler.reply_and_receive(reply, client.1, server.0, endpoint);
-        assert_eq!((running(), scheduler.turns()), (1, 2));
+        assert_eq!(state(), (1, TURN - i * 100));
     }
     scheduler.end_turn();
-    assert_eq!((running(), scheduler.turns()), (2, 3));
+    assert_eq!(state(), (2, TURN));
     scheduler.end_turn();
     scheduler.end_turn();
-    assert_eq!((running(), scheduler.turns()), (1, 5));
+    assert_eq!(state(), (1, TURN));
     assert_eq!(scheduler.start(world.threads[3]), Err(Error::BadArgument));
 }
 
@@ -673,8 +760,8 @@ fn interrupts_a_turn() {
     assert_eq!((running(), left()), (2, TURN));
 }
 
-/// The caller that an urgent driver answers gets a turn of its own, and not that of whoever was
-/// interrupted.
+/// The caller that an urgent driver answers goes on with its own turn, and not in that of whoever
+/// was interrupted.
 #[test]
 fn answers_while_urgent() {
     let world = World::new();
@@ -699,8 +786,12 @@ fn answers_while_urgent() {
     scheduler.schedule();
     assert_eq!(running(), 0);
     scheduler.reply_and_receive(slot(0, 9), world.threads[1], slot(0, 1), endpoint);
-    assert_eq!(running(), 2);
-    assert_eq!(scheduler.deadline(), TURN);
+    // It has used nothing yet.
+    assert_eq!((running(), scheduler.deadline()), (1, TURN / 4 + TURN));
+    scheduler.clock(scheduler.deadline());
+    scheduler.schedule();
+    let left = scheduler.deadline() - scheduler.time.get();
+    assert_eq!((running(), left), (2, TURN - TURN / 4));
 }
 
 /// While no program is ready, an urgent thread uses up nothing.
@@ -734,4 +825,84 @@ fn has_no_limit_when_alone() {
     assert_eq!(scheduler.running().unwrap().id, 0);
     // The period's end, as the share is still whole.
     assert_eq!(scheduler.deadline(), PERIOD);
+}
+
+/// A client whose driver is interrupted has the rest of its turn, and never more, however often it
+/// calls, and also if the driver has used up its share when it does.
+#[test]
+fn leaves_the_turn_to_the_client() {
+    for used_up in [false, true] {
+        let world = World::new();
+        let scheduler = world.scheduler;
+        let running = || scheduler.running().unwrap().id;
+        let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+        let endpoint = world.endpoints[0];
+        let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
+        let notification = world.notifications[0];
+        scheduler.bind_thread(slots[1], notification).unwrap();
+        scheduler
+            .bind_irq(world.irqs[0], notification, 1, slots)
+            .unwrap();
+        let pass = |time: usize| {
+            scheduler.clock(scheduler.time.get() + time);
+            scheduler.schedule();
+        };
+        let (by, reply) = (slot(0, 1), slot(0, 9));
+        scheduler.receive(by, endpoint, reply).unwrap();
+        // The others are to run in turn, but for the time that urgent threads take.
+        let mut had = [0; THREADS];
+        while had[1] < TURN {
+            assert_eq!(running(), 1);
+            pass(TURN / 100);
+            had[1] += TURN / 100;
+            if had[1] == TURN {
+                break;
+            }
+            if used_up {
+                scheduler.interrupt(0);
+                scheduler.schedule();
+                while running() == 0 {
+                    pass(SHARE / 4);
+                }
+                // The driver waits for the next period, and so does the client for it.
+                scheduler.call(slot(1, 1), endpoint, 10);
+                while running() != 0 {
+                    let time = scheduler.deadline() - scheduler.time.get();
+                    had[running()] += time;
+                    pass(time);
+                }
+                scheduler.receive(by, endpoint, reply).unwrap();
+            } else {
+                scheduler.call(slot(1, 1), endpoint, 10);
+                scheduler.interrupt(0);
+            }
+            assert_eq!(running(), 0);
+            pass(SHARE / 100);
+            scheduler.reply_and_receive(reply, world.threads[1], by, endpoint);
+            if running() == 0 {
+                scheduler.receive(by, endpoint, reply).unwrap();
+            }
+        }
+        // The next is whoever has waited, and it has a whole turn less what it has had.
+        assert_eq!(running(), 2);
+        assert_eq!(had[1], TURN);
+    }
+}
+
+/// Or any program could get ahead of others.
+#[test]
+fn is_not_urgent_for_a_timer() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let notification = world.notifications[0];
+    let slot = world.threads[0].table.slot(NOTIFICATIONS).unwrap();
+    scheduler.bind_thread(slot, notification).unwrap();
+    scheduler.set_timer(notification, SHARE);
+    scheduler.clock(SHARE);
+    scheduler.expire(SHARE);
+    scheduler.schedule();
+    assert_eq!(scheduler.running().unwrap().id, 0);
+    scheduler.clock(TURN);
+    scheduler.schedule();
+    assert_eq!(scheduler.running().unwrap().id, 1);
 }
