@@ -13,14 +13,13 @@ pub mod thread;
 use core::cell::Cell;
 
 use abi::{Error, kind};
+use thread::signal::{Irq, Notification};
 use thread::{Endpoint, Thread};
 
 /// What a capability names.
 #[derive(Clone, Copy)]
 pub enum Object<'a> {
     CapTable(&'a Table<'a>),
-    /// The serial line, which the kernel drives.
-    Console,
     Thread(&'a Thread<'a>),
     /// By what the kernel switches to it with.
     AddressSpace(usize),
@@ -28,17 +27,70 @@ pub enum Object<'a> {
     Endpoint(&'a Endpoint<'a>, usize),
     /// The answer that this thread waits for. There is never a second one for the same.
     Reply(&'a Thread<'a>),
+    Frame(Frame),
+    Notification(&'a Notification<'a>),
+    Irq(&'a Irq<'a>),
+}
+
+/// Pages of a device, and where this capability has them mapped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frame {
+    /// The physical address, and in its low bits how many pages. A slot has no room for more.
+    pages: usize,
+    /// What the kernel switches to the address space with, or 0 if it is not mapped.
+    space: usize,
+    address: usize,
+}
+
+impl Frame {
+    const PAGE: usize = 4096;
+
+    pub const fn new(physical: usize, pages: usize) -> Self {
+        assert!(physical.is_multiple_of(Self::PAGE) && pages >= 1 && pages <= 16);
+        Self {
+            pages: physical | pages,
+            space: 0,
+            address: 0,
+        }
+    }
+
+    pub fn physical(&self) -> usize {
+        self.pages & !(Self::PAGE - 1)
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages % Self::PAGE
+    }
+
+    /// The address space and the address there.
+    pub fn mapped(&self) -> Option<(usize, usize)> {
+        (self.space != 0).then_some((self.space, self.address))
+    }
+
+    pub fn mapped_at(self, space: usize, address: usize) -> Self {
+        Self {
+            space,
+            address,
+            ..self
+        }
+    }
+
+    pub fn unmapped(self) -> Self {
+        self.mapped_at(0, 0)
+    }
 }
 
 impl Object<'_> {
     pub fn kind(&self) -> usize {
         match self {
             Object::CapTable(_) => kind::CAP_TABLE,
-            Object::Console => kind::CONSOLE,
             Object::Thread(_) => kind::THREAD,
             Object::AddressSpace(_) => kind::ADDRESS_SPACE,
             Object::Endpoint(..) => kind::ENDPOINT,
             Object::Reply(_) => kind::REPLY,
+            Object::Frame(_) => kind::FRAME,
+            Object::Notification(_) => kind::NOTIFICATION,
+            Object::Irq(_) => kind::IRQ,
         }
     }
 }
@@ -95,6 +147,14 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
+    /// Notes where a frame is mapped now.
+    pub fn set_frame(&self, frame: Frame) {
+        if let Some(mut capability) = self.get() {
+            capability.object = Object::Frame(frame);
+            self.capability.set(Some(capability));
+        }
+    }
+
     pub fn expect_empty(&self) -> Result<(), Error> {
         match self.get() {
             None => Ok(()),
@@ -130,6 +190,9 @@ impl<'a> Slot<'a> {
 
     fn derive(&'a self, to: &'a Self, mut capability: Capability<'a>, rights: u8) {
         capability.rights &= rights;
+        if let Object::Frame(frame) = capability.object {
+            capability.object = Object::Frame(frame.unmapped());
+        }
         to.capability.set(Some(capability));
         to.depth.set(self.depth.get() + 1);
         to.link(Some(self), self.next.get());

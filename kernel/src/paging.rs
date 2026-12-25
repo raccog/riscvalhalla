@@ -4,6 +4,9 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use abi::{DEVICES, Error};
+use capability::Frame;
+
 use crate::csr;
 use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, physical, pointer};
 
@@ -75,7 +78,10 @@ impl AddressSpace {
                 (*pointer::<Table>(root))[entry] = (*kernel)[entry];
             }
         }
-        Self { root, number }
+        let mut space = Self { root, number };
+        // So that to map a device needs no memory.
+        space.table_for(DEVICES.start, 0);
+        space
     }
 
     pub fn map_user_page(&mut self, address: usize, page: usize, permissions: Permissions) {
@@ -92,11 +98,21 @@ impl AddressSpace {
             (address | page).is_multiple_of(size(level)),
             "{address:#x} is within a page"
         );
+        let entry = entry(self.table_for(address, level), address, level);
+        // SAFETY: `entry` is in a table that only this has, as the kernel's tables are complete
+        // before another address space has them.
+        unsafe {
+            assert!(*entry == 0, "{address:#x} is mapped already");
+            *entry = page >> 12 << 10 | permissions.0;
+        }
+    }
+
+    /// The table of this level that has the entry for the address. Makes it if there is none.
+    fn table_for(&mut self, address: usize, level: usize) -> usize {
         let mut table = self.root;
         for level in (level + 1..=2).rev() {
             let entry = entry(table, address, level);
-            // SAFETY: `entry` is in a table that only this has, as the kernel's tables are
-            // complete before another address space has them.
+            // SAFETY: as in `map`.
             table = unsafe {
                 if *entry == 0 {
                     *entry = allocate() >> 12 << 10 | VALID;
@@ -108,12 +124,7 @@ impl AddressSpace {
                 *entry >> 10 << 12
             };
         }
-        let entry = entry(table, address, level);
-        // SAFETY: as above.
-        unsafe {
-            assert!(*entry == 0, "{address:#x} is mapped already");
-            *entry = page >> 12 << 10 | permissions.0;
-        }
+        table
     }
 
     /// What `switch` takes for it.
@@ -127,6 +138,65 @@ impl AddressSpace {
 pub fn switch(satp: usize) {
     // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
     unsafe { csr::write!("satp", satp) };
+}
+
+/// The entries for a frame at this address in the address space that has this `satp`.
+fn device_entries(satp: usize, address: usize, pages: usize) -> impl Iterator<Item = *mut usize> {
+    let root = satp << 20 >> 8;
+    let table = (1..=2).rev().fold(root, |table, level| {
+        // SAFETY: `AddressSpace::new` has made the tables for all addresses in `DEVICES`.
+        unsafe { *entry(table, address, level) >> 10 << 12 }
+    });
+    (0..pages).map(move |page| entry(table, address + page * PAGE, 0))
+}
+
+/// Maps the frame at this address, and returns it as it then is.
+pub fn map_device(satp: usize, address: usize, frame: Frame, write: bool) -> Result<Frame, Error> {
+    let size = frame.pages() * PAGE;
+    if !address.is_multiple_of(PAGE) || address < DEVICES.start || address > DEVICES.end - size {
+        return Err(Error::BadArgument);
+    }
+    let entries = || device_entries(satp, address, frame.pages());
+    // SAFETY: only core 0 changes the tables of programs, here and in `unmap_device`.
+    unsafe {
+        if frame.mapped().is_some() || entries().any(|entry| *entry != 0) {
+            return Err(Error::SlotInUse);
+        }
+        let permissions = match write {
+            true => Permissions::USER_DATA,
+            false => Permissions::USER_CONSTANTS,
+        };
+        for (i, entry) in entries().enumerate() {
+            *entry = (frame.physical() + i * PAGE) >> 12 << 10 | permissions.0;
+        }
+    }
+    let mapped = frame.mapped_at(satp, address);
+    forget(mapped);
+    Ok(mapped)
+}
+
+/// Does nothing for a frame that is not mapped.
+pub fn unmap_device(frame: Frame) {
+    let Some((satp, address)) = frame.mapped() else {
+        return;
+    };
+    // SAFETY: as in `map_device`, which has made these entries.
+    unsafe { device_entries(satp, address, frame.pages()).for_each(|entry| *entry = 0) };
+    forget(frame);
+}
+
+/// Has the TLBs forget what they know of the frame's addresses. Other cores run no programs.
+fn forget(frame: Frame) {
+    let Some((satp, address)) = frame.mapped() else {
+        return;
+    };
+    let number = satp >> 44 & 0xffff;
+    for page in 0..frame.pages() {
+        // SAFETY: they look it up again.
+        unsafe {
+            core::arch::asm!("sfence.vma {}, {}", in(reg) address + page * PAGE, in(reg) number)
+        };
+    }
 }
 
 /// The entry for an address in a table of this level.

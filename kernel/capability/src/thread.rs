@@ -1,14 +1,17 @@
 //! Threads, whose turn it is, and the messages between them.
 //!
 //! A thread is always in one place: it runs, is in the ready queue, is in one of the queues of an
-//! endpoint, or is named by the one capability to answer it. A message goes straight from the
+//! endpoint, is named by the one capability to answer it, or waits for signals. A message goes straight from the
 //! registers of one thread to those of another once both are there, so there are no buffers.
+
+pub mod signal;
 
 use core::cell::Cell;
 
 use abi::{Error, right};
 
-use crate::{Capability, Object, Slot, Table};
+use crate::{Capability, Frame, Object, Slot, Table};
+use signal::{Irq, Notification};
 
 /// The number of a0. a1 to a5 have the message, and a6 the label.
 const A0: usize = 10;
@@ -38,6 +41,8 @@ enum State {
     /// In the queue of receivers of an endpoint.
     Receiving,
     AwaitingReply,
+    /// For signals of the notification that is bound to it.
+    Waiting,
     Ended,
 }
 
@@ -57,6 +62,8 @@ pub struct Thread<'a> {
     through: Cell<Option<&'a Slot<'a>>>,
     /// While it receives, the slot for the capability to answer.
     reply: Cell<Option<&'a Slot<'a>>>,
+    /// Whose signals it gets.
+    notification: Cell<Option<&'a Notification<'a>>>,
 }
 
 impl<'a> Thread<'a> {
@@ -71,15 +78,19 @@ impl<'a> Thread<'a> {
             next: Cell::new(None),
             through: Cell::new(None),
             reply: Cell::new(None),
+            notification: Cell::new(None),
         }
     }
 
     /// Writes what its system call returns.
     pub fn set_result(&self, result: Result<usize, Error>) {
-        let (status, result) = match result {
-            Ok(result) => (0, result),
-            Err(error) => (error as usize, 0),
-        };
+        match result {
+            Ok(result) => self.set_status(0, result),
+            Err(error) => self.set_status(error as usize, 0),
+        }
+    }
+
+    fn set_status(&self, status: usize, result: usize) {
         self.context.registers[A0].set(status);
         self.context.registers[A0 + 1].set(result);
     }
@@ -162,25 +173,42 @@ impl Default for Endpoint<'_> {
     }
 }
 
+/// What the hardware has to do with capabilities.
+pub trait Hardware {
+    /// Of a frame that is mapped.
+    fn unmap(&self, frame: Frame);
+    /// Lets this source interrupt.
+    fn enable(&self, source: usize);
+    /// Does nothing for a source that is not enabled.
+    fn complete(&self, source: usize);
+    fn disable(&self, source: usize);
+}
+
 /// Which thread runs, and which could. What waits is made to go on here too, so all changes to
-/// slots that may hold an endpoint or an answer go through this.
-pub struct Scheduler<'a> {
+/// slots go through this.
+pub struct Scheduler<'a, H> {
     ready: Queue<'a>,
     running: Cell<Option<&'a Thread<'a>>>,
     turns: Cell<usize>,
+    /// All that there are.
+    notifications: Cell<Option<&'a Notification<'a>>>,
+    irqs: Cell<Option<&'a Irq<'a>>>,
+    hardware: H,
 }
 
-impl<'a> Scheduler<'a> {
-    pub const fn new() -> Self {
+impl<'a, H: Hardware> Scheduler<'a, H> {
+    pub const fn new(hardware: H) -> Self {
         Self {
             ready: Queue::new(),
             running: Cell::new(None),
             turns: Cell::new(0),
+            notifications: Cell::new(None),
+            irqs: Cell::new(None),
+            hardware,
         }
     }
 
-    /// The thread to run. If there is none, there never will be: all wait for one another, or
-    /// have ended.
+    /// The thread to run. If there is none, `schedule` may find one after an interrupt.
     pub fn running(&self) -> Option<&'a Thread<'a>> {
         self.running.get()
     }
@@ -194,15 +222,20 @@ impl<'a> Scheduler<'a> {
         self.ready.first.get().is_some()
     }
 
-    /// Of a thread that has never run. It is to be the first there is, or another one runs.
+    /// Has the next thread run if none does.
+    pub fn schedule(&self) {
+        if self.running().is_none() {
+            self.next_turn();
+        }
+    }
+
+    /// Of a thread that has never run.
     pub fn start(&self, thread: &'a Thread<'a>) -> Result<(), Error> {
         if thread.state.get() != State::Stopped {
             return Err(Error::BadArgument);
         }
         self.make_ready(thread);
-        if self.running().is_none() {
-            self.next_turn();
-        }
+        self.schedule();
         Ok(())
     }
 
@@ -218,6 +251,7 @@ impl<'a> Scheduler<'a> {
     pub fn exit(&self) {
         let Some(thread) = self.running() else { return };
         thread.state.set(State::Ended);
+        self.unbind_thread();
         for slot in thread.table.slots() {
             if let Some(Capability {
                 object: Object::Reply(_),
@@ -253,7 +287,8 @@ impl<'a> Scheduler<'a> {
     }
 
     /// The running thread takes a message through the slot, which has this endpoint, or waits for
-    /// one. The capability to answer goes into the slot `reply`.
+    /// one. The capability to answer goes into the slot `reply`. Signals come first, so that
+    /// messages cannot keep a driver from its device.
     pub fn receive(
         &self,
         through: &'a Slot<'a>,
@@ -307,10 +342,10 @@ impl<'a> Scheduler<'a> {
         let capability = from.get();
         from.move_to(to)?;
         match capability {
-            // Whoever waits for the answer still can get it.
+            // Whoever waits for the answer still can get it, and a frame stays mapped.
             None
             | Some(Capability {
-                object: Object::Reply(_),
+                object: Object::Reply(_) | Object::Frame(_),
                 ..
             }) => {}
             Some(capability) => self.emptied(from, capability),
@@ -339,11 +374,14 @@ impl<'a> Scheduler<'a> {
                 }
             }
             Object::Reply(caller) => self.wake(caller, Err(Error::Gone)),
+            Object::Frame(frame) if frame.mapped().is_some() => self.hardware.unmap(frame),
+            Object::Notification(notification) => self.notification_emptied(slot, notification),
+            Object::Irq(irq) => self.irq_emptied(slot, irq),
             _ => {}
         }
     }
 
-    /// Returns whether there was a message.
+    /// Returns whether there was a message or a signal.
     fn take_or_wait(
         &self,
         through: &'a Slot<'a>,
@@ -353,6 +391,10 @@ impl<'a> Scheduler<'a> {
         let Some(receiver) = self.running() else {
             return false;
         };
+        if let Some(signals) = receiver.notification.get().and_then(Notification::take) {
+            receiver.set_status(Error::Signalled as usize, signals);
+            return true;
+        }
         let Some(caller) = endpoint.callers.pop() else {
             receiver.reply.set(Some(reply));
             self.wait(receiver, State::Receiving, through, &endpoint.receivers);
@@ -397,9 +439,13 @@ impl<'a> Scheduler<'a> {
 
     /// Of one that waited, and is in no queue any more.
     fn wake(&self, thread: &'a Thread<'a>, result: Result<usize, Error>) {
+        thread.set_result(result);
+        self.end_wait(thread);
+    }
+
+    fn end_wait(&self, thread: &'a Thread<'a>) {
         thread.through.set(None);
         thread.reply.set(None);
-        thread.set_result(result);
         self.make_ready(thread);
     }
 
@@ -419,12 +465,6 @@ impl<'a> Scheduler<'a> {
             self.switch_to(thread);
             self.turns.set(self.turns.get() + 1);
         }
-    }
-}
-
-impl Default for Scheduler<'_> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

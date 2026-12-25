@@ -215,17 +215,20 @@ kernel:
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
 
-# The same kernel with other programs, kernel/tester, which check messages. It is in three files,
-# target/kernel-exit.elf and so on, as a program can end in only one way.
-KERNEL_SCENARIOS := exit fault loop
+# The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
+# on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
+# sake.
+KERNEL_SCENARIOS := exit fault loop signals read
+KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
 .PHONY: $(KERNEL_TESTERS)
 $(KERNEL_TESTERS): target/kernel-%.elf:
-	cd kernel && SCENARIO=$* cargo build --release --target-dir target/$* -p tester
-	cd kernel && FIRST_ELF=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release/tester \
-		SECOND_ELF=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release/tester \
-		cargo build --release --target-dir target/$*
+	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
+		cargo build --release --target-dir target/$* -p tester -p console
+	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
+		KERNEL_PROGRAMS=$$programs/tester:$$programs/console:$$programs/tester \
+		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 

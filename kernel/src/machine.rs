@@ -47,8 +47,8 @@ extern "C" fn machine_setup() {
         csr::write!("menvcfg", 1usize << 63);
         // The kernel may read cycle, time and instret.
         csr::write!("mcounteren", 0b111);
-        // Programs cannot.
-        csr::write!("scounteren", 0);
+        // Programs can read only `time`.
+        csr::write!("scounteren", 1 << 1);
         csr::write!("sie", 0);
         csr::write!("stvec", supervisor_vector as *const () as usize);
         // Which says that the kernel runs, not a program.

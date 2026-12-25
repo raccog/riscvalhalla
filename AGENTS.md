@@ -993,7 +993,8 @@ How the core does the small extensions:
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs two programs in user mode, of which one prints by sending messages to the other. The design,
+runs two programs in user mode, of which one drives the UART, and prints and reads for the other.
+Once it has started, the first program sends back what is typed. The design,
 with the steps still to come, is in a document of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
@@ -1013,35 +1014,54 @@ make viewer-kernel                               # build it and step through it
 - `trap.S` and `trap.rs` have the handlers of both modes. What they do not expect they report,
   with the registers, and stop that core. In the viewer, "Run to trap" gets there too.
 - The kernel runs with interrupts off. `wait` looks for them itself, and only a program is
-  interrupted, so any trap from the kernel is a mistake. `sscratch` is 0 while it runs.
-- `println!` has no lock, so only core 0 may use it.
+  interrupted, so any trap from the kernel is a mistake. `sscratch` is 0 while it runs. When no
+  program can run, core 0 waits for the next interrupt in `next` of `user.rs`. "no program can go
+  on" comes only if no interrupt is bound and no timer is set, so not while there is a driver.
+- `println!` is for what the kernel itself reports, and writes to the UART behind the back of its
+  driver, `console/`. So that can come in the middle of a program's line. It has no lock, so only
+  core 0 may use it.
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
-- `init/` is the first program, and `console/` the second, which prints what others send it. They
+- `init/` is the first program, and `console/` the second, which is the UART's driver. They
   are crates of their own, with `program/` for what they share, and the kernel's image has their
   ELF files. `user.rs` loads both and starts the first, which decides what the second may do. The
   viewer does not know the names of their functions.
-- Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms, and the
-  timer is on only while another thread is ready.
+- Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
+  is for the end of a turn, if another thread is ready, and for the timers of notifications.
+- A driver is a program with a `Frame`, the pages of a device, an `Irq`, a source of the PLIC, and a
+  `Notification`, which gets signals from the interrupt and its own timer. `plic.rs` completes a
+  source before it disables it: the PLIC ignores what completes a source that is not enabled, and
+  that would then never interrupt again.
+- Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
+  with the address space, so mapping needs no memory.
+- A thread that an interrupt wakes waits for its turn like any other. While another program never
+  waits, the driver runs once each 10 ms: it then sends 16 bytes a turn, and of what is typed at
+  full speed all but the 16 bytes of the UART's FIFO are lost. With nothing else to do it sent
+  146 kB/s of the line's 300, and 167 of 200 bytes typed at full speed came back (simulated board,
+  2026-12-25). `board.py` leaves pauses, so what a person types or pastes is far from that.
 - `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
   rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
   calls. Each names a capability, and is checked in the order that the design says.
 - `capability/` has the tables, the list by which a capability's copies are revoked, and in
-  `thread.rs` the threads, their queues and the messages between them. It has nothing of the
-  hardware, so its tests run on the host, with random operations. A slot that may have an endpoint
-  or an answer is only to be emptied by `Scheduler`, which wakes who waits by it.
+  `thread.rs` the threads, their queues, the messages between them, and in `thread/signal.rs` the
+  signals. It has nothing of the hardware but the trait `Hardware`, so its tests run on the host,
+  with random operations and a PLIC of their own. Slots are only to be emptied by `Scheduler`,
+  which wakes who waits by them, and takes back pages and interrupts.
 - Nothing tells the kernel how fast `time` runs. It is built for the board's 12 MHz, or for
   what `KERNEL_TIME_HZ` says.
 - The UART's speed is what the boot ROM made it.
 - `tests/kernel.rs` boots it with junk in RAM. It expects the exact output and traps, so change
   it when they change. It also puts instructions that trap in place of the kernel's and the
   program's, checks what is said of them, and goes through the page tables.
-- `make kernel-tests` also builds kernels that have `tester/` as both programs. It checks messages
-  by itself. `counts_the_cycles_of_a_call` says how long one takes, there and back: 1,728 cycles
-  with warm caches (2026-12-25).
+- `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
+  with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
+  signals, device pages and input by themselves, and also run on the board:
+  `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
+  `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
+  call takes, there and back: 1,941 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
-  Over the serial line it takes minutes to load.
+  Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 
 ## Keeping the arch-test config in step
 

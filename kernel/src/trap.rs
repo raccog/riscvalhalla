@@ -2,30 +2,40 @@
 
 use core::arch::global_asm;
 
-use crate::{csr, park, println, this_core, timer};
+use crate::{csr, park, println, this_core};
 
 global_asm!(include_str!("trap.S"), include_str!("entry.S"));
 
 /// In `mcause` and `scause`: an interrupt, not an exception.
 pub const INTERRUPT: usize = 1 << 63;
 
-/// Supervisor software and timer interrupts, in `scause`, and as bits in `sie` and `sip`.
+/// Supervisor interrupts, in `scause`, and as bits in `sie` and `sip`.
 const SOFTWARE: usize = 1;
 const TIMER: usize = 5;
+const EXTERNAL: usize = 9;
 
 /// x0 to x31 as a trap found them, where trap.S has saved them.
 #[repr(C)]
 pub struct Registers([usize; 32]);
 
-/// Chooses the interrupts that end a `wait` or a program's turn. The kernel itself always runs
+/// Chooses the interrupts that end a `wait` or interrupt a program. The kernel itself always runs
 /// with them off.
 pub fn enable_interrupts() {
+    // Those of devices all go to core 0.
+    let external = usize::from(this_core().id == 0) << EXTERNAL;
     // SAFETY: that is so, and `user_trap` takes them.
-    unsafe { csr::write!("sie", 1 << SOFTWARE | 1 << TIMER) };
+    unsafe { csr::write!("sie", 1 << SOFTWARE | 1 << TIMER | external) };
+}
+
+/// The interrupts that the caller of `take_interrupts` is to do something about. Both stay until
+/// that is done.
+pub struct Pending {
+    pub timer: bool,
+    pub external: bool,
 }
 
 /// Waits for an interrupt, and does as `take_interrupts`.
-pub fn wait() -> bool {
+pub fn wait() -> Pending {
     // SAFETY: it only waits. WFI also ends for an interrupt that could not be taken now.
     unsafe { core::arch::asm!("wfi") };
     take_interrupts()
@@ -43,20 +53,18 @@ pub fn interrupt_is_pending() -> bool {
     csr::read!("sip") & csr::read!("sie") != 0
 }
 
-/// Does what the pending interrupts ask for, if there are any. Returns whether the timer's was
-/// one of them, and stops it.
-pub fn take_interrupts() -> bool {
-    let pending = csr::read!("sip");
+/// Does what an interrupt from another core asks for, if there is one. Returns the others.
+pub fn take_interrupts() -> Pending {
+    let pending = csr::read!("sip") & csr::read!("sie");
     if pending & 1 << SOFTWARE != 0 {
         // SAFETY: before anything is done about it, so that no second one is lost.
         unsafe { csr::clear!("sip", 1 << SOFTWARE) };
         crate::interrupted();
     }
-    let timer = pending & 1 << TIMER != 0;
-    if timer {
-        timer::stop();
+    Pending {
+        timer: pending & 1 << TIMER != 0,
+        external: pending & 1 << EXTERNAL != 0,
     }
-    timer
 }
 
 /// Called by trap.S when the kernel itself has trapped.

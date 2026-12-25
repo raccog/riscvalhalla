@@ -15,15 +15,15 @@ use riscvalhalla::{Access, Bus, Elf, Hart};
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
 const PROGRAM: &str = "\
-hello from user mode
-a copy was revoked
-the console server prints this, and more than 32 bytes
-program 1 exited with 0
+hello from user mode, by way of the console server
+type, and it comes back
 ";
+/// Only if nothing can interrupt any more either.
 const AFTER: &str = "no program can go on\n";
+/// Where programs can have device pages.
+const DEVICES: u64 = 0x1_8000_0000;
 const MAX_STEPS: u64 = 10_000_000;
-/// Three turns of 240,000 cycles are the longest that a program waits, and there is to be nothing
-/// for long after it.
+/// Whatever is to come has come long before.
 const MAX_CYCLES: u64 = 1_500_000;
 
 fn load(name: &str) -> Elf {
@@ -74,6 +74,11 @@ fn address(elf: &Elf, symbol: &str) -> u64 {
 
 fn output(bus: &Bus) -> String {
     bus.uart().unwrap().tx_string().replace("\r\n", "\n")
+}
+
+fn type_in(bus: &mut Bus, text: &str) {
+    let uart = bus.uart_mut().unwrap();
+    text.bytes().for_each(|byte| uart.push_rx(byte));
 }
 
 /// Puts another instruction where a symbol is.
@@ -145,8 +150,9 @@ fn clears_bss() {
 fn boots_in_the_simulator() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "done", has_said(AFTER));
-    assert_eq!(run_on(&mut harts), format!("{BEFORE}{PROGRAM}{AFTER}"));
+    run_until(&mut harts, "done", has_said(PROGRAM));
+    type_in(&mut harts.current().bus, "abc\r");
+    assert_eq!(run_on(&mut harts), format!("{BEFORE}{PROGRAM}abc\n"));
     // The harts must not share a stack. Hart 1 has hardly used its own.
     for id in 0..2 {
         let hart = harts.hart(id);
@@ -216,6 +222,26 @@ fn maps_no_more_than_it_should() {
     for (number, program) in [(1, "init.elf"), (2, "console.elf")] {
         check_pages(number, &load(program));
     }
+
+    // Once it runs, the console server has the UART, and nothing else more.
+    let elf = kernel();
+    let mut harts = Harts::new(system(&elf), 2);
+    run_until(&mut harts, "done", has_said(PROGRAM));
+    run_until(&mut harts, "in the server", |hart| {
+        type_in(&mut hart.bus, "a");
+        in_program(hart, 2)
+    });
+    let hart = harts.current();
+    let mut all = Vec::new();
+    let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
+    leaves(&mut hart.bus, root, 0, 2, &mut all);
+    all.retain(|&(at, _, _, _)| at >= 0x1_4000_0000);
+    assert_eq!(all, [(DEVICES, 4096, 0x1000_0000, 0xd7)]);
+}
+
+fn in_program(hart: &Hart, number: u64) -> bool {
+    let asid = hart.csrs.regs[SATP as usize] >> 44 & 0xffff;
+    hart.csrs.privilege == Privilege::User && asid == number
 }
 
 /// As the program with this number starts.
@@ -225,10 +251,7 @@ fn check_pages(number: u64, program: &Elf) {
     const DATA: u64 = 0xe7;
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "in user mode", |hart| {
-        let asid = hart.csrs.regs[SATP as usize] >> 44 & 0xffff;
-        hart.csrs.privilege == Privilege::User && asid == number
-    });
+    run_until(&mut harts, "in user mode", |hart| in_program(hart, number));
     let hart = harts.current();
     let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
     let mut all = Vec::new();
@@ -333,9 +356,15 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     let end = address(elf, "__kernel_end");
     let mut traps = BTreeMap::new();
     let mut privilege = [3; 2];
+    let mut typed = false;
     while core.cycles() < MAX_CYCLES {
         // None is when both sleep, which they do until a timer interrupt.
         let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+        if !typed && core.cycles() > MAX_CYCLES / 2 {
+            assert!(commit.is_none(), "both are to sleep");
+            type_in(&mut core.machine.system.bus, "abc\r");
+            typed = true;
+        }
         let Some(commit) = commit else { continue };
         privilege[commit.hart] = commit.next_privilege;
         for store in &commit.stores {
@@ -354,12 +383,14 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
         }
     }
     let said = output(&core.machine.system.bus);
-    assert_eq!(said, format!("{BEFORE}{PROGRAM}{AFTER}"));
+    assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
     // Core 1's interrupt of core 0 in machine mode, and system calls. The kernel looks for its
     // own interrupts, so they do not trap.
     assert_eq!(traps.remove(&(0, true, 3)), Some(1));
     assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
+    // The UART's, and the end of a turn, can come while a program runs, but need not.
+    traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
     assert_eq!(traps, BTreeMap::new());
 }
 
@@ -370,7 +401,7 @@ fn stops_a_program() {
     type Attempt = (&'static str, &'static [u32], u64, u64, u64);
     let elf = kernel();
     let start = address(&load("init.elf"), "_start");
-    let attempts: [Attempt; 12] = [
+    let attempts: [Attempt; 15] = [
         // ld zero, 0(zero)
         ("load page fault", &[0x0000_3003], 0, 13, 0),
         // lui t0, 0x10000; lb zero, 0(t0)
@@ -389,7 +420,15 @@ fn stops_a_program() {
             13,
             DRAM_BASE,
         ),
-        // The same, but sd zero, 0(t0)
+        // li t0, 3; slli t0, t0, 31; lb zero, 0(t0), where the console server will have the UART
+        (
+            "load page fault",
+            &[0x0030_0293, 0x01f2_9293, 0x0002_8003],
+            2,
+            13,
+            DEVICES,
+        ),
+        // li t0, 1; slli t0, t0, 31; sd zero, 0(t0)
         (
             "store page fault",
             &[0x0010_0293, 0x01f2_9293, 0x0002_b023],
@@ -429,12 +468,49 @@ fn stops_a_program() {
             15,
             0x1_3fff_bff8,
         ),
+        // li t0, 3; slli t0, t0, 31; mv a2, t0; li a7, 0x50; li a0, 11; li a1, 2; li a3, 1; ecall;
+        // sb zero, 1(t0), which maps the UART there without the right to write
+        (
+            "store page fault",
+            &[
+                0x0030_0293,
+                0x01f2_9293,
+                0x0002_8613,
+                0x0500_0893,
+                0x00b0_0513,
+                0x0020_0593,
+                0x0010_0693,
+                ECALL,
+                0x0002_80a3,
+            ],
+            8,
+            15,
+            DEVICES + 1,
+        ),
+        // The same with the right to, but jr t0
+        (
+            "instruction page fault",
+            &[
+                0x0030_0293,
+                0x01f2_9293,
+                0x0002_8613,
+                0x0500_0893,
+                0x00b0_0513,
+                0x0020_0593,
+                0x0030_0693,
+                ECALL,
+                0x0002_8067,
+            ],
+            u64::MAX,
+            12,
+            DEVICES,
+        ),
         // csrr t0, sstatus
         ("illegal instruction", &[0x1000_22f3], 0, 2, 0x1000_22f3),
         // wfi
         ("illegal instruction", &[0x1050_0073], 0, 2, 0x1050_0073),
-        // rdtime t0
-        ("illegal instruction", &[0xc010_22f3], 0, 2, 0xc010_22f3),
+        // rdcycle t0
+        ("illegal instruction", &[0xc000_22f3], 0, 2, 0xc000_22f3),
         // fmv.d.x f0, zero
         ("illegal instruction", &[0xf200_0053], 0, 2, 0xf200_0053),
     ];
@@ -500,18 +576,15 @@ fn call(operation: i32, slot: i32, arguments: &[i32]) -> Vec<u32> {
     program
 }
 
-/// Runs this as the program, with `input` typed, and returns the code that it exits with: what
+/// Runs this as the program, and returns the code that it exits with: what
 /// is in this register after its last instruction.
-fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32, input: &[u8]) -> u64 {
+fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32) -> u64 {
     let mut program = program.concat();
     // mv a1, register; then Thread.Exit
     program.push(register << 15 | 11 << 7 | 0x13);
     program.extend(call(0x30, 3, &[]));
     let mut system = system(elf);
     patch_program(&mut system, elf, &program);
-    for &byte in input {
-        system.bus.uart_mut().unwrap().push_rx(byte);
-    }
     let mut harts = Harts::new(system, 2);
     run_until(&mut harts, "done", has_said(AFTER));
     let said = output(&harts.current().bus);
@@ -526,51 +599,67 @@ fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32, input: &[u8]) -> u6
 fn refuses_system_calls() {
     const STATUS: u32 = 10;
     let elf = kernel();
-    let [
-        bad_slot,
-        wrong_kind,
-        no_right,
-        bad_argument,
-        slot_in_use,
-        would_block,
-    ] = [1, 2, 3, 4, 5, 6];
-    // Of the console, to slot 16.
-    let copy = |rights| call(0x10, 1, &[16, 4, rights]);
+    let [bad_slot, wrong_kind, no_right, bad_argument, slot_in_use] = [1, 2, 3, 4, 5];
+    // Of the notification, to slot 16.
+    let copy = |rights| call(0x10, 1, &[16, 13, rights]);
     let last = |program: Vec<u32>| vec![program];
     let attempts = [
         // Operations that there are not, with a capability and without.
         (last(call(0x16, 1, &[])), bad_argument),
-        (last(call(0x33, 3, &[])), bad_argument),
+        (last(call(0x34, 3, &[])), bad_argument),
         (last(call(0x62, 5, &[])), bad_argument),
-        (last(call(0, 4, &[])), bad_argument),
-        (last(call(-1, 4, &[])), bad_argument),
-        (last(call(-1, 7, &[])), bad_slot),
+        (last(call(0, 13, &[])), bad_argument),
+        (last(call(-1, 13, &[])), bad_argument),
+        (last(call(0x20, 13, &[1])), bad_argument),
+        (last(call(0x70, 13, &[1])), bad_argument),
+        (last(call(-1, 4, &[])), bad_slot),
         // Slots that there are not.
-        (last(call(0x20, 64, &[1])), bad_slot),
-        (last(call(0x20, -1, &[1])), bad_slot),
+        (last(call(0x72, 64, &[1])), bad_slot),
+        (last(call(0x72, -1, &[1])), bad_slot),
         (last(call(0x14, 1, &[-1])), bad_slot),
-        (last(call(0x10, 1, &[64, 4, 3])), bad_slot),
-        (last(call(0x10, 1, &[0, 4, 3])), bad_slot),
+        (last(call(0x10, 1, &[64, 13, 3])), bad_slot),
+        (last(call(0x10, 1, &[0, 13, 3])), bad_slot),
         (last(call(0x10, 1, &[16, 0, 3])), bad_slot),
         (last(call(0x10, 1, &[16, -1, 3])), bad_slot),
         (last(call(0x11, 1, &[16, 17])), bad_slot),
         (last(call(0x12, 1, &[16])), bad_slot),
         (last(call(0x13, 1, &[16])), bad_slot),
         // Every operation wants a kind.
-        (last(call(0x10, 4, &[16, 4, 3])), wrong_kind),
-        (last(call(0x11, 4, &[16, 4])), wrong_kind),
+        (last(call(0x10, 13, &[16, 13, 3])), wrong_kind),
+        (last(call(0x11, 13, &[16, 13])), wrong_kind),
         (last(call(0x12, 3, &[4])), wrong_kind),
         (last(call(0x13, 2, &[4])), wrong_kind),
-        (last(call(0x14, 4, &[4])), wrong_kind),
-        (last(call(0x20, 3, &[0])), wrong_kind),
-        (last(call(0x21, 1, &[])), wrong_kind),
-        (last(call(0x30, 4, &[])), wrong_kind),
-        (last(call(0x60, 4, &[])), wrong_kind),
+        (last(call(0x14, 13, &[4])), wrong_kind),
+        (last(call(0x30, 13, &[])), wrong_kind),
+        (last(call(0x33, 3, &[12])), wrong_kind),
+        (last(call(0x50, 13, &[2, 0, 1])), wrong_kind),
+        (last(call(0x50, 11, &[3, 0, 1])), wrong_kind),
+        (last(call(0x51, 13, &[])), wrong_kind),
+        (last(call(0x60, 13, &[])), wrong_kind),
+        (last(call(0x71, 12, &[])), wrong_kind),
+        (last(call(0x72, 11, &[1])), wrong_kind),
+        (last(call(0x80, 13, &[13, 1])), wrong_kind),
+        (last(call(0x80, 12, &[11, 1])), wrong_kind),
+        (last(call(0x81, 13, &[])), wrong_kind),
         (last(call(0x61, 1, &[16])), wrong_kind),
         (last(call(0x90, 5, &[])), wrong_kind),
         // The right comes before the arguments.
-        (vec![copy(1), call(0x20, 16, &[0])], no_right),
-        (vec![copy(2), call(0x21, 16, &[])], no_right),
+        (vec![copy(1), call(0x71, 16, &[])], no_right),
+        (vec![copy(1), call(0x72, 16, &[1])], no_right),
+        (vec![copy(1), call(0x33, 3, &[16])], no_right),
+        (vec![copy(2), call(0x80, 12, &[16, -1])], no_right),
+        (
+            vec![call(0x10, 1, &[16, 12, 0]), call(0x80, 16, &[13, -1])],
+            no_right,
+        ),
+        (
+            vec![call(0x10, 1, &[16, 12, 0]), call(0x81, 16, &[])],
+            no_right,
+        ),
+        (
+            vec![call(0x10, 1, &[16, 2, 0]), call(0x50, 11, &[16, 0, 1])],
+            no_right,
+        ),
         (
             vec![call(0x10, 1, &[16, 1, 1]), call(0x13, 16, &[-1])],
             no_right,
@@ -599,20 +688,21 @@ fn refuses_system_calls() {
         (last(call(0x61, 5, &[16, 1])), bad_argument),
         (last(call(0x61, 5, &[0, 0])), bad_slot),
         (last(call(0x61, 5, &[64, 0])), bad_slot),
-        (last(call(0x61, 5, &[4, 0])), slot_in_use),
+        (last(call(0x61, 5, &[13, 0])), slot_in_use),
         // Only an endpoint gets a label, and that is not 0.
-        (last(call(0x15, 1, &[16, 4, 3, 7])), bad_argument),
+        (last(call(0x15, 1, &[16, 13, 3, 7])), bad_argument),
         (last(call(0x15, 1, &[16, 5, 3, 0])), bad_argument),
         // A thread ends only itself, and starts once.
         (last(call(0x30, 10, &[9])), bad_argument),
         (last(call(0x32, 10, &[])), bad_argument),
         (last(call(0x31, 3, &[])), bad_argument),
-        (last(call(0x20, 4, &[0])), bad_argument),
-        (last(call(0x20, 4, &[17])), bad_argument),
-        (last(call(0x20, 4, &[-1])), bad_argument),
+        (last(call(0x33, 10, &[13])), bad_argument),
+        (last(call(0x50, 11, &[2, 0, 0x100])), bad_argument),
+        (last(call(0x50, 11, &[2, 0, 0])), bad_argument),
+        (last(call(0x80, 12, &[13, 63])), bad_argument),
+        (last(call(0x80, 12, &[13, -1])), bad_argument),
         (last(copy(0x100)), bad_argument),
-        (last(call(0x11, 1, &[4, 4])), slot_in_use),
-        (last(call(0x21, 4, &[])), would_block),
+        (last(call(0x11, 1, &[13, 13])), slot_in_use),
         // And some that are right.
         (last(copy(3)), 0),
         (vec![copy(1), call(0x13, 1, &[16])], 0),
@@ -621,23 +711,11 @@ fn refuses_system_calls() {
         for (program, status) in &attempts {
             let elf = &elf;
             scope.spawn(move || {
-                let got = exit_code(elf, program, STATUS, b"");
+                let got = exit_code(elf, program, STATUS);
                 assert_eq!(got, *status, "{program:x?}");
             });
         }
     });
-}
-
-#[test]
-fn reads_the_console() {
-    const RESULT: u32 = 11;
-    let elf = kernel();
-    let read = || call(0x21, 4, &[]);
-    assert_eq!(exit_code(&elf, &[read()], RESULT, b"xy"), b'x'.into());
-    assert_eq!(
-        exit_code(&elf, &[read(), read()], RESULT, b"xy"),
-        b'y'.into()
-    );
 }
 
 /// All registers but a0 and a1 are as they were after a system call.
@@ -654,12 +732,12 @@ fn keeps_registers_in_a_system_call() {
     for x in 1..32 {
         hart.regs.set(x, 0x0101_0101_0101_0101 * x as u64);
     }
-    // CapTable.Inspect of slot 4
-    for (x, value) in [(17, 0x14), (10, 1), (11, 4)] {
+    // CapTable.Inspect of the notification
+    for (x, value) in [(17, 0x14), (10, 1), (11, 13)] {
         hart.regs.set(x, value);
     }
     let mut expected = hart.regs.snapshot();
-    (expected[10], expected[11]) = (0, 0x302);
+    (expected[10], expected[11]) = (0, 0x307);
     run_until(&mut harts, "back", |hart| {
         hart.csrs.privilege == Privilege::User && hart.pc == start + 4
     });
@@ -668,49 +746,124 @@ fn keeps_registers_in_a_system_call() {
 
 /// `tester` checks all that it can by itself, and says when it is done.
 #[test]
-fn exchanges_messages() {
-    const RIGHT: &str = "the messages are right\n";
-    let page_fault = "program 2 was stopped: load page fault, cause 13, at ";
-    std::thread::scope(|scope| {
-        for (scenario, end) in [
-            ("exit", "program 2 exited with 7\nits answer is gone\n"),
-            ("fault", page_fault),
-            (
-                "loop",
-                "the first program still gets its turns\nprogram 1 exited with 0\n",
+fn runs_the_testers() {
+    // Where it stops depends on the compiler.
+    let stopped = |number, value| {
+        format!(
+            "program {number} was stopped: load page fault, cause 13, at 0x, value {value:#x}\n"
+        )
+    };
+    let without_pc = |said: &str| {
+        let line = |line: &str| match line.split_once(", at 0x") {
+            Some((start, rest)) => {
+                let (_, end) = rest.split_once(',').unwrap();
+                format!("{start}, at 0x,{end}\n")
+            }
+            None => format!("{line}\n"),
+        };
+        said.lines().map(line).collect::<String>()
+    };
+    let line_status = DEVICES + 5;
+    let scenarios = [
+        (
+            "exit",
+            "the messages are right\nprogram 3 exited with 7\nits answer is gone\n".into(),
+        ),
+        (
+            "fault",
+            format!(
+                "the messages are right\n{}its answer is gone\n",
+                stopped(3, 0)
             ),
-        ] {
-            let check = move |on: &str, said: &str| {
-                let said = said.strip_prefix(&format!("{BEFORE}{RIGHT}"));
-                let said = said.unwrap_or_else(|| panic!("{scenario} on {on}: {said:?}"));
-                let expected = match scenario {
-                    // Where it is depends on the compiler.
-                    "fault" => {
-                        let (_, rest) = said.split_once(", value 0x0\n").unwrap();
-                        assert_eq!(rest, format!("its answer is gone\n{AFTER}"));
-                        return assert!(said.starts_with(end), "{said}");
-                    }
-                    // The second program does.
-                    "loop" => end.to_string(),
-                    _ => format!("{end}{AFTER}"),
-                };
-                assert_eq!(said, expected, "{scenario} on {on}");
-            };
+        ),
+        (
+            "loop",
+            "the messages are right\nthe first program still gets its turns\n\
+             program 1 exited with 0\n"
+                .into(),
+        ),
+        (
+            "signals",
+            format!(
+                "the signals are right\n{}{}the first program has the UART back\n\
+                 program 1 exited with 0\n{AFTER}",
+                stopped(3, line_status),
+                stopped(2, line_status)
+            ),
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (scenario, expected) in &scenarios {
             let start = move || system(&load(&format!("kernel-{scenario}.elf")));
+            let expected = &*format!("{BEFORE}{expected}").leak();
+            let last = expected.lines().last().unwrap();
             scope.spawn(move || {
                 let mut harts = Harts::new(start(), 2);
-                let done = if scenario == "loop" { end } else { AFTER };
-                run_until(&mut harts, "done", has_said(done));
-                check("the simulator", &run_on(&mut harts));
+                run_until(&mut harts, "done", has_said(&format!("{last}\n")));
+                assert_eq!(without_pc(&run_on(&mut harts)), expected, "{scenario}");
             });
             scope.spawn(move || {
                 let mut core = two_cores(start(), 1);
+                let mut sleeps = 0;
                 while core.cycles() < MAX_CYCLES {
-                    core.step().unwrap_or_else(|message| panic!("{message}"));
+                    let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+                    sleeps += u32::from(commit.is_none());
                 }
-                check("the RTL", &output(&core.machine.system.bus));
+                let said = output(&core.machine.system.bus);
+                assert_eq!(without_pc(&said), expected, "{scenario} on the RTL");
+                assert!(sleeps > 0 || *scenario == "loop");
             });
         }
+    });
+}
+
+/// A program waits for keys while another prints, and then while that one never lets go of the
+/// core. A key comes every two turns.
+#[test]
+fn reads_what_is_typed() {
+    /// Of 1.2 MHz, which `make kernel-testers` builds them for. The RTL has two cycles in each.
+    const TURN: u64 = 12_000;
+    const KEYS: &str = "every key arrives";
+    let text = |line| format!("line {line:2} of a text that is longer than all buffers\n");
+    let text: String = (0..10)
+        .map(text)
+        .chain([".".repeat(40 * 32), "\n".into()])
+        .collect();
+    let (text, expected) = (&*text, &*format!("{BEFORE}{text}{KEYS}"));
+    let start = || system(&load("kernel-read.elf"));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut harts = Harts::new(start(), 2);
+            run_until(&mut harts, "printing", has_said(text));
+            for key in KEYS.split_inclusive(|_| true) {
+                type_in(&mut harts.current().bus, key);
+                // Of each hart.
+                (0..2 * 2 * TURN).for_each(|_| harts.step());
+            }
+            assert_eq!(run_on(&mut harts), expected);
+        });
+        scope.spawn(move || {
+            let mut core = two_cores(start(), 1);
+            let step = |core: &mut RtlCore| {
+                core.step().unwrap_or_else(|message| panic!("{message}"));
+            };
+            while !output(&core.machine.system.bus).ends_with(text) {
+                assert!(core.cycles() < MAX_CYCLES);
+                (0..1000).for_each(|_| step(&mut core));
+            }
+            for key in KEYS.split_inclusive(|_| true) {
+                type_in(&mut core.machine.system.bus, key);
+                let end = core.cycles() + 2 * 2 * TURN;
+                while core.cycles() < end {
+                    step(&mut core);
+                }
+            }
+            let end = core.cycles() + 4 * 2 * TURN;
+            while core.cycles() < end {
+                step(&mut core);
+            }
+            assert_eq!(output(&core.machine.system.bus), expected);
+        });
     });
 }
 

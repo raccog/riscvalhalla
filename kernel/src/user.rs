@@ -4,19 +4,18 @@
 use core::cell::Cell;
 
 use abi::{right, slot};
-use capability::thread::{Context, Endpoint, Scheduler, Thread};
-use capability::{Capability, Object, Table};
+use capability::thread::signal::{Irq, Notification};
+use capability::thread::{self, Context, Endpoint, Hardware, Thread};
+use capability::{Capability, Frame, Object, Table};
 
 use crate::memory::{PAGE, allocate, physical, pointer};
 use crate::paging::{self, AddressSpace, Permissions, USER_ADDRESSES};
 use crate::trap::{INTERRUPT, describe};
-use crate::{println, syscall, this_core, timer, trap};
+use crate::{plic, println, syscall, this_core, timer, trap};
 
-/// The two programs, as ELF files. `make kernel` builds them before the kernel.
-#[unsafe(no_mangle)]
-static INIT: [u8; include_bytes!(env!("FIRST_ELF")).len()] = *include_bytes!(env!("FIRST_ELF"));
-#[unsafe(no_mangle)]
-static SECOND: [u8; include_bytes!(env!("SECOND_ELF")).len()] = *include_bytes!(env!("SECOND_ELF"));
+// `INIT`, the first program, and `OTHERS`, as ELF files. build.rs makes it of what `make kernel`
+// has built before.
+include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 /// The 16 KiB below this are a program's stack, and there is nothing below them.
 const STACK_END: usize = 0x1_4000_0000;
@@ -30,7 +29,29 @@ struct Core0<T>(T);
 // SAFETY: that is so.
 unsafe impl<T> Sync for Core0<T> {}
 
-static SCHEDULER: Core0<Scheduler<'static>> = Core0(Scheduler::new());
+pub type Scheduler = thread::Scheduler<'static, Board>;
+
+static SCHEDULER: Core0<Scheduler> = Core0(Scheduler::new(Board));
+
+pub struct Board;
+
+impl Hardware for Board {
+    fn unmap(&self, frame: Frame) {
+        paging::unmap_device(frame);
+    }
+
+    fn enable(&self, source: usize) {
+        plic::enable(source);
+    }
+
+    fn complete(&self, source: usize) {
+        plic::complete(source);
+    }
+
+    fn disable(&self, source: usize) {
+        plic::disable(source);
+    }
+}
 
 /// What this core is set up for.
 struct Current {
@@ -52,50 +73,74 @@ unsafe extern "C" {
     fn enter_user(context: *const Context) -> !;
 }
 
-/// Loads both programs, and runs the first, on this core. What comes after it, `user_trap`
+/// The serial line's registers, and its source at the PLIC.
+const UART: Frame = Frame::new(0x1000_0000, 1);
+const UART_IRQ: usize = 10;
+
+/// Where the first program has what each program is: its table, address space and thread.
+const PROGRAMS: [[usize; 3]; 3] = [
+    [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
+    [
+        slot::SECOND_CAP_TABLE,
+        slot::SECOND_ADDRESS_SPACE,
+        slot::SECOND_THREAD,
+    ],
+    [
+        slot::THIRD_CAP_TABLE,
+        slot::THIRD_ADDRESS_SPACE,
+        slot::THIRD_THREAD,
+    ],
+];
+const _: () = assert!(OTHERS.len() < PROGRAMS.len());
+
+/// Loads all programs, and runs the first, on this core. What comes after it, `user_trap`
 /// decides.
 pub fn run() -> ! {
+    let scheduler = &SCHEDULER.0;
     let first = load_program(1, &INIT);
-    let second = load_program(2, &SECOND);
 
     // Nothing destroys these objects yet.
-    let read_write = right::READ | right::WRITE;
-    let both = right::SEND | right::RECEIVE;
-    let endpoint = || Object::Endpoint(place(Endpoint::new()), 0);
     let create = |number, object, rights| {
         let slot = first.table.slot(number).unwrap();
         slot.create(Capability { object, rights }).unwrap();
         slot
     };
-    for (thread, slots) in [
-        (first, [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD]),
-        (
-            second,
-            [
-                slot::SECOND_CAP_TABLE,
-                slot::SECOND_ADDRESS_SPACE,
-                slot::SECOND_THREAD,
-            ],
-        ),
-    ] {
-        create(slots[0], Object::CapTable(thread.table), read_write);
-        create(slots[1], Object::AddressSpace(thread.space), right::MAP);
-        create(slots[2], Object::Thread(thread), right::CONTROL);
+    let read_write = right::READ | right::WRITE;
+    let create_program = |thread: &'static Thread<'static>, slots: [usize; 3]| {
+        [
+            create(slots[0], Object::CapTable(thread.table), read_write),
+            create(slots[1], Object::AddressSpace(thread.space), right::MAP),
+            create(slots[2], Object::Thread(thread), right::CONTROL),
+        ]
+    };
+    create_program(first, PROGRAMS[0]);
+    for (i, file) in OTHERS.iter().enumerate() {
+        let thread = load_program(i + 2, file);
+        // Its own are copies, so that the first program can take them back.
+        for (slot, to) in create_program(thread, PROGRAMS[i + 1])
+            .iter()
+            .zip(PROGRAMS[0])
+        {
+            slot.copy_to(thread.table.slot(to).unwrap(), !0).unwrap();
+        }
     }
-    create(slot::CONSOLE, Object::Console, read_write);
-    create(slot::ENDPOINT, endpoint(), both);
-    create(slot::ENDPOINT_2, endpoint(), both);
-    // Copies, so that the first program can take them back.
-    for (from, to) in [
-        (slot::SECOND_CAP_TABLE, slot::CAP_TABLE),
-        (slot::SECOND_ADDRESS_SPACE, slot::ADDRESS_SPACE),
-        (slot::SECOND_THREAD, slot::THREAD),
-    ] {
-        let to = second.table.slot(to).unwrap();
-        first.table.slot(from).unwrap().copy_to(to, !0).unwrap();
+    for number in [slot::ENDPOINT, slot::ENDPOINT_2, slot::ENDPOINT_3] {
+        let endpoint = Object::Endpoint(place(Endpoint::new()), 0);
+        create(number, endpoint, right::SEND | right::RECEIVE);
     }
+    create(slot::UART, Object::Frame(UART), read_write);
+    let irq = place(Irq::new(UART_IRQ));
+    scheduler.add_irq(irq);
+    create(slot::UART_IRQ, Object::Irq(irq), right::CONTROL);
+    let notification = place(Notification::new());
+    scheduler.add_notification(notification);
+    create(
+        slot::NOTIFICATION,
+        Object::Notification(notification),
+        right::SIGNAL | right::WAIT,
+    );
 
-    SCHEDULER.0.start(first).unwrap();
+    scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes
     // back to what is on it now. FENCE.I is for the code that was just written.
     unsafe {
@@ -185,9 +230,7 @@ extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
     let scheduler = &SCHEDULER.0;
     let thread = scheduler.running().expect("nothing ran");
     if cause & INTERRUPT != 0 {
-        if trap::take_interrupts() {
-            scheduler.end_turn();
-        }
+        take_interrupts(trap::take_interrupts());
     } else if cause == ECALL {
         syscall::call(scheduler, thread);
     } else {
@@ -202,13 +245,37 @@ extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
     next()
 }
 
-/// Sets this core up for the thread that is to run.
+fn take_interrupts(pending: trap::Pending) {
+    let (scheduler, current) = (&SCHEDULER.0, &CURRENT.0);
+    if pending.external {
+        while let Some(source) = plic::claim() {
+            scheduler.interrupt(source);
+        }
+    }
+    if pending.timer {
+        let now = timer::now();
+        scheduler.expire(now);
+        if now >= current.end.get() {
+            scheduler.end_turn();
+        }
+        // `next` sets the timer again.
+    }
+}
+
+/// Sets this core up for the thread that is to run, and waits until there is one.
 fn next() -> *const Context {
     let (scheduler, current) = (&SCHEDULER.0, &CURRENT.0);
-    let Some(thread) = scheduler.running() else {
-        timer::stop();
-        println!("no program can go on");
-        trap::idle()
+    let thread = loop {
+        scheduler.schedule();
+        if let Some(thread) = scheduler.running() {
+            break thread;
+        }
+        timer::set(scheduler.next_timer());
+        if !scheduler.can_be_woken() {
+            println!("no program can go on");
+            trap::idle()
+        }
+        take_interrupts(trap::wait());
     };
     if current.space.replace(thread.space) != thread.space {
         paging::switch(thread.space);
@@ -217,9 +284,10 @@ fn next() -> *const Context {
         current.end.set(timer::now() + timer::TURN);
     }
     // One that is alone can go on. If its turn is over when another gets ready, that is next.
-    match scheduler.others_are_ready() {
-        true => timer::set(current.end.get()),
-        false => timer::stop(),
-    }
+    let end = match scheduler.others_are_ready() {
+        true => current.end.get(),
+        false => usize::MAX,
+    };
+    timer::set(end.min(scheduler.next_timer()));
     &thread.context
 }

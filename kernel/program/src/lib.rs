@@ -6,7 +6,7 @@ use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
-use abi::{Error, console, operation, slot};
+use abi::{Error, console, operation, right, slot};
 
 /// a1 to a6, and a1 to a5 of a message.
 type Registers = [usize; 6];
@@ -14,6 +14,13 @@ pub type Message = [usize; 5];
 
 /// Uses the capability in this slot. Returns a1 to a6.
 pub fn system_call(operation: usize, slot: usize, x: Registers) -> Result<Registers, Error> {
+    match ecall(operation, slot, x) {
+        (0, x) => Ok(x),
+        (status, _) => Err(Error::ALL[status - 1]),
+    }
+}
+
+fn ecall(operation: usize, slot: usize, x: Registers) -> (usize, Registers) {
     let [mut a1, mut a2, mut a3, mut a4, mut a5, mut a6] = x;
     let status: usize;
     // SAFETY: the kernel changes no memory of ours, and no registers but these.
@@ -22,10 +29,15 @@ pub fn system_call(operation: usize, slot: usize, x: Registers) -> Result<Regist
             inlateout("a1") a1, inlateout("a2") a2, inlateout("a3") a3,
             inlateout("a4") a4, inlateout("a5") a5, inlateout("a6") a6);
     }
-    match status {
-        0 => Ok([a1, a2, a3, a4, a5, a6]),
-        _ => Err(Error::ALL[status - 1]),
-    }
+    (status, [a1, a2, a3, a4, a5, a6])
+}
+
+/// As `abi::TIME_HZ` counts it.
+pub fn time() -> usize {
+    let time;
+    // SAFETY: it only reads.
+    unsafe { asm!("rdtime {}", out(reg) time) };
+    time
 }
 
 /// One of the operations on a table, by the capability in the slot `of`. Returns a1.
@@ -100,14 +112,31 @@ pub fn call(endpoint: usize, message: Message) -> Result<Message, Error> {
     Ok(split(answer).0)
 }
 
-/// Returns the message and its label. The capability to answer comes into the slot `reply`.
-pub fn receive(endpoint: usize, reply: usize) -> Result<(Message, usize), Error> {
-    system_call(
-        operation::ENDPOINT_RECEIVE,
-        endpoint,
-        [reply, 0, 0, 0, 0, 0],
-    )
-    .map(split)
+/// What a receive ends with.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Received {
+    /// With its label.
+    Message(Message, usize),
+    /// Of the notification that is bound to this thread.
+    Signals(usize),
+}
+
+/// The capability to answer a message comes into the slot `reply`.
+pub fn receive(endpoint: usize, reply: usize) -> Result<Received, Error> {
+    let registers = [reply, 0, 0, 0, 0, 0];
+    received(ecall(operation::ENDPOINT_RECEIVE, endpoint, registers))
+}
+
+fn received((status, x): (usize, Registers)) -> Result<Received, Error> {
+    const SIGNALLED: usize = Error::Signalled as usize;
+    match status {
+        0 => {
+            let (message, label) = split(x);
+            Ok(Received::Message(message, label))
+        }
+        SIGNALLED => Ok(Received::Signals(x[0])),
+        _ => Err(Error::ALL[status - 1]),
+    }
 }
 
 pub fn reply(slot: usize, message: Message) -> Result<(), Error> {
@@ -119,36 +148,72 @@ pub fn reply_and_receive(
     slot: usize,
     message: Message,
     endpoint: usize,
-) -> Result<(Message, usize), Error> {
+) -> Result<Received, Error> {
     let [a1, a2, a3, a4, a5] = message;
     let registers = [a1, a2, a3, a4, a5, endpoint];
-    system_call(operation::REPLY_SEND_AND_RECEIVE, slot, registers).map(split)
+    received(ecall(operation::REPLY_SEND_AND_RECEIVE, slot, registers))
 }
 
 fn split([a1, a2, a3, a4, a5, a6]: Registers) -> (Message, usize) {
     ([a1, a2, a3, a4, a5], a6)
 }
 
-/// By the kernel, at most 16 bytes, all at once or not at all.
-pub fn try_write(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
-    let [low, high] = words(bytes);
-    let registers = [bytes.len(), low, high, 0, 0, 0];
-    system_call(operation::CONSOLE_WRITE, slot, registers).map(|x| x[0])
+/// The notification in this slot, or none if it is 0.
+pub fn bind_thread(notification: usize) -> Result<(), Error> {
+    let registers = [notification, 0, 0, 0, 0, 0];
+    system_call(operation::THREAD_BIND, slot::THREAD, registers).map(|_| ())
 }
 
-/// By the kernel, at most 16 bytes, once the serial line has sent what came before.
-pub fn write(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
-    loop {
-        match try_write(slot, bytes) {
-            Err(Error::WouldBlock) => yield_turn(),
-            result => return result,
-        }
+pub fn wait(notification: usize) -> Result<usize, Error> {
+    system_call(operation::NOTIFICATION_WAIT, notification, [0; 6]).map(|x| x[0])
+}
+
+pub fn set_timer(notification: usize, time: usize) -> Result<(), Error> {
+    let registers = [time, 0, 0, 0, 0, 0];
+    system_call(operation::NOTIFICATION_SET_TIMER, notification, registers).map(|_| ())
+}
+
+pub fn bind_irq(irq: usize, notification: usize, signal: usize) -> Result<(), Error> {
+    let registers = [notification, signal, 0, 0, 0, 0];
+    system_call(operation::IRQ_BIND, irq, registers).map(|_| ())
+}
+
+pub fn acknowledge(irq: usize) -> Result<(), Error> {
+    system_call(operation::IRQ_ACKNOWLEDGE, irq, [0; 6]).map(|_| ())
+}
+
+/// In the program's own address space.
+pub fn map(frame: usize, address: usize, rights: u8) -> Result<(), Error> {
+    let registers = [slot::ADDRESS_SPACE, address, rights.into(), 0, 0, 0];
+    system_call(operation::FRAME_MAP, frame, registers).map(|_| ())
+}
+
+pub fn unmap(frame: usize) -> Result<(), Error> {
+    system_call(operation::FRAME_UNMAP, frame, [0; 6]).map(|_| ())
+}
+
+/// Gives the second program what the console server needs, and starts it.
+pub fn start_console_server() -> Result<(), Error> {
+    for (slot, rights) in [
+        (slot::ENDPOINT, right::RECEIVE),
+        (slot::UART, right::READ | right::WRITE),
+        (slot::UART_IRQ, right::CONTROL),
+        (slot::NOTIFICATION, right::SIGNAL | right::WAIT),
+    ] {
+        copy_into(slot::SECOND_CAP_TABLE, slot, slot, rights)?;
     }
+    start(slot::SECOND_THREAD).map(|_| ())
+}
+
+/// What has been typed, by the console server. Waits until there is something.
+pub fn read() -> Result<([u8; console::MOST], usize), Error> {
+    let [count, words @ ..] = call(slot::ENDPOINT, [console::READ, 0, 0, 0, 0])?;
+    Ok((bytes(words), count))
 }
 
 /// The first byte is in the lowest bits.
-fn words<const N: usize>(bytes: &[u8]) -> [usize; N] {
-    let mut words = [0; N];
+pub fn words(bytes: &[u8]) -> [usize; 4] {
+    let mut words = [0; 4];
     for (word, bytes) in words.iter_mut().zip(bytes.chunks(8)) {
         let mut all = [0; 8];
         all[..bytes.len()].copy_from_slice(bytes);
@@ -157,43 +222,33 @@ fn words<const N: usize>(bytes: &[u8]) -> [usize; N] {
     words
 }
 
-/// Gives `send` at most `most` bytes at a time, with ends of lines as a terminal wants them,
-/// which goes down a line at \n, but not back to its start.
-fn in_parts(text: &str, most: usize, send: impl Fn(&[u8]) -> Result<usize, Error>) -> fmt::Result {
-    for line in text.split_inclusive('\n') {
-        let (line, end) = match line.strip_suffix('\n') {
-            Some(line) => (line, "\r\n"),
-            None => (line, ""),
-        };
-        for part in (line.as_bytes().chunks(most)).chain(end.as_bytes().chunks(most)) {
-            match send(part) {
-                Ok(sent) if sent == part.len() => {}
-                _ => return Err(fmt::Error),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Prints by the kernel.
-pub struct Console;
-
-impl Write for Console {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        in_parts(text, 16, |part| write(slot::CONSOLE, part))
-    }
+/// Has the console server print these bytes as they are, 1 to 32. Returns how many it took.
+pub fn print(bytes: &[u8]) -> Result<usize, Error> {
+    let [a2, a3, a4, a5] = words(bytes);
+    let request = console::PRINT + 256 * bytes.len();
+    call(slot::ENDPOINT, [request, a2, a3, a4, a5]).map(|answer| answer[0])
 }
 
 /// Prints by the console server.
 pub struct Server;
 
 impl Write for Server {
+    /// Ends lines as a terminal wants it, which goes down a line at \n, but not back to its start.
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        in_parts(text, console::MOST, |part| {
-            let [a2, a3, a4, a5] = words(part);
-            let request = console::PRINT + 256 * part.len();
-            call(slot::ENDPOINT, [request, a2, a3, a4, a5]).map(|answer| answer[0])
-        })
+        for line in text.split_inclusive('\n') {
+            let (line, end) = match line.strip_suffix('\n') {
+                Some(line) => (line, "\r\n"),
+                None => (line, ""),
+            };
+            let parts = line.as_bytes().chunks(console::MOST);
+            for part in parts.chain((!end.is_empty()).then_some(end.as_bytes())) {
+                match print(part) {
+                    Ok(sent) if sent == part.len() => {}
+                    _ => return Err(fmt::Error),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -208,8 +263,7 @@ pub fn bytes(words: [usize; 4]) -> [u8; console::MOST] {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    if writeln!(Console, "{info}").is_err() {
-        let _ = writeln!(Server, "{info}");
-    }
+    // The console server itself cannot, and only ends.
+    let _ = writeln!(Server, "{info}");
     exit(101)
 }

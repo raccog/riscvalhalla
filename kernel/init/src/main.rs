@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use abi::{Error, console, kind, operation, right, slot};
 use program::{
-    Console, Server, call, copy, copy_into, delete, exit, inspect, label, move_slot, revoke, start,
-    table, write,
+    Server, call, copy, delete, exit, inspect, label, move_slot, print, read, revoke, set_timer,
+    start, start_console_server, table,
 };
 
 /// In .data and .bss, the latter longer than a page.
@@ -21,26 +21,50 @@ static ZEROED: [AtomicUsize; 1000] = [const { AtomicUsize::new(0) }; 1000];
 /// The kernel has set sp.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
-    let _ = writeln!(Console, "hello from user mode");
     // Swapped, so that the compiler cannot know what is there, and to see that it is writable.
     assert_eq!(GIVEN.swap(1, Relaxed), 0x0123_4567_89ab_cdef);
     assert!(ZEROED.iter().all(|word| word.swap(1, Relaxed) == 0));
     check_capabilities();
-    start_console_server();
+    assert_eq!(start_console_server(), Ok(()));
+    assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
+    let printed = writeln!(Server, "hello from user mode, by way of the console server");
+    assert!(printed.is_ok());
     check_labels();
-    exit(0)
+    let _ = writeln!(Server, "type, and it comes back");
+    loop {
+        echo()
+    }
+}
+
+fn echo() {
+    let Ok((bytes, count)) = read() else { exit(1) };
+    for byte in &bytes[..count] {
+        let _ = match byte {
+            b'\r' | b'\n' => print(b"\r\n"),
+            // What terminals send for backspace.
+            0x7f => print(b"\x08 \x08"),
+            _ => print(&[*byte]),
+        };
+    }
 }
 
 fn check_capabilities() {
     const READ_WRITE: u8 = right::READ | right::WRITE;
+    const SIGNAL_WAIT: u8 = right::SIGNAL | right::WAIT;
+    // Something that takes one of these rights.
+    let use_it = |slot| set_timer(slot, usize::MAX);
     let has = |kind, rights: u8| Ok(usize::from(rights) << 8 | kind);
     for slot in 0..70 {
         let expected = match slot {
             slot::CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
-            slot::CONSOLE => has(kind::CONSOLE, READ_WRITE),
-            slot::ENDPOINT | slot::ENDPOINT_2 => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
+            slot::ENDPOINT | slot::ENDPOINT_2 | slot::ENDPOINT_3 => {
+                has(kind::ENDPOINT, right::SEND | right::RECEIVE)
+            }
+            slot::UART => has(kind::FRAME, READ_WRITE),
+            slot::UART_IRQ => has(kind::IRQ, right::CONTROL),
+            slot::NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
             slot::SECOND_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::SECOND_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::SECOND_THREAD => has(kind::THREAD, right::CONTROL),
@@ -50,17 +74,20 @@ fn check_capabilities() {
     }
 
     for slot in [0, 20, 1_000_000] {
-        assert_eq!(write(slot, b"no"), Err(Error::BadSlot));
+        assert_eq!(use_it(slot), Err(Error::BadSlot));
     }
-    assert_eq!(write(slot::CAP_TABLE, b"no"), Err(Error::WrongKind));
+    assert_eq!(use_it(slot::CAP_TABLE), Err(Error::WrongKind));
 
     // A copy has no right that its source has not.
-    assert_eq!(copy(16, slot::CONSOLE, right::READ), Ok(0));
-    assert_eq!(write(16, b"no"), Err(Error::NoRight));
-    assert_eq!(copy(17, 16, READ_WRITE), Ok(0));
-    assert_eq!(write(17, b"no"), Err(Error::NoRight));
-    assert_eq!(inspect(17), has(kind::CONSOLE, right::READ));
-    assert_eq!(copy(slot::CONSOLE, 16, right::READ), Err(Error::SlotInUse));
+    assert_eq!(copy(16, slot::NOTIFICATION, right::SIGNAL), Ok(0));
+    assert_eq!(use_it(16), Err(Error::NoRight));
+    assert_eq!(copy(17, 16, SIGNAL_WAIT), Ok(0));
+    assert_eq!(use_it(17), Err(Error::NoRight));
+    assert_eq!(inspect(17), has(kind::NOTIFICATION, right::SIGNAL));
+    assert_eq!(
+        copy(slot::NOTIFICATION, 16, right::SIGNAL),
+        Err(Error::SlotInUse)
+    );
 
     // Nor can what has only the right to read the table change it.
     assert_eq!(copy(18, slot::CAP_TABLE, right::READ), Ok(0));
@@ -69,37 +96,19 @@ fn check_capabilities() {
 
     // One that was moved is still revoked with the rest.
     assert_eq!(move_slot(63, 17), Ok(0));
-    assert_eq!(write(17, b"no"), Err(Error::BadSlot));
-    assert_eq!(write(63, b"no"), Err(Error::NoRight));
+    assert_eq!(use_it(17), Err(Error::BadSlot));
+    assert_eq!(use_it(63), Err(Error::NoRight));
     // So is one whose source was deleted.
     assert_eq!(delete(16), Ok(0));
-    assert_eq!(copy(16, slot::CONSOLE, READ_WRITE), Ok(0));
-    assert_eq!(write(16, b"a copy "), Ok(7));
-    assert_eq!(revoke(slot::CONSOLE), Ok(0));
+    assert_eq!(copy(16, slot::NOTIFICATION, SIGNAL_WAIT), Ok(0));
+    assert_eq!(use_it(16), Ok(()));
+    assert_eq!(revoke(slot::NOTIFICATION), Ok(0));
     for slot in [16, 63] {
-        assert_eq!(write(slot, b"no"), Err(Error::BadSlot));
+        assert_eq!(use_it(slot), Err(Error::BadSlot));
     }
-    assert_eq!(write(slot::CONSOLE, b"was revoked\r\n"), Ok(13));
-    // That was not a copy of the console.
+    assert_eq!(use_it(slot::NOTIFICATION), Ok(()));
+    // That was not a copy of it.
     assert_eq!(inspect(18), has(kind::CAP_TABLE, right::READ));
-}
-
-/// Gives the second program what it needs to be one, and starts it. Then this one lets go of the
-/// console, so that it can print only by the server.
-fn start_console_server() {
-    let give = |slot, rights| copy_into(slot::SECOND_CAP_TABLE, slot, slot, rights);
-    assert_eq!(give(slot::CONSOLE, right::READ | right::WRITE), Ok(0));
-    assert_eq!(give(slot::ENDPOINT, right::RECEIVE), Ok(0));
-    assert!(start(slot::SECOND_THREAD).is_ok());
-    assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
-
-    assert_eq!(delete(slot::CONSOLE), Ok(0));
-    assert_eq!(write(slot::CONSOLE, b"no"), Err(Error::BadSlot));
-    let printed = writeln!(
-        Server,
-        "the console server prints this, and more than 32 bytes"
-    );
-    assert!(printed.is_ok());
 }
 
 /// The server sees by which capability it is called.

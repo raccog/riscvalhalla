@@ -8,6 +8,7 @@ mod csr;
 mod machine;
 mod memory;
 mod paging;
+mod plic;
 mod syscall;
 mod timer;
 mod trap;
@@ -63,14 +64,14 @@ extern "C" fn kernel_main() -> ! {
     println!("hello from supervisor mode");
     paging::make_kernel_tables();
     paging::enable();
+    plic::reset();
     trap::enable_interrupts();
     machine::interrupt(1);
     // Not for longer than a turn, as a design with one core has no core 1.
     timer::set(timer::now() + timer::TURN);
-    while !CORE_1_IS_UP.load(Relaxed) && !trap::wait() {
+    while !CORE_1_IS_UP.load(Relaxed) && !trap::wait().timer {
         core::hint::spin_loop();
     }
-    timer::stop();
     user::run()
 }
 

@@ -4,15 +4,16 @@
 //! arguments are valid.
 
 use abi::{Error, operation, right};
-use capability::thread::{Endpoint, Scheduler, Thread};
-use capability::{Capability, Object, Slot, Table};
+use capability::thread::signal::Notification;
+use capability::thread::{Endpoint, Thread};
+use capability::{Capability, Frame, Object, Slot, Table};
 
-use crate::uart::Uart;
-use crate::{println, trap};
+use crate::user::Scheduler;
+use crate::{paging, println, trap};
 
 /// Makes the system call that the running thread's registers ask for, and writes what it
 /// returns. Another thread may be running then.
-pub fn call(scheduler: &Scheduler<'static>, thread: &'static Thread<'static>) {
+pub fn call(scheduler: &Scheduler, thread: &'static Thread<'static>) {
     let x = |number: usize| thread.context.registers[number].get();
     let pc = thread.context.pc.get();
     // Past the ECALL, before the thread may have to wait.
@@ -43,7 +44,7 @@ enum Outcome {
 }
 
 struct Call<'k> {
-    scheduler: &'k Scheduler<'static>,
+    scheduler: &'k Scheduler,
     /// The caller.
     thread: &'static Thread<'static>,
     operation: usize,
@@ -75,18 +76,47 @@ impl Call<'_> {
                 };
                 self.cap_table(capability, target)
             }
-            operation::CONSOLE_WRITE | operation::CONSOLE_READ => {
-                let Object::Console = capability.object else {
-                    return Err(Error::WrongKind);
-                };
-                self.console(capability)
-            }
-            operation::THREAD_EXIT..=operation::THREAD_YIELD => {
+            operation::THREAD_EXIT..=operation::THREAD_BIND => {
                 let Object::Thread(thread) = capability.object else {
                     return Err(Error::WrongKind);
                 };
                 allow(capability, right::CONTROL)?;
                 self.control(thread)
+            }
+            operation::FRAME_MAP | operation::FRAME_UNMAP => {
+                let Object::Frame(frame) = capability.object else {
+                    return Err(Error::WrongKind);
+                };
+                self.frame(capability, self.thread.table.slot(slot)?, frame)
+            }
+            operation::NOTIFICATION_WAIT | operation::NOTIFICATION_SET_TIMER => {
+                let (slot, notification) = self.notification(slot, right::WAIT)?;
+                if self.operation == operation::NOTIFICATION_SET_TIMER {
+                    self.scheduler.set_timer(notification, self.arguments[0]);
+                    return Ok(Outcome::Done(0));
+                }
+                let signals = self.scheduler.wait_for_signals(slot, notification)?;
+                Ok(signals.map_or(Outcome::Left, Outcome::Done))
+            }
+            operation::IRQ_BIND | operation::IRQ_ACKNOWLEDGE => {
+                let Object::Irq(irq) = capability.object else {
+                    return Err(Error::WrongKind);
+                };
+                allow(capability, right::CONTROL)?;
+                if self.operation == operation::IRQ_ACKNOWLEDGE {
+                    self.scheduler.acknowledge(irq)?;
+                    return Ok(Outcome::Done(0));
+                }
+                let [notification, signal, ..] = self.arguments;
+                let (by, notification) = self.notification(notification, right::SIGNAL)?;
+                // The last one is the timer's.
+                if signal >= 63 {
+                    return Err(Error::BadArgument);
+                }
+                let slots = [self.thread.table.slot(slot)?, by];
+                self.scheduler
+                    .bind_irq(irq, notification, 1 << signal, slots)?;
+                Ok(Outcome::Done(0))
             }
             operation::ENDPOINT_CALL => {
                 let by = self.endpoint(slot, right::SEND)?;
@@ -138,6 +168,49 @@ impl Call<'_> {
         })
     }
 
+    fn notification(
+        &self,
+        slot: usize,
+        right: u8,
+    ) -> Result<(&'static Slot<'static>, &'static Notification<'static>), Error> {
+        let capability = self.thread.table.get(slot)?;
+        let Object::Notification(notification) = capability.object else {
+            return Err(Error::WrongKind);
+        };
+        allow(capability, right)?;
+        Ok((self.thread.table.slot(slot)?, notification))
+    }
+
+    fn frame(
+        &self,
+        capability: Capability,
+        slot: &'static Slot<'static>,
+        frame: Frame,
+    ) -> Result<Outcome, Error> {
+        if self.operation == operation::FRAME_UNMAP {
+            paging::unmap_device(frame);
+            slot.set_frame(frame.unmapped());
+            return Ok(Outcome::Done(0));
+        }
+        let [space, address, rights, ..] = self.arguments;
+        let rights = u8::try_from(rights).map_err(|_| Error::BadArgument)?;
+        if rights & !capability.rights != 0 {
+            return Err(Error::NoRight);
+        }
+        let capability = self.thread.table.get(space)?;
+        let Object::AddressSpace(space) = capability.object else {
+            return Err(Error::WrongKind);
+        };
+        allow(capability, right::MAP)?;
+        // Sv39 has no pages that can only be written.
+        if rights & right::READ == 0 {
+            return Err(Error::BadArgument);
+        }
+        let write = rights & right::WRITE != 0;
+        slot.set_frame(paging::map_device(space, address, frame, write)?);
+        Ok(Outcome::Done(0))
+    }
+
     /// `target` is the table that the capability is to.
     fn cap_table(
         &self,
@@ -187,28 +260,14 @@ impl Call<'_> {
             self.scheduler.exit();
             return Ok(Outcome::Left);
         }
-        self.scheduler.end_turn();
+        if self.operation == operation::THREAD_YIELD {
+            self.scheduler.end_turn();
+        } else if self.arguments[0] == 0 {
+            self.scheduler.unbind_thread();
+        } else {
+            let (slot, notification) = self.notification(self.arguments[0], right::WAIT)?;
+            self.scheduler.bind_thread(slot, notification)?;
+        }
         Ok(Outcome::Done(0))
-    }
-
-    fn console(&self, capability: Capability) -> Result<Outcome, Error> {
-        if self.operation == operation::CONSOLE_READ {
-            allow(capability, right::READ)?;
-            let byte = Uart.receive().ok_or(Error::WouldBlock)?;
-            return Ok(Outcome::Done(byte.into()));
-        }
-        allow(capability, right::WRITE)?;
-        let [count, low, high, ..] = self.arguments;
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&low.to_le_bytes());
-        bytes[8..].copy_from_slice(&high.to_le_bytes());
-        let bytes = match count {
-            0 => return Err(Error::BadArgument),
-            _ => bytes.get(..count).ok_or(Error::BadArgument)?,
-        };
-        match Uart.send_all(bytes) {
-            true => Ok(Outcome::Done(count)),
-            false => Err(Error::WouldBlock),
-        }
     }
 }

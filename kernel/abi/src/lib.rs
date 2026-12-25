@@ -12,6 +12,16 @@
 
 #![no_std]
 
+/// Ticks of `time` in a second, which programs may read. Nothing tells the kernel, so it is a
+/// build setting: 12 MHz is the board's. In simulation a second means nothing.
+pub const TIME_HZ: usize = match option_env!("KERNEL_TIME_HZ") {
+    None => 12_000_000,
+    Some(text) => match usize::from_str_radix(text, 10) {
+        Ok(frequency) => frequency,
+        Err(_) => panic!("KERNEL_TIME_HZ is not a number"),
+    },
+};
+
 /// The operations. The first hexadecimal digit is for the kind of object.
 pub mod operation {
     /// To a slot of this table, from one of the caller's table, with these rights at most.
@@ -26,22 +36,32 @@ pub mod operation {
     pub const CAP_TABLE_INSPECT: usize = 0x14;
     /// As `CAP_TABLE_COPY`, of an endpoint that has no label, and a label for the copy.
     pub const CAP_TABLE_LABEL: usize = 0x15;
-    /// Takes how many bytes, 1 to 16, and the bytes in the next two registers, the first in the
-    /// lowest bits. Returns how many it has sent.
-    pub const CONSOLE_WRITE: usize = 0x20;
-    /// Returns a byte.
-    pub const CONSOLE_READ: usize = 0x21;
     /// Of the caller. Takes a code, which the kernel prints.
     pub const THREAD_EXIT: usize = 0x30;
     /// Of a thread that has never run.
     pub const THREAD_START: usize = 0x31;
     /// Of the caller. Returns after all others that can run had a turn.
     pub const THREAD_YIELD: usize = 0x32;
+    /// Of the caller. Takes the slot of a notification, or 0 for none. From then on, a receive
+    /// also ends with `Error::Signalled` when that has signals, which are then in a1.
+    pub const THREAD_BIND: usize = 0x33;
+    /// Takes the slot of an address space, an address in `DEVICES`, and rights. The capability
+    /// can be mapped once.
+    pub const FRAME_MAP: usize = 0x50;
+    pub const FRAME_UNMAP: usize = 0x51;
     /// Sends a message, and waits for the answer, which is another. a6 is to be 0.
     pub const ENDPOINT_CALL: usize = 0x60;
     /// Takes an empty slot of the caller's table, and waits for a message. The slot then has the
     /// capability to answer it, and a6 the label that it came with. a2 is to be 0.
     pub const ENDPOINT_RECEIVE: usize = 0x61;
+    /// Of what is bound to the caller. Waits for signals, and returns and clears them.
+    pub const NOTIFICATION_WAIT: usize = 0x71;
+    /// Takes the `time` for the signal `TIMER`, or all ones for none.
+    pub const NOTIFICATION_SET_TIMER: usize = 0x72;
+    /// Takes the slot of a notification, and which of its bits the interrupt is to set, 0 to 62.
+    pub const IRQ_BIND: usize = 0x80;
+    /// The interrupt can come again. It does so at once if the device still asks for it.
+    pub const IRQ_ACKNOWLEDGE: usize = 0x81;
     /// Answers with a message, once.
     pub const REPLY_SEND: usize = 0x90;
     /// The same, and then receives from the endpoint in the slot that a6 has. The capability to
@@ -49,22 +69,30 @@ pub mod operation {
     pub const REPLY_SEND_AND_RECEIVE: usize = 0x91;
 }
 
+/// Where a program can have device pages.
+pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
+
+/// The signal of a notification's own timer.
+pub const TIMER: usize = 1 << 63;
+
 /// Kinds of objects, as `CAP_TABLE_INSPECT` has them.
 pub mod kind {
     pub const CAP_TABLE: usize = 1;
-    pub const CONSOLE: usize = 2;
     pub const THREAD: usize = 3;
     pub const ADDRESS_SPACE: usize = 4;
+    pub const FRAME: usize = 5;
     pub const ENDPOINT: usize = 6;
+    pub const NOTIFICATION: usize = 7;
+    pub const IRQ: usize = 8;
     pub const REPLY: usize = 9;
 }
 
 /// A byte of rights. What a bit allows depends on the kind of object.
 pub mod right {
-    /// Of a table and the console.
+    /// Of a table and a frame.
     pub const READ: u8 = 1 << 0;
     pub const WRITE: u8 = 1 << 1;
-    /// Of a thread.
+    /// Of a thread and an interrupt.
     pub const CONTROL: u8 = 1 << 0;
     /// Of an address space.
     pub const MAP: u8 = 1 << 0;
@@ -72,6 +100,9 @@ pub mod right {
     pub const SEND: u8 = 1 << 0;
     /// Of an endpoint.
     pub const RECEIVE: u8 = 1 << 1;
+    /// Of a notification.
+    pub const SIGNAL: u8 = 1 << 0;
+    pub const WAIT: u8 = 1 << 1;
 }
 
 /// Where programs find their capabilities. Slot 0 is always empty, in every table. The second
@@ -80,24 +111,34 @@ pub mod slot {
     pub const CAP_TABLE: usize = 1;
     pub const ADDRESS_SPACE: usize = 2;
     pub const THREAD: usize = 3;
-    pub const CONSOLE: usize = 4;
     /// Two endpoints. The console server receives from the first.
     pub const ENDPOINT: usize = 5;
     pub const ENDPOINT_2: usize = 6;
+    pub const ENDPOINT_3: usize = 7;
     /// What the second program is. Its thread is to be started.
     pub const SECOND_CAP_TABLE: usize = 8;
     pub const SECOND_ADDRESS_SPACE: usize = 9;
     pub const SECOND_THREAD: usize = 10;
+    /// The serial line: a frame, its interrupt, and a notification for that.
+    pub const UART: usize = 11;
+    pub const UART_IRQ: usize = 12;
+    pub const NOTIFICATION: usize = 13;
+    /// What the third program is, if there is one.
+    pub const THIRD_CAP_TABLE: usize = 32;
+    pub const THIRD_ADDRESS_SPACE: usize = 33;
+    pub const THIRD_THREAD: usize = 34;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
 pub mod console {
     /// Prints. Added to this are 256 times how many bytes, which are at most 32, in a2 to a5.
-    /// The answer is how many it has printed.
+    /// The answer is how many it has taken, and comes once it has room for them.
     pub const PRINT: usize = 1;
     pub const MOST: usize = 32;
     /// Answers with the caller's label.
     pub const LABEL: usize = 2;
+    /// Answers with how many bytes are in a2 to a5, 1 to 32, once something has been typed.
+    pub const READ: usize = 3;
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.
@@ -114,14 +155,16 @@ pub enum Error {
     BadArgument = 4,
     /// The slot to write to is not empty.
     SlotInUse = 5,
-    /// Not now, but maybe later.
+    /// Not now, but maybe later. No operation returns this now.
     WouldBlock = 6,
     /// What the call was waiting for was taken away.
     Gone = 7,
+    /// A signal ended the wait. a1 has all that there were.
+    Signalled = 8,
 }
 
 impl Error {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BadSlot,
         Self::WrongKind,
         Self::NoRight,
@@ -129,5 +172,6 @@ impl Error {
         Self::SlotInUse,
         Self::WouldBlock,
         Self::Gone,
+        Self::Signalled,
     ];
 }
