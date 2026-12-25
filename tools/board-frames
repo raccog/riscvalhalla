@@ -1,0 +1,158 @@
+#!/usr/bin/python3 -I
+"""Sends test frames to the board, and says which of them come back.
+
+The microkernel sends back every frame of EtherType 0x88b5, which is reserved for experiments, with
+the addresses swapped. To send those takes root, so what it does as root, and what it can be
+asked for, is little:
+
+- As root it opens one raw socket for that type, and then gives root up for good, before it looks
+  at what it was asked for.
+- It sends only that type, from the interface's own address, to one unicast address. What is in a
+  frame comes from a generator of random numbers.
+- It sends 60 to 1514 bytes in a frame, at most 1000 frames, and ends within a minute.
+- It gets only frames of that type, and only tells how many were right.
+- It writes no file and runs no other program.
+
+The board has to be running target/kernel.elf:
+
+    sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100
+"""
+import os
+import socket
+import sys
+
+TYPE = 0x88B5
+SHORTEST, LONGEST, MOST, SECONDS = 60, 1514, 1000, 60
+
+
+def open_as_root():
+    """All that runs as root."""
+    uid, gid = int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
+    if os.geteuid() != 0 or uid <= 0 or gid <= 0:
+        sys.exit("board-frames: run this with sudo, from your own user")
+    # Of no type, it gets nothing until it is bound.
+    raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3 or os.getgroups():
+        os._exit(2)
+    # What is printed must not go into the socket, if it has the number of a closed output.
+    if raw.fileno() <= 2:
+        os._exit(2)
+    return raw
+
+
+def parse(arguments):
+    import argparse
+    import re
+
+    def within(least, most):
+        def number(text):
+            if not re.fullmatch("[0-9]{1,10}", text) or not least <= int(text) <= most:
+                raise argparse.ArgumentTypeError(f"not a number from {least} to {most}")
+            return int(text)
+        return number
+
+    def unicast(text):
+        if not re.fullmatch("[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", text):
+            raise argparse.ArgumentTypeError("not a MAC address")
+        address = bytes.fromhex(text.replace(":", ""))
+        if address[0] & 1 or not any(address):
+            raise argparse.ArgumentTypeError("not a unicast address")
+        return address
+
+    def lengths(text):
+        length, times, count = text.partition("x")
+        return [within(SHORTEST, LONGEST)(length)] * (within(1, MOST)(count) if times else 1)
+
+    parser = argparse.ArgumentParser(prog="board-frames", allow_abbrev=False,
+                                     description=__doc__.split("\n\n")[0])
+    parser.add_argument("--gap", type=within(0, 1_000_000), default=0, metavar="US",
+                        help="microseconds from one frame to the next (%(default)s)")
+    parser.add_argument("--wait", type=within(1, 5000), default=500, metavar="MS",
+                        help="how long nothing has to come for it to end (%(default)s)")
+    parser.add_argument("--seed", type=within(0, 2**31), default=1, help="(%(default)s)")
+    parser.add_argument("--hold", action="store_true",
+                        help="say when it is ready, and start when a line comes in")
+    parser.add_argument("interface", help="such as enp6s0")
+    parser.add_argument("mac", type=unicast, help="the board's address")
+    parser.add_argument("lengths", type=lengths, nargs="+", metavar="LENGTH[xCOUNT]",
+                        help="of the frames, without their CRC")
+    args = parser.parse_args(arguments)
+    args.lengths = sum(args.lengths, [])
+    if len(args.lengths) > MOST:
+        parser.error(f"more than {MOST} frames")
+    return args
+
+
+def exchange(raw, own, args):
+    """Sends the frames, and compares what comes back."""
+    import random
+    import select
+    import time
+    rng = random.Random(args.seed)
+    kind = TYPE.to_bytes(2, "big")
+    frames = [args.mac + own + kind + rng.randbytes(length - 14) for length in args.lengths]
+    sent_at, took, arrived = [], [], set()
+    if args.hold:
+        print("ready", flush=True)
+        sys.stdin.readline()
+    wrong = following = 0
+    begin = last = time.monotonic()
+    while len(sent_at) < len(frames) or (
+            len(arrived) + wrong < len(frames) and time.monotonic() - last < args.wait / 1000):
+        sending = len(sent_at) < len(frames)
+        if sending and time.monotonic() >= begin + len(sent_at) * args.gap / 1e6:
+            at = time.monotonic()
+            try:
+                raw.send(frames[len(sent_at)])
+                sent_at.append(at)
+                last = at
+            except BlockingIOError:
+                pass
+        while select.select([raw], [], [], 0 if sending else 0.001)[0]:
+            back = raw.recv(2048)
+            if back[6:12] != args.mac:
+                continue
+            last = time.monotonic()
+            # One of those that were sent after the last that came back.
+            i = next((i for i in range(following, len(sent_at))
+                      if back == own + args.mac + frames[i][12:]), None)
+            if i is None:
+                wrong += 1
+                print(f"wrong: {len(back)} bytes")
+            else:
+                arrived.add(i)
+                took.append(round((last - sent_at[i]) * 1e6))
+                following = i + 1
+            sending = len(sent_at) < len(frames)
+            if sending:
+                break
+    lost = [i for i in range(len(frames)) if i not in arrived]
+    times = f", back after {min(took)} to {max(took)} us" if took else ""
+    print(f"sent {len(frames)}, right {len(arrived)}, wrong {wrong}, lost {len(lost)}{times}, "
+          f"all in {round((last - begin) * 1e6)} us")
+    if lost:
+        print("lost:", *lost)
+    return not lost and not wrong
+
+
+def main():
+    raw = open_as_root()
+    import signal
+    signal.alarm(SECONDS)
+    args = parse(sys.argv[1:])
+    raw.setblocking(False)
+    try:
+        raw.bind((args.interface, TYPE))
+    except OSError as error:
+        sys.exit(f"board-frames: {args.interface}: {error.strerror}")
+    _, _, _, hardware, own = raw.getsockname()
+    if hardware != 1:
+        sys.exit(f"board-frames: {args.interface} is not Ethernet")
+    sys.exit(0 if exchange(raw, own, args) else 1)
+
+
+if __name__ == "__main__":
+    main()

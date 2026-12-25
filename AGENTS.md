@@ -1103,8 +1103,12 @@ make viewer-kernel                               # build it and step through it
   design, and checks what comes back: `kernel.elf`, `kernel-network.elf`, with a busy program and a
   server that faults, and `kernel-loopback.elf`, which sends 400 frames through the PHY's loopback.
   The last needs no network, so it is also the one for the board: `make netboot
-  ELF=target/kernel-loopback.elf`, where it passed (2026-12-25). Frames over the board's real
-  network have not been tried yet.
+  ELF=target/kernel-loopback.elf`, where it passed (2026-12-25).
+- `tools/board-frames` sends frames of that EtherType to the board over the real network, and says
+  which come back. The board has to be running `target/kernel.elf`, as most of the others do not
+  answer: `sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100`, with the interface of
+  this computer and the board's address. All 101 came back (2026-12-25). Bursts beside a busy
+  program have not been tried on the board.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
