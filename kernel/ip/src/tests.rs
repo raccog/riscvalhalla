@@ -9,8 +9,12 @@ use crate::ethernet::{self, BROADCAST, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame};
 use crate::fake::FakeLink;
 use crate::icmp;
 use crate::ipv4;
+use crate::tcp::{
+    self, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, INITIAL_RTO, MAX_CONNECTIONS,
+    MAX_LISTENERS, MAX_RETRIES, MSS, RX_BUF_SIZE, TIME_WAIT_DURATION,
+};
 use crate::udp;
-use crate::{FRAME, Link, Stack, parse_ipv4};
+use crate::{Connection, FRAME, Link, Stack, parse_ipv4};
 
 const MAC: [u8; 6] = [0x02, 0x72, 0x76, 0x68, 0x61, 0x37];
 const IP: [u8; 4] = [10, 1, 2, 77];
@@ -1628,4 +1632,974 @@ fn dhcp_retries_when_link_is_full() {
     assert_eq!(stack.poll(&mut link, 200), Some(200 + INITIAL_RETRY));
     assert_eq!(link.sent.len(), 1);
     assert_eq!(parse_client_dhcp(&link.sent[0]).msg_type, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; FRAME];
+    let len = tcp::write_segment(
+        &mut buf, dst_mac, src_mac, src_ip, dst_ip, 1, src_port, dst_port, seq, ack, flags, window,
+        mss, payload,
+    )
+    .unwrap();
+    buf.truncate(len);
+    buf
+}
+
+struct OwnedTcp {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    payload: Vec<u8>,
+}
+
+fn parse_tcp_frame(frame_bytes: &[u8]) -> ((), OwnedTcp) {
+    let eth = Frame::parse(frame_bytes).expect("valid ethernet");
+    assert_eq!(eth.ethertype, ETHERTYPE_IPV4);
+    let ip = ipv4::Packet::parse(eth.payload).expect("valid ipv4");
+    assert_eq!(ip.protocol, ipv4::PROTO_TCP);
+    let seg = tcp::Segment::parse(ip.src, ip.dst, ip.payload).expect("valid tcp");
+    (
+        (),
+        OwnedTcp {
+            seq: seg.seq,
+            ack: seg.ack,
+            flags: seg.flags,
+            window: seg.window,
+            mss: seg.mss,
+            payload: seg.payload.to_vec(),
+        },
+    )
+}
+
+/// Completes a clean 3-way handshake from `PEER_IP:client_port` to `IP:server_port`, returning
+/// `(connection, client_next_seq, server_next_seq)`.
+fn tcp_connect(
+    stack: &mut Stack,
+    link: &mut FakeLink,
+    client_port: u16,
+    server_port: u16,
+    client_iss: u32,
+    window: u16,
+    now: u64,
+) -> (Connection, u32, u32) {
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        client_port,
+        server_port,
+        client_iss,
+        0,
+        FLAG_SYN,
+        window,
+        Some(MSS),
+        &[],
+    ));
+    stack.poll(link, now);
+    assert_eq!(link.sent.len(), 1);
+    let (_, syn_ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(syn_ack.flags, FLAG_SYN | FLAG_ACK);
+    assert_eq!(syn_ack.ack, client_iss.wrapping_add(1));
+    assert_eq!(syn_ack.mss, Some(MSS));
+
+    let client_seq = client_iss.wrapping_add(1);
+    let server_seq = syn_ack.seq.wrapping_add(1);
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        client_port,
+        server_port,
+        client_seq,
+        server_seq,
+        FLAG_ACK,
+        window,
+        None,
+        &[],
+    ));
+    stack.poll(link, now + 100);
+    assert!(link.sent.is_empty());
+    let conn = stack.accept(server_port).expect("accepted connection");
+    (conn, client_seq, server_seq)
+}
+
+#[test]
+fn tcp_handshake_echo_and_graceful_close() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 1, IP);
+    assert!(stack.listen(23));
+    assert_eq!(stack.accept(23), None);
+
+    let (conn, mut c_seq, mut s_seq) = tcp_connect(&mut stack, &mut link, 40_000, 23, 1_000, 4096, 0);
+    // Second accept returns None until another connection opens.
+    assert_eq!(stack.accept(23), None);
+    let mut buf = [0u8; 64];
+    assert_eq!(stack.read(conn, &mut buf), None);
+
+    // Client sends a line.
+    let line = b"hello microkernel\n";
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        40_000,
+        23,
+        c_seq,
+        s_seq,
+        FLAG_ACK | FLAG_PSH,
+        4096,
+        None,
+        line,
+    ));
+    c_seq = c_seq.wrapping_add(line.len() as u32);
+    stack.poll(&mut link, 1_000);
+    // Stack ACKs the received line.
+    assert_eq!(link.sent.len(), 1);
+    let (_, ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(ack.flags, FLAG_ACK);
+    assert_eq!(ack.ack, c_seq);
+
+    // Server reads and echoes the line back.
+    assert_eq!(stack.read(conn, &mut buf), Some(line.len()));
+    assert_eq!(&buf[..line.len()], line);
+    assert_eq!(stack.read(conn, &mut buf), None);
+    assert_eq!(stack.write(conn, line), line.len());
+    stack.poll(&mut link, 2_000);
+
+    assert_eq!(link.sent.len(), 1);
+    let (_, data_seg) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(data_seg.seq, s_seq);
+    assert_eq!(data_seg.ack, c_seq);
+    assert_eq!(data_seg.flags, FLAG_ACK | FLAG_PSH);
+    assert_eq!(data_seg.payload, line);
+    s_seq = s_seq.wrapping_add(line.len() as u32);
+
+    // Client ACKs echoed data and sends FIN.
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        40_000,
+        23,
+        c_seq,
+        s_seq,
+        FLAG_ACK | FLAG_FIN,
+        4096,
+        None,
+        &[],
+    ));
+    c_seq = c_seq.wrapping_add(1);
+    stack.poll(&mut link, 3_000);
+    assert_eq!(link.sent.len(), 1);
+    let (_, fin_ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(fin_ack.flags, FLAG_ACK);
+    assert_eq!(fin_ack.ack, c_seq);
+
+    // Application sees EOF and closes its side -> stack sends FIN.
+    assert_eq!(stack.read(conn, &mut buf), Some(0));
+    stack.close(conn);
+    stack.poll(&mut link, 4_000);
+    assert_eq!(link.sent.len(), 1);
+    let (_, our_fin) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(our_fin.flags, FLAG_ACK | FLAG_FIN);
+    assert_eq!(our_fin.seq, s_seq);
+    s_seq = s_seq.wrapping_add(1);
+
+    // Client ACKs our FIN -> connection fully closed.
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        40_000,
+        23,
+        c_seq,
+        s_seq,
+        FLAG_ACK,
+        4096,
+        None,
+        &[],
+    ));
+    assert_eq!(stack.poll(&mut link, 5_000), None);
+    assert!(link.sent.is_empty());
+    // Stale handle is closed.
+    assert_eq!(stack.read(conn, &mut buf), Some(0));
+    assert_eq!(stack.write(conn, b"x"), 0);
+}
+
+#[test]
+fn tcp_server_initiated_close_flushes_pending_data() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 2, IP);
+    assert!(stack.listen(80));
+
+    let (conn, mut c_seq, mut s_seq) = tcp_connect(&mut stack, &mut link, 41_000, 80, 500, 4096, 0);
+
+    // Write goodbye payload and immediately call close() before poll().
+    let msg = b"goodbye";
+    assert_eq!(stack.write(conn, msg), msg.len());
+    stack.close(conn);
+    assert_eq!(stack.write(conn, b"more"), 0);
+
+    let timer = stack.poll(&mut link, 1_000);
+    assert!(timer.is_some());
+    assert_eq!(link.sent.len(), 1);
+    let (_, seg) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(seg.seq, s_seq);
+    assert_eq!(seg.payload, msg);
+    assert_eq!(seg.flags, FLAG_ACK | FLAG_PSH | FLAG_FIN);
+    s_seq = s_seq.wrapping_add(msg.len() as u32 + 1);
+
+    // Client ACKs our data + FIN and sends its own FIN in one segment.
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        41_000,
+        80,
+        c_seq,
+        s_seq,
+        FLAG_ACK | FLAG_FIN,
+        4096,
+        None,
+        &[],
+    ));
+    c_seq = c_seq.wrapping_add(1);
+    let tw_end = stack.poll(&mut link, 2_000);
+    assert_eq!(tw_end, Some(2_000 + TIME_WAIT_DURATION));
+    assert_eq!(link.sent.len(), 1);
+    let (_, final_ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(final_ack.flags, FLAG_ACK);
+    assert_eq!(final_ack.ack, c_seq);
+
+    // After TIME_WAIT expires, timer is cleared and slot is freed.
+    assert_eq!(stack.poll(&mut link, 2_000 + TIME_WAIT_DURATION), None);
+    assert!(link.sent.is_empty());
+}
+
+#[test]
+fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 3, IP);
+    assert!(stack.listen(23));
+
+    // SYN to closed port 9999 -> RST|ACK.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_000, 9999, 777, 0, FLAG_SYN, 4096, None, &[],
+    ));
+    stack.poll(&mut link, 0);
+    assert_eq!(link.sent.len(), 1);
+    let (_, rst) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(rst.flags, FLAG_RST | FLAG_ACK);
+    assert_eq!(rst.seq, 0);
+    assert_eq!(rst.ack, 778);
+
+    // Stray ACK to closed port -> RST with seq = seg.ack.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_001, 9999, 10, 4242, FLAG_ACK, 4096, None, &[],
+    ));
+    stack.poll(&mut link, 100);
+    assert_eq!(link.sent.len(), 1);
+    let (_, rst) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(rst.flags, FLAG_RST);
+    assert_eq!(rst.seq, 4242);
+
+    // RST to closed port -> no response.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_002, 9999, 10, 0, FLAG_RST, 0, None, &[],
+    ));
+    // Bad TCP checksum -> silently dropped.
+    let mut bad = build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_003, 23, 10, 0, FLAG_SYN, 4096, None, &[],
+    );
+    *bad.last_mut().unwrap() ^= 0xff;
+    link.put(&bad);
+    stack.poll(&mut link, 200);
+    assert!(link.sent.is_empty());
+
+    // RST on an active connection transitions it to Closed; read returns Some(0) until close().
+    let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 50_004, 23, 100, 4096, 300);
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_004, 23, c_seq, s_seq, FLAG_RST, 0, None, &[],
+    ));
+    stack.poll(&mut link, 400);
+    assert!(link.sent.is_empty());
+    let mut buf = [0u8; 8];
+    assert_eq!(stack.read(conn, &mut buf), Some(0));
+    assert_eq!(stack.write(conn, b"nope"), 0);
+    stack.close(conn);
+}
+
+#[test]
+fn tcp_listen_limits_and_multiple_connections() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 4, IP);
+
+    assert!(!stack.listen(0));
+    for p in 1..=MAX_LISTENERS as u16 {
+        assert!(stack.listen(1000 + p));
+    }
+    // Re-listening on an existing port is idempotent.
+    assert!(stack.listen(1001));
+    // Beyond MAX_LISTENERS returns false.
+    assert!(!stack.listen(2000));
+
+    // Open MAX_CONNECTIONS concurrent connections.
+    let mut conns = Vec::new();
+    for i in 0..MAX_CONNECTIONS {
+        let port = 1001 + (i as u16);
+        let (conn, c_seq, s_seq) =
+            tcp_connect(&mut stack, &mut link, 30_000 + i as u16, port, 100 * i as u32, 4096, 0);
+        conns.push((conn, port, 30_000 + i as u16, c_seq, s_seq));
+    }
+
+    // Send distinct messages on each connection and verify isolation.
+    for (i, &(conn, port, c_port, c_seq, s_seq)) in conns.iter().enumerate() {
+        let payload = [b'A' + i as u8; 16];
+        link.put(&build_tcp_frame(
+            PEER_MAC, MAC, PEER_IP, IP, c_port, port, c_seq, s_seq, FLAG_ACK, 4096, None, &payload,
+        ));
+        stack.poll(&mut link, 1_000);
+        link.sent.clear();
+        let mut buf = [0u8; 32];
+        assert_eq!(stack.read(conn, &mut buf), Some(16));
+        assert_eq!(&buf[..16], &payload);
+    }
+
+    // Close all connections via RST and confirm a fresh connection can reuse the slots.
+    for &(conn, port, c_port, c_seq, s_seq) in &conns {
+        link.put(&build_tcp_frame(
+            PEER_MAC,
+            MAC,
+            PEER_IP,
+            IP,
+            c_port,
+            port,
+            c_seq + 16,
+            s_seq,
+            FLAG_RST,
+            0,
+            None,
+            &[],
+        ));
+        stack.poll(&mut link, 2_000);
+        stack.close(conn);
+    }
+    let (reused, _, _) = tcp_connect(&mut stack, &mut link, 39_999, 1001, 999, 4096, 3_000);
+    // Old handle from slot 0 must NOT read from or close the new connection!
+    assert_ne!(reused, conns[0].0);
+    let mut buf = [0u8; 8];
+    assert_eq!(stack.read(conns[0].0, &mut buf), Some(0));
+    stack.close(conns[0].0);
+    assert_eq!(stack.read(reused, &mut buf), None);
+}
+
+#[test]
+fn tcp_out_of_order_overlapping_reassembly_and_ooo_fin() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 5, IP);
+    assert!(stack.listen(23));
+
+    let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 42_000, 23, 10_000, 4096, 0);
+    let full: Vec<u8> = (0..30u8).collect();
+
+    // Send [20..30) + FIN first (both OOO!).
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        42_000,
+        23,
+        c_seq + 20,
+        s_seq,
+        FLAG_ACK | FLAG_FIN,
+        4096,
+        None,
+        &full[20..30],
+    ));
+    // Send [10..20) next.
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        42_000,
+        23,
+        c_seq + 10,
+        s_seq,
+        FLAG_ACK,
+        4096,
+        None,
+        &full[10..20],
+    ));
+    // Send overlapping [5..15) next.
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        42_000,
+        23,
+        c_seq + 5,
+        s_seq,
+        FLAG_ACK,
+        4096,
+        None,
+        &full[5..15],
+    ));
+    stack.poll(&mut link, 1_000);
+    // ACK must still name c_seq (gap [0..5) missing).
+    assert_eq!(link.sent.len(), 1);
+    let (_, dup_ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(dup_ack.ack, c_seq);
+    let mut out = [0u8; 64];
+    assert_eq!(stack.read(conn, &mut out), None);
+
+    // Now fill [0..5) -> all 30 bytes AND the buffered FIN become contiguous!
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        42_000,
+        23,
+        c_seq,
+        s_seq,
+        FLAG_ACK,
+        4096,
+        None,
+        &full[0..5],
+    ));
+    stack.poll(&mut link, 2_000);
+    assert_eq!(link.sent.len(), 1);
+    let (_, ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(ack.ack, c_seq + 31); // 30 bytes + 1 for FIN
+
+    // Read in two pieces; EOF only after all 30 bytes are drained.
+    assert_eq!(stack.read(conn, &mut out[..12]), Some(12));
+    assert_eq!(&out[..12], &full[..12]);
+    assert_eq!(stack.read(conn, &mut out[12..]), Some(18));
+    assert_eq!(&out[..30], &full[..]);
+    assert_eq!(stack.read(conn, &mut out), Some(0));
+}
+
+#[test]
+fn tcp_retransmits_syn_ack_data_and_fast_retransmits() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 6, IP);
+    assert!(stack.listen(23));
+
+    // 1. Drop initial SYN-ACK -> RTO retransmits identical SYN-ACK.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 43_000, 23, 5_000, 0, FLAG_SYN, 4096, Some(MSS), &[],
+    ));
+    let t1 = stack.poll(&mut link, 1_000).expect("SYN-ACK RTO");
+    assert_eq!(t1, 1_000 + INITIAL_RTO);
+    let (_, first_sa) = parse_tcp_frame(&link.sent.remove(0));
+
+    let t2 = stack.poll(&mut link, t1).expect("backoff RTO");
+    assert_eq!(t2, t1 + INITIAL_RTO * 2);
+    assert_eq!(link.sent.len(), 1);
+    let (_, retry_sa) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(retry_sa.seq, first_sa.seq);
+    assert_eq!(retry_sa.ack, first_sa.ack);
+
+    // Complete handshake.
+    let c_seq = 5_001;
+    let s_seq = first_sa.seq.wrapping_add(1);
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 43_000, 23, c_seq, s_seq, FLAG_ACK, 4096, None, &[],
+    ));
+    stack.poll(&mut link, t1 + 100);
+    let conn = stack.accept(23).unwrap();
+
+    // 2. Write two segments; pretend segment 1 is lost and client sends 3 dup-ACKs for s_seq.
+    let data = vec![0x42u8; 2000];
+    assert_eq!(stack.write(conn, &data), 2000);
+    let rto = stack.poll(&mut link, t1 + 200).unwrap();
+    assert_eq!(link.sent.len(), 2); // 1460 + 540 bytes
+    let (_, seg1) = parse_tcp_frame(&link.sent[0]);
+    assert_eq!(seg1.seq, s_seq);
+    assert_eq!(seg1.payload.len(), usize::from(MSS));
+    link.sent.clear();
+
+    // Send 3 duplicate ACKs before RTO -> immediate fast retransmit of seg1!
+    for i in 0..3 {
+        link.put(&build_tcp_frame(
+            PEER_MAC,
+            MAC,
+            PEER_IP,
+            IP,
+            43_000,
+            23,
+            c_seq,
+            s_seq,
+            FLAG_ACK,
+            4096,
+            None,
+            &[],
+        ));
+        stack.poll(&mut link, t1 + 300 + i * 10);
+    }
+    assert!(t1 + 320 < rto);
+    assert_eq!(link.sent.len(), 1);
+    let (_, fast_rtx) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(fast_rtx.seq, s_seq);
+    assert_eq!(fast_rtx.payload.len(), usize::from(MSS));
+
+    // 3. Drop everything until MAX_RETRIES -> connection declared lost.
+    let mut now = t1 + 320;
+    for _ in 0..=MAX_RETRIES {
+        let Some(next) = stack.poll(&mut link, now) else {
+            break;
+        };
+        link.sent.clear();
+        now = next;
+    }
+    stack.poll(&mut link, now);
+    let mut buf = [0u8; 16];
+    assert_eq!(stack.read(conn, &mut buf), Some(0));
+    stack.close(conn);
+}
+
+#[test]
+fn tcp_window_update_and_zero_window_probe() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 7, IP);
+    assert!(stack.listen(23));
+
+    let (conn, mut c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 44_000, 23, 2_000, 4096, 0);
+
+    // 1. Fill the stack's RX buffer completely -> advertised window drops to 0.
+    let mut remaining = RX_BUF_SIZE;
+    while remaining > 0 {
+        let chunk = remaining.min(1024);
+        link.put(&build_tcp_frame(
+            PEER_MAC,
+            MAC,
+            PEER_IP,
+            IP,
+            44_000,
+            23,
+            c_seq,
+            s_seq,
+            FLAG_ACK,
+            4096,
+            None,
+            &vec![0xaa; chunk],
+        ));
+        c_seq = c_seq.wrapping_add(chunk as u32);
+        remaining -= chunk;
+    }
+    stack.poll(&mut link, 1_000);
+    let (_, ack) = parse_tcp_frame(&link.sent.pop().unwrap());
+    link.sent.clear();
+    assert_eq!(ack.ack, c_seq);
+    assert_eq!(ack.window, 0);
+
+    // Reading RX buffer triggers an immediate window-update ACK on next poll.
+    let mut rx = vec![0u8; RX_BUF_SIZE];
+    assert_eq!(stack.read(conn, &mut rx), Some(RX_BUF_SIZE));
+    stack.poll(&mut link, 2_000);
+    assert_eq!(link.sent.len(), 1);
+    let (_, win_upd) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(win_upd.flags, FLAG_ACK);
+    assert_eq!(win_upd.window, RX_BUF_SIZE as u16);
+
+    // 2. Peer shrinks its window to 0 while server has data to send -> zero-window probe!
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 44_000, 23, c_seq, s_seq, FLAG_ACK, 0, None, &[],
+    ));
+    stack.poll(&mut link, 3_000);
+    assert!(link.sent.is_empty());
+
+    assert_eq!(stack.write(conn, b"probe-me"), 8);
+    let probe_at = stack.poll(&mut link, 4_000).expect("probe timer armed");
+    assert!(link.sent.is_empty()); // Held back while peer window == 0.
+
+    // At probe timeout, stack sends a 1-byte zero-window probe.
+    stack.poll(&mut link, probe_at);
+    assert_eq!(link.sent.len(), 1);
+    let (_, probe) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(probe.seq, s_seq);
+    assert_eq!(probe.payload, b"p");
+
+    // Peer opens window (without having accepted the probe byte) -> stack immediately sends all 8!
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 44_000, 23, c_seq, s_seq, FLAG_ACK, 4096, None, &[],
+    ));
+    stack.poll(&mut link, probe_at + 100);
+    assert!(!link.sent.is_empty());
+    let mut collected = vec![0u8; 8];
+    let mut covered = [false; 8];
+    for raw in link.sent.drain(..) {
+        let (_, seg) = parse_tcp_frame(&raw);
+        let off = seg.seq.wrapping_sub(s_seq) as usize;
+        for (k, &b) in seg.payload.iter().enumerate() {
+            collected[off + k] = b;
+            covered[off + k] = true;
+        }
+    }
+    assert!(covered.iter().all(|&c| c));
+    assert_eq!(&collected, b"probe-me");
+}
+
+#[test]
+fn tcp_sequence_number_wraparound() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 8, IP);
+    assert!(stack.listen(23));
+
+    // Start client ISN just before u32::MAX so data + OOO + FIN wrap across 0.
+    let iss = u32::MAX - 10;
+    let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 45_000, 23, iss, 4096, 0);
+    let data = b"0123456789abcdefghij"; // 20 bytes wrapping across 0
+
+    // Send second half [10..20) + FIN first (wrapped past 0), then first half [0..10).
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        45_000,
+        23,
+        c_seq.wrapping_add(10),
+        s_seq,
+        FLAG_ACK | FLAG_FIN,
+        4096,
+        None,
+        &data[10..20],
+    ));
+    stack.poll(&mut link, 1_000);
+    link.sent.clear();
+
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        45_000,
+        23,
+        c_seq,
+        s_seq,
+        FLAG_ACK,
+        4096,
+        None,
+        &data[0..10],
+    ));
+    stack.poll(&mut link, 2_000);
+    let (_, ack) = parse_tcp_frame(&link.sent.remove(0));
+    assert_eq!(ack.ack, c_seq.wrapping_add(21));
+
+    let mut out = [0u8; 32];
+    assert_eq!(stack.read(conn, &mut out), Some(20));
+    assert_eq!(&out[..20], data);
+    assert_eq!(stack.read(conn, &mut out), Some(0));
+}
+
+#[test]
+fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
+    use std::collections::BTreeMap;
+
+    // Small deterministic PRNG (xorshift64).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pct(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
+        }
+    }
+
+    // Deliver frames through a bad wire: ~12% drop, ~12% duplicate, ~20% reorder.
+    fn deliver_bad_wire(rng: &mut Rng, mut frames: Vec<Vec<u8>>, held: &mut Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        // Flush any previously held frames.
+        out.append(held);
+        for frame in frames.drain(..) {
+            if rng.pct(12) {
+                continue; // lost!
+            }
+            if rng.pct(12) {
+                out.push(frame.clone()); // duplicate!
+            }
+            if rng.pct(20) {
+                held.push(frame); // delayed / reordered!
+            } else {
+                out.push(frame);
+            }
+        }
+        out
+    }
+
+    for seed in [1u64, 2, 3] {
+        let mut rng = Rng(seed ^ 0xdead_beef_cafe_babe);
+        let mut link = FakeLink::new();
+        let mut stack = Stack::with_address(MAC, seed, IP);
+        assert!(stack.listen(23));
+
+        // 32 KiB payload with distinct pattern.
+        let total = 32 * 1024;
+        let to_send: Vec<u8> = (0..total).map(|i| ((i * 31 + seed as usize) & 0xff) as u8).collect();
+        let mut server_echo_buf = Vec::new();
+        let mut server_conn: Option<Connection> = None;
+        let mut server_closed = false;
+
+        // Simple test peer TCP client with sliding window, OOO reassembly, and retransmit.
+        let c_port = 55_000 + seed as u16;
+        let c_iss = 0xffff_f000u32.wrapping_add(seed as u32 * 1000); // forces wraparound too!
+        let mut c_snd_una = c_iss;
+        let mut c_snd_nxt = c_iss;
+        let mut c_syn_acked = false;
+        let mut c_fin_sent = false;
+        let mut c_fin_acked = false;
+        let mut c_rcv_nxt: Option<u32> = None;
+        let mut c_ooo: BTreeMap<u32, u8> = BTreeMap::new();
+        let mut c_received: Vec<u8> = Vec::new();
+        let mut c_peer_fin = false;
+        let mut c_peer_wnd: u16 = 0;
+        let mut c_rto_at: u64 = 0;
+
+        let mut held_to_server = Vec::new();
+        let mut held_to_client = Vec::new();
+        let mut now: u64 = 0;
+
+        for _step in 0..20_000 {
+            let mut client_out = Vec::new();
+
+            // Client transmission logic.
+            if !c_syn_acked {
+                if now >= c_rto_at {
+                    client_out.push(build_tcp_frame(
+                        PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_iss, 0, FLAG_SYN, 4096,
+                        Some(MSS), &[],
+                    ));
+                    c_snd_nxt = c_iss.wrapping_add(1);
+                    c_rto_at = now + 200_000;
+                }
+            } else if let Some(rcv_nxt) = c_rcv_nxt {
+                let sent_offset = c_snd_nxt.wrapping_sub(c_iss.wrapping_add(1)) as usize;
+                let acked_offset = c_snd_una.wrapping_sub(c_iss.wrapping_add(1)) as usize;
+
+                // Retransmit oldest unacked segment on client timeout.
+                if c_snd_una != c_snd_nxt && now >= c_rto_at {
+                    if acked_offset < total {
+                        let end = (acked_offset + 512).min(total);
+                        client_out.push(build_tcp_frame(
+                            PEER_MAC,
+                            MAC,
+                            PEER_IP,
+                            IP,
+                            c_port,
+                            23,
+                            c_snd_una,
+                            rcv_nxt,
+                            FLAG_ACK,
+                            4096,
+                            None,
+                            &to_send[acked_offset..end],
+                        ));
+                    } else if c_fin_sent && !c_fin_acked {
+                        client_out.push(build_tcp_frame(
+                            PEER_MAC,
+                            MAC,
+                            PEER_IP,
+                            IP,
+                            c_port,
+                            23,
+                            c_snd_una,
+                            rcv_nxt,
+                            FLAG_ACK | FLAG_FIN,
+                            4096,
+                            None,
+                            &[],
+                        ));
+                    }
+                    c_rto_at = now + 200_000;
+                }
+
+                // Send new chunks within peer window.
+                let in_flight = c_snd_nxt.wrapping_sub(c_snd_una) as usize;
+                let room = usize::from(c_peer_wnd).saturating_sub(in_flight);
+                if sent_offset < total && room > 0 {
+                    let chunk = (total - sent_offset).min(room).min(700);
+                    client_out.push(build_tcp_frame(
+                        PEER_MAC,
+                        MAC,
+                        PEER_IP,
+                        IP,
+                        c_port,
+                        23,
+                        c_snd_nxt,
+                        rcv_nxt,
+                        FLAG_ACK,
+                        4096,
+                        None,
+                        &to_send[sent_offset..sent_offset + chunk],
+                    ));
+                    c_snd_nxt = c_snd_nxt.wrapping_add(chunk as u32);
+                    c_rto_at = now + 200_000;
+                } else if sent_offset == total && !c_fin_sent {
+                    client_out.push(build_tcp_frame(
+                        PEER_MAC,
+                        MAC,
+                        PEER_IP,
+                        IP,
+                        c_port,
+                        23,
+                        c_snd_nxt,
+                        rcv_nxt,
+                        FLAG_ACK | FLAG_FIN,
+                        4096,
+                        None,
+                        &[],
+                    ));
+                    c_snd_nxt = c_snd_nxt.wrapping_add(1);
+                    c_fin_sent = true;
+                    c_rto_at = now + 200_000;
+                }
+            }
+
+            // Deliver client -> server through bad wire.
+            for frame in deliver_bad_wire(&mut rng, client_out, &mut held_to_server) {
+                link.put(&frame);
+            }
+
+            // Step server stack + echo application.
+            stack.poll(&mut link, now);
+            if server_conn.is_none() {
+                server_conn = stack.accept(23);
+            }
+            if let Some(conn) = server_conn
+                && !server_closed
+            {
+                let mut tmp = [0u8; 512];
+                loop {
+                    match stack.read(conn, &mut tmp) {
+                        Some(0) => {
+                            if server_echo_buf.is_empty() {
+                                stack.close(conn);
+                                server_closed = true;
+                            }
+                            break;
+                        }
+                        Some(n) => server_echo_buf.extend_from_slice(&tmp[..n]),
+                        None => break,
+                    }
+                }
+                if !server_echo_buf.is_empty() {
+                    let wrote = stack.write(conn, &server_echo_buf);
+                    server_echo_buf.drain(..wrote);
+                }
+                // Poll again so echoed bytes go out promptly.
+                stack.poll(&mut link, now);
+            }
+
+            // Deliver server -> client through bad wire.
+            let server_out: Vec<Vec<u8>> = link.sent.drain(..).collect();
+            let mut client_acks = Vec::new();
+            for frame in deliver_bad_wire(&mut rng, server_out, &mut held_to_client) {
+                let (_, seg) = parse_tcp_frame(&frame);
+                if seg.flags & FLAG_SYN != 0 && seg.flags & FLAG_ACK != 0 {
+                    if !c_syn_acked && seg.ack == c_iss.wrapping_add(1) {
+                        c_syn_acked = true;
+                        c_snd_una = seg.ack;
+                        c_rcv_nxt = Some(seg.seq.wrapping_add(1));
+                        c_peer_wnd = seg.window;
+                    }
+                    if let Some(rcv_nxt) = c_rcv_nxt {
+                        client_acks.push(build_tcp_frame(
+                            PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_snd_nxt, rcv_nxt, FLAG_ACK,
+                            4096, None, &[],
+                        ));
+                    }
+                    continue;
+                }
+                if !c_syn_acked {
+                    continue;
+                }
+                if seg.flags & FLAG_ACK != 0 {
+                    let delta = seg.ack.wrapping_sub(c_snd_una) as i32;
+                    let max_delta = c_snd_nxt.wrapping_sub(c_snd_una) as i32;
+                    if delta > 0 && delta <= max_delta {
+                        c_snd_una = seg.ack;
+                        c_rto_at = now + 200_000;
+                        if c_fin_sent && c_snd_una == c_snd_nxt {
+                            c_fin_acked = true;
+                        }
+                    }
+                    c_peer_wnd = seg.window;
+                }
+                if let Some(mut rcv_nxt) = c_rcv_nxt {
+                    let mut need_ack = !seg.payload.is_empty() || seg.flags & FLAG_FIN != 0;
+                    for (i, &b) in seg.payload.iter().enumerate() {
+                        let s = seg.seq.wrapping_add(i as u32);
+                        if (s.wrapping_sub(rcv_nxt) as i32) >= 0 {
+                            c_ooo.insert(s, b);
+                        }
+                    }
+                    while let Some(b) = c_ooo.remove(&rcv_nxt) {
+                        c_received.push(b);
+                        rcv_nxt = rcv_nxt.wrapping_add(1);
+                    }
+                    if seg.flags & FLAG_FIN != 0
+                        && !c_peer_fin
+                        && seg.seq.wrapping_add(seg.payload.len() as u32) == rcv_nxt
+                    {
+                        c_peer_fin = true;
+                        rcv_nxt = rcv_nxt.wrapping_add(1);
+                        need_ack = true;
+                    }
+                    c_rcv_nxt = Some(rcv_nxt);
+                    if need_ack {
+                        client_acks.push(build_tcp_frame(
+                            PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_snd_nxt, rcv_nxt, FLAG_ACK,
+                            4096, None, &[],
+                        ));
+                    }
+                }
+            }
+            for frame in deliver_bad_wire(&mut rng, client_acks, &mut held_to_server) {
+                link.put(&frame);
+            }
+
+            if c_fin_acked && c_peer_fin {
+                break;
+            }
+            now += 25_000; // 25 ms per simulated tick
+        }
+
+        assert!(c_fin_acked, "seed {seed}: client FIN was not ACKed");
+        assert!(c_peer_fin, "seed {seed}: server FIN did not arrive");
+        assert_eq!(c_received.len(), to_send.len(), "seed {seed}: byte count mismatch");
+        assert_eq!(c_received, to_send, "seed {seed}: echoed bytes corrupted");
+    }
 }

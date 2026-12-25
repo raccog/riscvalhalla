@@ -12,6 +12,7 @@ mod fake;
 pub mod icmp;
 pub mod ipv4;
 mod link;
+pub mod tcp;
 #[cfg(test)]
 mod tests;
 pub mod udp;
@@ -38,10 +39,14 @@ pub struct Stack {
     ip_id: u16,
     arp: arp::Arp,
     dhcp: dhcp::Dhcp,
+    tcp: tcp::Tcp,
     frame: Buffer,
     tx: Buffer,
     tx_len: usize,
 }
+
+// Keep `Stack` comfortably below half of the network server's 64 KiB user stack.
+const _: () = assert!(size_of::<Stack>() <= 28 * 1024);
 
 impl Stack {
     /// So far `random` is only the time since the start, so others may guess it.
@@ -52,6 +57,7 @@ impl Stack {
             ip_id: random as u16,
             arp: arp::Arp::new(),
             dhcp: dhcp::Dhcp::new(mac, random, FIXED_ADDRESS.is_none()),
+            tcp: tcp::Tcp::new(mac, random),
             frame: Buffer([0; FRAME]),
             tx: Buffer([0; FRAME]),
             tx_len: 0,
@@ -91,13 +97,27 @@ impl Stack {
         if self.dhcp.advance_time(now) {
             self.apply_address(None);
         }
+        self.tcp.advance_time(now);
         self.flush_dhcp(link, now);
+        if self.tx_len == 0 {
+            self.tcp.flush(
+                link,
+                &mut self.tx.0,
+                self.mac,
+                self.address,
+                &mut self.ip_id,
+                now,
+            );
+        }
         if self.tx_len == 0 {
             self.arp.flush_requests(link, self.mac, self.address, now);
         }
         earliest(
-            self.arp.next_timer(self.address, now),
-            self.dhcp.next_timer(now),
+            earliest(
+                self.arp.next_timer(self.address, now),
+                self.dhcp.next_timer(now),
+            ),
+            self.tcp.next_timer(now),
         )
     }
 
@@ -128,33 +148,36 @@ impl Stack {
     }
 
     /// Returns false if there is no room for another port.
-    pub fn listen(&mut self, _port: u16) -> bool {
-        false
+    pub fn listen(&mut self, port: u16) -> bool {
+        self.tcp.listen(port)
     }
 
     /// An open connection to this port that was not returned before.
-    pub fn accept(&mut self, _port: u16) -> Option<Connection> {
-        None
+    pub fn accept(&mut self, port: u16) -> Option<Connection> {
+        self.tcp.accept(port)
     }
 
     /// None if nothing has come yet. Some(0) once the other end has closed or is lost.
-    pub fn read(&mut self, _from: Connection, _bytes: &mut [u8]) -> Option<usize> {
-        Some(0)
+    pub fn read(&mut self, from: Connection, bytes: &mut [u8]) -> Option<usize> {
+        self.tcp.read(from, bytes)
     }
 
     /// Returns how many bytes it had room for.
-    pub fn write(&mut self, _to: Connection, _bytes: &[u8]) -> usize {
-        0
+    pub fn write(&mut self, to: Connection, bytes: &[u8]) -> usize {
+        self.tcp.write(to, bytes)
     }
 
     /// Sends what was written before, and then closes.
-    pub fn close(&mut self, _connection: Connection) {}
+    pub fn close(&mut self, connection: Connection) {
+        self.tcp.close(connection);
+    }
 
     fn apply_address(&mut self, address: Option<[u8; 4]>) {
         if self.address != address {
             self.address = address;
             self.tx_len = 0;
             self.arp.on_address_change(address);
+            self.tcp.on_address_change();
         }
     }
 
@@ -269,6 +292,16 @@ impl Stack {
                         self.apply_address(new_addr);
                     }
                 }
+            }
+            ipv4::PROTO_TCP => {
+                let Some(our_ip) = self.address else {
+                    return;
+                };
+                if packet.dst != our_ip || !ipv4::is_unicast(packet.src) || packet.src == our_ip {
+                    return;
+                }
+                self.tcp
+                    .receive(src_mac, packet.src, our_ip, packet.payload, now);
             }
             _ => {}
         }
