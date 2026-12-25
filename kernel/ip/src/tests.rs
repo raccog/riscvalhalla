@@ -2,10 +2,14 @@ use crate::arp::{
     self, CACHE_TTL, FRAME_LEN, MAX_ATTEMPTS, Operation, Packet, RETRY_INTERVAL,
 };
 use crate::checksum::{self, Checksum};
+use crate::dhcp::{
+    CLIENT_PORT, DEFAULT_LEASE_SECS, INITIAL_RETRY, MAX_REQUEST_ATTEMPTS, MESSAGE_LEN, SERVER_PORT,
+};
 use crate::ethernet::{self, BROADCAST, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame};
 use crate::fake::FakeLink;
 use crate::icmp;
 use crate::ipv4;
+use crate::udp;
 use crate::{FRAME, Link, Stack, parse_ipv4};
 
 const MAC: [u8; 6] = [0x02, 0x72, 0x76, 0x68, 0x61, 0x37];
@@ -69,7 +73,7 @@ fn arp_reply(
 #[test]
 fn takes_every_frame() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 1);
+    let mut stack = Stack::with_address(MAC, 1, IP);
     let mut frame = [0; FRAME];
     frame[..6].copy_from_slice(&MAC);
     frame[12..14].copy_from_slice(&[0x88, 0xb5]);
@@ -175,6 +179,7 @@ fn ignores_arp_request_for_other_address() {
 fn ignores_arp_when_no_address_set() {
     let mut link = FakeLink::new();
     let mut stack = Stack::new(MAC, 1);
+    stack.set_address(None);
     assert_eq!(stack.address(), None);
 
     link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, IP, true));
@@ -944,6 +949,7 @@ fn ignores_ipv4_for_other_or_invalid_addresses() {
 
     // No local IP configured.
     let mut unconfigured = Stack::new(MAC, 1);
+    unconfigured.set_address(None);
     link.put(&build_icmp_frame(MAC, PEER_MAC, PEER_IP, IP, 0, echo));
     unconfigured.poll(&mut link, 0);
     assert!(link.sent.is_empty());
@@ -1068,4 +1074,558 @@ fn queues_icmp_reply_when_link_is_full() {
     link.room = 1;
     stack.poll(&mut link, 300);
     assert!(link.sent.is_empty());
+}
+
+#[test]
+fn udp_roundtrip_and_checksum_validation() {
+    let src_ip = PEER_IP;
+    let dst_ip = IP;
+    let payload = b"hello odd";
+
+    let mut buf = [0u8; 64];
+    let len = udp::write(&mut buf, src_ip, dst_ip, 12345, 54321, payload).unwrap();
+    assert_eq!(len, udp::HEADER_LEN + payload.len());
+    // Non-zero checksum is written and validates.
+    assert_ne!(&buf[6..8], &[0, 0]);
+    assert_eq!(
+        udp::Packet::parse(src_ip, dst_ip, &buf[..len]),
+        Some(udp::Packet {
+            src_port: 12345,
+            dst_port: 54321,
+            payload,
+        })
+    );
+
+    // Zero checksum in IPv4 means omitted and must be accepted.
+    let mut no_sum = buf;
+    no_sum[6..8].copy_from_slice(&[0, 0]);
+    assert_eq!(
+        udp::Packet::parse(src_ip, dst_ip, &no_sum[..len]),
+        Some(udp::Packet {
+            src_port: 12345,
+            dst_port: 54321,
+            payload,
+        })
+    );
+
+    // Corrupted checksum (flip bit in payload or header) is rejected.
+    let mut bad_sum = buf;
+    bad_sum[len - 1] ^= 0x01;
+    assert_eq!(udp::Packet::parse(src_ip, dst_ip, &bad_sum[..len]), None);
+    let mut bad_ip = buf;
+    assert_eq!(
+        udp::Packet::parse([10, 1, 2, 4], dst_ip, &bad_ip[..len]),
+        None
+    );
+
+    // Truncated header, length < 8, or length > buffer are rejected.
+    assert_eq!(udp::Packet::parse(src_ip, dst_ip, &buf[..7]), None);
+    bad_ip[4..6].copy_from_slice(&7u16.to_be_bytes());
+    assert_eq!(udp::Packet::parse(src_ip, dst_ip, &bad_ip[..len]), None);
+    bad_ip[4..6].copy_from_slice(&((len + 1) as u16).to_be_bytes());
+    assert_eq!(udp::Packet::parse(src_ip, dst_ip, &bad_ip[..len]), None);
+
+    // When the one's-complement checksum folds to 0x0000, UDP transmits 0xffff (RFC 768).
+    let mut zero_case = [0u8; 16];
+    // Choose payload so pseudo-header + header + payload sums to 0xffff -> !(0xffff) = 0 -> 0xffff.
+    let s_ip = [0, 0, 0, 0];
+    let d_ip = [0, 0, 0, 0];
+    // Pseudo-header: proto=17 (0x0011), len=10 (0x000a) -> sum = 0x001b.
+    // UDP header: src=0, dst=0, len=10 (0x000a), sum=0 -> total so far = 0x0025.
+    // Payload word 0xffda gives total = 0xffff!
+    let zlen = udp::write(&mut zero_case, s_ip, d_ip, 0, 0, &[0xff, 0xda]).unwrap();
+    assert_eq!(&zero_case[6..8], &[0xff, 0xff]);
+    assert!(udp::Packet::parse(s_ip, d_ip, &zero_case[..zlen]).is_some());
+}
+
+/// Parsed client DHCP request, used by `FakeDhcpServer` in tests.
+struct ClientDhcp {
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    xid: u32,
+    secs: u16,
+    flags: u16,
+    ciaddr: [u8; 4],
+    chaddr: [u8; 6],
+    msg_type: u8,
+    requested_ip: Option<[u8; 4]>,
+    server_id: Option<[u8; 4]>,
+}
+
+fn parse_client_dhcp(frame_bytes: &[u8]) -> ClientDhcp {
+    let eth = Frame::parse(frame_bytes).expect("valid ethernet frame");
+    assert_eq!(eth.ethertype, ETHERTYPE_IPV4);
+    let ip = ipv4::Packet::parse(eth.payload).expect("valid IPv4 packet");
+    assert_eq!(ip.protocol, ipv4::PROTO_UDP);
+    let udp_pkt = udp::Packet::parse(ip.src, ip.dst, ip.payload).expect("valid UDP datagram");
+    assert_eq!(udp_pkt.src_port, CLIENT_PORT);
+    assert_eq!(udp_pkt.dst_port, SERVER_PORT);
+
+    let d = udp_pkt.payload;
+    assert_eq!(d.len(), MESSAGE_LEN);
+    assert_eq!(&d[0..4], &[1, 1, 6, 0]);
+    assert_eq!(&d[236..240], &[0x63, 0x82, 0x53, 0x63]);
+
+    let mut msg_type = None;
+    let mut requested_ip = None;
+    let mut server_id = None;
+    let mut at = 240;
+    while at < d.len() {
+        match d[at] {
+            0 => at += 1,
+            255 => break,
+            code => {
+                let len = usize::from(d[at + 1]);
+                let val = &d[at + 2..at + 2 + len];
+                match code {
+                    53 => msg_type = Some(val[0]),
+                    50 => requested_ip = Some(val.try_into().unwrap()),
+                    54 => server_id = Some(val.try_into().unwrap()),
+                    _ => {}
+                }
+                at += 2 + len;
+            }
+        }
+    }
+
+    ClientDhcp {
+        dst_mac: eth.dst,
+        src_ip: ip.src,
+        dst_ip: ip.dst,
+        xid: u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
+        secs: u16::from_be_bytes([d[8], d[9]]),
+        flags: u16::from_be_bytes([d[10], d[11]]),
+        ciaddr: d[12..16].try_into().unwrap(),
+        chaddr: d[28..34].try_into().unwrap(),
+        msg_type: msg_type.expect("DHCP message type option"),
+        requested_ip,
+        server_id,
+    }
+}
+
+struct FakeDhcpServer {
+    mac: [u8; 6],
+    ip: [u8; 4],
+    offered_ip: [u8; 4],
+    subnet_mask: Option<[u8; 4]>,
+    router: Option<[u8; 4]>,
+    lease_secs: Option<u32>,
+    zero_udp_checksum: bool,
+}
+
+impl FakeDhcpServer {
+    fn new() -> Self {
+        Self {
+            mac: PEER_MAC,
+            ip: PEER_IP,
+            offered_ip: IP,
+            subnet_mask: Some([255, 255, 255, 0]),
+            router: Some([10, 1, 2, 1]),
+            lease_secs: Some(60),
+            zero_udp_checksum: false,
+        }
+    }
+
+    fn build_reply(&self, req: &ClientDhcp, msg_type: u8, xid: u32, chaddr: [u8; 6]) -> Vec<u8> {
+        let mut dhcp = vec![0u8; 240];
+        dhcp[0..4].copy_from_slice(&[2, 1, 6, 0]);
+        dhcp[4..8].copy_from_slice(&xid.to_be_bytes());
+        dhcp[10..12].copy_from_slice(&req.flags.to_be_bytes());
+        if msg_type != 6 {
+            dhcp[16..20].copy_from_slice(&self.offered_ip);
+        }
+        dhcp[28..34].copy_from_slice(&chaddr);
+        dhcp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+
+        // Include pad bytes like netboot_test.py.
+        dhcp.extend_from_slice(&[0, 0]);
+        dhcp.extend_from_slice(&[53, 1, msg_type]);
+        dhcp.extend_from_slice(&[54, 4]);
+        dhcp.extend_from_slice(&self.ip);
+        if msg_type != 6 {
+            if let Some(mask) = self.subnet_mask {
+                dhcp.extend_from_slice(&[1, 4]);
+                dhcp.extend_from_slice(&mask);
+            }
+            if let Some(router) = self.router {
+                dhcp.extend_from_slice(&[3, 4]);
+                dhcp.extend_from_slice(&router);
+            }
+            if let Some(secs) = self.lease_secs {
+                dhcp.extend_from_slice(&[51, 4]);
+                dhcp.extend_from_slice(&secs.to_be_bytes());
+            }
+        }
+        dhcp.push(255);
+
+        let (dst_mac, dst_ip) = if req.flags & 0x8000 != 0 || req.ciaddr == [0, 0, 0, 0] {
+            (BROADCAST, [255, 255, 255, 255])
+        } else {
+            (chaddr, req.ciaddr)
+        };
+
+        let udp_len = udp::HEADER_LEN + dhcp.len();
+        let mut frame = vec![0u8; ethernet::HEADER_LEN + ipv4::HEADER_LEN + udp_len];
+        let ip_payload = ipv4::write_frame(
+            &mut frame,
+            dst_mac,
+            self.mac,
+            self.ip,
+            dst_ip,
+            ipv4::PROTO_UDP,
+            1,
+            udp_len,
+        )
+        .unwrap();
+        udp::write(ip_payload, self.ip, dst_ip, SERVER_PORT, CLIENT_PORT, &dhcp).unwrap();
+        if self.zero_udp_checksum {
+            ip_payload[6..8].copy_from_slice(&[0, 0]);
+        }
+        frame
+    }
+
+    fn respond(&self, frame_bytes: &[u8]) -> Vec<u8> {
+        let req = parse_client_dhcp(frame_bytes);
+        let reply_type = match req.msg_type {
+            1 => 2, // DISCOVER -> OFFER
+            3 => 5, // REQUEST -> ACK
+            other => panic!("unexpected DHCP message type {other}"),
+        };
+        self.build_reply(&req, reply_type, req.xid, req.chaddr)
+    }
+}
+
+#[test]
+fn dhcp_acquires_lease_and_answers_arp_and_ping() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 12345);
+    assert_eq!(stack.address(), None);
+
+    // First poll sends DHCPDISCOVER immediately.
+    let t0 = 500_000;
+    let next = stack.poll(&mut link, t0);
+    assert_eq!(next, Some(t0 + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    let discover = parse_client_dhcp(&link.sent[0]);
+    assert_eq!(discover.msg_type, 1);
+    assert_eq!(discover.dst_mac, BROADCAST);
+    assert_eq!(discover.src_ip, [0, 0, 0, 0]);
+    assert_eq!(discover.dst_ip, [255, 255, 255, 255]);
+    assert_eq!(discover.flags, 0x8000);
+    assert_eq!(discover.chaddr, MAC);
+    assert_eq!(discover.secs, 0);
+
+    // Deliver OFFER -> stack sends DHCPREQUEST in the same poll.
+    let offer = server.respond(&link.sent.remove(0));
+    link.put(&offer);
+    let t1 = t0 + 10_000;
+    let next = stack.poll(&mut link, t1);
+    assert_eq!(stack.address(), None);
+    assert_eq!(next, Some(t1 + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    let request = parse_client_dhcp(&link.sent[0]);
+    assert_eq!(request.msg_type, 3);
+    assert_eq!(request.xid, discover.xid);
+    assert_eq!(request.requested_ip, Some(IP));
+    assert_eq!(request.server_id, Some(PEER_IP));
+
+    // Deliver ACK -> stack binds to the leased IP and sets T1 timer (30s for 60s lease).
+    let ack = server.respond(&link.sent.remove(0));
+    link.put(&ack);
+    let t2 = t1 + 10_000;
+    let next = stack.poll(&mut link, t2);
+    assert_eq!(stack.address(), Some(IP));
+    assert_eq!(stack.subnet_mask(), Some([255, 255, 255, 0]));
+    assert_eq!(stack.router(), Some([10, 1, 2, 1]));
+    assert_eq!(next, Some(t2 + 30_000_000));
+    assert!(link.sent.is_empty());
+
+    // Now ARP and ICMP echo work immediately on the leased IP.
+    link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, IP, true));
+    link.put(&build_icmp_frame(
+        MAC,
+        PEER_MAC,
+        PEER_IP,
+        IP,
+        0x4000,
+        icmp::Packet::EchoRequest {
+            id: 9,
+            seq: 1,
+            data: b"dhcp-ok",
+        },
+    ));
+    stack.poll(&mut link, t2 + 1_000);
+    assert_eq!(link.sent.len(), 2);
+    assert_eq!(Frame::parse(&link.sent[0]).unwrap().ethertype, ETHERTYPE_ARP);
+    let ping_ip = ipv4::Packet::parse(Frame::parse(&link.sent[1]).unwrap().payload).unwrap();
+    assert_eq!(
+        icmp::Packet::parse(ping_ip.payload),
+        Some(icmp::Packet::EchoReply {
+            id: 9,
+            seq: 1,
+            data: b"dhcp-ok",
+        })
+    );
+}
+
+#[test]
+fn dhcp_handles_lost_and_repeated_answers() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 77);
+
+    // 1st DISCOVER is lost.
+    let t0 = 1_000_000;
+    assert_eq!(stack.poll(&mut link, t0), Some(t0 + INITIAL_RETRY));
+    let d1 = parse_client_dhcp(&link.sent.remove(0));
+    assert_eq!(d1.secs, 0);
+
+    // 2nd DISCOVER sent after 1s with backoff increasing to 2s and secs = 1.
+    let t1 = t0 + INITIAL_RETRY;
+    assert_eq!(stack.poll(&mut link, t1), Some(t1 + INITIAL_RETRY * 2));
+    let d2_raw = link.sent.remove(0);
+    let d2 = parse_client_dhcp(&d2_raw);
+    assert_eq!(d2.xid, d1.xid);
+    assert_eq!(d2.secs, 1);
+
+    // Deliver stray OFFER (wrong xid), stray OFFER (wrong MAC), and TWO duplicate valid OFFERs.
+    link.put(&server.build_reply(&d2, 2, d2.xid ^ 1, MAC));
+    link.put(&server.build_reply(&d2, 2, d2.xid, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
+    let offer = server.respond(&d2_raw);
+    link.put(&offer);
+    link.put(&offer);
+
+    let t2 = t1 + 50_000;
+    assert_eq!(stack.poll(&mut link, t2), Some(t2 + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    let r1 = parse_client_dhcp(&link.sent.remove(0));
+    assert_eq!(r1.msg_type, 3);
+
+    // 1st REQUEST is lost; another late duplicate OFFER arrives and must be ignored.
+    link.put(&offer);
+    let t3 = t2 + INITIAL_RETRY;
+    assert_eq!(stack.poll(&mut link, t3), Some(t3 + INITIAL_RETRY * 2));
+    assert_eq!(link.sent.len(), 1);
+    let r2_raw = link.sent.remove(0);
+    let r2 = parse_client_dhcp(&r2_raw);
+    assert_eq!(r2.msg_type, 3);
+    assert_eq!(r2.xid, d2.xid);
+
+    // Deliver duplicate ACKs: first binds, second is ignored without altering state.
+    let ack = server.respond(&r2_raw);
+    link.put(&ack);
+    link.put(&ack);
+    let t4 = t3 + 20_000;
+    assert_eq!(stack.poll(&mut link, t4), Some(t4 + 30_000_000));
+    assert_eq!(stack.address(), Some(IP));
+    assert!(link.sent.is_empty());
+}
+
+#[test]
+fn dhcp_falls_back_to_discover_after_request_timeouts() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 99);
+
+    let mut now = 0u64;
+    stack.poll(&mut link, now);
+    let d1_raw = link.sent.remove(0);
+    let d1 = parse_client_dhcp(&d1_raw);
+
+    // Server sends OFFER, then drops every REQUEST.
+    link.put(&server.respond(&d1_raw));
+    for attempt in 0..MAX_REQUEST_ATTEMPTS {
+        let next = stack.poll(&mut link, now).expect("retry timer");
+        assert_eq!(link.sent.len(), 1, "attempt {attempt}");
+        let req = parse_client_dhcp(&link.sent.remove(0));
+        assert_eq!(req.msg_type, 3);
+        assert_eq!(req.xid, d1.xid);
+        now = next;
+    }
+
+    // Final REQUEST timeout falls back to DISCOVER with a brand new xid.
+    let next = stack.poll(&mut link, now);
+    assert_eq!(next, Some(now + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    let d2_raw = link.sent.remove(0);
+    let d2 = parse_client_dhcp(&d2_raw);
+    assert_eq!(d2.msg_type, 1);
+    assert_ne!(d2.xid, d1.xid);
+
+    // Now the server answers normally and the stack completes the lease.
+    link.put(&server.respond(&d2_raw));
+    stack.poll(&mut link, now + 10_000);
+    let r = link.sent.remove(0);
+    link.put(&server.respond(&r));
+    stack.poll(&mut link, now + 20_000);
+    assert_eq!(stack.address(), Some(IP));
+}
+
+#[test]
+fn dhcp_handles_nak_in_requesting() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 5);
+
+    stack.poll(&mut link, 0);
+    let d1_raw = link.sent.remove(0);
+    let d1 = parse_client_dhcp(&d1_raw);
+
+    link.put(&server.respond(&d1_raw));
+    stack.poll(&mut link, 10_000);
+    let r1 = parse_client_dhcp(&link.sent.remove(0));
+
+    // Server sends NAK -> stack immediately restarts DISCOVER with a fresh xid.
+    link.put(&server.build_reply(&r1, 6, r1.xid, MAC));
+    stack.poll(&mut link, 20_000);
+    assert_eq!(stack.address(), None);
+    assert_eq!(link.sent.len(), 1);
+    let d2 = parse_client_dhcp(&link.sent[0]);
+    assert_eq!(d2.msg_type, 1);
+    assert_ne!(d2.xid, d1.xid);
+}
+
+#[test]
+fn dhcp_renews_at_t1_rebinds_at_t2_and_expires() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 314);
+
+    // Acquire a 60-second lease at t = 1_000_000.
+    let t_bind = 1_000_000;
+    stack.poll(&mut link, t_bind);
+    let d = link.sent.remove(0);
+    link.put(&server.respond(&d));
+    stack.poll(&mut link, t_bind);
+    let r = link.sent.remove(0);
+    link.put(&server.respond(&r));
+    let t1 = stack.poll(&mut link, t_bind).expect("T1 timer");
+    assert_eq!(t1, t_bind + 30_000_000);
+    assert_eq!(stack.address(), Some(IP));
+
+    // At T1 (30s): client sends unicast REQUEST directly to server with ciaddr = IP, no opt 50/54.
+    let next = stack.poll(&mut link, t1);
+    assert_eq!(next, Some(t1 + INITIAL_RETRY));
+    assert_eq!(stack.address(), Some(IP));
+    assert_eq!(link.sent.len(), 1);
+    let renew_raw = link.sent.remove(0);
+    let renew = parse_client_dhcp(&renew_raw);
+    assert_eq!(renew.msg_type, 3);
+    assert_eq!(renew.dst_mac, PEER_MAC);
+    assert_eq!(renew.src_ip, IP);
+    assert_eq!(renew.dst_ip, PEER_IP);
+    assert_eq!(renew.ciaddr, IP);
+    assert_eq!(renew.flags, 0);
+    assert_eq!(renew.requested_ip, None);
+    assert_eq!(renew.server_id, None);
+
+    // Server ACKs renewal -> lease extends by another 60s (T1 = t_renew + 30s).
+    let t_renewed = t1 + 5_000;
+    link.put(&server.respond(&renew_raw));
+    let next_t1 = stack.poll(&mut link, t_renewed).expect("new T1 timer");
+    assert_eq!(next_t1, t_renewed + 30_000_000);
+    assert_eq!(stack.address(), Some(IP));
+
+    // Now simulate server going silent through Renewing -> Rebinding (T2 = 52s) -> Expiry (60s).
+    let t2 = t_renewed + 52_000_000;
+    let t_exp = t_renewed + 60_000_000;
+    stack.poll(&mut link, next_t1);
+    let renew2 = parse_client_dhcp(&link.sent.remove(0));
+    assert_eq!(renew2.dst_mac, PEER_MAC);
+
+    // At T2: client transitions to Rebinding and broadcasts REQUEST with ciaddr = IP.
+    let next = stack.poll(&mut link, t2);
+    assert_eq!(next, Some(t2 + INITIAL_RETRY));
+    assert_eq!(stack.address(), Some(IP));
+    let rebind = parse_client_dhcp(&link.sent.remove(0));
+    assert_eq!(rebind.msg_type, 3);
+    assert_eq!(rebind.dst_mac, BROADCAST);
+    assert_eq!(rebind.src_ip, IP);
+    assert_eq!(rebind.dst_ip, [255, 255, 255, 255]);
+    assert_eq!(rebind.ciaddr, IP);
+    assert_eq!(rebind.flags, 0x8000);
+    assert_eq!(rebind.requested_ip, None);
+    assert_eq!(rebind.server_id, None);
+
+    // At expiry: lease is dropped, address becomes None, and client sends fresh DISCOVER.
+    let next = stack.poll(&mut link, t_exp);
+    assert_eq!(stack.address(), None);
+    assert_eq!(next, Some(t_exp + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    let rediscover = parse_client_dhcp(&link.sent[0]);
+    assert_eq!(rediscover.msg_type, 1);
+}
+
+#[test]
+fn dhcp_releases_address_on_nak_during_renew() {
+    let server = FakeDhcpServer::new();
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 42);
+
+    stack.poll(&mut link, 0);
+    let d = link.sent.remove(0);
+    link.put(&server.respond(&d));
+    stack.poll(&mut link, 0);
+    let r = link.sent.remove(0);
+    link.put(&server.respond(&r));
+    let t1 = stack.poll(&mut link, 0).unwrap();
+    assert_eq!(stack.address(), Some(IP));
+
+    stack.poll(&mut link, t1);
+    let renew = parse_client_dhcp(&link.sent.remove(0));
+
+    // Server rejects renewal with NAK.
+    link.put(&server.build_reply(&renew, 6, renew.xid, MAC));
+    stack.poll(&mut link, t1 + 1_000);
+    assert_eq!(stack.address(), None);
+    assert_eq!(link.sent.len(), 1);
+    assert_eq!(parse_client_dhcp(&link.sent[0]).msg_type, 1);
+}
+
+#[test]
+fn dhcp_works_when_server_omits_lease_time_and_udp_checksum() {
+    // Matches tests/soc/netboot_test.py's minimal DHCP server.
+    let server = FakeDhcpServer {
+        router: None,
+        lease_secs: None,
+        zero_udp_checksum: true,
+        ..FakeDhcpServer::new()
+    };
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 7);
+
+    stack.poll(&mut link, 0);
+    let d = link.sent.remove(0);
+    link.put(&server.respond(&d));
+    stack.poll(&mut link, 1_000);
+    let r = link.sent.remove(0);
+    link.put(&server.respond(&r));
+    let next = stack.poll(&mut link, 2_000);
+
+    assert_eq!(stack.address(), Some(IP));
+    assert_eq!(stack.subnet_mask(), Some([255, 255, 255, 0]));
+    assert_eq!(stack.router(), None);
+    assert_eq!(
+        next,
+        Some(2_000 + u64::from(DEFAULT_LEASE_SECS / 2) * 1_000_000)
+    );
+}
+
+#[test]
+fn dhcp_retries_when_link_is_full() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::new(MAC, 1);
+
+    link.room = 0;
+    // TX full: nothing sent and no busy-loop timer returned.
+    assert_eq!(stack.poll(&mut link, 100), None);
+    assert!(link.sent.is_empty());
+
+    // Once TX room opens up, DHCPDISCOVER goes out immediately.
+    link.room = 1;
+    assert_eq!(stack.poll(&mut link, 200), Some(200 + INITIAL_RETRY));
+    assert_eq!(link.sent.len(), 1);
+    assert_eq!(parse_client_dhcp(&link.sent[0]).msg_type, 1);
 }

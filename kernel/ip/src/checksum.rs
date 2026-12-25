@@ -37,6 +37,14 @@ impl Checksum {
         self.add_bytes(&value.to_be_bytes());
     }
 
+    /// Feeds the 12-byte IPv4 pseudo-header used by UDP and TCP checksums.
+    pub fn add_ipv4_pseudo_header(&mut self, src: [u8; 4], dst: [u8; 4], protocol: u8, len: u16) {
+        self.add_bytes(&src);
+        self.add_bytes(&dst);
+        self.add_bytes(&[0, protocol]);
+        self.add_u16(len);
+    }
+
     /// Folds carries and returns the one's-complement checksum.
     pub fn finish(self) -> u16 {
         let mut sum = self.sum;

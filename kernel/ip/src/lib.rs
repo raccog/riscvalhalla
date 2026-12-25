@@ -5,6 +5,7 @@
 
 pub mod arp;
 pub mod checksum;
+pub mod dhcp;
 pub mod ethernet;
 #[cfg(test)]
 mod fake;
@@ -13,11 +14,12 @@ pub mod ipv4;
 mod link;
 #[cfg(test)]
 mod tests;
+pub mod udp;
 
 pub use link::{Buffer, FRAME, Link};
 
-/// Optional fixed IPv4 address set at build time (e.g. `IP_ADDRESS=10.1.2.77`), until DHCP is
-/// implemented.
+/// Optional fixed IPv4 address set at build time (e.g. `IP_ADDRESS=10.1.2.77`). When unset, the
+/// stack acquires an address via DHCP.
 const FIXED_ADDRESS: Option<[u8; 4]> = match option_env!("IP_ADDRESS") {
     None => None,
     Some(text) => match parse_ipv4(text) {
@@ -35,6 +37,7 @@ pub struct Stack {
     address: Option<[u8; 4]>,
     ip_id: u16,
     arp: arp::Arp,
+    dhcp: dhcp::Dhcp,
     frame: Buffer,
     tx: Buffer,
     tx_len: usize,
@@ -48,26 +51,30 @@ impl Stack {
             address: FIXED_ADDRESS,
             ip_id: random as u16,
             arp: arp::Arp::new(),
+            dhcp: dhcp::Dhcp::new(mac, random, FIXED_ADDRESS.is_none()),
             frame: Buffer([0; FRAME]),
             tx: Buffer([0; FRAME]),
             tx_len: 0,
         }
     }
 
-    /// Creates a stack with a fixed IPv4 address.
+    /// Creates a stack with a fixed IPv4 address (DHCP disabled).
     pub fn with_address(mac: [u8; 6], random: u64, address: [u8; 4]) -> Self {
         let mut stack = Self::new(mac, random);
         stack.set_address(Some(address));
         stack
     }
 
-    /// Sets or clears the board's IPv4 address.
+    /// Sets a static IPv4 address (or clears it) and stops DHCP.
     pub fn set_address(&mut self, address: Option<[u8; 4]>) {
-        if self.address != address {
-            self.address = address;
-            self.tx_len = 0;
-            self.arp.on_address_change(address);
-        }
+        self.dhcp.stop();
+        self.apply_address(address);
+    }
+
+    /// Starts (or restarts) DHCP address acquisition.
+    pub fn start_dhcp(&mut self) {
+        self.apply_address(None);
+        self.dhcp.start();
     }
 
     /// Handles every frame that has come, and sends what is due. Returns the time at which it has
@@ -81,15 +88,32 @@ impl Stack {
             self.flush_tx(link);
             self.arp.flush_replies(link, self.mac, self.address);
         }
+        if self.dhcp.advance_time(now) {
+            self.apply_address(None);
+        }
+        self.flush_dhcp(link, now);
         if self.tx_len == 0 {
             self.arp.flush_requests(link, self.mac, self.address, now);
         }
-        self.arp.next_timer(self.address, now)
+        earliest(
+            self.arp.next_timer(self.address, now),
+            self.dhcp.next_timer(now),
+        )
     }
 
     /// The board's IP address, once it has one.
     pub fn address(&self) -> Option<[u8; 4]> {
         self.address
+    }
+
+    /// Subnet mask learned from DHCP, if any.
+    pub fn subnet_mask(&self) -> Option<[u8; 4]> {
+        self.dhcp.lease().and_then(|lease| lease.subnet_mask)
+    }
+
+    /// Default gateway learned from DHCP, if any.
+    pub fn router(&self) -> Option<[u8; 4]> {
+        self.dhcp.lease().and_then(|lease| lease.router)
     }
 
     /// Looks up a fresh ARP cache entry for `ip` at time `now`.
@@ -126,9 +150,34 @@ impl Stack {
     /// Sends what was written before, and then closes.
     pub fn close(&mut self, _connection: Connection) {}
 
+    fn apply_address(&mut self, address: Option<[u8; 4]>) {
+        if self.address != address {
+            self.address = address;
+            self.tx_len = 0;
+            self.arp.on_address_change(address);
+        }
+    }
+
     fn flush_tx(&mut self, link: &mut impl Link) {
         if self.tx_len > 0 && link.send(&self.tx.0[..self.tx_len]) {
             self.tx_len = 0;
+        }
+    }
+
+    fn flush_dhcp(&mut self, link: &mut impl Link, now: u64) {
+        if self.tx_len > 0 {
+            return;
+        }
+        let Some(outgoing) = self.dhcp.next_outgoing(now) else {
+            return;
+        };
+        let ip_id = self.ip_id;
+        let Some(len) = outgoing.write_frame(&mut self.tx.0, self.mac, ip_id) else {
+            return;
+        };
+        if link.send(&self.tx.0[..len]) {
+            self.ip_id = self.ip_id.wrapping_add(1);
+            self.dhcp.on_sent(now);
         }
     }
 
@@ -139,65 +188,97 @@ impl Stack {
         if !ethernet::is_for(frame.dst, self.mac) {
             return;
         }
+        let dst_mac = frame.dst;
         let src_mac = frame.src;
         match frame.ethertype {
             ethernet::ETHERTYPE_ARP => {
                 self.arp.receive(frame.payload, self.mac, self.address, now);
             }
             ethernet::ETHERTYPE_IPV4 => {
-                self.handle_ipv4(src_mac, length);
+                self.handle_ipv4(dst_mac, src_mac, length, now);
             }
             _ => {}
         }
     }
 
-    fn handle_ipv4(&mut self, src_mac: [u8; 6], frame_len: usize) {
-        let Some(our_ip) = self.address else {
+    fn handle_ipv4(&mut self, dst_mac: [u8; 6], src_mac: [u8; 6], frame_len: usize, now: u64) {
+        if !ethernet::is_unicast(src_mac) || src_mac == self.mac {
             return;
-        };
+        }
         let Some(packet) = ipv4::Packet::parse(&self.frame.0[ethernet::HEADER_LEN..frame_len])
         else {
             return;
         };
-        if packet.dst != our_ip
-            || !ethernet::is_unicast(src_mac)
-            || src_mac == self.mac
-            || !ipv4::is_unicast(packet.src)
-            || packet.src == our_ip
-        {
-            return;
+        match packet.protocol {
+            ipv4::PROTO_ICMP => {
+                let Some(our_ip) = self.address else {
+                    return;
+                };
+                if packet.dst != our_ip || !ipv4::is_unicast(packet.src) || packet.src == our_ip {
+                    return;
+                }
+                let Some(icmp::Packet::EchoRequest { id, seq, data }) =
+                    icmp::Packet::parse(packet.payload)
+                else {
+                    return;
+                };
+                if self.tx_len > 0 {
+                    return;
+                }
+                let Some(icmp_len) = icmp::HEADER_LEN.checked_add(data.len()) else {
+                    return;
+                };
+                let ip_id = self.ip_id;
+                self.ip_id = self.ip_id.wrapping_add(1);
+                let reply = icmp::Packet::EchoReply { id, seq, data };
+                let Some(ip_payload) = ipv4::write_frame(
+                    &mut self.tx.0,
+                    src_mac,
+                    self.mac,
+                    our_ip,
+                    packet.src,
+                    ipv4::PROTO_ICMP,
+                    ip_id,
+                    icmp_len,
+                ) else {
+                    return;
+                };
+                if reply.write(ip_payload).is_some() {
+                    self.tx_len = ethernet::HEADER_LEN + ipv4::HEADER_LEN + icmp_len;
+                }
+            }
+            ipv4::PROTO_UDP => {
+                let Some(datagram) = udp::Packet::parse(packet.src, packet.dst, packet.payload)
+                else {
+                    return;
+                };
+                if datagram.src_port == dhcp::SERVER_PORT && datagram.dst_port == dhcp::CLIENT_PORT
+                {
+                    let for_us = packet.dst == [255, 255, 255, 255]
+                        || Some(packet.dst) == self.address
+                        || (self.address.is_none() && dst_mac == self.mac);
+                    if for_us
+                        && let Some(new_addr) = self.dhcp.receive(
+                            src_mac,
+                            packet.src,
+                            datagram.payload,
+                            self.mac,
+                            now,
+                        )
+                    {
+                        self.apply_address(new_addr);
+                    }
+                }
+            }
+            _ => {}
         }
-        if packet.protocol != ipv4::PROTO_ICMP {
-            return;
-        }
-        let Some(icmp::Packet::EchoRequest { id, seq, data }) = icmp::Packet::parse(packet.payload)
-        else {
-            return;
-        };
-        if self.tx_len > 0 {
-            return;
-        }
-        let Some(icmp_len) = icmp::HEADER_LEN.checked_add(data.len()) else {
-            return;
-        };
-        let ip_id = self.ip_id;
-        self.ip_id = self.ip_id.wrapping_add(1);
-        let reply = icmp::Packet::EchoReply { id, seq, data };
-        let Some(ip_payload) = ipv4::write_frame(
-            &mut self.tx.0,
-            src_mac,
-            self.mac,
-            our_ip,
-            packet.src,
-            ipv4::PROTO_ICMP,
-            ip_id,
-            icmp_len,
-        ) else {
-            return;
-        };
-        if reply.write(ip_payload).is_some() {
-            self.tx_len = ethernet::HEADER_LEN + ipv4::HEADER_LEN + icmp_len;
-        }
+    }
+}
+
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
