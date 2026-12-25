@@ -18,6 +18,7 @@ pub enum Exception {
     LoadPage = 13,
     StorePage = 15,
     DoubleTrap = 16,
+    SoftwareCheck = 18,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,7 @@ impl Trap {
                 13 => "load page fault",
                 15 => "store/AMO page fault",
                 16 => "double trap",
+                18 => "software check",
                 _ => "unknown exception",
             }
         }

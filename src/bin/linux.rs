@@ -32,6 +32,8 @@ Options:
   --cmdline <text>          Kernel bootargs (default: \"console=ttyS0 earlycon=sbi\")
   --dram-mb <N>             DRAM size in MiB (default: 256)
   --isa <name>              rva22 or rtl, which traps on the rest (default: rva22)
+  --zimt                    Add memory tagging for U-mode, a draft that Linux does not
+                            know of
   --max-steps <N>           Stop after N instructions (default: unlimited)
   --input <text>            Scripted console input (supports \\n, \\r, \\t escapes; repeatable)
   --until <text>            Exit 0 once UART output contains <text>
@@ -60,6 +62,7 @@ struct Args {
     cmdline: String,
     dram_size: u64,
     isa: Option<IsaSubset>,
+    zimt: bool,
     max_steps: Option<u64>,
     input: Vec<u8>,
     until: Option<String>,
@@ -107,6 +110,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cmdline = LINUX_DEFAULT_CMDLINE.to_string();
     let mut dram_size = LINUX_DRAM_SIZE;
     let mut isa = None;
+    let mut zimt = false;
     let mut max_steps = None;
     let mut input = Vec::new();
     let mut until = None;
@@ -200,6 +204,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--persist" => persist = true,
             "--no-reboot" => no_reboot = true,
+            "--zimt" => zimt = true,
             "--trace" => trace = true,
             "--lockstep" => {
                 let raw = iter
@@ -248,6 +253,9 @@ fn parse_args() -> Result<Args, String> {
 
     let opensbi = opensbi.ok_or_else(|| USAGE.to_string())?;
     let kernel = kernel.ok_or_else(|| USAGE.to_string())?;
+    if zimt && rtl {
+        return Err("--zimt is only for the simulator: the core does not have it".to_string());
+    }
     if harts > 1 && !rtl {
         return Err("--harts needs --rtl: the simulator has one hart".to_string());
     }
@@ -260,6 +268,7 @@ fn parse_args() -> Result<Args, String> {
         cmdline,
         dram_size,
         isa,
+        zimt,
         max_steps,
         input,
         until,
@@ -578,7 +587,10 @@ fn main() -> ExitCode {
     };
 
     let build_machine = |disk: Option<Vec<u8>>| {
-        let (hart, _dtb_addr) = build_hart(disk)?;
+        let (mut hart, _dtb_addr) = build_hart(disk)?;
+        if args.zimt {
+            hart.csrs.enable_zimt();
+        }
         Machine::new(hart, &args)
     };
 

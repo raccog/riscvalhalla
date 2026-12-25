@@ -150,6 +150,8 @@ below.
   4 KiB, 2 MiB, and 1 GiB pages, ASID/global tagging, dynamic `pte_permits`
   checking against current privilege and `mstatus.{SUM,MXR}`, and
   `sfence.vma`/`sinval.vma` invalidation.
+- `src/tagging.rs`, `tests/zimt.rs` — memory tagging for U-mode; see "Memory tagging"
+  below.
 - `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
@@ -201,7 +203,7 @@ below.
 - `src/commit.rs`, `src/lockstep.rs`, `src/spike.rs`, `src/spike_shim.cpp`,
   `tests/lockstep.rs` — lockstep comparison; see "Lockstep" below.
 - `src/bin/simulate.rs` — standalone CLI runner
-  (`simulate [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>`)
+  (`simulate [--zimt] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
@@ -224,6 +226,27 @@ below.
   `tests/support/elf_discovery.rs` holds the scan. Both suites also have an
   `every_built_elf_has_a_test` test, which fails if the ELFs on disk are not the
   ones tests were generated for; `touch build.rs` fixes that.
+
+## Memory tagging
+
+`--zimt` (`simulate` and `linux`), or `Csrs::enable_zimt` after any `narrow`, adds the
+draft Zimt extension v0.51 with 4-bit tags kept in a table in virtual memory (Svatag).
+Only U-mode's loads and stores are checked, and precisely. There is no 7-bit mode, and
+no tagging for S-mode or M-mode. The core does not have it yet.
+
+It is off by default, and not among the extensions listed below, since ADDTAG changes what
+a Zimop instruction does even where tagging is off, and neither Spike nor Sail has it. So
+no arch test covers it, and `--lockstep spike` refuses it. `tests/zimt.rs` has
+the rules of the draft instead.
+
+The draft has no numbers for the CSRs or the bit in PTEs. Here `svittu` is `0x5c0`,
+`senvmtagexclude0` and `1` are `0x5c1` and `0x5c2`, and MTAG is bit 58 of a leaf. Expect
+to change them. The head of `src/tagging.rs` has what else the draft leaves open.
+
+To use it, S-mode points `svittu` at the table, sets `senvcfg.MT_MODE` (bits 35:34) to `10`
+and `senvcfg.PMM` to `10` or `11`, without which there are no checks, and sets MTAG on the pages
+to check. On a page of code, MTAG instead exempts the accesses that its instructions make.
+A wrong tag is a software-check exception (cause 18) with 4 in `stval`.
 
 ## Lockstep
 

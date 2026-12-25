@@ -102,6 +102,9 @@ impl Drop for SpikeReference {
 impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
     pub fn new(hart: &Hart) -> Result<Self, String> {
+        if hart.csrs.zimt {
+            return Err("Spike does not have Zimt".to_string());
+        }
         match hart.csrs.isa {
             None => Self::with_isa(hart, ISA, "MSU"),
             Some(IsaSubset::RTL) => Self::with_isa(hart, RTL, "MSU"),

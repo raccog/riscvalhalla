@@ -10,6 +10,11 @@ const OFFSET_MASK_L0: u64 = (1 << PAGE_SHIFT) - 1;
 const OFFSET_MASK_L1: u64 = (1 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS)) - 1;
 const OFFSET_MASK_L2: u64 = (1 << (PAGE_SHIFT as u64 + 2 * PAGE_VPN_BITS)) - 1;
 
+/// Kept with an entry's low PTE bits: the page has Zimt's MTAG set.
+pub const LEAF_MTAG: u16 = 1 << 8;
+/// And this one that Svpbmt makes it I/O.
+pub const LEAF_IO: u16 = 1 << 9;
+
 const L0_SETS: usize = 64;
 const L0_WAYS: usize = 4;
 const L1_SETS: usize = 16;
@@ -20,7 +25,7 @@ const L2_WAYS: usize = 2;
 /// Checks Sv39 leaf PTE permission and A/D bits against the effective privilege
 /// mode and `mstatus.{SUM,MXR}`. Shared by the TLB fast path and page-table walk.
 #[inline]
-pub fn pte_permits(flags: u8, access: Access, privilege: Privilege, mstatus: u64) -> bool {
+pub fn pte_permits(flags: u16, access: Access, privilege: Privilege, mstatus: u64) -> bool {
     let f = flags as u64;
     // Svade: software sets A and D.
     if (f & PTE_A) == 0 {
@@ -57,7 +62,7 @@ struct TlbEntry {
     satp_ppn: u64,
     vpn_tag: u32,
     asid: u16,
-    flags: u8,
+    flags: u16,
     valid: bool,
 }
 
@@ -228,8 +233,9 @@ impl Tlb {
     /// the cached PTE flags do not permit the access, letting the caller fall back
     /// to a page-table walk (which picks up OS permission/D-bit upgrades performed
     /// without `sfence.vma` and reports the exact fault if still disallowed).
+    /// With the physical address come the flags given to `insert`.
     #[inline]
-    pub fn lookup(
+    pub fn lookup_leaf(
         &mut self,
         vaddr: u64,
         asid: u16,
@@ -237,13 +243,13 @@ impl Tlb {
         access: Access,
         privilege: Privilege,
         mstatus: u64,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u16)> {
         let vpn = ((vaddr >> PAGE_SHIFT) & VPN_MASK_27) as u32;
 
         if let Some(entry) = self.l0.lookup(vpn, asid, satp_ppn) {
             if pte_permits(entry.flags, access, privilege, mstatus) {
                 self.hits += 1;
-                return Some(entry.pa_base | (vaddr & OFFSET_MASK_L0));
+                return Some((entry.pa_base | (vaddr & OFFSET_MASK_L0), entry.flags));
             }
             self.misses += 1;
             return None;
@@ -251,7 +257,7 @@ impl Tlb {
         if let Some(entry) = self.l1.lookup(vpn >> PAGE_VPN_BITS, asid, satp_ppn) {
             if pte_permits(entry.flags, access, privilege, mstatus) {
                 self.hits += 1;
-                return Some(entry.pa_base | (vaddr & OFFSET_MASK_L1));
+                return Some((entry.pa_base | (vaddr & OFFSET_MASK_L1), entry.flags));
             }
             self.misses += 1;
             return None;
@@ -259,7 +265,7 @@ impl Tlb {
         if let Some(entry) = self.l2.lookup(vpn >> (2 * PAGE_VPN_BITS), asid, satp_ppn) {
             if pte_permits(entry.flags, access, privilege, mstatus) {
                 self.hits += 1;
-                return Some(entry.pa_base | (vaddr & OFFSET_MASK_L2));
+                return Some((entry.pa_base | (vaddr & OFFSET_MASK_L2), entry.flags));
             }
             self.misses += 1;
             return None;
@@ -269,6 +275,21 @@ impl Tlb {
         None
     }
 
+    /// `lookup_leaf` without the flags.
+    #[cfg(test)]
+    fn lookup(
+        &mut self,
+        vaddr: u64,
+        asid: u16,
+        satp_ppn: u64,
+        access: Access,
+        privilege: Privilege,
+        mstatus: u64,
+    ) -> Option<u64> {
+        self.lookup_leaf(vaddr, asid, satp_ppn, access, privilege, mstatus)
+            .map(|(paddr, _)| paddr)
+    }
+
     pub fn insert(
         &mut self,
         level: u8,
@@ -276,7 +297,7 @@ impl Tlb {
         pa_base: u64,
         satp_ppn: u64,
         asid: u16,
-        flags: u8,
+        flags: u16,
     ) {
         let vpn = ((vaddr >> PAGE_SHIFT) & VPN_MASK_27) as u32;
         let vpn_tag = vpn >> (PAGE_VPN_BITS as u32 * level as u32);
@@ -350,8 +371,8 @@ mod tests {
     use super::*;
     use crate::csr::PTE_V;
 
-    const RWX_AD: u8 = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D) as u8;
-    const RWX_GAD: u8 = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_G | PTE_A | PTE_D) as u8;
+    const RWX_AD: u16 = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D) as u16;
+    const RWX_GAD: u16 = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_G | PTE_A | PTE_D) as u16;
 
     #[test]
     fn lookup_hits_4k_2m_and_1g_pages_with_offsets() {
@@ -533,7 +554,7 @@ mod tests {
         let mut tlb = Tlb::new();
         let va = 0x4000;
         // User page with R+W+A, D=0 (dirty not yet set).
-        let flags_clean = (PTE_V | PTE_R | PTE_W | PTE_U | PTE_A) as u8;
+        let flags_clean = (PTE_V | PTE_R | PTE_W | PTE_U | PTE_A) as u16;
         tlb.insert(0, va, 0x8000_4000, 0x80000, 0, flags_clean);
 
         // U-mode load hits; S-mode load misses when SUM=0 and hits when SUM=1.
@@ -563,7 +584,7 @@ mod tests {
         );
 
         // Re-inserting with D=1 updates in place; store now hits.
-        let flags_dirty = flags_clean | (PTE_D as u8);
+        let flags_dirty = flags_clean | (PTE_D as u16);
         tlb.insert(0, va, 0x8000_4000, 0x80000, 0, flags_dirty);
         assert_eq!(
             tlb.lookup(va, 0, 0x80000, Access::Store, Privilege::User, 0),
@@ -571,7 +592,7 @@ mod tests {
         );
 
         // Execute-only page: Fetch hits, Load misses unless MXR=1.
-        let xo = (PTE_V | PTE_X | PTE_A) as u8;
+        let xo = (PTE_V | PTE_X | PTE_A) as u16;
         tlb.insert(0, 0x8000, 0x8000_8000, 0x80000, 0, xo);
         assert_eq!(
             tlb.lookup(0x8000, 0, 0x80000, Access::Fetch, Privilege::Supervisor, 0),
@@ -611,7 +632,7 @@ mod tests {
 
         // S-mode can never fetch a U-mode page even with SUM=1, and Machine mode
         // never passes pte_permits, and A=0 always fails.
-        let u_rwx_ad = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D) as u8;
+        let u_rwx_ad = (PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D) as u16;
         assert!(!pte_permits(
             u_rwx_ad,
             Access::Fetch,
@@ -625,7 +646,7 @@ mod tests {
             MSTATUS_SUM | MSTATUS_MXR
         ));
         assert!(!pte_permits(
-            (PTE_V | PTE_R | PTE_W | PTE_X | PTE_D) as u8,
+            (PTE_V | PTE_R | PTE_W | PTE_X | PTE_D) as u16,
             Access::Load,
             Privilege::Supervisor,
             0

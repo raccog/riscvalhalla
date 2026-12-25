@@ -699,6 +699,7 @@ impl HartReference {
         copy.regs = hart.regs.clone();
         copy.fregs = hart.fregs.clone();
         copy.csrs = hart.csrs.clone();
+        copy.tag_random = hart.tag_random;
         copy.reserve_valid = hart.reserve_valid;
         copy.reserve_addr = hart.reserve_addr;
         copy.reserve_size = hart.reserve_size;

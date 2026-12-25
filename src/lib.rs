@@ -18,6 +18,7 @@ pub mod rtl;
 #[cfg(feature = "spike")]
 pub mod spike;
 pub mod syscon;
+pub mod tagging;
 pub mod tlb;
 pub mod trap;
 pub mod uart;

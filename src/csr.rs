@@ -83,6 +83,11 @@ pub const STVAL: u16 = 0x143;
 pub const SIP: u16 = 0x144;
 pub const STIMECMP: u16 = 0x14d;
 pub const SATP: u16 = 0x180;
+// Zimt and Svatag. The draft has no numbers for these yet, so they are in the
+// space for custom CSRs, where nothing standard can ever collide with them.
+pub const SVITTU: u16 = 0x5c0;
+pub const SENVMTAGEXCLUDE0: u16 = 0x5c1;
+pub const SENVMTAGEXCLUDE1: u16 = 0x5c2;
 pub const SCOUNTOVF: u16 = 0xda0;
 
 // Unprivileged counters
@@ -145,6 +150,9 @@ pub const PTE_PBMT_IO: u64 = 0b10;
 pub const PTE_PBMT_RESERVED: u64 = 0b11;
 pub const PTE_N: u64 = 1 << 63;
 pub const PTE_RESERVED_MASK: u64 = 0x1fc0_0000_0000_0000; // bits 60:54
+/// Zimt's bit in a leaf. The draft does not say which; this is the highest that no
+/// other extension uses.
+pub const PTE_MTAG: u64 = 1 << 58;
 pub const NAPOT_64K_PPN_MASK: u64 = 0b1111;
 pub const NAPOT_64K_PPN_ENCODING: u64 = 0b1000;
 pub const PTE_PPN_SHIFT: u64 = 10;
@@ -174,6 +182,9 @@ pub const MSTATUS_SUM_SHIFT: u32 = 18;
 pub const MSTATUS_SUM: u64 = 1 << MSTATUS_SUM_SHIFT;
 pub const MSTATUS_MXP_SHIFT: u32 = 19;
 pub const MSTATUS_MXR: u64 = 1 << MSTATUS_MXP_SHIFT;
+/// Zimt: accesses under MPRV are not checked. M-mode sets it when it makes one in
+/// place of an instruction from a page that is exempt.
+pub const MSTATUS_MTAG_I: u64 = 1 << 40;
 pub const MSTATUS_TVM_SHIFT: u32 = 20;
 pub const MSTATUS_TVM: u64 = 1 << MSTATUS_TVM_SHIFT;
 pub const MSTATUS_TW_SHIFT: u32 = 21;
@@ -236,11 +247,17 @@ pub const SENVCFG_PMM_MASK: u64 = 0b11 << SENVCFG_PMM_SHIFT;
 pub const SENVCFG_PMM_RESERVED: u64 = 0b01 << SENVCFG_PMM_SHIFT;
 pub const SENVCFG_PMM_7: u64 = 0b10 << SENVCFG_PMM_SHIFT;
 pub const SENVCFG_PMM_16: u64 = 0b11 << SENVCFG_PMM_SHIFT;
+/// Zimt: whether U-mode's tags are checked, and their width.
+pub const SENVCFG_MT_MODE_MASK: u64 = 0b11 << 34;
+pub const SENVCFG_MT_MODE_4: u64 = 0b10 << 34;
 pub const SENVCFG_WRITE_MASK: u64 = ENVCFG_WRITE_MASK | SENVCFG_PMM_MASK;
 pub const MENVCFG_PBMTE: u64 = 1 << 62;
 pub const MENVCFG_STCE: u64 = 1 << 63;
 pub const MENVCFG_WRITE_MASK: u64 =
     ENVCFG_WRITE_MASK | MENVCFG_PBMTE | MENVCFG_STCE;
+
+/// A bit for each 4-bit tag.
+pub const TAG_EXCLUSION_MASK: u64 = 0xffff;
 
 pub const MISA_64: u64 = 2 << 62;
 pub const MISA_A: u64 = 1 << 0;
@@ -313,10 +330,23 @@ fn legalize_envcfg(_old: u64, written: u64) -> u64 {
 }
 
 fn legalize_senvcfg(old: u64, written: u64) -> u64 {
-    let written = legalize_envcfg(old, written);
+    let mut written = legalize_envcfg(old, written);
+    // 01 is reserved, and that 11 does not stick says that there are no 7-bit tags.
+    if !matches!(written & SENVCFG_MT_MODE_MASK, 0 | SENVCFG_MT_MODE_4) {
+        written = (written & !SENVCFG_MT_MODE_MASK) | (old & SENVCFG_MT_MODE_MASK);
+    }
     // Sail retains the previous PMM for reserved encoding 01.
     if written & SENVCFG_PMM_MASK == SENVCFG_PMM_RESERVED {
         (written & !SENVCFG_PMM_MASK) | (old & SENVCFG_PMM_MASK)
+    } else {
+        written
+    }
+}
+
+/// GENTAG needs at least one tag that it may give.
+fn legalize_tag_exclusion(_old: u64, written: u64) -> u64 {
+    if written & TAG_EXCLUSION_MASK == TAG_EXCLUSION_MASK {
+        written & !1
     } else {
         written
     }
@@ -389,6 +419,8 @@ pub struct Csrs {
     pub stimecmp_line: Option<bool>,
     /// Set when the hart stands in for a core without the full ISA.
     pub isa: Option<IsaSubset>,
+    /// See `enable_zimt`.
+    pub zimt: bool,
 }
 
 impl Default for Csrs {
@@ -409,6 +441,7 @@ impl Csrs {
             table: BTreeMap::new(),
             stimecmp_line: None,
             isa: None,
+            zimt: false,
         };
 
         // Unprivileged floating-point CSRs (fflags and frm are sub-fields of fcsr)
@@ -593,6 +626,37 @@ impl Csrs {
             });
         }
         self.reset();
+    }
+
+    /// Adds memory tagging for U-mode, with 4-bit tags. It is a draft, and changes what
+    /// a MOP.RR.1 does even while tagging is off, so a hart does not have it unless asked.
+    /// Comes after `narrow`.
+    pub fn enable_zimt(&mut self) {
+        self.zimt = true;
+        self.implement(CsrEntry::new(SVITTU, 0, !(PAGE_SIZE - 1), u64::MAX));
+        self.implement(
+            CsrEntry::new(SENVMTAGEXCLUDE0, 0, TAG_EXCLUSION_MASK, u64::MAX)
+                .legalize(legalize_tag_exclusion),
+        );
+        // For tags that only 7 bits can hold.
+        self.implement(CsrEntry::new(SENVMTAGEXCLUDE1, 0, 0, u64::MAX));
+        for (addr, bits) in [
+            (SENVCFG, SENVCFG_MT_MODE_MASK),
+            (MSTATUS, MSTATUS_MTAG_I),
+            (MEDELEG, 1 << Exception::SoftwareCheck as u64),
+        ] {
+            let entry = self.table.get_mut(&addr).expect("Zimt needs S-mode");
+            entry.write_mask |= bits;
+            entry.read_mask |= bits;
+        }
+    }
+
+    /// Whether U-mode's loads and stores may be checked. There is no tagging without
+    /// pointer masking, as the tag would be part of the address.
+    #[inline]
+    pub fn user_tags(&self) -> bool {
+        let senvcfg = self.regs[SENVCFG as usize];
+        senvcfg & SENVCFG_MT_MODE_MASK != 0 && senvcfg & SENVCFG_PMM_MASK != 0
     }
 
     pub fn sstc_active(&self) -> bool {

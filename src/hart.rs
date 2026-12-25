@@ -5,7 +5,8 @@ use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
-use crate::tlb::{Tlb, pte_permits};
+use crate::tagging::TAG_RANDOM_SEED;
+use crate::tlb::{LEAF_IO, LEAF_MTAG, Tlb, pte_permits};
 use crate::trap::{Exception, Interrupt, Trap};
 
 /// Upper bound on cycles spent stalled inside WFI or WRS.NTO before retiring
@@ -69,6 +70,9 @@ pub struct Hart {
     pub trapped: bool,
     pub last_trap: Option<Trap>,
 
+    /// Where Zimt's GENTAG gets its next tag from.
+    pub(crate) tag_random: u64,
+
     /// The last instruction fetched, 16 or 32 bits wide.
     pub(crate) last_insn: u32,
     /// Where stores are logged while a `Recorder` watches a step.
@@ -100,6 +104,7 @@ impl Hart {
             reserve_size: 0,
             trapped: false,
             last_trap: None,
+            tag_random: TAG_RANDOM_SEED,
             last_insn: 0,
             store_log: None,
             wait: None,
@@ -155,6 +160,7 @@ impl Hart {
         self.reserve_size = 0;
         self.trapped = false;
         self.last_trap = None;
+        self.tag_random = TAG_RANDOM_SEED;
         self.wait = None;
         self.sync_bus_state();
     }
@@ -171,7 +177,7 @@ impl Hart {
         }
     }
 
-    fn access_fault(access: Access, vaddr: u64) -> Trap {
+    pub(crate) fn access_fault(access: Access, vaddr: u64) -> Trap {
         let cause = match access {
             Access::Fetch => Exception::InstrAccess,
             Access::Load => Exception::LoadAccess,
@@ -180,7 +186,7 @@ impl Hart {
         Trap::exception(cause, vaddr)
     }
 
-    fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
+    pub(crate) fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
         match access {
             Access::Fetch => Trap::exception(Exception::InstrPage, vaddr),
             Access::Load => Trap::exception(Exception::LoadPage, vaddr),
@@ -204,19 +210,23 @@ impl Hart {
         if privilege != Privilege::User || mstatus & MSTATUS_MXR != 0 {
             return (addr, privilege);
         }
+        (self.mask_user_address(addr), privilege)
+    }
+
+    /// Clears or replaces the bits of a U-mode address that `senvcfg.PMM` says to ignore.
+    pub(crate) fn mask_user_address(&self, addr: u64) -> u64 {
         let pmlen = match self.csrs.regs[SENVCFG as usize] & SENVCFG_PMM_MASK {
             SENVCFG_PMM_7 => 7,
             SENVCFG_PMM_16 => 16,
-            _ => return (addr, privilege),
+            _ => return addr,
         };
-        let vaddr = if self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT == SATP_MODE_BARE {
+        if self.csrs.regs[SATP as usize] >> SATP_MODE_SHIFT == SATP_MODE_BARE {
             addr & (u64::MAX >> pmlen)
         } else {
             // Only the tag bits are replaced. Sv39 still checks the remaining
             // high bits for a canonical address before consulting the TLB.
             sext(addr, 64 - pmlen) as u64
-        };
-        (vaddr, privilege)
+        }
     }
 
     pub fn translate(&mut self, addr: u64, access: Access) -> Result<u64, Trap> {
@@ -232,11 +242,25 @@ impl Hart {
         } else {
             self.data_address(addr)
         };
+        let mstatus = self.csrs.regs[MSTATUS as usize];
+        self.translate_as(vaddr, access, privilege, mstatus)
+            .map(|(paddr, _)| (vaddr, paddr))
+    }
+
+    /// Translates for `privilege`, as `mstatus` has SUM and MXR. With the physical address
+    /// come the flags of the page, as the TLB keeps them, or 0 without paging.
+    #[inline]
+    pub(crate) fn translate_as(
+        &mut self,
+        vaddr: u64,
+        access: Access,
+        privilege: Privilege,
+        mstatus: u64,
+    ) -> Result<(u64, u16), Trap> {
         let satp = self.csrs.regs[SATP as usize];
         let mode = satp >> SATP_MODE_SHIFT;
-        let mstatus = self.csrs.regs[MSTATUS as usize];
         if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
-            return Ok((vaddr, vaddr));
+            return Ok((vaddr, 0));
         }
 
         if sext(vaddr, 39) != (vaddr as i64) {
@@ -245,22 +269,28 @@ impl Hart {
 
         let asid = ((satp & SATP_ASID_MASK) >> SATP_ASID_SHIFT) as u16;
         let satp_ppn = satp & SATP_PPN_MASK;
-        if let Some(paddr) = self
+        if let Some(hit) = self
             .tlb
-            .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
+            .lookup_leaf(vaddr, asid, satp_ppn, access, privilege, mstatus)
         {
-            return Ok((vaddr, paddr));
+            return Ok(hit);
         }
         if let Some(pinned) = self.pinned.iter().find(|p| p.is_for(vaddr, access)) {
+            // Only for the RTL core, which has no Zimt, so the flags do not matter.
             return pinned
                 .result
-                .map(|page| (vaddr, page | vaddr & (PAGE_SIZE - 1)))
+                .map(|page| (page | vaddr & (PAGE_SIZE - 1), 0))
                 .map_err(|trap| Trap { val: vaddr, ..trap });
         }
 
         let mut root = satp_ppn << PAGE_SHIFT;
         let menvcfg = self.csrs.regs[MENVCFG as usize];
         let pbmte = (menvcfg & MENVCFG_PBMTE) != 0;
+        let reserved = if self.csrs.zimt {
+            PTE_RESERVED_MASK & !PTE_MTAG
+        } else {
+            PTE_RESERVED_MASK
+        };
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte_addr = root + vpn * PTE_SIZE;
@@ -274,7 +304,7 @@ impl Hart {
             let readable = (pte & PTE_R) != 0;
             let writeable = (pte & PTE_W) != 0;
             // Write-without-read is reserved
-            if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & PTE_RESERVED_MASK) != 0 {
+            if (pte & PTE_V) == 0 || (!readable && writeable) || (pte & reserved) != 0 {
                 return Err(self.page_fault(vaddr, access));
             }
             if pte & PTE_N != 0 && self.csrs.isa.is_some_and(|isa| !isa.b) {
@@ -283,8 +313,9 @@ impl Hart {
 
             // Neither R nor X means this PTE points to the next level
             if !readable && (pte & PTE_X) == 0 {
-                // N and PBMT are reserved on non-leaves even with both extensions enabled.
-                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N)) != 0 {
+                // N, PBMT and MTAG are reserved on non-leaves even with their extensions
+                // enabled.
+                if (pte & (PTE_D | PTE_A | PTE_U | PTE_PBMT_MASK | PTE_N | PTE_MTAG)) != 0 {
                     return Err(self.page_fault(vaddr, access));
                 }
                 root = ((pte >> PTE_PPN_SHIFT) & PTE_PPN_MASK) << PAGE_SHIFT;
@@ -312,7 +343,13 @@ impl Hart {
                 return Err(self.page_fault(vaddr, access));
             }
 
-            let flags = (pte & 0xff) as u8;
+            let mut flags = (pte & 0xff) as u16;
+            if pte & PTE_MTAG != 0 {
+                flags |= LEAF_MTAG;
+            }
+            if pbmt == PTE_PBMT_IO {
+                flags |= LEAF_IO;
+            }
             if !pte_permits(flags, access, privilege, mstatus) {
                 return Err(self.page_fault(vaddr, access));
             }
@@ -322,7 +359,7 @@ impl Hart {
                 .insert(i as u8, vaddr, pa_base, satp_ppn, asid, flags);
 
             let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
-            return Ok((vaddr, pa_base | (vaddr & offset_mask)));
+            return Ok((pa_base | (vaddr & offset_mask), flags));
         }
 
         Err(self.page_fault(vaddr, access))
@@ -381,6 +418,9 @@ impl Hart {
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
     pub fn load(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
+        if self.csrs.user_tags() {
+            self.check_tags(addr, len, access)?;
+        }
         let (vaddr, paddr) = self.translate_access(addr, access)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
@@ -432,6 +472,9 @@ impl Hart {
     }
 
     pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
+        if self.csrs.user_tags() {
+            self.check_tags(addr, len, Access::Store)?;
+        }
         let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
@@ -486,7 +529,7 @@ impl Hart {
     }
 
     #[inline]
-    fn log_store(&mut self, vaddr: u64, len: u64, data: u64) {
+    pub(crate) fn log_store(&mut self, vaddr: u64, len: u64, data: u64) {
         if let Some(log) = &mut self.store_log {
             log.push(Store::new(vaddr, len, data));
         }
@@ -497,6 +540,9 @@ impl Hart {
     /// address. Used by SC so a failing store-conditional still raises
     /// page/access faults.
     pub fn check_store(&mut self, addr: u64, len: u64) -> Result<u64, Trap> {
+        if self.csrs.user_tags() {
+            self.check_tags(addr, len, Access::Store)?;
+        }
         let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         if !self.bus.contains(paddr, len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
@@ -522,6 +568,7 @@ impl Hart {
     /// whenever load or store is permitted (checking A but not D), and any
     /// fault reports a Store/AMO cause with the masked address before block alignment.
     fn exec_cbo_manage(&mut self, addr: u64) -> Result<(), Trap> {
+        self.check_block_is_no_tag(addr)?;
         let (vaddr, paddr) = self
             .translate_access(addr, Access::Load)
             .map_err(|mut trap| {
@@ -544,7 +591,12 @@ impl Hart {
     /// and writable RAM backing across the whole block (matching
     /// `supports_cbo_zero` in sail.json).
     fn exec_cbo_zero(&mut self, addr: u64) -> Result<(), Trap> {
+        self.check_block_is_no_tag(addr)?;
         let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
+        if self.csrs.user_tags() {
+            let block = addr & !(CACHE_BLOCK_SIZE - 1);
+            self.check_tags(block, CACHE_BLOCK_SIZE, Access::Store)?;
+        }
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         self.bus
             .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
@@ -2169,7 +2221,12 @@ impl Hart {
                     if !is_mop_r && !is_mop_rr {
                         return illegal_instr;
                     }
-                    self.regs.set(instr.rd(), 0);
+                    let value = if self.csrs.zimt && is_mop_rr {
+                        self.exec_tag_instruction(instr, rs1)?
+                    } else {
+                        0
+                    };
+                    self.regs.set(instr.rd(), value);
                 }
                 _ => return illegal_instr,
             },

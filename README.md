@@ -144,6 +144,14 @@ before checking that it is canonical. Data faults report the transformed
 address. `MPRV` selects the effective privilege and `MXR` disables masking
 even in Bare mode. Instruction fetches always use the full address.
 
+## Memory tagging
+
+`--zimt` (for `simulate` and `linux`) adds the draft
+[Zimt](https://github.com/riscv/riscv-memory-tagging) extension, v0.51: each 16 bytes of
+memory have a 4-bit tag, and a U-mode load or store traps if the top four bits of its
+pointer differ. The draft can still change, so it is off by default. "Memory tagging" in
+[AGENTS.md](AGENTS.md) has the CSRs and bits.
+
 ## Performance monitoring
 
 There are two HPM counters, `hpmcounter3` and `hpmcounter4`, as in the RTL core. The
