@@ -27,27 +27,41 @@ def partition(kind, start, count):
     return struct.pack("<B3sB3sII", 0, b"\xfe\xff\xff", kind, b"\xfe\xff\xff", start, count)
 
 
+def boot_image(entry, a1, parts, block):
+    """The image of rtl/fpga/boot.h, for parts of (address, data) in blocks of that size."""
+    if len(parts) > MAX_PARTS:
+        raise ValueError(f"more than {MAX_PARTS} files")
+    header = MAGIC + struct.pack("<QQQ", entry, a1, len(parts))
+    body = b""
+    for addr, data in parts:
+        data += bytes(-len(data) % block)
+        total = sum(struct.unpack(f"<{len(data) // 8}Q", data)) & (1 << 64) - 1
+        header += struct.pack("<QQQ", addr, len(data), total)
+        body += data
+    return header.ljust(block, b"\0") + body
+
+
+def read_parts(files):
+    """The files named FILE@ADDRESS, as (address, data)."""
+    parts = []
+    for part in files:
+        path, _, addr = part.rpartition("@")
+        with open(path, "rb") as file:
+            parts.append((int(addr, 0), file.read()))
+    return parts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--mib", type=int, default=0, help="the size of the file")
     parser.add_argument("image")
     parser.add_argument("file", nargs="+", metavar="FILE@ADDRESS")
     args = parser.parse_args()
-    parts = []
-    for part in args.file:
-        path, _, addr = part.rpartition("@")
-        with open(path, "rb") as file:
-            data = file.read()
-        data += bytes(-len(data) % SECTOR)
-        words = struct.unpack(f"<{len(data) // 8}Q", data)
-        parts.append((int(addr, 0), data, sum(words) & (1 << 64) - 1))
-    if len(parts) > MAX_PARTS:
-        sys.exit(f"sdimage: more than {MAX_PARTS} files")
-
-    header = MAGIC + struct.pack("<QQQ", parts[0][0], parts[-1][0], len(parts))
-    for addr, data, total in parts:
-        header += struct.pack("<QQQ", addr, len(data), total)
-    boot = header.ljust(SECTOR, b"\0") + b"".join(data for _, data, _ in parts)
+    try:
+        parts = read_parts(args.file)
+        boot = boot_image(parts[0][0], parts[-1][0], parts, SECTOR)
+    except (OSError, ValueError) as error:
+        sys.exit(f"sdimage: {error}")
     if len(boot) > BOOT_SECTORS * SECTOR:
         sys.exit("sdimage: the files do not fit in the boot partition")
 

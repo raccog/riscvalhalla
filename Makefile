@@ -22,7 +22,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -260,13 +260,17 @@ SOC_TESTS     = $(call soc_tests,rv64ui-p rv64um-p rv64ua-p rv64uf-p rv64ud-p rv
 SOC_VM_TESTS  = $(call soc_tests,rv64ui-v rv64um-v rv64ua-v rv64uf-v rv64ud-v rv64uc-v \
 	rv64uzba-v rv64uzbb-v rv64uzbs-v rv64uzicond-v)
 
-$(SOC_DIR)/bootrom.hex: rtl/fpga/bootrom.S rtl/fpga/sdboot.c rtl/fpga/romhex.py
+BOOTROM_SRC := rtl/fpga/bootrom.S rtl/fpga/sdboot.c rtl/fpga/netboot.c
+# The linker must not address anything from gp, which nobody sets, but may shorten calls.
+$(SOC_DIR)/bootrom.hex: $(BOOTROM_SRC) rtl/fpga/boot.h rtl/fpga/romhex.py
 	@mkdir -p $(@D)
-	$(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os -Wall \
-		-ffreestanding -fno-builtin -nostdlib -nostartfiles -Wl,--no-relax -Wl,-Ttext=0x1000 \
-		-o $(@D)/bootrom.elf rtl/fpga/bootrom.S rtl/fpga/sdboot.c
-	$(RISCV_PREFIX)objcopy -O binary $(@D)/bootrom.elf $(@D)/bootrom.bin
-	python3 rtl/fpga/romhex.py $(@D)/bootrom.bin > $@
+	$(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os -mtune=size -Wall \
+		-msave-restore -msmall-data-limit=0 -mno-strict-align -ffreestanding -fno-builtin -nostdlib -nostartfiles \
+		-Wl,--no-relax-gp,-N,--no-warn-rwx-segments,-Ttext=0x1000 \
+		-o $(@D)/bootrom.elf $(BOOTROM_SRC) -lgcc
+	$(RISCV_PREFIX)objcopy -O binary -R .eh_frame $(@D)/bootrom.elf $(@D)/bootrom.bin
+	python3 rtl/fpga/romhex.py $(@D)/bootrom.bin > $@.new
+	mv $@.new $@
 
 $(SOC_DIR)/%.elf: tests/soc/%.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
 	@mkdir -p $(@D)
@@ -336,6 +340,10 @@ soc-smp-tests: $(SOC_SMP_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_
 	tools/board.py --timeout 300 --sim $(SOC_SMP_SIM) test $(SOC_DIR)/smp.elf $(SOC_PROGRAMS) \
 		$(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)
 
+# Booting over a network that loses some of what it carries. NET_TEST_ARGS='--seeds 20' for more.
+soc-net-tests: $(SOC_SMP_SIM) $(SOC_DIR)/hello.elf
+	tests/soc/netboot_test.py $(NET_TEST_ARGS) $(SOC_SMP_SIM) $(SOC_DIR)/hello.elf
+
 # The program for two cores as tests/rtl.rs has it, so that `cargo test` needs no
 # RISC-V compiler. Rebuild it after a change to the source.
 tests/support/smp.bin: tests/soc/smp.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
@@ -389,6 +397,21 @@ fpga-program: $(FPGA_BIT)
 PROGRAM ?= $(SOC_DIR)/hello.elf
 fpga-run: $(PROGRAM)
 	tools/board.py --port $(PORT) run $(PROGRAM)
+
+# What CPU_RESET does, over the USB cable; needs OpenOCD.
+fpga-reset:
+	openocd -c "set HARTS $(HARTS)" -f tools/openocd/nexys_a7.cfg -c "init; reset run; shutdown"
+
+# Serves a program to boards that boot over the network, until Ctrl-C:
+#
+#   make netboot ELF=kernel.elf
+netboot:
+	@test -n "$(ELF)" || { echo "usage: make netboot ELF=<elf>"; exit 2; }
+	tools/netboot.py $(ELF)
+
+# The same for the images of `make board-linux`.
+netboot-linux: board-images
+	tools/netboot.py $(BOARD_FILES)
 
 # Boots the RTL core's images on the board, and stays on as its console. Reset the
 # board first, with `make fpga-program` or CPU_RESET, if Linux is running on it.

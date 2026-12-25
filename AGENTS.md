@@ -41,6 +41,10 @@ make board-linux           # boot the ISA=rtl images on the board, and be its co
 make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
+make netboot ELF=<elf>     # serve a program to a board that boots over the network
+make netboot-linux         # serve the images of board-linux to it
+make fpga-reset            # what CPU_RESET does, over the USB cable (needs OpenOCD)
+make soc-net-tests         # network boot in simulation, with a network that loses things
 make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through; HARTS=1 for one
 make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
 make viewer-tests          # what it shows, against the core
@@ -506,7 +510,9 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   Harts other than 0 wait there for an IPI, and run each program too. `start.S` sends
   them to `other_main`, or back if there is none.
 - `fpga/sdboot.c` — the part of the ROM that looks for a card after a reset; see "Booting
-  from an SD card".
+  from an SD card". `fpga/netboot.c` is the part that asks the network if there is none; see
+  "Booting over the network". `fpga/boot.h` is what they share. The ROM has 4 KiB, of which
+  only a few bytes are free: `romhex.py` stops the build if it gets too long.
 - `tools/board.py` — the other end of that, for the board (`--port`, which needs
   pyserial) or the simulation (`--sim`). It patches riscv-tests to hand `tohost` to
   the boot ROM. Between programs the board needs no reset unless one hangs; then
@@ -828,6 +834,39 @@ history for branches, second-level TLB and divider that stops early:
 | `md5sum` | 1.20 | 1.17 |
 | `sha256sum` | 1.06 | 1.05 |
 | 30 times fork and exec | 1.64 | 1.59 |
+
+### Booting over the network
+
+```
+make fpga-program HARTS=2         # once after the power has come on
+make netboot ELF=kernel.elf       # on a computer in the same network; runs until Ctrl-C
+make board-console                # the terminal
+make fpga-reset HARTS=2           # or CPU_RESET, to boot again, with the kernel as it is now
+make netboot-linux HARTS=2        # Linux, with the files of `make board-linux`
+```
+
+After a reset, if no SD card has something to boot, the ROM gets an address by DHCP and asks
+the network for a program about once a second until someone answers. The program starts in M
+mode on every hart at once, with `mhartid` in a0 and 0 in a1, at the ELF file's entry point;
+nothing of OpenSBI or Linux is assumed. It is told nothing of the network, and the Ethernet
+controller is off. `.bss` is zeroed. A byte from the serial line stops all this, so
+`board-linux`, `fpga-run` and `fpga-tests` work as before, but only while no program runs: end
+`make netboot` before them, or the board may boot what that has first.
+
+- `rtl/fpga/netboot.c` is the board's end. Its header has the protocol, UDP on port 21078:
+  the board asks for each KiB of an image and asks again if it does not come, eight at a time.
+- `tools/netboot.py` is the other end. It needs no root, and nothing on the DHCP server, as
+  the board finds it by asking everyone on the local network. It reads the files again for each
+  boot. A program may not reach into the last 16 KiB of RAM, `.bss` included, where the ROM has
+  its code and stack while it loads.
+- The image is that of an SD card's boot partition (`boot_image` in `tools/sdimage.py`), with a
+  sum for each file. If one is wrong, the ROM starts over.
+- There is no authentication: whoever answers first decides what the board runs. That is for a
+  network whose users you trust.
+- `tests/soc/netboot_test.py` (`make soc-net-tests`) is a network for the simulation, with a
+  DHCP server, that checks every frame from the board, and loses, repeats and swaps some.
+  QEMU's network (`tools/simnet.py`) cannot do this boot: it answers a broadcast from
+  127.0.0.1, where the board then finds nobody.
 
 ### Ethernet
 
