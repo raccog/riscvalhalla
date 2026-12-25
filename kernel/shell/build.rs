@@ -1,0 +1,56 @@
+//! Puts a salt and the hash of the login password into the shell. `make kernel PASSWORD_FILE=...`
+//! says where the password is. It says nothing of what is in the file, whatever is wrong with it.
+
+use std::io::Read;
+
+use password::{Kept, LONGEST, SHORTEST};
+
+#[path = "../program/link.rs"]
+mod link;
+
+fn main() {
+    link::main();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PASSWORD_FILE");
+    let file = std::env::var("PASSWORD_FILE").unwrap_or_default();
+    let kept = (!file.is_empty()).then(|| {
+        println!("cargo:rerun-if-changed={file}");
+        keep(&file).unwrap_or_else(|problem| {
+            eprintln!("PASSWORD_FILE={file}: {problem}");
+            std::process::exit(1)
+        })
+    });
+    if kept.is_none() {
+        println!(
+            "cargo:warning=the shell asks for no password; `make kernel PASSWORD_FILE=<file>` \
+             has it ask for the one in that file, see \"The login password\" in AGENTS.md"
+        );
+    }
+    let out = std::env::var("OUT_DIR").unwrap();
+    let source = match kept {
+        Some(Kept { salt, hash }) => {
+            format!("Some(password::Kept {{ salt: {salt:?}, hash: {hash:?} }})")
+        }
+        None => "None".into(),
+    };
+    std::fs::write(format!("{out}/kept.rs"), source).unwrap();
+}
+
+fn keep(file: &str) -> Result<Kept, String> {
+    let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
+    let password = text.strip_suffix('\n').unwrap_or(&text);
+    let password = password.strip_suffix('\r').unwrap_or(password);
+    if password.chars().any(char::is_control) {
+        return Err("it has to be one line, without control characters".into());
+    }
+    if password.chars().count() < SHORTEST || password.len() > LONGEST {
+        return Err(format!(
+            "a password has at least {SHORTEST} characters, and at most {LONGEST} bytes"
+        ));
+    }
+    let mut salt = [0; 16];
+    let random =
+        std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut salt));
+    random.map_err(|error| format!("no salt: {error}"))?;
+    Ok(Kept::new(password.as_bytes(), salt))
+}

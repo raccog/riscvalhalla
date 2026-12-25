@@ -1,0 +1,21 @@
+# The login shell, which is the fourth program.
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "build.rs"
+
+[[bin]]
+name = "shell"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+password = { path = "../password" }
+program = { path = "../program" }
+
+[build-dependencies]
+password = { path = "../password" }

@@ -18,11 +18,13 @@ const PROGRAM: &str = "\
 program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
 there is no network
 hello from user mode, by way of the console server
-type, and it comes back
-";
-/// The last line of that. The network server ends at the first use of the Ethernet controller, as
-/// the simulator has none, and `without_pc` leaves out where that is.
-const READY: &str = "type, and it comes back\n";
+> ";
+/// The end of that, which is the shell's prompt. The network server ends at the first use of the
+/// Ethernet controller, as the simulator has none, and `without_pc` leaves out where that is.
+const READY: &str = "by way of the console server\n> ";
+/// What is typed there, and what comes back.
+const TYPED: &str = "echo abc\r";
+const ANSWERED: &str = "echo abc\nabc\n> ";
 /// Only if nothing can interrupt any more either.
 const AFTER: &str = "no program can go on\n";
 /// Where programs can have device pages.
@@ -94,11 +96,11 @@ fn without_pc(said: &str) -> String {
     let line = |line: &str| match line.split_once(", at 0x") {
         Some((start, rest)) => {
             let (_, end) = rest.split_once(',').unwrap();
-            format!("{start}, at 0x,{end}\n")
+            format!("{start}, at 0x,{end}")
         }
-        None => format!("{line}\n"),
+        None => line.into(),
     };
-    said.lines().map(line).collect()
+    said.split_inclusive('\n').map(line).collect()
 }
 
 fn type_in(bus: &mut Bus, text: &str) {
@@ -176,9 +178,9 @@ fn boots_in_the_simulator() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
-    type_in(&mut harts.current().bus, "abc\r");
+    type_in(&mut harts.current().bus, TYPED);
     let said = without_pc(&run_on(&mut harts));
-    assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"));
+    assert_eq!(said, format!("{BEFORE}{PROGRAM}{ANSWERED}"));
     // The harts must not share a stack. Hart 1 has hardly used its own.
     for id in 0..2 {
         let hart = harts.hart(id);
@@ -208,9 +210,9 @@ fn runs_on_the_console() {
                     .args(["--harts", "2", "--max-steps", "20000000"])
                     .args([
                         "--input",
-                        r"abc\r",
+                        r"echo abc\r",
                         "--until",
-                        "abc\r\n",
+                        "abc\r\nabc\r\n> ",
                         "target/kernel.elf",
                     ])
                     .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -218,10 +220,160 @@ fn runs_on_the_console() {
                     .unwrap();
                 let said = without_pc(&String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"));
                 assert!(run.status.success(), "{machine:?}: {said}{:?}", run.stderr);
-                assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"), "{machine:?}");
+                assert_eq!(said, format!("{BEFORE}{PROGRAM}{ANSWERED}"), "{machine:?}");
             });
         }
     });
+}
+
+/// The shell of a kernel that has the tests' password.
+struct Session {
+    harts: Harts,
+    /// How much of the output has been looked at.
+    seen: usize,
+}
+
+impl Session {
+    fn new() -> Self {
+        let harts = Harts::new(system(&load("kernel-login.elf")), 2);
+        let mut session = Self { harts, seen: 0 };
+        session.until("\npassword: ");
+        session
+    }
+
+    fn until(&mut self, end: &str) -> String {
+        let seen = self.seen;
+        // The hash takes a while.
+        for _ in 0..20 * MAX_STEPS / 1000 {
+            (0..1000).for_each(|_| self.harts.step());
+            let output = output(&self.harts.current().bus);
+            if output.len() > seen && output[seen..].ends_with(end) {
+                self.seen = output.len();
+                return output[seen..].into();
+            }
+        }
+        let output = output(&self.harts.current().bus);
+        panic!("no {end:?}: {:?}", &output[seen..])
+    }
+
+    /// What comes back up to the prompt, which is left out.
+    fn run(&mut self, typed: &str) -> String {
+        type_in(&mut self.harts.current().bus, typed);
+        let said = self.until("\n> ");
+        said.strip_suffix("> ").unwrap().into()
+    }
+
+    fn time(&mut self) -> u64 {
+        let bus = &mut self.harts.current().bus;
+        bus.read(CLINT_BASE + 0xbff8, 8, Access::Load).unwrap()
+    }
+}
+
+fn password() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/shell-password.txt");
+    std::fs::read_to_string(path).unwrap().trim_end().into()
+}
+
+#[test]
+fn asks_for_the_password() {
+    // Of kernel-login.elf.
+    const TIME_HZ: u64 = 1_200_000;
+    let mut session = Session::new();
+    let password = password();
+    let beginning = &password[..password.len() - 1];
+    let start = session.time();
+    // After three wrong ones it starts again, which only looks the same.
+    for wrong in ["", beginning, &format!("{password}x"), "help"] {
+        type_in(&mut session.harts.current().bus, &format!("{wrong}\r"));
+        let said = session.until("password: ");
+        assert_eq!(said, "\nthat is not it\npassword: ", "{wrong:?}");
+    }
+    let wrong = session.time() - start;
+
+    // It is not shown, and can be corrected.
+    let typed = format!("{password}ab\x7f\x08\r");
+    let start = session.time();
+    assert_eq!(session.run(&typed), "\nhelp has the commands\n");
+    // The hash takes its time either way, and what is printed for the right one a little more.
+    let right = session.time() - start;
+    let least = 4 * (right + TIME_HZ / 10 * 9);
+    assert!(wrong >= least, "a second for each: {wrong}, {right}");
+    assert_eq!(session.run("echo a\r"), "echo a\na\n");
+    type_in(&mut session.harts.current().bus, "exit\r");
+    assert_eq!(session.until("password: "), "exit\npassword: ");
+    type_in(&mut session.harts.current().bus, "echo a\r");
+    let said = session.until("password: ");
+    assert_eq!(said, "\nthat is not it\npassword: ", "it has ended");
+
+    // Neither the image nor a file that it is made of has it.
+    let image =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/kernel-login.elf"));
+    let image = image.unwrap();
+    let has = |text: &[u8]| image.windows(text.len()).any(|bytes| bytes == text);
+    assert!(has(b"password: "), "or this looks in the wrong place");
+    assert!(!has(&password.as_bytes()[..8]) && !has(&password.as_bytes()[password.len() - 8..]));
+}
+
+#[test]
+fn runs_commands() {
+    let mut session = Session::new();
+    session.run(&format!("{}\r", password()));
+    let help = session.run("help\r");
+    for command in ["help", "echo", "uptime", "caps", "net", "exit"] {
+        assert!(help.contains(&format!("\n{command} ")), "{command}: {help}");
+    }
+    let caps = "caps
+ 1  table         read write
+ 2  address space map
+ 3  thread        control
+ 4  notification  wait
+ 5  endpoint      send
+ 6  endpoint      send
+";
+    assert_eq!(session.run("caps\r"), caps);
+    let uptime = session.run("uptime\r");
+    assert!(uptime.starts_with("uptime\n0:00:"), "{uptime}");
+    // The network server was stopped at the start.
+    assert_eq!(session.run("net\r"), "net\nthere is no network\n");
+    let unknown = "there is no such command; try help\n";
+    assert_eq!(session.run("caps2\r"), format!("caps2\n{unknown}"));
+
+    // Every end of a line, and none twice.
+    for end in ["\r", "\n", "\r\n"] {
+        assert_eq!(
+            session.run(&format!("echo  a  b {end}")),
+            "echo  a  b \na  b\n"
+        );
+        let said = run_on(&mut session.harts);
+        assert_eq!(&said[session.seen..], "", "{end:?}");
+    }
+    assert_eq!(session.run("\r"), "\n");
+}
+
+#[test]
+fn edits_a_line() {
+    const BACK: &str = "\x08 \x08";
+    let mut session = Session::new();
+    session.run(&format!("{}\r", password()));
+    // Not beyond the start, and one for a character of two bytes. Other control characters are none.
+    let said = session.run("\x7f\x08ab\x7f\x7f\x7fecho \u{e9}\x7f\x1b\0c\r");
+    assert_eq!(said, format!("ab{BACK}{BACK}echo \u{e9}{BACK}c\nc\n"));
+
+    let line = format!("echo {}", "x".repeat(295));
+    let mut said = String::new();
+    // Slower than it could be, as the server has room for so many keys only.
+    for part in line.as_bytes().chunks(100) {
+        type_in(
+            &mut session.harts.current().bus,
+            str::from_utf8(part).unwrap(),
+        );
+        (0..MAX_STEPS / 10).for_each(|_| session.harts.step());
+    }
+    said += &session.run("\r");
+    let (kept, answer) = (&line[..256], &line[5..256]);
+    let cut = "only the first 256 bytes of that count";
+    assert_eq!(said, format!("{kept}\n{cut}\n{answer}\n"));
+    assert_eq!(session.run("echo a\r"), "echo a\na\n");
 }
 
 /// What another core does to interrupt hart 0.
@@ -276,7 +428,8 @@ fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>)
 /// Every page that the first program can reach or that the kernel has beside it.
 #[test]
 fn maps_no_more_than_it_should() {
-    for (number, program) in [(1, "init.elf"), (2, "console.elf"), (3, "network.elf")] {
+    let programs = ["init.elf", "console.elf", "network.elf", "shell.elf"];
+    for (number, program) in (1..).zip(programs) {
         check_pages(number, &load(program));
     }
 
@@ -420,7 +573,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
         let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
         if !typed && core.cycles() > MAX_CYCLES / 2 {
             assert!(commit.is_none(), "both are to sleep");
-            type_in(&mut core.machine.system.bus, "abc\r");
+            type_in(&mut core.machine.system.bus, TYPED);
             typed = true;
         }
         let Some(commit) = commit else { continue };
@@ -441,7 +594,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
         }
     }
     let said = without_pc(&output(&core.machine.system.bus));
-    assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"));
+    assert_eq!(said, format!("{BEFORE}{PROGRAM}{ANSWERED}"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
     // Core 1's interrupt of core 0 in machine mode, and system calls. The kernel looks for its
     // own interrupts, so they do not trap.

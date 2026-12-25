@@ -72,7 +72,7 @@ def expect(what, got, want):
 def echoes(board, network, rng):
     """The kernel as it is used: frames come back while keys do too, and only those that should."""
     wait_for(board, READY, 300)
-    wait_for(board, b"type, and it comes back\r\n", 60)
+    wait_for(board, b"> ", 60)
     board.line.write(b"k")
     lengths = [60, 61, 62, 63, 64, 65, 66, 67, 1511, 1512, 1513, 1514]
     lengths += [rng.randrange(60, 1515) for _ in range(40)]
@@ -92,6 +92,14 @@ def echoes(board, network, rng):
     expect("the broadcast", network.back[len(sent):], [answer_to(broadcast)])
     board.line.write(b"y")
     wait_for(board, b"ky", 60)
+    board.line.write(b"\x7f\x7fnet\r")
+    said = wait_for(board, b" times\r\n", 60)
+    # Those for others never get to the server.
+    count = len(sent) + 1
+    others = len(range(0, len(sent), 13))
+    want = b"no address yet\r\n%d frames received, %d sent, 0 damaged, and some lost 0 times\r\n"
+    if not any(said.endswith(want % (received, count)) for received in (count, count + others)):
+        raise Error(f"net: {said!r}")
 
 
 def beside_a_busy_program(board, network, rng):

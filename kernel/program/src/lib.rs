@@ -244,6 +244,25 @@ pub fn start_network_server() -> Result<(), Error> {
     start(slot::THIRD_THREAD).map(|_| ())
 }
 
+/// The same for the fourth program and the shell, on the serial line.
+pub fn start_shell() -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    /// Of the network server's endpoint. It is no TCP port, so it does not allow to use one.
+    const NO_PORT: usize = 1 << 16;
+    let table = slot::FOURTH_CAP_TABLE;
+    for (to, from, number) in [
+        (slot::ENDPOINT, slot::ENDPOINT, 4),
+        (slot::STATUS, slot::NETWORK_ENDPOINT, NO_PORT),
+    ] {
+        label(LABELLED, from, right::SEND, number)?;
+        copy_into(table, to, LABELLED, right::SEND)?;
+        delete(LABELLED)?;
+    }
+    let from = slot::FOURTH_NOTIFICATION;
+    copy_into(table, slot::SHELL_NOTIFICATION, from, right::WAIT)?;
+    start(slot::FOURTH_THREAD).map(|_| ())
+}
+
 /// What has been typed, by the console server. Waits until there is something.
 pub fn read() -> Result<([u8; console::MOST], usize), Error> {
     let [count, words @ ..] = call(slot::ENDPOINT, [console::READ, 0, 0, 0, 0])?;

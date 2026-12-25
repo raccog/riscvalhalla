@@ -137,6 +137,15 @@ pub mod slot {
     pub const ETHERNET: usize = 36;
     pub const ETHERNET_IRQ: usize = 37;
     pub const NETWORK_NOTIFICATION: usize = 38;
+    /// What the shell is, and a notification for its timer.
+    pub const FOURTH_CAP_TABLE: usize = 39;
+    pub const FOURTH_ADDRESS_SPACE: usize = 40;
+    pub const FOURTH_THREAD: usize = 41;
+    pub const FOURTH_NOTIFICATION: usize = 45;
+    /// In the shell's own table: that notification, and an endpoint of the network server by which it
+    /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
+    pub const SHELL_NOTIFICATION: usize = 4;
+    pub const STATUS: usize = 6;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
@@ -149,11 +158,22 @@ pub mod console {
     pub const LABEL: usize = 2;
     /// Answers with how many bytes are in a2 to a5, 1 to 32, once something has been typed.
     pub const READ: usize = 3;
+    /// Waits until somebody has connected, and answers with who has to show what is typed. For the
+    /// serial line that is at once, and `SHOWS_NOTHING`. When a connection has ended, a print and a
+    /// read are answered with 0.
+    pub const ACCEPT: usize = 4;
+    pub const SHOWS_ITSELF: usize = 1;
+    pub const SHOWS_NOTHING: usize = 2;
+    /// Ends the connection, and forgets what has come and was not read. Answers with 1.
+    pub const CLOSE: usize = 5;
 }
 
 /// What the network server is asked, in a1. It answers anything else with 0. It is to have the
 /// console server's requests too, for connections, so these are apart from them.
 pub mod network {
+    /// Answers with the board's IP address, the first of its four numbers highest, or 0 if it has
+    /// none.
+    pub const ADDRESS: usize = 6;
     /// Answers with how many frames it has received and sent, how many came damaged, and how often
     /// some were lost as there was no buffer.
     pub const COUNTERS: usize = 64;

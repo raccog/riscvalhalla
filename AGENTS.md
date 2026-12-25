@@ -1045,10 +1045,9 @@ How the core does the small extensions:
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs three programs in user mode. The first starts the others, and then sends back what is typed. The
-second drives the UART, and prints and reads for the others. The third drives the Ethernet controller,
-and is to have the IP stack. The design,
-with the steps still to come, is in a document of its own:
+runs four programs in user mode. The first starts the others, and then only waits. The second
+drives the UART, and prints and reads for the others. The third drives the Ethernet controller, and
+is to have the IP stack. The fourth is a login shell. The design, with the steps still to come, is in a document of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
 ```
@@ -1076,8 +1075,8 @@ make viewer-kernel                               # build it and step through it
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
-- `init/` is the first program, `console/` the second, which is the UART's driver, and `network/` the
-  third. They are crates of their own, with `program/` for what they share, and the kernel's image has their
+- `init/` is the first program, `console/` the second, which is the UART's driver, `network/` the
+  third, and `shell/` the fourth. They are crates of their own, with `program/` for what they share, and the kernel's image has their
   ELF files. `user.rs` loads all and starts the first, which decides what the others may do. The
   viewer does not know the names of their functions.
 - Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
@@ -1109,6 +1108,10 @@ make viewer-kernel                               # build it and step through it
   answer: `sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100`, with the interface of
   this computer and the board's address. All 101 came back (2026-12-25). Bursts beside a busy
   program have not been tried on the board.
+- `shell/` reads and prints only by the `ENDPOINT` that it is given, so it is to serve the network
+  too, once the stack has TCP. Its requests are those of `abi::console`, with one to wait for a
+  visitor and one to end the session. That also forgets what was typed ahead. It has no heap, and
+  a line longer than 256 bytes is cut, so nothing that is typed can end it.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
@@ -1177,6 +1180,21 @@ make viewer-kernel                               # build it and step through it
   call takes, there and back: 2,397 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
+
+### The login password
+
+The fourth program is a login shell, on the serial line. `make kernel PASSWORD_FILE=<file>` has it
+ask for the password in that file, which is one line of at least 16 characters, outside of the
+repository. `(umask 077; openssl rand -hex 16 > ~/.riscvalhalla-password)` makes one. Only a random salt and
+a hash get into the image. Anyone can get the image by network boot and try passwords on it, so
+use a random one, and nowhere else. Without PASSWORD_FILE the shell asks for none. The tests have
+their own in `tests/support/shell-password.txt`, and `target/kernel-login.elf` asks for that.
+
+- `password/` has the hash, PBKDF2 with HMAC-SHA-256 and 1,000 rounds. The shell's `build.rs` uses
+  the same code. It is tested with published results on the host.
+- The salt is a new one whenever the shell is built anew. Neither it nor the hash is ever in git,
+  as `target/` and `kernel/target/` are ignored.
+- After a wrong password the shell waits a second, and after three it ends the session.
 
 ## Keeping the arch-test config in step
 

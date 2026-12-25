@@ -50,11 +50,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "password"
+version = "0.1.0"
+
+[[package]]
 name = "program"
 version = "0.1.0"
 dependencies = [
  "abi",
  "heap",
+]
+
+[[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "password",
+ "program",
 ]
 
 [[package]]

@@ -85,6 +85,12 @@ impl Server {
             (console::PRINT, count @ 1..=console::MOST) => Request::Print(bytes(words), count),
             (console::READ, 0) => Request::Read,
             (console::LABEL, 0) => return Some(number(label)),
+            // Somebody is always there, but shows nothing.
+            (console::ACCEPT, 0) => return Some(number(console::SHOWS_NOTHING)),
+            (console::CLOSE, 0) => {
+                while self.typed.pop().is_some() {}
+                return Some(number(1));
+            }
             _ => return Some(number(0)),
         };
         // Those of one kind are answered in the order in which they came.

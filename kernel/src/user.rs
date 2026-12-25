@@ -70,7 +70,7 @@ const ETHERNET: Frame = Frame::new(0x1009_0000, 16);
 const ETHERNET_IRQ: usize = 7;
 
 /// Where the first program has what each program is: its table, address space and thread.
-const PROGRAMS: [[usize; 3]; 3] = [
+const PROGRAMS: [[usize; 3]; 4] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -81,6 +81,11 @@ const PROGRAMS: [[usize; 3]; 3] = [
         slot::THIRD_CAP_TABLE,
         slot::THIRD_ADDRESS_SPACE,
         slot::THIRD_THREAD,
+    ],
+    [
+        slot::FOURTH_CAP_TABLE,
+        slot::FOURTH_ADDRESS_SPACE,
+        slot::FOURTH_THREAD,
     ],
 ];
 const _: () = assert!(OTHERS.len() < PROGRAMS.len());
@@ -125,15 +130,18 @@ pub fn run() -> ! {
         let endpoint = Object::Endpoint(place(Endpoint::new()), 0);
         create(number, endpoint, right::SEND | right::RECEIVE);
     }
+    let create_notification = |at| {
+        let notification = place(Notification::new());
+        scheduler.add_notification(notification);
+        let notification = Object::Notification(notification);
+        create(at, notification, right::SIGNAL | right::WAIT);
+    };
     let create_device = |[at, irq_at, notification_at]: [usize; 3], frame, source| {
         create(at, Object::Frame(frame), read_write);
         let irq = place(Irq::new(source));
         scheduler.add_irq(irq);
         create(irq_at, Object::Irq(irq), right::CONTROL);
-        let notification = place(Notification::new());
-        scheduler.add_notification(notification);
-        let notification = Object::Notification(notification);
-        create(notification_at, notification, right::SIGNAL | right::WAIT);
+        create_notification(notification_at);
     };
     let slots = [slot::UART, slot::UART_IRQ, slot::NOTIFICATION];
     create_device(slots, UART, UART_IRQ);
@@ -143,6 +151,7 @@ pub fn run() -> ! {
         slot::NETWORK_NOTIFICATION,
     ];
     create_device(slots, ETHERNET, ETHERNET_IRQ);
+    create_notification(slot::FOURTH_NOTIFICATION);
 
     scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

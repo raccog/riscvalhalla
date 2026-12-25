@@ -60,7 +60,7 @@ fn serve(mut link: Ethernet) -> ! {
         let _ = acknowledge(slot::ETHERNET_IRQ);
         match receive(slot::NETWORK_ENDPOINT, REPLY) {
             Ok(Received::Message(message, _)) => {
-                let _ = reply(REPLY, answer(&link, message));
+                let _ = reply(REPLY, answer(&link, &stack, message));
             }
             Ok(Received::Signals(signals)) => {
                 if signals & TIMER != 0 {
@@ -78,9 +78,13 @@ fn microseconds() -> u64 {
     (time() * 1_000_000 / TIME_HZ) as u64
 }
 
-fn answer(link: &Ethernet, [request, ..]: Message) -> Message {
+fn answer(link: &Ethernet, stack: &Stack, [request, ..]: Message) -> Message {
     let counters = link.counters;
     match request {
+        network::ADDRESS => {
+            let address = stack.address().map_or(0, u32::from_be_bytes);
+            [address as usize, 0, 0, 0, 0]
+        }
         network::COUNTERS => [
             counters.received,
             counters.sent,

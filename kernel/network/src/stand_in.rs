@@ -31,6 +31,11 @@ impl Stack {
         }
     }
 
+    /// The board's IP address, once it has one.
+    pub fn address(&self) -> Option<[u8; 4]> {
+        None
+    }
+
     /// Handles every frame that has come, and sends what is due. Returns the time in microseconds
     /// at which it has to be called again even if nothing comes.
     pub fn poll(&mut self, link: &mut impl Link, _now: u64) -> Option<u64> {

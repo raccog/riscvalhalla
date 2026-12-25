@@ -220,16 +220,25 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf and
-# network.elf. It needs `rustup target add riscv64imac-unknown-none-elf` once.
+# The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf,
+# network.elf and shell.elf. It needs `rustup target add riscv64imac-unknown-none-elf` once.
+#
+# The shell asks for the password in PASSWORD_FILE, which has to be outside of the repository, and
+# only its hash gets into the image. The tests have a password of their own, and a kernel without.
+PASSWORD_FILE ?=
+TEST_PASSWORD := $(CURDIR)/tests/support/shell-password.txt
+password = $(if $(filter $(CURDIR)/%,$(abspath $(PASSWORD_FILE))),$(error PASSWORD_FILE has to be \
+	outside of the repository, so that it is never committed),$(abspath $(PASSWORD_FILE)))
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
-	cd kernel && cargo build --release -p init -p console -p network && cargo build --release
+	cd kernel && PASSWORD_FILE='$(password)' \
+		cargo build --release -p init -p console -p network -p shell && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
 
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
@@ -254,14 +263,26 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS): target/kernel-%.elf:
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
+# The kernel as it is used, but with the tests' password, and time that goes ten times as fast.
+.PHONY: target/kernel-login.elf
+target/kernel-login.elf:
+	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
+		cargo build --release --target-dir target/login -p init -p console -p network -p shell && \
+		programs=$(CURDIR)/kernel/target/login/$(KERNEL_TARGET)/release && \
+		KERNEL_PROGRAMS=$$programs/init:$$programs/console:$$programs/network:$$programs/shell \
+		cargo build --release --target-dir target/login
+	@mkdir -p target
+	cp kernel/target/login/$(KERNEL_TARGET)/release/kernel $@
+
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
 viewer-kernel: kernel
 	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel.elf
 
 # The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
-kernel-tests: kernel kernel-testers
-	cd kernel && cargo test -p capability -p heap --target $$(rustc --print host-tuple)
+kernel-tests kernel-net-tests: override PASSWORD_FILE :=
+kernel-tests: kernel kernel-testers target/kernel-login.elf
+	cd kernel && cargo test -p capability -p heap -p password --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
 # The network server, in the simulation of the whole design, which boots each kernel from a network
