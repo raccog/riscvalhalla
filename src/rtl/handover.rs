@@ -239,7 +239,6 @@ pub fn hand_back(core: &mut RtlCore) -> Result<Harts, String> {
     for (id, core) in core.cores.iter().enumerate() {
         let mut hart = Hart::new();
         hart.id = id;
-        hart.hw_ad_update = machine.system.hw_ad_update;
         hart.pc = core.state.pc;
         for i in 0..32 {
             hart.regs.set(i, core.state.x[i]);

@@ -702,7 +702,6 @@ impl HartReference {
         copy.reserve_valid = hart.reserve_valid;
         copy.reserve_addr = hart.reserve_addr;
         copy.reserve_size = hart.reserve_size;
-        copy.hw_ad_update = hart.hw_ad_update;
         Self {
             recorder: Recorder::new(&copy),
             hart: copy,

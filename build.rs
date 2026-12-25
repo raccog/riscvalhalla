@@ -116,7 +116,7 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
 
 // Individual tests within an enabled suite that depend on optional features
 // not yet implemented.
-const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[];
+const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
 
 // Sail 0.13.1 makes mhpmcounter3-31 and mhpmevent3-31 part of Zihpm, so without
 // it these expect traps. They belong to M-mode, and read as zero if unused.

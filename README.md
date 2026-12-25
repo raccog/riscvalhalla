@@ -155,11 +155,11 @@ Read `scountovf` to identify the counters, reload them, and clear their
 
 ## Booting xv6-riscv
 
-Build the `xv6-riscv` kernel and filesystem image and boot it (`Ctrl-A x` exits interactive mode):
+Build the `xv6-riscv` kernel and filesystem image, from a patched copy in `target/xv6/`, and boot it (`Ctrl-A x` exits interactive mode):
 
     make xv6-riscv
     make xv6
-    cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
+    cargo run --release --bin xv6 -- target/xv6/kernel/kernel target/xv6/fs.img
 
 Pass `--help` for scripted/headless options (`--input`, `--until`, `--max-steps`, `--persist`, `--dram-mb`, `--trace`), or pass them through `XV6_ARGS` (e.g. `make xv6 XV6_ARGS="--until 'init: starting sh'"`).
 

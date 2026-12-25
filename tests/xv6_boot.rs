@@ -257,8 +257,8 @@ fn wrap_elf64(entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 /// Builds a miniature xv6-style kernel ELF that exercises every xv6 hardware
-/// path: M-mode PMP + Sstc + delegation + `mret` to S-mode, Sv39 paging with
-/// A=0/D=0 PTEs, PLIC S-mode external interrupts, 16550 UART TX/RX, VirtIO-blk
+/// path: M-mode Sstc + delegation + `mret` to S-mode, Sv39 paging,
+/// PLIC S-mode external interrupts, 16550 UART TX/RX, VirtIO-blk
 /// v2 read + write DMA with IRQ completion, and Sstc supervisor timer ticks.
 fn build_xv6_smoke_kernel_elf() -> Vec<u8> {
     let base = DRAM_BASE;
@@ -275,12 +275,6 @@ fn build_xv6_smoke_kernel_elf() -> Vec<u8> {
     let mut a = Asm::new();
 
     // --- M-mode start() (mirroring xv6-riscv kernel/start.c) ---
-    // Unlock physical memory via PMP CSRs.
-    a.li64(5, 6, 0x003f_ffff_ffff_ffff);
-    a.csrrw(0, PMPADDR0, 5);
-    a.addi(5, 0, 0xf);
-    a.csrrw(0, PMPCFG0, 5);
-
     // Delegate all exceptions and supervisor interrupts to S-mode.
     a.li32(5, 0xffff);
     a.csrrw(0, MEDELEG, 5);
@@ -363,16 +357,22 @@ fn build_xv6_smoke_kernel_elf() -> Vec<u8> {
             (((delta as u32) & 0xfff) << 20) | (5 << 15) | (5 << 7) | 0x13;
     }
 
-    // Build Sv39 gigapage identity maps with A=0, D=0 (matching xv6 mappages):
+    // Build Sv39 gigapage identity maps:
     //   VPN[2]=0 (0x0000_0000..0x4000_0000): MMIO (V|R|W)
     //   VPN[2]=2 (0x8000_0000..0xC000_0000): RAM  (V|R|W|X)
     a.li64(5, 7, root_pt);
-    a.li64(6, 7, PTE_V | PTE_R | PTE_W);
+    a.li64(6, 7, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
     a.sd(5, 6, 0); // entry 0
     a.li64(
         6,
         7,
-        ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V | PTE_R | PTE_W | PTE_X,
+        ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT)
+            | PTE_V
+            | PTE_R
+            | PTE_W
+            | PTE_X
+            | PTE_A
+            | PTE_D,
     );
     a.sd(5, 6, 16); // entry 2
 
@@ -576,13 +576,6 @@ fn xv6_platform_end_to_end_boot_sequence() {
     // Verify sector 2 write reached the virtio-blk backing image.
     let disk_after = hart.bus.virtio().unwrap().disk();
     assert_eq!(&disk_after[1024..1028], b"XV6!");
-
-    // Verify Sv39 hardware A/D bit updates were written back to the root PTEs.
-    let ram_pte = hart
-        .bus
-        .read(DRAM_BASE + 0x1010, 8, riscvalhalla::Access::Load)
-        .unwrap();
-    assert_eq!(ram_pte & (PTE_A | PTE_D), PTE_A | PTE_D);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::csr::*;
 use crate::decode::*;
 
 /// The integer base with U-mode, Zicsr, Zicntr and Zifencei, plus the
-/// extensions named here. PMP is always left out.
+/// extensions named here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IsaSubset {
     pub m: bool,

@@ -5,7 +5,7 @@ use crate::decode::*;
 use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
-use crate::tlb::{Tlb, pte_permits_rwx};
+use crate::tlb::{Tlb, pte_permits};
 use crate::trap::{Exception, Interrupt, Trap};
 
 /// Upper bound on cycles spent stalled inside WFI or WRS.NTO before retiring
@@ -27,13 +27,6 @@ enum WaitKind {
 struct WaitState {
     kind: WaitKind,
     waited: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PmpCtx {
-    access: PmpAccess,
-    fault: Access,
-    privilege: Privilege,
 }
 
 /// Architectural cache block size for Zic64b/Zicbom/Zicboz (matches
@@ -75,9 +68,6 @@ pub struct Hart {
 
     pub trapped: bool,
     pub last_trap: Option<Trap>,
-    /// When true, Sv39 page-table walks atomically set PTE A (and D on store)
-    /// bits in memory instead of raising Svade page faults (required by xv6-riscv).
-    pub hw_ad_update: bool,
 
     /// The last instruction fetched, 16 or 32 bits wide.
     pub(crate) last_insn: u32,
@@ -110,7 +100,6 @@ impl Hart {
             reserve_size: 0,
             trapped: false,
             last_trap: None,
-            hw_ad_update: false,
             last_insn: 0,
             store_log: None,
             wait: None,
@@ -191,35 +180,6 @@ impl Hart {
         Trap::exception(cause, vaddr)
     }
 
-    #[inline]
-    fn check_pmp_aligned(&self, paddr: u64, len: u64, vaddr: u64, ctx: PmpCtx) -> Result<(), Trap> {
-        if !self.csrs.pmp_check(paddr, len, ctx.access, ctx.privilege) {
-            return Err(Self::access_fault(ctx.fault, vaddr));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn check_pmp_data(&self, paddr: u64, len: u64, vaddr: u64, ctx: PmpCtx) -> Result<(), Trap> {
-        if len.is_power_of_two() && (paddr & (len - 1)) == 0 {
-            return self.check_pmp_aligned(paddr, len, vaddr, ctx);
-        }
-        // Misaligned accesses split into the largest naturally-aligned chunks
-        // (matching Sail's `default_allowed_within_exp = 0, byte_by_byte = false`).
-        let mut off = 0u64;
-        while off < len {
-            let cur_pa = paddr.wrapping_add(off);
-            let rem = len - off;
-            let mut chunk = 1u64 << cur_pa.trailing_zeros().min(3);
-            while chunk > rem {
-                chunk >>= 1;
-            }
-            self.check_pmp_aligned(cur_pa, chunk, vaddr.wrapping_add(off), ctx)?;
-            off += chunk;
-        }
-        Ok(())
-    }
-
     fn page_fault(&self, vaddr: u64, access: Access) -> Trap {
         match access {
             Access::Fetch => Trap::exception(Exception::InstrPage, vaddr),
@@ -261,13 +221,12 @@ impl Hart {
 
     pub fn translate(&mut self, addr: u64, access: Access) -> Result<u64, Trap> {
         self.translate_access(addr, access)
-            .map(|(_, paddr, _)| paddr)
+            .map(|(_, paddr)| paddr)
     }
 
-    /// Return the address reported in `mtval`/`stval` on a fault, the physical address,
-    /// and the effective privilege for PMP checks. Instruction fetches bypass MPRV and
-    /// pointer masking.
-    fn translate_access(&mut self, addr: u64, access: Access) -> Result<(u64, u64, Privilege), Trap> {
+    /// Return the address reported in `mtval`/`stval` on a fault, and the physical
+    /// address. Instruction fetches bypass MPRV and pointer masking.
+    fn translate_access(&mut self, addr: u64, access: Access) -> Result<(u64, u64), Trap> {
         let (vaddr, privilege) = if access == Access::Fetch {
             (addr, self.csrs.privilege)
         } else {
@@ -277,7 +236,7 @@ impl Hart {
         let mode = satp >> SATP_MODE_SHIFT;
         let mstatus = self.csrs.regs[MSTATUS as usize];
         if privilege == Privilege::Machine || mode == SATP_MODE_BARE {
-            return Ok((vaddr, vaddr, privilege));
+            return Ok((vaddr, vaddr));
         }
 
         if sext(vaddr, 39) != (vaddr as i64) {
@@ -290,33 +249,22 @@ impl Hart {
             .tlb
             .lookup(vaddr, asid, satp_ppn, access, privilege, mstatus)
         {
-            return Ok((vaddr, paddr, privilege));
+            return Ok((vaddr, paddr));
         }
         if let Some(pinned) = self.pinned.iter().find(|p| p.is_for(vaddr, access)) {
             return pinned
                 .result
-                .map(|page| (vaddr, page | vaddr & (PAGE_SIZE - 1), privilege))
+                .map(|page| (vaddr, page | vaddr & (PAGE_SIZE - 1)))
                 .map_err(|trap| Trap { val: vaddr, ..trap });
         }
 
         let mut root = satp_ppn << PAGE_SHIFT;
         let menvcfg = self.csrs.regs[MENVCFG as usize];
         let pbmte = (menvcfg & MENVCFG_PBMTE) != 0;
-        let hw_ad = self.hw_ad_update || (menvcfg & MENVCFG_ADUE) != 0;
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte_addr = root + vpn * PTE_SIZE;
-            self.check_pmp_aligned(
-                pte_addr,
-                PTE_SIZE,
-                vaddr,
-                PmpCtx {
-                    access: PmpAccess::Load,
-                    fault: access,
-                    privilege: Privilege::Supervisor,
-                },
-            )?;
-            let mut pte = self.bus.read(pte_addr, PTE_SIZE, access).map_err(|mut trap| {
+            let pte = self.bus.read(pte_addr, PTE_SIZE, access).map_err(|mut trap| {
                 // A fault reading a PTE reports the virtual address that
                 // started the walk, not the PTE's physical address.
                 trap.val = vaddr;
@@ -356,8 +304,7 @@ impl Hart {
                 if i != 0 || ppn & NAPOT_64K_PPN_MASK != NAPOT_64K_PPN_ENCODING {
                     return Err(self.page_fault(vaddr, access));
                 }
-                // Cache just this 4 KiB translation. A/D writes must preserve
-                // the NAPOT encoding in the original PTE.
+                // Cache just this 4 KiB translation.
                 ppn = (ppn & !NAPOT_64K_PPN_MASK) | (vpn & NAPOT_64K_PPN_MASK);
             }
             let low = (1 << (PAGE_VPN_BITS * i)) - 1;
@@ -365,36 +312,9 @@ impl Hart {
                 return Err(self.page_fault(vaddr, access));
             }
 
-            let mut flags = (pte & 0xff) as u8;
-            if !pte_permits_rwx(flags, access, privilege, mstatus) {
+            let flags = (pte & 0xff) as u8;
+            if !pte_permits(flags, access, privilege, mstatus) {
                 return Err(self.page_fault(vaddr, access));
-            }
-
-            let need_a = (pte & PTE_A) == 0;
-            let need_d = access == Access::Store && (pte & PTE_D) == 0;
-            if need_a || need_d {
-                if hw_ad {
-                    self.check_pmp_aligned(
-                        pte_addr,
-                        PTE_SIZE,
-                        vaddr,
-                        PmpCtx {
-                            access: PmpAccess::Store,
-                            fault: access,
-                            privilege: Privilege::Supervisor,
-                        },
-                    )?;
-                    pte |= PTE_A | if access == Access::Store { PTE_D } else { 0 };
-                    self.bus
-                        .write(pte_addr, PTE_SIZE, pte, access)
-                        .map_err(|mut trap| {
-                            trap.val = vaddr;
-                            trap
-                        })?;
-                    flags = (pte & 0xff) as u8;
-                } else {
-                    return Err(self.page_fault(vaddr, access));
-                }
             }
 
             let pa_base = ppn << PAGE_SHIFT;
@@ -402,37 +322,26 @@ impl Hart {
                 .insert(i as u8, vaddr, pa_base, satp_ppn, asid, flags);
 
             let offset_mask = (1u64 << (PAGE_SHIFT as u64 + PAGE_VPN_BITS * i)) - 1;
-            return Ok((vaddr, pa_base | (vaddr & offset_mask), privilege));
+            return Ok((vaddr, pa_base | (vaddr & offset_mask)));
         }
 
         Err(self.page_fault(vaddr, access))
     }
 
     pub fn fetch_instr(&mut self, vaddr: u64) -> Result<u32, Trap> {
-        let ctx = PmpCtx {
-            access: PmpAccess::Fetch,
-            fault: Access::Fetch,
-            privilege: self.csrs.privilege,
-        };
         if (vaddr & 0b1) != 0 {
             return Err(Trap::exception(Exception::InstrMisalign, vaddr));
         }
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset <= PAGE_SIZE - 4 {
             let paddr = self.translate(vaddr, Access::Fetch)?;
-            // PMP boundaries are at least 4-byte aligned, so a 4-byte-aligned
-            // fetch can never straddle two PMP regions.
             if (paddr & 0b11) == 0 {
-                self.check_pmp_aligned(paddr, 4, vaddr, ctx)?;
                 return self.bus.fetch(paddr).map_err(|mut trap| {
                     trap.val = vaddr.wrapping_add(trap.val.wrapping_sub(paddr));
                     trap
                 });
             }
-            // A 2-byte-aligned fetch may straddle a PMP boundary; check each
-            // 16-bit parcel independently and never check the upper half for a
-            // compressed instruction.
-            self.check_pmp_aligned(paddr, 2, vaddr, ctx)?;
+            // Never fetch the upper half for a compressed instruction.
             let low = self.bus.fetch_half(paddr).map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
@@ -442,7 +351,6 @@ impl Hart {
             }
             let high_va = vaddr.wrapping_add(2);
             let high_pa = paddr.wrapping_add(2);
-            self.check_pmp_aligned(high_pa, 2, high_va, ctx)?;
             let high = self.bus.fetch_half(high_pa).map_err(|mut trap| {
                 trap.val = high_va;
                 trap
@@ -451,7 +359,6 @@ impl Hart {
         }
 
         let low_pa = self.translate(vaddr, Access::Fetch)?;
-        self.check_pmp_aligned(low_pa, 2, vaddr, ctx)?;
         let low = self.bus.fetch_half(low_pa).map_err(|mut trap| {
             trap.val = vaddr;
             trap
@@ -464,7 +371,6 @@ impl Hart {
 
         let high_va = vaddr.wrapping_add(2);
         let high_pa = self.translate(high_va, Access::Fetch)?;
-        self.check_pmp_aligned(high_pa, 2, high_va, ctx)?;
         let high = self.bus.fetch_half(high_pa).map_err(|mut trap| {
             trap.val = high_va;
             trap
@@ -475,20 +381,9 @@ impl Hart {
 
     /// AMOs pass `Access::Store` for their read half so faults report a store/AMO cause.
     pub fn load(&mut self, addr: u64, len: u64, access: Access) -> Result<u64, Trap> {
-        let pmp_access = match access {
-            Access::Fetch => PmpAccess::Fetch,
-            Access::Load => PmpAccess::Load,
-            Access::Store => PmpAccess::Store,
-        };
-        let (vaddr, paddr, privilege) = self.translate_access(addr, access)?;
-        let low_ctx = PmpCtx {
-            access: pmp_access,
-            fault: access,
-            privilege,
-        };
+        let (vaddr, paddr) = self.translate_access(addr, access)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
-            self.check_pmp_data(paddr, len, vaddr, low_ctx)?;
             let val = self.bus.read(paddr, len, access).map_err(|mut trap| {
                 trap.val = vaddr;
                 trap
@@ -501,18 +396,11 @@ impl Hart {
 
         // Each half is masked independently, including a carry into the tag.
         let low_len = PAGE_SIZE - offset;
-        let (high_va, high_pa, high_priv) =
+        let (high_va, high_pa) =
             self.translate_access(addr.wrapping_add(low_len), access)?;
-        self.check_pmp_data(paddr, low_len, vaddr, low_ctx)?;
         if !self.bus.contains(paddr, low_len) {
             return Err(Self::access_fault(access, vaddr));
         }
-        let high_ctx = PmpCtx {
-            access: pmp_access,
-            fault: access,
-            privilege: high_priv,
-        };
-        self.check_pmp_data(high_pa, len - low_len, high_va, high_ctx)?;
         if !self.bus.contains(high_pa, len - low_len) {
             return Err(Self::access_fault(access, high_va));
         }
@@ -544,15 +432,9 @@ impl Hart {
     }
 
     pub fn store(&mut self, addr: u64, len: u64, value: u64) -> Result<(), Trap> {
-        let (vaddr, paddr, privilege) = self.translate_access(addr, Access::Store)?;
-        let low_ctx = PmpCtx {
-            access: PmpAccess::Store,
-            fault: Access::Store,
-            privilege,
-        };
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         let offset = vaddr & (PAGE_SIZE - 1);
         if offset + len <= PAGE_SIZE {
-            self.check_pmp_data(paddr, len, vaddr, low_ctx)?;
             self.bus
                 .write(paddr, len, value, Access::Store)
                 .map_err(|mut trap| {
@@ -567,20 +449,13 @@ impl Hart {
         }
 
         let low_len = PAGE_SIZE - offset;
-        let (high_va, high_pa, high_priv) =
+        let (high_va, high_pa) =
             self.translate_access(addr.wrapping_add(low_len), Access::Store)?;
-        // Check both physical halves (PMP and backing memory) before writing
+        // Check that memory backs both physical halves before writing
         // either so a fault on the second page never leaves a partial store.
-        self.check_pmp_data(paddr, low_len, vaddr, low_ctx)?;
         if !self.bus.contains(paddr, low_len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
-        let high_ctx = PmpCtx {
-            access: PmpAccess::Store,
-            fault: Access::Store,
-            privilege: high_priv,
-        };
-        self.check_pmp_data(high_pa, len - low_len, high_va, high_ctx)?;
         if !self.bus.contains(high_pa, len - low_len) {
             return Err(Trap::exception(Exception::StoreAccess, high_va));
         }
@@ -617,22 +492,12 @@ impl Hart {
         }
     }
 
-    /// Validates store translation, PMP, and backing memory for a naturally
+    /// Validates store translation and backing memory for a naturally
     /// aligned access without writing, returning the translated physical
     /// address. Used by SC so a failing store-conditional still raises
     /// page/access faults.
     pub fn check_store(&mut self, addr: u64, len: u64) -> Result<u64, Trap> {
-        let (vaddr, paddr, privilege) = self.translate_access(addr, Access::Store)?;
-        self.check_pmp_aligned(
-            paddr,
-            len,
-            vaddr,
-            PmpCtx {
-                access: PmpAccess::Store,
-                fault: Access::Store,
-                privilege,
-            },
-        )?;
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         if !self.bus.contains(paddr, len) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
@@ -657,7 +522,7 @@ impl Hart {
     /// whenever load or store is permitted (checking A but not D), and any
     /// fault reports a Store/AMO cause with the masked address before block alignment.
     fn exec_cbo_manage(&mut self, addr: u64) -> Result<(), Trap> {
-        let (vaddr, paddr, privilege) = self
+        let (vaddr, paddr) = self
             .translate_access(addr, Access::Load)
             .map_err(|mut trap| {
                 trap.code = match trap.code {
@@ -668,16 +533,6 @@ impl Hart {
                 trap
             })?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
-        self.check_pmp_aligned(
-            block_paddr,
-            CACHE_BLOCK_SIZE,
-            vaddr,
-            PmpCtx {
-                access: PmpAccess::LoadOrStore,
-                fault: Access::Store,
-                privilege,
-            },
-        )?;
         if !self.bus.contains_range(block_paddr, CACHE_BLOCK_SIZE) {
             return Err(Trap::exception(Exception::StoreAccess, vaddr));
         }
@@ -685,22 +540,12 @@ impl Hart {
     }
 
     /// Translates and zeroes the cache block containing `addr` for Zicboz
-    /// (`cbo.zero`). Requires store permission (W, A, D), PMP write permission,
+    /// (`cbo.zero`). Requires store permission (W, A, D)
     /// and writable RAM backing across the whole block (matching
     /// `supports_cbo_zero` in sail.json).
     fn exec_cbo_zero(&mut self, addr: u64) -> Result<(), Trap> {
-        let (vaddr, paddr, privilege) = self.translate_access(addr, Access::Store)?;
+        let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
-        self.check_pmp_aligned(
-            block_paddr,
-            CACHE_BLOCK_SIZE,
-            vaddr,
-            PmpCtx {
-                access: PmpAccess::Store,
-                fault: Access::Store,
-                privilege,
-            },
-        )?;
         self.bus
             .zero_ram(block_paddr, CACHE_BLOCK_SIZE)
             .map_err(|_| Trap::exception(Exception::StoreAccess, vaddr))?;
@@ -2618,22 +2463,9 @@ mod tests {
         );
     }
 
-    fn hart_open_pmp() -> Hart {
-        let mut hart = Hart::new();
-        hart.csrs.write(PMPADDR0, PMPADDR_MASK).unwrap();
-        hart.csrs
-            .write(
-                PMPCFG0,
-                (PMPCFG_A_NAPOT | PMPCFG_R | PMPCFG_W | PMPCFG_X) as u64,
-            )
-            .unwrap();
-        hart.csrs.write(MSTATEEN0, MSTATEEN0_WRITE_MASK).unwrap();
-        hart
-    }
-
     #[test]
     fn sv39_pte_and_translated_access_faults_report_vaddr() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         // Root page table at an unmapped physical page (0x9000_0000).
         hart.csrs.privilege = Privilege::Supervisor;
         hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000 >> 12);
@@ -2712,7 +2544,7 @@ mod tests {
     #[test]
     fn svinval_privileges_tvm_and_encoding_checks() {
         let exec_raw = |priv_mode: Privilege, tvm: bool, insn: u32| {
-            let mut hart = hart_open_pmp();
+            let mut hart = Hart::new();
             hart.bus.add_ram(0x8000_0000, 0x1000);
             hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -3486,7 +3318,7 @@ mod tests {
         let nop: u32 = 0x0000_0013; // addi x0, x0, 0
         let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
 
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -3585,7 +3417,7 @@ mod tests {
 
     #[test]
     fn tlb_caches_sv39_walks_and_invalidates_on_sfence_and_sinval() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         // Lay out:
         //   0x8000_0000: code page (M-mode / identity)
         //   0x8000_1000: level-2 root page table
@@ -3702,73 +3534,6 @@ mod tests {
         assert_eq!(hart.tlb.misses, 0);
     }
 
-    #[test]
-    fn hw_ad_update_sets_accessed_and_dirty_bits_without_touching_faulting_ptes() {
-        let mut hart = hart_open_pmp();
-        hart.hw_ad_update = true;
-        hart.bus.add_ram(0x8000_0000, 6 * PAGE_SIZE);
-
-        let root_pt = 0x8000_1000u64;
-        let l1_pt = 0x8000_2000u64;
-        let l0_pt = 0x8000_3000u64;
-        let page_rw = 0x8000_4000u64;
-        let page_ro = 0x8000_5000u64;
-
-        let make_pte = |pa: u64, flags: u64| ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
-        hart.bus
-            .write(root_pt, 8, make_pte(l1_pt, PTE_V), Access::Store)
-            .unwrap();
-        hart.bus
-            .write(l1_pt, 8, make_pte(l0_pt, PTE_V), Access::Store)
-            .unwrap();
-        // VA 0x1000 -> page_rw (V|R|W, A=0, D=0, like xv6 mappages).
-        let pte_rw_addr = l0_pt + 8;
-        hart.bus
-            .write(
-                pte_rw_addr,
-                8,
-                make_pte(page_rw, PTE_V | PTE_R | PTE_W),
-                Access::Store,
-            )
-            .unwrap();
-        // VA 0x2000 -> page_ro (V|R, A=0, D=0).
-        let pte_ro_addr = l0_pt + 16;
-        hart.bus
-            .write(
-                pte_ro_addr,
-                8,
-                make_pte(page_ro, PTE_V | PTE_R),
-                Access::Store,
-            )
-            .unwrap();
-
-        hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
-        hart.csrs.privilege = Privilege::Supervisor;
-
-        // First load sets PTE_A in RAM and leaves PTE_D clear.
-        assert_eq!(hart.translate(0x1000, Access::Load), Ok(page_rw));
-        let pte = hart.bus.read(pte_rw_addr, 8, Access::Load).unwrap();
-        assert_eq!(pte & (PTE_A | PTE_D), PTE_A);
-
-        // First store re-walks through TLB miss (D=0) and sets PTE_D in RAM.
-        assert_eq!(hart.translate(0x1000, Access::Store), Ok(page_rw));
-        let pte = hart.bus.read(pte_rw_addr, 8, Access::Load).unwrap();
-        assert_eq!(pte & (PTE_A | PTE_D), PTE_A | PTE_D);
-
-        // Subsequent store hits the TLB.
-        let hits = hart.tlb.hits;
-        assert_eq!(hart.translate(0x1008, Access::Store), Ok(page_rw + 8));
-        assert_eq!(hart.tlb.hits, hits + 1);
-
-        // Store to read-only page faults without setting A or D.
-        assert_eq!(
-            hart.translate(0x2000, Access::Store),
-            Err(Trap::exception(Exception::StorePage, 0x2000))
-        );
-        let pte_ro = hart.bus.read(pte_ro_addr, 8, Access::Load).unwrap();
-        assert_eq!(pte_ro & (PTE_A | PTE_D), 0);
-    }
-
     fn encode_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
         (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
     }
@@ -3818,7 +3583,7 @@ mod tests {
 
     #[test]
     fn ssnpm_sv39_masks_before_canonicality_and_tlb_lookup() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         // Both physical addresses would lose a bit if masking reached the
         // implicit PTE read or was applied again after translation.
         let root = 1 << 49;
@@ -3881,7 +3646,7 @@ mod tests {
 
     #[test]
     fn ssnpm_split_access_masks_each_half() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         let end = 1 << 48;
         let addr = 0xabcd_ffff_ffff_fffc;
         let value = 0x1122_3344_5566_7788;
@@ -3906,7 +3671,7 @@ mod tests {
 
     #[test]
     fn ssnpm_atomics_and_cache_blocks_use_masked_addresses() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0, PAGE_SIZE);
         let cbo = ENVCFG_CBZE | ENVCFG_CBCFE;
         hart.csrs.write(MENVCFG, cbo).unwrap();
@@ -3961,7 +3726,7 @@ mod tests {
     #[test]
     fn ssnpm_trap_reports_transformed_address_after_offset() {
         for (deleg, tval) in [(0, MTVAL), (1 << Exception::LoadAccess as u64, STVAL)] {
-            let mut hart = hart_open_pmp();
+            let mut hart = Hart::new();
             hart.bus.add_ram(0, PAGE_SIZE);
             hart.csrs.write(MEDELEG, deleg).unwrap();
             hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
@@ -3982,7 +3747,7 @@ mod tests {
 
     #[test]
     fn fetch_cross_page_compressed_and_32bit_edge_cases() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         // 0x8000_0000: root PT, 0x8000_1000: L1 PT, 0x8000_2000: L0 PT
         // 0x8000_3000: page 0 (mapped at VA 0x1000), 0x8000_4000: page 1 (mapped at VA 0x2000)
         hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
@@ -4057,7 +3822,7 @@ mod tests {
 
     #[test]
     fn sv39_walk_fault_modes_superpages_and_mprv() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
         let (root_pt, l1_pt, l0_pt, data_page) =
             (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64, 0x8000_3000u64);
@@ -4184,7 +3949,7 @@ mod tests {
         use crate::Uart16550;
         use crate::platform::{UART_BASE, UART_SIZE};
 
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
         let (root_pt, l1_pt, l0_pt, page_a, page_b) = (
             0x8000_0000u64,
@@ -4251,7 +4016,7 @@ mod tests {
         let sret: u32 = (FUNCT12_SRET << 20) | OPCODE_SYSTEM;
         let nop: u32 = 0x0000_0013;
 
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, mret as u64, Access::Store)
@@ -4530,7 +4295,7 @@ mod tests {
 
     #[test]
     fn atomic_lr_sc_and_amo_edge_cases() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
         let lr_w = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
         let lr_bad_rs2 = encode_r(FUNCT5_LR << 2, 1, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
@@ -4711,7 +4476,7 @@ mod tests {
         let csrw_minstret = ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
         let nop: u32 = 0x0000_0013;
         let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, csrw_minstret as u64, Access::Store)
@@ -4769,7 +4534,7 @@ mod tests {
         let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
 
         let exec_cbo = |priv_mode: Privilege, menvcfg: u64, senvcfg: u64, insn: u32, addr: u64| {
-            let mut hart = hart_open_pmp();
+            let mut hart = Hart::new();
             hart.bus.add_ram(0x8000_0000, 0x1000);
             hart.bus
                 .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -4936,7 +4701,7 @@ mod tests {
 
     #[test]
     fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         let code_pa = 0x8000_0000u64;
         let pt_pa = 0x8000_1000u64;
         let data_pa = 0x8000_2000u64;
@@ -5081,36 +4846,20 @@ mod tests {
             Err(Trap::exception(Exception::StorePage, non_canonical))
         );
 
-        // 7. Hardware A/D update: Zicbom sets A without setting D; cbo.zero sets both A and D.
-        hart.hw_ad_update = true;
-        hart.regs.set(1, target_va);
-        set_data_pte(&mut hart, PTE_R | PTE_W);
-        hart.pc = code_pa + 4;
-        assert_eq!(hart.execute(), Ok(code_pa + 8));
-        let pte_after_bom = hart.bus.read(pt_pa, 8, Access::Load).unwrap();
-        assert_ne!(pte_after_bom & PTE_A, 0);
-        assert_eq!(pte_after_bom & PTE_D, 0);
-
-        hart.pc = code_pa + 12;
-        assert_eq!(hart.execute(), Ok(code_pa + 16));
-        let pte_after_boz = hart.bus.read(pt_pa, 8, Access::Load).unwrap();
-        assert_ne!(pte_after_boz & PTE_A, 0);
-        assert_ne!(pte_after_boz & PTE_D, 0);
-        hart.hw_ad_update = false;
-
-        // 8. M-mode with MPRV=1, MPP=User and menvcfg=0: legality uses current M-mode
+        // 7. M-mode with MPRV=1, MPP=User and menvcfg=0: legality uses current M-mode
         //    (no IllegalInstr), while translation uses MPP=User (faults on non-U page).
         hart.csrs.privilege = Privilege::Machine;
         hart.csrs.write(MENVCFG, 0).unwrap();
         hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV; // MPP=0 (User)
         set_data_pte(&mut hart, PTE_R | PTE_W | PTE_A | PTE_D); // U=0
+        hart.regs.set(1, target_va);
         hart.pc = code_pa + 12;
         assert_eq!(
             hart.execute(),
             Err(Trap::exception(Exception::StorePage, target_va))
         );
 
-        // 9. Fault reading a PTE during Zicbom walk raises StoreAccess (not LoadAccess).
+        // 8. Fault reading a PTE during Zicbom walk raises StoreAccess (not LoadAccess).
         //    Execute from M-mode with MPRV=1, MPP=Supervisor so instruction fetch bypasses broken SATP.
         hart.csrs.privilege = Privilege::Machine;
         hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
@@ -5232,7 +4981,7 @@ mod tests {
 
     #[test]
     fn sscofpmf_delegated_overflow_vectors_to_supervisor() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0, 0x1000);
         hart.pc = 0;
         hart.store(0, 4, 0x13).unwrap(); // nop
@@ -5316,7 +5065,7 @@ mod tests {
         let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
         let nop: u32 = 0x0000_0013;
 
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -5418,7 +5167,7 @@ mod tests {
         assert_eq!(wrs_sto, 0x01d0_0073);
 
         let setup = |insn: u32, priv_mode: Privilege, tw: bool, reserved: bool| {
-            let mut hart = hart_open_pmp();
+            let mut hart = Hart::new();
             hart.bus.add_ram(0x8000_0000, 0x1000);
             hart.bus
                 .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -5567,7 +5316,7 @@ mod tests {
     }
 
     fn svnapot_hart() -> (Hart, u64, u64) {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         let (root, l1, l0) = (0x8000_0000, 0x8000_1000, 0x8000_2000);
         hart.bus.add_ram(root, 3 * PAGE_SIZE);
         for (addr, next) in [(root, l1), (l1, l0)] {
@@ -5581,7 +5330,7 @@ mod tests {
     }
 
     #[test]
-    fn svnapot_translates_each_subpage_and_preserves_encoding_on_ad_updates() {
+    fn svnapot_translates_each_subpage() {
         let (mut hart, _, l0) = svnapot_hart();
         let pte = make_sv39_pte(0x8123_8000, PTE_N | PTE_V | PTE_R | PTE_W | PTE_X);
         for page in 0..16 {
@@ -5594,19 +5343,24 @@ mod tests {
             hart.translate(0, Access::Load),
             Err(Trap::exception(Exception::LoadPage, 0))
         );
-        hart.hw_ad_update = true;
         for page in 0..16 {
             let va = page * PAGE_SIZE + 0xabc;
             let pa = 0x8123_0000 + va;
             let addr = l0 + page * PTE_SIZE;
-            assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte));
+            // Without D only a store faults, and nothing sets D for it.
+            hart.bus
+                .write(addr, PTE_SIZE, pte | PTE_A, Access::Store)
+                .unwrap();
             assert_eq!(hart.translate(va, Access::Fetch), Ok(pa));
-            assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte | PTE_A));
-            assert_eq!(hart.translate(va, Access::Store), Ok(pa));
             assert_eq!(
-                hart.bus.read(addr, PTE_SIZE, Access::Load),
-                Ok(pte | PTE_A | PTE_D)
+                hart.translate(va, Access::Store),
+                Err(Trap::exception(Exception::StorePage, va))
             );
+            assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte | PTE_A));
+            hart.bus
+                .write(addr, PTE_SIZE, pte | PTE_A | PTE_D, Access::Store)
+                .unwrap();
+            assert_eq!(hart.translate(va, Access::Store), Ok(pa));
         }
 
         let hits = hart.tlb.hits;
@@ -5624,10 +5378,9 @@ mod tests {
     }
 
     #[test]
-    fn svnapot_reserved_encodings_fault_before_ad_updates() {
+    fn svnapot_reserved_encodings_fault() {
         let (mut hart, l1, l0) = svnapot_hart();
-        hart.hw_ad_update = true;
-        let flags = PTE_N | PTE_V | PTE_R | PTE_W | PTE_X;
+        let flags = PTE_N | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
         for nibble in 0..16 {
             if nibble == 8 {
                 continue;
@@ -5664,7 +5417,7 @@ mod tests {
 
     #[test]
     fn sv39_svpbmt_leaf_nonleaf_and_pbmte_control() {
-        let mut hart = hart_open_pmp();
+        let mut hart = Hart::new();
         // 4 MiB RAM at 0x8000_0000 so L2 (1 GiB aligned at 0x8000_0000),
         // L1 (2 MiB aligned at 0x8020_0000), and L0 (4 KiB at 0x8000_3000) are all mapped.
         hart.bus.add_ram(0x8000_0000, 0x40_0000);
@@ -5793,8 +5546,7 @@ mod tests {
             }
         }
 
-        // 3. Bits 60:54 remain reserved even when PBMTE=1,
-        //    and an illegal PBMT fault never triggers hw_ad_update in memory.
+        // 3. Bits 60:54 remain reserved even when PBMTE=1.
         hart.bus
             .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
             .unwrap();
@@ -5811,184 +5563,5 @@ mod tests {
                 Err(Trap::exception(Exception::LoadPage, va))
             );
         }
-
-        hart.hw_ad_update = true;
-        hart.tlb.flush_all();
-        let reserved_pbmt_pte =
-            make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W) | (PTE_PBMT_RESERVED << PTE_PBMT_SHIFT);
-        hart.bus
-            .write(l0_pt + 8, 8, reserved_pbmt_pte, Access::Store)
-            .unwrap();
-        assert_eq!(
-            hart.translate(va, Access::Store),
-            Err(Trap::exception(Exception::StorePage, va))
-        );
-        assert_eq!(
-            hart.bus.read(l0_pt + 8, 8, Access::Load).unwrap(),
-            reserved_pbmt_pte
-        );
-    }
-    #[test]
-    fn pmp_enforcement_modes_partial_match_fetch_cbo_and_svadu() {
-        let mut hart = Hart::new();
-        let base = 0x8000_0000u64;
-        hart.bus.add_ram(base, 8 * PAGE_SIZE);
-        hart.bus
-            .write(base, 8, 0x1122_3344_5566_7788, Access::Store)
-            .unwrap();
-
-        // 1. Default policy with all PMP entries OFF: M-mode allowed, S/U denied.
-        assert_eq!(hart.load(base, 8, Access::Load), Ok(0x1122_3344_5566_7788));
-        hart.csrs.privilege = Privilege::Supervisor;
-        assert_eq!(
-            hart.load(base, 8, Access::Load),
-            Err(Trap::exception(Exception::LoadAccess, base))
-        );
-        assert_eq!(
-            hart.fetch_instr(base),
-            Err(Trap::exception(Exception::InstrAccess, base))
-        );
-
-        // 2. NA4 partial match fails aligned 8-byte load even in M-mode with L=0,
-        //    while misaligned 4-byte load at +2 splits into two 2-byte accesses and succeeds.
-        hart.csrs.privilege = Privilege::Machine;
-        // Entry 0: NA4 [base, base+4), L=0, R|W|X
-        // Entry 1: NA4 [base+4, base+8), L=0, R|W|X
-        // Entry 63: background NAPOT full space, L=0, R|W|X
-        hart.csrs.write(PMPADDR0, base >> 2).unwrap();
-        hart.csrs.write(PMPADDR0 + 1, (base + 4) >> 2).unwrap();
-        hart.csrs.write(PMPADDR63, PMPADDR_MASK).unwrap();
-        let na4_rwx = (PMPCFG_A_NA4 | PMPCFG_R | PMPCFG_W | PMPCFG_X) as u64;
-        hart.csrs.write(PMPCFG0, na4_rwx | (na4_rwx << 8)).unwrap();
-        hart.csrs
-            .write(
-                PMPCFG14,
-                ((PMPCFG_A_NAPOT | PMPCFG_R | PMPCFG_W | PMPCFG_X) as u64) << 56,
-            )
-            .unwrap();
-        assert_eq!(
-            hart.load(base, 8, Access::Load),
-            Err(Trap::exception(Exception::LoadAccess, base))
-        );
-        assert_eq!(hart.load(base + 2, 4, Access::Load), Ok(0x3344_5566));
-
-        // 3. Compressed fetch adjacent to locked no-X region succeeds; 32-bit fetch
-        //    straddling into locked no-X faults at pc+2.
-        let code = base + 0x100;
-        // Place c.nop (0x0001) at code+2 and a 32-bit addi (0x0000_0013) at code+6.
-        hart.bus
-            .write(code + 2, 2, 0x0001, Access::Store)
-            .unwrap();
-        hart.bus
-            .write(code + 6, 4, 0x0000_0013, Access::Store)
-            .unwrap();
-        // Entry 2: NA4 [code+4, code+8) locked R|X (executable)
-        // Entry 3: NA4 [code+8, code+12) locked no-perm
-        hart.csrs.write(PMPADDR0 + 2, (code + 4) >> 2).unwrap();
-        hart.csrs.write(PMPADDR0 + 3, (code + 8) >> 2).unwrap();
-        let locked_rx = (PMPCFG_L | PMPCFG_A_NA4 | PMPCFG_R | PMPCFG_X) as u64;
-        let locked_none = (PMPCFG_L | PMPCFG_A_NA4) as u64;
-        hart.csrs
-            .write(
-                PMPCFG0,
-                na4_rwx | (na4_rwx << 8) | (locked_rx << 16) | (locked_none << 24),
-            )
-            .unwrap();
-        // At code+2 (background RX) -> c.nop does not touch code+4.
-        assert_eq!(hart.fetch_instr(code + 2), Ok(0x0001));
-        // At code+6 -> low parcel in entry 2 (RX), high parcel in entry 3 (no-X) -> faults at code+8.
-        assert_eq!(
-            hart.fetch_instr(code + 6),
-            Err(Trap::exception(Exception::InstrAccess, code + 8))
-        );
-
-        // 4. CBO permissions: locked R-only 64-byte NAPOT permits cbo.clean/flush/inval
-        //    but rejects cbo.zero with StoreAccess.
-        let cbo_block = base + 0x200;
-        // 64-byte NAPOT: pmpaddr = (cbo_block >> 2) | 0b111 (k=3 -> 2^6 = 64 bytes)
-        hart.csrs
-            .write(PMPADDR0 + 4, (cbo_block >> 2) | 0b111)
-            .unwrap();
-        let locked_napot_r = (PMPCFG_L | PMPCFG_A_NAPOT | PMPCFG_R) as u64;
-        hart.csrs
-            .bitset(PMPCFG0, locked_napot_r << 32)
-            .unwrap();
-        assert!(hart.exec_cbo_manage(cbo_block).is_ok());
-        assert_eq!(
-            hart.exec_cbo_zero(cbo_block),
-            Err(Trap::exception(Exception::StoreAccess, cbo_block))
-        );
-
-        // 5. Svadu + PMP: with menvcfg.ADUE=1 and PTE page locked read-only (R, no W),
-        //    updating A/D raises AccessFault matching original access without modifying PTE.
-        let root_pt = base + 0x1000;
-        let l1_pt = base + 0x2000;
-        let l0_pt = base + 0x3000;
-        let data_page = base + 0x4000;
-        hart.bus
-            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
-            .unwrap();
-        hart.bus
-            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
-            .unwrap();
-        // Leaf PTE for VA 0x1000 -> data_page, A=0, D=0, R|W|X.
-        let pte_addr = l0_pt + 8;
-        let orig_pte = make_sv39_pte(data_page, PTE_V | PTE_R | PTE_W | PTE_X);
-        hart.bus
-            .write(pte_addr, 8, orig_pte, Access::Store)
-            .unwrap();
-        // Entry 5: TOR [l0_pt, l0_pt + 4096) with R-only (entry 4 is cbo_block NAPOT,
-        // so use entries 5 & 6 for TOR on l0_pt).
-        hart.csrs.write(PMPADDR0 + 5, l0_pt >> 2).unwrap();
-        hart.csrs
-            .write(PMPADDR0 + 6, (l0_pt + PAGE_SIZE) >> 2)
-            .unwrap();
-        let tor_r = (PMPCFG_A_TOR | PMPCFG_R) as u64;
-        hart.csrs.bitset(PMPCFG0, tor_r << 48).unwrap();
-
-        hart.csrs
-            .write(SATP, (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12))
-            .unwrap();
-        // ADUE=0 (Svade): A=0 raises LoadPage.
-        hart.csrs.privilege = Privilege::Supervisor;
-        assert_eq!(
-            hart.load(0x1000, 8, Access::Load),
-            Err(Trap::exception(Exception::LoadPage, 0x1000))
-        );
-        // ADUE=1 (Svadu): PTE write blocked by R-only PMP -> LoadAccess/StoreAccess/InstrAccess.
-        hart.csrs.privilege = Privilege::Machine;
-        hart.csrs.write(MENVCFG, MENVCFG_ADUE).unwrap();
-        hart.csrs.privilege = Privilege::Supervisor;
-        assert_eq!(
-            hart.load(0x1000, 8, Access::Load),
-            Err(Trap::exception(Exception::LoadAccess, 0x1000))
-        );
-        assert_eq!(
-            hart.store(0x1000, 8, 42),
-            Err(Trap::exception(Exception::StoreAccess, 0x1000))
-        );
-        assert_eq!(
-            hart.fetch_instr(0x1000),
-            Err(Trap::exception(Exception::InstrAccess, 0x1000))
-        );
-        // PTE must remain unmodified in RAM.
-        assert_eq!(hart.bus.read(pte_addr, 8, Access::Load), Ok(orig_pte));
-
-        // Granting W permission on the PTE page lets Svadu set A on load and D on store.
-        hart.csrs.privilege = Privilege::Machine;
-        let tor_rw = (PMPCFG_A_TOR | PMPCFG_R | PMPCFG_W) as u64;
-        hart.csrs.bitset(PMPCFG0, tor_rw << 48).unwrap();
-        hart.csrs.privilege = Privilege::Supervisor;
-        assert_eq!(hart.load(0x1000, 8, Access::Load), Ok(0));
-        assert_eq!(
-            hart.bus.read(pte_addr, 8, Access::Load).unwrap() & (PTE_A | PTE_D),
-            PTE_A
-        );
-        hart.store(0x1000, 8, 0xfeed_face).unwrap();
-        assert_eq!(
-            hart.bus.read(pte_addr, 8, Access::Load).unwrap() & (PTE_A | PTE_D),
-            PTE_A | PTE_D
-        );
-        assert_eq!(hart.load(0x1000, 8, Access::Load), Ok(0xfeed_face));
     }
 }

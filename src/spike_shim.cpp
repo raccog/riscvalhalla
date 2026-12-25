@@ -130,15 +130,14 @@ constexpr unsigned LOG_CSR = 4;  // the kind in the low bits of a log_reg_write 
 
 extern "C" {
 
-Spike *spike_new(const char *isa, const char *priv, unsigned pmp_regions, unsigned cache_block,
+Spike *spike_new(const char *isa, const char *priv, unsigned cache_block,
                  uint32_t counters) {
     auto spike = std::make_unique<Spike>();
     spike->isa = isa;
     spike->cfg.isa = spike->isa.c_str();
     spike->priv = priv;
     spike->cfg.priv = spike->priv.c_str();
-    spike->cfg.pmpregions = pmp_regions;
-    spike->cfg.pmpgranularity = 4;
+    spike->cfg.pmpregions = 0;
     spike->cfg.cache_blocksz = cache_block;
     spike->cfg.trigger_count = 0;
     // The commit of a WFI comes after its wait.

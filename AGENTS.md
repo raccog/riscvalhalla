@@ -16,7 +16,7 @@ make profile-cpu           # profile qsort and mm (override with PROFILE_BENCH=q
 make profile-xv6           # profile xv6 boot and pipeline (PROFILE_SECS, PROFILER)
 make riscv-tests           # build the Berkeley suite only
 make riscv-arch-test       # generate + build the arch-test suite only
-make xv6-riscv             # build xv6-riscv/kernel/kernel and xv6-riscv/fs.img
+make xv6-riscv             # build target/xv6/kernel/kernel and target/xv6/fs.img
 make xv6                   # build xv6-riscv and boot it in the simulator
 make riscv-arch-test ISA=rtl  # the same for what the RTL core has, which runs them too
 make opensbi               # build target/linux/fw_jump.bin from opensbi/
@@ -77,7 +77,7 @@ Boot an xv6-riscv kernel and disk image with the `xv6` binary target (or `make x
 ```
 make xv6-riscv
 make xv6
-cargo run --release --bin xv6 -- xv6-riscv/kernel/kernel xv6-riscv/fs.img
+cargo run --release --bin xv6 -- target/xv6/kernel/kernel target/xv6/fs.img
 ```
 
 Boot OpenSBI and Linux with the `linux` binary target (or `make linux`):
@@ -214,7 +214,9 @@ below.
   boots xv6-riscv with 128 MiB contiguous DRAM, CLINT, PLIC, 16550 UART
   console (interactive TTY with `Ctrl-A x` exit or scripted `--input`/`--until`),
   VirtIO-blk disk image (in-memory by default, `--persist` to write back),
-  Sstc (`stimecmp`), PMP CSRs, and hardware PTE A/D bit updates.
+  and Sstc (`stimecmp`). `make xv6-riscv` builds a copy of the submodule in
+  `target/xv6/` with `config/xv6/rva22.patch`: xv6 as it is writes to PMP CSRs and
+  relies on Svadu to set A and D, and the hart has neither.
 - `src/bin/linux.rs` — CLI runner (`linux [OPTIONS] <opensbi> <kernel> [initrd]`)
   that boots OpenSBI (`fw_jump.bin`/`.elf`) and a Linux `Image` (at
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
@@ -277,7 +279,7 @@ to find where a failure starts.
 ## RTL
 
 `rtl/` holds a pipelined, in-order core with M, S and U modes and Sv39 (Svade, 16-bit
-ASIDs), for RVA22. It has no PMP, and its two triggers are only
+ASIDs), for RVA22. It has no PMP, like the simulator, and its two triggers are only
 for a debugger. Misaligned loads and stores work; misaligned atomics trap.
 
 - `core.sv` — the pipeline (decode, execute, memory, commit, write), the data bus and
@@ -887,8 +889,8 @@ make soc-linux NET=1 NET_ARGS='--www DIR' BOARD_ARGS="--input 'wget http://10.0.
 
 `IsaSubset::RTL` has everything that RVA22U64 and RVA22S64 require. V and H are not
 planned, for the core or the simulator. Beyond RVA22 it has Zicond, Zimop, Zcmop, Zcb,
-Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf, Ssnpm and Supm. The full hart adds PMP,
-Svadu, Smstateen, Ssstateen and 27 more hpmcounters. The simulator takes the profile as
+Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf, Ssnpm and Supm. The full hart adds
+27 more hpmcounters. Neither has PMP, Smstateen, Ssstateen or Svadu. The simulator takes the profile as
 `--isa rtl` (`simulate` and `linux`), and the Makefile as `ISA=rtl`.
 The default everywhere is the full hart, `rva22`. The profile has its own:
 
@@ -946,9 +948,8 @@ in the same change:
 Currently implemented in the hart: RV64I, M/Zmmul, A
 (Zalrsc + Zaamo + Za64rs), Zawrs, F, D, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
 C (Zca + Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei,
-Zihintntl, Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, PMP (64 entries,
-G=0, TOR/NA4/NAPOT), and M/S/U modes with Sv39, Svbare, Svade,
-Svadu, Svinval, Svnapot, Svpbmt, Smstateen, Ssstateen, Sscofpmf, Sscounterenw,
+Zihintntl, Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, and M/S/U modes with Sv39, Svbare, Svade,
+Svinval, Svnapot, Svpbmt, Sscofpmf, Sscounterenw,
 Ssnpm, Supm, and Sstc.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus
 `MXL=64`.

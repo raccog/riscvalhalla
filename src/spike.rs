@@ -17,7 +17,7 @@ const ISA: &str = "rv64imafdcb\
     _zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b\
     _zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb\
     _ziccif_ziccrse_ziccamoa_zicclsm_ziccid_za64rs\
-    _svinval_svpbmt_svnapot_svade_svadu_sstc_sscofpmf_smstateen_ssnpm_supm\
+    _svinval_svpbmt_svnapot_svade_sstc_sscofpmf_ssnpm_supm\
     _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
 /// `IsaSubset::RTL`.
@@ -45,7 +45,6 @@ unsafe extern "C" {
     fn spike_new(
         isa: *const c_char,
         privileges: *const c_char,
-        pmp_regions: c_uint,
         cache_block: c_uint,
         counters: u32,
     ) -> *mut Handle;
@@ -81,9 +80,6 @@ const MAX_STORES: usize = 8;
 
 pub struct SpikeReference {
     spike: *mut Handle,
-    /// The hart updates PTE A/D bits whatever `menvcfg.ADUE` says, as the xv6
-    /// platform has it. Spike has only ADUE, so it is kept set there.
-    hw_ad_update: bool,
     /// The block that a CBO.ZERO wrote in the last step. Spike does not log it.
     zeroed_block: Option<u64>,
     /// Where the hart stored in the last step.
@@ -107,8 +103,8 @@ impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
     pub fn new(hart: &Hart) -> Result<Self, String> {
         match hart.csrs.isa {
-            None => Self::with_isa(hart, ISA, "MSU", PMP_COUNT),
-            Some(IsaSubset::RTL) => Self::with_isa(hart, RTL, "MSU", 0),
+            None => Self::with_isa(hart, ISA, "MSU"),
+            Some(IsaSubset::RTL) => Self::with_isa(hart, RTL, "MSU"),
             Some(other) => Err(format!("no Spike ISA string for {other:?}")),
         }
     }
@@ -116,19 +112,13 @@ impl SpikeReference {
     /// Spike with fewer extensions or modes, for an RTL core that does not have
     /// them all yet: for example `rv64i_zicsr_zifencei` and `M`. CSRs that this
     /// Spike lacks are not compared.
-    pub fn with_isa(
-        hart: &Hart,
-        isa: &str,
-        privileges: &str,
-        pmp_regions: u16,
-    ) -> Result<Self, String> {
+    pub fn with_isa(hart: &Hart, isa: &str, privileges: &str) -> Result<Self, String> {
         let c_string = |s: &str| CString::new(s).map_err(|e| e.to_string());
         let (isa, privileges) = (c_string(isa)?, c_string(privileges)?);
         let spike = unsafe {
             spike_new(
                 isa.as_ptr(),
                 privileges.as_ptr(),
-                pmp_regions as c_uint,
                 CACHE_BLOCK_SIZE as c_uint,
                 if hart.csrs.isa.is_some() { 0x1f } else { u32::MAX },
             )
@@ -138,7 +128,6 @@ impl SpikeReference {
         }
         let mut this = Self {
             spike,
-            hw_ad_update: hart.hw_ad_update,
             zeroed_block: None,
             stored: Vec::new(),
             reserved_mpp: false,
@@ -170,7 +159,6 @@ impl SpikeReference {
                 self.set_csr(addr, value);
             }
         }
-        self.force_adue();
     }
 
     fn raw_csr(&self, addr: u16) -> Option<u64> {
@@ -200,15 +188,6 @@ impl SpikeReference {
         };
         written & MSTATUS_MPP_MASK == 0b10 << MSTATUS_MPP_SHIFT
     }
-
-    fn force_adue(&mut self) {
-        if self.hw_ad_update
-            && let Some(value) = self.raw_csr(MENVCFG)
-            && value & MENVCFG_ADUE == 0
-        {
-            unsafe { spike_set_csr(self.spike, MENVCFG as c_uint, value | MENVCFG_ADUE) };
-        }
-    }
 }
 
 impl Reference for SpikeReference {
@@ -218,7 +197,6 @@ impl Reference for SpikeReference {
         if is_failed_sc(commit) {
             unsafe { spike_clear_reservation(self.spike) };
         }
-        self.force_adue();
         self.stored.clear();
         self.stored.extend(commit.stores.iter().map(|s| s.vaddr));
         self.reserved_mpp = self.writes_reserved_mpp(commit);
@@ -279,18 +257,11 @@ impl Reference for SpikeReference {
     }
 
     fn csr(&self, addr: u16) -> Option<u64> {
-        let value = self.raw_csr(addr)?;
-        Some(match addr {
-            MENVCFG if self.hw_ad_update => value & !MENVCFG_ADUE,
-            _ => value,
-        })
+        self.raw_csr(addr)
     }
 
     fn set_csr(&mut self, addr: u16, value: u64) {
         unsafe { spike_set_csr(self.spike, addr as c_uint, value) }
-        if addr == MENVCFG {
-            self.force_adue();
-        }
     }
 
     fn csr_writes(&self) -> Vec<u16> {
@@ -349,11 +320,8 @@ impl Reference for SpikeReference {
             MHPMEVENT3..=MHPMEVENT31 if self.narrowed && addr >= MHPMEVENT3 + 2 => u64::MAX,
             MHPMEVENT3..=MHPMEVENT31 => MHPMEVENT_OF | MHPMEVENT_SELECTOR,
             SCOUNTOVF => u64::MAX,
-            // Spike keeps the bits for custom state and for scontext.
-            MSTATEEN0 | SSTATEEN0 => 1 << 57 | 1,
             // Plain storage on the hart. Spike has no triggers.
             TDATA2 => u64::MAX,
-            MENVCFG if self.hw_ad_update => MENVCFG_ADUE,
             // The hart marks the FP state Dirty when fflags changes, and Spike
             // when it could have changed.
             MSTATUS | SSTATUS
@@ -438,7 +406,7 @@ mod tests {
                 .unwrap();
         }
         hart.pc = ENTRY;
-        let reference = SpikeReference::with_isa(&hart, isa, privileges, PMP_COUNT)?;
+        let reference = SpikeReference::with_isa(&hart, isa, privileges)?;
         let mut lockstep = Lockstep::new(&hart, Box::new(reference));
         // This hart is no partial core: its misa and mstatus say so.
         lockstep.checker().ignore_csr_writes();

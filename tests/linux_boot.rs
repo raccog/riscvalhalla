@@ -2,8 +2,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 
 use riscvalhalla::csr::{
-    MEPC, MSTATUS, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, PMPADDR0, PMPCFG0, PMPCFG_A_NAPOT,
-    PMPCFG_R, PMPCFG_W, PMPCFG_X, Privilege,
+    MEPC, MSTATUS, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, Privilege,
 };
 use riscvalhalla::fdt::{LinuxDtbConfig, build_linux_dtb};
 use riscvalhalla::platform::{
@@ -133,7 +132,7 @@ fn encode_branch(funct3: u32, rs1: u32, rs2: u32, off: i32) -> u32 {
 }
 
 /// Builds a minimal M-mode firmware image that validates `a0 == 0` and the FDT
-/// magic at `a1`, prints `"SBI\n"`, opens a catch-all PMP region, and `mret`s
+/// magic at `a1`, prints `"SBI\n"`, and `mret`s
 /// into S-mode at `DRAM_BASE + LINUX_KERNEL_OFFSET` preserving `a0`/`a1`.
 fn build_mini_opensbi() -> Vec<u8> {
     let mut a = Asm::new();
@@ -150,13 +149,6 @@ fn build_mini_opensbi() -> Vec<u8> {
 
     a.lui(20, (UART_BASE >> 12) as u32);
     a.emit_puts(20, 5, b"SBI\n");
-
-    // Configure catch-all PMP entry 0 (NAPOT RWX over full 56-bit address space).
-    a.addi(5, 0, -1);
-    a.srli(5, 5, 10); // 0x003f_ffff_ffff_ffff
-    a.csrrw(0, PMPADDR0, 5);
-    a.addi(5, 0, (PMPCFG_A_NAPOT | PMPCFG_R | PMPCFG_W | PMPCFG_X) as i32);
-    a.csrrw(0, PMPCFG0, 5);
 
     // Prepare mstatus.MPP = Supervisor (1) and mepc = DRAM_BASE + LINUX_KERNEL_OFFSET.
     a.load_u32(5, MSTATUS_MPP_MASK as u32);

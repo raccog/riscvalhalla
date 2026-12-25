@@ -78,8 +78,8 @@ fn run_to_prompt(hart: &mut Hart, max_steps: u64) {
 fn bench_xv6() {
     println!("Booting xv6 to the first shell prompt...");
     let start = Instant::now();
-    let elf = Elf::load("xv6-riscv/kernel/kernel").expect("run make xv6-riscv");
-    let disk = fs::read("xv6-riscv/fs.img").expect("run make xv6-riscv");
+    let elf = Elf::load("target/xv6/kernel/kernel").expect("run make xv6-riscv");
+    let disk = fs::read("target/xv6/fs.img").expect("run make xv6-riscv");
     let mut hart = load_xv6(&elf, disk, XV6_DRAM_SIZE).unwrap();
     run_to_prompt(&mut hart, 1_000_000_000);
     let boot_retired = hart.csrs.regs[MINSTRET as usize];

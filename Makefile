@@ -69,7 +69,7 @@ sim: riscv-tests riscv-arch-test
 
 xv6: xv6-riscv
 	@cargo build --quiet --release --bin xv6
-	./$(XV6_BIN) $(XV6_ARGS) xv6-riscv/kernel/kernel xv6-riscv/fs.img
+	./$(XV6_BIN) $(XV6_ARGS) $(XV6_DIR)/kernel/kernel $(XV6_DIR)/fs.img
 
 opensbi:
 	@ISA=$(ISA) scripts/build-linux.sh opensbi
@@ -536,12 +536,22 @@ ARCH_TEST_CONFIG            := $(CURDIR)/config/$(ARCH_CONFIG)/test_config.yaml
 ifeq ($(ISA),rtl)
 ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Zba,Zbb,Zbs,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,ZawrsSm,ZawrsS,ZawrsU,ZfaF,ZfaD,Zfhmin,ZfhminD,Zihpm,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,SvZicbo,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSstc,Svinval,Svnapot,Svpbmt,Sscounterenw,Ssnpm,Supm,SscofpmfSm,SscofpmfS,SscofpmfU
 else
-ARCH_TEST_EXTENSIONS        := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svadu,SvaduPMP,Svinval,Svnapot,Svpbmt,SvPMP,SvPMPZicbo,SvZicbo,PMPSm,PMPS,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,Smstateen,Ssstateen,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
+ARCH_TEST_EXTENSIONS        := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
 endif
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
 
+# Built from a copy with a patch, as xv6 expects PMP and Svadu. The copy is made anew when
+# the submodule's commit or the patch changes.
+XV6_DIR   := target/xv6
+XV6_PATCH := config/xv6/rva22.patch
 xv6-riscv:
-	make -C xv6-riscv TOOLPREFIX=$(RISCV_PREFIX) kernel/kernel fs.img
+	@want="$$(git -C xv6-riscv rev-parse HEAD) $$(git hash-object $(XV6_PATCH))"; \
+	if [ "$$(cat $(XV6_DIR)/.source 2>/dev/null)" != "$$want" ]; then \
+		rm -rf $(XV6_DIR) && mkdir -p $(XV6_DIR) && \
+		git -C xv6-riscv archive HEAD | tar -x -C $(XV6_DIR) && \
+		patch -s -p1 -d $(XV6_DIR) <$(XV6_PATCH) && echo "$$want" >$(XV6_DIR)/.source; \
+	fi
+	$(MAKE) -C $(XV6_DIR) TOOLPREFIX=$(RISCV_PREFIX) kernel/kernel fs.img

@@ -171,7 +171,7 @@ pub struct LinuxDtbConfig {
     pub harts: usize,
 }
 
-const ISA_STRING: &str = "rv64imafdcb_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
+const ISA_STRING: &str = "rv64imafdcb_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_sstc_svinval_svnapot_svpbmt_sscofpmf";
 
 const ISA_EXTENSIONS: &[&str] = &[
     "i",
@@ -200,11 +200,8 @@ const ISA_EXTENSIONS: &[&str] = &[
     "zbb",
     "zbs",
     "zawrs",
-    "smstateen",
-    "ssstateen",
     "sscofpmf",
     "sstc",
-    "svadu",
     "svinval",
     "svnapot",
     "svpbmt",
@@ -230,12 +227,11 @@ fn narrowed_isa(isa: IsaSubset) -> (String, Vec<&'static str>) {
     let mut string = format!("rv64{}", names.concat());
     let mut multi = vec!["zicntr", "zicsr", "zifencei"];
     if isa.b {
-        // All but Smstateen, Ssstateen and hardware A/D updates.
-        multi.extend(ISA_EXTENSIONS.iter().filter(|name| {
-            name.len() > 1
-                && !["zicntr", "zicsr", "zifencei"].contains(name)
-                && !["smstateen", "ssstateen", "svadu"].contains(name)
-        }));
+        multi.extend(
+            ISA_EXTENSIONS
+                .iter()
+                .filter(|name| name.len() > 1 && !["zicntr", "zicsr", "zifencei"].contains(name)),
+        );
     }
     for name in &multi {
         string.push('_');
@@ -447,8 +443,7 @@ mod tests {
         // Linux and OpenSBI go by these names.
         let structure = String::from_utf8_lossy(&dtb[off_struct..off_struct + size_struct]);
         assert!(structure.contains("rv64imafdcb_"));
-        assert!(structure.contains("\0smstateen\0"));
-        for absent in ["\0v\0", "\0h\0", "zv"] {
+        for absent in ["\0v\0", "\0h\0", "zv", "svadu", "stateen"] {
             assert!(!structure.contains(absent), "{absent:?} in the device tree");
         }
     }

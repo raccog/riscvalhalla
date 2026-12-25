@@ -252,13 +252,9 @@ pub fn csr_name(addr: u16) -> String {
         TSELECT => "tselect",
         TDATA1 => "tdata1",
         TDATA2 => "tdata2",
-        SSTATEEN0..=SSTATEEN3 => return numbered("sstateen", SSTATEEN0, 0),
-        MSTATEEN0..=MSTATEEN3 => return numbered("mstateen", MSTATEEN0, 0),
         MHPMEVENT3..=MHPMEVENT31 => return numbered("mhpmevent", MHPMEVENT3, 3),
         MHPMCOUNTER3..=MHPMCOUNTER31 => return numbered("mhpmcounter", MHPMCOUNTER3, 3),
         HPMCOUNTER3..=HPMCOUNTER31 => return numbered("hpmcounter", HPMCOUNTER3, 3),
-        PMPCFG0..=PMPCFG14 => return numbered("pmpcfg", PMPCFG0, 0),
-        PMPADDR0..=PMPADDR63 => return numbered("pmpaddr", PMPADDR0, 0),
         _ => return format!("csr{addr:#x}"),
     };
     name.to_string()

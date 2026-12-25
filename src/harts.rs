@@ -28,7 +28,6 @@ impl Harts {
             hart.regs.set(10, id as u64);
             hart.csrs = first.csrs.clone();
             hart.csrs.regs[MHARTID as usize] = id as u64;
-            hart.hw_ad_update = first.hw_ad_update;
             harts.push(hart);
         }
         Self::of(harts)
