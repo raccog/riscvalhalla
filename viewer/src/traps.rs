@@ -1,7 +1,8 @@
 //! What made a core trap, in words, and the view of its last traps, below the stages.
 
 use eframe::egui::{
-    Button, ComboBox, Frame, Grid, PopupCloseBehavior, RichText, ScrollArea, Ui, vec2,
+    Button, ComboBox, CursorIcon, Frame, Grid, Label, PopupCloseBehavior, RichText, ScrollArea,
+    Sense, Shape, Ui, vec2,
 };
 use riscvalhalla::commit::Commit;
 use riscvalhalla::csr::*;
@@ -594,16 +595,27 @@ impl Traps {
             let grid = Grid::new("traps").num_columns(4).striped(true);
             grid.spacing(vec2(16.0, 2.0)).show(ui, |ui| {
                 for trap in traps.iter().rev() {
-                    ui.label(mono(format!("{:>10}", trap.cycle)).weak());
+                    let behind = ui.painter().add(Shape::Noop);
+                    let still = |text: RichText| Label::new(text).selectable(false);
+                    let number = format!("{:>10}", sim.number(trap.cycle));
+                    let first = ui.add(still(mono(number).weak()));
                     let is_shown = trap.cycle == shown.cycle;
-                    if ui
-                        .selectable_label(is_shown, capital(trap.name()))
-                        .clicked()
-                    {
+                    let name = ui.selectable_label(is_shown, capital(trap.name()));
+                    let pc = ui.add(still(mono(place(sim, trap.pc))));
+                    let why = ui.add(still(RichText::new(&trap.why)));
+                    // All of the row can be clicked, to the edge of the view.
+                    let mut rect = first.rect.union(name.rect).union(pc.rect).union(why.rect);
+                    rect.max.x = rect.max.x.max(ui.clip_rect().right());
+                    let id = ui.scope_id().with(("trap", trap.cycle));
+                    let row = ui.interact(rect, id, Sense::click());
+                    if row.hovered() {
+                        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+                        ui.painter()
+                            .set(behind, Shape::rect_filled(rect, 2.0, fill));
+                    }
+                    if row.on_hover_cursor(CursorIcon::PointingHand).clicked() || name.clicked() {
                         self.selected = Some(trap.cycle);
                     }
-                    ui.label(mono(place(sim, trap.pc)));
-                    ui.label(&trap.why);
                     ui.end_row();
                 }
             });
@@ -637,7 +649,10 @@ fn details(ui: &mut Ui, sim: &Sim, trap: &Trap) -> Option<(u64, Space)> {
             let name = RichText::new(capital(trap.name())).color(colour).strong();
             ui.label(name.size(15.0));
             let from = mode(trap.from).to_lowercase();
-            ui.weak(format!("in {from} mode, in cycle {}", trap.cycle));
+            ui.weak(format!(
+                "in {from} mode, in cycle {}",
+                sim.number(trap.cycle)
+            ));
         });
         ui.horizontal_wrapped(|ui| {
             if trap.interrupt {

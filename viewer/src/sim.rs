@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use riscvalhalla::csr::MINSTRET;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::rtl::contents::Contents;
 use riscvalhalla::rtl::handover::{ROM, can_hand_back, hand_back, hand_over};
 use riscvalhalla::rtl::history::History;
-use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
+use riscvalhalla::rtl::probe::{Probe, Reason, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Bus, Hart};
 
@@ -156,6 +157,8 @@ struct HartView {
     next_trap: Option<Found>,
     /// Instructions of the program that have reached the write stage, traps not included.
     finished: u64,
+    /// Cycles in which it slept in a WFI.
+    slept: u64,
     /// All that have since `began`, with the traps.
     written: u64,
 }
@@ -202,6 +205,8 @@ pub struct Sim {
     ram_before: Option<Bus>,
     /// The cycle in which the first instruction reached decode.
     pub began: u64,
+    /// What each hart had finished by then, by its own count, if the simulator brought it there.
+    earlier: Vec<u64>,
 }
 
 impl Sim {
@@ -218,6 +223,10 @@ impl Sim {
     pub fn after(mut skip: Skip) -> Result<Self, String> {
         let system = hand_over(&mut skip.harts)?;
         let mut sim = Self::start(system, skip.program, &skip.config, skip.console)?;
+        if skip.steps > 0 {
+            let counts = sim.harts.iter().map(|hart| hart.csrs.get(&MINSTRET));
+            sim.earlier = counts.map(|count| count.copied().unwrap_or(0)).collect();
+        }
         sim.way = Way::Steps(skip.steps);
         Ok(sim)
     }
@@ -283,6 +292,7 @@ impl Sim {
                 traps: VecDeque::new(),
                 next_trap: None,
                 finished: 0,
+                slept: 0,
                 written: 0,
             })
             .collect();
@@ -302,6 +312,7 @@ impl Sim {
             ram_before: None,
             contents,
             began: 0,
+            earlier: vec![0; config.harts],
         };
         // The L2 cache takes a cycle for each of its sets to come out of reset, and the first
         // instruction has to come from memory. There is nothing to see until it is there.
@@ -317,6 +328,7 @@ impl Sim {
         }
         for hart in &mut sim.harts {
             hart.written = 0;
+            hart.slept = 0;
         }
         sim.began = sim.cycles();
         sim.contents = sim.core.machine.model.contents();
@@ -343,8 +355,25 @@ impl Sim {
         &self.harts[hart].traps
     }
 
+    /// A cycle as it is shown, counted from where the program began on the RTL cores, as
+    /// `finished` is. What was in the pipeline then came before 0.
+    pub fn number(&self, cycle: u64) -> i64 {
+        cycle as i64 - self.began as i64
+    }
+
+    /// Instructions of a hart since it began on the RTL core.
     pub fn finished(&self, hart: usize) -> u64 {
         self.harts[hart].finished
+    }
+
+    /// Instructions of a hart from before that.
+    pub fn earlier(&self, hart: usize) -> u64 {
+        self.earlier[hart]
+    }
+
+    /// Cycles since it began in which a hart slept until an interrupt.
+    pub fn slept(&self, hart: usize) -> u64 {
+        self.harts[hart].slept
     }
 
     pub fn registers(&self, hart: usize) -> Registers {
@@ -550,6 +579,7 @@ impl Sim {
             let finishes = write.valid && !write.trap && !ROM.contains(&write.pc);
             hart.finished += finishes as u64;
             hart.written += write.valid as u64;
+            hart.slept += (probe.stage(Stage::Commit).reason() == Reason::Sleep) as u64;
         }
         let mut stored = false;
         while let Some(commit) = self.core.take_retired() {

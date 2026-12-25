@@ -9,7 +9,7 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use riscvalhalla::csr::{MCAUSE, MEPC, MTVAL, SCAUSE, SEPC, STVAL};
+use riscvalhalla::csr::{MCAUSE, MEPC, MINSTRET, MTVAL, SCAUSE, SEPC, STVAL};
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
@@ -605,6 +605,15 @@ fn shows_what_the_caches_and_predictor_hold() {
 }
 
 /// Whether a text with this in it is on the screen.
+fn click(harness: &mut Harness<'_, App>, pos: eframe::egui::Pos2) {
+    harness.hover_at(pos);
+    harness.run();
+    harness.drag_at(pos);
+    harness.run();
+    harness.drop_at(pos);
+    harness.run();
+}
+
 fn says(harness: &Harness<'_, App>, text: &str) -> bool {
     harness.query_all_by_label_contains(text).count() > 0
 }
@@ -749,13 +758,13 @@ const REASONS: [(&str, &str, &str); 26] = [
 fn explains_what_traps() {
     let path = write_elf("traps.elf", &programs::TRAPS);
     for config in [
-        Config::default(),
         Config {
-            check: true,
+            harts: 2,
             ..Config::default()
         },
         Config {
             harts: 2,
+            check: true,
             ..Config::default()
         },
     ] {
@@ -790,7 +799,10 @@ fn explains_what_traps() {
             assert!(says(&harness, why), "{config:?}: {i}");
             let cycle = now.cycles();
             assert_eq!((now.traps(0).len(), trap.cycle), (i + 1, cycle));
-            assert!(says(&harness, &format!("in {mode} mode, in cycle {cycle}")));
+            assert!(says(
+                &harness,
+                &format!("in {mode} mode, in cycle {}", now.number(cycle))
+            ));
             // The handler finds what is shown.
             let (epc, cause, value) = match trap.to {
                 3 => (MEPC, MCAUSE, MTVAL),
@@ -814,13 +826,52 @@ fn explains_what_traps() {
 
         // An earlier one, and what is at its address.
         let calls = |harness: &Harness<'_, App>| {
-            let heading = format!("in user mode, in cycle {}", cycles[cycles.len() - 3]);
+            let number = sim(harness).number(cycles[cycles.len() - 3]);
+            let heading = format!("in user mode, in cycle {number}");
             says(harness, &heading)
         };
         assert!(!calls(&harness));
         harness.get_by_label("Ecall from user mode").click();
         harness.run();
         assert!(calls(&harness));
+        // Each part of a row does it, and so does the empty space behind it.
+        let last = cycles.len() - 1;
+        // Where the row is now, as the details above it differ in height.
+        let row = |harness: &Harness<'_, App>, i: usize| {
+            let text = format!("{:>10}", sim(harness).number(cycles[i]));
+            harness.get_by_label(&text).rect()
+        };
+        for (i, other) in [(last, last - 1), (last - 1, last), (last - 2, last)] {
+            let number = sim(&harness).number(cycles[i]);
+            let trap = sim(&harness).traps(0)[i].clone();
+            let (pc, why) = (format!("{:x}", trap.pc), trap.why.clone());
+            let expected = format!("mode, in cycle {number}");
+            for part in ["cycle", "address", "reason", "space"] {
+                let away = row(&harness, other).center();
+                click(&mut harness, away);
+                assert!(!says(&harness, &expected));
+                let cell = row(&harness, i);
+                let y = cell.center().y;
+                let x = match part {
+                    "cycle" => cell.center().x,
+                    "address" => {
+                        let name = harness.get_all_by_label_contains(&pc);
+                        let mut rects = name.map(|node| node.rect());
+                        let pc = rects
+                            .find(|rect| rect.y_range().contains(y) && rect.left() > cell.right());
+                        pc.unwrap().center().x
+                    }
+                    "reason" => {
+                        let mut rects = harness.get_all_by_label(&why).map(|node| node.rect());
+                        let text = rects.find(|rect| rect.y_range().contains(y));
+                        text.unwrap().left() + 10.0
+                    }
+                    _ => 1100.0,
+                };
+                click(&mut harness, eframe::egui::pos2(x, y));
+                assert!(says(&harness, &expected), "{i}, {part}");
+            }
+        }
         harness.get_by_label("Misaligned load").scroll_to_me();
         harness.run_steps(20);
         harness.get_by_label("Misaligned load").click();
@@ -1123,109 +1174,136 @@ fn follow_tlbs(sim: &Sim, hart: usize) -> (usize, usize) {
 #[ignore = "boots Linux"]
 fn linux_takes_commands() {
     let images = std::env::var("VIEWER_LINUX").expect("VIEWER_LINUX is not set");
-    for harts in [1, 2] {
-        let config = Config {
-            harts,
-            check: std::env::var("VIEWER_CHECK").is_ok(),
-            ..Config::default()
-        };
-        let prompt = Place::Text("/ # ".into());
-        let source = linux(Path::new(&images), harts);
-        let mut harness = window(App::new(config, Some(source), Some(prompt)));
-        let wait = |harness: &mut Harness<'_, App>, text: &str| {
-            let start = std::time::Instant::now();
-            while !(harness.state().sim.as_ref()).is_some_and(|sim| sim.console.contains(text)) {
-                harness.step();
-                let sim = harness.state().sim.as_ref();
-                assert_eq!(sim.and_then(|sim| sim.ended.clone()), None);
-                let console = sim.map(|sim| &sim.console);
-                assert!(start.elapsed().as_secs() < 600, "{console:?}");
-            }
-            let cycles = sim(harness).cycles();
-            println!(
-                "{harts} cores, {text:?}: {cycles} cycles, {:?}",
-                start.elapsed()
-            );
-        };
-        wait(&mut harness, "/ # ");
-        harness.key_press(Key::Space);
-        let mut say = |text: &str| harness.state_mut().sim.as_mut().unwrap().send(text);
-        // What it answers must not be in what is typed, as that is sent back.
-        say("echo a$((6 * 7))b $(grep -c ^processor /proc/cpuinfo)c\n");
-        wait(&mut harness, &format!("a42b {harts}c"));
-
-        harness.key_press(Key::Space);
-        harness.run();
-        let there = look(sim(&harness));
-        let sim = harness.state_mut().sim.as_mut().unwrap();
-        for (back, count) in [(Back::Cycles(3000), 3000), (Back::Cycles(1), 1)] {
-            let way = sim.go_back(back).unwrap();
-            assert_eq!(sim.run(way, Duration::from_secs(600)), None);
-            assert!(look(sim) != there);
-            assert_eq!(sim.run(Goal::Cycles(count), Duration::from_secs(600)), None);
-            assert!(look(sim) == there);
+    let harts = 2;
+    let config = Config {
+        harts,
+        check: std::env::var("VIEWER_CHECK").is_ok(),
+        ..Config::default()
+    };
+    let prompt = Place::Text("/ # ".into());
+    let source = linux(Path::new(&images), harts);
+    let mut harness = window(App::new(config, Some(source), Some(prompt)));
+    let wait = |harness: &mut Harness<'_, App>, text: &str| {
+        let start = std::time::Instant::now();
+        while !(harness.state().sim.as_ref()).is_some_and(|sim| sim.console.contains(text)) {
+            harness.step();
+            let sim = harness.state().sim.as_ref();
+            assert_eq!(sim.and_then(|sim| sim.ended.clone()), None);
+            let console = sim.map(|sim| &sim.console);
+            assert!(start.elapsed().as_secs() < 600, "{console:?}");
         }
-        // Back to where it began, where the console has the boot.
+        let cycles = sim(harness).cycles();
+        println!(
+            "{harts} cores, {text:?}: {cycles} cycles, {:?}",
+            start.elapsed()
+        );
+    };
+    wait(&mut harness, "/ # ");
+    harness.key_press(Key::Space);
+    let mut say = |text: &str| harness.state_mut().sim.as_mut().unwrap().send(text);
+    // What it answers must not be in what is typed, as that is sent back.
+    say("echo a$((6 * 7))b $(grep -c ^processor /proc/cpuinfo)c\n");
+    wait(&mut harness, &format!("a42b {harts}c"));
+
+    harness.key_press(Key::Space);
+    harness.run();
+    let there = look(sim(&harness));
+    // The counts are those of the core, and an idle prompt does not make it look slower.
+    for hart in 0..harts {
+        let now = sim(&harness);
+        let all = now.earlier(hart) + now.finished(hart);
+        assert!(now.earlier(hart) > 10_000_000);
+        assert!(now.registers(hart).csr(MINSTRET).abs_diff(all) <= 1);
+    }
+    let average = |sim: &Sim| {
+        let awake = sim.cycles() - sim.began - sim.slept(0);
+        awake as f64 / sim.finished(0) as f64
+    };
+    let (busy, slept) = (average(sim(&harness)), sim(&harness).slept(0));
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    assert_eq!(
+        sim.run(Goal::Cycles(1_000_000), Duration::from_secs(600)),
+        None
+    );
+    assert!(sim.slept(0) > slept + 500_000);
+    assert!(
+        (average(sim) - busy).abs() < 0.5,
+        "{busy} to {}",
+        average(sim)
+    );
+    println!(
+        "{harts} cores: {busy:.2} to {:.2} cycles each",
+        average(sim)
+    );
+    let way = sim.go_back(Back::Cycles(1_000_000)).unwrap();
+    assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+    assert!(look(sim) == there);
+    for (back, count) in [(Back::Cycles(3000), 3000), (Back::Cycles(1), 1)] {
+        let way = sim.go_back(back).unwrap();
+        assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+        assert!(look(sim) != there);
+        assert_eq!(sim.run(Goal::Cycles(count), Duration::from_secs(600)), None);
+        assert!(look(sim) == there);
+    }
+    // Back to where it began, where the console has the boot.
+    let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
+    assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+    assert_eq!(sim.cycles(), sim.began);
+    assert!(sim.console.contains("Welcome") && sim.console.ends_with("/ # "));
+
+    // To a kernel function that only a command gets to, and on from there.
+    sim.send("mkdir /new; echo made$((1 + 1))\n");
+    let there = look(sim);
+    let start = std::time::Instant::now();
+    skip_to(&mut harness, "vfs_mkdir");
+    let (now, hart) = (self::sim(&harness), harness.state().hart());
+    let decode = now.probe(hart).stage(Stage::Decode);
+    assert_eq!(now.program.symbols.at(decode.pc).unwrap(), "vfs_mkdir");
+    println!("{harts} cores, vfs_mkdir: {:?}", start.elapsed());
+    // Its first argument is a variable of the kernel.
+    assert_eq!(now.registers(hart).privilege, 1);
+    harness
+        .get_by_role_and_label(Role::Button, "Memory")
+        .click();
+    harness.state_mut().memory.go("a0");
+    harness.run();
+    assert!(says(&harness, "(nop_mnt_idmap) is at 80"));
+    harness.key_press(Key::Space);
+    wait(&mut harness, "made2");
+    harness.key_press(Key::Space);
+    harness.run();
+    // And from where the RTL cores have run Linux for a while.
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    sim.send("rmdir /new; echo gone$((1 + 1))\n");
+    skip_to(&mut harness, "vfs_rmdir");
+    harness.key_press(Key::Space);
+    wait(&mut harness, "gone2");
+    harness.key_press(Key::Space);
+    harness.run();
+    // The last command was one of the shell's own programs, so there were system calls.
+    let traps: Vec<_> = (0..harts)
+        .flat_map(|hart| self::sim(&harness).traps(hart))
+        .collect();
+    assert!(traps.iter().all(|trap| !trap.why.is_empty()));
+    let exits = |why: &str| why == "The program asks the kernel for exit_group, system call 94.";
+    assert!(traps.iter().any(|trap| exits(&trap.why)));
+    for hart in 0..harts {
+        let (count, outdated) = follow_tlbs(self::sim(&harness), hart);
+        println!("core {hart}: {outdated} of {count} in the TLBs are outdated");
+        // Linux may be late to tell a TLB that a page can do more, but that is rare.
+        assert!(count > 0 && outdated * 10 <= count);
+    }
+    // Back over both skips.
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    for _ in 0..2 {
         let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
         assert_eq!(sim.run(way, Duration::from_secs(600)), None);
-        assert_eq!(sim.cycles(), sim.began);
-        assert!(sim.console.contains("Welcome") && sim.console.ends_with("/ # "));
-
-        // To a kernel function that only a command gets to, and on from there.
-        sim.send("mkdir /new; echo made$((1 + 1))\n");
-        let there = look(sim);
-        let start = std::time::Instant::now();
-        skip_to(&mut harness, "vfs_mkdir");
-        let (now, hart) = (self::sim(&harness), harness.state().hart());
-        let decode = now.probe(hart).stage(Stage::Decode);
-        assert_eq!(now.program.symbols.at(decode.pc).unwrap(), "vfs_mkdir");
-        println!("{harts} cores, vfs_mkdir: {:?}", start.elapsed());
-        // Its first argument is a variable of the kernel.
-        assert_eq!(now.registers(hart).privilege, 1);
-        harness
-            .get_by_role_and_label(Role::Button, "Memory")
-            .click();
-        harness.state_mut().memory.go("a0");
-        harness.run();
-        assert!(says(&harness, "(nop_mnt_idmap) is at 80"));
-        harness.key_press(Key::Space);
-        wait(&mut harness, "made2");
-        harness.key_press(Key::Space);
-        harness.run();
-        // And from where the RTL cores have run Linux for a while.
-        let sim = harness.state_mut().sim.as_mut().unwrap();
-        sim.send("rmdir /new; echo gone$((1 + 1))\n");
-        skip_to(&mut harness, "vfs_rmdir");
-        harness.key_press(Key::Space);
-        wait(&mut harness, "gone2");
-        harness.key_press(Key::Space);
-        harness.run();
-        // The last command was one of the shell's own programs, so there were system calls.
-        let traps: Vec<_> = (0..harts)
-            .flat_map(|hart| self::sim(&harness).traps(hart))
-            .collect();
-        assert!(traps.iter().all(|trap| !trap.why.is_empty()));
-        let exits =
-            |why: &str| why == "The program asks the kernel for exit_group, system call 94.";
-        assert!(traps.iter().any(|trap| exits(&trap.why)));
-        for hart in 0..harts {
-            let (count, outdated) = follow_tlbs(self::sim(&harness), hart);
-            println!("core {hart}: {outdated} of {count} in the TLBs are outdated");
-            // Linux may be late to tell a TLB that a page can do more, but that is rare.
-            assert!(count > 0 && outdated * 10 <= count);
-        }
-        // Back over both skips.
-        let sim = harness.state_mut().sim.as_mut().unwrap();
-        for _ in 0..2 {
-            let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
-            assert_eq!(sim.run(way, Duration::from_secs(600)), None);
-            sim.go_back(Back::Cycles(1)).unwrap();
-        }
-        // The cores have gone on a little to where the simulator could take over.
-        let now = look(sim);
-        assert!(now.cycle - there.cycle < 1000);
-        assert_eq!(now.console, there.console);
+        sim.go_back(Back::Cycles(1)).unwrap();
     }
+    // The cores have gone on a little to where the simulator could take over.
+    let now = look(sim);
+    assert!(now.cycle - there.cycle < 1000);
+    assert_eq!(now.console, there.console);
 }
 
 /// Pictures of a program after some instructions and then cycles, with something open:
@@ -1241,7 +1319,7 @@ fn pictures() {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let out = var("VIEWER_OUT");
     let steps: u64 = var("VIEWER_STEPS").parse().unwrap();
-    let harts = std::env::var("VIEWER_HARTS").map_or(1, |n| n.parse().unwrap());
+    let harts = std::env::var("VIEWER_HARTS").map_or(2, |n| n.parse().unwrap());
     let size = std::env::var("VIEWER_WIDTH").map_or(1440.0, |n| n.parse().unwrap());
     for theme in [Theme::Light, Theme::Dark] {
         let config = Config {

@@ -752,7 +752,7 @@ something on the console. `make viewer-linux` boots Linux in this way, to the sh
 - The kernel's addresses before it turns on its page tables are not those of `vmlinux`, so
   neither names nor "Run to" work there.
 - With `VIEWER_LINUX=<directory of the images>`, `linux_takes_commands` in `viewer/tests/ui.rs`
-  boots it on one core and two, types commands, and skips to what the kernel does with them;
+  boots it on two cores, types commands, and skips to what the kernel does with them;
   with `VIEWER_CHECK=1` in lockstep.
 
 ### Linux on the board

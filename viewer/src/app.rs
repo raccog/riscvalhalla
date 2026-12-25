@@ -528,14 +528,27 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.strong(&sim.program.name);
             ui.separator();
-            ui.label(format!("Cycle {}", sim.cycles()));
+            ui.label(format!("Cycle {}", sim.number(sim.cycles())));
             ui.separator();
             let finished = sim.finished(self.hart);
             ui.label(format!("{finished} instructions finished"));
+            let earlier = sim.earlier(self.hart);
+            if earlier > 0 {
+                ui.weak(format!("after {earlier} before cycle 0"))
+                    .on_hover_text("The simulator brought the program to where the RTL core began");
+            }
+            let (cycles, slept) = (sim.cycles() - sim.began, sim.slept(self.hart));
             if finished > 0 {
                 ui.separator();
-                let each = (sim.cycles() - sim.began) as f64 / finished as f64;
-                ui.label(format!("{each:.2} cycles each"));
+                let each = (cycles - slept) as f64 / finished as f64;
+                ui.label(format!("{each:.2} cycles each"))
+                    .on_hover_text("Without the cycles in which the core slept");
+            }
+            if slept > 0 {
+                ui.separator();
+                let part = 100.0 * slept as f64 / cycles as f64;
+                ui.label(format!("Asleep for {part:.0}% of the cycles"))
+                    .on_hover_text("In a WFI, until an interrupt");
             }
             ui.separator();
             ui.label(format!(
@@ -968,9 +981,10 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
                 }
                 for span in &traced.spans {
                     let waited = span.last - span.first;
-                    let mut text = format!("{}: cycle {}", span.stage.name(), span.first);
+                    let mut text =
+                        format!("{}: cycle {}", span.stage.name(), sim.number(span.first));
                     if waited > 0 {
-                        text += &format!(" to {}", span.last);
+                        text += &format!(" to {}", sim.number(span.last));
                     }
                     if let Some(reason) = span.waited {
                         text += &format!(", waited for {}", words::reason(reason));
