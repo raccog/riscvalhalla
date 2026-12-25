@@ -48,6 +48,10 @@ name = "handover"
 required-features = ["rtl"]
 
 [[test]]
+name = "kernel"
+required-features = ["rtl"]
+
+[[test]]
 name = "probe"
 required-features = ["probe"]
 

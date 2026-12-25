@@ -120,7 +120,7 @@ impl SpikeReference {
                 isa.as_ptr(),
                 privileges.as_ptr(),
                 CACHE_BLOCK_SIZE as c_uint,
-                if hart.csrs.isa.is_some() { 0x1f } else { u32::MAX },
+                COUNTEREN_MASK as u32,
             )
         };
         if spike.is_null() {
@@ -316,9 +316,9 @@ impl Reference for SpikeReference {
             MTVEC | STVEC => 1,
             // The hart has no event but cycles and retired instructions, and
             // holds zero for the rest. Spike's counters never overflow.
-            // Of a core's events only two exist.
-            MHPMEVENT3..=MHPMEVENT31 if self.narrowed && addr >= MHPMEVENT3 + 2 => u64::MAX,
-            MHPMEVENT3..=MHPMEVENT31 => MHPMEVENT_OF | MHPMEVENT_SELECTOR,
+            // Of its events only the first ones exist.
+            MHPMEVENT3 | MHPMEVENT4 => MHPMEVENT_OF | MHPMEVENT_SELECTOR,
+            MHPMEVENT3..=MHPMEVENT31 => u64::MAX,
             SCOUNTOVF => u64::MAX,
             // Plain storage on the hart. Spike has no triggers.
             TDATA2 => u64::MAX,

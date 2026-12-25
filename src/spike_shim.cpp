@@ -151,7 +151,7 @@ Spike *spike_new(const char *isa, const char *priv, unsigned cache_block,
     spike->harts[0] = spike->proc.get();
     spike->proc->set_max_vaddr_bits(39);
     spike->proc->reset();
-    // Spike has all 32 counters or only the first 3.
+    // Spike has all 32 counters or only the first 3, and the hart a few more than that.
     state_t &state = spike->state();
     auto limit = [&](unsigned addr, csr_t_p &csr, reg_t mask) {
         csr = state.csrmap[addr] =

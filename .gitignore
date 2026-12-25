@@ -13,3 +13,4 @@ __pycache__/
 venv/
 .claude/settings.local.json
 /viewer/target/
+/kernel/target/

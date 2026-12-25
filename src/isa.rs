@@ -17,7 +17,7 @@ pub struct IsaSubset {
     pub c: bool,
     /// B, and with it the small extensions, which have no bits in misa:
     /// Zicond, Zcb, Zimop, Zcmop, Zawrs, Zfa, Zfhmin, Zicbom and Zicboz, and with S-mode
-    /// Svinval, Svnapot, Svpbmt, Sstc, Ssnpm and Sscofpmf, with two hpmcounters.
+    /// Svinval, Svnapot, Svpbmt, Sstc, Ssnpm and Sscofpmf with its hpmcounters.
     pub b: bool,
     /// S-mode with Sv39 and Svade.
     pub s: bool,

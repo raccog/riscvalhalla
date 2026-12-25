@@ -1,0 +1,25 @@
+# The microkernel. It is a workspace of its own, as it is built for another target than the
+# simulator.
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+# There is no test harness without std. tests/kernel.rs of the simulator runs the kernel.
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true
+# Fewer functions are inlined than for speed, so more can be found in the viewer.
+opt-level = "s"
