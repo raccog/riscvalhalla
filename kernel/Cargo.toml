@@ -1,12 +1,13 @@
-# The microkernel. It is a workspace of its own, as it is built for another target than the
-# simulator.
+# The microkernel, and the first program that it runs. They are a workspace of their own, as
+# they are built for another target than the simulator.
+[workspace]
+members = ["init"]
+
 [package]
 name = "kernel"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-
-[workspace]
 
 [[bin]]
 name = "kernel"

@@ -4,7 +4,7 @@
 # It is one path for all cores, but core 0 goes first. The others wait for its interrupt,
 # since only then .bss is cleared.
 
-    .equ CORES, 2               # as many as kernel.ld has stacks for
+    .equ CORES, 2               # as many as kernel.ld has stacks for; also in main.rs
     .equ CLINT, 0x02000000
     .equ MSIE, 1 << 3
 
@@ -43,13 +43,11 @@ first:
     j     1b
 
 start:
-    mv    tp, a0                # the kernel cannot read mhartid; `core_id` reads this
     addi  t0, a0, 1
 
     # From here on a trap is reported.
-    li    t1, 8 << 10
-    mul   t1, t1, t0
-    la    t2, __panic_stacks
+    slli  t1, t0, 12            # 4 KiB for each core
+    la    t2, __machine_stacks
     add   t1, t1, t2
     addi  t1, t1, -FRAME
     csrw  mscratch, t1
@@ -60,8 +58,21 @@ start:
     mul   t1, t1, t0
     la    sp, __kernel_stacks
     add   sp, sp, t1
+
+    # This core's `Core` of main.rs.
+    li    t1, 24
+    mul   t1, t1, a0
+    la    tp, cores
+    add   tp, tp, t1
+    sd    a0, 0(tp)
+    sd    sp, 8(tp)
+    slli  t1, t0, 13            # 8 KiB
+    la    t2, __panic_stacks
+    add   t1, t1, t2
+    addi  t1, t1, -FRAME
+    sd    t1, 16(tp)
+
     call  machine_setup         # also says where MRET goes
-    mv    a0, tp
     .globl leave_machine_mode
 leave_machine_mode:
     mret
@@ -73,3 +84,8 @@ leave_machine_mode:
 park:
     wfi
     j     park
+
+    .section .bss.cores, "aw", @nobits
+    .balign 8
+cores:
+    .space 24 * CORES

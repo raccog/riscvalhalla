@@ -1,0 +1,12 @@
+# The first user program, which is in the kernel's image.
+[package]
+name = "init"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+test = false
+bench = false

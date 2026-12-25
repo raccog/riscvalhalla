@@ -24,9 +24,15 @@ pub fn start() {
     set(csr::read!("time") + INTERVAL);
 }
 
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How many there have been.
+pub fn ticks() -> usize {
+    COUNT.load(Relaxed)
+}
+
 /// The interrupt.
 pub fn tick() {
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
     let count = COUNT.fetch_add(1, Relaxed) + 1;
     println!("tick {count}");
     set(if count < TICKS {

@@ -959,8 +959,9 @@ How the core does the small extensions:
 
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
-core at once, and goes on in S-mode. So far both of two cores get there, core 0 takes five
-timer interrupts, and then they wait.
+core at once, and goes on in S-mode with paging. So far both of two cores get there, core 0 runs
+one program in user mode, and the timer ticks five times. The design, with the steps still to
+come, is in a document of its own: https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
 ```
 rustup target add riscv64imac-unknown-none-elf   # once
@@ -977,13 +978,23 @@ make viewer-kernel                               # build it and step through it
   another core, which it passes on, and ECALLs from S-mode, which are a mistake.
 - `trap.S` and `trap.rs` have the handlers of both modes. What they do not expect they report,
   with the registers, and stop that core. In the viewer, "Run to trap" gets there too.
-- S-mode has interrupts on only in `idle`. `println!` has no lock, so only core 0 may use it.
+- The kernel runs with interrupts off. `wait` looks for them itself, and only a program is
+  interrupted, so any trap from the kernel is a mistake. `sscratch` is 0 while it runs.
+- `println!` has no lock, so only core 0 may use it.
+- `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
+  4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
+  once, and nothing is freed yet.
+- `init/` is the first program. It is a crate of its own, and the kernel's image has its ELF file.
+  `user.rs` loads it, and has the two system calls that there are until programs have
+  capabilities. The viewer does not know the names of its functions.
 - Nothing tells the kernel how fast `time` runs. It is built for the board's 12 MHz, or for
   what `KERNEL_TIME_HZ` says.
 - The UART's speed is what the boot ROM made it.
 - `tests/kernel.rs` boots it with junk in RAM. It expects the exact output and traps, so change
-  it when they change. It also puts instructions that trap in place of the kernel's, and checks
-  the reports.
+  it when they change. It also puts instructions that trap in place of the kernel's and the
+  program's, checks what is said of them, and goes through the page tables.
+- To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
+  Over the serial line it takes minutes to load.
 
 ## Keeping the arch-test config in step
 

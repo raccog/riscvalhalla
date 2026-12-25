@@ -47,8 +47,12 @@ extern "C" fn machine_setup() {
         csr::write!("menvcfg", 1usize << 63);
         // The kernel may read cycle, time and instret.
         csr::write!("mcounteren", 0b111);
+        // Programs cannot.
+        csr::write!("scounteren", 0);
         csr::write!("sie", 0);
         csr::write!("stvec", supervisor_vector as *const () as usize);
+        // Which says that the kernel runs, not a program.
+        csr::write!("sscratch", 0);
         // MRET goes to supervisor mode, with interrupts off there.
         csr::write!("mstatus", 1 << 11);
         csr::write!("mepc", kernel_main as *const () as usize);
@@ -71,6 +75,7 @@ extern "C" fn machine_trap(registers: &Registers) {
     // SAFETY: a trap in the report only stops the core.
     unsafe { csr::write!("mtvec", park as *const () as usize) };
     report(
+        csr::read!("mhartid"),
         "machine",
         cause,
         csr::read!("mepc"),

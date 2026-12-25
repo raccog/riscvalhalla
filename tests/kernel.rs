@@ -1,34 +1,34 @@
 //! Boots the microkernel of `kernel/` on two harts of the simulator, and on two RTL cores in
 //! lockstep with it. `make kernel-tests` builds the kernel first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use riscvalhalla::csr::{MSCRATCH, Privilege};
+use riscvalhalla::csr::{MSCRATCH, Privilege, SATP};
 use riscvalhalla::elf::PT_LOAD;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::isa::IsaSubset;
-use riscvalhalla::platform::{DRAM_BASE, DRAM_SIZE, setup_linux_platform};
+use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE, DRAM_SIZE, setup_linux_platform};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Access, Bus, Elf, Hart};
 
-/// All that the kernel says.
-const OUTPUT: &str = "\
-hello from supervisor mode
-core 1 is in supervisor mode too
-tick 1
-tick 2
-tick 3
-tick 4
-tick 5
-";
+/// What the kernel says before the program starts, and after it has ended.
+const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
+const PROGRAM: &str = "hello from user mode\nthe program exited with 0\n";
+const AFTER: &str = "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\n";
 const MAX_STEPS: u64 = 10_000_000;
 /// The last tick is at 1.2 million cycles, and there is to be nothing for long after it.
 const MAX_CYCLES: u64 = 1_500_000;
 
-fn kernel() -> Elf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/kernel.elf");
+fn load(name: &str) -> Elf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(name);
     Elf::load(&path).unwrap_or_else(|e| panic!("{}: {e}; `make kernel` builds it", path.display()))
+}
+
+fn kernel() -> Elf {
+    load("kernel.elf")
 }
 
 /// At the kernel's entry point, as after a reset. RAM has junk in it then, so whatever counts on
@@ -78,19 +78,44 @@ fn patch(system: &mut Hart, elf: &Elf, symbol: &str, instruction: u32) -> u64 {
     at
 }
 
-/// Runs two harts of the simulator until the output ends with this, or for `MAX_STEPS`.
-fn simulate(system: Hart, end: &str) -> (Harts, String) {
-    let mut harts = Harts::new(system, 2);
-    for _ in 0..MAX_STEPS / 1000 {
-        for _ in 0..1000 {
-            harts.step();
-        }
-        if output(&harts.current().bus).ends_with(end) {
-            break;
+/// Puts instructions at the start of the program, in the ELF file that the kernel has of it.
+fn patch_program(system: &mut Hart, elf: &Elf, instructions: &[u32]) {
+    let program = load("init.elf");
+    let start = address(&program, "_start");
+    let segment = (program.segments.iter().map(|segment| &segment.header))
+        .find(|header| (header.vaddr..header.vaddr + header.filesz).contains(&start))
+        .unwrap();
+    let at = address(elf, "INIT") + segment.offset + start - segment.vaddr;
+    let bytes: Vec<u8> = (instructions.iter())
+        .flat_map(|instruction| instruction.to_le_bytes())
+        .collect();
+    system.bus.load_bytes_into_dram(at, &bytes).unwrap();
+}
+
+/// Runs two harts of the simulator until this is so, when hart 0 has the bus.
+fn run_until(harts: &mut Harts, what: &str, mut so: impl FnMut(&mut Hart) -> bool) {
+    for _ in 0..MAX_STEPS {
+        harts.step();
+        if harts.current().id == 0 && so(harts.current()) {
+            return;
         }
     }
-    let output = output(&harts.current().bus);
-    (harts, output)
+    panic!("not {what}: {}", output(&harts.current().bus));
+}
+
+fn has_said(end: &str) -> impl FnMut(&mut Hart) -> bool {
+    // To look at the output is slow.
+    let mut steps = 0;
+    move |hart| {
+        steps += 1;
+        steps % 1000 == 0 && output(&hart.bus).ends_with(end)
+    }
+}
+
+/// Long enough to see that nothing comes any more.
+fn run_on(harts: &mut Harts) -> String {
+    (0..MAX_STEPS / 10).for_each(|_| harts.step());
+    output(&harts.current().bus)
 }
 
 #[test]
@@ -98,57 +123,29 @@ fn clears_bss() {
     let elf = kernel();
     let main = address(&elf, "kernel_main");
     let bss = &elf.section(".bss").expect("no .bss").header;
-    assert_ne!(bss.size, 0);
     let mut harts = Harts::new(system(&elf), 2);
-    let step = (0..MAX_STEPS).find(|_| {
-        harts.step();
-        harts.current().pc == main
-    });
-    assert!(step.is_some(), "no hart got to kernel_main");
-    for addr in bss.addr..bss.addr + bss.size {
-        let byte = harts.current().bus.read(addr, 1, Access::Load);
-        assert_eq!(byte, Ok(0), "in .bss, at {addr:#x}");
+    run_until(&mut harts, "in kernel_main", |hart| hart.pc == main);
+    // But for what entry.S puts into the `Core` of hart 0.
+    let mut not_zero = 0;
+    for addr in (bss.addr..bss.addr + bss.size).step_by(8) {
+        let value = harts.current().bus.read(addr, 8, Access::Load).unwrap();
+        assert_ne!(value, 0xa5a5_a5a5_a5a5_a5a5, "in .bss, at {addr:#x}");
+        not_zero += u32::from(value != 0);
     }
+    assert_eq!(not_zero, 2, "its stacks");
 }
 
-/// Also, that interrupts leave all registers as they were: the loop that waits for them uses
-/// none, so each can have a value of its own there.
 #[test]
 fn boots_in_the_simulator() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
-    let waits = |harts: &Harts| {
-        harts.hart(0).is_wfi() && harts.hart(0).csrs.privilege == Privilege::Supervisor
-    };
-    let wait = |harts: &mut Harts| {
-        let step = (0..MAX_STEPS).find(|_| {
-            harts.step();
-            waits(harts)
-        });
-        assert!(step.is_some(), "hart 0 does not wait");
-    };
-    wait(&mut harts);
-    while harts.current().id != 0 {
-        harts.step();
-    }
-    let said = output(&harts.current().bus);
-    assert_eq!(said.lines().count(), 1, "before any interrupt: {said}");
-    let regs = &mut harts.current().regs;
-    // sp and tp are the kernel's.
-    for x in (1..32).filter(|x| ![2, 4].contains(x)) {
-        regs.set(x, 0x0101_0101_0101_0101 * x as u64);
-    }
-    let before = regs.snapshot();
-    // Long after the last tick, to see that nothing comes after it.
-    for _ in 0..MAX_STEPS / 5 {
-        harts.step();
-    }
-    wait(&mut harts);
-    assert_eq!(output(&harts.current().bus), OUTPUT);
-    assert_eq!(harts.hart(0).regs.snapshot(), before);
-    // The harts must not share a stack. Hart 1 has hardly used its own yet.
+    run_until(&mut harts, "done", has_said(AFTER));
+    assert_eq!(run_on(&mut harts), format!("{BEFORE}{PROGRAM}{AFTER}"));
+    // The harts must not share a stack. Hart 1 has hardly used its own.
     for id in 0..2 {
         let hart = harts.hart(id);
+        assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+        assert_eq!(hart.csrs.regs[SATP as usize] >> 60, 8, "Sv39");
         let top = |symbol, size: u64| address(&elf, symbol) + (id as u64 + 1) * size;
         let kernel = top("__kernel_stacks", 20 << 10);
         let sp = hart.regs.get(2);
@@ -156,9 +153,150 @@ fn boots_in_the_simulator() {
             (kernel - (16 << 10)..=kernel).contains(&sp),
             "{id}: {sp:#x}"
         );
-        let frame = top("__panic_stacks", 8 << 10) - 256;
+        let frame = top("__machine_stacks", 4 << 10) - 256;
         assert_eq!(hart.csrs.regs[MSCRATCH as usize], frame, "{id}");
     }
+}
+
+/// A program that uses no system call loses nothing to interrupts: those of the timer, and one
+/// from another core, which comes by way of machine mode.
+#[test]
+fn interrupts_a_program() {
+    const LOOP: u32 = 0x0000_006f; // j .
+    let elf = kernel();
+    let mut system = system(&elf);
+    patch_program(&mut system, &elf, &[LOOP]);
+    let mut harts = Harts::new(system, 2);
+    let in_user_mode = |hart: &mut Hart| hart.csrs.privilege == Privilege::User;
+    run_until(&mut harts, "in user mode", in_user_mode);
+    let hart = harts.current();
+    for x in 1..32 {
+        hart.regs.set(x, 0x0101_0101_0101_0101 * x as u64);
+    }
+    let (pc, before) = (hart.pc, hart.regs.snapshot());
+    hart.bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();
+    run_until(&mut harts, "done", has_said(AFTER));
+    run_on(&mut harts);
+    run_until(&mut harts, "in user mode", in_user_mode);
+    let hart = harts.current();
+    let (_, again) = BEFORE.split_once('\n').unwrap();
+    assert_eq!(output(&hart.bus), format!("{BEFORE}{again}{AFTER}"));
+    assert_eq!(hart.pc, pc);
+    assert_eq!(hart.regs.snapshot(), before);
+}
+
+/// A leaf of a page table: where it is, the size of the page, what it maps to, and its flags.
+type Leaf = (u64, u64, u64, u64);
+
+fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>) {
+    let size = 4096 << (9 * level);
+    for i in 0..512 {
+        let entry = bus.read(table + 8 * i, 8, Access::Load).unwrap();
+        let (to, flags) = (entry >> 10 << 12, entry & 0x3ff);
+        match flags {
+            0 => assert_eq!(entry, 0),
+            0x01 => leaves(bus, to, base + i * size, level - 1, all),
+            _ => all.push((base + i * size, size, to, flags)),
+        }
+    }
+}
+
+/// Every page that the first program can reach or that the kernel has beside it.
+#[test]
+fn maps_no_more_than_it_should() {
+    const CODE: u64 = 0x6b;
+    const CONSTANTS: u64 = 0x63;
+    const DATA: u64 = 0xe7;
+    let elf = kernel();
+    let mut harts = Harts::new(system(&elf), 2);
+    run_until(&mut harts, "in user mode", |hart| {
+        hart.csrs.privilege == Privilege::User
+    });
+    let hart = harts.current();
+    let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
+    let mut all = Vec::new();
+    leaves(&mut hart.bus, root, 0, 2, &mut all);
+    let (user, kernel): (Vec<Leaf>, Vec<Leaf>) =
+        (all.into_iter()).partition(|&(_, _, _, flags)| flags & 0x10 != 0);
+
+    // The kernel, where addresses are the physical ones.
+    let symbol = |name| address(&elf, name);
+    let mut expected = vec![(0x10_0000, 0x10_1000, DATA)];
+    expected.push((0x200_0000, 0x220_0000, DATA));
+    expected.push((0xc00_0000, 0xc40_0000, DATA));
+    expected.push((0x1000_0000, 0x1020_0000, DATA));
+    expected.push((DRAM_BASE, symbol("__rodata_start"), CODE));
+    expected.push((symbol("__rodata_start"), symbol("__data_start"), CONSTANTS));
+    // What is left out are the pages below each of the four stacks.
+    let mut from = symbol("__data_start");
+    for (stacks, size) in [("__kernel_stacks", 20 << 10), ("__panic_stacks", 8 << 10)] {
+        for i in 0..2 {
+            let guard = symbol(stacks) + i * size;
+            if guard > from {
+                expected.push((from, guard, DATA));
+            }
+            from = guard + 4096;
+        }
+    }
+    expected.push((from, DRAM_BASE + (128 << 20), DATA));
+    let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+    for (at, size, to, flags) in kernel {
+        assert_eq!(at, to);
+        match ranges.last_mut() {
+            Some((_, end, same)) if *end == at && *same == flags => *end += size,
+            _ => ranges.push((at, at + size, flags)),
+        }
+    }
+    assert_eq!(ranges, expected);
+
+    // The program: its segments, with zeroes after what the file has of them, and the stack.
+    let program = load("init.elf");
+    let mut expected = BTreeMap::new();
+    for segment in &program.segments {
+        let header = &segment.header;
+        if header.kind != PT_LOAD {
+            continue;
+        }
+        let flags = match header.flags {
+            5 => 0x5b,
+            4 => 0x53,
+            6 => 0xd7,
+            flags => panic!("flags {flags}"),
+        };
+        let mut data = segment.data.clone();
+        data.resize(data.len().next_multiple_of(4096), 0);
+        for (i, page) in data.chunks(4096).enumerate() {
+            expected.insert(header.vaddr + 4096 * i as u64, (flags, page.to_vec()));
+        }
+    }
+    assert!(expected.len() >= 4, "it has less than it is to test");
+    for i in 1..=4 {
+        expected.insert(0x1_4000_0000 - 4096 * i, (0xd7, vec![0; 4096]));
+    }
+    let mut pages = BTreeSet::new();
+    let kernel_end = symbol("__kernel_end");
+    let user: BTreeMap<_, _> = (user.into_iter())
+        .map(|(at, size, to, flags)| {
+            assert_eq!(size, 4096);
+            assert!(to >= kernel_end && pages.insert(to), "{to:#x}");
+            let bytes = (to..to + size).map(|at| hart.bus.read(at, 1, Access::Load).unwrap() as u8);
+            (at, (flags, bytes.collect::<Vec<u8>>()))
+        })
+        .collect();
+    // Not assert_eq, which would print all pages.
+    assert!(user.keys().eq(expected.keys()), "{:x?}", user.keys());
+    for (at, page) in &user {
+        assert!(*page == expected[at], "the page at {at:#x}, {:#x}", page.0);
+    }
+}
+
+fn two_cores(system: Hart, latency: u64) -> RtlCore {
+    let options = RtlOptions {
+        harts: 2,
+        latency,
+        ..RtlOptions::default()
+    };
+    RtlCore::new(system, &options).unwrap()
 }
 
 #[test]
@@ -173,13 +311,10 @@ fn boots_on_two_cores() {
 }
 
 fn boot_on_two_cores(elf: &Elf, latency: u64) {
-    let options = RtlOptions {
-        harts: 2,
-        latency,
-        ..RtlOptions::default()
-    };
-    let mut core = RtlCore::new(system(elf), &options).unwrap();
-    let stacks = ["__kernel_stacks", "__panic_stacks"].map(|name| address(elf, name));
+    let mut core = two_cores(system(elf), latency);
+    let stacks = ["__kernel_stacks", "__panic_stacks", "__machine_stacks"];
+    let stacks = stacks.map(|name| address(elf, name));
+    let end = address(elf, "__kernel_end");
     let mut traps = BTreeMap::new();
     let mut privilege = [3; 2];
     while core.cycles() < MAX_CYCLES {
@@ -189,6 +324,8 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
         privilege[commit.hart] = commit.next_privilege;
         for store in &commit.stores {
             let whose = match store.vaddr {
+                at if at >= end => continue,
+                at if at >= stacks[2] => (at - stacks[2]) / (4 << 10),
                 at if at >= stacks[1] => (at - stacks[1]) / (8 << 10),
                 at if at >= stacks[0] => (at - stacks[0]) / (20 << 10),
                 _ => continue,
@@ -200,12 +337,175 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
             *traps.entry(trap).or_insert(0) += 1;
         }
     }
-    assert_eq!(output(&core.machine.system.bus), OUTPUT);
+    let said = output(&core.machine.system.bus);
+    assert_eq!(said, format!("{BEFORE}{PROGRAM}{AFTER}"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
-    // Core 1's interrupt of core 0, in machine mode and passed on, and the timer.
-    let expected = [((0, true, 1), 1), ((0, true, 3), 1), ((0, true, 5), 5)];
+    // Core 1's interrupt of core 0 in machine mode, and a system call for each byte and to exit.
+    // The kernel looks for its own interrupts, so they do not trap.
+    let calls = PROGRAM.find('\n').unwrap() + 2;
+    let expected = [((0, true, 3), 1), ((0, false, 8), calls)];
     assert_eq!(traps, BTreeMap::from(expected));
 }
+
+/// What a program must not do, and what the kernel says of it, before it goes on.
+#[test]
+fn stops_a_program() {
+    /// A name, the instructions, which of them traps, the cause and the value.
+    type Attempt = (&'static str, &'static [u32], u64, u64, u64);
+    let elf = kernel();
+    let start = address(&load("init.elf"), "_start");
+    let attempts: [Attempt; 12] = [
+        // ld zero, 0(zero)
+        ("load page fault", &[0x0000_3003], 0, 13, 0),
+        // lui t0, 0x10000; lb zero, 0(t0)
+        (
+            "load page fault",
+            &[0x1000_02b7, 0x0002_8003],
+            1,
+            13,
+            0x1000_0000,
+        ),
+        // li t0, 1; slli t0, t0, 31; ld zero, 0(t0)
+        (
+            "load page fault",
+            &[0x0010_0293, 0x01f2_9293, 0x0002_b003],
+            2,
+            13,
+            DRAM_BASE,
+        ),
+        // The same, but sd zero, 0(t0)
+        (
+            "store page fault",
+            &[0x0010_0293, 0x01f2_9293, 0x0002_b023],
+            2,
+            15,
+            DRAM_BASE,
+        ),
+        // The same, but jr t0
+        (
+            "instruction page fault",
+            &[0x0010_0293, 0x01f2_9293, 0x0002_8067],
+            u64::MAX,
+            12,
+            DRAM_BASE,
+        ),
+        // auipc t0, 0; sd zero, 0(t0)
+        (
+            "store page fault",
+            &[0x0000_0297, 0x0002_b023],
+            1,
+            15,
+            start,
+        ),
+        // addi t0, sp, -16; jr t0
+        (
+            "instruction page fault",
+            &[0xff01_0293, 0x0002_8067],
+            u64::MAX,
+            12,
+            0x1_3fff_fff0,
+        ),
+        // lui t0, 0xffffc; add t0, t0, sp; sd zero, -8(t0), just below the stack
+        (
+            "store page fault",
+            &[0xffff_c2b7, 0x0022_82b3, 0xfe02_bc23],
+            2,
+            15,
+            0x1_3fff_bff8,
+        ),
+        // csrr t0, sstatus
+        ("illegal instruction", &[0x1000_22f3], 0, 2, 0x1000_22f3),
+        // wfi
+        ("illegal instruction", &[0x1050_0073], 0, 2, 0x1050_0073),
+        // rdtime t0
+        ("illegal instruction", &[0xc010_22f3], 0, 2, 0xc010_22f3),
+        // fmv.d.x f0, zero
+        ("illegal instruction", &[0xf200_0053], 0, 2, 0xf200_0053),
+    ];
+    let expect = |(name, _, at, cause, value): &Attempt| {
+        // A jump gets to where it goes, and faults there.
+        let pc = if *at == u64::MAX {
+            *value
+        } else {
+            start + 4 * at
+        };
+        format!(
+            "{BEFORE}the program was stopped: {name}, cause {cause}, at {pc:#x}, value {value:#x}\n"
+        )
+    };
+    std::thread::scope(|scope| {
+        for attempt in &attempts {
+            let (elf, expect) = (&elf, &expect);
+            scope.spawn(move || {
+                let mut system = system(elf);
+                patch_program(&mut system, elf, attempt.1);
+                let mut harts = Harts::new(system, 2);
+                run_until(&mut harts, "done", has_said(AFTER));
+                let said = output(&harts.current().bus);
+                assert_eq!(said, format!("{}{AFTER}", expect(attempt)));
+            });
+            scope.spawn(move || {
+                let mut system = system(elf);
+                patch_program(&mut system, elf, attempt.1);
+                let mut core = two_cores(system, 1);
+                while core.cycles() < MAX_CYCLES {
+                    let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
+                    // Both sleep until the first tick.
+                    if commit.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(output(&core.machine.system.bus), expect(attempt));
+            });
+        }
+    });
+}
+
+/// The kernel answers a system call that there is not, and one with a bad argument.
+#[test]
+fn refuses_system_calls() {
+    let elf = kernel();
+    for (operation, argument) in [(2, 0), (0x7ff, 0), (0, 0x100)] {
+        let mut system = system(&elf);
+        // li a7, operation; li a0, argument; ecall; li a7, 1; ecall
+        let load = |register: u32, value: u32| value << 20 | register << 7 | 0x13;
+        const ECALL: u32 = 0x0000_0073;
+        let program = [
+            load(17, operation),
+            load(10, argument),
+            ECALL,
+            load(17, 1),
+            ECALL,
+        ];
+        patch_program(&mut system, &elf, &program);
+        let mut harts = Harts::new(system, 2);
+        run_until(&mut harts, "done", has_said("tick 1\n"));
+        let expected = format!("{BEFORE}the program exited with 4\ntick 1\n");
+        assert_eq!(output(&harts.current().bus), expected);
+    }
+}
+
+/// A stack that is full gets to the page below it, and is reported from another.
+#[test]
+fn reports_a_full_stack() {
+    let elf = kernel();
+    let mut harts = Harts::new(system(&elf), 2);
+    run_until(&mut harts, "done", has_said("exited with 0\n"));
+    run_until(&mut harts, "waiting", |hart| hart.is_wfi());
+    let bottom = address(&elf, "__kernel_stacks") + 4096;
+    harts.current().regs.set(2, bottom + 32);
+    run_until(&mut harts, "stopped", has_said(LAST_REGISTER));
+    let said = run_on(&mut harts);
+    let report = said.strip_prefix(&format!("{BEFORE}{PROGRAM}")).unwrap();
+    let first = "core 0: trap in supervisor mode: store page fault\ncause 0xf, at ";
+    assert!(report.starts_with(first), "{said}");
+    let (_, value) = report.split_once("value 0x").unwrap();
+    let value = u64::from_str_radix(value.split_once('\n').unwrap().0, 16).unwrap();
+    assert!((bottom - 4096..bottom).contains(&value), "{value:#x}");
+}
+
+/// What ends a report, as nothing uses t6.
+const LAST_REGISTER: &str = " t6 0000000000000000\n";
 
 /// An instruction that traps, in place of one of the kernel's, and what is then said of it.
 #[test]
@@ -260,7 +560,9 @@ fn reports_what_goes_wrong() {
     ] {
         let mut system = system(&elf);
         let at = patch(&mut system, &elf, symbol, instruction);
-        let (harts, said) = simulate(system, " t6 0000000000000000\n");
+        let mut harts = Harts::new(system, 2);
+        run_until(&mut harts, "stopped", has_said(LAST_REGISTER));
+        let said = output(&harts.current().bus);
         let (first, registers) = said.split_once("\ncause ").unwrap_or((&said, ""));
         assert_eq!(first, format!("core 0: trap in {mode} mode: {name}"));
         let hart = harts.hart(0);
@@ -269,7 +571,7 @@ fn reports_what_goes_wrong() {
         let registers = registers.strip_prefix(&expected).expect(&said);
         // Of what it finds there, these say that the registers are the right ones.
         let sp = address(&elf, "__kernel_stacks") + (20 << 10);
-        for (name, value) in [("zero", 0), ("sp", sp), ("tp", 0), ("a0", 0)] {
+        for (name, value) in [("zero", 0), ("sp", sp), ("gp", 0)] {
             let expected = format!("{name} {value:016x}");
             assert!(registers.contains(&expected), "no {expected} in {said}");
         }

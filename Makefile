@@ -205,13 +205,14 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, into target/kernel.elf. It needs `rustup target add
+# The microkernel, into target/kernel.elf, with its first program, init.elf. It needs `rustup target add
 # riscv64imac-unknown-none-elf` once.
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
-	cd kernel && cargo build --release
+	cd kernel && cargo build --release -p init && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
 
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
 viewer-kernel: kernel

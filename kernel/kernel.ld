@@ -14,9 +14,11 @@ SECTIONS {
   .text : { *(.text.entry) *(.text .text.*) } :text
 
   . = ALIGN(4K);
+  __rodata_start = .;
   .rodata : { *(.srodata .srodata.*) *(.rodata .rodata.*) } :rodata
 
   . = ALIGN(4K);
+  __data_start = .;
   .data : { *(.sdata .sdata.*) *(.data .data.*) } :data
 
   /* entry.S clears this 8 bytes at a time. */
@@ -27,15 +29,19 @@ SECTIONS {
     __bss_end = .;
   } :data
 
-  /* For each core of the two, as entry.S counts them, below which there is a page that is
-     to be unmapped: 16 KiB for the kernel, and 4 KiB for traps in machine mode. Until there
-     are page tables, nothing catches an overflow. */
+  /* For each core of the two, as entry.S counts them: 16 KiB for the kernel, and 4 KiB for
+     traps from the kernel itself. Each has a page below it that paging.rs does not map, so
+     that an overflow traps. Then 4 KiB for machine mode, which has no page tables. */
   .stacks (NOLOAD) : ALIGN(4K) {
     __kernel_stacks = .;
     . += 2 * (4K + 16K);
     __panic_stacks = .;
     . += 2 * (4K + 4K);
+    __machine_stacks = .;
+    . += 2 * 4K;
   } :data
+  __kernel_end = .;
+  ASSERT(__kernel_end <= 0x80200000, "paging.rs has pages of 4 KiB only for the first 2 MiB")
 
   /DISCARD/ : { *(.eh_frame*) }
 }

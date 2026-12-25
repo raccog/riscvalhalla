@@ -18,6 +18,14 @@ const LSR_THRE: u8 = 1 << 5;
 pub struct Uart;
 
 impl Uart {
+    pub fn print(&mut self, byte: u8) {
+        // A terminal goes down a line at \n, but not back to its start.
+        if byte == b'\n' {
+            self.send(b'\r');
+        }
+        self.send(byte);
+    }
+
     fn send(&mut self, byte: u8) {
         // SAFETY: these are the UART's registers, on every machine that the kernel runs on. It
         // faults on accesses wider than a byte.
@@ -30,13 +38,7 @@ impl Uart {
 
 impl fmt::Write for Uart {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            // A terminal goes down a line at \n, but not back to its start.
-            if byte == b'\n' {
-                self.send(b'\r');
-            }
-            self.send(byte);
-        }
+        text.bytes().for_each(|byte| self.print(byte));
         Ok(())
     }
 }

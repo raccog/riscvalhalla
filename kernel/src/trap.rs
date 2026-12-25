@@ -2,7 +2,7 @@
 
 use core::arch::global_asm;
 
-use crate::{core_id, csr, park, println, timer};
+use crate::{csr, park, println, this_core, timer};
 
 global_asm!(include_str!("trap.S"), include_str!("entry.S"));
 
@@ -15,58 +15,70 @@ const TIMER: usize = 5;
 
 /// x0 to x31 as a trap found them. trap.S saves them, and restores them from here.
 #[repr(C)]
-pub struct Registers([usize; 32]);
+pub struct Registers(pub [usize; 32]);
 
-/// Lets interrupts come, and waits for them. The kernel has them off everywhere else.
+/// Chooses the interrupts that end a `wait` or a program's turn. The kernel itself always runs
+/// with them off.
+pub fn enable_interrupts() {
+    // SAFETY: that is so, and `user_trap` takes them.
+    unsafe { csr::write!("sie", 1 << SOFTWARE | 1 << TIMER) };
+}
+
+/// Waits for an interrupt, and does what it asks for.
+pub fn wait() {
+    // SAFETY: it only waits. WFI also ends for an interrupt that could not be taken now.
+    unsafe { core::arch::asm!("wfi") };
+    take_interrupts();
+}
+
+/// For a core that has nothing to run.
 pub fn idle() -> ! {
-    // SAFETY: their handler puts back all registers.
-    unsafe {
-        csr::set!("sie", 1 << SOFTWARE | 1 << TIMER);
-        csr::set!("sstatus", 1 << 1);
-    }
     loop {
-        // SAFETY: it only waits.
-        unsafe { core::arch::asm!("wfi") };
+        wait();
     }
 }
 
+/// Does what the pending interrupts ask for, if there are any.
+pub fn take_interrupts() {
+    let pending = csr::read!("sip");
+    if pending & 1 << SOFTWARE != 0 {
+        // SAFETY: before anything is done about it, so that no second one is lost.
+        unsafe { csr::clear!("sip", 1 << SOFTWARE) };
+        crate::interrupted();
+    }
+    if pending & 1 << TIMER != 0 {
+        timer::tick();
+    }
+}
+
+/// Called by trap.S when the kernel itself has trapped.
 #[unsafe(no_mangle)]
-extern "C" fn supervisor_trap(registers: &Registers) {
-    const SOFTWARE_INTERRUPT: usize = INTERRUPT | SOFTWARE;
-    const TIMER_INTERRUPT: usize = INTERRUPT | TIMER;
-    match csr::read!("scause") {
-        SOFTWARE_INTERRUPT => {
-            // SAFETY: before anything is done about it, so that no second one is lost.
-            unsafe { csr::clear!("sip", 1 << SOFTWARE) };
-            crate::interrupted();
-        }
-        TIMER_INTERRUPT => timer::tick(),
-        cause => {
-            // SAFETY: a trap in the report only stops the core.
-            unsafe { csr::write!("stvec", park as *const () as usize) };
-            report(
-                "supervisor",
-                cause,
-                csr::read!("sepc"),
-                csr::read!("stval"),
-                registers,
-            );
-            park()
-        }
-    }
+extern "C" fn kernel_trap(registers: &Registers) -> ! {
+    // SAFETY: a trap in the report only stops the core.
+    unsafe { csr::write!("stvec", park as *const () as usize) };
+    let [cause, pc, value] = [
+        csr::read!("scause"),
+        csr::read!("sepc"),
+        csr::read!("stval"),
+    ];
+    report(this_core().id, "supervisor", cause, pc, value, registers);
+    park()
 }
 
-pub fn report(mode: &str, cause: usize, pc: usize, value: usize, registers: &Registers) {
+pub fn report(
+    core: usize,
+    mode: &str,
+    cause: usize,
+    pc: usize,
+    value: usize,
+    registers: &Registers,
+) {
     const NAMES: [&str; 32] = [
         "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
         "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
         "t5", "t6",
     ];
-    println!(
-        "core {}: trap in {mode} mode: {}",
-        core_id(),
-        describe(cause)
-    );
+    println!("core {core}: trap in {mode} mode: {}", describe(cause));
     println!("cause {cause:#x}, at {pc:#x}, value {value:#x}");
     for row in 0..8 {
         let [a, b, c, d] = [row, row + 8, row + 16, row + 24];
@@ -78,7 +90,7 @@ pub fn report(mode: &str, cause: usize, pc: usize, value: usize, registers: &Reg
     }
 }
 
-fn describe(cause: usize) -> &'static str {
+pub fn describe(cause: usize) -> &'static str {
     match cause {
         0 => "misaligned instruction address",
         1 => "instruction access fault",

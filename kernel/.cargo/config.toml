@@ -2,6 +2,3 @@
 # Without F and D, so that the compiler never uses floating-point registers in the kernel:
 # they belong to user programs. The A of this target is for locks between the cores.
 target = "riscv64imac-unknown-none-elf"
-
-[target.riscv64imac-unknown-none-elf]
-rustflags = ["-Clink-arg=-Tkernel.ld"]
