@@ -16,6 +16,7 @@ use riscvalhalla::{Access, Bus, Elf, Hart};
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
 const PROGRAM: &str = "\
 program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
+there is no network
 hello from user mode, by way of the console server
 type, and it comes back
 ";
@@ -205,11 +206,17 @@ fn runs_on_the_console() {
                 let run = std::process::Command::new(env!("CARGO_BIN_EXE_run"))
                     .args(machine)
                     .args(["--harts", "2", "--max-steps", "20000000"])
-                    .args(["--input", r"abc\r", "--until", "abc\r\n", "target/kernel.elf"])
+                    .args([
+                        "--input",
+                        r"abc\r",
+                        "--until",
+                        "abc\r\n",
+                        "target/kernel.elf",
+                    ])
                     .current_dir(env!("CARGO_MANIFEST_DIR"))
                     .output()
                     .unwrap();
-                let said = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+                let said = without_pc(&String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"));
                 assert!(run.status.success(), "{machine:?}: {said}{:?}", run.stderr);
                 assert_eq!(said, format!("{BEFORE}{PROGRAM}abc\n"), "{machine:?}");
             });
@@ -1003,7 +1010,7 @@ fn counts_the_cycles_of_a_call() {
     let mut calls = Vec::new();
     // The cycle and the instructions so far, and whether the other program has run.
     let mut call = None;
-    while core.cycles() < 400_000 {
+    while core.cycles() < 800_000 {
         let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
         let Some(commit) = commit.filter(|commit| commit.hart == 0) else {
             continue;

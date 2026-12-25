@@ -1090,7 +1090,8 @@ make viewer-kernel                               # build it and step through it
   the IP stack: the trait `Link`, by which a stack gets and sends frames, and a `Stack` that sends
   back frames of the EtherType 0x88b5, with the addresses swapped. The simulator and the viewer have
   no Ethernet, so there the kernel says at the start that program 3 was stopped, by a store access
-  fault at the controller's first register, and the rest goes on.
+  fault at the controller's first register, and the rest goes on. The first program then says that there
+  is no network.
 - The network server must not print while the controller is on. It would wait for the console server,
   which other programs can keep from running for longer than the 17 buffers last, some 2 ms. It
   counts instead, and answers the request `network::COUNTERS`. The controller does not say how many
@@ -1102,7 +1103,8 @@ make viewer-kernel                               # build it and step through it
   design, and checks what comes back: `kernel.elf`, `kernel-network.elf`, with a busy program and a
   server that faults, and `kernel-loopback.elf`, which sends 400 frames through the PHY's loopback.
   The last needs no network, so it is also the one for the board: `make netboot
-  ELF=target/kernel-loopback.elf`.
+  ELF=target/kernel-loopback.elf`, where it passed (2026-12-25). Frames over the board's real
+  network have not been tried yet.
 - Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
   with the address space, so mapping needs no memory.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
@@ -1128,7 +1130,15 @@ make viewer-kernel                               # build it and step through it
   (simulated board, 2026-12-25). The driver needs some 80 us for each time around, and the UART
   holds what comes in 53 us. `board.py` leaves pauses, so what a person types or pastes is far from
   that. To measure this, begin the bytes early in the busy program's turn: when it has run alone for
-  longer than a turn, the driver would get in at once even if it were not urgent.
+  longer than a turn, the driver would get in at once even if it were not urgent. And do not do it
+  with the testers' short turns: they shorten the drivers' limit too, to 0.1 ms in 0.2, and half as
+  many bytes come back.
+- An endpoint counts the capabilities that allow to receive from it, and a program that ends loses
+  its own. Once there is none, nobody can ever receive there again, as only an existing one can be
+  copied. Then those who wait there, and all later calls, get `Gone`. While another program has one
+  they wait, as it may take over. So `only_call` in `program/` has the first program give up its own
+  once a server has one, or the end of the server would go unnoticed. It cannot take the server's
+  back after that.
 - `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
   rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
   calls. Each names a capability, and is checked in the order that the design says.
@@ -1148,7 +1158,7 @@ make viewer-kernel                               # build it and step through it
   signals, device pages, input and tags by themselves, and also run on the board:
   `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 2,342 cycles with warm caches (2026-12-25).
+  call takes, there and back: 2,397 cycles with warm caches (2026-12-25).
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 

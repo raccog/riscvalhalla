@@ -8,7 +8,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use abi::{Error, console, kind, operation, right, slot};
+use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, exit, inspect, label, move_slot, print, read, revoke, set_timer,
     start, start_console_server, start_network_server, table, yield_turn,
@@ -30,6 +30,10 @@ extern "C" fn _start() -> ! {
     // It ends at once where there is no Ethernet, and the kernel says so before anything else is said.
     assert_eq!(start_network_server(), Ok(()));
     yield_turn();
+    let counters = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
+    if counters == Err(Error::Gone) {
+        let _ = writeln!(Server, "there is no network");
+    }
     let printed = writeln!(Server, "hello from user mode, by way of the console server");
     assert!(printed.is_ok());
     check_labels();

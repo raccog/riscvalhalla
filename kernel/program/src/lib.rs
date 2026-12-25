@@ -194,6 +194,15 @@ pub fn unmap(frame: usize) -> Result<(), Error> {
     system_call(operation::FRAME_UNMAP, frame, [0; 6]).map(|_| ())
 }
 
+/// Leaves this program only the right to call by the endpoint in this slot, once a server can receive
+/// from it. A call then ends if the server does, and does not wait for this program.
+fn only_call(endpoint: usize) -> Result<(), Error> {
+    const SPARE: usize = 16;
+    copy(SPARE, endpoint, right::SEND)?;
+    delete(endpoint)?;
+    move_slot(endpoint, SPARE).map(|_| ())
+}
+
 /// Gives the second program what the console server needs, and starts it.
 pub fn start_console_server() -> Result<(), Error> {
     for (slot, rights) in [
@@ -204,6 +213,7 @@ pub fn start_console_server() -> Result<(), Error> {
     ] {
         copy_into(slot::SECOND_CAP_TABLE, slot, slot, rights)?;
     }
+    only_call(slot::ENDPOINT)?;
     start(slot::SECOND_THREAD).map(|_| ())
 }
 
@@ -229,6 +239,7 @@ pub fn start_network_server() -> Result<(), Error> {
         copy_into(slot::THIRD_CAP_TABLE, to, from, rights)?;
     }
     delete(LABELLED)?;
+    only_call(slot::NETWORK_ENDPOINT)?;
     start(slot::THIRD_THREAD).map(|_| ())
 }
 

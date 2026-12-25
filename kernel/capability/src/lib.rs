@@ -12,7 +12,7 @@ pub mod thread;
 
 use core::cell::Cell;
 
-use abi::{Error, kind};
+use abi::{Error, kind, right};
 use thread::signal::{Irq, Notification};
 use thread::{Endpoint, Thread};
 
@@ -102,6 +102,15 @@ pub struct Capability<'a> {
     pub rights: u8,
 }
 
+impl<'a> Capability<'a> {
+    pub fn receives_from(&self) -> Option<&'a Endpoint<'a>> {
+        match self.object {
+            Object::Endpoint(endpoint, _) if self.rights & right::RECEIVE != 0 => Some(endpoint),
+            _ => None,
+        }
+    }
+}
+
 /// One cache line, so that to look one up is at most one miss.
 #[repr(align(64))]
 pub struct Slot<'a> {
@@ -142,7 +151,7 @@ impl<'a> Slot<'a> {
     /// Puts in a capability that is no copy of another. Only the kernel makes those.
     pub fn create(&self, capability: Capability<'a>) -> Result<(), Error> {
         self.expect_empty()?;
-        self.capability.set(Some(capability));
+        self.fill(capability);
         self.depth.set(0);
         Ok(())
     }
@@ -193,7 +202,7 @@ impl<'a> Slot<'a> {
         if let Object::Frame(frame) = capability.object {
             capability.object = Object::Frame(frame.unmapped());
         }
-        to.capability.set(Some(capability));
+        to.fill(capability);
         to.depth.set(self.depth.get() + 1);
         to.link(Some(self), self.next.get());
     }
@@ -202,7 +211,7 @@ impl<'a> Slot<'a> {
     pub fn move_to(&'a self, to: &'a Self) -> Result<(), Error> {
         to.expect_empty()?;
         let capability = self.get().ok_or(Error::BadSlot)?;
-        to.capability.set(Some(capability));
+        to.fill(capability);
         to.depth.set(self.depth.get());
         to.link(self.previous.get(), self.next.get());
         self.clear();
@@ -278,8 +287,18 @@ impl<'a> Slot<'a> {
         self.clear();
     }
 
+    /// It is empty. An endpoint counts by how many capabilities it can be received from.
+    fn fill(&self, capability: Capability<'a>) {
+        if let Some(endpoint) = capability.receives_from() {
+            endpoint.add_way_to_receive();
+        }
+        self.capability.set(Some(capability));
+    }
+
     fn clear(&self) {
-        self.capability.set(None);
+        if let Some(endpoint) = self.capability.take().and_then(|of| of.receives_from()) {
+            endpoint.remove_way_to_receive();
+        }
         self.previous.set(None);
         self.next.set(None);
     }

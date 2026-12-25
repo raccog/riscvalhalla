@@ -90,6 +90,8 @@ struct Counts {
     limited: usize,
     /// Times that a caller went on with its turn, before others.
     went_on: usize,
+    /// Calls where nobody could answer any more.
+    closed: usize,
 }
 
 struct World {
@@ -133,6 +135,16 @@ fn new_thread(id: usize) -> &'static Thread<'static> {
         kernel_tp: 0,
     };
     leak(Thread::new(id, 0, leak(Table::EMPTY), context))
+}
+
+fn can_receive(slot: &Slot) -> bool {
+    slot.get()
+        .is_some_and(|capability| capability.rights & right::RECEIVE != 0)
+}
+
+fn is_to(slot: &Slot<'static>, endpoint: &Endpoint<'static>) -> bool {
+    matches!(slot.get().map(|capability| capability.object),
+        Some(Object::Endpoint(to, _)) if std::ptr::eq(to, endpoint))
 }
 
 fn answer_to(message: usize) -> usize {
@@ -206,6 +218,18 @@ impl World {
         world
     }
 
+    /// Then it is soon that nobody can receive.
+    fn leave_one_receiver(&self) {
+        for (i, thread) in self.threads.iter().enumerate().skip(1) {
+            for number in 1..=self.endpoints.len() {
+                let slot = |id: usize| self.threads[id].table.slot(number).unwrap();
+                self.scheduler.delete(slot(i)).unwrap();
+                let label = thread.id * 10 + number - 1;
+                (slot(0).label_to(slot(i), !right::RECEIVE, label)).unwrap();
+            }
+        }
+    }
+
     fn slot(&self, random: &mut Random) -> &'static Slot<'static> {
         let table = self.threads[random.below(THREADS)].table;
         table.slot(1 + random.below(SLOTS - 1)).unwrap()
@@ -222,13 +246,16 @@ impl World {
         match (random.below(100), object) {
             (0..60, Some(Object::Endpoint(endpoint, label))) => {
                 self.messages += 1000;
-                if random.below(2) == 0 {
+                if random.below(2) == 0 || !can_receive(a) {
                     set_message(me, self.messages);
                     self.waits[me.id] = Waits::ForAnswer {
                         message: self.messages,
                         label,
                     };
                     scheduler.call(a, endpoint, label);
+                    // It may be told at once that nobody can answer.
+                    counts.closed += usize::from(me.state.get() == State::Running);
+                    self.check_message(me, counts);
                 } else {
                     self.receive(counts, |_| scheduler.receive(a, endpoint, b));
                 }
@@ -239,10 +266,12 @@ impl World {
                 };
                 set_message(me, answer_to(message));
                 match b.get().map(|capability| capability.object) {
-                    Some(Object::Endpoint(endpoint, _)) => self.receive(counts, |_| {
-                        scheduler.reply_and_receive(a, caller, b, endpoint);
-                        Ok(())
-                    }),
+                    Some(Object::Endpoint(endpoint, _)) if can_receive(b) => {
+                        self.receive(counts, |_| {
+                            scheduler.reply_and_receive(a, caller, b, endpoint);
+                            Ok(())
+                        })
+                    }
                     _ => {
                         scheduler.reply(a, caller);
                         me.set_result(Ok(0));
@@ -287,7 +316,8 @@ impl World {
             (60..75, _) => {
                 let to = self.slot(random);
                 let was_reply = matches!(object, Some(Object::Reply(_)));
-                let copied = a.copy_to(to, 0xff);
+                let rights = [0xff, !right::RECEIVE][random.below(2)];
+                let copied = a.copy_to(to, rights);
                 assert!(!(was_reply && copied.is_ok()));
             }
             (75..80, _) => {
@@ -304,6 +334,11 @@ impl World {
             }
             (85, _) => {
                 scheduler.exit();
+                let receives = |slot: &Slot| {
+                    let is_endpoint = |of: Capability| matches!(of.object, Object::Endpoint(..));
+                    can_receive(slot) && slot.get().is_some_and(is_endpoint)
+                };
+                assert!(!me.table.slots().any(receives));
                 return true;
             }
             _ => scheduler.end_turn(),
@@ -556,6 +591,14 @@ impl World {
                 }
             }
             assert!(queues.iter().any(|(queue, _)| queue.first.get().is_none()));
+            // Also by what somebody has put into the table of one that has ended.
+            let receives = |slot: &Slot<'static>| is_to(slot, endpoint) && can_receive(slot);
+            let mut tables = self.threads.iter().map(|thread| thread.table);
+            let anybody_can_receive = tables.any(|table| table.slots().any(receives));
+            assert!(
+                anybody_can_receive || endpoint.callers.first.get().is_none(),
+                "it waits forever"
+            );
         }
         for thread in &self.threads {
             for slot in thread.table.slots() {
@@ -617,6 +660,9 @@ fn loses_no_thread_and_no_message() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     for _ in 0..20_000 {
         let mut world = World::new();
+        if random.below(2) == 0 {
+            world.leave_one_receiver();
+        }
         for _ in 0..500 {
             let enabled = |world: &World| world.plic.0.iter().filter(|of| of.enabled.get()).count();
             let before = enabled(&world);
@@ -648,6 +694,7 @@ fn loses_no_thread_and_no_message() {
         interrupted,
         limited,
         went_on,
+        closed,
     } = counts;
     for count in [
         answered,
@@ -663,6 +710,7 @@ fn loses_no_thread_and_no_message() {
         interrupted,
         limited,
         went_on,
+        closed,
     ] {
         assert!(count > 100, "{counts:?}");
     }
@@ -905,4 +953,61 @@ fn is_not_urgent_for_a_timer() {
     scheduler.clock(TURN);
     scheduler.schedule();
     assert_eq!(scheduler.running().unwrap().id, 1);
+}
+
+/// A call ends once nobody can receive it any more, and not while anybody can.
+#[test]
+fn does_not_wait_for_who_has_ended() {
+    // Whether another thread that lives can receive too.
+    for another in [false, true] {
+        let world = World::new();
+        let scheduler = world.scheduler;
+        let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+        let running = || scheduler.running().unwrap().id;
+        let endpoint = world.endpoints[0];
+        // Thread 0 is the server. The others may only call, but for the last if so.
+        for id in 1..THREADS {
+            scheduler.delete(slot(id, 1)).unwrap();
+            let rights = match another && id == THREADS - 1 {
+                true => right::SEND | right::RECEIVE,
+                false => right::SEND,
+            };
+            slot(0, 1).copy_to(slot(id, 1), rights).unwrap();
+        }
+        while running() != 1 {
+            scheduler.end_turn();
+        }
+        scheduler.call(slot(1, 1), endpoint, 0);
+        while running() != 0 {
+            scheduler.end_turn();
+        }
+        scheduler.exit();
+
+        let caller = world.threads[1];
+        let status = |thread: &Thread| thread.context.registers[A0].get();
+        if another {
+            assert_eq!(caller.state.get(), State::Calling);
+            while running() != THREADS - 1 {
+                scheduler.end_turn();
+            }
+            let last = world.threads[THREADS - 1];
+            scheduler
+                .receive(slot(last.id, 1), endpoint, slot(last.id, 9))
+                .unwrap();
+            assert_eq!((running(), status(last)), (last.id, 0));
+            scheduler.reply(slot(last.id, 9), caller);
+            assert_eq!(status(caller), 0);
+            scheduler.delete(slot(last.id, 1)).unwrap();
+        } else {
+            assert_eq!(caller.state.get(), State::Ready);
+            assert_eq!(status(caller), Error::Gone as usize);
+        }
+        // Nor does a later one.
+        while running() != 2 {
+            scheduler.end_turn();
+        }
+        scheduler.call(slot(2, 1), endpoint, 0);
+        assert_eq!(running(), 2);
+        assert_eq!(status(world.threads[2]), Error::Gone as usize);
+    }
 }

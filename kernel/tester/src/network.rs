@@ -18,6 +18,9 @@ pub fn first() -> ! {
                 b'f' => {
                     let answer = call(slot::NETWORK_ENDPOINT, [network::FAULT, 0, 0, 0, 0]);
                     assert_eq!(answer, Err(Error::Gone));
+                    // Nor does one wait that comes later.
+                    let answer = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
+                    assert_eq!(answer, Err(Error::Gone));
                     writeln!(Server, "the network server is gone, and this goes on")
                 }
                 _ => writeln!(Server, "no such key"),

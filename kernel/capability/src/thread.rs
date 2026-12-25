@@ -186,6 +186,9 @@ impl<'a> Queue<'a> {
 pub struct Endpoint<'a> {
     callers: Queue<'a>,
     receivers: Queue<'a>,
+    /// How many capabilities allow to receive. Once there is none, there never is again, as only
+    /// those can be copied.
+    ways_to_receive: Cell<usize>,
 }
 
 impl Endpoint<'_> {
@@ -193,7 +196,16 @@ impl Endpoint<'_> {
         Self {
             callers: Queue::new(),
             receivers: Queue::new(),
+            ways_to_receive: Cell::new(0),
         }
+    }
+
+    pub(crate) fn add_way_to_receive(&self) {
+        self.ways_to_receive.set(self.ways_to_receive.get() + 1);
+    }
+
+    pub(crate) fn remove_way_to_receive(&self) {
+        self.ways_to_receive.set(self.ways_to_receive.get() - 1);
     }
 }
 
@@ -262,18 +274,17 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         Ok(())
     }
 
-    /// The running thread ends, and with it the answers that it owes.
+    /// The running thread ends, and with it the answers that it owes, and what it could receive.
     pub fn exit(&self) {
         let Some(thread) = self.running() else { return };
         thread.state.set(State::Ended);
         thread.urgent.set(false);
         self.unbind_thread();
         for slot in thread.table.slots() {
-            if let Some(Capability {
-                object: Object::Reply(_),
-                ..
-            }) = slot.get()
-            {
+            let owes = |of: Capability| {
+                matches!(of.object, Object::Reply(_)) || of.receives_from().is_some()
+            };
+            if slot.get().is_some_and(owes) {
                 // It is not empty.
                 let _ = self.delete(slot);
             }
@@ -282,9 +293,12 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 
     /// The running thread sends its message through the slot, which has this endpoint and label,
-    /// and waits for the answer.
+    /// and waits for the answer. If nobody can receive it, the call ends at once.
     pub fn call(&self, through: &'a Slot<'a>, endpoint: &'a Endpoint<'a>, label: usize) {
         let Some(caller) = self.running() else { return };
+        if endpoint.ways_to_receive.get() == 0 {
+            return caller.set_result(Err(Error::Gone));
+        }
         caller.urgent.set(false);
         while let Some(receiver) = endpoint.receivers.pop() {
             receiver.through.set(None);
@@ -375,6 +389,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     fn emptied(&self, slot: &'a Slot<'a>, capability: Capability<'a>) {
         match capability.object {
             Object::Endpoint(endpoint, _) => {
+                if endpoint.ways_to_receive.get() == 0 {
+                    while let Some(caller) = endpoint.callers.pop() {
+                        self.wake(caller, Err(Error::Gone));
+                    }
+                }
                 for queue in [&endpoint.callers, &endpoint.receivers] {
                     let mut next = queue.first.get();
                     while let Some(thread) = next {
