@@ -22,7 +22,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests kernel kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -188,7 +188,7 @@ rtl-tests: riscv-tests
 	cargo test --release --features rtl --test rtl --test coherence --test handover
 
 # Two cores in the viewer, unless HARTS is given.
-viewer viewer-linux: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
+viewer viewer-linux viewer-kernel: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
 
 # The desktop viewer of the core's pipeline. VIEWER_ARGS takes its options, such as
 # --check, and ELF= the program.
@@ -205,13 +205,17 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, for `make viewer ELF=target/kernel.elf`. It needs
-# `rustup target add riscv64imac-unknown-none-elf` once.
+# The microkernel, into target/kernel.elf. It needs `rustup target add
+# riscv64imac-unknown-none-elf` once.
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
 	cd kernel && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
+
+# The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
+viewer-kernel: kernel
+	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel.elf
 
 # On two harts of the simulator, and on two cores in lockstep with it.
 kernel-tests: kernel

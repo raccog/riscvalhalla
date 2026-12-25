@@ -85,7 +85,7 @@ below it. It needs Rust's bare-metal RISC-V target:
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf
     make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
-    make viewer ELF=target/kernel.elf      # step through it
+    make viewer-kernel                     # build it and step through it
 
 ## Measuring simulator speed
 

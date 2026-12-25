@@ -43,6 +43,7 @@ make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
 make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through; HARTS=1 for one
 make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
+make viewer-kernel         # the microkernel in it, built first
 make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
@@ -920,7 +921,7 @@ core at once. So far core 0 prints a line and the others are parked.
 
 ```
 rustup target add riscv64imac-unknown-none-elf   # once
-make viewer ELF=target/kernel.elf                # after `make kernel`
+make viewer-kernel                               # build it and step through it
 ```
 
 - It is a workspace of its own, as `viewer/` is, since `kernel/.cargo/config.toml` has it built
