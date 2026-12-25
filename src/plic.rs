@@ -110,8 +110,8 @@ impl Plic {
     }
 
     /// Highest-priority pending and enabled source exceeding `ctx`'s threshold
-    /// (lowest source ID breaks ties, per PLIC spec).
-    fn highest_pending(&self, ctx: usize) -> u32 {
+    /// (lowest source ID breaks ties, per PLIC spec), or 0. A claim would get it.
+    pub fn highest_pending(&self, ctx: usize) -> u32 {
         let mut active = self.pending_mask & self.deliverable_mask[ctx];
         if active == 0 {
             return 0;

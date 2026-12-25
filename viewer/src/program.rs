@@ -44,6 +44,8 @@ pub struct Program {
     pub name: String,
     pub symbols: Symbols,
     pub tohost: Option<u64>,
+    /// Linux's table of the functions that its system calls go to.
+    pub system_calls: Option<u64>,
     image: Image,
 }
 
@@ -56,10 +58,12 @@ impl Program {
         match source {
             Source::Elf(path) => {
                 let elf = elf(path)?;
+                let symbols = Symbols::of(&elf);
                 Ok(Self {
                     name: name(path),
-                    symbols: Symbols::of(&elf),
                     tohost: elf.section(".tohost").map(|s| s.header.addr),
+                    system_calls: system_calls(&symbols),
+                    symbols,
                     image: Image::Elf(Box::new(elf)),
                 })
             }
@@ -70,10 +74,12 @@ impl Program {
                 symbols,
             } => {
                 let elves: Vec<Elf> = symbols.iter().map(elf).collect::<Result<_, _>>()?;
+                let symbols = Symbols::of_all(&elves);
                 Ok(Self {
                     name: format!("Linux ({})", name(kernel)),
-                    symbols: Symbols::of_all(&elves),
                     tohost: None,
+                    system_calls: system_calls(&symbols),
+                    symbols,
                     image: Image::Linux {
                         opensbi: read(opensbi)?,
                         kernel: read(kernel)?,
@@ -119,6 +125,10 @@ impl Program {
             }
         }
     }
+}
+
+fn system_calls(symbols: &Symbols) -> Option<u64> {
+    symbols.find_any("sys_call_table", |_| None).ok()
 }
 
 /// What the program has told the world since the last look: adds to the console, and returns

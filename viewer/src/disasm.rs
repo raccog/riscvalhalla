@@ -526,6 +526,11 @@ pub fn plain(insn: u32, pc: u64) -> String {
     }
 }
 
+/// Whether the core has such an instruction. It may still refuse it.
+pub fn is_known(insn: u32) -> bool {
+    TABLE.iter().any(|row| insn & row.mask == row.bits)
+}
+
 /// The instruction as one would write it.
 pub fn disassemble(insn: u32, pc: u64) -> String {
     let field = |low: u32| (insn >> low & 31) as usize;

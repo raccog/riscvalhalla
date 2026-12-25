@@ -685,10 +685,11 @@ Dhrystone also spends 3% in the divider, and CoreMark 4% waiting for products.
 
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
-from, the registers and CSRs with what has changed, a diagram of the last instructions,
-memory, and what the caches, TLBs and branch predictor hold. It steps by cycle or by instruction, forwards
-and back, and runs to a function or address. It is a workspace of its own, so that this crate
-has no dependencies. `--harts 2` shows either of two cores, and `--check` runs in lockstep.
+from, the registers and CSRs with what has changed, a diagram of the last instructions, what
+caused the last traps, memory, and what the caches, TLBs and branch predictor hold. It steps
+by cycle or by instruction, forwards and back, and runs to a function or address, or to the
+next trap. It is a workspace of its own, so that this crate has no dependencies. `--harts 2`
+shows either of two cores, and `--check` runs in lockstep.
 
 - `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
   whose reasons it uses. It calls C functions (`probe.cpp`) with what is in the pipeline
@@ -720,6 +721,14 @@ has no dependencies. `--harts 2` shows either of two cores, and `--check` runs i
 - "Run to" stops when the instruction there reaches commit, not decode: what is in the stages
   before may yet be dropped, and only then has everything older finished, so that the
   registers are as it finds them.
+- "Run to trap" stops when a trap of the kinds chosen beside it is in the write stage, so the
+  CSRs have what it has put there. "Traps" has the last 64 of the core, and says why each
+  came (`viewer/src/traps.rs`). That is worked out when it is taken, from the registers as it
+  found them, as the page table soon changes. It follows the rules of `riscv_pkg.sv` (which
+  accesses a page permits), `csr.sv` and `decoder.sv` (what is illegal). If these change,
+  change it too. For Linux it takes the names of system calls from `sys_call_table`.
+- The program in `viewer/tests/programs/mod.rs` traps in every way that one can make a program do, and
+  `explains_what_traps` in `viewer/tests/ui.rs` checks what is said of each.
 - To go back, `src/rtl/history.rs` puts back a state from before, and the core runs from there.
   States are 1000 cycles apart, and further apart the longer ago they are. Each has the whole
   Verilated model (`--savable`), the CLINT, PLIC and UART, and what has been overwritten in RAM

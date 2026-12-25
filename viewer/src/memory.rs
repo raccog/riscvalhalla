@@ -1,5 +1,6 @@
 //! What the caches, the TLBs and the branch predictor hold: a view for each, below the
-//! stages. That of memory itself is in `ram.rs`. It is what the last cycle left, and what has changed since the last step stands out.
+//! stages. Those of memory itself and of traps are in `ram.rs` and `traps.rs`. It is what the
+//! last cycle left, and what has changed since the last step stands out.
 
 use eframe::egui::{
     Align2, Color32, FontId, Grid, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
@@ -15,6 +16,7 @@ use crate::sim::Sim;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Cycles,
+    Traps,
     Memory,
     Data,
     Instructions,
@@ -24,8 +26,9 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 7] = [
+    pub const ALL: [(Self, &str); 8] = [
         (Self::Cycles, "Last cycles"),
+        (Self::Traps, "Traps"),
         (Self::Memory, "Memory"),
         (Self::Data, "Data cache"),
         (Self::Instructions, "Instruction cache"),

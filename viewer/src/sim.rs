@@ -1,7 +1,7 @@
 //! The simulated machine: the RTL cores, with the simulator's memory and devices, and what
 //! the viewer remembers of the last cycles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,13 @@ use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Bus, Hart};
 
 use crate::program::{Program, Skip, look_outside};
+use crate::traps::{Found, Kinds, Trap};
 
 /// Instructions that the pipeline diagram can go back to.
 const HISTORY: usize = 256;
+
+/// Traps that a core's view remembers.
+const TRAPS: usize = 64;
 
 /// A step to the next instruction gives up after this long.
 const STEP_LIMIT: u64 = 20_000;
@@ -90,6 +94,12 @@ pub enum Goal {
         hart: usize,
         addr: u64,
     },
+    /// Until a hart has taken a trap of one of these kinds: it is in the write stage, so the
+    /// CSRs have what the trap has put there.
+    Trap {
+        hart: usize,
+        kinds: Kinds,
+    },
 }
 
 impl Goal {
@@ -118,13 +128,20 @@ pub enum Back {
     },
 }
 
-/// The registers and CSRs of a hart, to see what has changed since.
+/// The registers and CSRs of a hart, at some time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Registers {
     pub x: [u64; 32],
     pub f: [u64; 32],
     pub csrs: BTreeMap<u16, u64>,
     pub privilege: u8,
+}
+
+impl Registers {
+    /// 0 if the core does not have it.
+    pub fn csr(&self, addr: u16) -> u64 {
+        self.csrs.get(&addr).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Clone)]
@@ -134,6 +151,9 @@ struct HartView {
     csrs: BTreeMap<u16, u64>,
     /// Written by what retired at the end of the last cycle, which is in write in the next.
     next_csrs: Vec<(u16, u64)>,
+    /// The last traps, oldest first, and one that will be in write in the next cycle.
+    traps: VecDeque<Rc<Trap>>,
+    next_trap: Option<Found>,
     /// Instructions of the program that have reached the write stage, traps not included.
     finished: u64,
     /// All that have since `began`, with the traps.
@@ -260,6 +280,8 @@ impl Sim {
                 timeline: Timeline::new(HISTORY),
                 csrs: core.csrs(hart).clone(),
                 next_csrs: Vec::new(),
+                traps: VecDeque::new(),
+                next_trap: None,
                 finished: 0,
                 written: 0,
             })
@@ -314,6 +336,11 @@ impl Sim {
 
     pub fn timeline(&self, hart: usize) -> &Timeline {
         &self.harts[hart].timeline
+    }
+
+    /// The last traps of a hart, oldest first.
+    pub fn traps(&self, hart: usize) -> &VecDeque<Rc<Trap>> {
+        &self.harts[hart].traps
     }
 
     pub fn finished(&self, hart: usize) -> u64 {
@@ -509,6 +536,16 @@ impl Sim {
             if let Err(message) = hart.timeline.observe(cycle, probe) {
                 self.ended = Some(Ended::Error(message));
             }
+            if let Some(found) = hart.next_trap.take()
+                && let Some(traced) = hart.timeline.at(Stage::Write)
+            {
+                if hart.traps.len() == TRAPS {
+                    hart.traps.pop_front();
+                }
+                let bus = &self.core.machine.system.bus;
+                let trap = Trap::new(cycle, found, traced, &self.program, bus);
+                hart.traps.push_back(Rc::new(trap));
+            }
             let write = probe.stage(Stage::Write);
             let finishes = write.valid && !write.trap && !ROM.contains(&write.pc);
             hart.finished += finishes as u64;
@@ -516,9 +553,20 @@ impl Sim {
         }
         let mut stored = false;
         while let Some(commit) = self.core.take_retired() {
-            self.harts[commit.hart].next_csrs.extend(commit.csr_writes);
             // What the program says to a device is not among its stores to memory.
             stored |= !commit.stores.is_empty() || !commit.io.is_empty();
+            let probe = self.core.machine.model.probe(commit.hart);
+            let hart = &mut self.harts[commit.hart];
+            hart.next_csrs.extend(&commit.csr_writes);
+            if commit.trap.is_some() {
+                let registers = Registers {
+                    x: probe.x,
+                    f: probe.f,
+                    csrs: hart.csrs.clone(),
+                    privilege: commit.privilege,
+                };
+                hart.next_trap = Some(Found { commit, registers });
+            }
         }
         if stored {
             self.look_outside();
@@ -566,6 +614,12 @@ impl Sim {
                 Goal::Address { hart, addr } => {
                     let commit = self.probe(*hart).stage(Stage::Commit);
                     if commit.valid && !commit.dropped && commit.pc == *addr && !stayed {
+                        return None;
+                    }
+                }
+                Goal::Trap { hart, kinds } => {
+                    let trap = self.probe(*hart).trap();
+                    if trap.is_some_and(|(interrupt, cause, _)| kinds.have(interrupt, cause)) {
                         return None;
                     }
                 }

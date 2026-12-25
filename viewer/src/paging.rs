@@ -1,12 +1,14 @@
 //! From a virtual address to a physical one, by the rules of the core's page-table walker
 //! (`rtl/ptw.sv`), but with every step on the way and with words for what is wrong. Whether
-//! the page may then be used is left to its permissions, as that depends on the access.
+//! the page may then be used depends on the access, which `Entry::refuses` looks at.
 
+use riscvalhalla::Access;
 use riscvalhalla::csr::*;
 use riscvalhalla::rtl::contents::{HartContents, Translation};
 
 use crate::sim::Registers;
 
+const PRIVILEGE_U: u8 = 0;
 const PRIVILEGE_M: u8 = 3;
 const NAPOT_SIZE: u64 = 16 * PAGE_SIZE;
 
@@ -71,6 +73,37 @@ impl Entry {
             _ if self.is_page() => format!("{:x} {}", self.pa(), self.permissions()),
             _ => format!("table {:x}", self.pa()),
         }
+    }
+
+    /// Why an access may not use the page, if it may not: `permits` in `rtl/riscv_pkg.sv`, and
+    /// the A bit.
+    pub fn refuses(self, access: Access, registers: &Registers) -> Option<&'static str> {
+        let mstatus = registers.csr(MSTATUS);
+        let user = match access {
+            Access::Fetch => registers.privilege,
+            _ => data_privilege(registers),
+        } == PRIVILEGE_U;
+        let is_readable = self.has(PTE_R) || (mstatus & MSTATUS_MXR != 0 && self.has(PTE_X));
+        Some(if user && !self.has(PTE_U) {
+            "it is not for user mode, as its U bit is off"
+        } else if !user && self.has(PTE_U) && access == Access::Fetch {
+            "its U bit is on, and supervisor mode never runs the code of user mode"
+        } else if !user && self.has(PTE_U) && mstatus & MSTATUS_SUM == 0 {
+            "its U bit is on, and supervisor mode may use the pages of user mode only while \
+             sstatus.SUM is on"
+        } else if access == Access::Fetch && !self.has(PTE_X) {
+            "it is not for code, as its X bit is off"
+        } else if access == Access::Load && !is_readable {
+            "it may not be read, as its R bit is off"
+        } else if access == Access::Store && !self.has(PTE_W) {
+            "it may not be written, as its W bit is off"
+        } else if !self.has(PTE_A) {
+            "its A bit is off, which the core leaves to the program to set"
+        } else if access == Access::Store && !self.has(PTE_D) {
+            "its D bit is off, which the core leaves to the program to set"
+        } else {
+            return None;
+        })
     }
 
     /// What is wrong with it in a table of this level.
@@ -160,6 +193,15 @@ pub struct Table {
     pbmte: bool,
 }
 
+/// The mode whose loads and stores these are. Machine mode can make them as another.
+fn data_privilege(registers: &Registers) -> u8 {
+    let mstatus = registers.csr(MSTATUS);
+    match mstatus & MSTATUS_MPRV {
+        0 => registers.privilege,
+        _ => (mstatus >> MSTATUS_MPP_SHIFT & 3) as u8,
+    }
+}
+
 /// Where the table is that `satp` names.
 pub fn root(satp: u64) -> u64 {
     (satp & SATP_PPN_MASK) << PAGE_SHIFT
@@ -168,22 +210,17 @@ pub fn root(satp: u64) -> u64 {
 impl Table {
     /// Or why addresses are physical.
     pub fn of(registers: &Registers, space: Space) -> Result<Self, &'static str> {
-        let csr = |addr: u16| registers.csrs.get(&addr).copied().unwrap_or(0);
-        let mstatus = csr(MSTATUS);
-        let privilege = match mstatus & MSTATUS_MPRV {
-            0 => registers.privilege,
-            _ => (mstatus >> MSTATUS_MPP_SHIFT & 3) as u8,
-        };
+        let satp = registers.csr(SATP);
         if space == Space::Physical {
             Err("These are physical addresses.")
-        } else if space == Space::Core && privilege == PRIVILEGE_M {
+        } else if space == Space::Core && data_privilege(registers) == PRIVILEGE_M {
             Err("Machine mode uses physical addresses.")
-        } else if csr(SATP) >> SATP_MODE_SHIFT != SATP_MODE_SV39 {
+        } else if satp >> SATP_MODE_SHIFT != SATP_MODE_SV39 {
             Err("Addresses are physical, as satp has no page table.")
         } else {
             Ok(Self {
-                satp: csr(SATP),
-                pbmte: csr(MENVCFG) & MENVCFG_PBMTE != 0,
+                satp,
+                pbmte: registers.csr(MENVCFG) & MENVCFG_PBMTE != 0,
             })
         }
     }
@@ -272,8 +309,8 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
+    use riscvalhalla::Hart;
     use riscvalhalla::isa::IsaSubset;
-    use riscvalhalla::{Access, Hart};
     use std::collections::BTreeMap;
 
     use super::*;
@@ -304,7 +341,8 @@ mod tests {
         };
         let mut entry = pa >> PAGE_SHIFT << PTE_PPN_SHIFT | PTE_V;
         if is_page {
-            entry |= PTE_A | random(state) & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_D);
+            entry |= random(state) & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_D);
+            entry |= if one_in(state, 8) { 0 } else { PTE_A };
         }
         if one_in(state, 8) {
             entry |= PTE_N;
@@ -323,6 +361,7 @@ mod tests {
     fn goes_where_the_simulator_goes() {
         let mut state = 1;
         let (mut found, mut sizes, mut wrong) = (0, BTreeMap::new(), BTreeMap::new());
+        let mut refused = BTreeMap::new();
         for _ in 0..400 {
             let mut hart = Hart::new();
             hart.csrs.narrow(IsaSubset::RTL);
@@ -337,7 +376,8 @@ mod tests {
             };
             let satp = SATP_MODE_SV39 << SATP_MODE_SHIFT | RAM >> PAGE_SHIFT;
             let menvcfg = random(&mut state) & MENVCFG_PBMTE;
-            for (addr, value) in [(SATP, satp), (MENVCFG, menvcfg)] {
+            let mstatus = MSTATUS_RESET | random(&mut state) & (MSTATUS_SUM | MSTATUS_MXR);
+            for (addr, value) in [(SATP, satp), (MENVCFG, menvcfg), (MSTATUS, mstatus)] {
                 hart.csrs.write(addr, value).unwrap();
                 registers.csrs.insert(addr, value);
             }
@@ -353,20 +393,18 @@ mod tests {
                     bus.dma_read_bytes(addr, &mut bytes).ok()?;
                     Some(u64::from_le_bytes(bytes))
                 });
-                for (access, needs) in [
-                    (Access::Load, PTE_R | PTE_A),
-                    (Access::Store, PTE_W | PTE_A | PTE_D),
-                    (Access::Fetch, PTE_X | PTE_A),
-                ] {
-                    let page = walk.end.as_ref().ok();
-                    let page = page.filter(|page| page.entry.0 & needs == needs);
-                    let expected = page.map(|page| page.pa);
-                    let user = page.is_some_and(|page| page.entry.has(PTE_U));
-                    let mode = [Privilege::Supervisor, Privilege::User][user as usize];
-                    hart.csrs.privilege = mode;
-                    let there = hart.translate(va, access).ok();
-                    assert_eq!(there, expected, "{va:x} for {access:?}: {walk:x?}");
-                    found += there.is_some() as u32;
+                for access in [Access::Load, Access::Store, Access::Fetch] {
+                    for mode in [Privilege::User, Privilege::Supervisor] {
+                        hart.csrs.privilege = mode;
+                        registers.privilege = mode as u8;
+                        let page = walk.end.as_ref().ok();
+                        let refusal = page.and_then(|page| page.entry.refuses(access, &registers));
+                        let expected = page.filter(|_| refusal.is_none()).map(|page| page.pa);
+                        let there = hart.translate(va, access).ok();
+                        assert_eq!(there, expected, "{va:x}, {access:?}, {mode:?}: {walk:x?}");
+                        found += there.is_some() as u32;
+                        *refused.entry(refusal).or_insert(0) += 1;
+                    }
                 }
                 match walk.end {
                     Ok(page) => *sizes.entry(page.size_name()).or_insert(0) += 1,
@@ -385,5 +423,7 @@ mod tests {
         assert_eq!(sizes.len(), 4, "{sizes:?}");
         // Everything that can be wrong.
         assert_eq!(wrong.len(), 11, "{wrong:#?}");
+        // And all that a page can refuse, or nothing.
+        assert_eq!(refused.len(), 9, "{refused:#?}");
     }
 }

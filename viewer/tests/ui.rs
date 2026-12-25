@@ -9,12 +9,17 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use riscvalhalla::csr::{MCAUSE, MEPC, MTVAL, SCAUSE, SEPC, STVAL};
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
+use viewer::disasm::csr_name;
 use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
 use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
+use viewer::traps::{Kind, Kinds};
+
+mod programs;
 
 const BASE: u64 = 0x8000_0000;
 
@@ -86,12 +91,12 @@ const PAGED: [u32; 21] = [
     0x0000_a001, // j .
 ];
 
-/// The least of an ELF file that has a program and `.tohost`.
+/// The least of an ELF file that has a program and `.tohost`, which is where the programs
+/// here expect it, or behind one that is longer.
 fn write_elf(name: &str, program: &[u32]) -> PathBuf {
-    const TOHOST: u64 = BASE + 0x58;
     let mut memory: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
-    assert!(memory.len() <= 0x58);
-    memory.resize(0x60, 0);
+    let tohost = memory.len().next_multiple_of(8).max(0x58);
+    memory.resize(tohost + 8, 0);
 
     let names = b"\0.shstrtab\0.tohost\0";
     let (names_at, memory_at) = (0x78u64, 0x100u64);
@@ -126,7 +131,7 @@ fn write_elf(name: &str, program: &[u32]) -> PathBuf {
     for (name, kind, addr, offset, size) in [
         (0, 0, 0, 0, 0),
         (1, 3, 0, names_at, names.len() as u64),
-        (11, 1, TOHOST, memory_at + 0x58, 8),
+        (11, 1, BASE + tohost as u64, memory_at + tohost as u64, 8),
     ] {
         word(&mut elf, name);
         word(&mut elf, kind);
@@ -709,6 +714,168 @@ fn shows_memory_through_the_page_table() {
     }
 }
 
+/// What traps, in which mode and what is said of it.
+#[rustfmt::skip]
+const REASONS: [(&str, &str, &str); 26] = [
+    ("ecall from machine mode", "machine", "Machine mode calls itself."),
+    ("load page fault", "supervisor", "40000000 is not mapped: the entry of level 2 is not valid."),
+    ("store page fault", "supervisor", "80000000 is mapped to 80000000, but it may not be written, as its W bit is off."),
+    ("load page fault", "supervisor", "c0000000 is mapped to 80000000, but its U bit is on, and"),
+    ("load page fault", "supervisor", "100000000 is mapped to 80000000, but its A bit is off,"),
+    ("load page fault", "supervisor", "10000000000 is not mapped: bits 63 to 39 are not all the same"),
+    ("load access fault", "supervisor", "neither memory nor a device at the physical address 40000000."),
+    ("misaligned load", "supervisor", "need a multiple of 8 for their address, not 4."),
+    ("instruction page fault", "supervisor", "10 is mapped to 80000010, but it is not for code, as its X bit is off. So close to 0, it may"),
+    ("ecall from supervisor mode", "supervisor", "asks the firmware for the SBI's probe_extension (extension BASE)."),
+    ("breakpoint", "supervisor", "The program has an EBREAK here."),
+    ("illegal instruction", "supervisor", "mhartid is for machine mode, and this is supervisor mode."),
+    ("illegal instruction", "supervisor", "cycle can only be read."),
+    ("illegal instruction", "supervisor", "Bit 0 of mcounteren does not let supervisor mode read cycle."),
+    ("illegal instruction", "supervisor", "The core has no CSR 0x5c0."),
+    ("illegal instruction", "supervisor", "It is for machine mode, and this is supervisor mode."),
+    ("illegal instruction", "supervisor", "Floating point is off, as mstatus.FS is 0."),
+    ("illegal instruction", "supervisor", "menvcfg or senvcfg does not let supervisor mode use it."),
+    ("illegal instruction", "supervisor", "There are only zeros here, which is no instruction."),
+    ("illegal instruction", "supervisor", "The core has no such instruction."),
+    ("supervisor software interrupt", "supervisor", "sip.SSIP is on."),
+    ("supervisor timer interrupt", "supervisor", "The time has got to 0, which is in stimecmp."),
+    ("supervisor external interrupt", "supervisor", "The PLIC has source 10, the UART, for this core to claim."),
+    ("ecall from user mode", "user", "The program asks the kernel for system call 93, as a7 says."),
+    ("load page fault", "user", "80000000 is mapped to 80000000, but it is not for user mode, as its U bit is off."),
+    ("illegal instruction", "user", "It is for the kernel, and this is user mode."),
+];
+
+#[test]
+fn explains_what_traps() {
+    let path = write_elf("traps.elf", &programs::TRAPS);
+    for config in [
+        Config::default(),
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            harts: 2,
+            ..Config::default()
+        },
+    ] {
+        let mut harness = window(App::new(
+            config.clone(),
+            Some(Source::Elf(path.clone())),
+            None,
+        ));
+        harness.run();
+        let run_to_trap = |harness: &mut Harness<'_, App>| {
+            harness.key_press(Key::T);
+            harness.step();
+            for _ in 0..200 {
+                if !harness.state().is_running() {
+                    break;
+                }
+                harness.step();
+            }
+            harness.run();
+            assert!(!harness.state().is_running(), "{config:?}");
+        };
+        let mut cycles = Vec::new();
+        for (i, (name, mode, why)) in REASONS.iter().enumerate() {
+            if name.contains("external") {
+                harness.state_mut().sim.as_mut().unwrap().send("x");
+            }
+            run_to_trap(&mut harness);
+            let now = sim(&harness);
+            let trap = now.traps(0).back().unwrap();
+            assert_eq!(trap.name(), *name, "{config:?}: {i}");
+            assert!(trap.why.contains(why), "{config:?}: {i}: {}", trap.why);
+            assert!(says(&harness, why), "{config:?}: {i}");
+            let cycle = now.cycles();
+            assert_eq!((now.traps(0).len(), trap.cycle), (i + 1, cycle));
+            assert!(says(&harness, &format!("in {mode} mode, in cycle {cycle}")));
+            // The handler finds what is shown.
+            let (epc, cause, value) = match trap.to {
+                3 => (MEPC, MCAUSE, MTVAL),
+                _ => (SEPC, SCAUSE, STVAL),
+            };
+            let registers = now.registers(0);
+            let given = [epc, cause, value].map(|csr| registers.csr(csr));
+            let bits = (trap.interrupt as u64) << 63 | trap.cause as u64;
+            assert_eq!(given, [trap.pc, bits, trap.value]);
+            assert_eq!(registers.privilege, trap.to);
+            assert!(says(&harness, &csr_name(cause as u32)));
+            cycles.push(cycle);
+        }
+        // There are no more.
+        harness.key_press(Key::T);
+        harness.run_steps(5);
+        assert!(harness.state().is_running());
+        assert!(says(&harness, "Running to the next trap"));
+        harness.key_press(Key::Space);
+        harness.run();
+
+        // An earlier one, and what is at its address.
+        let calls = |harness: &Harness<'_, App>| {
+            let heading = format!("in user mode, in cycle {}", cycles[cycles.len() - 3]);
+            says(harness, &heading)
+        };
+        assert!(!calls(&harness));
+        harness.get_by_label("Ecall from user mode").click();
+        harness.run();
+        assert!(calls(&harness));
+        harness.get_by_label("Misaligned load").scroll_to_me();
+        harness.run_steps(20);
+        harness.get_by_label("Misaligned load").click();
+        harness.run();
+        harness.get_by_label("Show in Memory").click();
+        harness.run();
+        assert!(says(&harness, "4 is at 80000004, in a page of 1 GiB"));
+
+        // Back over the last one, which is forgotten until it comes again.
+        harness.get_by_label("Traps").click();
+        let last = cycles.len() - 1;
+        // In one go, as there may be thousands of instructions since.
+        let now = harness.state_mut().sim.as_mut().unwrap();
+        let since = now.cycles() - cycles[last];
+        let way = now.go_back(Back::Cycles(since + 1)).unwrap();
+        assert_eq!(now.run(way, Duration::MAX), None);
+        harness.run();
+        assert_eq!(sim(&harness).traps(0).len(), last);
+        run_to_trap(&mut harness);
+        assert_eq!(sim(&harness).cycles(), cycles[last]);
+    }
+}
+
+#[test]
+fn runs_to_the_traps_that_were_chosen() {
+    let path = write_elf("kinds.elf", &programs::TRAPS);
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
+    harness.run();
+    harness.get_by_value("Any trap").click();
+    harness.run();
+    for kind in ["Page faults", "Interrupts", "Other exceptions"] {
+        harness.get_by_label(kind).click();
+        harness.run();
+    }
+    harness.get_by_value("2 kinds");
+    harness.key_press(Key::Escape);
+    harness.run();
+    for name in ["ecall from supervisor mode", "ecall from user mode"] {
+        if name.contains("user") {
+            harness.state_mut().sim.as_mut().unwrap().send("x");
+        }
+        harness.get_by_label("Run to trap").click();
+        harness.step();
+        for _ in 0..200 {
+            harness.step();
+        }
+        assert!(!harness.state().is_running());
+        assert_eq!(sim(&harness).traps(0).back().unwrap().name(), name);
+    }
+}
+
 /// To what a register that was clicked on points to, and to what that points to.
 #[test]
 fn follows_registers_and_pointers() {
@@ -1033,6 +1200,14 @@ fn linux_takes_commands() {
         wait(&mut harness, "gone2");
         harness.key_press(Key::Space);
         harness.run();
+        // The last command was one of the shell's own programs, so there were system calls.
+        let traps: Vec<_> = (0..harts)
+            .flat_map(|hart| self::sim(&harness).traps(hart))
+            .collect();
+        assert!(traps.iter().all(|trap| !trap.why.is_empty()));
+        let exits =
+            |why: &str| why == "The program asks the kernel for exit_group, system call 94.";
+        assert!(traps.iter().any(|trap| exits(&trap.why)));
         for hart in 0..harts {
             let (count, outdated) = follow_tlbs(self::sim(&harness), hart);
             println!("core {hart}: {outdated} of {count} in the TLBs are outdated");
@@ -1057,7 +1232,8 @@ fn linux_takes_commands() {
 /// VIEWER_ELF, VIEWER_STEPS, VIEWER_CYCLES and VIEWER_VIEW, which is what to click on, with
 /// commas between, and where to put them, VIEWER_OUT. VIEWER_AT is for the view of memory.
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
-/// VIEWER_SKIP and ran to VIEWER_TO. This needs a GPU or a software Vulkan.
+/// VIEWER_SKIP, took VIEWER_TRAPS traps, of the kind VIEWER_KIND if there is one, and ran to
+/// VIEWER_TO. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -1100,6 +1276,14 @@ fn pictures() {
             next.keep_earlier(Box::new(app.sim.take().unwrap()));
             sim = app.sim.insert(next);
         }
+        // As many traps on, of any kind or of the one of this number.
+        if let Ok(traps) = std::env::var("VIEWER_TRAPS") {
+            let kind = std::env::var("VIEWER_KIND").map(|n| Kind::ALL[n.parse::<usize>().unwrap()]);
+            let kinds = kind.map_or(Kinds::ANY, Kinds::only);
+            for _ in 0..traps.parse().unwrap() {
+                sim.run(Goal::Trap { hart, kinds }, Duration::from_secs(600));
+            }
+        }
         if let Ok(to) = std::env::var("VIEWER_TO") {
             let goal = Goal::Address {
                 hart,
@@ -1108,7 +1292,9 @@ fn pictures() {
             sim.run(goal, std::time::Duration::from_secs(600));
         }
         let goal = Goal::instructions(hart, steps.saturating_sub(1));
-        sim.run(goal, std::time::Duration::from_secs(600));
+        if steps > 0 {
+            sim.run(goal, std::time::Duration::from_secs(600));
+        }
         if let Ok(at) = std::env::var("VIEWER_AT") {
             app.memory.go_to_register(&at);
         }

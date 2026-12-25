@@ -15,8 +15,9 @@ use riscvalhalla::rtl::probe::{End, Probe, Stage};
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
-use crate::ram::Memory;
+use crate::ram::{Format, Memory};
 use crate::sim::{Back, Config, Ended, Goal, Sim};
+use crate::traps::Traps;
 use crate::words::{self, Status};
 
 /// How long to simulate before the window is drawn again.
@@ -63,6 +64,7 @@ pub struct App {
     view: View,
     selected: Selected,
     pub memory: Memory,
+    pub traps: Traps,
     input: String,
     /// The address or function to run to, as it was typed, and what is wrong with it.
     target: String,
@@ -138,6 +140,7 @@ impl App {
             view: View::Cycles,
             selected: [None; 2],
             memory: Memory::default(),
+            traps: Traps::default(),
             input: String::new(),
             target: String::new(),
             target_error: None,
@@ -266,6 +269,15 @@ impl App {
         }
     }
 
+    fn run_to_trap(&mut self) {
+        if self.traps.can_run() {
+            self.start(Goal::Trap {
+                hart: self.hart,
+                kinds: self.traps.kinds,
+            });
+        }
+    }
+
     /// Takes the simulator on to the target.
     fn skip_to_target(&mut self) {
         let Some(sim) = &mut self.sim else { return };
@@ -313,8 +325,12 @@ impl App {
             _ if goal.is_back() => sim.run(goal, FRAME_BACK),
             _ => sim.run(goal, FRAME),
         };
+        let has_trapped = matches!(goal, Goal::Trap { .. }) && sim.ended.is_none();
         if self.goal.is_some() {
             ui.ctx().request_repaint();
+        } else if has_trapped {
+            self.traps.show_last();
+            self.view = View::Traps;
         }
     }
 
@@ -338,6 +354,8 @@ impl App {
                     hart: self.hart,
                     count: self.count,
                 });
+            } else if pressed(Key::T) {
+                self.run_to_trap();
             }
         }
         if pressed(Key::R) {
@@ -452,6 +470,16 @@ impl App {
                 self.skip_from_start();
             }
 
+            ui.separator();
+            let can_run = can_go && !running && self.traps.can_run();
+            let hint = "At full speed, until this core has taken a trap, and says what caused it \
+                        (T)";
+            let run_to_trap = ui.add_enabled(can_run, Button::new("Run to trap"));
+            if run_to_trap.on_hover_text(hint).clicked() {
+                self.run_to_trap();
+            }
+            self.traps.choose(ui);
+
             if let Some(sim) = &self.sim
                 && sim.config.harts > 1
             {
@@ -518,6 +546,10 @@ impl App {
                 ui.separator();
                 let name = sim.program.symbols.at(addr).unwrap_or(format!("{addr:x}"));
                 ui.colored_label(palette.status(Status::Waits), format!("Running to {name}"));
+            }
+            if let Some(Goal::Trap { .. }) = self.goal {
+                ui.separator();
+                ui.colored_label(palette.status(Status::Waits), "Running to the next trap");
             }
             if self.goal.is_some_and(|goal| goal.is_back()) {
                 ui.separator();
@@ -761,7 +793,7 @@ fn stage_card(ui: &mut Ui, sim: &Sim, hart: usize, stage: Stage) {
     });
 }
 
-fn instruction(insn: u32, fetched: u32, pc: u64) -> String {
+pub(crate) fn instruction(insn: u32, fetched: u32, pc: u64) -> String {
     if fetched == 0 {
         "not fetched".into()
     } else {
@@ -1029,6 +1061,12 @@ impl eframe::App for App {
                         ui.weak("The core runs without its caches.");
                     }
                     View::Cycles => diagram(ui, sim, self.hart),
+                    View::Traps => {
+                        if let Some((addr, space)) = self.traps.show(ui, sim, self.hart) {
+                            (self.memory).go_in(&format!("{addr:x}"), space, Format::Doublewords);
+                            self.view = View::Memory;
+                        }
+                    }
                     View::Memory => self.memory.show(ui, sim, self.hart),
                     View::Data => memory::cache(ui, sim, self.hart, 1, &mut self.selected),
                     View::Instructions => memory::cache(ui, sim, self.hart, 0, &mut self.selected),
