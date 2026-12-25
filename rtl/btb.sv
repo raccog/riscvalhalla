@@ -51,7 +51,7 @@ module btb
   (* ram_style = "block" *)logic [$bits(entry_t)-1:0] entries[ENTRIES];
   (* ram_style = "block" *)logic [1:0] counts[2**COUNT_BITS];
   entry_t found, written;
-  logic   changed_q;
+  logic   removed_q;
 
   initial begin
     for (int i = 0; i < ENTRIES; i++) entries[i] = '0;
@@ -64,10 +64,11 @@ module btb
     return addr ^ {past, {COUNT_BITS - HISTORY{1'b0}}};
   endfunction
 
-  // Reading an entry that is being written gives the old one. That must not be used, or a
-  // prediction that fetch has just removed would be made again for ever. An old count does
-  // no harm.
-  assign hit    = found.valid && !changed_q && found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
+  // Reading an entry that is being written gives the old one. That must not be used if the
+  // entry is being removed, or a prediction that fetch has just removed would be made again
+  // for ever. Otherwise it does no harm, and in a short loop it is mostly the same as the
+  // new one. Nor does an old count.
+  assign hit    = found.valid && !removed_q && found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
   assign flow   = found.flow;
   assign offset = found.offset;
   assign target = {{25{found.target[38]}}, found.target, 1'b0};
@@ -84,7 +85,7 @@ module btb
   always_ff @(posedge clk) begin
     found     <= entries[lookup_next[3+:INDEX_BITS]];
     count     <= counts[count_at(lookup_next[3+:COUNT_BITS], history_next)];
-    changed_q <= write && write_addr[3+:INDEX_BITS] == lookup_next[3+:INDEX_BITS];
+    removed_q <= write && !write_valid && write_addr[3+:INDEX_BITS] == lookup_next[3+:INDEX_BITS];
     if (write) entries[write_addr[3+:INDEX_BITS]] <= written;
     if (count_write) counts[count_index] <= count_new;
   end
