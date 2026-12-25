@@ -1,10 +1,7 @@
 // The part of the boot ROM that boots from an SD card, through rtl/soc/spi.sv. The card
 // has a partition of type 0x7f with what tools/sdimage.py puts there: a sector that
 // says what to load where, and then the files, each from the start of a sector.
-//
-// This runs from a copy of the ROM in the DRAM, so its code must not depend on where it
-// is. It has constants and a stack but no other data. The whole ROM has 4 KiB.
-#include <stdint.h>
+#include "boot.h"
 
 #define SPI(offset) (*(volatile uint32_t *)(0x10050000UL + (offset)))
 #define SCKDIV SPI(0x00)
@@ -14,35 +11,17 @@
 #define CS_HOLD 2
 #define CS_OFF 3
 
-#define UART(index) (*(volatile uint8_t *)(0x10000000UL + (index)))
-#define MTIME (*(volatile uint64_t *)0x0200bff8UL)
-#define MS 12000  // of mtime
-
 #define SECTOR 512
 #define IN_FLIGHT 8  // what the FIFOs hold
 #define MAGIC 0x31544f4f42485652  // "RVHBOOT1"
 #define PARTITION_TYPE 0x7f
 
-struct image {
-  uint64_t magic, entry, a1, count;
-  struct {
-    uint64_t addr, bytes, sum;  // of its doublewords, with zeros up to a whole sector
-  } part[20];
-};
-
-struct start {
-  uint64_t entry, a1;  // in a0 and a1, as a call returns them
-};
-
-static void print(const char *s) {
+void print(const char *s) {
   for (; *s; s++) {
     while (!(UART(5) & 0x20)) {}
     UART(0) = *s;
   }
 }
-
-// The host has sent something, and wants the ROM.
-static int wanted(void) { return UART(5) & 1; }
 
 static inline __attribute__((always_inline)) uint8_t receive(void) {
   int32_t data;

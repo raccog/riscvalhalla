@@ -2,8 +2,9 @@
 # loads programs into RAM over the UART and runs them; tools/board.py is the other end.
 #
 # After a reset it first looks for an SD card with a boot image, which it loads and
-# starts instead: sdboot.c. A byte from the host stops that, and is then the first of a
-# command.
+# starts instead: sdboot.c. Without one it asks the network for something to start, for as
+# long as it takes: netboot.c. A byte from the host stops either, and is then the first of
+# a command.
 #
 # The line runs at 3 Mbaud, which is divisor 1 of a 48 MHz clock. Numbers are
 # little-endian. The host sends commands:
@@ -16,7 +17,7 @@
 # returning, or by jumping to 0x1008 in M mode, with a status in a0. Then the ROM
 # sends 0x04 and a0:8. A trap that nothing else handles sends 0x15, mcause:8,
 # mepc:8 and mtval:8. After either, the ROM takes commands again. It uses no RAM,
-# but for sdboot.c, which has its code and stack at the end.
+# but for the parts in C, which have their code and stack at the end, up to 16 KiB.
 #
 # Hart 0 does all that. Any others wait here for a program, and again once it returns
 # on them. They get its address and a1 through their mtimecmp registers.
@@ -64,8 +65,7 @@ reset:
     addi  s1, s1, 1
     j     1b
 
-    # The ROM is not cached, so loading from the card would take more than twice as long from
-    # here. The code can run anywhere, and so a copy of it does, at the end of the DRAM.
+    # The ROM is not cached, so loading would take more than twice as long from here. The code can run anywhere, and so a copy of it does, at the end of the DRAM.
 2:  li    t0, ROM
     li    t1, ROM_COPY
     li    t2, ROM_COPY + ROM_SIZE
@@ -76,12 +76,16 @@ reset:
     bne   t1, t2, 3b
     fence.i
     li    sp, ROM_COPY
+    li    s1, ROM_COPY - ROM
     la    t0, sd_boot
-    li    t1, ROM_COPY - ROM
-    add   t0, t0, t1
+    add   t0, t0, s1
     jalr  t0                    # a0 = what to start, or 0, and a1 for it
+    bnez  a0, 4f
+    la    t0, net_boot
+    add   t0, t0, s1
+    jalr  t0
     beqz  a0, command
-    mv    s1, a0
+4:  mv    s1, a0
     j     start
 
     .balign 4
