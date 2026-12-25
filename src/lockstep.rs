@@ -22,6 +22,7 @@ use crate::commit::{
 use crate::csr::*;
 use crate::hart::Pinned;
 use crate::regs::NUM_REGS;
+use crate::tlb::LEAF_IO;
 use crate::trap::{Exception, Trap};
 use crate::{Access, Hart};
 
@@ -88,6 +89,8 @@ pub enum Outcome {
     PageFault,
     /// From reading a PTE or from the access itself.
     AccessFault,
+    /// The same, or that tags may not be in this page: it is mapped as I/O, or not RAM.
+    NoTags,
 }
 
 #[derive(Debug)]
@@ -715,7 +718,7 @@ impl HartReference {
 
 impl HartReference {
     /// The page or fault that the page tables give, if that is what the hart got.
-    fn gives(&mut self, made: &Translation) -> Option<Result<u64, Trap>> {
+    fn gives(&mut self, made: &Translation) -> Option<Result<(u64, u16), Trap>> {
         const ACCESS_FAULTS: [Exception; 3] = [
             Exception::InstrAccess,
             Exception::LoadAccess,
@@ -728,14 +731,17 @@ impl HartReference {
         ];
         let one_of =
             |trap: &Trap, faults: [Exception; 3]| faults.iter().any(|&f| trap.code == f as u64);
-        let result = self.hart.translate(made.vaddr, made.access);
-        let exists = result.is_ok_and(|paddr| self.hart.bus.contains(paddr, 1));
-        let result = result.map(|paddr| paddr & !(PAGE_SIZE - 1));
+        let result = self.hart.translate_flags(made.vaddr, made.access);
+        let exists = result.is_ok_and(|(paddr, _)| self.hart.bus.contains(paddr, 1));
+        let result = result.map(|(paddr, flags)| (paddr & !(PAGE_SIZE - 1), flags));
         let agrees = match (&made.outcome, &result) {
-            (Outcome::Page(pages), Ok(page)) => pages.contains(page),
+            (Outcome::Page(pages), Ok((page, _))) => pages.contains(page),
             (Outcome::Mapped, Ok(_)) => true,
             (Outcome::AccessFault, Ok(_)) => !exists,
-            (Outcome::AccessFault, Err(trap)) => one_of(trap, ACCESS_FAULTS),
+            (Outcome::NoTags, Ok((page, flags))) => {
+                flags & LEAF_IO != 0 || !self.hart.bus.is_ram_range(*page, 1)
+            }
+            (Outcome::AccessFault | Outcome::NoTags, Err(trap)) => one_of(trap, ACCESS_FAULTS),
             (Outcome::PageFault, Err(trap)) => one_of(trap, PAGE_FAULTS),
             _ => false,
         };

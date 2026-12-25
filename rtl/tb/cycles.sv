@@ -145,6 +145,7 @@ module cycles
 
   always_comb begin
     if (!core.m_valid_q) memory = m_why_q;
+    else if (core.m_tag_busy && !core.m_translates) memory = DCACHE_BUSY;  // reading tags
     else if (core.m_access && !core.dtlb_hit) memory = DTLB;
     else if (core.m_crosses) memory = MISALIGNED;
     else if (core.ptw_request || (core.dmem_busy_q && core.dmem_for_ptw_q)) memory = ITLB;

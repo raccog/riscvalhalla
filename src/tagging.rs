@@ -13,8 +13,11 @@
 //!   gets the page fault that Svukte would give.
 //! - Without paging, the table that U-mode may not touch is the one for the 2 GiB from
 //!   `DRAM_BASE`.
-//! - An access is checked against the table first, then translated, then its tags are
-//!   looked at, and only then whether anything is at its physical address.
+//! - Each page of an access is checked against the table and then translated. After that
+//!   its tags are looked at, and only then whether anything is at its physical address.
+//! - The table has to be in main memory that is not mapped as I/O. Looking for a tag
+//!   elsewhere is an access fault, as hardware reads more than the one tag.
+//! - GENTAG takes its tags from a shift register that starts the same after every reset.
 //! - `mstatus.MXR` turns pointer masking off, and so the checks on loads and stores too.
 //! - CBO.ZERO is a store. The other CBOs change no data, and their tags are not checked.
 
@@ -57,27 +60,38 @@ impl Hart {
         self.csrs.privilege == Privilege::User && self.csrs.user_tags()
     }
 
-    /// The byte that has the tag of `vaddr`, or `None` in the half without any.
-    fn tag_address(&self, vaddr: u64) -> Option<u64> {
-        (self.is_bare() || vaddr < USER_SPACE)
-            .then(|| self.csrs.regs[SVITTU as usize].wrapping_add(vaddr >> TABLE_SHIFT))
+    /// The byte that has the tag of `vaddr`.
+    fn tag_address(&self, vaddr: u64) -> u64 {
+        self.csrs.regs[SVITTU as usize].wrapping_add(vaddr >> TABLE_SHIFT)
+    }
+
+    fn has_no_tag(&self, vaddr: u64) -> bool {
+        !self.is_bare() && vaddr >= USER_SPACE
     }
 
     /// Only SETTAG may write to the table, and only through another mapping can it be read.
-    fn check_outside_table(&self, vaddr: u64, len: u64, access: Access) -> Result<(), Trap> {
+    /// The table is whole pages, so this is about the whole page of `vaddr`.
+    fn check_outside_table(&self, vaddr: u64, access: Access) -> Result<(), Trap> {
         let (lowest, space) = if self.is_bare() {
             (DRAM_BASE, 1 << 31)
         } else {
             (0, USER_SPACE)
         };
-        let table = self.csrs.regs[SVITTU as usize].wrapping_add(lowest >> TABLE_SHIFT);
-        if vaddr.wrapping_sub(table) < space >> TABLE_SHIFT {
-            Err(Self::access_fault(access, vaddr))
-        } else if table.wrapping_sub(vaddr) < len {
-            Err(Self::access_fault(access, table))
-        } else {
-            Ok(())
+        if vaddr.wrapping_sub(self.tag_address(lowest)) < space >> TABLE_SHIFT {
+            return Err(Self::access_fault(access, vaddr));
         }
+        Ok(())
+    }
+
+    /// Where the tag at `vaddr` is, for a U-mode access that MXR does not help.
+    fn find_tag(&mut self, vaddr: u64, access: Access) -> Result<u64, Trap> {
+        let mstatus = self.csrs.regs[MSTATUS as usize] & !MSTATUS_MXR;
+        let (paddr, flags) = self.translate_as(vaddr, access, Privilege::User, mstatus)?;
+        let is_main_memory = paddr >> 31 == DRAM_BASE >> 31 && self.bus.is_ram_range(paddr, 1);
+        if !is_main_memory || flags & LEAF_IO != 0 {
+            return Err(Self::access_fault(access, vaddr));
+        }
+        Ok(paddr)
     }
 
     /// Whether an explicit access is made as U-mode, with its pointer masked.
@@ -92,40 +106,42 @@ impl Hart {
             return Ok(());
         }
         let (vaddr, _) = self.data_address(addr);
-        let block = vaddr & !(CACHE_BLOCK_SIZE - 1);
-        self.check_outside_table(block, CACHE_BLOCK_SIZE, Access::Store)
-            .map_err(|trap| Trap { val: vaddr, ..trap })
+        self.check_outside_table(vaddr, Access::Store)
     }
 
     /// Raises what the tags have against an access that the present instruction is about
-    /// to make, or a fault that translating it gives.
+    /// to make, or a fault that translating it gives. The access may be of a whole cache
+    /// block, with `addr` anywhere in it.
     #[cold]
     pub(crate) fn check_tags(&mut self, addr: u64, len: u64, access: Access) -> Result<(), Trap> {
         if !self.is_user_access() {
             return Ok(());
         }
         let (vaddr, _) = self.data_address(addr);
-        self.check_outside_table(vaddr, len, access)?;
+        let first = if len == CACHE_BLOCK_SIZE {
+            vaddr & !(CACHE_BLOCK_SIZE - 1)
+        } else {
+            vaddr
+        };
 
         // An access with one page that is tagged is checked on both.
         let mut tagged = self.is_bare();
-        let first_len = PAGE_SIZE - vaddr % PAGE_SIZE;
-        let second = (len > first_len).then(|| self.data_address(addr.wrapping_add(first_len)).0);
         let mstatus = self.csrs.regs[MSTATUS as usize];
-        for page in [Some(vaddr), second].into_iter().flatten() {
+        for page in pages(vaddr, first, len) {
+            self.check_outside_table(page, access)?;
             let (_, flags) = self.translate_as(page, access, Privilege::User, mstatus)?;
             tagged |= flags & LEAF_MTAG != 0 && flags as u64 & PTE_X == 0;
         }
         if !tagged || self.base_is_sp() || self.is_exempt()? {
             return Ok(());
         }
-
-        let last = (vaddr % CHUNK + len - 1) / CHUNK;
-        for i in 0..=last {
-            let (chunk, _) = self.data_address((addr & !(CHUNK - 1)).wrapping_add(i * CHUNK));
-            self.compare_tag(addr, chunk, access)?;
+        // Of two pages both are in the same half, or translating them has failed.
+        if self.has_no_tag(vaddr) {
+            return Err(self.page_fault(vaddr, access));
         }
-        Ok(())
+
+        let chunks = (first % CHUNK + len).div_ceil(CHUNK);
+        self.compare_tags(addr, first & !(CHUNK - 1), chunks)
     }
 
     /// Accesses relative to sp are taken to be to the frame of the function that makes them,
@@ -161,22 +177,15 @@ impl Hart {
         Ok(true)
     }
 
-    fn compare_tag(&mut self, pointer: u64, chunk: u64, access: Access) -> Result<(), Trap> {
-        let Some(vaddr) = self.tag_address(chunk) else {
-            return Err(self.page_fault(chunk, access));
-        };
-        // MXR does not make the table readable.
-        let mstatus = self.csrs.regs[MSTATUS as usize] & !MSTATUS_MXR;
-        let (paddr, _) = self.translate_as(vaddr, Access::Load, Privilege::User, mstatus)?;
-        let tags = self
-            .bus
-            .read(paddr, 1, Access::Load)
-            .map_err(|trap| Trap { val: vaddr, ..trap })?;
-        if self.bus.is_mmio(paddr) {
-            self.sync_bus_state();
-        }
-        if tags >> tag_shift(chunk) & 0xf != pointer >> POINTER_TAG_SHIFT {
-            return Err(Trap::exception(Exception::SoftwareCheck, TAG_MISMATCH));
+    fn compare_tags(&mut self, pointer: u64, first: u64, chunks: u64) -> Result<(), Trap> {
+        for i in 0..chunks {
+            let chunk = first.wrapping_add(i * CHUNK);
+            let vaddr = self.tag_address(chunk);
+            let paddr = self.find_tag(vaddr, Access::Load)?;
+            let tags = self.bus.read(paddr, 1, Access::Load)?;
+            if tags >> tag_shift(chunk) & 0xf != pointer >> POINTER_TAG_SHIFT {
+                return Err(Trap::exception(Exception::SoftwareCheck, TAG_MISMATCH));
+            }
         }
         Ok(())
     }
@@ -204,39 +213,38 @@ impl Hart {
 
     /// CHECKTAG, whatever the pages of the code and data say.
     fn check_tag_range(&mut self, pointer: u64, chunks: u64) -> Result<u64, Trap> {
-        let first = self.mask_user_address(pointer) & !(CHUNK - 1);
-        for i in 0..chunks {
-            self.compare_tag(pointer, first.wrapping_add(i * CHUNK), Access::Load)?;
+        let vaddr = self.mask_user_address(pointer);
+        let first = vaddr & !(CHUNK - 1);
+        for page in pages(vaddr, first, chunks * CHUNK) {
+            if self.has_no_tag(page) {
+                return Err(self.page_fault(page, Access::Load));
+            }
         }
-        Ok(0)
+        self.compare_tags(pointer, first, chunks).map(|()| 0)
     }
 
     /// SETTAG. Writes nothing if any of it faults.
     fn set_tags(&mut self, pointer: u64, chunks: u64) -> Result<(), Trap> {
-        let first = self.mask_user_address(pointer) & !(CHUNK - 1);
+        let vaddr = self.mask_user_address(pointer);
+        let first = vaddr & !(CHUNK - 1);
+        for page in pages(vaddr, first, chunks * CHUNK) {
+            self.check_outside_table(page, Access::Store)?;
+            if self.has_no_tag(page) {
+                return Err(self.page_fault(page, Access::Store));
+            }
+        }
+
         let tag = (pointer >> POINTER_TAG_SHIFT) as u8;
-        let mstatus = self.csrs.regs[MSTATUS as usize];
         // Sixteen chunks can start in the middle of a byte.
         let mut bytes = [TagByte::default(); 9];
         let mut count = 0;
         for i in 0..chunks {
             let chunk = first.wrapping_add(i * CHUNK);
-            let Some(vaddr) = self.tag_address(chunk) else {
-                return Err(self.page_fault(chunk, Access::Store));
-            };
-            self.check_outside_table(chunk, CHUNK, Access::Store)?;
+            let vaddr = self.tag_address(chunk);
             if count == 0 || bytes[count - 1].vaddr != vaddr {
-                let (paddr, flags) =
-                    self.translate_as(vaddr, Access::Store, Privilege::User, mstatus)?;
-                // Half of a byte is written by reading the other half first, which only
-                // idempotent memory allows.
-                let idempotent = self.bus.contains(paddr, 1) && !self.bus.is_mmio(paddr);
-                if !idempotent || flags & LEAF_IO != 0 {
-                    return Err(Self::access_fault(Access::Store, vaddr));
-                }
                 bytes[count] = TagByte {
                     vaddr,
-                    paddr,
+                    paddr: self.find_tag(vaddr, Access::Store)?,
                     ..TagByte::default()
                 };
                 count += 1;
@@ -247,38 +255,36 @@ impl Hart {
         }
 
         for byte in &bytes[..count] {
-            let at_vaddr = |trap| Trap {
-                val: byte.vaddr,
-                ..trap
-            };
-            let old = self
-                .bus
-                .read(byte.paddr, 1, Access::Store)
-                .map_err(at_vaddr)?;
+            let old = self.bus.read(byte.paddr, 1, Access::Store)?;
             let new = old & !byte.mask as u64 | byte.tags as u64;
-            self.bus
-                .write(byte.paddr, 1, new, Access::Store)
-                .map_err(at_vaddr)?;
+            self.bus.write(byte.paddr, 1, new, Access::Store)?;
             self.log_store(byte.vaddr, 1, new);
         }
         Ok(())
     }
 
-    /// GENTAG: any of the tags that are not excluded, each as likely as the others.
+    /// GENTAG: any of the tags that are not excluded, each as likely as the others. Each
+    /// try takes the next four bits of a shift register, x^64 + x^63 + x^61 + x^60 + 1,
+    /// which the RTL core has too.
     fn generate_tag(&mut self) -> u64 {
-        let mut x = self.tag_random;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.tag_random = x;
-
-        let mut permitted = !self.csrs.regs[SENVMTAGEXCLUDE0 as usize] & TAG_EXCLUSION_MASK;
-        let nth = ((x & 0xffff) * permitted.count_ones() as u64) >> 16;
-        for _ in 0..nth {
-            permitted &= permitted - 1;
+        let excluded = self.csrs.regs[SENVMTAGEXCLUDE0 as usize];
+        loop {
+            let x = self.tag_random;
+            self.tag_random = x << 4 | (x >> 60 ^ x >> 59 ^ x >> 57 ^ x >> 56) & 0xf;
+            let tag = self.tag_random & 0xf;
+            if excluded >> tag & 1 == 0 {
+                return tag << POINTER_TAG_SHIFT;
+            }
         }
-        (permitted.trailing_zeros() as u64) << POINTER_TAG_SHIFT
     }
+}
+
+/// Where an access of `len` bytes from `first` starts on each page, but on its first page
+/// `named`, which is what faults there report. No access is longer than a page.
+fn pages(named: u64, first: u64, len: u64) -> impl Iterator<Item = u64> {
+    let last = first.wrapping_add(len - 1) & !(PAGE_SIZE - 1);
+    let second = (last != first & !(PAGE_SIZE - 1)).then_some(last);
+    [Some(named), second].into_iter().flatten()
 }
 
 /// Which half of its byte has the tag of a chunk.

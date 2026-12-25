@@ -40,7 +40,8 @@ pub const CACHE_BLOCK_SIZE: u64 = 64;
 pub struct Pinned {
     pub vaddr: u64,
     pub access: Access,
-    pub result: Result<u64, Trap>,
+    /// The page and its flags, as `translate_as` returns them.
+    pub result: Result<(u64, u16), Trap>,
 }
 
 impl Pinned {
@@ -234,6 +235,22 @@ impl Hart {
             .map(|(_, paddr)| paddr)
     }
 
+    /// The physical address of `vaddr`, which no pointer masking is applied to, with the
+    /// flags of its page.
+    pub(crate) fn translate_flags(
+        &mut self,
+        vaddr: u64,
+        access: Access,
+    ) -> Result<(u64, u16), Trap> {
+        let privilege = if access == Access::Fetch {
+            self.csrs.privilege
+        } else {
+            self.data_address(vaddr).1
+        };
+        let mstatus = self.csrs.regs[MSTATUS as usize];
+        self.translate_as(vaddr, access, privilege, mstatus)
+    }
+
     /// Return the address reported in `mtval`/`stval` on a fault, and the physical
     /// address. Instruction fetches bypass MPRV and pointer masking.
     fn translate_access(&mut self, addr: u64, access: Access) -> Result<(u64, u64), Trap> {
@@ -276,10 +293,9 @@ impl Hart {
             return Ok(hit);
         }
         if let Some(pinned) = self.pinned.iter().find(|p| p.is_for(vaddr, access)) {
-            // Only for the RTL core, which has no Zimt, so the flags do not matter.
             return pinned
                 .result
-                .map(|page| (page | vaddr & (PAGE_SIZE - 1), 0))
+                .map(|(page, flags)| (page | vaddr & (PAGE_SIZE - 1), flags))
                 .map_err(|trap| Trap { val: vaddr, ..trap });
         }
 
@@ -594,8 +610,7 @@ impl Hart {
         self.check_block_is_no_tag(addr)?;
         let (vaddr, paddr) = self.translate_access(addr, Access::Store)?;
         if self.csrs.user_tags() {
-            let block = addr & !(CACHE_BLOCK_SIZE - 1);
-            self.check_tags(block, CACHE_BLOCK_SIZE, Access::Store)?;
+            self.check_tags(addr, CACHE_BLOCK_SIZE, Access::Store)?;
         }
         let block_paddr = paddr & !(CACHE_BLOCK_SIZE - 1);
         self.bus

@@ -14,7 +14,9 @@ mod random_program;
 use elf_discovery::{ARCH_RTL_TESTS_DIR, RISCV_TESTS_DIR};
 use random_program::{
     CLINT_BASE, CODE, HANDLER, PLIC_BASE, Rng, UART_BASE, UART_IRQ, random_program,
+    random_tagging_program, settag_before_page, straddling_load, tag_race,
 };
+use riscvalhalla::commit::Commit;
 use riscvalhalla::platform::{self, CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
 use riscvalhalla::rtl::{RtlCore, RtlOptions, add_boot_rom, run_elf};
 use riscvalhalla::{Access, Clint, Elf, Hart, Plic, Uart16550};
@@ -350,7 +352,32 @@ fn store_that_faults_on_its_second_page_writes_nothing() {
 }
 
 /// Runs one random program and returns how often it trapped, by cause.
-fn run_random(seed: u64, no_caches: bool, harts: usize, steps: u64) -> BTreeMap<(bool, u64), u64> {
+fn run_random(seed: u64, no_caches: bool, harts: usize, steps: u64) -> Traps {
+    // A store that faults on its second page has already written the first in
+    // Spike, and changes nothing here. The ISA allows either.
+    let program = random_program(&mut Rng::new(seed), !with_spike(), harts as u64);
+    let mut traps = BTreeMap::new();
+    let options = RtlOptions {
+        harts,
+        ..options(no_caches, (seed % 2 == 1).then_some(seed))
+    };
+    run_pieces(&program, &options, seed, steps, |_, commit| {
+        if let Some(trap) = commit.trap {
+            *traps.entry((trap.interrupt, trap.cause)).or_default() += 1;
+        }
+    });
+    traps
+}
+
+/// Runs a random program until it has destroyed its handler, or for `steps`.
+fn run_pieces(
+    program: &[(u64, Vec<u8>)],
+    options: &RtlOptions,
+    seed: u64,
+    steps: u64,
+    mut watch: impl FnMut(&RtlCore, &Commit),
+) {
+    let harts = options.harts;
     let mut system = Hart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system
@@ -362,38 +389,109 @@ fn run_random(seed: u64, no_caches: bool, harts: usize, steps: u64) -> BTreeMap<
     system
         .bus
         .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
-    // A store that faults on its second page has already written the first in
-    // Spike, and changes nothing here. The ISA allows either.
-    for (addr, bytes) in random_program(&mut Rng::new(seed), !with_spike(), harts as u64) {
-        system.bus.load_bytes_into_dram(addr, &bytes).unwrap();
+    for (addr, bytes) in program {
+        system.bus.load_bytes_into_dram(*addr, bytes).unwrap();
     }
     system.pc = DRAM_BASE;
-    let options = RtlOptions {
-        harts,
-        ..options(no_caches, (seed % 2 == 1).then_some(seed))
-    };
-    let mut core = RtlCore::new(system, &options).unwrap_or_else(|message| panic!("{message}"));
-    let mut traps = BTreeMap::new();
+    let mut core = RtlCore::new(system, options).unwrap_or_else(|message| panic!("{message}"));
     while core.retired < steps {
         match core.step() {
             // Interrupts may all be disabled; then the program is over.
             Ok(None) => break,
             Ok(Some(commit)) => {
-                if let Some(trap) = commit.trap {
-                    *traps.entry((trap.interrupt, trap.cause)).or_default() += 1;
-                    if (HANDLER..CODE).contains(&commit.pc) {
-                        break;
-                    }
+                watch(&core, &commit);
+                if commit.trap.is_some() && (HANDLER..CODE).contains(&commit.pc) {
+                    break;
                 }
             }
             Err(message) => {
                 panic!(
-                    "FAIL random program {seed} (no caches: {no_caches}, harts: {harts})\n{message}"
+                    "FAIL random program {seed} (no caches: {}, zimt: {}, harts: {harts})\n{message}",
+                    options.no_caches, options.zimt
                 )
             }
         }
     }
-    traps
+}
+
+/// What a program with memory tagging did, by name.
+type Events = BTreeMap<&'static str, u64>;
+
+/// The kinds of thing that programs with memory tagging are for. Each has to come up.
+fn tagging_events(core: &RtlCore, commit: &Commit) -> Vec<&'static str> {
+    const TABLES: std::ops::Range<u64> = 0x10_0000_0000..0x12_0000_0000;
+    let made = core.machine.made(commit.hart);
+    let tags = made.iter().filter(|m| m.response.tag).count();
+    let is_mop = |funct7: u32| commit.insn & 0xff00_707f == funct7 << 25 | 0x4073;
+    let (settag, other) = (is_mop(0x41), is_mop(0x43));
+    let checktag = other && commit.insn >> 7 & 31 == 0;
+    let gentag = other && commit.insn >> 15 & 0x3ff == 0 && commit.insn >> 7 & 31 != 0;
+    if let Some(trap) = commit.trap {
+        let of_table = TABLES.contains(&trap.tval);
+        return match trap.cause {
+            _ if trap.interrupt => vec![],
+            18 if checktag => vec!["checktag mismatch"],
+            18 if tags == 2 => vec!["mismatch in the second doubleword"],
+            18 => vec!["mismatch"],
+            13 if checktag => vec!["checktag page fault"],
+            13 if of_table => vec!["page fault at a tag"],
+            5 if of_table => vec!["access fault at a tag"],
+            15 if settag && of_table => vec!["settag page fault"],
+            7 if settag => vec!["settag access fault"],
+            _ => vec![],
+        };
+    }
+    let mut events = Vec::new();
+    let mut add = |name, happened| {
+        if happened {
+            events.push(name);
+        }
+    };
+    let data = made.iter().filter(|m| !m.response.tag);
+    let (data, writes) = (data.clone().count(), data.filter(|m| m.is_store()).count());
+    add("checked load", tags > 0 && data > 0 && writes == 0);
+    add("checked store", tags > 0 && writes > 0);
+    add("checked cbo.zero", tags > 0 && writes == 8);
+    add("checktag", checktag && tags > 0);
+    add("long checktag", checktag && tags == 2);
+    add("settag", settag && writes == 1);
+    add("long settag", settag && writes == 2);
+    add("settag on two pages", settag && data > 2 * writes);
+    add("gentag", gentag && commit.x_writes.iter().any(|w| w.1 != 0));
+    events
+}
+
+/// Programs that use memory tagging, on one core and on two. RTL_SEEDS is as above, and RTL_HARTS=2
+/// leaves out the runs on one.
+#[test]
+fn random_tagging_programs() {
+    if with_spike() {
+        return;
+    }
+    let only_harts: Option<usize> = std::env::var("RTL_HARTS")
+        .ok()
+        .map(|n| n.parse().expect("RTL_HARTS"));
+    let events = for_random_programs(|seed, events: &mut Events| {
+        for (harts, no_caches) in [(1, false), (1, true), (2, false)] {
+            if only_harts.is_some_and(|only| only != harts) {
+                continue;
+            }
+            let program = random_tagging_program(&mut Rng::new(seed), harts as u64);
+            let options = RtlOptions {
+                harts,
+                zimt: true,
+                ..options(no_caches, (seed % 2 == 1).then_some(seed))
+            };
+            run_pieces(&program, &options, seed, 100_000, |core, commit| {
+                for event in tagging_events(core, commit) {
+                    *events.entry(event).or_default() += 1;
+                }
+            });
+        }
+    });
+    if std::env::var("RTL_SEEDS").is_err() {
+        assert_eq!(events.len(), 17, "some of what should happen did not");
+    }
 }
 
 /// RTL_SEEDS=first..last runs other programs than the usual ones.
@@ -406,6 +504,93 @@ fn random_programs() {
             }
         }
     });
+}
+
+/// An instruction is exempt only if all of it is from pages with MTAG, and MXR does not help
+/// to read tags. Random programs come to this too seldom.
+#[test]
+fn tagging_and_instructions_on_two_pages() {
+    if with_spike() {
+        return;
+    }
+    for (seed, exempt) in [[true, true], [true, false], [false, true], [false, false]]
+        .into_iter()
+        .cycle()
+        .take(16)
+        .enumerate()
+    {
+        let seed = seed as u64 / 4;
+        let options = RtlOptions {
+            harts: 2,
+            zimt: true,
+            ..options(false, (seed != 0).then_some(seed))
+        };
+        let mut causes = [Vec::new(), Vec::new()];
+        run_pieces(
+            &straddling_load(exempt),
+            &options,
+            seed,
+            400,
+            |_, commit| {
+                causes[commit.hart].extend(commit.trap.map(|trap| trap.cause));
+            },
+        );
+        let expected = if exempt == [true, true] { 8 } else { 18 };
+        // The harts change one PTE, so the second may find the tag there at once.
+        for causes in causes {
+            assert_eq!(causes.last(), Some(&expected), "{exempt:?}: {causes:?}");
+        }
+    }
+}
+
+/// The cache keeps the line that SETTAG reads until it writes there, so no walk may come
+/// between, which `Machine` checks.
+#[test]
+fn walks_wait_for_settag() {
+    if with_spike() {
+        return;
+    }
+    for after in 0..32 {
+        let options = RtlOptions {
+            harts: 2,
+            zimt: true,
+            latency: after % 3 * 8,
+            ..options(false, None)
+        };
+        run_pieces(
+            &settag_before_page(after),
+            &options,
+            after,
+            1_500,
+            |_, commit| {
+                // Only the ECALL.
+                assert!(
+                    commit.trap.is_none_or(|trap| trap.cause == 8),
+                    "{after}: {commit}"
+                );
+            },
+        );
+    }
+}
+
+/// Half a byte is written by reading the other half, which must not lose what another hart
+/// writes there.
+#[test]
+fn harts_set_tags_in_one_byte() {
+    if with_spike() {
+        return;
+    }
+    for seed in 0..4 {
+        let options = RtlOptions {
+            harts: 2,
+            zimt: true,
+            latency: 5 * seed,
+            ..options(false, (seed % 2 == 1).then_some(seed))
+        };
+        run_pieces(&tag_race(), &options, seed, 20_000, |_, commit| {
+            assert!(commit.trap.is_none(), "{seed}: {commit}");
+        });
+    }
 }
 
 /// The harts overwrite each other's code, data and page tables.
@@ -424,7 +609,10 @@ fn random_programs_on_several_harts() {
 
 type Traps = BTreeMap<(bool, u64), u64>;
 
-fn for_random_programs(run: impl Fn(u64, &mut Traps) + Sync) {
+/// Returns what `run` counted.
+fn for_random_programs<K: Ord + Send + std::fmt::Debug>(
+    run: impl Fn(u64, &mut BTreeMap<K, u64>) + Sync,
+) -> BTreeMap<K, u64> {
     let seeds = std::env::var("RTL_SEEDS").unwrap_or("0..40".to_string());
     let (first, last) = seeds.split_once("..").expect("RTL_SEEDS=first..last");
     let last: u64 = last.parse().unwrap();
@@ -450,7 +638,8 @@ fn for_random_programs(run: impl Fn(u64, &mut Traps) + Sync) {
             }
         }
     });
-    println!("traps taken (interrupt, cause): {traps:?}");
+    println!("this happened (traps by whether they are interrupts, and cause): {traps:?}");
+    traps
 }
 
 /// `tests/soc/smp.c` on two harts, with memory of different speeds.

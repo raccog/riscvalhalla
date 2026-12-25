@@ -476,17 +476,23 @@ fn the_table_is_out_of_reach() {
     for vaddr in [TAGS, TAGS + 0x1008, end - 8] {
         assert_eq!(m.run(ld(A1, A0), vaddr), load(vaddr));
         assert_eq!(m.run(sd(A1, A0), vaddr), store(vaddr));
-        assert_eq!(m.run(settag(A0, 1), vaddr), store(vaddr & !15));
+        assert_eq!(m.run(settag(A0, 1), vaddr), store(vaddr));
         for operation in [ZERO, CLEAN] {
             assert_eq!(m.run(cbo(operation, A0), vaddr), store(vaddr));
         }
     }
-    // An access that only ends there names the first byte that is in it.
-    assert_eq!(m.run(ld(A1, A0), TAGS - 4), load(TAGS));
     assert_eq!(m.run(ld(A1, A0), end), Some((Exception::LoadPage, end)));
-    // Nothing is written if a later chunk is in it.
     m.csr(SVITTU, PLAIN_2);
     m.map(PLAIN_2, TAG_PAGES, RW);
+    // An access that only ends there names the first byte that is in it, if the page before
+    // is there.
+    let before = PLAIN_2 - 0x1000;
+    m.map(before, 0, 0);
+    let fault = Some((Exception::LoadPage, PLAIN_2 - 4));
+    assert_eq!(m.run(ld(A1, A0), PLAIN_2 - 4), fault);
+    m.map(before, PAGES + PLAIN, RW);
+    assert_eq!(m.run(ld(A1, A0), PLAIN_2 - 4), load(PLAIN_2));
+    // Nothing is written if a later chunk is in it.
     assert_eq!(
         m.run(settag(A0, 2), tagged(PLAIN_2 - 16, 5)),
         store(PLAIN_2)
@@ -535,14 +541,15 @@ fn faults_of_the_table_name_the_tag() {
     assert_eq!(m.run(sd(A1, A0), far), fault);
     let fault = Some((Exception::StoreAccess, tag));
     assert_eq!(m.run(settag(A0, 1), far), fault);
-    // SETTAG reads before it writes, which I/O does not allow.
+    // More is read than the one tag, which I/O does not allow.
     m.hart
         .bus
         .attach(0x1000_0000, 0x1000, Box::new(Uart16550::new()));
     assert_eq!(m.run(settag(A0, 1), far), fault);
     m.map(tag, TAG_PAGES + 0x1000, RW | PTE_PBMT_IO << PTE_PBMT_SHIFT);
     assert_eq!(m.run(settag(A0, 1), far), fault);
-    assert_eq!(m.run(sd(A1, A0), far), None);
+    let load_fault = Some((Exception::LoadAccess, tag));
+    assert_eq!(m.run(sd(A1, A0), far), load_fault);
     m.map(tag, TAG_PAGES + 0x1000, RW | PTE_PBMT_NC << PTE_PBMT_SHIFT);
     assert_eq!(m.run(settag(A0, 1), far), None);
 
@@ -718,5 +725,36 @@ fn a_reference_follows() {
             ![1, 4, 5].contains(&i),
             "{commit}"
         );
+    }
+}
+
+#[test]
+fn faults_name_the_pointer_or_the_second_page() {
+    let mut m = Machine::new();
+    // Not the chunk, nor for CBO.ZERO the block.
+    let high = 0xffff_ffff_8000_0000;
+    let pte = RAM >> 2 | RW | PTE_MTAG | PTE_V | PTE_U | PTE_A | PTE_D;
+    m.poke(TABLES + (high >> 30 & 0x1ff) * 8, pte);
+    m.hart.tlb.flush_all();
+    let fault = |cause| Some((cause, high + 9));
+    assert_eq!(m.run(settag(A0, 2), high + 9), fault(Exception::StorePage));
+    assert_eq!(m.run(checktag(A0, 2), high + 9), fault(Exception::LoadPage));
+    assert_eq!(m.run(cbo(ZERO, A0), high + 9), fault(Exception::StorePage));
+    assert_eq!(m.run(ld(A1, A0), high + 9), fault(Exception::LoadPage));
+}
+
+/// The RTL core has the same shift register, and the lockstep tests rely on it.
+#[test]
+fn gentag_goes_on_until_a_tag_is_permitted() {
+    let mut any = Machine::new();
+    let mut odd = Machine::new();
+    odd.csr(SENVMTAGEXCLUDE0, 0x5555);
+    let draw = |m: &mut Machine| {
+        assert_eq!(m.run(gentag(A1), 0), None);
+        m.a1() >> 60
+    };
+    let all: Vec<u64> = (0..200).map(|_| draw(&mut any)).collect();
+    for expected in all.into_iter().filter(|tag| tag % 2 == 1) {
+        assert_eq!(draw(&mut odd), expected);
     }
 }

@@ -13,6 +13,7 @@ module csr
 ) (
     input logic clk,
     input logic rst,
+    input logic zimt,  // there are Zimt's CSRs and bits
 
     // Interrupt lines (lcofi, Sstc's sti, sei, mei, mti, msi): as they are now, to decide whether to
     // interrupt the next instruction, and as they were when that was decided for
@@ -76,6 +77,12 @@ module csr
     output logic       pbmte,
     output logic [2:0] cbo_on,     // see decoder.sv
     output logic [1:0] pmm,        // how the addresses of loads and stores are masked
+    output logic [1:0] pmm_user,   // or would be in U-mode without MXR
+    output logic       tags_on,    // Zimt's instructions work, in this mode
+    output logic       tags_check, // loads and stores may have to be checked
+    output logic       tags_skip,  // but not those under MPRV
+    output logic [63:12] tag_table,
+    output logic [15:0] tags_excluded,
     output logic [63:0] stimecmp,
     output logic       lcofip,     // a counter has overflowed, or software says so
     output logic       satp_sv39,
@@ -106,6 +113,10 @@ module csr
   logic [7:0]  menvcfg_q, senvcfg_q;
   logic        stce_q, pbmte_q;
   logic [1:0]  pmm_q;
+  // Zimt: senvcfg.MT_MODE is 10, mstatus.MTAG_I, svittu and senvmtagexclude0.
+  logic         mt_mode_q, mtag_i_q;
+  logic [63:12] svittu_q;
+  logic [15:0]  exclude_q;
   logic [63:0] stimecmp_q;
   logic        satp_sv39_q;
   logic [15:0] satp_asid_q;
@@ -191,6 +202,14 @@ module csr
   // Of U-mode only, and not when MXR lets loads read code.
   assign pmm       = data_priv == PRIV_U && !mxr_q ? pmm_q : 2'b00;
 
+  // Without masking the tag would be part of the address, so there are no tags then.
+  assign pmm_user      = pmm_q;
+  assign tags_on       = mt_mode_q && pmm_q != 2'b00 && priv_q == PRIV_U;
+  assign tags_check    = mt_mode_q && pmm != 2'b00;
+  assign tags_skip     = mtag_i_q;
+  assign tag_table     = svittu_q;
+  assign tags_excluded = exclude_q;
+
   logic [7:4] envcfg;
   assign envcfg = (menvcfg_q[7:4] | {4{priv_q == PRIV_M}}) & (senvcfg_q[7:4] | {4{priv_q != PRIV_U}});
   assign cbo_on = {envcfg[7], envcfg[6], envcfg[5:4] != 2'b00};
@@ -241,6 +260,7 @@ module csr
     mstatus[21] = tw_q;
     mstatus[22] = tsr_q;
     mstatus[35:34] = 2'd2;  // SXL
+    mstatus[40] = mtag_i_q;
   end
 
   always_comb begin
@@ -263,7 +283,7 @@ module csr
   end
 
   assign menvcfg = {stce_q, pbmte_q, 54'b0, menvcfg_q};
-  assign senvcfg = {30'b0, pmm_q, 24'b0, senvcfg_q};
+  assign senvcfg = {28'b0, mt_mode_q, 1'b0, pmm_q, 24'b0, senvcfg_q};
   assign satp    = {satp_sv39_q, 3'b0, satp_asid_q, satp_ppn_q};
 
   // Counters stop in debug mode, and MPRV does nothing there. Interrupts wait during a
@@ -298,10 +318,10 @@ module csr
 
   // The last digit and the bit above it tell most apart.
   /* verilator lint_off UNUSEDSIGNAL */
-  function automatic logic [3:0] saved_index(logic [11:0] csr_addr);
-    if (csr_addr[10]) return csr_addr[4] ? DPC : TDATA2 | 4'(tselect_q);
-    if (csr_addr[3:2] == 2'b11) return STIMECMP;
-    return {csr_addr[9], csr_addr[6] ? {1'b0, csr_addr[1:0]} : TVEC};
+  function automatic logic [3:0] saved_index(logic [11:0] number);
+    if (number[10]) return number[4] ? DPC : TDATA2 | 4'(tselect_q);
+    if (number[3:2] == 2'b11) return STIMECMP;
+    return {number[9], number[6] ? {1'b0, number[1:0]} : TVEC};
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
@@ -388,6 +408,10 @@ module csr
       CSR_SCOUNTEREN:            rdata = scounteren_q;
       CSR_SENVCFG:               rdata = senvcfg;
       CSR_SIP:                   rdata = mip & mideleg_q;
+      CSR_SVITTU:                {exists, rdata} = {zimt, svittu_q, 12'b0};
+      CSR_SENVMTAGEXCLUDE0:      {exists, rdata} = {zimt, 48'b0, exclude_q};
+      // For tags that only 7 bits can hold.
+      CSR_SENVMTAGEXCLUDE1:      exists = zimt;
       CSR_SATP:                  rdata = satp;
       CSR_MSTATUS:               rdata = mstatus;
       CSR_MEDELEG:               rdata = medeleg_q;
@@ -501,6 +525,10 @@ module csr
       seip_q          <= 1'b0;
       senvcfg_q       <= '0;
       pmm_q           <= '0;
+      mt_mode_q       <= 1'b0;
+      mtag_i_q        <= 1'b0;
+      svittu_q        <= '0;
+      exclude_q       <= '0;
       stimecmp_q      <= '1;  // though its copy keeps what it was, until it is written
       satp_sv39_q     <= 1'b0;
       satp_asid_q     <= '0;
@@ -548,6 +576,7 @@ module csr
               tvm_q  <= wdata[20];
               tw_q   <= wdata[21];
               tsr_q  <= wdata[22];
+              mtag_i_q <= wdata[40] && zimt;
             end
           end
           CSR_SIE:           mie_reg_q <= (mie_reg_q & ~mideleg_q) | (wdata & mideleg_q);
@@ -555,13 +584,17 @@ module csr
           CSR_SENVCFG: begin
             senvcfg_q <= legal_envcfg(wdata[7:4], wdata[0]);
             if (wdata[33:32] != 2'b01) pmm_q <= wdata[33:32];
+            if (!wdata[34]) mt_mode_q <= wdata[35] && zimt;
           end
+          CSR_SVITTU:        svittu_q <= wdata[63:12];
+          // One tag at least has to be left.
+          CSR_SENVMTAGEXCLUDE0: exclude_q <= {wdata[15:1], wdata[0] && wdata[15:1] != '1};
           CSR_STIMECMP:      stimecmp_q <= wdata;
           CSR_SIP:           if (mideleg_q[IRQ_SSI]) ssip_q <= wdata[IRQ_SSI];
           // A write with an unsupported mode has no effect at all.
           CSR_SATP:
           if (wdata[62:60] == 3'b0) {satp_sv39_q, satp_asid_q, satp_ppn_q} <= {wdata[63], wdata[59:0]};
-          CSR_MEDELEG:       medeleg_q <= wdata & MEDELEG_MASK;
+          CSR_MEDELEG:       medeleg_q <= wdata & (MEDELEG_MASK | 64'(zimt) << EXC_SOFTWARE_CHECK);
           CSR_MIDELEG:       mideleg_q <= wdata & S_IRQS;
           CSR_MIP: begin
             ssip_q <= wdata[IRQ_SSI];

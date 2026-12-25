@@ -57,6 +57,7 @@ pub struct HartOutputs {
     pub dmem_resp_err: bool,
     pub dmem_resp_sc_fail: bool,
     pub dmem_resp_walk: bool,
+    pub dmem_resp_tag: bool,
     pub sleeping: bool,
     pub retire_valid: bool,
     pub retire_priv: u8,
@@ -130,7 +131,7 @@ pub enum Mode {
 }
 
 struct Functions {
-    new: unsafe extern "C" fn(*const c_char, u64, u32) -> *mut c_void,
+    new: unsafe extern "C" fn(*const c_char, u64, u32, bool) -> *mut c_void,
     free: unsafe extern "C" fn(*mut c_void),
     cycle: unsafe extern "C" fn(
         *mut c_void,
@@ -155,7 +156,7 @@ struct Functions {
 macro_rules! functions {
     ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $contents:ident, $save:ident, $restore:ident) => {{
         unsafe extern "C" {
-            fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32) -> *mut c_void;
+            fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32, zimt: bool) -> *mut c_void;
             fn $free(dut: *mut c_void);
             fn $cycle(
                 dut: *mut c_void,
@@ -235,7 +236,7 @@ pub struct SavedModel {
 
 impl Model {
     /// `build.rs` builds models of one, two and three harts.
-    pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64) -> Self {
+    pub fn new(harts: usize, mode: Mode, vcd: Option<&Path>, reset_pc: u64, zimt: bool) -> Self {
         let functions = match harts {
             1 => functions!(
                 dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2, dut1_probe,
@@ -255,7 +256,7 @@ impl Model {
         let path = vcd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
         Self {
             // SAFETY: `path` is null or a C string that outlives the call.
-            dut: unsafe { (functions.new)(path, reset_pc, mode as u32) },
+            dut: unsafe { (functions.new)(path, reset_pc, mode as u32, zimt) },
             functions,
             inputs: SystemInputs::default(),
             harts_in: vec![HartInputs::default(); harts],

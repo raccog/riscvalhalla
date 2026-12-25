@@ -27,6 +27,7 @@ fn machine(system: Hart, mode: Mode, stall_seed: Option<u64>, latency: u64) -> M
         mode,
         stall_seed,
         latency,
+        zimt: false,
         check_code: true,
         vcd: None,
     };

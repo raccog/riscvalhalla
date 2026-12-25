@@ -32,6 +32,13 @@
 // only if the core still has the reservation and the cache has not seen another
 // core write to the line: `dmem_resp_sc_fail` says that it has.
 //
+// With `zimt` the core has memory tagging for U-mode (the draft Zimt, see src/tagging.rs).
+// While that is on, a load or store of U-mode's stays in the memory stage while its pages,
+// the tag table and then its tags are looked at. Tags are read over the data bus, once
+// commit is empty, so never for an instruction that may not be reached. After that the access
+// is made as if nothing had been. SETTAG finds its addresses in the same way and writes in
+// commit, like an AMO.
+//
 // A debugger (rtl/soc/debug_module.sv) can put the core into debug mode, which is entered
 // in place of an instruction, like an interrupt, but writes no CSRs that a program sees.
 // There the core waits, with decode giving out nothing, until it is told to resume or to run
@@ -46,6 +53,7 @@ module core
     input logic        clk,
     input logic        rst,
     input logic [63:0] reset_pc,  // where to start, read during reset
+    input logic        zimt,      // constant: whether there is memory tagging
 
     output logic        imem_req_valid,
     input  logic        imem_req_ready,
@@ -147,6 +155,7 @@ module core
     logic [63:0] frs1_data;
     logic [63:0] frs2_data;
     logic [63:0] frs3_data;
+    logic        exempt;     // from pages with MTAG, so its accesses are not checked
     prediction_t prediction;
   } execute_t;
 
@@ -159,6 +168,7 @@ module core
     logic        final_;     // `result` is what rd gets
     logic [63:0] result;     // or the address of a load or store
     logic [63:0] rs2_data;
+    logic [3:0]  tag;        // of the pointer, which `result` has lost
   } memory_t;
 
   // A multi-access instruction makes its accesses from commit.
@@ -167,15 +177,17 @@ module core
     P_PROBE2,
     P_MEM,     // the first or only access; for CBO.ZERO all of them
     P_MEM2,    // the rest of one that crosses a doubleword
-    P_AMO      // the write of an AMO, after P_MEM has read
+    P_AMO,     // the write of an AMO or SETTAG, after P_MEM has read
+    P_AMO2     // and of SETTAG after P_MEM2
   } phase_t;
 
   function automatic logic is_memory(unit_t unit);
-    return unit inside {UNIT_LOAD, UNIT_STORE, UNIT_LR, UNIT_SC, UNIT_AMO, UNIT_CBO, UNIT_CBO_ZERO};
+    return unit inside {UNIT_LOAD, UNIT_STORE, UNIT_LR, UNIT_SC, UNIT_AMO, UNIT_CBO, UNIT_CBO_ZERO,
+        UNIT_SETTAG, UNIT_CHECKTAG};
   endfunction
 
   function automatic logic is_store(unit_t unit);
-    return unit inside {UNIT_STORE, UNIT_SC, UNIT_AMO, UNIT_CBO_ZERO};
+    return unit inside {UNIT_STORE, UNIT_SC, UNIT_AMO, UNIT_CBO_ZERO, UNIT_SETTAG};
   endfunction
 
   logic     x_valid_q, m_valid_q, c_valid_q;
@@ -206,7 +218,7 @@ module core
 
   // ---------------------------------------------------------------- fetch
 
-  logic        f_valid, f_fault, f_fault_page;
+  logic        f_valid, f_fault, f_fault_page, f_mtag, itlb_mtag;
   logic [63:0] f_pc, f_next_pc, f_fault_addr;
   logic [31:0] f_insn;
   prediction_t f_prediction;
@@ -252,6 +264,7 @@ module core
       .tlb_hit(itlb_hit),
       .tlb_fault(itlb_fault),
       .tlb_pa(itlb_pa),
+      .tlb_mtag(itlb_mtag),
       .walk_fault(fetch_walk_fault),
       .walk_fault_pte,
       .walk_cancel,
@@ -261,6 +274,7 @@ module core
       .next_pc(f_next_pc),
       .insn(f_insn),
       .prediction(f_prediction),
+      .mtag(f_mtag),
       .fault(f_fault),
       .fault_page(f_fault_page),
       .fault_addr(f_fault_addr),
@@ -295,12 +309,15 @@ module core
   logic       fp_on;
   logic [2:0] cbo_on;
   logic [2:0] frm;
+  logic       tags_on;
 
   decoder decoder (
       .insn(d_insn),
       .fp_on,
       .frm,
       .cbo_on,
+      .zimt,
+      .tags_on,
       .ctrl
   );
 
@@ -463,6 +480,7 @@ module core
     d.frs1_data  = foperand[0];
     d.frs2_data  = foperand[1];
     d.frs3_data  = foperand[2];
+    d.exempt     = f_mtag;
     d.prediction = f_prediction;
   end
 
@@ -680,19 +698,26 @@ module core
   // Pointer masking (Ssnpm) replaces the upper 7 or 16 bits of an address by the one below
   // them, or with no translation by zeros. What it depends on changes only with nothing
   // else in the pipeline, long enough before the next access to come from registers.
-  logic [1:0]  pmm, pmm_q;
+  logic [1:0]  pmm, pmm_user, pmm_q, pmm_user_q, x_pmm;
   logic        pmm_signed_q;
   logic [63:0] x_address;
 
   always_ff @(posedge clk) begin
     pmm_q        <= pmm;
     pmm_signed_q <= satp_sv39;
+    pmm_user_q   <= pmm_user;
+    tags_check_q <= tags_check;
   end
+
+  // MXR stops masking for loads and stores, but not for the instructions about tags.
+  logic x_is_tag;
+  assign x_is_tag = x_q.c.unit inside {UNIT_SETTAG, UNIT_CHECKTAG};
+  assign x_pmm    = x_is_tag ? pmm_user_q : pmm_q;
 
   always_comb begin
     x_address = alu_result;
-    if (pmm_q == 2'b10) x_address[63:57] = {7{pmm_signed_q && alu_result[56]}};
-    if (pmm_q == 2'b11) x_address[63:48] = {16{pmm_signed_q && alu_result[47]}};
+    if (x_pmm == 2'b10) x_address[63:57] = {7{pmm_signed_q && alu_result[56]}};
+    if (x_pmm == 2'b11) x_address[63:48] = {16{pmm_signed_q && alu_result[47]}};
   end
 
   // Debug mode is entered in the same way, and goes first.
@@ -725,6 +750,7 @@ module core
     endcase
     x.rs2_data  = x_q.c.insn[6:0] == OP_STORE_FP ? x_q.frs2_data : x_q.rs2_data;
     if (x_q.c.unit == UNIT_CBO_ZERO) x.rs2_data = '0;
+    x.tag       = alu_result[63:60];
     if (irq_valid || debug_halts) begin
       x.c.trap    = 1'b1;
       x.c.cause   = irq_cause;
@@ -766,17 +792,24 @@ module core
 
   assign m_block        = m_q.c.unit inside {UNIT_CBO, UNIT_CBO_ZERO};
   assign m_be           = byte_enables(m_q.c.insn[13:12], m_q.result[2:0]);
-  assign m_crosses      = m_be[15:8] != 8'b0 && !m_block;
-  assign m_crosses_page = m_crosses && m_q.result[11:3] == '1;
+  assign m_crosses      = m_be[15:8] != 8'b0 && !m_block && !m_is_tag;
+  always_comb begin
+    m_crosses_page = m_crosses && m_q.result[11:3] == '1;
+    // First that of the chunks, and then that of their tags.
+    if (m_is_tag) m_crosses_page = m_tag_state_q == TAG_PAGES ? m_chunks_cross
+        : m_tag_crosses && m_tag_va[11:3] == '1;
+  end
   // Atomics must be aligned. Loads and stores need not be.
   assign m_misaligned = m_crosses || (m_q.c.insn[12] ? m_q.result[2:0] != '0 : m_q.result[1:0] != '0);
   assign m_access = m_valid_q && !m_q.c.trap && m_q.c.memory
-      && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || m_block || !m_misaligned);
+      && (m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} || m_block || m_is_tag || !m_misaligned);
   // The CBOs but CBO.ZERO may be used on what can be read, but their faults are those of
   // stores.
-  assign m_loads       = m_q.c.unit inside {UNIT_LOAD, UNIT_LR};
+  assign m_loads       = m_q.c.unit inside {UNIT_LOAD, UNIT_LR, UNIT_CHECKTAG}
+      || (m_tag_lookup && m_q.c.unit != UNIT_SETTAG);
   assign m_access_type = m_loads || m_q.c.unit == UNIT_CBO ? ACCESS_LOAD : ACCESS_STORE;
-  assign m_fault       = dtlb_fault || data_walk_fault;
+  // While the pages are looked at, whether the access is to the tag table comes first.
+  assign m_fault       = (dtlb_fault && !m_tag_pages) || data_walk_fault;
 
   // While there are watchpoints, every access spends a cycle here being compared with them
   // before anything is done about it.
@@ -798,8 +831,8 @@ module core
 
   // One access that needs nothing else is sent from here. The rest wait for
   // commit, where they have the bus to themselves.
-  assign m_simple  = m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} && !m_crosses;
-  assign m_request = m_access && m_simple && dtlb_hit && c_ready;
+  assign m_simple  = m_q.c.unit inside {UNIT_LOAD, UNIT_STORE} && !m_crosses && !m_tag_busy;
+  assign m_request = (m_access && m_simple && dtlb_hit && c_ready) || m_tag_request;
 
   // Whether to go is known last from the bus: from the answer that ends commit, and
   // from the cache, which takes a request if it can answer the one before. So all else
@@ -807,20 +840,34 @@ module core
   logic m_sends, m_goes_alone;
 
   assign m_sends      = m_access && m_simple && dtlb_hit && !c_request && !ptw_request;
-  assign m_goes_alone = m_valid_q && (!m_access || m_fault
-      || (!m_simple && dtlb_hit && (!m_crosses_page || m_second_q)));
+  assign m_goes_alone = m_valid_q && ((!m_access && !m_tag_busy) || m_fault || m_tag_ends
+      || (!m_simple && !m_tag_busy && dtlb_hit && (!m_crosses_page || m_second_q)));
   assign m_go         = c_ready && (m_goes_alone || (m_sends && dmem_free && dmem_req_ready));
 
   logic [63:3] m_first_pa_q;
+  logic [63:0] m_va_next;
+
+  // The next page, or for tags the next doubleword, which is where the next page starts too
+  // if that is needed.
+  assign m_va_next = {{m_va_q[63:12], m_tag_pages ? 9'h1ff : m_va_q[11:3]} + 61'd1, 3'b000};
 
   always_ff @(posedge clk) begin
     if (m_ready) begin
       m_second_q <= 1'b0;
       // An SFENCE.VMA in commit has its address looked up from here, and nothing behind it.
       if (x_valid_q) m_va_q <= x_address;
+    end else if (m_tag_busy) begin
+      if (m_tag_second) begin
+        m_second_q   <= 1'b1;
+        m_first_pa_q <= dtlb_pa;
+      end
+      if (m_tag_to_table || m_tag_to_data) m_second_q <= 1'b0;
+      if (m_tag_second || m_tag_to_half) m_va_q <= m_va_next;
+      if (m_tag_to_table) m_va_q <= m_tag_va;
+      if (m_tag_to_data) m_va_q <= m_q.result;
     end else if (m_access && dtlb_hit && m_crosses_page && !m_second_q) begin
       m_second_q   <= 1'b1;
-      m_va_q       <= {m_va_q[63:12] + 52'd1, 12'b0};
+      m_va_q       <= m_va_next;
       m_first_pa_q <= dtlb_pa;
     end
   end
@@ -833,14 +880,203 @@ module core
       if (!m_access) begin
         m.c.trap  = 1'b1;
         m.c.cause = m_q.c.unit == UNIT_LR ? EXC_LOAD_MISALIGNED : EXC_STORE_MISALIGNED;
+      end else if (m_tag_state_q == TAG_TRAP) begin
+        m.c.trap  = 1'b1;
+        m.c.cause = m_tag_cause_q;
+        if (m_tag_cause_q == EXC_SOFTWARE_CHECK) m.c.tval = TAG_MISMATCH;
       end else if (m_fault) begin
         m.c.trap = 1'b1;
         if (!dtlb_fault && walk_fault_pte)
           m.c.cause = m_loads ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
         else m.c.cause = m_loads ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
       end
+      if (m_q.c.unit == UNIT_CHECKTAG) m.c.memory = 1'b0;
+      if (m_q.c.unit == UNIT_SETTAG) m.result = m_tag_va;
+    end
+    if (m_q.c.unit == UNIT_GENTAG) begin
+      m.result = {tag_random_q[3:0], 60'b0};
+      m.final_ = 1'b1;
     end
   end
+
+  // ----------------------------------------------------------------- tags
+
+  // The first tag and the 31 after it, of which an instruction needs up to 17, or 16
+  // that start in the second half of a byte: a mask over two doublewords of tags. It says
+  // which are the instruction's own.
+  function automatic logic [31:0] tag_mask(logic [3:0] first, logic [3:0] more);
+    return 32'((32'd2 << more) - 32'd1) << first;
+  endfunction
+
+  logic         tags_check, tags_check_q, tags_skip;
+  logic [63:12] tag_table;
+  logic [15:0]  tags_excluded;
+  logic         m_is_tag, m_draws, m_tag_skip_q;
+  logic         m_tag_pages, m_tag_lookup, m_tag_busy, m_tag_request, m_tag_ends;
+  logic         m_tag_second, m_tag_to_table, m_tag_to_half, m_tag_to_data;
+
+  assign m_is_tag = m_q.c.unit inside {UNIT_SETTAG, UNIT_CHECKTAG};
+  assign m_draws  = m_valid_q && !m_q.c.trap && m_q.c.unit == UNIT_GENTAG;
+
+  typedef enum logic [2:0] {
+    TAG_DONE,     // or nothing to do
+    TAG_PAGES,    // translate the address, to see if the tags count, and keep out of the table
+    TAG_LOOKUP,   // translate that of the tags, and ask for them
+    TAG_WAIT,
+    TAG_COMPARE,
+    TAG_TRAP,
+    TAG_DRAW      // for GENTAG
+  } tag_state_t;
+
+  tag_state_t m_tag_state_q, m_tag_state_d;
+  logic [5:0] m_tag_cause_q, m_tag_cause_d;
+
+  assign m_tag_pages  = m_tag_state_q == TAG_PAGES;
+  assign m_tag_lookup = m_tag_state_q == TAG_LOOKUP;
+  assign m_tag_busy   = m_tag_state_q != TAG_DONE && (m_access || m_draws);
+  assign m_tag_ends   = m_access && (m_tag_state_q == TAG_TRAP
+      || (m_tag_state_q == TAG_DONE && m_q.c.unit == UNIT_CHECKTAG));
+
+  // Which tags: of the chunks from `m_tag_first` on. A plain access touches one or two.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0]  m_tag_first;
+  logic [51:0]  m_from_table;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [3:0]   m_tag_more;
+  logic [31:0]  m_tags;
+  logic [63:0]  m_tag_va;
+  logic         m_chunks_cross, m_tag_crosses, m_in_table, m_upper;
+
+  always_comb begin
+    m_tag_first = m_q.result;
+    m_tag_more  = {3'b0, m_crosses && m_q.result[3]};
+    if (m_is_tag) m_tag_more = m_q.c.insn[23:20];
+    if (m_block) {m_tag_first[5:4], m_tag_more} = {2'd0, 4'd3};
+  end
+  assign m_tag_va       = {tag_table + 52'(m_tag_first[63:17]), m_tag_first[16:5]};
+  assign m_tags         = tag_mask(m_tag_first[7:4], m_tag_more);
+  assign m_tag_crosses  = m_tags[31:16] != '0;
+  assign m_chunks_cross = 9'(m_q.result[11:4]) + 9'(m_tag_more) > 9'd255;
+
+  // The table is as large as its part of the address space needs: the lower half of
+  // Sv39's, or without paging the 2 GiB of RAM. It starts on a page, so each page of an access
+  // is in it or not.
+  assign m_from_table = m_va_q[63:12] - tag_table;
+  assign m_in_table   = satp_sv39 ? m_from_table[51:21] == '0 : m_from_table[51:14] == 38'd1;
+  assign m_upper      = satp_sv39 && m_va_q[63:38] != '0;
+
+  logic        dtlb_mtag, dtlb_io, m_tagged, m_tagged_q, m_upper_q, m_second_half_q;
+  logic        m_tag_answer, m_tag_err_q, m_tag_differs;
+  logic [15:0] m_tags_now;
+  logic [63:0] tag_data_q;  // tags as they were read, here or for SETTAG
+
+  // One page with MTAG is enough.
+  assign m_tagged = m_tagged_q || !satp_sv39 || dtlb_mtag;
+
+  assign m_tag_request = m_access && m_tag_lookup && m_q.c.unit != UNIT_SETTAG && dtlb_hit
+      && dtlb_pa[63:31] == CACHEABLE && !dtlb_io && !c_valid_q;
+  assign m_tag_answer  = m_tag_state_q == TAG_WAIT && dmem_resp_valid && !dmem_for_ptw_q;
+
+  assign m_tags_now = m_second_half_q ? m_tags[31:16] : m_tags[15:0];
+  always_comb begin
+    m_tag_differs = 1'b0;
+    for (int i = 0; i < 16; i++)
+      if (m_tags_now[i] && tag_data_q[4*i+:4] != m_q.tag) m_tag_differs = 1'b1;
+  end
+
+  always_comb begin
+    m_tag_state_d  = m_tag_state_q;
+    m_tag_cause_d  = m_loads ? EXC_LOAD_PAGE : EXC_STORE_PAGE;
+    m_tag_second   = 1'b0;
+    m_tag_to_table = 1'b0;
+    m_tag_to_half  = 1'b0;
+    m_tag_to_data  = 1'b0;
+    unique case (m_tag_state_q)
+      TAG_PAGES:
+      if (m_watches) ;
+      else if (m_in_table && m_q.c.unit != UNIT_CHECKTAG) begin
+        m_tag_state_d = TAG_TRAP;
+        m_tag_cause_d = m_loads ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
+      end else if (dtlb_fault || (m_is_tag && m_upper)) m_tag_state_d = TAG_TRAP;
+      else if (m_is_tag || dtlb_hit) begin
+        if (m_crosses_page && !m_second_q) m_tag_second = 1'b1;
+        else if (!m_is_tag && (m_tag_skip_q || !m_tagged)) m_tag_state_d = TAG_DONE;
+        else if (!m_is_tag && (m_upper || m_upper_q)) begin
+          m_tag_state_d = TAG_TRAP;
+          m_tag_to_data = 1'b1;
+        end else begin
+          m_tag_state_d  = TAG_LOOKUP;
+          m_tag_to_table = 1'b1;
+        end
+      end
+      TAG_LOOKUP:
+      // Whole doublewords are read, also to write half a byte, which only RAM allows.
+      if (dtlb_hit && (dtlb_pa[63:31] != CACHEABLE || dtlb_io)) begin
+        m_tag_state_d = TAG_TRAP;
+        m_tag_cause_d = m_loads ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
+      end else if (m_q.c.unit == UNIT_SETTAG) begin
+        if (dtlb_hit) begin
+          if (m_crosses_page && !m_second_q) m_tag_second = 1'b1;
+          else m_tag_state_d = TAG_DONE;
+        end
+      end else if (m_tag_request && !ptw_request && accepted) m_tag_state_d = TAG_WAIT;
+      TAG_WAIT: if (m_tag_answer) m_tag_state_d = TAG_COMPARE;
+      TAG_COMPARE:
+      if (m_tag_err_q || m_tag_differs) begin
+        m_tag_state_d = TAG_TRAP;
+        m_tag_cause_d = m_tag_err_q ? EXC_LOAD_ACCESS : EXC_SOFTWARE_CHECK;
+      end else if (m_tag_crosses && !m_second_half_q) begin
+        m_tag_state_d = TAG_LOOKUP;
+        m_tag_to_half = 1'b1;
+      end else begin
+        m_tag_state_d = TAG_DONE;
+        m_tag_to_data = 1'b1;
+      end
+      // What is drawn cannot be put back, so this must be the instruction to run.
+      TAG_DRAW: if (!c_valid_q && !tags_excluded[tag_random_d[3:0]]) m_tag_state_d = TAG_DONE;
+      // Commit may not be ready for the trap yet.
+      TAG_TRAP: m_tag_cause_d = m_tag_cause_q;
+      default: ;
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (rst) m_tag_state_q <= TAG_DONE;
+    else if (m_ready) begin
+      if (x_q.c.unit == UNIT_GENTAG) m_tag_state_q <= TAG_DRAW;
+      else if (x_is_tag || (tags_check_q && x_q.c.memory)) m_tag_state_q <= TAG_PAGES;
+      else m_tag_state_q <= TAG_DONE;
+      // Accesses relative to sp are taken to be to the frame of the function that makes them.
+      // Where U-mode's accesses are not its own, they are M-mode's under MPRV.
+      m_tag_skip_q    <= x_q.c.insn[19:15] == 5'd2 || x_q.c.unit == UNIT_CBO
+          || (priv == PRIV_U ? x_q.exempt : tags_skip);
+      m_tagged_q      <= 1'b0;
+      m_upper_q       <= 1'b0;
+      m_second_half_q <= 1'b0;
+    end else if (m_tag_busy) begin
+      m_tag_state_q <= m_tag_state_d;
+      m_tag_cause_q <= m_tag_cause_d;
+      if (m_tag_second) begin
+        m_tagged_q <= m_tagged;
+        m_upper_q  <= m_upper;
+      end
+      if (m_tag_to_half) m_second_half_q <= 1'b1;
+    end
+    if (dmem_resp_valid && !dmem_for_ptw_q) begin
+      tag_data_q  <= dmem_resp_rdata;
+      m_tag_err_q <= dmem_resp_err;
+    end
+  end
+
+  // Random tags come from a shift register that goes on by four bits for each, until one
+  // is not excluded: x^64 + x^63 + x^61 + x^60 + 1. The simulator has the same.
+  logic [63:0] tag_random_q, tag_random_d;
+  assign tag_random_d = {tag_random_q[59:0], tag_random_q[63:60] ^ tag_random_q[62:59]
+      ^ tag_random_q[60:57] ^ tag_random_q[59:56]};
+
+  always_ff @(posedge clk)
+    if (rst) tag_random_q <= 64'h9e37_79b9_7f4a_7c15;
+    else if (m_tag_state_q == TAG_DRAW && m_draws && !c_valid_q) tag_random_q <= tag_random_d;
 
   // --------------------------------------------------------------- commit
 
@@ -849,6 +1085,8 @@ module core
   logic [63:3] c_pa_q, c_second_pa_q;
   logic [2:0]  c_word_q;                 // of the block that CBO.ZERO writes
   logic [15:0] c_be_q;
+  logic [31:0] c_tags_q;                 // which tags SETTAG writes
+  logic        c_second;                 // this phase is at the second address
   logic        c_crosses_q, c_access, c_load, c_request, c_answer, c_last;
   logic        c_traps_alone, c_ends_alone;
 
@@ -860,11 +1098,13 @@ module core
     if (c_ready) begin
       c_q     <= m;
       sent_q  <= m_simple;
-      phase_q <= (m_q.c.unit == UNIT_STORE && m_crosses_page) || m_q.c.unit == UNIT_CBO_ZERO
+      phase_q <= (m_q.c.unit inside {UNIT_STORE, UNIT_SETTAG} && m_crosses_page)
+          || m_q.c.unit == UNIT_CBO_ZERO
           ? P_PROBE : P_MEM;
       c_word_q <= '0;
       c_be_q   <= m_be;
-      c_crosses_q <= m_crosses;
+      c_crosses_q <= m_is_tag ? m_tag_crosses : m_crosses;
+      c_tags_q <= m_tags;
       c_pa_q  <= m_second_q ? m_first_pa_q : dtlb_pa;
       // On the same page unless that has been translated for itself.
       c_second_pa_q <= m_second_q ? dtlb_pa : {dtlb_pa[63:12], dtlb_pa[11:3] + 9'd1};
@@ -892,16 +1132,25 @@ module core
       P_PROBE:  phase_d = c_q.c.unit == UNIT_CBO_ZERO ? P_MEM : P_PROBE2;
       P_PROBE2: phase_d = P_MEM;
       P_MEM: begin
-        c_last  = !c_crosses_q && c_q.c.unit != UNIT_AMO;
-        phase_d = c_crosses_q ? P_MEM2 : P_AMO;
+        c_last  = !c_crosses_q && !(c_q.c.unit inside {UNIT_AMO, UNIT_SETTAG});
+        phase_d = c_crosses_q && c_q.c.unit != UNIT_SETTAG ? P_MEM2 : P_AMO;
         if (c_q.c.unit == UNIT_CBO_ZERO) begin
           c_last  = c_word_q == '1;
           phase_d = P_MEM;
         end
       end
+      P_MEM2: begin
+        c_last  = c_q.c.unit != UNIT_SETTAG;
+        phase_d = P_AMO2;
+      end
+      P_AMO: begin
+        c_last  = !c_crosses_q;  // which an AMO never does
+        phase_d = P_MEM2;
+      end
       default: c_last = 1'b1;
     endcase
   end
+  assign c_second = phase_q inside {P_PROBE2, P_MEM2, P_AMO2};
 
   // The bytes that a load got from its first doubleword, in their places, or the value an AMO
   // read. An access is brought into place, and a store's bytes out of it, by rotation: of
@@ -951,11 +1200,11 @@ module core
 
   always_ff @(posedge clk) begin
     if (rst) reserved_q <= 1'b0;
-    else if (c_answer && !dmem_resp_err && c_q.c.unit == UNIT_LR) begin
+    else if (c_valid_q && c_answer && !dmem_resp_err && c_q.c.unit == UNIT_LR) begin
       reserved_q        <= 1'b1;
       reserved_double_q <= c_q.c.insn[12];
       reserved_addr_q   <= c_pa_q;
-    end else if (c_answer && !dmem_resp_err && c_q.c.unit == UNIT_SC) reserved_q <= 1'b0;
+    end else if (c_valid_q && c_answer && !dmem_resp_err && c_q.c.unit == UNIT_SC) reserved_q <= 1'b0;
   end
 
   // CSRs and the other SYSTEM instructions. These take one cycle to see if they
@@ -998,7 +1247,7 @@ module core
       // The memory stage has left the last address that it translated: that of the second
       // page if there are two.
       c_cause = c_load ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
-      if (!(phase_q inside {P_PROBE2, P_MEM2})) c_tval = c_q.result;
+      if (!c_second) c_tval = c_q.result;
     end else if (c_q.c.unit == UNIT_ECALL) begin
       c_traps_alone = 1'b1;
       c_cause       = EXC_ECALL_U | {4'b0, priv};
@@ -1138,6 +1387,7 @@ module core
   ) csr (
       .clk,
       .rst,
+      .zimt,
       .irq_lines(irq_q),
       .irq_lines_seen(waiting_q ? irq_q : c_q.irq_lines),
       .mtime(mtime_q),
@@ -1184,6 +1434,12 @@ module core
       .pbmte,
       .cbo_on,
       .pmm,
+      .pmm_user,
+      .tags_on,
+      .tags_check,
+      .tags_skip,
+      .tag_table,
+      .tags_excluded,
       .stimecmp,
       .lcofip,
       .satp_sv39,
@@ -1227,6 +1483,10 @@ module core
       .miss(itlb_miss),
       .fault(itlb_fault),
       .pa(itlb_pa),
+      .mtag(itlb_mtag),
+      /* verilator lint_off PINCONNECTEMPTY */
+      .io(),
+      /* verilator lint_on PINCONNECTEMPTY */
       .fill(itlb_fill),
       .fill_vpn(fill_entry.vpn),
       .fill_leaf(fill_entry.leaf),
@@ -1234,13 +1494,24 @@ module core
       .flush_va(1'b0)
   );
 
+  // MTAG on a page of code says something else, and nothing about loads from it.
+  leaf_t data_leaf;
+  always_comb begin
+    data_leaf      = fill_entry.leaf;
+    data_leaf.mtag = fill_entry.leaf.mtag && !fill_entry.leaf.may.x;
+  end
+
+  logic m_translates;
+  assign m_translates = m_access && !m_watches && (m_tag_lookup
+      || (m_tag_pages && !m_is_tag) || (m_tag_state_q == TAG_DONE && m_q.c.unit != UNIT_CHECKTAG));
+
   tlb dtlb (
       .clk,
       .rst,
       .sv39(satp_sv39),
       .sum,
-      .mxr,
-      .req(m_access && !m_watches),
+      .mxr(mxr && !m_tag_lookup),
+      .req(m_translates),
       .access(m_access_type),
       .priv(data_priv),
       .va(m_va_q[63:3]),
@@ -1248,9 +1519,11 @@ module core
       .miss(dtlb_miss),
       .fault(dtlb_fault),
       .pa(dtlb_pa),
+      .mtag(dtlb_mtag),
+      .io(dtlb_io),
       .fill(dtlb_fill),
       .fill_vpn(fill_entry.vpn),
-      .fill_leaf(fill_entry.leaf),
+      .fill_leaf(data_leaf),
       .flush(tlb_flush),
       .flush_va(tlb_flush_va)
   );
@@ -1265,9 +1538,11 @@ module core
       .asid(satp_asid),
       .root(satp_ppn),
       .sum,
-      .mxr,
+      .mxr(mxr && !m_tag_lookup),
       .pbmte,
-      .data_req(dtlb_miss && !c_valid_q),
+      .zimt,
+      // Not for what must not be accessed, as nobody would wait for the end of the walk.
+      .data_req(dtlb_miss && !c_valid_q && !(m_tag_pages && m_in_table)),
       .data_access(m_access_type),
       .data_priv,
       .data_vpn(m_va_q[38:12]),
@@ -1301,7 +1576,8 @@ module core
 
   // A walk between the two halves of an AMO could need a line from a core that
   // waits for the one the AMO holds.
-  assign amo_open = c_access && c_q.c.unit == UNIT_AMO && phase_q == P_MEM;
+  assign amo_open = c_access && ((c_q.c.unit == UNIT_AMO && phase_q == P_MEM)
+      || (c_q.c.unit == UNIT_SETTAG && phase_q inside {P_MEM, P_MEM2}));
 
   assign dmem_free      = !dmem_busy_q || dmem_resp_valid;
   // The memory stage comes last, since whether it has a request is known only once
@@ -1325,8 +1601,18 @@ module core
   // enabled are of no meaning.
   logic [63:0] to_store;
   logic [2:0]  store_offset;
-  assign to_store     = c_request ? store_data : m_q.rs2_data;
-  assign store_offset = c_request ? c_q.result[2:0] : m_q.result[2:0];
+  logic [15:0] c_tags;   // which tags SETTAG writes in this doubleword
+  logic [7:0]  c_tag_be;
+  assign c_tags = c_second ? c_tags_q[31:16] : c_tags_q[15:0];
+  always_comb begin
+    to_store     = c_request ? store_data : m_q.rs2_data;
+    store_offset = c_request ? c_q.result[2:0] : m_q.result[2:0];
+    for (int i = 0; i < 8; i++) c_tag_be[i] = c_tags[2*i+:2] != 2'b00;
+    if (c_request && c_q.c.unit == UNIT_SETTAG) begin
+      store_offset = 3'd0;
+      for (int i = 0; i < 16; i++) to_store[4*i+:4] = c_tags[i] ? c_q.tag : tag_data_q[4*i+:4];
+    end
+  end
   always_comb
     for (int i = 0; i < 8; i++)
       dmem_req_wdata[8*i+:8] = to_store[{3'(i) - store_offset, 3'b000}+:8];
@@ -1339,18 +1625,22 @@ module core
     dmem_req_op    = DMEM_PLAIN;
     dmem_req_addr  = {dtlb_pa, 3'b000};
     dmem_req_be    = m_be[7:0];
+    if (m_tag_lookup) {dmem_req_we, dmem_req_be} = {1'b0, 8'hff};
     if (c_request) begin
-      dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC, UNIT_CBO, UNIT_CBO_ZERO} || phase_q == P_AMO;
+      dmem_req_we   = c_q.c.unit inside {UNIT_STORE, UNIT_SC, UNIT_CBO, UNIT_CBO_ZERO}
+          || phase_q inside {P_AMO, P_AMO2, P_PROBE, P_PROBE2};
       unique case (c_q.c.unit)
         UNIT_LR:  dmem_req_op = DMEM_LR;
         UNIT_SC:  dmem_req_op = DMEM_SC;
         UNIT_AMO: dmem_req_op = DMEM_AMO;
+        UNIT_SETTAG: if (!(phase_q inside {P_PROBE, P_PROBE2})) dmem_req_op = DMEM_AMO;
         default:  ;
       endcase
-      dmem_req_addr = {phase_q inside {P_PROBE2, P_MEM2} ? c_second_pa_q : c_pa_q, 3'b000};
+      dmem_req_addr = {c_second ? c_second_pa_q : c_pa_q, 3'b000};
       if (c_q.c.unit == UNIT_CBO_ZERO) dmem_req_addr[5:3] = c_word_q;
       dmem_req_be   = phase_q == P_MEM2 ? c_be_q[15:8] : c_be_q[7:0];
       if (c_q.c.unit == UNIT_CBO_ZERO) dmem_req_be = 8'hff;
+      if (c_q.c.unit == UNIT_SETTAG) dmem_req_be = dmem_req_we ? c_tag_be : 8'hff;
       // The CBOs that manage caches have nothing to do in coherent ones, but must fault.
       if (phase_q inside {P_PROBE, P_PROBE2} || c_q.c.unit == UNIT_CBO || (c_q.c.unit == UNIT_SC && !sc_allowed))
         dmem_req_be = 8'b0;
@@ -1377,7 +1667,7 @@ module core
     retire_rd_we      <= c_done && c_q.c.rd_we;
     retire_rd         <= c_q.c.insn[11:7];
     retire_rd_data    <= c_late_result;
-    retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO, UNIT_CBO_ZERO}
+    retire_store      <= c_done && (c_q.c.unit inside {UNIT_STORE, UNIT_AMO, UNIT_CBO_ZERO, UNIT_SETTAG}
         || (c_q.c.unit == UNIT_SC && sc_success));
     retire_store_addr <= c_q.result;
     retire_store_len  <= 4'd1 << c_funct3[1:0];

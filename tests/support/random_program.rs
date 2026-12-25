@@ -14,6 +14,9 @@
 //! Several harts can run one program. They share everything but what the handler keeps
 //! in `SCRATCH`, so they overwrite each other's data, code and page tables, with no more
 //! fences than one hart would need.
+//!
+//! With memory tagging, U-mode has a table of tags too, most of which match its data
+//! pointers. The handler changes the CSRs for it each time that it returns to U-mode.
 
 use std::collections::HashMap;
 
@@ -57,6 +60,18 @@ const TABLES: u64 = DATA + 4 * PAGE;
 /// Off a superpage boundary, so that no pointer to one makes a valid superpage.
 const PAGE_TABLES: u64 = DRAM_BASE + 0x20_1000;
 const PAGE: u64 = 0x1000;
+
+/// Two pages of tags. The second has those of the data, and the first those of what is
+/// before it.
+const TAGS: u64 = DRAM_BASE + 0x11_7000;
+/// Values of svittu that lead there, with paging and without.
+const PAGED_TABLE: u64 = 0x10_0000_0000;
+const BARE_TABLE: u64 = TAGS + PAGE - (DATA >> 5);
+/// What most tags are.
+const TAG: u64 = 5;
+/// Mostly a pointer made from DATA_PTR, with another offset or tag. Other instructions
+/// write to it too, so nothing may store through it.
+const TAG_PTR: u32 = 9;
 
 /// U-mode has its own window on the same memory, since S-mode cannot run its
 /// pages.
@@ -195,6 +210,7 @@ const LOAD_FP: u32 = 0x07;
 const OP_FP: u32 = 0x53;
 const OP_IMM: u32 = 0x13;
 const OP: u32 = 0x33;
+const OP_SYSTEM: u32 = 0x73;
 const ADD: u32 = 0;
 const SLL: u32 = 1;
 const SLTU: u32 = 3;
@@ -301,6 +317,12 @@ const MIES: i32 = 0xc0;
 const POINTERS: i32 = 0x100;
 /// Defects to give a PTE, for each kind. Half are none.
 const FLIPS: i32 = 0x200;
+/// Values of svittu for U-mode without paging, and then as many for with it.
+const SVITTUS: i32 = 0x500;
+/// senvcfg.
+const SENVCFGS: i32 = 0x580;
+/// senvmtagexclude0, and in the top four bits the tag of a data pointer without paging.
+const EXCLUDES: i32 = 0x5c0;
 /// PTEs to change, each a `Slot`.
 const SLOTS: i32 = 0x600;
 const SLOT_COUNT: usize = 64;
@@ -308,7 +330,7 @@ const SLOT_COUNT: usize = 64;
 /// Steps past the instruction that trapped, or disarms the interrupt. An ecall,
 /// and now and then another trap, returns in a random mode. Each trap may also change address space, delegation,
 /// a PTE, or what interrupts are pending.
-fn trap_handler() -> Asm {
+fn trap_handler(zimt: bool) -> Asm {
     // x1 to x7 are saved. These two hold the same thing throughout.
     const RANDOM: u32 = 5;
     const TABLE: u32 = 7;
@@ -476,6 +498,50 @@ fn trap_handler() -> Asm {
     a.li(4, DRAM_BASE ^ USER_WINDOW);
     a.op(XOR, 2, 2, 4);
     a.label("rebased");
+    if zimt {
+        // M-mode can make U-mode's accesses with MPRV.
+        a.op_imm(ADD, 1, 3, -1);
+        a.branch(BEQ, 1, 0, "no_tags");
+        // MXR turns the checks off, but not CHECKTAG.
+        a.li(1, 1 << 19);
+        a.push(csr(CSRRC, 0x300, 1, 0));
+        a.op_imm(SRL, 4, RANDOM, 9);
+        a.op(AND, 4, 4, RANDOM);
+        a.op(AND, 1, 1, 4);
+        a.push(csr(CSRRS, 0x300, 1, 0));
+        a.csrr(4, 0x180);
+        a.op(SLTU, 4, 0, 4);
+        a.op_imm(SLL, 4, 4, 3);
+        a.field(1, RANDOM, 36, 3);
+        a.op(ADD, 4, 4, 1);
+        a.op_imm(SLL, 4, 4, 3);
+        a.op(ADD, 4, 4, TABLE);
+        a.ld(4, SVITTUS, 4);
+        a.push(csr(CSRRW, 0x5c0, 4, 0));
+        a.field(4, RANDOM, 6, 3);
+        a.op_imm(SLL, 4, 4, 3);
+        a.op(ADD, 4, 4, TABLE);
+        a.ld(1, SENVCFGS, 4);
+        a.push(csr(CSRRW, 0x10a, 1, 0));
+        a.ld(1, EXCLUDES, 4);
+        a.push(csr(CSRRW, 0x5c1, 1, 0));
+        a.csrr(4, 0x180);
+        a.branch(BNE, 4, 0, "no_tags");
+        a.branch(BEQ, 3, 0, "tag_pointer");
+        // Whether "direct" will turn MPRV on.
+        a.field(4, RANDOM, 58, 1);
+        a.branch(BEQ, 4, 0, "no_tags");
+        // MTAG_I.
+        a.op_imm(SLL, 4, 4, 40);
+        a.push(csr(CSRRC, 0x300, 4, 0));
+        a.op(AND, 4, 4, RANDOM);
+        a.push(csr(CSRRS, 0x300, 4, 0));
+        a.label("tag_pointer");
+        a.op_imm(SRL, 1, 1, 60);
+        a.op_imm(SLL, 1, 1, 60);
+        a.op(OR, DATA_PTR, DATA_PTR, 1);
+        a.label("no_tags");
+    }
     a.ret(LINK);
 
     // Keeps x2.
@@ -589,6 +655,7 @@ const PTE_PPN_9: u64 = 1 << 19;
 /// Takes an address in DRAM to one where there is nothing.
 const PTE_NOWHERE: u64 = 1 << 28;
 const PTE_RESERVED: u64 = 1 << 54;
+const PTE_MTAG: u64 = 1 << 58;
 const PTE_PBMT: u64 = 1 << 61;
 const PTE_N: u64 = 1 << 63;
 
@@ -660,11 +727,22 @@ struct Slot {
     value: u64,
 }
 
+/// How programs with memory tagging differ from the others.
+#[derive(Clone, Copy, PartialEq)]
+enum Tagging {
+    None,
+    /// PTEs keep their MTAG. The bench can tell from a core's accesses which of two values of
+    /// a PTE it went by, but not if they differ in that alone.
+    Fixed,
+    /// It changes too.
+    Changing,
+}
+
 /// Four address spaces with the same layout and different permissions, defects,
 /// and order of the data pages. Returns the pages, their satps, and the PTEs
 /// that may change.
-fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
-    const TABLES_PER_SPACE: usize = 5;
+fn address_spaces(rng: &mut Rng, tagging: Tagging) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
+    const TABLES_PER_SPACE: usize = 8;
     const ENTRIES: usize = 512;
     const LEAF: u64 = PTE_V | PTE_R | PTE_A | PTE_D;
     const DATA_PAGE: usize = ((DATA - DRAM_BASE) / PAGE) as usize;
@@ -699,12 +777,20 @@ fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
             }
             value
         };
+        // MTAG, on so many of the pages.
+        let mtag = |rng: &mut Rng, percent: u64| {
+            if tagging != Tagging::None && rng.chance(percent) {
+                PTE_MTAG
+            } else {
+                0
+            }
+        };
         for (window, middle, low, user) in [(DRAM_BASE, 1, 2, 0), (USER_WINDOW, 3, 4, PTE_U)] {
             for page in 0..CODE_PAGES {
                 let offset = CODE - DRAM_BASE + page * PAGE;
                 let flags = LEAF | PTE_X | rng.pick(&[0, PTE_W]) | user;
                 let entry = (offset / PAGE) as usize;
-                let value = variant(rng, offset, pte(DRAM_BASE + offset, flags));
+                let value = variant(rng, offset, pte(DRAM_BASE + offset, flags)) | mtag(rng, 25);
                 set(low, entry, value, window + offset, 0);
             }
             let swap = rng.below(2);
@@ -713,16 +799,41 @@ fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
                 let flags = LEAF | rng.pick(&[PTE_W, PTE_W, PTE_W | PTE_X, PTE_X]) | user;
                 let entry = DATA_PAGE + page as usize;
                 let value = variant(rng, offset, pte(DATA + (page ^ swap) * PAGE, flags));
+                let value = value | mtag(rng, 80);
                 set(low, entry, value, window + offset, 0);
             }
             // The same memory again, as superpages.
-            let flags = LEAF | PTE_W | rng.pick(&[0, PTE_X]) | user;
+            let flags = LEAF | PTE_W | rng.pick(&[0, PTE_X]) | user | mtag(rng, 70);
             set(middle, 2, pte(DRAM_BASE, flags), window + 0x40_0000, 1);
             let (giga, va) = [(3, 0xc000_0000), (511, 0xffff_ffff_c000_0000)][(user == 0) as usize];
             set(0, giga, pte(DRAM_BASE, flags), va, 1);
         }
         set(3, 0, pte(table(4), PTE_V), USER_WINDOW, 2);
         set(0, 1, pte(table(3), PTE_V), USER_WINDOW, 2);
+        if tagging != Tagging::None {
+            // For the user window and the superpages. A fence of one address is only for the
+            // one, so they share pages but no PTEs.
+            let root = PAGED_TABLE >> 30;
+            set(0, root as usize, pte(table(5), PTE_V), PAGED_TABLE, 2);
+            for (window, low) in [(USER_WINDOW, 6), (0xc000_0000, 7)] {
+                let va = PAGED_TABLE + (window >> 5);
+                let middle = (va >> 21) as usize % ENTRIES;
+                set(5, middle, pte(table(low), PTE_V), va, 2);
+                for at in [0, 0x40_0000 >> 5] {
+                    for page in 0..2 {
+                        let offset = ((DATA - DRAM_BASE) >> 5) + at + page * PAGE - PAGE;
+                        let mut flags = LEAF | PTE_W | PTE_U;
+                        // Which MXR would make readable.
+                        if rng.chance(15) {
+                            flags ^= PTE_R | PTE_W | PTE_X;
+                        }
+                        let value = variant(rng, offset, pte(TAGS + page * PAGE, flags));
+                        let value = value | mtag(rng, 20);
+                        set(low, (offset / PAGE) as usize, value, va + offset, 0);
+                    }
+                }
+            }
+        }
         // Without these there would be no way back.
         let s_handler = pte(S_HANDLER, LEAF | PTE_X | PTE_G);
         tables[2 * ENTRIES + DATA_PAGE + 2] = s_handler;
@@ -733,14 +844,23 @@ fn address_spaces(rng: &mut Rng) -> (Vec<u64>, Vec<u64>, Vec<Slot>) {
     // Some are wrong from the start.
     for slot in &slots {
         if rng.chance(10) {
-            let flips = &ALL_FLIPS[slot.kind as usize];
+            let flips = &flips_of(slot.kind as usize, tagging);
             memory[((slot.pte - PAGE_TABLES) / 8) as usize] ^= rng.pick(flips);
         }
     }
     (memory, satps, slots)
 }
 
-fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
+fn flips_of(kind: usize, tagging: Tagging) -> [u64; 16] {
+    let mut flips = ALL_FLIPS[kind];
+    // In a pointer it is a page fault, which the bench can see.
+    if tagging == Tagging::Changing || (tagging == Tagging::Fixed && kind == 2) {
+        flips[14] = PTE_MTAG;
+    }
+    flips
+}
+
+fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot], tagging: Tagging) -> Vec<u64> {
     let mut tables = vec![0; SLOTS as usize / 8];
     let mut put = |offset: i32, values: &[u64]| {
         tables[offset as usize / 8..][..values.len()].copy_from_slice(values);
@@ -772,13 +892,58 @@ fn handler_tables(rng: &mut Rng, spaces: &[u64], slots: &[Slot]) -> Vec<u64> {
             pointer | 1 << 39,
             1 << 38,
         ];
-        put(
-            POINTERS + 128 * mode as i32,
-            &[&[pointer; 8], &others[..]].concat(),
-        );
+        let mut pointers = [&[pointer; 8], &others[..]].concat();
+        if tagging != Tagging::None {
+            // To where the tags of what is before are on another page.
+            pointers[2] = pointer - PAGE;
+            pointers[3] = pointer - PAGE;
+            pointers[6] = pointer - PAGE;
+            pointers[7] = pointer + 0x40_0000 - PAGE;
+        }
+        if tagging != Tagging::None && mode == 0 {
+            for (i, pointer) in pointers.iter_mut().enumerate() {
+                let tag = if i % 8 == 5 { rng.below(16) } else { TAG };
+                *pointer = *pointer & !(15 << 60) | tag << 60;
+            }
+            // Where there are no tags, if that is where the pointer leads.
+            pointers[13] |= 15 << 60;
+        }
+        put(POINTERS + 128 * mode as i32, &pointers);
     }
-    for (kind, flips) in ALL_FLIPS.iter().enumerate() {
-        put(FLIPS + 256 * kind as i32, flips);
+    if tagging != Tagging::None {
+        let inside = DATA_POINTER ^ DRAM_BASE ^ USER_WINDOW;
+        let mut svittus = [[BARE_TABLE; 8], [PAGED_TABLE; 8]].concat();
+        // The data is in these tables, or some of it.
+        svittus[5] = DATA_POINTER - (DRAM_BASE >> 5);
+        svittus[6] = PAGED_TABLE;
+        svittus[7] = rng.next();
+        svittus[13] = inside;
+        svittus[14] = BARE_TABLE;
+        svittus[15] = 0xffff_fff0_0000_0000;
+        put(SVITTUS, &svittus);
+        let senvcfgs: Vec<u64> = (0..8)
+            .map(|i| {
+                let pmm = if i == 7 {
+                    rng.below(4)
+                } else {
+                    rng.pick(&[2, 3])
+                };
+                let mode = if i == 6 { rng.below(4) } else { 2 };
+                mode << 34 | pmm << 32 | rng.next() & 0xf0
+            })
+            .collect();
+        put(SENVCFGS, &senvcfgs);
+        let excludes: Vec<u64> = (0..8)
+            .map(|i| {
+                let tag = if i == 5 { rng.below(16) } else { TAG };
+                let excluded = rng.pick(&[0, 1, 0xffff, 0x7fff, rng.0 & 0xffff]);
+                tag << 60 | excluded
+            })
+            .collect();
+        put(EXCLUDES, &excludes);
+    }
+    for kind in 0..ALL_FLIPS.len() {
+        put(FLIPS + 256 * kind as i32, &flips_of(kind, tagging));
     }
     for _ in 0..SLOT_COUNT {
         let slot = &slots[rng.below(slots.len() as u64) as usize];
@@ -812,6 +977,7 @@ struct Generator<'a> {
     /// How much of the code is floating point, in percent. Little of it traps, so a
     /// program with much of it runs further between traps.
     fp_share: u64,
+    zimt: bool,
 }
 
 impl Generator<'_> {
@@ -1018,7 +1184,51 @@ impl Generator<'_> {
                 .pick(&[3, 12, 13, 14, 20, 22, 24, 25, 26, 27, 28, 29, 30, 31])
     }
 
+    /// What is new with memory tagging, and loads that go through TAG_PTR.
+    fn tag_insn(&mut self) -> u32 {
+        const SETTAG: u32 = 0x41;
+        const OTHERS: u32 = 0x43;
+        let (rd, chunks) = (self.rd(), self.rng.below(16) as u32);
+        let base = self.rng.pick(&[DATA_PTR, TAG_PTR, TAG_PTR]);
+        let few = self.rng.pick(&[0, 1, chunks, 15]);
+        match self.rng.below(100) {
+            // Often to where the next doubleword of tags begins.
+            0..=19 => {
+                let imm = match self.rng.below(5) {
+                    0 => self.imm(),
+                    1..=2 => -16 * self.rng.below(16) as i32,
+                    _ => self.imm() & !255,
+                };
+                i_type(imm, DATA_PTR, 0, TAG_PTR, OP_IMM)
+            }
+            20..=29 => r_type(
+                OTHERS,
+                self.rng.pick(&[1, 15, chunks]),
+                base,
+                4,
+                TAG_PTR,
+                OP_SYSTEM,
+            ),
+            30..=54 => r_type(SETTAG, few, base, 4, 0, OP_SYSTEM),
+            55..=74 => r_type(OTHERS, few, base, 4, 0, OP_SYSTEM),
+            75..=84 => r_type(OTHERS, 0, 0, 4, rd, OP_SYSTEM),
+            85..=94 => i_type(self.rng.below(16) as i32 - 8, TAG_PTR, 3, rd, LOAD),
+            95 => i_type(self.data_offset(), 2, 3, rd, LOAD),
+            // The CBOs, mostly cbo.zero.
+            96..=97 => i_type(self.rng.pick(&[0, 1, 2, 4, 4, 4]), base, 2, 0, 0x0f),
+            _ => csr(
+                self.rng.pick(&[1, 2, 3, 5, 6, 7]),
+                self.rng.pick(&[0x5c0, 0x5c1, 0x5c2]),
+                self.reg(),
+                rd,
+            ),
+        }
+    }
+
     fn insn(&mut self) -> u32 {
+        if self.zimt && self.rng.chance(20) {
+            return self.tag_insn();
+        }
         if self.rng.chance(self.fp_share) {
             return self.fp_insn();
         }
@@ -1188,8 +1398,214 @@ impl Generator<'_> {
 /// The program as (address, bytes) pieces. It starts at `DRAM_BASE` and never
 /// ends. `cross_pages` allows deliberate accesses to both data pages at once.
 pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64, Vec<u8>)> {
-    let (page_tables, spaces, slots) = address_spaces(rng);
-    let tables = handler_tables(rng, &spaces, &slots);
+    program(rng, cross_pages, harts, Tagging::None)
+}
+
+/// The same for cores with memory tagging.
+pub fn random_tagging_program(rng: &mut Rng, harts: u64) -> Vec<(u64, Vec<u8>)> {
+    let tagging = if harts == 1 {
+        Tagging::Changing
+    } else {
+        Tagging::Fixed
+    };
+    let mut pieces = program(rng, true, harts, tagging);
+    let tags = (0..2 * PAGE).map(|_| {
+        let mut tag = || if rng.chance(95) { TAG } else { rng.below(16) };
+        (tag() | tag() << 4) as u8
+    });
+    pieces.push((TAGS, tags.collect()));
+    pieces
+}
+
+/// U-mode loads with a wrong tag, by an instruction that is on two pages of code. `exempt` says
+/// which of them have MTAG. Before that, with MXR set, a load reads the tag from a page that
+/// can only be executed, which leaves the page in the TLB, and then CHECKTAG looks for it. Both trap to `.`, but for a load that is not checked.
+pub fn straddling_load(exempt: [bool; 2]) -> Vec<(u64, Vec<u8>)> {
+    const A: u32 = 5;
+    const B: u32 = 6;
+    /// Where nothing is mapped until the CHECKTAG has trapped.
+    const TABLE: u64 = PAGE_TABLES;
+    let code = DRAM_BASE + 4 * PAGE - 10;
+    let tag = PAGED_TABLE + (DATA >> 5);
+    let mut a = Asm::default();
+    a.li(A, PAGED_TABLE >> 32);
+    a.op_imm(SLL, A, A, 32);
+    a.push(csr(CSRRW, 0x5c0, A, 0));
+    a.op_imm(ADD, A, 0, 0b1010);
+    a.op_imm(SLL, A, A, 32);
+    a.push(csr(CSRRW, 0x10a, A, 0));
+    a.op_imm(ADD, A, 0, 8);
+    a.op_imm(SLL, A, A, 60);
+    a.li(B, TABLE >> 12);
+    a.op(OR, A, A, B);
+    a.push(csr(CSRRW, 0x180, A, 0));
+    a.li(A, DRAM_BASE + 0x200);
+    a.push(csr(CSRRW, 0x305, A, 0));
+    // MXR.
+    a.li(A, 1 << 19);
+    a.push(csr(CSRRS, 0x300, A, 0));
+    // The tag's address, in B, and the data's in A.
+    a.li(B, tag >> 16);
+    a.op_imm(SLL, B, B, 16);
+    a.li(A, tag & 0xffff);
+    a.op(OR, B, B, A);
+    a.li(A, code);
+    a.push(csr(CSRRW, 0x341, A, 0));
+    a.li(A, DATA);
+    a.push(MRET);
+    let start = a.finish();
+    assert!(start.len() < 0x200);
+
+    // After the first trap, without MXR and with the tags readable.
+    let mut a = Asm::default();
+    a.li(A, 1 << 19);
+    a.push(csr(CSRRC, 0x300, A, 0));
+    a.li(A, TABLE + 4 * PAGE + 8 * ((DATA >> 5) >> 12 & 511));
+    a.ld(B, 0, A);
+    a.op_imm(OR, B, B, (PTE_R | PTE_W) as i32);
+    a.sd(B, 0, A);
+    a.push(SFENCE_VMA);
+    a.li(A, DRAM_BASE + 0x300);
+    a.push(csr(CSRRW, 0x305, A, 0));
+    a.li(A, DATA);
+    a.li(B, code + 8);
+    a.push(csr(CSRRW, 0x341, B, 0));
+    a.push(MRET);
+    let handler = a.finish();
+    assert!(handler.len() < 0x100);
+
+    let tables = tagging_tables(exempt, PTE_X);
+    let checktag = r_type(0x43, 0, A, 4, 0, OP_SYSTEM);
+    let load = i_type(0, A, 3, B, LOAD);
+    let peek = i_type(0, B, 3, B, LOAD);
+    let user = [peek, checktag, load, ECALL];
+    let bytes = |words: Vec<u64>| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    vec![
+        (DRAM_BASE, start),
+        (DRAM_BASE + 0x200, handler),
+        (DRAM_BASE + 0x300, jal(0, 0).to_le_bytes().to_vec()),
+        (code, user.iter().flat_map(|w| w.to_le_bytes()).collect()),
+        // Of no chunk whose pointer has tag 0.
+        (TAGS + PAGE, vec![0x33; 16]),
+        (TABLE, bytes(tables)),
+    ]
+}
+
+/// Page tables at `PAGE_TABLES` for two pages of code, the fourth and fifth of RAM, one of
+/// data at `DATA`, and one of its tags, whose PTE has the flags `tags`.
+fn tagging_tables(exempt: [bool; 2], tags: u64) -> Vec<u64> {
+    const TABLE: u64 = PAGE_TABLES;
+    let tag = PAGED_TABLE + (DATA >> 5);
+    let pte = |address: u64, flags: u64| address >> 12 << 10 | flags;
+    let leaf = PTE_V | PTE_A | PTE_D | PTE_U;
+    let mut tables = vec![0; 5 * 512];
+    let mut set = |table: usize, entry: u64, value: u64| {
+        tables[512 * table + (entry & 511) as usize] = value;
+    };
+    set(0, DATA >> 30, pte(TABLE + PAGE, PTE_V));
+    set(1, DATA >> 21, pte(TABLE + 2 * PAGE, PTE_V));
+    for page in [3, 4] {
+        let mtag = if exempt[page as usize - 3] {
+            PTE_MTAG
+        } else {
+            0
+        };
+        let flags = leaf | PTE_R | PTE_X | mtag;
+        set(2, page, pte(DRAM_BASE + page * PAGE, flags));
+    }
+    set(2, DATA >> 12, pte(DATA, leaf | PTE_R | PTE_W | PTE_MTAG));
+    set(0, tag >> 30, pte(TABLE + 3 * PAGE, PTE_V));
+    set(3, tag >> 21, pte(TABLE + 4 * PAGE, PTE_V));
+    set(4, tag >> 12, pte(TAGS + PAGE, leaf | tags));
+
+    tables
+}
+
+/// U-mode sets a tag, then runs `after` instructions up to the end of a page of code and one on
+/// the next. The TLBs are emptied each time, so the walk for that page comes at some point
+/// while the tag is being written.
+pub fn settag_before_page(after: u64) -> Vec<(u64, Vec<u8>)> {
+    const A: u32 = 5;
+    const B: u32 = 6;
+    let code = DRAM_BASE + 4 * PAGE - 4 * (after + 1);
+    let mut a = Asm::default();
+    a.li(A, PAGED_TABLE >> 32);
+    a.op_imm(SLL, A, A, 32);
+    a.push(csr(CSRRW, 0x5c0, A, 0));
+    a.op_imm(ADD, A, 0, 0b1010);
+    a.op_imm(SLL, A, A, 32);
+    a.push(csr(CSRRW, 0x10a, A, 0));
+    a.op_imm(ADD, A, 0, 8);
+    a.op_imm(SLL, A, A, 60);
+    a.li(B, PAGE_TABLES >> 12);
+    a.op(OR, A, A, B);
+    a.push(csr(CSRRW, 0x180, A, 0));
+    a.li(A, DRAM_BASE + 0x200);
+    a.push(csr(CSRRW, 0x305, A, 0));
+    a.li(A, DRAM_BASE + 0x200);
+    a.push(i_type(0, A, 0, 0, 0x67));
+    let start = a.finish();
+    assert!(start.len() < 0x200);
+
+    let mut a = Asm::default();
+    a.push(SFENCE_VMA);
+    a.li(B, code);
+    a.push(csr(CSRRW, 0x341, B, 0));
+    a.li(A, DATA);
+    a.push(MRET);
+
+    let mut user = vec![r_type(0x41, 0, A, 4, 0, OP_SYSTEM)];
+    user.extend((0..after).map(|_| i_type(0, 0, 0, 0, OP_IMM)));
+    user.push(ECALL);
+    let tables = tagging_tables([false; 2], PTE_R | PTE_W);
+    vec![
+        (DRAM_BASE, start),
+        (DRAM_BASE + 0x200, a.finish()),
+        (code, user.iter().flat_map(|w| w.to_le_bytes()).collect()),
+        (
+            PAGE_TABLES,
+            tables.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ),
+    ]
+}
+
+/// Harts that each set the tag of a chunk again and again, and check it. Two of the tags are
+/// in one byte. It traps only if a hart loses a tag, and never ends.
+pub fn tag_race() -> Vec<(u64, Vec<u8>)> {
+    const COUNT: u32 = 5;
+    const POINTER: u32 = 6;
+    const TAGGED: u32 = 7;
+    let mut a = Asm::default();
+    a.li(COUNT, BARE_TABLE);
+    a.push(csr(CSRRW, 0x5c0, COUNT, 0));
+    // MT_MODE and PMM.
+    a.op_imm(ADD, COUNT, 0, 0b1010);
+    a.op_imm(SLL, COUNT, COUNT, 32);
+    a.push(csr(CSRRW, 0x10a, COUNT, 0));
+    a.csrr(COUNT, 0xf14);
+    a.op_imm(SLL, COUNT, COUNT, 4);
+    a.li(POINTER, DATA);
+    a.op(ADD, POINTER, POINTER, COUNT);
+    // This and what follows it are U-mode's.
+    let user = a.code.len() as u64 + 6;
+    a.li(COUNT, DRAM_BASE + 4 * user);
+    a.push(csr(CSRRW, 0x341, COUNT, 0));
+    a.push(MRET);
+    assert_eq!(a.code.len() as u64, user);
+    a.label("again");
+    a.op_imm(ADD, COUNT, COUNT, 1);
+    a.op_imm(SLL, TAGGED, COUNT, 60);
+    a.op(ADD, TAGGED, TAGGED, POINTER);
+    a.push(r_type(0x41, 0, TAGGED, 4, 0, OP_SYSTEM));
+    a.push(r_type(0x43, 0, TAGGED, 4, 0, OP_SYSTEM));
+    a.jump(0, "again");
+    vec![(DRAM_BASE, a.finish())]
+}
+
+fn program(rng: &mut Rng, cross_pages: bool, harts: u64, tagging: Tagging) -> Vec<(u64, Vec<u8>)> {
+    let zimt = tagging != Tagging::None;
+    let (page_tables, spaces, slots) = address_spaces(rng, tagging);
+    let tables = handler_tables(rng, &spaces, &slots, tagging);
     let seed = rng.next();
     let mut scratch = Vec::new();
     for hart in 0..harts {
@@ -1262,6 +1678,7 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
         rng,
         cross_pages,
         fp_share,
+        zimt,
     };
     let mut code = generator.code();
     code.resize(code.len().next_multiple_of(4), 0xff);
@@ -1271,7 +1688,7 @@ pub fn random_program(rng: &mut Rng, cross_pages: bool, harts: u64) -> Vec<(u64,
     code.extend(jal((CODE as i64 - end as i64) as i32, 0).to_le_bytes());
     code.extend(landing);
 
-    let handler = trap_handler().finish();
+    let handler = trap_handler(zimt).finish();
     assert!(handler.len() as u64 <= CODE - HANDLER);
     assert!(code.len() as u64 <= CODE_PAGES * PAGE);
     let data = (0..2 * PAGE / 8).map(|i| match rng.below(3) {

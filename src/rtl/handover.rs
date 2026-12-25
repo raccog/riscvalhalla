@@ -178,6 +178,9 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
 /// Makes a system for `RtlCore::new` whose cores go on where these harts are, or a few steps
 /// further on, and takes their bus. They must have been narrowed to what the core has.
 pub fn hand_over(harts: &mut Harts) -> Result<Hart, String> {
+    if harts.hart(0).csrs.zimt {
+        return Err("the state of memory tagging cannot be handed over".into());
+    }
     let at = |id: usize| ROM.start + (1 + id as u64) * PART;
     let mut parts = Vec::new();
     for _ in 0..SOON {

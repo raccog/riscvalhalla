@@ -7,7 +7,8 @@ module soc
     parameter string BOOT_ROM        = "",
     parameter int    CLOCKS_PER_TICK = 4,
     parameter int    DRAM_BITS       = 27,  // of its size in bytes: 128 MiB
-    parameter int    HARTS           = 1
+    parameter int    HARTS           = 1,
+    parameter bit    ZIMT            = 1'b1   // memory tagging
 ) (
     input  logic clk,
     input  logic rst,
@@ -87,6 +88,7 @@ module soc
         .clk,
         .rst,
         .reset_pc(64'h1000),
+        .zimt(ZIMT),
         .fence_i(fence_i[h]),
         .imem_req_valid(imem_req_valid[h]),
         .imem_req_ready(imem_req_ready[h]),

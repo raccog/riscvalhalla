@@ -53,6 +53,9 @@ package riscv_pkg;
     UNIT_AMO,
     UNIT_CBO,       // CBO.CLEAN, CBO.FLUSH and CBO.INVAL
     UNIT_CBO_ZERO,
+    UNIT_SETTAG,    // Zimt's, which are the other only while tagging is on
+    UNIT_CHECKTAG,
+    UNIT_GENTAG,
     UNIT_CSR,
     UNIT_ECALL,
     UNIT_EBREAK,
@@ -174,7 +177,8 @@ package riscv_pkg;
     logic [63:0] imm;
   } ctrl_t;
 
-  // A leaf page-table entry, as the TLBs keep it.
+  // A leaf page-table entry, as the TLBs keep it. MTAG and whether the memory is I/O are
+  // for Zimt alone.
   typedef struct packed {
     logic d, u, x, w, r;
   } permissions_t;
@@ -183,6 +187,8 @@ package riscv_pkg;
     logic [1:0]   level;  // 0 for a 4 KiB page, 1 for 2 MiB, 2 for 1 GiB
     logic [43:0]  ppn;
     permissions_t may;
+    logic         mtag;
+    logic         io;
   } leaf_t;
 
   typedef struct packed {
@@ -292,6 +298,10 @@ package riscv_pkg;
   localparam logic [5:0] EXC_INSTR_PAGE       = 6'd12;
   localparam logic [5:0] EXC_LOAD_PAGE        = 6'd13;
   localparam logic [5:0] EXC_STORE_PAGE       = 6'd15;
+  localparam logic [5:0] EXC_SOFTWARE_CHECK   = 6'd18;
+
+  // What a software-check exception for a wrong tag has in xtval.
+  localparam logic [63:0] TAG_MISMATCH = 64'd4;
 
   // What a debugger can have the core stop at (Sdtrig): an instruction at `address`, or a
   // load or store there, in the modes given.
@@ -346,6 +356,10 @@ package riscv_pkg;
   localparam logic [11:0] CSR_STVAL         = 12'h143;
   localparam logic [11:0] CSR_SIP           = 12'h144;
   localparam logic [11:0] CSR_SATP          = 12'h180;
+  // Zimt's have no numbers yet, so these are custom ones; see src/csr.rs.
+  localparam logic [11:0] CSR_SVITTU           = 12'h5c0;
+  localparam logic [11:0] CSR_SENVMTAGEXCLUDE0 = 12'h5c1;
+  localparam logic [11:0] CSR_SENVMTAGEXCLUDE1 = 12'h5c2;
   localparam logic [11:0] CSR_MSTATUS       = 12'h300;
   localparam logic [11:0] CSR_MISA          = 12'h301;
   localparam logic [11:0] CSR_MEDELEG       = 12'h302;

@@ -253,9 +253,6 @@ fn parse_args() -> Result<Args, String> {
 
     let opensbi = opensbi.ok_or_else(|| USAGE.to_string())?;
     let kernel = kernel.ok_or_else(|| USAGE.to_string())?;
-    if zimt && rtl {
-        return Err("--zimt is only for the simulator: the core does not have it".to_string());
-    }
     if harts > 1 && !rtl {
         return Err("--harts needs --rtl: the simulator has one hart".to_string());
     }
@@ -327,6 +324,7 @@ impl Machine {
             no_caches: args.no_caches,
             latency: args.latency,
             harts: args.harts,
+            zimt: args.zimt,
             ..RtlOptions::default()
         };
         Ok(Self::Rtl {

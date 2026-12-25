@@ -167,6 +167,8 @@ module contents
       logic [26-INDEX_BITS:0] tag;
       logic [43:0]            ppn;
       permissions_t           may;
+      logic                   mtag;
+      logic                   io;
     } l2_tlb_entry_t;
 
     // As in btb.sv.
@@ -178,7 +180,9 @@ module contents
       logic [38:1] target;
     } btb_entry_t;
 
+    /* verilator lint_off UNUSEDSIGNAL */
     l2_tlb_entry_t l2_entry;
+    /* verilator lint_on UNUSEDSIGNAL */
     btb_entry_t    branch;
     logic [31:0]   counters;
     longint        returns[RETURNS];

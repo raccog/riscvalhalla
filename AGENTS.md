@@ -229,10 +229,10 @@ below.
 
 ## Memory tagging
 
-`--zimt` (`simulate` and `linux`), or `Csrs::enable_zimt` after any `narrow`, adds the
+`--zimt` (`simulate`, `linux` and `rtl`), or `Csrs::enable_zimt` after any `narrow`, adds the
 draft Zimt extension v0.51 with 4-bit tags kept in a table in virtual memory (Svatag).
 Only U-mode's loads and stores are checked, and precisely. There is no 7-bit mode, and
-no tagging for S-mode or M-mode. The core does not have it yet.
+no tagging for S-mode or M-mode. The RTL core has it too, where its input `zimt` is 1.
 
 It is off by default, and not among the extensions listed below, since ADDTAG changes what
 a Zimop instruction does even where tagging is off, and neither Spike nor Sail has it. So
@@ -247,6 +247,29 @@ To use it, S-mode points `svittu` at the table, sets `senvcfg.MT_MODE` (bits 35:
 and `senvcfg.PMM` to `10` or `11`, without which there are no checks, and sets MTAG on the pages
 to check. On a page of code, MTAG instead exempts the accesses that its instructions make.
 A wrong tag is a software-check exception (cause 18) with 4 in `stval`.
+
+In the core, `zimt` is a constant: `soc.sv` has a parameter `ZIMT` for it, 1 by default, and
+the test bench has `RtlOptions::zimt`, off by default since the arch tests expect Zimop.
+
+- The memory stage does the checks, in a state machine (`TAG_PAGES` and on) that an
+  instruction goes through before its access is made as ever. Each page of the access is
+  translated, for its MTAG and to keep out of the table. Then the address of its tags is
+  translated and the doubleword with them read from the data cache, or two. This waits until
+  commit is empty.
+- With data and tags in the cache, a load or store that is checked takes 4 cycles longer, and
+  one that is not takes 1 longer while tagging is on. While it is off nothing does.
+- The TLBs keep MTAG and whether the page is I/O. Fetch passes MTAG along with each doubleword
+  of code, as the TLB may have lost the page by the time that the instruction makes its access.
+- SETTAG only finds its addresses there. Commit reads and writes each doubleword of tags as it
+  does for an AMO, with the bus held in between, so two harts can set two tags in one byte.
+- GENTAG and the simulator draw from the same shift register, so lockstep compares its tags.
+- `random_tagging_programs` in `tests/rtl.rs` runs random programs with a table of tags on
+  one core and two, and fails if one of the things it is for never came up. MTAG changes
+  only in those for one core: with two, the bench cannot tell which of two PTEs a core went by
+  if they differ in that alone.
+  `RTL_HARTS=2` leaves out the runs on one core. SETTAG has
+  `harts_set_tags_in_one_byte` and `walks_wait_for_settag`.
+- `rtl::handover` refuses a hart with memory tagging.
 
 ## Lockstep
 
@@ -950,7 +973,7 @@ make soc-linux NET=1 NET_ARGS='--www DIR' BOARD_ARGS="--input 'wget http://10.0.
 ### What the core has: the `rtl` profile
 
 `IsaSubset::RTL` has everything that RVA22U64 and RVA22S64 require. V and H are not
-planned, for the core or the simulator. Beyond RVA22 it has Zicond, Zimop, Zcmop, Zcb,
+planned, for the core or the simulator. Memory tagging is not part of it. Beyond RVA22 it has Zicond, Zimop, Zcmop, Zcb,
 Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf with two hpmcounters, Ssnpm and Supm. The
 full hart has the same extensions and counters, but also `tselect`, `tdata1` and `tdata2`
 (with no trigger behind them), waits in WRS.NTO, and can delegate two more exceptions. Neither has PMP, Smstateen, Ssstateen or

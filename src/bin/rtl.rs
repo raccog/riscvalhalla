@@ -17,6 +17,7 @@ Options:
   --latency <N>    Make memory answer after N cycles
   --harts <N>      Run it on up to 3 cores
   --no-caches      Run the core without its caches
+  --zimt           Give the core memory tagging
   --vcd <file>     Write a waveform
   --spike          Check against Spike instead (needs --features spike)
   --unchecked      Check against nothing
@@ -47,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
             "--harts" => options.harts = number(value()?)? as usize,
             "--latency" => options.latency = number(value()?)?,
             "--no-caches" => options.no_caches = true,
+            "--zimt" => options.zimt = true,
             "--vcd" => options.vcd = Some(value()?.into()),
             "--max-steps" => max_steps = number(value()?)?,
             "-h" | "--help" => return Err(USAGE.to_string()),
