@@ -31,6 +31,11 @@ impl Harts {
             hart.hw_ad_update = first.hw_ad_update;
             harts.push(hart);
         }
+        Self::of(harts)
+    }
+
+    /// The first of these has the bus, and the others have an empty one.
+    pub fn of(harts: Vec<Hart>) -> Self {
         Self {
             harts,
             now: 0,

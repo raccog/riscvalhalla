@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use riscvalhalla::Hart;
+use riscvalhalla::harts::Harts;
 use riscvalhalla::rtl::contents::Contents;
-use riscvalhalla::rtl::handover::{ROM, hand_over};
+use riscvalhalla::rtl::handover::{ROM, can_hand_back, hand_back, hand_over};
 use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
@@ -23,6 +24,10 @@ const STEP_LIMIT: u64 = 20_000;
 /// The first instruction has to be there in this time. When the simulator has begun, the
 /// cores first have to load their registers from a ROM.
 const START_LIMIT: u64 = 50_000;
+
+/// How many earlier programs are kept to go back to, from before the last skips. Each has two
+/// copies of the memory that the program uses.
+const KEPT: usize = 4;
 
 /// About what the board's DDR2 takes, in cycles.
 pub const DEFAULT_LATENCY: u64 = 16;
@@ -143,11 +148,20 @@ struct View {
     typed: usize,
 }
 
+/// How the program got to where the RTL cores began.
+enum Way {
+    /// It is where it starts.
+    Start,
+    /// The simulator made this many steps from there.
+    Steps(u64),
+    /// It made them from where another `Sim` still is, or was if that is no longer kept.
+    From(Option<Box<Sim>>, u64),
+}
+
 pub struct Sim {
     pub program: Rc<Program>,
     pub config: Config,
-    /// Steps that the simulator made before the RTL cores began.
-    skipped: Option<u64>,
+    way: Way,
     core: RtlCore,
     harts: Vec<HartView>,
     /// The registers at the last `mark`.
@@ -181,8 +195,46 @@ impl Sim {
     pub fn after(mut skip: Skip) -> Result<Self, String> {
         let system = hand_over(&mut skip.harts)?;
         let mut sim = Self::start(system, skip.program, &skip.config, skip.console)?;
-        sim.skipped = Some(skip.steps);
+        sim.way = Way::Steps(skip.steps);
         Ok(sim)
+    }
+
+    /// Keeps the program from before the skip, from where the simulator has made its steps.
+    pub fn keep_earlier(&mut self, earlier: Box<Self>) {
+        let Way::Steps(steps) = self.way else {
+            panic!("there was no skip");
+        };
+        self.way = Way::From(Some(earlier), steps);
+        let mut oldest = self;
+        for _ in 0..KEPT {
+            match &mut oldest.way {
+                Way::From(Some(earlier), _) => oldest = earlier,
+                _ => return,
+            }
+        }
+        if let Way::From(earlier, _) = &mut oldest.way {
+            *earlier = None;
+        }
+    }
+
+    /// Harts of the simulator that are where the cores are. For that these may have to go on
+    /// for a few cycles, until none has made only a part of an instruction's accesses. What
+    /// was typed for later cycles they get now.
+    pub fn hand_back(&mut self) -> Result<Harts, String> {
+        let start = self.cycles();
+        while !can_hand_back(&self.core) {
+            if self.ended.is_some() || self.cycles() - start > STEP_LIMIT {
+                return Err("The simulator cannot go on from here.".into());
+            }
+            self.cycle();
+        }
+        self.contents = self.core.machine.model.contents();
+        let mut harts = hand_back(&mut self.core)?;
+        if let Some(uart) = harts.current().bus.uart_mut() {
+            let left = self.typed[self.typed_given..].iter();
+            left.for_each(|(_, text)| text.bytes().for_each(|byte| uart.push_rx(byte)));
+        }
+        Ok(harts)
     }
 
     fn start(
@@ -212,7 +264,7 @@ impl Sim {
         let mut sim = Self {
             program,
             config: config.clone(),
-            skipped: None,
+            way: Way::Start,
             core,
             harts,
             before: Vec::new(),
@@ -327,24 +379,48 @@ impl Sim {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.cycles() > self.began
+        self.cycles() > self.first() || matches!(self.way, Way::From(Some(_), _))
+    }
+
+    /// The first cycle that it can go back to. That is where it began, if it can do so again.
+    fn first(&self) -> u64 {
+        match self.way {
+            Way::From(None, _) => self.history.first().map_or(self.cycles(), |first| first.0),
+            _ => self.began,
+        }
     }
 
     /// Goes back to a state from before the place to go to, or to the start. The goal that it
-    /// returns leads from there to that place.
+    /// returns leads from there to that place. If it is at the start already, that is before
+    /// the skip there.
     pub fn go_back(&mut self, back: Back) -> Result<Goal, String> {
+        let first = self.first();
+        if self.cycles() <= first {
+            if let Way::From(earlier, _) = &mut self.way
+                && let Some(mut earlier) = earlier.take()
+            {
+                earlier.before = std::mem::take(&mut self.before);
+                earlier.contents_before = self.contents_before.clone();
+                *self = *earlier;
+            }
+            return Ok(Goal::ToCycle(self.cycles()));
+        }
         let goal = match back {
             Back::Cycles(count) => {
                 let target = self.cycles().saturating_sub(count);
-                Goal::ToCycle(target.max(self.began))
+                Goal::ToCycle(target.max(first))
             }
             Back::Instructions { hart, count } => {
                 // If none finishes just now, the last one that did is the first on the way.
                 let finishes = self.probe(hart).stage(Stage::Write).valid;
                 let next = self.harts[hart].written + !finishes as u64;
-                match next.saturating_sub(count) {
-                    0 => Goal::ToCycle(self.began),
-                    nth => Goal::ToFinish { hart, nth },
+                let nth = next.saturating_sub(count);
+                let is_lost = |(_, view): (u64, &View)| view.harts[hart].written >= nth;
+                let can_restart = !matches!(self.way, Way::From(None, _));
+                if nth == 0 || (!can_restart && self.history.first().is_none_or(is_lost)) {
+                    Goal::ToCycle(first)
+                } else {
+                    Goal::ToFinish { hart, nth }
                 }
             }
         };
@@ -360,9 +436,15 @@ impl Sim {
             self.ended = None;
         } else {
             let program = self.program.clone();
-            let mut start = match self.skipped {
-                Some(steps) => Self::after(Skip::again(program, &self.config, steps)?)?,
-                None => Self::new(program, &self.config)?,
+            let mut start = match &mut self.way {
+                Way::Start => Self::new(program, &self.config)?,
+                Way::Steps(steps) => Self::after(Skip::again(program, &self.config, *steps)?)?,
+                Way::From(earlier, steps) => {
+                    let from = earlier.as_mut().expect("the history goes back this far");
+                    let mut start = Self::after(Skip::onward_again(from, *steps)?)?;
+                    start.keep_earlier(earlier.take().unwrap());
+                    start
+                }
             };
             start.typed = std::mem::take(&mut self.typed);
             start.before = std::mem::take(&mut self.before);

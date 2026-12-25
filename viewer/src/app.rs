@@ -49,7 +49,7 @@ pub struct App {
     source: Option<Source>,
     place: Option<Place>,
     pub sim: Option<Sim>,
-    /// While it is on its way there, in place of `sim`.
+    /// While it is on its way there. If it goes on from `sim`, that waits.
     pub skip: Option<Skip>,
     error: Option<String>,
     goal: Option<Goal>,
@@ -182,10 +182,12 @@ impl App {
             Ok(true) => self.begin(),
             Err(message) => {
                 self.error = Some(message);
-                self.place = None;
                 let program = skip.program.clone();
                 self.skip = None;
-                self.sim = Sim::new(program, &self.config).ok();
+                if self.sim.is_none() {
+                    self.place = None;
+                    self.sim = Sim::new(program, &self.config).ok();
+                }
             }
         }
     }
@@ -195,12 +197,23 @@ impl App {
         let Some(mut skip) = self.skip.take() else {
             return;
         };
-        // The core that is there is the one to look at.
-        self.hart = skip.harts.current().id;
+        let hart = skip.harts.current().id;
         match Sim::after(skip) {
-            Ok(sim) => self.sim = Some(sim),
+            Ok(mut sim) => {
+                if let Some(earlier) = self.sim.take() {
+                    sim.keep_earlier(Box::new(earlier));
+                }
+                self.sim = Some(sim);
+                // The core that is there is the one to look at.
+                self.hart = hart;
+            }
             Err(message) => self.error = Some(message),
         }
+    }
+
+    /// The core that is shown.
+    pub fn hart(&self) -> usize {
+        self.hart
     }
 
     pub fn is_running(&self) -> bool {
@@ -214,7 +227,9 @@ impl App {
     fn start(&mut self, goal: Goal) {
         if let Some(sim) = &mut self.sim
             && sim.ended.is_none()
+            && self.skip.is_none()
         {
+            self.error = None;
             sim.mark();
             self.goal = Some(goal);
             self.owed = 0.0;
@@ -224,7 +239,9 @@ impl App {
     fn start_back(&mut self, back: Back) {
         if let Some(sim) = &mut self.sim
             && sim.can_go_back()
+            && self.skip.is_none()
         {
+            self.error = None;
             sim.mark();
             match sim.go_back(back) {
                 Ok(goal) => self.goal = Some(goal),
@@ -247,8 +264,18 @@ impl App {
         }
     }
 
-    /// Starts the program again, and takes the simulator to the target.
+    /// Takes the simulator on to the target.
     fn skip_to_target(&mut self) {
+        let Some(sim) = &mut self.sim else { return };
+        self.error = None;
+        match Skip::onward(sim, &Place::Code(self.target.clone())) {
+            Ok(skip) => self.skip = Some(skip),
+            Err(message) => self.target_error = Some(message),
+        }
+    }
+
+    /// Starts the program again, and takes the simulator to the target.
+    fn skip_from_start(&mut self) {
         let place = Place::Code(self.target.clone());
         let Some(sim) = &self.sim else { return };
         match (sim.program.symbols.find(&self.target), self.source.clone()) {
@@ -332,8 +359,8 @@ impl App {
             {
                 self.open(Source::Elf(path), None);
             }
-            let loaded = self.sim.is_some();
-            let can_go = self.sim.as_ref().is_some_and(|sim| sim.ended.is_none());
+            let loaded = self.sim.is_some() && self.skip.is_none();
+            let can_go = loaded && !self.has_ended();
             let running = self.goal.is_some();
             let restart = ui.add_enabled(self.source.is_some(), Button::new("Restart"));
             let from = match self.place {
@@ -361,15 +388,17 @@ impl App {
             if step(ui, "Step instruction", hint) {
                 self.start(Goal::instructions(self.hart, self.count));
             }
-            let can_go_back = self.sim.as_ref().is_some_and(Sim::can_go_back);
+            let can_go_back = loaded && self.sim.as_ref().is_some_and(Sim::can_go_back);
             let back = |ui: &mut Ui, text: &str, hint: &str| {
                 let button = ui.add_enabled(can_go_back && !running, Button::new(text));
                 button.on_hover_text(hint).clicked()
             };
-            if back(ui, "Back cycle", "Undoes one clock cycle (left arrow)") {
+            let hint = "Undoes one clock cycle, or the skip to here (left arrow)";
+            if back(ui, "Back cycle", hint) {
                 self.start_back(Back::Cycles(self.count));
             }
-            let hint = "To where the instruction or trap before had just finished (up arrow)";
+            let hint = "To where the instruction or trap before had just finished, or to before \
+                        the skip to here (up arrow)";
             if back(ui, "Back instruction", hint) {
                 self.start_back(Back::Instructions {
                     hart: self.hart,
@@ -407,12 +436,18 @@ impl App {
             if run_to.on_hover_text(hint).clicked() || (entered && can_run_to) {
                 self.run_to_target();
             }
-            let hint = "Starts the program again, and lets the simulator run it until a core \
-                        first gets there. That is hundreds of times as fast as the RTL core, \
-                        which goes on from there with empty caches.";
-            let skip_to = ui.add_enabled(can_run_to || self.has_ended(), Button::new("Skip to"));
+            let hint = "Lets the simulator take the program on from here until a core gets \
+                        there. That is hundreds of times as fast as the RTL core, which goes on \
+                        from there with empty caches.";
+            let skip_to = ui.add_enabled(can_run_to, Button::new("Skip to"));
             if skip_to.on_hover_text(hint).clicked() {
                 self.skip_to_target();
+            }
+            let hint = "The same from the start of the program";
+            let can_skip = loaded && !running && !self.target.trim().is_empty();
+            let skip = ui.add_enabled(can_skip, Button::new("Skip from start"));
+            if skip.on_hover_text(hint).clicked() {
+                self.skip_from_start();
             }
 
             if let Some(sim) = &self.sim
@@ -435,7 +470,7 @@ impl App {
             ui.colored_label(palette.status(Status::Dropped), error);
         }
         if let Some(skip) = &self.skip {
-            let mut stop = false;
+            let (mut stop, mut cancel) = (false, false);
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&skip.program.name);
                 ui.separator();
@@ -447,10 +482,17 @@ impl App {
                     .button("Begin here")
                     .on_hover_text("The RTL core goes on from where the simulator is now")
                     .clicked();
+                cancel = self.sim.is_some()
+                    && (ui.button("Cancel"))
+                        .on_hover_text("Stays where the RTL core is")
+                        .clicked();
             });
             if stop {
                 self.begin();
+            } else if cancel {
+                self.skip = None;
             }
+            return;
         }
         let Some(sim) = &self.sim else { return };
         ui.horizontal_wrapped(|ui| {
@@ -494,6 +536,13 @@ impl App {
                 ui.colored_label(palette.status(status), text);
             }
         });
+    }
+
+    /// While the simulator goes on, what is shown is where it began.
+    fn fade(&self, ui: &mut Ui) {
+        if self.skip.is_some() {
+            ui.disable();
+        }
     }
 
     fn stages(&self, ui: &mut Ui, sim: &Sim) {
@@ -592,7 +641,7 @@ impl App {
             let edit = TextEdit::singleline(&mut self.input)
                 .hint_text("Type a line for the program")
                 .desired_width(260.0);
-            let response = ui.add(edit);
+            let response = ui.add_enabled(self.skip.is_none(), edit);
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 sim.send(&format!("{}\n", self.input));
                 self.input.clear();
@@ -602,7 +651,11 @@ impl App {
         let scroll = ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink(false);
-        scroll.show(ui, |ui| written(ui, &sim.console));
+        let console = self
+            .skip
+            .as_ref()
+            .map_or(&sim.console, |skip| &skip.console);
+        scroll.show(ui, |ui| written(ui, console));
     }
 }
 
@@ -925,6 +978,7 @@ impl eframe::App for App {
                 .size_range(230.0..=420.0);
             registers.show(ui, |ui| {
                 ui.add_space(4.0);
+                self.fade(ui);
                 self.registers(ui);
             });
             let console = Panel::bottom("console").resizable(true).default_size(120.0);
@@ -934,13 +988,14 @@ impl eframe::App for App {
             });
         }
         CentralPanel::default().show(ui, |ui| match (&self.sim, &self.skip) {
-            (_, Some(skip)) => {
+            (None, Some(skip)) => {
                 let scroll = ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink(false);
                 scroll.show(ui, |ui| written(ui, &skip.console));
             }
-            (Some(sim), None) => {
+            (Some(sim), _) => {
+                self.fade(ui);
                 self.stages(ui, sim);
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);

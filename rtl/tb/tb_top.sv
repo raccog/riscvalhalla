@@ -343,6 +343,17 @@ module tb_top
         25: {addr, value} = {CSR_STIMECMP, core.csr.stimecmp_q};
         26: {addr, value} = {CSR_MHPMEVENT3, core.csr.event_csr(core.csr.event_q[0])};
         27: {addr, value} = {CSR_MHPMEVENT3 + 12'd1, core.csr.event_csr(core.csr.event_q[1])};
+        // A list of its own, as nothing can be compared with counts of cycles. The counters
+        // of events are a cycle late, and here they have caught up.
+        32: {addr, value} = {CSR_MCYCLE, core.csr.mcycle_q};
+        33: {addr, value} = {CSR_MHPMCOUNTER3, core.csr.hpm_q[0] + 64'(core.csr.tick_q[0])};
+        34: {addr, value} = {CSR_MHPMCOUNTER3 + 12'd1, core.csr.hpm_q[1] + 64'(core.csr.tick_q[1])};
+        35: {addr, value} = {CSR_MHPMEVENT3, core.csr.event_csr(core.csr.event_q[0])
+            | {core.csr.overflows[0], 63'b0}};
+        36: {addr, value} = {CSR_MHPMEVENT3 + 12'd1, core.csr.event_csr(core.csr.event_q[1])
+            | {core.csr.overflows[1], 63'b0}};
+        37: {addr, value} = {CSR_MIP, core.csr.mip_stored
+            | 64'(core.csr.lcofip_q || core.csr.overflows != '0) << IRQ_LCOFI};
         default: ;
       endcase
     end

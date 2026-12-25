@@ -118,6 +118,11 @@ impl<T> History<T> {
         self.points.last().map(|point| &point.with)
     }
 
+    /// The first state that it can go back to, with its cycle.
+    pub fn first(&self) -> Option<(u64, &T)> {
+        self.points.first().map(|point| (point.cycle, &point.with))
+    }
+
     /// The cycles that it can go back to at once.
     pub fn cycles(&self) -> impl Iterator<Item = u64> + '_ {
         self.points.iter().map(|point| point.cycle)

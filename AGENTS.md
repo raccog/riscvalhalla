@@ -722,24 +722,38 @@ has no dependencies. `--harts 2` shows either of two cores, and `--check` runs i
 It loads ELF files at `0x80000000` with 128 MiB of RAM and the devices of the `linux` binary,
 and starts at the entry point, with nothing in a0 and a1.
 
-"Skip to" starts a program again and has the simulator run it to a function or address, which
-is hundreds of times as fast, and the RTL core goes on from there. `--from <place>` does so at
-the start, and `--after <text>` waits for something on the console. `make viewer-linux` boots
-Linux in this way, to the shell's prompt in 5 s, or with `VIEWER_ARGS='--from start_kernel'`
-to a function of the kernel or OpenSBI.
+"Skip to" has the simulator run the program on to a function or address, which is hundreds of
+times as fast, and the RTL core goes on from there. So a command typed at Linux's prompt and
+"Skip to" `vfs_mkdir` show what the kernel does with it. "Skip from start" does the same from
+the program's start, `--from <place>` when the viewer opens, and `--after <text>` waits for
+something on the console. `make viewer-linux` boots Linux in this way, to the shell's prompt in
+5 s, or with `VIEWER_ARGS='--from start_kernel'` to a function of the kernel or OpenSBI.
 
 - `src/rtl/handover.rs` hands over: the RAM and devices stay as they are, and a ROM just below
   RAM has code that loads each core's registers and CSRs, as reset cannot. The caches, TLBs and
   predictors are empty then. If the core gains a CSR or another register file, add it there.
-  In M-mode the program has to be in the first MiB of RAM, with `mstatus.MPRV` clear; the
-  simulator goes on for a few steps if it is not.
+  In M-mode with interrupts off the program has to be in the first MiB of RAM, and
+  `mstatus.MPRV` clear in any case; the simulator goes on for a few steps if it is not.
+- It hands back too: the harts get a copy of the RAM and devices, the registers that the cores'
+  commits say, and the CSRs from `tb_top.sv`. The cores must not be halfway through an
+  instruction's accesses, so the viewer lets them go on for a few cycles if they are. A device
+  that is not `Device::copy` cannot be handed back.
+- While the simulator goes on, the program before the skip waits, and stays if the skip is
+  cancelled or does not get there. Afterwards it is kept, for "Back" to undo the skip where the
+  RTL core began. That goes for the last four skips, as each keeps two copies of the memory
+  that the program uses.
 - `src/harts.rs` has several harts of the simulator on one bus, which take turns of 500 steps.
-- `tests/handover.rs` hands over random programs at random places, compares all registers, and
-  goes on in lockstep.
+- `tests/handover.rs` hands random programs over at random places and back, compares all
+  registers, and goes on in lockstep. A program that measures time sees that the cores take
+  about 500 ticks to load their registers.
+- The ROM stays where it is, so a program that goes astray just below RAM finds it there, where
+  the board has nothing. Runs of thousands of random programs meet this too: the simulator
+  clears a block of it with CBO.ZERO, which the core does only in cached memory.
 - The kernel's addresses before it turns on its page tables are not those of `vmlinux`, so
   neither names nor "Run to" work there.
 - With `VIEWER_LINUX=<directory of the images>`, `linux_takes_commands` in `viewer/tests/ui.rs`
-  boots it on one core and two and types a command; with `VIEWER_CHECK=1` in lockstep.
+  boots it on one core and two, types commands, and skips to what the kernel does with them;
+  with `VIEWER_CHECK=1` in lockstep.
 
 ### Linux on the board
 

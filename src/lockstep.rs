@@ -70,7 +70,7 @@ impl ArchState {
         }
     }
 
-    fn apply(&mut self, commit: &Commit) {
+    pub(crate) fn apply(&mut self, commit: &Commit) {
         self.pc = commit.next_pc;
         self.privilege = commit.next_privilege;
         self.virt = commit.next_virt;

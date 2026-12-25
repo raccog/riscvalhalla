@@ -98,6 +98,8 @@ fn spike_reference(_: &Hart) -> Result<Box<dyn Reference>, String> {
 /// One of the cores, and what checks it.
 struct Core {
     checker: Option<Checker>,
+    /// As the last instruction that it retired left it.
+    state: ArchState,
     csrs: BTreeMap<u16, u64>,
     retired: u64,
     /// The last cycle in which it retired something or slept.
@@ -161,6 +163,7 @@ pub struct SavedCore {
 
 #[cfg(feature = "probe")]
 struct SavedHart {
+    state: ArchState,
     csrs: BTreeMap<u16, u64>,
     retired: u64,
     active: u64,
@@ -203,6 +206,7 @@ impl RtlCore {
             let system = &mut machine.system;
             system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
             system.csrs.regs[MHARTID as usize] = hart as u64;
+            let state = ArchState::of(system);
             let checker = if options.unchecked {
                 None
             } else {
@@ -211,10 +215,11 @@ impl RtlCore {
                 } else {
                     Box::new(HartReference::new(system))
                 };
-                Some(Checker::new(ArchState::of(system), csrs.clone(), reference))
+                Some(Checker::new(state.clone(), csrs.clone(), reference))
             };
             cores.push(Core {
                 checker,
+                state,
                 csrs,
                 retired: 0,
                 active: 0,
@@ -547,6 +552,7 @@ impl RtlCore {
         assert!(self.can_save() && self.done.is_empty());
         let (machine, overwritten) = self.machine.save();
         let cores = (self.cores.iter()).map(|core| SavedHart {
+            state: core.state.clone(),
             csrs: core.csrs.clone(),
             retired: core.retired,
             active: core.active,
@@ -570,6 +576,7 @@ impl RtlCore {
     fn restore(&mut self, saved: &SavedCore, overwritten: &history::Overwritten) {
         self.machine.restore(&saved.machine, overwritten);
         for (core, saved) in self.cores.iter_mut().zip(&saved.cores) {
+            core.state.clone_from(&saved.state);
             core.csrs.clone_from(&saved.csrs);
             core.retired = saved.retired;
             core.active = saved.active;
@@ -659,6 +666,7 @@ impl RtlCore {
             *minstret = minstret.wrapping_add(1);
             commit.csr_writes.push((MINSTRET, *minstret));
         }
+        core.state.apply(&commit);
         core.retired += 1;
         commit
     }

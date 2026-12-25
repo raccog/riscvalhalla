@@ -12,7 +12,7 @@ use egui_kittest::kittest::Queryable;
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
-use viewer::program::{Place, Program, Source};
+use viewer::program::{Place, Program, Skip, Source};
 use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
 
 const BASE: u64 = 0x8000_0000;
@@ -259,7 +259,7 @@ fn skips_to_an_address() {
         harness.run();
         target(&harness).type_text("80000014");
         harness.run();
-        harness.get_by_label("Skip to").click();
+        harness.get_by_label("Skip from start").click();
         harness.run();
         let began = sim(&harness).cycles();
         assert_eq!(sim(&harness).probe(0).stage(Stage::Decode).pc, BASE + 0x14);
@@ -289,6 +289,174 @@ fn skips_to_an_address() {
         assert_eq!(sim(&harness).ended, Some(Ended::Passed));
         assert_eq!(sim(&harness).registers(0).x[12], 18);
     }
+}
+
+/// Presses "Skip to" for an address, and waits until it is there or has said why not.
+fn skip_to(harness: &mut Harness<'_, App>, text: &str) {
+    target(harness).focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    target(harness).type_text(text);
+    harness.run();
+    harness.get_by_label("Skip to").click();
+    harness.step();
+    let start = std::time::Instant::now();
+    while harness.state().skip.is_some() {
+        harness.step();
+        assert!(start.elapsed().as_secs() < 600, "{text}");
+    }
+    harness.run();
+}
+
+/// Around the loop by skips, from where the program is each time, and all the way back.
+#[test]
+fn skips_ahead_and_back() {
+    let path = write_elf("ahead.elf", &SUM);
+    for config in [
+        Config::default(),
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            harts: 2,
+            ..Config::default()
+        },
+        Config {
+            caches: false,
+            ..Config::default()
+        },
+    ] {
+        let mut harness = window(App::new(
+            config.clone(),
+            Some(Source::Elf(path.clone())),
+            None,
+        ));
+        harness.run();
+        // What the last button or key has left is not to press "Skip to" again.
+        let press = |harness: &mut Harness<'_, App>, key: Key| {
+            harness.key_press(key);
+            harness.run();
+            assert!(!harness.state().is_running());
+        };
+        for _ in 0..3 {
+            press(&mut harness, Key::ArrowDown);
+        }
+        let mut way = Vec::new();
+        // With two cores both add up the array, and each comes there.
+        for sum in [0, 5, 11] {
+            skip_to(&mut harness, "80000014");
+            let now = look(sim(&harness));
+            let hart = harness.state().hart();
+            let decode = sim(&harness).probe(hart).stage(Stage::Decode);
+            assert_eq!(decode.pc, BASE + 0x14, "{config:?}");
+            if config.harts == 1 {
+                assert_eq!(sim(&harness).registers(0).x[12], sum, "{config:?}");
+            }
+            way.push(now);
+        }
+        if config.harts == 1 {
+            skip_to(&mut harness, "80000014");
+            harness.get_by_label("The program ended before it got to 80000014.");
+            assert!(look(sim(&harness)) == way[2], "{config:?}");
+        }
+        // A little further, so that the first way back is within the last part.
+        press(&mut harness, Key::ArrowRight);
+        press(&mut harness, Key::ArrowRight);
+        for there in way.iter().rev() {
+            while look(sim(&harness)).cycle > there.cycle {
+                press(&mut harness, Key::ArrowLeft);
+            }
+            assert!(look(sim(&harness)) == *there, "{config:?}");
+            // To before the skip.
+            press(&mut harness, Key::ArrowLeft);
+        }
+        // That was at the start, and there are still the first steps to undo.
+        assert!(sim(&harness).finished(0) >= 3);
+        while sim(&harness).can_go_back() {
+            press(&mut harness, Key::ArrowUp);
+        }
+        assert_eq!(sim(&harness).registers(0).x[10], 0, "{config:?}");
+        press(&mut harness, Key::Space);
+        for _ in 0..200 {
+            harness.step();
+        }
+        assert_eq!(sim(&harness).ended, Some(Ended::Passed), "{config:?}");
+    }
+}
+
+/// To what a program does with what has been typed, more often than it can go back.
+#[test]
+fn skips_with_what_was_typed() {
+    let path = write_elf("typed.elf", &ECHO);
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
+    harness.run();
+    let letters = "abcdefgh";
+    for letter in letters.chars() {
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        sim.send(&letter.to_string());
+        // The store that sends it back.
+        skip_to(&mut harness, "8000001c");
+        assert_eq!(self::sim(&harness).registers(0).x[14], letter as u64);
+        assert_eq!(self::sim(&harness).console.len(), letter as usize - 97);
+    }
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    sim.run(Goal::Cycles(1000), Duration::MAX);
+    assert_eq!(sim.console, letters);
+    let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
+    assert_eq!(sim.run(way, Duration::MAX), None);
+    // Four skips can be undone. The next one was made where the core began.
+    for back in ["abcdefg", "abcdef", "abcde", "abcd", "abc"] {
+        assert_eq!(sim.cycles(), sim.began);
+        assert_eq!(sim.console, back);
+        assert_eq!(sim.can_go_back(), back != "abc");
+        sim.go_back(Back::Cycles(1)).unwrap();
+    }
+    assert_eq!(sim.console, "abc");
+}
+
+/// Nobody gets to an address where there is no code.
+#[test]
+fn cancels_a_skip() {
+    let path = write_elf("cancel.elf", &ECHO);
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
+    harness.run();
+    for _ in 0..20 {
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+    }
+    target(&harness).focus();
+    harness.run();
+    target(&harness).type_text("80000050");
+    harness.run();
+    harness.get_by_label("Skip to").click();
+    harness.step();
+    harness.step();
+    let there = look(sim(&harness));
+    for _ in 0..10 {
+        harness.step();
+    }
+    assert!(harness.state().skip.as_ref().unwrap().steps > 0);
+    // Neither the buttons nor the keys do anything to what waits.
+    harness.key_press(Key::ArrowRight);
+    harness.key_press(Key::Space);
+    harness.step();
+    harness.get_by_label("Cancel").click();
+    harness.step();
+    harness.run();
+    assert!(harness.state().skip.is_none());
+    assert!(look(sim(&harness)) == there);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert!(look(sim(&harness)).cycle > there.cycle);
 }
 
 #[test]
@@ -545,8 +713,6 @@ fn goes_back_a_long_way() {
     assert_eq!((start.cycle, sim.can_go_back()), (sim.began, false));
 }
 
-/// Pictures of a program after some instructions and then cycles: VIEWER_ELF, VIEWER_STEPS,
-/// VIEWER_CYCLES, all after running to VIEWER_TO, and with VIEWER_VIEW open, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
 /// Needs the images: VIEWER_LINUX is the directory. With VIEWER_CHECK every instruction is
 /// compared with the simulator.
 #[test]
@@ -600,9 +766,46 @@ fn linux_takes_commands() {
         assert_eq!(sim.run(way, Duration::from_secs(600)), None);
         assert_eq!(sim.cycles(), sim.began);
         assert!(sim.console.contains("Welcome") && sim.console.ends_with("/ # "));
+
+        // To a kernel function that only a command gets to, and on from there.
+        sim.send("mkdir /new; echo made$((1 + 1))\n");
+        let there = look(sim);
+        let start = std::time::Instant::now();
+        skip_to(&mut harness, "vfs_mkdir");
+        let (now, hart) = (self::sim(&harness), harness.state().hart());
+        let decode = now.probe(hart).stage(Stage::Decode);
+        assert_eq!(now.program.symbols.at(decode.pc).unwrap(), "vfs_mkdir");
+        println!("{harts} cores, vfs_mkdir: {:?}", start.elapsed());
+        harness.key_press(Key::Space);
+        wait(&mut harness, "made2");
+        harness.key_press(Key::Space);
+        harness.run();
+        // And from where the RTL cores have run Linux for a while.
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        sim.send("rmdir /new; echo gone$((1 + 1))\n");
+        skip_to(&mut harness, "vfs_rmdir");
+        harness.key_press(Key::Space);
+        wait(&mut harness, "gone2");
+        harness.key_press(Key::Space);
+        harness.run();
+        // Back over both skips.
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        for _ in 0..2 {
+            let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
+            assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+            sim.go_back(Back::Cycles(1)).unwrap();
+        }
+        // The cores have gone on a little to where the simulator could take over.
+        let now = look(sim);
+        assert!(now.cycle - there.cycle < 1000);
+        assert_eq!(now.console, there.console);
     }
 }
 
+/// Pictures of a program after some instructions and then cycles, with something open:
+/// VIEWER_ELF, VIEWER_STEPS, VIEWER_CYCLES and VIEWER_VIEW, and where to put them, VIEWER_OUT.
+/// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
+/// VIEWER_SKIP and ran to VIEWER_TO. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -632,18 +835,27 @@ fn pictures() {
             while !skip.run(Duration::from_secs(1)).unwrap() {}
             app.sim = Some(Sim::after(skip).unwrap());
         }
-        let sim = app.sim.as_mut().expect("the program does not load");
+        let mut sim = app.sim.as_mut().expect("the program does not load");
         if let Ok(line) = std::env::var("VIEWER_TYPE") {
             sim.send(&format!("{line}\n"));
         }
+        let mut hart = 0;
+        if let Ok(to) = std::env::var("VIEWER_SKIP") {
+            let mut skip = Skip::onward(sim, &Place::Code(to)).unwrap();
+            while !skip.run(Duration::from_secs(1)).unwrap() {}
+            hart = skip.harts.current().id;
+            let mut next = Sim::after(skip).unwrap();
+            next.keep_earlier(Box::new(app.sim.take().unwrap()));
+            sim = app.sim.insert(next);
+        }
         if let Ok(to) = std::env::var("VIEWER_TO") {
             let goal = Goal::Address {
-                hart: 0,
+                hart,
                 addr: sim.program.symbols.find(&to).unwrap(),
             };
             sim.run(goal, std::time::Duration::from_secs(600));
         }
-        let goal = Goal::instructions(0, steps.saturating_sub(1));
+        let goal = Goal::instructions(hart, steps.saturating_sub(1));
         sim.run(goal, std::time::Duration::from_secs(600));
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))

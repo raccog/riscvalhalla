@@ -319,6 +319,13 @@ impl Machine {
         &mut self.harts[hart].walked
     }
 
+    /// Whether memory and the devices are as the instructions that have retired leave them.
+    /// They are not while an instruction has made some of its accesses, but not all.
+    pub fn is_settled(&self) -> bool {
+        let mut harts = self.harts.iter().zip(&self.model.harts_out);
+        self.io_log.is_empty() && harts.all(|(hart, out)| out.retire_valid || hart.made.is_empty())
+    }
+
     /// Whether a bus makes the core wait this cycle: xorshift, one in two.
     fn stalls(&mut self) -> bool {
         let Some(state) = &mut self.stall_state else {

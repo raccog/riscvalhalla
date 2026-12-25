@@ -52,6 +52,11 @@ pub trait Device {
         false
     }
 
+    /// Another in the same state, or None if there can only be one: it may be a file.
+    fn copy(&self) -> Option<Box<dyn Device>> {
+        None
+    }
+
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -78,6 +83,18 @@ impl Ram {
 
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+
+    /// Leaves out the pages that are all zero, which take up no memory then.
+    fn copy_used(&self) -> Self {
+        const PAGE: usize = 4096;
+        let mut data = vec![0; self.data.len()];
+        for (new, old) in data.chunks_mut(PAGE).zip(self.data.chunks(PAGE)) {
+            if old != &[0; PAGE][..old.len()] {
+                new.copy_from_slice(old);
+            }
+        }
+        Self { data }
     }
 
     fn in_bounds(&self, offset: u64, len: u64) -> bool {
@@ -159,6 +176,10 @@ impl Device for Ram {
         true
     }
 
+    fn copy(&self) -> Option<Box<dyn Device>> {
+        Some(Box::new(self.copy_used()))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -188,6 +209,15 @@ struct MappedSlot<T> {
     /// Precomputed `1u64 << irq` for valid PLIC sources `1..64`, or `0` if none.
     irq_bit: u64,
     device: T,
+}
+
+impl<T: Clone> MappedSlot<T> {
+    fn copy(&self) -> Self {
+        Self {
+            device: self.device.clone(),
+            ..*self
+        }
+    }
 }
 
 impl<T> MappedSlot<T> {
@@ -402,6 +432,43 @@ impl Bus {
             ranges.sort_by_key(|&(b, _)| b);
         }
         ranges
+    }
+
+    /// Another with the same in memory and in the devices, which goes its own way from here.
+    /// None if it has a device that cannot be copied, such as a disk.
+    pub fn copy(&self) -> Option<Self> {
+        // With all fields, so that a new one is not forgotten.
+        let Self {
+            dram,
+            cached_irq_state: _,
+            irq_dirty: _,
+            clint,
+            plic,
+            uart,
+            virtio,
+            devices,
+            extra_irq_devices,
+            device_log: _,
+        } = self;
+        if virtio.is_some() {
+            return None;
+        }
+        let devices = devices.iter().map(|(&at, mapped)| {
+            let device = mapped.device.copy()?;
+            Some((at, MappedDevice { device, ..*mapped }))
+        });
+        Some(Self {
+            dram: dram.as_ref().map(|(base, ram)| (*base, ram.copy_used())),
+            cached_irq_state: BusIrqState::default(),
+            irq_dirty: true,
+            clint: clint.as_ref().map(MappedSlot::copy),
+            plic: plic.as_ref().map(MappedSlot::copy),
+            uart: uart.as_ref().map(MappedSlot::copy),
+            virtio: None,
+            devices: devices.collect::<Option<_>>()?,
+            extra_irq_devices: extra_irq_devices.clone(),
+            device_log: None,
+        })
     }
 
     /// The windows of everything on the bus that is not RAM.

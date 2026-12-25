@@ -12,7 +12,7 @@ use riscvalhalla::platform::{
 };
 use riscvalhalla::{Access, Bus, Elf, Hart, Syscon, SysconAction};
 
-use crate::sim::{Config, Ended};
+use crate::sim::{Config, Ended, Sim};
 use crate::symbols::Symbols;
 
 const DRAM_SIZE: u64 = 128 << 20;
@@ -160,6 +160,15 @@ enum Until {
     Steps(u64),
 }
 
+impl Until {
+    fn new(program: &Program, place: &Place) -> Result<Self, String> {
+        Ok(match place {
+            Place::Code(text) => Self::Address(program.symbols.find(text)?),
+            Place::Text(text) => Self::Text(text.clone()),
+        })
+    }
+}
+
 /// A program on its way to that place, in the simulator, which gets there hundreds of times
 /// as fast as the RTL cores.
 pub struct Skip {
@@ -170,22 +179,51 @@ pub struct Skip {
     pub steps: u64,
     pub harts: Harts,
     until: Until,
+    /// Harts that were at the address when this began, and are still. They have to come there
+    /// again.
+    still: Vec<usize>,
 }
 
 impl Skip {
+    /// From the start of the program.
     pub fn new(program: Rc<Program>, config: &Config, place: &Place) -> Result<Self, String> {
-        let until = match place {
-            Place::Code(text) => Until::Address(program.symbols.find(text)?),
-            Place::Text(text) => Until::Text(text.clone()),
-        };
+        let until = Until::new(&program, place)?;
         Self::start(program, config, until)
+    }
+
+    /// From where a program is, which stays there to go on or to come back to.
+    pub fn onward(sim: &mut Sim, place: &Place) -> Result<Self, String> {
+        let until = Until::new(&sim.program, place)?;
+        Self::go_on(sim, until)
     }
 
     /// Goes the same way again, for this many steps.
     pub fn again(program: Rc<Program>, config: &Config, steps: u64) -> Result<Self, String> {
-        let mut skip = Self::start(program, config, Until::Steps(steps))?;
-        while !skip.run(Duration::MAX)? {}
-        Ok(skip)
+        Self::start(program, config, Until::Steps(steps))?.arrived()
+    }
+
+    pub fn onward_again(sim: &mut Sim, steps: u64) -> Result<Self, String> {
+        Self::go_on(sim, Until::Steps(steps))?.arrived()
+    }
+
+    fn arrived(mut self) -> Result<Self, String> {
+        while !self.run(Duration::MAX)? {}
+        Ok(self)
+    }
+
+    fn go_on(sim: &mut Sim, until: Until) -> Result<Self, String> {
+        let harts = sim.hand_back()?;
+        let is_there =
+            |&id: &usize| matches!(until, Until::Address(addr) if harts.hart(id).pc == addr);
+        Ok(Self {
+            still: (0..harts.count()).filter(is_there).collect(),
+            harts,
+            program: sim.program.clone(),
+            config: sim.config.clone(),
+            console: sim.console.clone(),
+            steps: 0,
+            until,
+        })
     }
 
     fn start(program: Rc<Program>, config: &Config, until: Until) -> Result<Self, String> {
@@ -200,6 +238,7 @@ impl Skip {
             console: String::new(),
             steps: 0,
             until,
+            still: Vec::new(),
         })
     }
 
@@ -208,17 +247,22 @@ impl Skip {
         const BETWEEN_LOOKS: u64 = 4096;
         let start = Instant::now();
         loop {
+            let mut there = false;
             for _ in 0..BETWEEN_LOOKS {
-                let there = match self.until {
+                there = match self.until {
                     Until::Address(addr) => {
                         let hart = self.harts.current();
-                        hart.pc == addr && !hart.is_waiting()
+                        hart.pc == addr && !hart.is_waiting() && !self.still.contains(&hart.id)
                     }
                     Until::Steps(steps) => self.steps == steps,
                     Until::Text(_) => false,
                 };
                 if there {
-                    return Ok(true);
+                    break;
+                }
+                if !self.still.is_empty() {
+                    let id = self.harts.current().id;
+                    self.still.retain(|&still| still != id);
                 }
                 self.harts.step();
                 self.steps += 1;
@@ -231,15 +275,16 @@ impl Skip {
                 while !self.console.is_char_boundary(from) {
                     from -= 1;
                 }
-                if self.console[from..].contains(text) {
-                    return Ok(true);
-                }
+                there = self.console[from..].contains(text);
             }
             if ended.is_some() {
                 return Err(format!(
                     "The program ended before it got to {}.",
                     self.place()
                 ));
+            }
+            if there {
+                return Ok(true);
             }
             if start.elapsed() > budget {
                 return Ok(false);

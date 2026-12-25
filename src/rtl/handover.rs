@@ -1,10 +1,13 @@
 //! Hands a running program from the simulator to the RTL core, which takes minutes to where
-//! the simulator is in a second. The memory and devices are the same. What is in a hart's
-//! registers has to get into the core's, and a ROM has code that loads it, as any program
-//! could: then there is no way into the core that only this uses.
+//! the simulator is in a second, and back. The memory and devices are the same. What is in a
+//! hart's registers has to get into the core's, and a ROM has code that loads it, as any
+//! program could: then there is no way into the core that only this uses. The way back is
+//! shorter, since what a core retires says what is in its registers.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
+use super::RtlCore;
 use crate::Hart;
 use crate::csr::*;
 use crate::harts::Harts;
@@ -82,23 +85,27 @@ fn jump(from: u64, to: u64) -> Option<u32> {
     reaches.then_some(insn | 0x6f)
 }
 
-/// Goes on with the program, with all its registers as they are to be.
+/// Whether the last instruction for a hart is an MRET, which goes anywhere, but needs `mepc`
+/// and some fields of `mstatus`. A program can keep nothing in them where a trap to M-mode can
+/// come at any time, and only MRET lets interrupts in and leaves the ROM at once. So none ever
+/// comes back to the ROM, which can have other code by then.
 ///
-/// MRET goes anywhere, but it needs `mepc` and some fields of `mstatus`. They have no meaning
-/// outside M-mode, as the next trap to it sets them. In M-mode they do have one: there it
-/// takes a jump, and one that needs no register does not go far.
-fn last_instruction(hart: &Hart, at: u64) -> Option<u32> {
-    const MRET: u32 = 0x3020_0073;
-    match hart.csrs.privilege {
-        // The loads before the last instruction would use the program's addresses.
-        Privilege::Machine if hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV != 0 => None,
-        Privilege::Machine => jump(at, hart.pc),
-        _ => Some(MRET),
-    }
+/// Elsewhere the program may be about to use them. There it takes a jump, and one that needs
+/// no register does not go far.
+pub fn ends_with_mret(hart: &Hart) -> bool {
+    let csr = |addr: u16| hart.csrs.regs[addr as usize];
+    let interrupts = csr(MSTATUS) & MSTATUS_MIE != 0 && csr(MIE) != 0;
+    hart.csrs.privilege != Privilege::Machine || interrupts
 }
 
 /// The code and values of a hart, or None if it cannot be handed over where it is.
 fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
+    let by_mret = ends_with_mret(hart);
+    // The last loads would use the program's addresses.
+    let translates = hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV != 0;
+    if ROM.contains(&hart.pc) || translates {
+        return None;
+    }
     let csr = |addr: u16| match addr {
         MIP => hart.csrs.regs[MIP as usize],
         _ => hart.csrs.peek(addr).unwrap_or(0),
@@ -119,11 +126,9 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
         code.push(fld(i, T1, value(f)));
     }
     for addr in CSRS {
-        let new = match (addr, hart.csrs.privilege) {
-            (MEPC, Privilege::Supervisor | Privilege::User) => hart.pc,
-            (MINSTRET, _) if csr(MCOUNTINHIBIT) & 1 << 2 == 0 => {
-                csr(MINSTRET).wrapping_sub(COUNTED)
-            }
+        let new = match addr {
+            MEPC if by_mret => hart.pc,
+            MINSTRET if csr(MCOUNTINHIBIT) & 1 << 2 == 0 => csr(MINSTRET).wrapping_sub(COUNTED),
             _ => csr(addr),
         };
         code.extend([ld(T0, T1, value(new)), csrw(addr, T0)]);
@@ -134,7 +139,7 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
         }
     }
     let mut mstatus = csr(MSTATUS);
-    if hart.csrs.privilege != Privilege::Machine {
+    if by_mret {
         let interrupts = (mstatus & MSTATUS_MIE != 0) as u64;
         mstatus &= !(MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK);
         mstatus |= interrupts << MSTATUS_MPIE_SHIFT;
@@ -145,7 +150,6 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
         ld(T0, T1, value(csr(MCOUNTINHIBIT))),
         csrw(MCOUNTINHIBIT, T0),
     ]);
-    // The handlers of interrupts find all as it was, and come back.
     code.extend([ld(T0, T1, value(mstatus)), csrw(MSTATUS, T0)]);
     code.push(ld(T0, T1, value(hart.regs.get(T0 as usize))));
     code.push(ld(T1, T1, value(hart.regs.get(T1 as usize))));
@@ -153,7 +157,12 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
     // that whoever watches it sees the program's registers.
     const NOP: u32 = 0x13;
     code.extend([NOP; 3]);
-    code.push(last_instruction(hart, at + 4 * code.len() as u64)?);
+    const MRET: u32 = 0x3020_0073;
+    code.push(if by_mret {
+        MRET
+    } else {
+        jump(at + 4 * code.len() as u64, hart.pc)?
+    });
     // The first of these is the load.
     assert_eq!(code.len() - counted - 1, COUNTED as usize);
 
@@ -183,8 +192,8 @@ pub fn hand_over(harts: &mut Harts) -> Result<Hart, String> {
     if parts.len() < harts.count() {
         let hart = harts.hart(parts.len());
         return Err(format!(
-            "The RTL core cannot start at {:x}: in M-mode it can only in the first MiB of memory, \
-             and with mstatus.MPRV clear.",
+            "The RTL core cannot start at {:x}: in M-mode without interrupts it can only in the \
+             first MiB of memory, and with mstatus.MPRV clear.",
             hart.pc
         ));
     }
@@ -204,7 +213,62 @@ pub fn hand_over(harts: &mut Harts) -> Result<Hart, String> {
 
     let mut system = Hart::new();
     system.bus = harts.take_bus();
-    system.bus.insert_ram(ROM.start, rom);
+    // It is there already if these harts have come from the RTL core.
+    system.bus.insert_ram(ROM.start, vec![0; rom.len()]);
+    let written = system.bus.dma_write_bytes(ROM.start, &rom);
+    written.map_err(|_| "Something else is just below memory.")?;
     system.pc = ROM.start;
     Ok(system)
+}
+
+/// Whether the cores are where `hand_back` can take over, as they are again soon if not: each
+/// between two instructions of the program.
+pub fn can_hand_back(core: &RtlCore) -> bool {
+    let in_rom = |pc: u64| ROM.contains(&pc);
+    core.machine.is_settled() && !core.cores.iter().any(|core| in_rom(core.state.pc))
+}
+
+/// Makes harts of the simulator that are where the cores are. They have a copy of memory and
+/// the devices, so the cores can go on as well.
+pub fn hand_back(core: &mut RtlCore) -> Result<Harts, String> {
+    assert!(can_hand_back(core));
+    let machine = &mut core.machine;
+    let bus = machine.system.bus.copy();
+    let bus = bus.ok_or("The simulator cannot have a copy of a device.")?;
+    let mut harts = Vec::new();
+    for (id, core) in core.cores.iter().enumerate() {
+        let mut hart = Hart::new();
+        hart.id = id;
+        hart.hw_ad_update = machine.system.hw_ad_update;
+        hart.pc = core.state.pc;
+        for i in 0..32 {
+            hart.regs.set(i, core.state.x[i]);
+            hart.fregs.set(i, core.state.f[i]);
+        }
+        let csrs = &mut hart.csrs;
+        csrs.clone_from(&machine.system.csrs);
+        csrs.regs[MHARTID as usize] = id as u64;
+        // Else there is no `fcsr`, which comes before the core's `mstatus`.
+        csrs.regs[MSTATUS as usize] |= MSTATUS_FS_DIRTY;
+        let mut values: BTreeMap<u16, u64> = machine.model.csrs(id).into_iter().collect();
+        values.extend(machine.model.counters(id));
+        for (addr, value) in values {
+            match addr {
+                MISA => {}
+                // What `menvcfg` makes read-only is still there.
+                MIP => csrs.regs[MIP as usize] = value,
+                _ if csrs.is_alias(addr) => {}
+                _ => csrs
+                    .write(addr, value)
+                    .map_err(|_| format!("The simulator has no CSR {addr:#x}."))?,
+            }
+        }
+        // This is not the end of an instruction that has written `minstret`.
+        csrs.instret_written = false;
+        let privilege = Privilege::from_bits(core.state.privilege as u64);
+        csrs.privilege = privilege.expect("a mode of the core");
+        harts.push(hart);
+    }
+    harts[0].bus = bus;
+    Ok(Harts::of(harts))
 }

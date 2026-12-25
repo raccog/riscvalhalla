@@ -278,9 +278,20 @@ impl Model {
         }
     }
 
+    /// Those that software alone changes, or what retires.
     pub fn csrs(&mut self, hart: usize) -> Vec<(u16, u64)> {
+        self.csrs_from(hart, 0)
+    }
+
+    /// The counters of cycles and events, and what they can change: the events and `mip`.
+    pub fn counters(&mut self, hart: usize) -> Vec<(u16, u64)> {
+        self.csrs_from(hart, 32)
+    }
+
+    /// One of the lists in tb_top.sv.
+    fn csrs_from(&mut self, hart: usize, first: u32) -> Vec<(u16, u64)> {
         let mut csrs = Vec::new();
-        for index in 0.. {
+        for index in first.. {
             let mut value = 0;
             // SAFETY: as in `cycle`.
             match unsafe { (self.functions.csr)(self.dut, hart as u32, index, &mut value) } {
