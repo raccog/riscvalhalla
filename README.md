@@ -1,6 +1,6 @@
 # riscvalhalla
 
-An RV64 interpreting RISC-V simulator written in Rust.
+An RV64 interpreting RISC-V simulator written in Rust. It targets the RVA22 profile.
 
 ## Prerequisites
 
@@ -33,8 +33,7 @@ you can run tests directly with Cargo:
     cargo test                                     # unit tests + both ISA suites
     cargo test --test riscv_tests -- rv64ui_p      # filter by suite or test name
     cargo test --test arch_tests                   # riscv-arch-test suite only
-    cargo test --lib vector::                      # vector unit tests, no ELFs needed
-    cargo test --test arch_tests -- rv64i::V       # vector integer and memory groups
+    cargo test --lib                               # unit tests, no ELFs needed
 
 `build.rs` discovers the built ELFs and generates one `#[test]` per binary for
 both suites:
@@ -59,8 +58,8 @@ has to be installed under `~/riscv/spike` (override with `SPIKE`):
 
 ## The SystemVerilog core
 
-`rtl/` is a core with M, S and U modes and Sv39: RV64GC and the smaller extensions of
-RVA23, without V and H, which are not planned. That covers what RVA22 requires. It runs in
+`rtl/` is a core with M, S and U modes and Sv39: RV64GC and the rest
+of what RVA22 requires, with some smaller extensions beyond it. It runs in
 [Verilator](https://www.veripool.org/verilator/), with the simulator repeating
 every instruction and stopping at the first difference:
 
@@ -72,7 +71,7 @@ every instruction and stopping at the first difference:
     make viewer-linux HARTS=2                                  # the same with Linux, from its prompt on
 
 The simulator can be cut down to what the core has, with images and tests to
-match. Without `ISA`, everything is built for the full RVA23 simulator:
+match. Without `ISA`, everything is built for the full simulator:
 
     make linux ISA=rtl                     # OpenSBI, Linux and BusyBox
     make riscv-arch-test ISA=rtl           # then `cargo test` and `make rtl-tests` run these too
@@ -129,40 +128,6 @@ Compare against the Sail reference model:
     make sail riscv-tests/isa/rv64ui-p-add
     make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
 
-## Hypervisor extension
-
-The hart implements the RISC-V Hypervisor (`H` v1.0) extension alongside M/HS/U
-and virtualized VS/VU execution modes (`misa.H` is advertised).
-
-- **Two-stage address translation**: VS-stage supports `Bare` and `Sv39`
-  (`vsatp`); G-stage supports `Bare` and `Sv39x4` (`hgatp`, 41-bit guest
-  physical addresses, 16 KiB-aligned root table, 14-bit `VMID`), with dedicated
-  VS and G-stage TLBs, `Svnapot`, `Svpbmt` (`henvcfg.PBMTE` gated by
-  `menvcfg.PBMTE`), and `Svade`/`Svadu`.
-- **Instructions**: `HLV.{B,BU,H,HU,W,WU,D}`, `HLVX.{HU,WU}`, `HSV.{B,H,W,D}`,
-  `HFENCE.VVMA`, `HFENCE.GVMA`, plus Svinval `HINVAL.VVMA` and `HINVAL.GVMA`.
-- **CSRs and traps**: Full M/H/VS CSRs (`mtval2`, `mtinst`, `hstatus`,
-  `hedeleg`, `hideleg`, `hie`, `htimedelta`, `hcounteren`, `hgeie`, `henvcfg`,
-  `htval`, `hip`, `hvip`, `htinst`, `hgatp`, `hgeip`, `vsstatus`, `vsie`,
-  `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`, `vsip`, `vstimecmp`,
-  `vsatp`), `GEILEN=0` (`hgeip`/`hgeie`/`hstatus.VGEIN` read-only zero),
-  three-level trap and interrupt delegation, `VirtualInstr` vs `IllegalInstr`
-  checks, `vstimecmp` + `htimedelta` Sstc timers, `mhpmevent.{VSINH,VUINH}`,
-  and `henvcfg.PMM`/`hstatus.HUPMM` pointer masking.
-
-## Vector extension
-
-The hart implements RVV 1.0 with 32 vector registers, VLEN=256 and ELEN=64.
-It supports 8-, 16-, 32- and 64-bit integer elements and 32- and 64-bit
-floating-point elements. Set `mstatus.VS` before using vector instructions
-or CSRs. Vector floating-point instructions also require `mstatus.FS`.
-
-At reset `vl` is zero and `vtype.vill` is set. For supported configurations
-the hart selects `min(AVL, VLMAX)` and preserves inactive and tail elements
-even under agnostic policies. On a memory fault, `vstart` identifies the
-element or segment to retry. Fault-only-first loads shorten `vl` on a
-fault after element zero.
-
 ## User-mode pointer masking
 
 With Ssnpm and Supm, supervisor software can use `senvcfg.PMM` (bits 33–32)
@@ -209,9 +174,3 @@ Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initram
 On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
 
 Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).
-
-### Running a KVM guest
-
-    make linux-kvm
-
-boots the same kernel with a small KVM VMM (`config/linux/kvm/vmm.c`) in its initramfs. Type `kvm` at the shell to boot the same `Image` and initramfs again as a guest, in VS-mode behind Sv39x4. `poweroff` in the guest (or `Ctrl-]`) returns to the host's shell. `kvm -m <MiB> -a <bootargs> [Image [initrd]]` changes the defaults (64 MiB, `console=ttyS0 earlycon=sbi`). Scripted: `make linux-kvm LINUX_ARGS='--input "kvm; poweroff\nuname -a\npoweroff\n"'`.

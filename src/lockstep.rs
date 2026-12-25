@@ -16,12 +16,12 @@ use std::rc::Rc;
 
 use crate::bus::{BusError, BusIrqState, Device};
 use crate::commit::{
-    Commit, CommitTrap, DeviceAccess, IRQ_LINES, Recorder, Store, VectorHex, csr_name,
-    is_free_running, reported_csrs, reported_value,
+    Commit, CommitTrap, DeviceAccess, IRQ_LINES, Recorder, Store, csr_name, is_free_running,
+    reported_csrs, reported_value,
 };
 use crate::csr::*;
 use crate::hart::Pinned;
-use crate::regs::{NUM_REGS, VLEN_BYTES};
+use crate::regs::NUM_REGS;
 use crate::trap::{Exception, Trap};
 use crate::{Access, Hart};
 
@@ -39,10 +39,8 @@ const FULL_CSR_CHECK_INTERVAL: u64 = 4096;
 pub struct ArchState {
     pub pc: u64,
     pub privilege: u8,
-    pub virt: bool,
     pub x: [u64; NUM_REGS],
     pub f: [u64; NUM_REGS],
-    pub v: [[u8; VLEN_BYTES]; NUM_REGS],
 }
 
 impl Default for ArchState {
@@ -50,10 +48,8 @@ impl Default for ArchState {
         Self {
             pc: 0,
             privilege: Privilege::Machine as u8,
-            virt: false,
             x: [0; NUM_REGS],
             f: [0; NUM_REGS],
-            v: [[0; VLEN_BYTES]; NUM_REGS],
         }
     }
 }
@@ -63,17 +59,14 @@ impl ArchState {
         Self {
             pc: hart.pc,
             privilege: hart.csrs.privilege as u8,
-            virt: hart.csrs.v,
             x: hart.regs.snapshot(),
             f: hart.fregs.snapshot(),
-            v: *hart.vregs.bytes(),
         }
     }
 
     pub(crate) fn apply(&mut self, commit: &Commit) {
         self.pc = commit.next_pc;
         self.privilege = commit.next_privilege;
-        self.virt = commit.next_virt;
         for &(reg, value) in &commit.x_writes {
             if reg != 0 {
                 self.x[reg as usize] = value;
@@ -81,9 +74,6 @@ impl ArchState {
         }
         for &(reg, value) in &commit.f_writes {
             self.f[reg as usize] = value;
-        }
-        for &(reg, value) in &commit.v_writes {
-            self.v[reg as usize] = value;
         }
     }
 }
@@ -189,7 +179,6 @@ struct Past {
     pc: u64,
     insn: u32,
     privilege: u8,
-    virt: bool,
     trap: Option<CommitTrap>,
 }
 
@@ -261,16 +250,14 @@ impl Checker {
 
     pub fn check(&mut self, commit: &Commit) -> Result<(), Box<Divergence>> {
         let mut diff = String::new();
-        if (commit.pc, commit.privilege, commit.virt)
-            != (self.hart.pc, self.hart.privilege, self.hart.virt)
-        {
+        if (commit.pc, commit.privilege) != (self.hart.pc, self.hart.privilege) {
             let _ = writeln!(
                 diff,
                 "  the step began at {:#x} in {}, but the one before it ended at {:#x} in {}",
                 commit.pc,
-                mode_name(commit.privilege, commit.virt),
+                mode_name(commit.privilege),
                 self.hart.pc,
-                mode_name(self.hart.privilege, self.hart.virt),
+                mode_name(self.hart.privilege),
             );
             return Err(self.diverged(commit, &diff));
         }
@@ -321,7 +308,6 @@ impl Checker {
             pc: commit.pc,
             insn: commit.insn,
             privilege: commit.privilege,
-            virt: commit.virt,
             trap: commit.trap,
         });
         Ok(())
@@ -362,12 +348,12 @@ impl Checker {
                 hart.pc, reference.pc
             );
         }
-        if (hart.privilege, hart.virt) != (reference.privilege, reference.virt) {
+        if hart.privilege != reference.privilege {
             let _ = writeln!(
                 diff,
                 "  mode: hart {}, reference {}",
-                mode_name(hart.privilege, hart.virt),
-                mode_name(reference.privilege, reference.virt)
+                mode_name(hart.privilege),
+                mode_name(reference.privilege)
             );
         }
         for i in 0..NUM_REGS {
@@ -380,16 +366,6 @@ impl Checker {
                 differ(diff, &format!("f{i}"), hart.f[i], reference.f[i]);
             }
         }
-        for i in 0..NUM_REGS {
-            if hart.v[i] != reference.v[i] {
-                let _ = writeln!(
-                    diff,
-                    "  v{i}: hart {}, reference {}",
-                    VectorHex(&hart.v[i]),
-                    VectorHex(&reference.v[i])
-                );
-            }
-        }
     }
 
     /// A trap's cause and value, for a hart whose CSR writes are not reported.
@@ -398,10 +374,9 @@ impl Checker {
         let Some(trap) = commit.trap else {
             return;
         };
-        let (cause_csr, tval_csr) = match (commit.next_privilege, commit.next_virt) {
-            (p, _) if p == Privilege::Machine as u8 => (MCAUSE, MTVAL),
-            (_, false) => (SCAUSE, STVAL),
-            (_, true) => (VSCAUSE, VSTVAL),
+        let (cause_csr, tval_csr) = match commit.next_privilege {
+            p if p == Privilege::Machine as u8 => (MCAUSE, MTVAL),
+            _ => (SCAUSE, STVAL),
         };
         let cause = trap.cause | (trap.interrupt as u64) << 63;
         for (addr, hart) in [(cause_csr, cause), (tval_csr, trap.tval)] {
@@ -463,14 +438,13 @@ impl Checker {
         }
     }
 
-    /// The bits of `mip` that are stored rather than driven from outside. VSTIP
-    /// and VSEIP are compared through `hvip`.
+    /// The bits of `mip` that are stored rather than driven from outside.
     fn comparable_mip_bits(&self) -> u64 {
         let stce = self
             .csrs
             .get(&MENVCFG)
             .is_some_and(|v| v & MENVCFG_STCE != 0);
-        MIP_SSIP | MIP_VSSIP | if stce { 0 } else { MIP_STIP }
+        MIP_SSIP | if stce { 0 } else { MIP_STIP }
     }
 
     fn resync(&mut self) {
@@ -514,7 +488,7 @@ impl Checker {
             let _ = write!(
                 report,
                 "  {:<2} {:#018x} ({:08x}){}",
-                mode_name(past.privilege, past.virt),
+                mode_name(past.privilege),
                 past.pc,
                 past.insn,
                 self.disassemble(past.insn)
@@ -537,13 +511,11 @@ impl Checker {
     }
 }
 
-fn mode_name(privilege: u8, virt: bool) -> &'static str {
-    match (privilege, virt) {
-        (0, false) => "U",
-        (0, true) => "VU",
-        (1, false) => "S",
-        (1, true) => "VS",
-        (3, _) => "M",
+fn mode_name(privilege: u8) -> &'static str {
+    match privilege {
+        0 => "U",
+        1 => "S",
+        3 => "M",
         _ => "?",
     }
 }
@@ -726,7 +698,6 @@ impl HartReference {
         copy.pc = hart.pc;
         copy.regs = hart.regs.clone();
         copy.fregs = hart.fregs.clone();
-        copy.vregs = hart.vregs.clone();
         copy.csrs = hart.csrs.clone();
         copy.reserve_valid = hart.reserve_valid;
         copy.reserve_addr = hart.reserve_addr;
@@ -863,12 +834,10 @@ impl Reference for HartReference {
         self.hart.pc = state.pc;
         self.hart.csrs.privilege =
             Privilege::from_bits(state.privilege as u64).unwrap_or(Privilege::Machine);
-        self.hart.csrs.v = state.virt;
         for i in 0..NUM_REGS {
             self.hart.regs.set(i, state.x[i]);
             self.hart.fregs.set(i, state.f[i]);
         }
-        self.hart.vregs.set_bytes(&state.v);
     }
 
     fn csr(&self, addr: u16) -> Option<u64> {
@@ -1065,12 +1034,11 @@ mod tests {
     #[test]
     fn each_kind_of_fault_is_caught_on_its_step() {
         type Fault = fn(&mut Commit);
-        let faults: [(&str, usize, Fault, &str); 16] = [
+        let faults: [(&str, usize, Fault, &str); 15] = [
             ("wrong x value", 0, |c| c.x_writes[0].1 ^= 1, "x5:"),
             ("missing x write", 0, |c| c.x_writes.clear(), "x5:"),
             ("extra x write", 4, |c| c.x_writes.push((9, 1)), "x9:"),
             ("wrong f value", 10, |c| c.f_writes[0].1 ^= 1 << 63, "f0:"),
-            ("extra v write", 0, |c| c.v_writes.push((3, [1; 32])), "v3:"),
             ("wrong next pc", 0, |c| c.next_pc += 4, "next pc:"),
             ("wrong mode", 0, |c| c.next_privilege = 0, "mode:"),
             ("wrong store data", 4, |c| c.stores[0].data ^= 1, "stores:"),

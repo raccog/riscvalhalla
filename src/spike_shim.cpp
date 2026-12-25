@@ -22,7 +22,6 @@ namespace {
 
 constexpr uint64_t PAGE_BYTES = 4096;
 constexpr unsigned REGS = 32;
-constexpr unsigned VLEN_BYTES = 32;
 
 }  // namespace
 
@@ -32,10 +31,8 @@ extern "C" {
 struct SpikeState {
     uint64_t pc;
     uint8_t privilege;
-    bool virt;
     uint64_t x[REGS];
     uint64_t f[REGS];
-    uint8_t v[REGS][VLEN_BYTES];
 };
 
 // spike::Access
@@ -122,20 +119,10 @@ struct Spike : simif_t {
     const std::map<size_t, processor_t *> &get_harts() const override { return harts; }
     const char *get_symbol(uint64_t) override { return nullptr; }
 
-    bool has_vectors() const { return proc->VU.vlenb != 0; }
     state_t &state() { return *proc->get_state(); }
 };
 
 namespace {
-
-// With V=1 the supervisor CSRs reach their VS counterparts. CSRs are read and
-// written here as M-mode sees them.
-struct MachineView {
-    state_t &s;
-    bool v;
-    explicit MachineView(state_t &s) : s(s), v(s.v) { s.v = false; }
-    ~MachineView() { s.v = v; }
-};
 
 constexpr unsigned LOG_CSR = 4;  // the kind in the low bits of a log_reg_write key
 
@@ -163,9 +150,7 @@ Spike *spike_new(const char *isa, const char *priv, unsigned pmp_regions, unsign
     spike->proc = std::make_unique<processor_t>(spike->cfg.isa, spike->cfg.priv, &spike->cfg,
                                                 spike.get(), 0, false, spike->log, std::cerr);
     spike->harts[0] = spike->proc.get();
-    if (spike->has_vectors() && spike->proc->VU.vlenb != VLEN_BYTES) return nullptr;
     spike->proc->set_max_vaddr_bits(39);
-    spike->proc->set_impl(IMPL_MMU_VMID, true);
     spike->proc->reset();
     // Spike has all 32 counters or only the first 3.
     state_t &state = spike->state();
@@ -200,37 +185,29 @@ void spike_read_state(Spike *spike, SpikeState *out) {
     const state_t &s = spike->state();
     out->pc = s.pc;
     out->privilege = s.prv;
-    out->virt = s.v;
     for (unsigned i = 0; i < REGS; ++i) {
         out->x[i] = s.XPR[i];
         out->f[i] = s.FPR[i].v[0];
     }
-    if (spike->has_vectors())
-        std::memcpy(out->v, spike->proc->VU.reg_file, sizeof out->v);
-    else
-        std::memset(out->v, 0, sizeof out->v);
 }
 
 void spike_write_state(Spike *spike, const SpikeState *in) {
     state_t &s = spike->state();
     s.pc = in->pc;
-    if (s.prv != in->privilege || s.v != in->virt) {
+    if (s.prv != in->privilege) {
         s.prv = in->privilege;
-        s.v = in->virt;
         spike->proc->get_mmu()->flush_tlb();
     }
     for (unsigned i = 0; i < REGS; ++i) {
         s.XPR.write(i, in->x[i]);
         s.FPR.write(i, freg_t{{in->f[i], ~uint64_t(0)}});
     }
-    if (spike->has_vectors()) std::memcpy(spike->proc->VU.reg_file, in->v, sizeof in->v);
 }
 
 bool spike_csr(Spike *spike, unsigned addr, uint64_t *value) {
     state_t &s = spike->state();
     const auto it = s.csrmap.find(addr);
     if (it == s.csrmap.end()) return false;
-    MachineView view(s);
     *value = it->second->read();
     return true;
 }
@@ -239,20 +216,11 @@ void spike_set_csr(Spike *spike, unsigned addr, uint64_t value) {
     state_t &s = spike->state();
     const auto it = s.csrmap.find(addr);
     if (it == s.csrmap.end()) return;
-    {
-        MachineView view(s);
-        it->second->write(value);
-    }
+    it->second->write(value);
     // An instruction that writes a counter is not counted by it. No
     // instruction wrote this one, so do not skip the next.
     if (addr == CSR_MINSTRET) s.minstret->bump(0);
     if (addr == CSR_MCYCLE) s.mcycle->bump(0);
-}
-
-// vl and vtype are read-only as CSRs, so set them as a vsetvl does. Nonzero rd
-// and rs1 numbers make it take `vl` as the requested length.
-void spike_set_vtype(Spike *spike, uint64_t vl, uint64_t vtype) {
-    if (spike->has_vectors()) spike->proc->VU.set_vl(1, 1, vl, vtype);
 }
 
 void spike_remove_csr(Spike *spike, unsigned addr) { spike->state().csrmap.erase(addr); }

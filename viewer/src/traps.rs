@@ -420,7 +420,7 @@ impl Scene<'_> {
         let needs = (addr >> 8 & 3) as u8;
         let mode = self.mode();
         match addr {
-            // Those of the hypervisor extension have a mode of their own.
+            // No mode has the number 2.
             _ if needs > privilege && needs != 2 => {
                 let needs = self::mode(needs).to_lowercase();
                 format!("{name} is for {needs} mode, and this is {mode} mode.")

@@ -14,10 +14,10 @@ const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 const USAGE: &str = "\
-Usage: simulate [--isa rva23|rtl] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
+Usage: simulate [--isa rva22|rtl] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
 
 Options:
-  --isa <name>            Trap on what this ISA lacks (default: rva23)
+  --isa <name>            Trap on what this ISA lacks (default: rva22)
   --trace                 Print each step
   --commits               Print each step in the format of Spike's --log-commits
   --lockstep <reference>  Repeat each step on a reference and stop at the first

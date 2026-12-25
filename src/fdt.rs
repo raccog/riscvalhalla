@@ -171,7 +171,7 @@ pub struct LinuxDtbConfig {
     pub harts: usize,
 }
 
-const ISA_STRING: &str = "rv64imafdcbvh_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_zvbb_zvkb_zvfhmin_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
+const ISA_STRING: &str = "rv64imafdcb_zicbom_zicboz_zicbop_zic64b_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfa_zfhmin_zba_zbb_zbs_zicond_zimop_zcmop_zawrs_smstateen_ssstateen_sstc_svadu_svinval_svnapot_svpbmt_sscofpmf";
 
 const ISA_EXTENSIONS: &[&str] = &[
     "i",
@@ -181,8 +181,6 @@ const ISA_EXTENSIONS: &[&str] = &[
     "d",
     "c",
     "b",
-    "v",
-    "h",
     "zic64b",
     "zicbom",
     "zicbop",
@@ -202,12 +200,6 @@ const ISA_EXTENSIONS: &[&str] = &[
     "zbb",
     "zbs",
     "zawrs",
-    "zvbb",
-    "zvkb",
-    "zvfhmin",
-    // Not optional: OpenSBI probes Smstateen from the CSR and opens mstateen0, but
-    // KVM only opens hstateen0 if it is listed here. Without it a guest's first
-    // senvcfg write traps and KVM reflects it as an illegal instruction.
     "smstateen",
     "ssstateen",
     "sscofpmf",
@@ -238,10 +230,9 @@ fn narrowed_isa(isa: IsaSubset) -> (String, Vec<&'static str>) {
     let mut string = format!("rv64{}", names.concat());
     let mut multi = vec!["zicntr", "zicsr", "zifencei"];
     if isa.b {
-        // All but V, H and what needs them or PMP and hardware A/D updates.
+        // All but Smstateen, Ssstateen and hardware A/D updates.
         multi.extend(ISA_EXTENSIONS.iter().filter(|name| {
             name.len() > 1
-                && !name.starts_with("zv")
                 && !["zicntr", "zicsr", "zifencei"].contains(name)
                 && !["smstateen", "ssstateen", "svadu"].contains(name)
         }));
@@ -453,10 +444,13 @@ mod tests {
         assert!(strings_str.contains("timebase-frequency\0"));
         assert!(strings_str.contains("riscv,isa-extensions\0"));
 
-        // KVM needs both to run a guest on this hart.
+        // Linux and OpenSBI go by these names.
         let structure = String::from_utf8_lossy(&dtb[off_struct..off_struct + size_struct]);
-        assert!(structure.contains("\0h\0"));
+        assert!(structure.contains("rv64imafdcb_"));
         assert!(structure.contains("\0smstateen\0"));
+        for absent in ["\0v\0", "\0h\0", "zv"] {
+            assert!(!structure.contains(absent), "{absent:?} in the device tree");
+        }
     }
 
     #[test]
@@ -478,7 +472,7 @@ mod tests {
         for present in ["\0zifencei\0", "\0zfa\0", "\0sstc\0", "cbom-block-size"] {
             assert!(text.contains(present), "no {present:?} in the device tree");
         }
-        for absent in ["\0zvbb\0", "\0v\0", "\0h\0", "\0svadu\0", "stateen"] {
+        for absent in ["\0v\0", "\0h\0", "\0svadu\0", "stateen"] {
             assert!(!text.contains(absent), "{absent:?} in the device tree");
         }
     }

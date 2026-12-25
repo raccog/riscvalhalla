@@ -6,7 +6,7 @@ use crate::csr::*;
 use crate::decode::*;
 
 /// The integer base with U-mode, Zicsr, Zicntr and Zifencei, plus the
-/// extensions named here. PMP, H and V are always left out.
+/// extensions named here. PMP is always left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IsaSubset {
     pub m: bool,
@@ -15,7 +15,7 @@ pub struct IsaSubset {
     /// Only with F.
     pub d: bool,
     pub c: bool,
-    /// B, and with it the small extensions of RVA23, which have no bits in misa:
+    /// B, and with it the small extensions, which have no bits in misa:
     /// Zicond, Zcb, Zimop, Zcmop, Zawrs, Zfa, Zfhmin, Zicbom and Zicboz, and with S-mode
     /// Svinval, Svnapot, Svpbmt, Sstc, Ssnpm and Sscofpmf, with two hpmcounters.
     pub b: bool,
@@ -35,12 +35,12 @@ impl IsaSubset {
         s: true,
     };
 
-    /// For `--isa`. `None` leaves the hart whole, as `rva23` asks.
+    /// For `--isa`. `None` leaves the hart whole, as `rva22` asks.
     pub fn from_name(name: &str) -> Result<Option<Self>, String> {
         match name {
-            "rva23" => Ok(None),
+            "rva22" => Ok(None),
             "rtl" => Ok(Some(Self::RTL)),
-            _ => Err(format!("unknown ISA {name:?} (expected rva23 or rtl)")),
+            _ => Err(format!("unknown ISA {name:?} (expected rva22 or rtl)")),
         }
     }
 
@@ -127,7 +127,7 @@ impl IsaSubset {
                         self.s && (funct7 == FUNCT7_SFENCE_VMA || inval)
                     }
                 },
-                // H has the other half of these encodings.
+                // Zimop has only this half of the encodings.
                 FUNCT3_ZIMOP => self.b && insn.0 >> 31 == 1,
                 _ => true,
             },

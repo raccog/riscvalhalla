@@ -112,34 +112,11 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
     "rv64ssvnapot-p",
     "rv64mi-p",
     "rv64mzicbo-p",
-    "hypervisor-p",
-    "hypervisor-svadu-p",
 ];
 
 // Individual tests within an enabled suite that depend on optional features
 // not yet implemented.
 const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[];
-
-// Arch tests whose golden signatures come from Sail 0.13.1, which does not
-// implement the H extension and therefore expects non-H mideleg/mie/mip masks.
-const IGNORED_ARCH_TESTS: &[(&str, &str)] = &[
-    (
-        "priv/Sm/Sm_mcsr_access-00.elf",
-        "Sail 0.13.1 reference lacks H extension (mideleg/mie/mip masks)",
-    ),
-    (
-        "priv/Sm/Sm_mcsr_walk-00.elf",
-        "Sail 0.13.1 reference lacks H extension (mideleg mask)",
-    ),
-    (
-        "priv/Sm/Sm_mcsr_walk-01.elf",
-        "Sail 0.13.1 reference lacks H extension (mie mask)",
-    ),
-    (
-        "priv/Sm/Sm_mcsr_walk-02.elf",
-        "Sail 0.13.1 reference lacks H extension (mip mask)",
-    ),
-];
 
 // Sail 0.13.1 makes mhpmcounter3-31 and mhpmevent3-31 part of Zihpm, so without
 // it these expect traps. They belong to M-mode, and read as zero if unused.
@@ -190,12 +167,6 @@ const RTL_SKIPPED_TESTS: &[&str] = &[
     // Tests PMP.
     "rv64mi-p-pmpaddr",
 ];
-
-fn arch_ignore_reason(rel_path: &str) -> Option<&'static str> {
-    IGNORED_ARCH_TESTS
-        .iter()
-        .find_map(|&(test, reason)| (test == rel_path).then_some(reason))
-}
 
 fn arch_rtl_ignore_reason(rel_path: &str) -> Option<&'static str> {
     IGNORED_ARCH_RTL_TESTS
@@ -269,11 +240,7 @@ fn generate_arch_tests(manifest_dir: &Path, out_dir: &Path) {
     let arch_dir = manifest_dir.join(ARCH_TESTS_DIR);
     let elfs = discover_arch_tests(&arch_dir);
     watch_elfs(&arch_dir, !elfs.is_empty(), out_dir, "make riscv-arch-test");
-    write_arch_tests(
-        &out_dir.join("arch_tests_gen.rs"),
-        &elfs,
-        arch_ignore_reason,
-    );
+    write_arch_tests(&out_dir.join("arch_tests_gen.rs"), &elfs, |_| None);
 
     // These are optional, so their absence must not make Cargo rerun this
     // script every time. If they appear unnoticed, `every_built_elf_has_a_test`

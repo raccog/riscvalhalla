@@ -306,8 +306,6 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
 
     setup_linux_platform(&mut hart, cfg.harts, cfg.disk);
     hart.tlb.flush_all();
-    hart.vs_tlb.flush_all();
-    hart.g_tlb.flush_all();
     hart.pc = entry;
     // RISC-V boot ABI: a0 = boot hart ID (0), a1 = physical address of DTB.
     hart.regs.set(10, 0);

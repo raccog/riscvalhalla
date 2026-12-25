@@ -31,7 +31,7 @@ Options:
   --disk <path>             Optional VirtIO-blk disk image
   --cmdline <text>          Kernel bootargs (default: \"console=ttyS0 earlycon=sbi\")
   --dram-mb <N>             DRAM size in MiB (default: 256)
-  --isa <name>              rva23 or rtl, which traps on the rest (default: rva23)
+  --isa <name>              rva22 or rtl, which traps on the rest (default: rva22)
   --max-steps <N>           Stop after N instructions (default: unlimited)
   --input <text>            Scripted console input (supports \\n, \\r, \\t escapes; repeatable)
   --until <text>            Exit 0 once UART output contains <text>

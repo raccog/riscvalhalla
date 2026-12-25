@@ -11,19 +11,19 @@ PROFILE_OUT  ?= target/profile
 SPIKE        ?= $(HOME)/riscv/spike
 LOCKSTEP_DIR := target/lockstep
 # What `make linux`, the image targets and `make riscv-arch-test` build for:
-# rva23, or rtl for what the RTL core has.
-ISA          ?= rva23
-ifeq ($(ISA),rva23)
+# rva22, or rtl for what the RTL core has.
+ISA          ?= rva22
+ifeq ($(ISA),rva22)
 LINUX_OUT    := target/linux
 ARCH_CONFIG  := riscvalhalla-rv64gc
 else ifeq ($(ISA),rtl)
 LINUX_OUT    := target/linux/rtl
 ARCH_CONFIG  := riscvalhalla-rtl
 else
-$(error ISA=$(ISA) is neither rva23 nor rtl)
+$(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -85,13 +85,6 @@ linux-images: opensbi linux-kernel linux-initramfs
 linux: linux-images
 	@cargo build --quiet --release --bin linux
 	./$(LINUX_BIN) --isa $(ISA) $(LINUX_ARGS) $(LINUX_OUT)/fw_jump.bin $(LINUX_OUT)/Image $(LINUX_OUT)/initramfs.cpio.gz
-
-# The same kernel, with a VMM in its initramfs: type `kvm` at the shell to boot
-# a Linux guest in VS-mode.
-linux-kvm: linux-images
-	@ISA=$(ISA) scripts/build-linux.sh kvm-initramfs
-	@cargo build --quiet --release --bin linux
-	./$(LINUX_BIN) $(LINUX_ARGS) target/linux/fw_jump.bin target/linux/Image target/linux/kvm-initramfs.cpio.gz
 
 # The RTL core's images on the SystemVerilog core in rtl/. It takes minutes, so
 # script the console with LINUX_ARGS='--input "..."' if you will not wait. HARTS=2
@@ -543,17 +536,10 @@ ARCH_TEST_CONFIG            := $(CURDIR)/config/$(ARCH_CONFIG)/test_config.yaml
 ifeq ($(ISA),rtl)
 ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Zba,Zbb,Zbs,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,ZawrsSm,ZawrsS,ZawrsU,ZfaF,ZfaD,Zfhmin,ZfhminD,Zihpm,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,SvZicbo,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSstc,Svinval,Svnapot,Svpbmt,Sscounterenw,Ssnpm,Supm,SscofpmfSm,SscofpmfS,SscofpmfU
 else
-ARCH_TEST_EXTENSIONS        := I,M,F,D,Vls8,Vls16,Vls32,Vls64,Vx8,Vx16,Vx32,Vx64,Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin,SmV,SmVF,UV,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svadu,SvaduPMP,Svinval,Svnapot,Svpbmt,SvPMP,SvPMPZicbo,SvZicbo,PMPSm,PMPS,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,Smstateen,Ssstateen,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
+ARCH_TEST_EXTENSIONS        := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svadu,SvaduPMP,Svinval,Svnapot,Svpbmt,SvPMP,SvPMPZicbo,SvZicbo,PMPSm,PMPS,PMPU,PMPF,PMPZaamo,PMPZalrsc,PMPZca,PMPZicbo,Smstateen,Ssstateen,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
 endif
-# Zvbb/Zvkb/Zvfhmin still live in the standalone unpriv vector generator;
-# riscv-arch-test's `elfs` target only invokes `testgen`.
-ARCH_VECTOR_TEST_EXTENSIONS := Zvbb8,Zvbb16,Zvbb32,Zvbb64,Zvkb8,Zvkb16,Zvkb32,Zvkb64,Zvfhmin
 
 riscv-arch-test:
-ifneq ($(ISA),rtl)
-	make -C riscv-arch-test work/stamps/vector-testgen-unpriv.stamp \
-		EXTENSIONS=$(ARCH_VECTOR_TEST_EXTENSIONS)
-endif
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \
 		EXTENSIONS=$(ARCH_TEST_EXTENSIONS)
 

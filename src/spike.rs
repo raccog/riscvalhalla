@@ -13,14 +13,12 @@ use crate::trap::Exception;
 
 /// The hart's extensions as Spike names them. An extension missing here makes
 /// Spike trap on its instructions, so add one here when the hart gains it.
-const ISA: &str = "rv64imafdcbvh\
+const ISA: &str = "rv64imafdcb\
     _zicsr_zifencei_zicntr_zihpm_zicond_zicbom_zicbop_zicboz_zic64b\
     _zimop_zcmop_zihintntl_zihintpause_zawrs_zfa_zfhmin_zba_zbb_zbs_zcb\
-    _zvbb_zvkb_zvfhmin_zvkt_zvl256b\
     _ziccif_ziccrse_ziccamoa_zicclsm_ziccid_za64rs\
     _svinval_svpbmt_svnapot_svade_svadu_sstc_sscofpmf_smstateen_ssnpm_supm\
-    _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl\
-    _sha_shcounterenw_shgatpa_shtvala_shvsatpa_shvstvala_shvstvecd";
+    _ssccptr_sstvecd_sstvala_sscounterenw_ssu64xl";
 
 /// `IsaSubset::RTL`.
 const RTL: &str = "rv64gcb_zicsr_zifencei_zicntr_zihpm\
@@ -58,7 +56,6 @@ unsafe extern "C" {
     fn spike_write_state(spike: *mut Handle, state: *const ArchState);
     fn spike_csr(spike: *mut Handle, addr: c_uint, value: *mut u64) -> bool;
     fn spike_set_csr(spike: *mut Handle, addr: c_uint, value: u64);
-    fn spike_set_vtype(spike: *mut Handle, vl: u64, vtype: u64);
     fn spike_remove_csr(spike: *mut Handle, addr: c_uint);
     fn spike_csrs(spike: *mut Handle, out: *mut u16, capacity: usize) -> usize;
     fn spike_clear_reservation(spike: *mut Handle);
@@ -79,8 +76,8 @@ unsafe extern "C" {
     -> usize;
 }
 
-/// The most stores one instruction can make: a whole register group of bytes.
-const MAX_STORES: usize = 256;
+/// The most stores one instruction can make: a doubleword, byte by byte.
+const MAX_STORES: usize = 8;
 
 pub struct SpikeReference {
     spike: *mut Handle,
@@ -91,6 +88,8 @@ pub struct SpikeReference {
     zeroed_block: Option<u64>,
     /// Where the hart stored in the last step.
     stored: Vec<u64>,
+    /// The last step wrote the reserved mode 2 to `mstatus.MPP`.
+    reserved_mpp: bool,
     /// The hart is a core with part of the ISA.
     narrowed: bool,
 }
@@ -142,6 +141,7 @@ impl SpikeReference {
             hw_ad_update: hart.hw_ad_update,
             zeroed_block: None,
             stored: Vec::new(),
+            reserved_mpp: false,
             narrowed: hart.csrs.isa.is_some(),
         };
         for (base, size) in hart.bus.ram_ranges() {
@@ -170,13 +170,35 @@ impl SpikeReference {
                 self.set_csr(addr, value);
             }
         }
-        self.set_csr(VTYPE, hart.csrs.regs[VTYPE as usize]);
         self.force_adue();
     }
 
     fn raw_csr(&self, addr: u16) -> Option<u64> {
         let mut value = 0;
         unsafe { spike_csr(self.spike, addr as c_uint, &mut value) }.then_some(value)
+    }
+
+    /// Whether the instruction about to run writes mode 2 to `mstatus.MPP`.
+    fn writes_reserved_mpp(&self, commit: &Commit) -> bool {
+        if commit.csr_operand() != Some(MSTATUS) {
+            return false;
+        }
+        let rs1 = (commit.insn >> 15) as usize & 31;
+        let funct3 = (commit.insn >> 12) & 0b111;
+        let operand = if funct3 & 0b100 != 0 {
+            rs1 as u64
+        } else {
+            let mut state = ArchState::default();
+            self.read_state(&mut state);
+            state.x[rs1]
+        };
+        let old = self.raw_csr(MSTATUS).unwrap_or(0);
+        let written = match funct3 & 0b11 {
+            0b01 => operand,
+            0b10 => old | operand,
+            _ => old & !operand,
+        };
+        written & MSTATUS_MPP_MASK == 0b10 << MSTATUS_MPP_SHIFT
     }
 
     fn force_adue(&mut self) {
@@ -199,6 +221,7 @@ impl Reference for SpikeReference {
         self.force_adue();
         self.stored.clear();
         self.stored.extend(commit.stores.iter().map(|s| s.vaddr));
+        self.reserved_mpp = self.writes_reserved_mpp(commit);
         let cbo_zero = (commit.insn & CBO_MASK == CBO_ZERO).then(|| {
             let mut state = ArchState::default();
             self.read_state(&mut state);
@@ -264,22 +287,7 @@ impl Reference for SpikeReference {
     }
 
     fn set_csr(&mut self, addr: u16, value: u64) {
-        match addr {
-            VL | VTYPE => {
-                let vl = if addr == VL {
-                    Some(value)
-                } else {
-                    self.csr(VL)
-                };
-                let vtype = if addr == VTYPE {
-                    Some(value)
-                } else {
-                    self.csr(VTYPE)
-                };
-                unsafe { spike_set_vtype(self.spike, vl.unwrap_or(0), vtype.unwrap_or(0)) }
-            }
-            _ => unsafe { spike_set_csr(self.spike, addr as c_uint, value) },
-        }
+        unsafe { spike_set_csr(self.spike, addr as c_uint, value) }
         if addr == MENVCFG {
             self.force_adue();
         }
@@ -326,8 +334,6 @@ impl Reference for SpikeReference {
         match addr {
             // Spike says that it is Spike.
             MVENDORID | MARCHID | MIMPID => u64::MAX,
-            // SGEI exists in Spike even with no guest external interrupts.
-            MIDELEG | MIE => MIP_SGEIP,
             // The hart lets software delegate instruction-address-misaligned,
             // which cannot happen with C, and software-check, which has no use
             // without Zicfilp or Zicfiss.
@@ -336,7 +342,7 @@ impl Reference for SpikeReference {
             MEDELEG => 1 << 18 | 1,
             // On a write of a reserved mode the hart keeps the old mode, and
             // Spike clears bit 1.
-            MTVEC | STVEC | VSTVEC => 1,
+            MTVEC | STVEC => 1,
             // The hart has no event but cycles and retired instructions, and
             // holds zero for the rest. Spike's counters never overflow.
             // Of a core's events only two exist.
@@ -344,13 +350,13 @@ impl Reference for SpikeReference {
             MHPMEVENT3..=MHPMEVENT31 => MHPMEVENT_OF | MHPMEVENT_SELECTOR,
             SCOUNTOVF => u64::MAX,
             // Spike keeps the bits for custom state and for scontext.
-            MSTATEEN0 | HSTATEEN0 | SSTATEEN0 => 1 << 57 | 1,
+            MSTATEEN0 | SSTATEEN0 => 1 << 57 | 1,
             // Plain storage on the hart. Spike has no triggers.
             TDATA2 => u64::MAX,
             MENVCFG if self.hw_ad_update => MENVCFG_ADUE,
             // The hart marks the FP state Dirty when fflags changes, and Spike
             // when it could have changed.
-            MSTATUS | SSTATUS | VSSTATUS
+            MSTATUS | SSTATUS
                 if reference & MSTATUS_FS_MASK == MSTATUS_FS_DIRTY
                     && hart & MSTATUS_FS_MASK != MSTATUS_FS_OFF =>
             {
@@ -366,6 +372,8 @@ impl Reference for SpikeReference {
             Some(MISA) => return true,
             // When the write sets IR, Spike still counts it in minstret.
             Some(MCOUNTINHIBIT) => return true,
+            // The hart keeps the old mode, and Spike writes 0.
+            Some(MSTATUS) if self.reserved_mpp => return true,
             _ => {}
         }
         // An access that faults on the second page it touches. Spike makes the

@@ -1,4 +1,4 @@
-// A pipelined core with M, S and U modes and Sv39: RVA23 without H and V. Instructions issue
+// A pipelined core with M, S and U modes and Sv39, for RVA22. Instructions issue
 // and finish in order:
 //
 //   fetch    (frontend.sv) predict, translate the PC and ask for a doubleword,

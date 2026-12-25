@@ -10,7 +10,7 @@ use std::fmt;
 use crate::Hart;
 use crate::bus::DeviceLog;
 use crate::csr::*;
-use crate::regs::{NUM_REGS, VLEN_BYTES};
+use crate::regs::NUM_REGS;
 
 /// The `mip` bits carried by `Commit::irq`: the lines devices drive, and
 /// LCOFIP, which a counter overflow raises at a time only the hart knows.
@@ -84,7 +84,7 @@ pub struct DmaWrite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitTrap {
     pub interrupt: bool,
-    /// As written to `mcause`, `scause`, or `vscause`, without the top bit.
+    /// As written to `mcause` or `scause`, without the top bit.
     pub cause: u64,
     pub tval: u64,
 }
@@ -102,16 +102,13 @@ pub struct Commit {
     pub insn: u32,
     /// The mode the step ran in, and the mode it left the hart in.
     pub privilege: u8,
-    pub virt: bool,
     pub next_privilege: u8,
-    pub next_virt: bool,
     pub trap: Option<CommitTrap>,
 
     /// Registers written, with their new values. A hart may leave out a write
     /// that did not change the value, as `Recorder` does.
     pub x_writes: Vec<(u8, u64)>,
     pub f_writes: Vec<(u8, u64)>,
-    pub v_writes: Vec<(u8, [u8; VLEN_BYTES])>,
     /// CSRs written, implicitly or not, as an M-mode read returns them. Leaves
     /// out counters other than `minstret`, and views such as `sstatus`. `mip`
     /// holds only its stored bits, not the lines in `irq`.
@@ -162,7 +159,6 @@ impl Commit {
         self.trap = None;
         self.x_writes.clear();
         self.f_writes.clear();
-        self.v_writes.clear();
         self.csr_writes.clear();
         self.stores.clear();
         self.io.clear();
@@ -199,9 +195,6 @@ impl fmt::Display for Commit {
         for (reg, value) in &self.f_writes {
             write!(f, " f{reg:<2} {value:#018x}")?;
         }
-        for (reg, value) in &self.v_writes {
-            write!(f, " v{reg:<2} {}", VectorHex(value))?;
-        }
         for &(addr, value) in self.csr_writes.iter().filter(|w| w.0 != MINSTRET) {
             write!(f, " c{addr}_{} {value:#018x}", csr_name(addr))?;
         }
@@ -213,29 +206,12 @@ impl fmt::Display for Commit {
     }
 }
 
-/// A vector register as one number, element 0 at the right.
-pub(crate) struct VectorHex<'a>(pub &'a [u8; VLEN_BYTES]);
-
-impl fmt::Display for VectorHex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x")?;
-        self.0.iter().rev().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
-
 pub fn csr_name(addr: u16) -> String {
     let numbered = |stem: &str, first: u16, base: u16| format!("{stem}{}", addr - first + base);
     let name = match addr {
         FFLAGS => "fflags",
         FRM => "frm",
         FCSR => "fcsr",
-        VSTART => "vstart",
-        VXSAT => "vxsat",
-        VXRM => "vxrm",
-        VCSR => "vcsr",
-        VL => "vl",
-        VTYPE => "vtype",
-        VLENB => "vlenb",
         CYCLE => "cycle",
         TIME => "time",
         INSTRET => "instret",
@@ -252,30 +228,6 @@ pub fn csr_name(addr: u16) -> String {
         STIMECMP => "stimecmp",
         SATP => "satp",
         SCOUNTOVF => "scountovf",
-        HSTATUS => "hstatus",
-        HEDELEG => "hedeleg",
-        HIDELEG => "hideleg",
-        HIE => "hie",
-        HTIMEDELTA => "htimedelta",
-        HCOUNTEREN => "hcounteren",
-        HGEIE => "hgeie",
-        HGEIP => "hgeip",
-        HENVCFG => "henvcfg",
-        HTVAL => "htval",
-        HIP => "hip",
-        HVIP => "hvip",
-        HTINST => "htinst",
-        HGATP => "hgatp",
-        VSSTATUS => "vsstatus",
-        VSIE => "vsie",
-        VSTVEC => "vstvec",
-        VSSCRATCH => "vsscratch",
-        VSEPC => "vsepc",
-        VSCAUSE => "vscause",
-        VSTVAL => "vstval",
-        VSIP => "vsip",
-        VSTIMECMP => "vstimecmp",
-        VSATP => "vsatp",
         MVENDORID => "mvendorid",
         MARCHID => "marchid",
         MIMPID => "mimpid",
@@ -295,15 +247,12 @@ pub fn csr_name(addr: u16) -> String {
         MCAUSE => "mcause",
         MTVAL => "mtval",
         MIP => "mip",
-        MTINST => "mtinst",
-        MTVAL2 => "mtval2",
         MCYCLE => "mcycle",
         MINSTRET => "minstret",
         TSELECT => "tselect",
         TDATA1 => "tdata1",
         TDATA2 => "tdata2",
         SSTATEEN0..=SSTATEEN3 => return numbered("sstateen", SSTATEEN0, 0),
-        HSTATEEN0..=HSTATEEN3 => return numbered("hstateen", HSTATEEN0, 0),
         MSTATEEN0..=MSTATEEN3 => return numbered("mstateen", MSTATEEN0, 0),
         MHPMEVENT3..=MHPMEVENT31 => return numbered("mhpmevent", MHPMEVENT3, 3),
         MHPMCOUNTER3..=MHPMCOUNTER31 => return numbered("mhpmcounter", MHPMCOUNTER3, 3),
@@ -342,7 +291,6 @@ pub(crate) fn reported_value(csrs: &Csrs, addr: u16) -> u64 {
 struct Before {
     x: [u64; NUM_REGS],
     f: [u64; NUM_REGS],
-    v: [[u8; VLEN_BYTES]; NUM_REGS],
     csrs: Vec<u64>,
 }
 
@@ -362,7 +310,6 @@ impl Recorder {
             before: Box::new(Before {
                 x: [0; NUM_REGS],
                 f: [0; NUM_REGS],
-                v: [[0; VLEN_BYTES]; NUM_REGS],
                 csrs: vec![0; csrs.len()],
             }),
             csrs,
@@ -419,13 +366,11 @@ impl Recorder {
         commit.clear();
         commit.pc = hart.pc;
         commit.privilege = hart.csrs.privilege as u8;
-        commit.virt = hart.csrs.v;
         commit.irq = hart.csrs.hw_mip | (hart.csrs.regs[MIP as usize] & MIP_LCOFIP);
         commit.time = hart.csrs.regs[TIME as usize];
 
         self.before.x = hart.regs.snapshot();
         self.before.f = hart.fregs.snapshot();
-        self.before.v = *hart.vregs.bytes();
         for (value, &addr) in self.before.csrs.iter_mut().zip(&self.csrs) {
             *value = hart.csrs.regs[addr as usize];
         }
@@ -437,16 +382,14 @@ impl Recorder {
         self.next_order += 1;
         commit.next_pc = hart.pc;
         commit.next_privilege = hart.csrs.privilege as u8;
-        commit.next_virt = hart.csrs.v;
         commit.insn = match hart.last_insn {
             insn if insn & 0b11 == 0b11 => insn,
             insn => insn & 0xffff,
         };
         commit.trap = hart.last_trap.map(|trap| {
-            let cause = match (hart.csrs.privilege, hart.csrs.v) {
-                (Privilege::Machine, _) => MCAUSE,
-                (_, false) => SCAUSE,
-                (_, true) => VSCAUSE,
+            let cause = match hart.csrs.privilege {
+                Privilege::Machine => MCAUSE,
+                _ => SCAUSE,
             };
             CommitTrap {
                 interrupt: trap.interrupt,
@@ -457,7 +400,6 @@ impl Recorder {
 
         let x = hart.regs.snapshot();
         let f = hart.fregs.snapshot();
-        let v = hart.vregs.bytes();
         for i in 0..NUM_REGS {
             if x[i] != self.before.x[i] {
                 commit.x_writes.push((i as u8, x[i]));
@@ -465,32 +407,15 @@ impl Recorder {
             if f[i] != self.before.f[i] {
                 commit.f_writes.push((i as u8, f[i]));
             }
-            if v[i] != self.before.v[i] {
-                commit.v_writes.push((i as u8, v[i]));
-            }
         }
 
-        // Some CSRs read differently when another one changes.
-        let mut dependent = [None; 2];
         for (&addr, &before) in self.csrs.iter().zip(&self.before.csrs) {
             if hart.csrs.regs[addr as usize] == before {
                 continue;
             }
-            match addr {
-                MIP => dependent[0] = Some(HVIP),
-                MENVCFG => dependent[1] = Some(HENVCFG),
-                _ => {}
-            }
             commit
                 .csr_writes
                 .push((addr, reported_value(&hart.csrs, addr)));
-        }
-        for addr in dependent.into_iter().flatten() {
-            if !commit.csr_writes.iter().any(|w| w.0 == addr) {
-                commit
-                    .csr_writes
-                    .push((addr, reported_value(&hart.csrs, addr)));
-            }
         }
     }
 }

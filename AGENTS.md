@@ -24,7 +24,6 @@ make linux-kernel          # build target/linux/Image from linux/
 make linux-initramfs       # build target/linux/initramfs.cpio.gz from busybox/
 make linux-images          # build OpenSBI, Linux kernel, and BusyBox initramfs
 make linux                 # build images and boot OpenSBI + Linux in the simulator
-make linux-kvm             # same, plus a VMM: type `kvm` at the shell to boot a guest
 make linux ISA=rtl         # same, with the images and the simulator cut to what the RTL core has
 make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
 make lockstep <elf>        # run an ELF with each step checked against Spike
@@ -102,8 +101,7 @@ compares PCs only; and a divergence is not by itself a
 bug, since sail runs from `sail.json`, a separate description of the hart that
 can legitimately disagree with the DUT yaml.
 
-To compare more than PCs, or to test H (which this Sail lacks), run the ELF in
-lockstep with Spike; see "Lockstep" below:
+To compare more than PCs, run the ELF in lockstep with Spike; see "Lockstep" below:
 
 ```
 make lockstep riscv-tests/isa/rv64ui-p-add
@@ -143,28 +141,20 @@ below.
   Each carries an `Access` (`Fetch`/`Load`/`Store`) down to `Bus` so a miss
   names the right cause, and the AMOs read with `Access::Store` since an AMO
   reports a store/AMO fault for both halves of its read-modify-write.
-  `Hart::data_address_mode` (wrapped by `Hart::data_address`) applies
-  Ssnpm/Supm/H pointer masking (`senvcfg.PMM`, `henvcfg.PMM`, and
-  `hstatus.HUPMM` for U-mode `HLV`/`HSV` with `SPVP=0`) when `MXR` is clear
-  and the access is not `HLVX`. `Hart::translate_access_mode` keeps the
-  transformed address and `GVA` flag for faults, bypasses paging in effective
-  M-mode or Bare mode, and handles both single-stage HS/U Sv39 and two-stage
-  VS/VU (plus `HLV`/`HLVX`/`HSV` and `MPRV=1 && MPV=1`) Sv39 + Sv39x4
-  translation (`Hart::translate_gstage`, 41-bit GPA, 16 KiB root table,
-  14-bit `VMID`). Both stages consult dedicated software TLBs (`src/tlb.rs`),
-  enforce `Svpbmt` (`menvcfg.PBMTE` for G-stage, `menvcfg.PBMTE & henvcfg.PBMTE`
-  for VS-stage) and `Svnapot` (64 KiB regions cached as individual 4 KiB
-  translations), and report transformed pseudoinstructions (`0x3000`/`0x3020`
-  in `mtinst`/`htinst`) plus `gpa >> 2` in `mtval2`/`htval` on guest-page
-  faults. A fault reading a PTE keeps the cause the walk raised and reports
-  the virtual address that started the walk.
-- `src/tlb.rs` — set-associative software TLBs: `Tlb` (HS/U Sv39), `VsTlb`
-  (VS-stage Sv39 tagged by VMID/ASID/vsatp_ppn with per-VMID global pages),
-  and `GTlb` (G-stage Sv39x4 tagged by VMID/hgatp_ppn over 29-bit GPNs,
-  ignoring `PTE_G`), each with separate 4 KiB, 2 MiB, and 1 GiB tables,
-  dynamic permission checking (`SUM`/`MXR`/`HLVX`), and
-  `sfence.vma`/`sinval.vma`/`hfence.vvma`/`hinval.vvma`/`hfence.gvma`/`hinval.gvma`
-  invalidation.
+  `Hart::data_address` applies Ssnpm/Supm pointer masking (`senvcfg.PMM`) to
+  effective U-mode data accesses when MXR is clear. `Hart::translate_access`
+  keeps the transformed address for faults and bypasses paging in effective
+  M-mode or Bare mode. For Sv39 it checks canonicality and consults the
+  software TLB (`src/tlb.rs`). On a miss or permission/D-bit mismatch it
+  walks three levels, enforcing
+  `Svpbmt` (`menvcfg.PBMTE` + leaf `PBMT` bits 62:61) and `Svnapot` (leaf bit
+  63 for 64 KiB regions cached as individual 4 KiB translations). A fault
+  reading a PTE keeps the cause the walk raised and reports the virtual
+  address that started the walk.
+- `src/tlb.rs` — set-associative Sv39 software TLB with separate tables for
+  4 KiB, 2 MiB, and 1 GiB pages, ASID/global tagging, dynamic `pte_permits`
+  checking against current privilege and `mstatus.{SUM,MXR}`, and
+  `sfence.vma`/`sinval.vma` invalidation.
 - `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
@@ -181,11 +171,7 @@ below.
   modes). Implementing a CSR means adding a `csrs.implement(...)` line in
   `Csrs::new()`.
 - `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
-  hardwired to zero), `FloatRegisters`, and `VectorRegisters`.
-- `src/decode/vector.rs` and `src/vector.rs` — RVV 1.0 decoding, configuration
-  (VLEN=256, ELEN=64), register group checks, masking, permutations and
-  reductions. `src/vector/` holds integer and fixed-point arithmetic, floating
-  point using `src/float.rs`, and restartable memory operations.
+  hardwired to zero) and `FloatRegisters`.
 - `src/bus.rs` — `Device` MMIO trait, `Ram`, and `Bus` (a `BTreeMap` of
   mapped devices populated from an ELF's `PT_LOAD` segments plus attached
   peripherals). Any access outside a mapped device (or an instruction fetch
@@ -234,12 +220,6 @@ below.
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
   `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`, SiFive syscon
   poweroff/reboot, interactive TTY (`Ctrl-A x`), and scripted `--input`/`--until`.
-- `config/linux/kvm/vmm.c` — the VMM behind `make linux-kvm`: one vCPU, RAM and
-  a polled 16550, whose MMIO exits exercise guest-page faults, `htinst` and
-  `htval`. It builds the guest's device tree from what KVM reports enabled, so
-  extensions reach a guest only if `src/fdt.rs` lists them for the host. An
-  extension the hart has but `fdt.rs` omits can break a guest even though the
-  host is fine: OpenSBI probes CSRs, while KVM trusts the device tree.
 - `build.rs`, `tests/riscv_tests.rs`, `tests/arch_tests.rs` — `build.rs` scans
   `riscv-tests/isa` and `riscv-arch-test/work/riscvalhalla-rv64gc/elfs` and
   generates one `#[test]` function per ELF so Cargo runs and filters every test
@@ -258,7 +238,7 @@ Every step of a hart is repeated by a reference, and the first difference stops
 the run with a report: what differed, the step, and the twelve before it.
 
 - `Commit` (`src/commit.rs`) describes one step: PC, instruction, mode, trap,
-  the x/f/v registers and CSRs written, and the stores. It also carries what the
+  the x and f registers and CSRs written, and the stores. It also carries what the
   reference cannot know: the interrupt lines and time the step sampled, what
   devices answered, and what they wrote to RAM. An interrupt is a commit of its
   own with no instruction. WFI makes one commit, when it retires.
@@ -288,9 +268,7 @@ the other two suites.
 When the hart gains an extension, add it to `ISA` in `src/spike.rs`, or Spike
 will trap on it. Where Spike and the hart may both be right, `tolerated` names
 the CSR bits that may differ and `may_differ` the instructions. Add an entry only
-for a difference the spec allows, and say why. One such difference is not
-covered: on a write of the reserved value 2 to `mstatus.MPP` the hart keeps the old
-value and Spike writes 0 (`Sm_mcsr_walk-00`, which is ignored for other reasons).
+for a difference the spec allows, and say why.
 
 Lockstep runs at about 4% of normal speed: under a minute for the ISA suites,
 but about three for a Linux boot. To check a boot, run it normally, and use lockstep
@@ -299,7 +277,7 @@ to find where a failure starts.
 ## RTL
 
 `rtl/` holds a pipelined, in-order core with M, S and U modes and Sv39 (Svade, 16-bit
-ASIDs): RVA23 without V, H and Ssstateen. It has no PMP, and its two triggers are only
+ASIDs), for RVA22. It has no PMP, and its two triggers are only
 for a debugger. Misaligned loads and stores work; misaligned atomics trap.
 
 - `core.sv` — the pipeline (decode, execute, memory, commit, write), the data bus and
@@ -907,10 +885,12 @@ make soc-linux NET=1 NET_ARGS='--www DIR' BOARD_ARGS="--input 'wget http://10.0.
 
 ### What the core has: the `rtl` profile
 
-`IsaSubset::RTL` is RVA23 without V, H and Ssstateen, none of which are planned for the
-core. It has everything that RVA22U64 and RVA22S64 require. The simulator takes it as
+`IsaSubset::RTL` has everything that RVA22U64 and RVA22S64 require. V and H are not
+planned, for the core or the simulator. Beyond RVA22 it has Zicond, Zimop, Zcmop, Zcb,
+Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf, Ssnpm and Supm. The full hart adds PMP,
+Svadu, Smstateen, Ssstateen and 27 more hpmcounters. The simulator takes the profile as
 `--isa rtl` (`simulate` and `linux`), and the Makefile as `ISA=rtl`.
-The default everywhere is the full hart, `rva23`. The profile has its own:
+The default everywhere is the full hart, `rva22`. The profile has its own:
 
 - Linux images, in `target/linux/rtl/`. `config/linux/rtl.config` turns kernel
   options off. The device tree lists only what the narrowed hart has.
@@ -964,28 +944,24 @@ in the same change:
 `tests/arch_tests.rs` needs no manual group list.
 
 Currently implemented in the hart: RV64I, M/Zmmul, A
-(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, H (v1.0, Sv39x4 G-stage, 14-bit VMID,
-GEILEN=0), V, Zvbb (including Zvkb), Zvkt, Zvfhmin, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
+(Zalrsc + Zaamo + Za64rs), Zawrs, F, D, Zfa, Zfhmin, B (Zba + Zbb + Zbs),
 C (Zca + Zcb + Zcd + Zcmop), Zicond, Zimop, Zicsr, Zicntr, Zihpm, Zifencei,
 Zihintntl, Zihintpause, Zic64b, Zicbom, Zicbop, Zicboz, Zkt, PMP (64 entries,
-G=0, TOR/NA4/NAPOT), and M/HS/U/VS/VU modes with Sv39, Sv39x4, Svbare, Svade,
+G=0, TOR/NA4/NAPOT), and M/S/U modes with Sv39, Svbare, Svade,
 Svadu, Svinval, Svnapot, Svpbmt, Smstateen, Ssstateen, Sscofpmf, Sscounterenw,
 Ssnpm, Supm, and Sstc.
-`misa` is read-only and currently advertises `I M A F D H B C V S U` plus
-`MXL=64`. (`H` is omitted from `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml`
-because the Sail 0.13.1 reference model does not yet support H; the four `Sm`
-arch tests whose Sail signatures assert non-H `mideleg`/`mie`/`mip` masks are
-ignored via `IGNORED_ARCH_TESTS` in `build.rs`.)
+`misa` is read-only and currently advertises `I M A F D B C S U` plus
+`MXL=64`.
 
-Zkt and Zvkt are claimed on guest-visible time only. Every `Hart::step()`
+Zkt is claimed on guest-visible time only. Every `Hart::step()`
 advances `mcycle` and `time` by one tick whatever the operands hold, and the
 HPM events count only cycles and retired instructions, so a guest cannot see
 operand values in any counter. The host time an instruction takes is not
-constant and is not covered by the claim. No arch test checks either extension;
-the `zkt_`/`zvkt_data_independent_cycle_latency` unit tests do. A change that
+constant and is not covered by the claim. No arch test checks it;
+the `zkt_data_independent_cycle_latency` unit test does. A change that
 charges a variable cost per instruction (a cache or multiplier timing model,
 or `time` driven by the host clock) must keep the listed instructions constant
-or drop the claims, and the RTL will have to meet them in hardware.
+or drop the claim, and the RTL will have to meet them in hardware.
 
 ## Style
 

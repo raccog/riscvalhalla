@@ -6,22 +6,19 @@ set -euo pipefail
 # (`opensbi/`, `linux/`, `busybox/`).
 #
 # Usage:
-#   scripts/build-linux.sh [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|board-ssh|all]
+#   scripts/build-linux.sh [opensbi|kernel|initramfs|board-cpi|board-ssh|all]
 #
 # `board-cpi` is for the Makefile: the program config/linux/board/cpi.c, in an archive
 # to put after `initramfs.cpio.gz`. It needs ISA=rtl. So is `board-ssh`: another archive,
 # with Dropbear (`dropbear/`), its host key, which is made once and kept, and the public keys
 # in the files SSH_KEYS, whose owners may log in as root.
 #
-# `kvm-initramfs` is not part of `all`: it appends the VMM in `config/linux/kvm/`
-# and a copy of the kernel and initramfs, for the guest, to `initramfs.cpio.gz`.
-#
 # Environment overrides:
 #   LINUX_CROSS_COMPILE  RISC-V Linux toolchain prefix (default: riscv64-linux-gnu-)
 #   LINUX_BUILD_BACKEND  auto | native | docker (default: auto)
 #   DOCKER_IMAGE         Builder image tag (default: riscvalhalla-linux-builder:bookworm)
 #   JOBS                 Parallel make jobs (default: host CPU count)
-#   ISA                  rva23 (default), or rtl for images without what the RTL core lacks,
+#   ISA                  rva22 (default), or rtl for images without what the RTL core lacks,
 #                        which go in target/linux/rtl/
 #   SMP                  Set to 1 to build the kernel for several harts, as Image-smp
 #                        beside the usual Image. The other images serve both
@@ -29,12 +26,12 @@ set -euo pipefail
 #   FORCE                Set to 1 to force rebuilding even if outputs exist
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ISA="${ISA:-rva23}"
+ISA="${ISA:-rva22}"
 case "${ISA}" in
-    rva23)    OUT=target/linux ;;
+    rva22)    OUT=target/linux ;;
     rtl)      OUT=target/linux/rtl ;;
     *)
-        echo "ERROR: invalid ISA=${ISA} (expected rva23|rtl)" >&2
+        echo "ERROR: invalid ISA=${ISA} (expected rva22|rtl)" >&2
         exit 1
         ;;
 esac
@@ -275,71 +272,6 @@ build_initramfs() {
     echo "Built ${OUT_DIR}/initramfs.cpio.gz"
 }
 
-build_kvm_initramfs_cmd() {
-    cat <<'EOF'
-set -euo pipefail
-KOUT="$(pwd)/${OUT}/build/kernel"
-KVM_OUT="$(pwd)/${OUT}/build/kvm"
-OVERLAY="${KVM_OUT}/rootfs"
-FDT_SRC="$(pwd)/linux/scripts/dtc/libfdt"
-
-rm -rf "${OVERLAY}"
-mkdir -p "${OVERLAY}/bin" "${OVERLAY}/guest" "${KVM_OUT}"/include/{linux,asm}
-
-# The toolchain's KVM headers are older than the kernel being run. Export just
-# those: `make headers` would also write netfilter headers whose names differ only
-# in case, which a macOS checkout cannot hold.
-make -s -C linux O="${KOUT}" ARCH=riscv CROSS_COMPILE="${LINUX_CROSS_COMPILE}" scripts_unifdef
-SRC="$(pwd)/linux"
-(
-    cd "${KOUT}"
-    sh "${SRC}/scripts/headers_install.sh" "${SRC}/include/uapi/linux/kvm.h" "${KVM_OUT}/include/linux/kvm.h"
-    sh "${SRC}/scripts/headers_install.sh" "${SRC}/arch/riscv/include/uapi/asm/kvm.h" "${KVM_OUT}/include/asm/kvm.h"
-)
-"${LINUX_CROSS_COMPILE}gcc" -static -s -O2 -Wall -Wextra \
-    -isystem "${KVM_OUT}/include" -isystem "${FDT_SRC}" \
-    -o "${OVERLAY}/bin/kvm" \
-    config/linux/kvm/vmm.c "${FDT_SRC}"/{fdt,fdt_sw,fdt_strerror}.c
-cp ${OUT}/Image ${OUT}/initramfs.cpio.gz "${OVERLAY}/guest/"
-
-# The kernel unpacks concatenated archives in order, so the overlay only has to
-# hold what the plain initramfs lacks.
-(
-    cd "${OVERLAY}"
-    find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 >../overlay.cpio.gz
-)
-cat ${OUT}/initramfs.cpio.gz "${KVM_OUT}/overlay.cpio.gz" >${OUT}/kvm-initramfs.cpio.gz
-EOF
-}
-
-build_kvm_initramfs() {
-    if [[ "${ISA}" == rtl ]]; then
-        echo "ERROR: KVM needs the H extension, which ISA=rtl leaves out" >&2
-        exit 1
-    fi
-    build_kernel
-    build_initramfs
-    local out="${OUT_DIR}/kvm-initramfs.cpio.gz"
-    if [[ -z "${FORCE:-}" && -f "${out}" \
-        && "${out}" -nt "${OUT_DIR}/Image" \
-        && "${out}" -nt "${OUT_DIR}/initramfs.cpio.gz" \
-        && "${out}" -nt "${CFG_DIR}/kvm/vmm.c" ]]; then
-        echo "Up to date: ${out} (set FORCE=1 to rebuild)"
-        return
-    fi
-
-    if use_docker_for_linux; then
-        run_in_docker "$(build_kvm_initramfs_cmd)"
-    else
-        (
-            cd "${ROOT}"
-            export JOBS ISA OUT KERNEL_SUFFIX LINUX_CROSS_COMPILE
-            bash -euo pipefail -c "$(build_kvm_initramfs_cmd)"
-        )
-    fi
-    echo "Built ${out}"
-}
-
 build_board_cpi_cmd() {
     cat <<'EOF'
 set -euo pipefail
@@ -447,7 +379,6 @@ case "${TARGET}" in
     opensbi)   build_opensbi ;;
     kernel)    build_kernel ;;
     initramfs) build_initramfs ;;
-    kvm-initramfs) build_kvm_initramfs ;;
     board-cpi) build_board_cpi ;;
     board-ssh) build_board_ssh ;;
     all)
@@ -456,7 +387,7 @@ case "${TARGET}" in
         build_initramfs
         ;;
     *)
-        echo "Usage: $0 [opensbi|kernel|initramfs|kvm-initramfs|board-cpi|board-ssh|all]" >&2
+        echo "Usage: $0 [opensbi|kernel|initramfs|board-cpi|board-ssh|all]" >&2
         exit 1
         ;;
 esac

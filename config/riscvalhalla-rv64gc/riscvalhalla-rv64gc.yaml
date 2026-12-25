@@ -4,29 +4,15 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rv64gc
-description: RV64IMAFDBCV + Zawrs/Zfa/Zfhmin/Zvbb/Zvkb/Zvkt/Zvfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, PMP, Sv39, Svadu, Svnapot, Svpbmt, Smstateen/Ssstateen, Ssnpm, Supm, and Sstc - the riscvalhalla simulator
+description: RV64IMAFDBC + Zawrs/Zfa/Zfhmin/Zic64b/Zicbom/Zicbop/Zicboz/Zicond/Zimop/Zihintntl/Zihintpause/Zkt with S/U modes, PMP, Sv39, Svadu, Svnapot, Svpbmt, Smstateen/Ssstateen, Ssnpm, Supm, and Sstc - the riscvalhalla simulator
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }
   - { name: A, version: "= 2.1" }
   - { name: F, version: "= 2.2.0" }
   - { name: D, version: "= 2.2.0" }
-  - { name: V, version: "= 1.0.0" }
-  - { name: Zve32x, version: "= 1.0.0" }
-  - { name: Zve32f, version: "= 1.0.0" }
-  - { name: Zve64x, version: "= 1.0.0" }
-  - { name: Zve64f, version: "= 1.0.0" }
-  - { name: Zve64d, version: "= 1.0.0" }
-  - { name: Zvl32b, version: "= 1.0.0" }
-  - { name: Zvl64b, version: "= 1.0.0" }
-  - { name: Zvl128b, version: "= 1.0.0" }
-  - { name: Zvl256b, version: "= 1.0.0" }
   - { name: Zfa, version: "= 1.0.0" }
   - { name: Zfhmin, version: "= 1.0.0" }
-  - { name: Zvbb, version: "= 1.0.0" }
-  - { name: Zvkb, version: "= 1.0.0" }
-  - { name: Zvkt, version: "= 1.0.0" }
-  - { name: Zvfhmin, version: "= 1.0.0" }
   - { name: B, version: "= 1.0.0" }
   - { name: C, version: "= 2.0" }
   - { name: Zca, version: "= 1.0.0" }
@@ -100,35 +86,6 @@ params:
   HW_MSTATUS_FS_DIRTY_UPDATE: precise
   # D params
   MUTABLE_MISA_D: false
-  # Vector params
-  MUTABLE_MISA_V: false
-  VLEN: 256
-  ELEN: 64
-  FOLLOW_VTYPE_RESET_RECOMMENDATION: true
-  HW_MSTATUS_VS_DIRTY_UPDATE: precise
-  RVV_VL_WHEN_AVL_LT_DOUBLE_VLMAX: VLMAX
-  SEW_MIN: 8
-  SUPPORT_FRACTIONAL_LMUL_BEYOND_REQUIRED: "no_unrequired_supported"
-  VILL_SET_ON_RESERVED_VTYPE: true
-  RESERVED_VSET_X0X0_VILL_SET: "always"
-  RESERVED_VSET_X0X0_VLMAX_CHANGE: "always"
-  VECTOR_LS_INDEX_MAX_EEW: "XLEN"
-  VECTOR_FF_UPDATE_PAST_TRIM: "update_none"
-  VECTOR_FF_SEG_EXCEPTION_PARTIAL_LOAD: "no_subsegment_loaded"
-  VECTOR_LS_MISALIGNED_LEGAL: true
-  VECTOR_LOAD_PAST_TRAP: false
-  VECTOR_LOAD_SEG_FF_OVERWRITE_ELEMENTS_AFTER_FAULT: "no_overwrite"
-  # Stores to earlier fields can commit before a later field traps.
-  VECTOR_LS_SEG_PARTIAL_ACCESS: true
-  LEGAL_VSTART: "1_stride"
-  VSSTATUS_VS_EXISTS: false
-  VECTOR_LS_WHOLEREG_MISALIGNED_LEGAL: true
-  VECTOR_FF_NO_EXCEPTION_TRIM: false
-  VFREDUSUM_NAN: "no_change"
-  VFREDUSUM_NODE_ROUNDING_BEHAVIOR: "SEW_precision"
-  VFREDUSUM_INACTIVE_NODE_ELEMENT_BEHAVIOR: "copy"
-  VFREDUSUM_FINAL_NODE_ELEMENT_BEHAVIOR: "copy"
-  IMPRECISE_VECTOR_TRAP_SETTABLE: false
   # B params
   MUTABLE_MISA_B: false
   # C params
@@ -151,7 +108,7 @@ params:
   STVAL_WIDTH: 64
   TRAP_ON_ECALL_FROM_S: true
   MSTATUS_FS_LEGAL_VALUES: [0, 1, 2, 3]
-  MSTATUS_VS_LEGAL_VALUES: [0, 1, 2, 3]
+  MSTATUS_VS_LEGAL_VALUES: [0]
   REPORT_VA_IN_STVAL_ON_BREAKPOINT: true
   REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED: true
   REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED: true

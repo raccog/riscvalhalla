@@ -33,7 +33,7 @@ pub fn discover_riscv_tests(isa_dir: &Path) -> Vec<String> {
     let mut names = entry_names(isa_dir, false);
     names.retain(|name| {
         !name.contains('.')
-            && (name.starts_with("rv64") || name.starts_with("hypervisor-"))
+            && name.starts_with("rv64")
             && (name.contains("-p-") || name.contains("-v-"))
     });
     names.sort();

@@ -4,7 +4,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: riscvalhalla-rtl
-description: RVA23 without H, V and Ssstateen, and with two hpmcounters - the riscvalhalla RTL core, and the simulator with --isa rtl
+description: RVA22, plus Zicond, Zimop, Zcmop, Zcb, Zfa, Zawrs, Zihintntl, Svnapot, Sstc, Sscofpmf, Ssnpm and Supm, with two hpmcounters - the riscvalhalla RTL core, and the simulator with --isa rtl
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: M, version: "= 2.0" }

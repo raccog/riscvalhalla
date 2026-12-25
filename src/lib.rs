@@ -21,7 +21,6 @@ pub mod syscon;
 pub mod tlb;
 pub mod trap;
 pub mod uart;
-mod vector;
 pub mod virtio;
 
 pub use bus::{Access, Bus, BusError, Device, Ram};
@@ -30,7 +29,7 @@ pub use elf::Elf;
 pub use hart::Hart;
 pub use plic::Plic;
 pub use syscon::{Syscon, SysconAction};
-pub use tlb::{GTlb, Tlb, VsTlb};
+pub use tlb::Tlb;
 pub use trap::{Exception, Interrupt, Trap};
 pub use uart::Uart16550;
 pub use virtio::VirtioBlk;
