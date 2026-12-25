@@ -66,6 +66,8 @@ impl Pinned {
 
 pub struct Hart {
     pub bus: Bus,
+    /// Whose interrupt lines of the CLINT and PLIC it looks at.
+    pub id: usize,
     pub pc: u64,
     pub regs: Registers,
     pub fregs: FloatRegisters,
@@ -107,6 +109,7 @@ impl Hart {
     pub fn new() -> Self {
         Self {
             bus: Bus::new(),
+            id: 0,
             pc: 0,
             regs: Registers::default(),
             fregs: FloatRegisters::default(),
@@ -192,7 +195,10 @@ impl Hart {
     #[inline]
     pub fn sync_bus_state(&mut self) {
         let state = self.bus.poll_irqs();
-        self.csrs.set_hw_mip(state.mip);
+        self.csrs.set_hw_mip(match self.id {
+            0 => state.mip,
+            id => self.bus.hart_lines(id),
+        });
         if let Some(mtime) = state.mtime {
             self.csrs.regs[TIME as usize] = mtime;
         }

@@ -47,6 +47,10 @@ name = "coherence"
 required-features = ["rtl"]
 
 [[test]]
+name = "handover"
+required-features = ["rtl"]
+
+[[test]]
 name = "probe"
 required-features = ["probe"]
 

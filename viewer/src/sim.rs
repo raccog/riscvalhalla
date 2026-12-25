@@ -2,19 +2,17 @@
 //! the viewer remembers of the last cycles.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use riscvalhalla::platform::{DRAM_BASE, SYSCON_BASE, TOHOST_PASS, setup_linux_platform};
+use riscvalhalla::Hart;
 use riscvalhalla::rtl::contents::Contents;
+use riscvalhalla::rtl::handover::{ROM, hand_over};
 use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::probe::{Probe, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Elf, Hart, Syscon, SysconAction};
 
-use crate::symbols::Symbols;
-
-const DRAM_SIZE: u64 = 128 << 20;
+use crate::program::{Program, Skip, look_outside};
 
 /// Instructions that the pipeline diagram can go back to.
 const HISTORY: usize = 256;
@@ -22,8 +20,9 @@ const HISTORY: usize = 256;
 /// A step to the next instruction gives up after this long.
 const STEP_LIMIT: u64 = 20_000;
 
-/// The first instruction has to be there in this time.
-const START_LIMIT: u64 = 5_000;
+/// The first instruction has to be there in this time. When the simulator has begun, the
+/// cores first have to load their registers from a ROM.
+const START_LIMIT: u64 = 50_000;
 
 /// About what the board's DDR2 takes, in cycles.
 pub const DEFAULT_LATENCY: u64 = 16;
@@ -130,9 +129,9 @@ struct HartView {
     csrs: BTreeMap<u16, u64>,
     /// Written by what retired at the end of the last cycle, which is in write in the next.
     next_csrs: Vec<(u16, u64)>,
-    /// Instructions that have reached the write stage, traps not included.
+    /// Instructions of the program that have reached the write stage, traps not included.
     finished: u64,
-    /// The same with the traps.
+    /// All that have since `began`, with the traps.
     written: u64,
 }
 
@@ -145,12 +144,11 @@ struct View {
 }
 
 pub struct Sim {
-    pub path: PathBuf,
+    pub program: Rc<Program>,
     pub config: Config,
-    pub symbols: Symbols,
-    elf: Elf,
+    /// Steps that the simulator made before the RTL cores began.
+    skipped: Option<u64>,
     core: RtlCore,
-    tohost: Option<u64>,
     harts: Vec<HartView>,
     /// The registers at the last `mark`.
     before: Vec<Registers>,
@@ -170,15 +168,29 @@ pub struct Sim {
 }
 
 impl Sim {
-    pub fn load(path: &Path, config: &Config) -> Result<Self, String> {
-        let elf = Elf::load(path).map_err(|e| e.to_string())?;
-        Self::start(path, elf, config)
+    /// From the first instruction of the program.
+    pub fn new(program: Rc<Program>, config: &Config) -> Result<Self, String> {
+        if program.needs_registers() {
+            return Self::after(Skip::again(program, config, 0)?);
+        }
+        let system = program.system(config.harts)?;
+        Self::start(system, program, config, String::new())
     }
 
-    fn start(path: &Path, elf: Elf, config: &Config) -> Result<Self, String> {
-        let mut system = Hart::new();
-        system.load_elf_into_ram(&elf, DRAM_BASE, DRAM_SIZE)?;
-        setup_linux_platform(&mut system, config.harts, None);
+    /// From where the simulator is.
+    pub fn after(mut skip: Skip) -> Result<Self, String> {
+        let system = hand_over(&mut skip.harts)?;
+        let mut sim = Self::start(system, skip.program, &skip.config, skip.console)?;
+        sim.skipped = Some(skip.steps);
+        Ok(sim)
+    }
+
+    fn start(
+        system: Hart,
+        program: Rc<Program>,
+        config: &Config,
+        console: String,
+    ) -> Result<Self, String> {
         let options = RtlOptions {
             harts: config.harts,
             latency: config.latency,
@@ -198,16 +210,14 @@ impl Sim {
             })
             .collect();
         let mut sim = Self {
-            path: path.to_path_buf(),
+            program,
             config: config.clone(),
-            symbols: Symbols::of(&elf),
+            skipped: None,
             core,
-            tohost: elf.section(".tohost").map(|s| s.header.addr),
-            elf,
             harts,
             before: Vec::new(),
             history: History::default(),
-            console: String::new(),
+            console,
             typed: Vec::new(),
             typed_given: 0,
             ended: None,
@@ -219,9 +229,16 @@ impl Sim {
         // instruction has to come from memory. There is nothing to see until it is there.
         for _ in 0..START_LIMIT {
             sim.cycle();
-            if sim.ended.is_some() || sim.probe(0).stage(Stage::Decode).valid {
+            let is_there = |hart: usize| {
+                let decode = sim.probe(hart).stage(Stage::Decode);
+                decode.valid && !ROM.contains(&decode.pc)
+            };
+            if sim.ended.is_some() || (0..config.harts).any(is_there) {
                 break;
             }
+        }
+        for hart in &mut sim.harts {
+            hart.written = 0;
         }
         sim.began = sim.cycles();
         sim.contents = sim.core.machine.model.contents();
@@ -342,7 +359,11 @@ impl Sim {
             self.typed_given = view.typed;
             self.ended = None;
         } else {
-            let mut start = Self::start(&self.path, self.elf.clone(), &self.config)?;
+            let program = self.program.clone();
+            let mut start = match self.skipped {
+                Some(steps) => Self::after(Skip::again(program, &self.config, steps)?)?,
+                None => Self::new(program, &self.config)?,
+            };
             start.typed = std::mem::take(&mut self.typed);
             start.before = std::mem::take(&mut self.before);
             start.contents_before = self.contents_before.clone();
@@ -376,7 +397,8 @@ impl Sim {
                 self.ended = Some(Ended::Error(message));
             }
             let write = probe.stage(Stage::Write);
-            hart.finished += (write.valid && !write.trap) as u64;
+            let finishes = write.valid && !write.trap && !ROM.contains(&write.pc);
+            hart.finished += finishes as u64;
             hart.written += write.valid as u64;
         }
         let mut stored = false;
@@ -397,27 +419,9 @@ impl Sim {
     /// Sees what a store has done to the console, `tohost` and the power control.
     fn look_outside(&mut self) {
         let bus = &mut self.core.machine.system.bus;
-        if let Some(uart) = bus.uart_mut()
-            && uart.has_tx()
-        {
-            self.console += &String::from_utf8_lossy(&uart.drain_tx());
+        if let Some(ended) = look_outside(bus, self.program.tohost, &mut self.console) {
+            self.ended.get_or_insert(ended);
         }
-        let action = bus
-            .device_mut::<Syscon>(SYSCON_BASE)
-            .and_then(|syscon| syscon.take_action());
-        let told = self
-            .tohost
-            .and_then(|addr| bus.read(addr, 8, Access::Load).ok());
-        let ended = match (action, told) {
-            (Some(SysconAction::Poweroff(0)), _) => Ended::PoweredOff,
-            (Some(SysconAction::Poweroff(code)), _) => Ended::Failed(code as u64),
-            (Some(SysconAction::Reboot), _) => Ended::Reset,
-            (_, Some(TOHOST_PASS)) => Ended::Passed,
-            // An even value asks the host for something else than to stop.
-            (_, Some(value)) if value & 1 != 0 => Ended::Failed(value >> 1),
-            _ => return,
-        };
-        self.ended.get_or_insert(ended);
     }
 
     /// Runs towards a goal for a limited time. Returns what is left of it, or None when it

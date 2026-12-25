@@ -5,6 +5,7 @@
 pub mod app;
 pub mod disasm;
 pub mod memory;
+pub mod program;
 pub mod sim;
 pub mod symbols;
 pub mod words;

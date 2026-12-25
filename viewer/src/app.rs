@@ -1,6 +1,7 @@
 //! The window.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -8,10 +9,12 @@ use eframe::egui::{
     Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, vec2,
 };
 use riscvalhalla::regs::REG_NAMES;
+use riscvalhalla::rtl::handover::ROM;
 use riscvalhalla::rtl::probe::{End, Probe, Stage};
 
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
 use crate::memory::{self, Selected, View};
+use crate::program::{Place, Program, Skip, Source};
 use crate::sim::{Back, Config, Ended, Goal, Sim};
 use crate::words::{self, Status};
 
@@ -21,6 +24,9 @@ const FRAME: Duration = Duration::from_millis(12);
 /// The same on the way back, which is nearly always shorter than this. So what is shown is
 /// where it leads to, and not what is on the way.
 const FRAME_BACK: Duration = Duration::from_millis(150);
+
+/// And in the simulator on the way to where to begin.
+const FRAME_SKIP: Duration = Duration::from_millis(30);
 
 /// Cycles per second to run at, or as many as there can be.
 const SPEEDS: [(Option<u32>, &str); 4] = [
@@ -39,7 +45,12 @@ enum Tab {
 
 pub struct App {
     config: Config,
+    /// What runs, and where to begin if not at its first instruction.
+    source: Option<Source>,
+    place: Option<Place>,
     pub sim: Option<Sim>,
+    /// While it is on its way there, in place of `sim`.
+    pub skip: Option<Skip>,
     error: Option<String>,
     goal: Option<Goal>,
     speed: Option<u32>,
@@ -108,10 +119,13 @@ fn line(ui: &mut Ui, text: RichText) -> egui::Response {
 }
 
 impl App {
-    pub fn new(config: Config, program: Option<&Path>) -> Self {
+    pub fn new(config: Config, source: Option<Source>, place: Option<Place>) -> Self {
         let mut app = Self {
             config,
+            source: None,
+            place: None,
             sim: None,
+            skip: None,
             error: None,
             goal: None,
             speed: None,
@@ -125,26 +139,76 @@ impl App {
             target: String::new(),
             target_error: None,
         };
-        if let Some(path) = program {
-            app.open(path);
+        if let Some(source) = source {
+            app.open(source, place);
         }
         app
     }
 
-    pub fn open(&mut self, path: &Path) {
+    /// Loads a program and begins at its first instruction, or at a place that is some way
+    /// on.
+    pub fn open(&mut self, source: Source, place: Option<Place>) {
         self.goal = None;
         self.target_error = None;
-        match Sim::load(path, &self.config) {
-            Ok(sim) => {
-                self.sim = Some(sim);
-                self.error = None;
+        self.error = None;
+        // Whatever it was, it may be right after a restart.
+        self.source = Some(source.clone());
+        self.place = place.clone();
+        if let Err(message) = self.load(&source, place) {
+            self.error = Some(message);
+        }
+    }
+
+    fn load(&mut self, source: &Source, place: Option<Place>) -> Result<(), String> {
+        let program = Rc::new(Program::load(source)?);
+        match place {
+            Some(place) => {
+                self.skip = Some(Skip::new(program, &self.config, &place)?);
+                self.sim = None;
             }
-            Err(message) => self.error = Some(format!("{}: {message}", path.display())),
+            None => {
+                self.sim = Some(Sim::new(program, &self.config)?);
+                self.skip = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes on in the simulator for the part of a frame, until it is there.
+    fn advance_skip(&mut self, ui: &Ui) {
+        let Some(skip) = &mut self.skip else { return };
+        match skip.run(FRAME_SKIP) {
+            Ok(false) => ui.ctx().request_repaint(),
+            Ok(true) => self.begin(),
+            Err(message) => {
+                self.error = Some(message);
+                self.place = None;
+                let program = skip.program.clone();
+                self.skip = None;
+                self.sim = Sim::new(program, &self.config).ok();
+            }
+        }
+    }
+
+    /// The RTL cores go on where the simulator is.
+    fn begin(&mut self) {
+        let Some(mut skip) = self.skip.take() else {
+            return;
+        };
+        // The core that is there is the one to look at.
+        self.hart = skip.harts.current().id;
+        match Sim::after(skip) {
+            Ok(sim) => self.sim = Some(sim),
+            Err(message) => self.error = Some(message),
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.goal.is_some()
+    }
+
+    fn has_ended(&self) -> bool {
+        self.sim.as_ref().is_some_and(|sim| sim.ended.is_some())
     }
 
     fn start(&mut self, goal: Goal) {
@@ -171,7 +235,7 @@ impl App {
 
     fn run_to_target(&mut self) {
         let Some(sim) = &self.sim else { return };
-        match sim.symbols.find(&self.target) {
+        match sim.program.symbols.find(&self.target) {
             Ok(addr) => {
                 self.target_error = None;
                 self.start(Goal::Address {
@@ -183,9 +247,20 @@ impl App {
         }
     }
 
+    /// Starts the program again, and takes the simulator to the target.
+    fn skip_to_target(&mut self) {
+        let place = Place::Code(self.target.clone());
+        let Some(sim) = &self.sim else { return };
+        match (sim.program.symbols.find(&self.target), self.source.clone()) {
+            (Ok(_), Some(source)) => self.open(source, Some(place)),
+            (Err(message), _) => self.target_error = Some(message),
+            _ => {}
+        }
+    }
+
     fn restart(&mut self) {
-        if let Some(path) = self.sim.as_ref().map(|sim| sim.path.clone()) {
-            self.open(&path);
+        if let Some(source) = self.source.clone() {
+            self.open(source, self.place.clone());
         }
     }
 
@@ -255,16 +330,17 @@ impl App {
             if ui.button("Open…").on_hover_text("An ELF file").clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_file()
             {
-                self.open(&path);
+                self.open(Source::Elf(path), None);
             }
             let loaded = self.sim.is_some();
             let can_go = self.sim.as_ref().is_some_and(|sim| sim.ended.is_none());
             let running = self.goal.is_some();
-            let restart = ui.add_enabled(loaded, Button::new("Restart"));
-            if restart
-                .on_hover_text("From the program's first instruction (R)")
-                .clicked()
-            {
+            let restart = ui.add_enabled(self.source.is_some(), Button::new("Restart"));
+            let from = match self.place {
+                Some(_) => "From where the RTL core began (R)",
+                None => "From the program's first instruction (R)",
+            };
+            if restart.on_hover_text(from).clicked() {
                 self.restart();
             }
             ui.separator();
@@ -331,6 +407,13 @@ impl App {
             if run_to.on_hover_text(hint).clicked() || (entered && can_run_to) {
                 self.run_to_target();
             }
+            let hint = "Starts the program again, and lets the simulator run it until a core \
+                        first gets there. That is hundreds of times as fast as the RTL core, \
+                        which goes on from there with empty caches.";
+            let skip_to = ui.add_enabled(can_run_to || self.has_ended(), Button::new("Skip to"));
+            if skip_to.on_hover_text(hint).clicked() {
+                self.skip_to_target();
+            }
 
             if let Some(sim) = &self.sim
                 && sim.config.harts > 1
@@ -343,7 +426,7 @@ impl App {
         });
     }
 
-    fn state_line(&self, ui: &mut Ui) {
+    fn state_line(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui);
         if let Some(error) = &self.error {
             ui.colored_label(palette.status(Status::Dropped), error);
@@ -351,10 +434,27 @@ impl App {
         if let Some(error) = &self.target_error {
             ui.colored_label(palette.status(Status::Dropped), error);
         }
+        if let Some(skip) = &self.skip {
+            let mut stop = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&skip.program.name);
+                ui.separator();
+                let text = format!("The simulator is on its way to {}", skip.place());
+                ui.colored_label(palette.status(Status::Waits), text);
+                ui.separator();
+                ui.label(format!("{} million steps", skip.steps / 1_000_000));
+                stop = ui
+                    .button("Begin here")
+                    .on_hover_text("The RTL core goes on from where the simulator is now")
+                    .clicked();
+            });
+            if stop {
+                self.begin();
+            }
+        }
         let Some(sim) = &self.sim else { return };
         ui.horizontal_wrapped(|ui| {
-            let name = sim.path.file_name().unwrap_or_default().to_string_lossy();
-            ui.strong(name);
+            ui.strong(&sim.program.name);
             ui.separator();
             ui.label(format!("Cycle {}", sim.cycles()));
             ui.separator();
@@ -372,7 +472,7 @@ impl App {
             ));
             if let Some(Goal::Address { addr, .. }) = self.goal {
                 ui.separator();
-                let name = sim.symbols.at(addr).unwrap_or(format!("{addr:x}"));
+                let name = sim.program.symbols.at(addr).unwrap_or(format!("{addr:x}"));
                 ui.colored_label(palette.status(Status::Waits), format!("Running to {name}"));
             }
             if self.goal.is_some_and(|goal| goal.is_back()) {
@@ -502,20 +602,23 @@ impl App {
         let scroll = ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink(false);
-        scroll.show(ui, |ui| {
-            if sim.console.is_empty() {
-                ui.weak("The program has written nothing yet.");
-            } else {
-                // All of a long boot would take too long to lay out in every frame.
-                const SHOWN: usize = 20_000;
-                let mut from = sim.console.len().saturating_sub(SHOWN);
-                while !sim.console.is_char_boundary(from) {
-                    from += 1;
-                }
-                ui.label(mono(&sim.console[from..]));
-            }
-        });
+        scroll.show(ui, |ui| written(ui, &sim.console));
     }
+}
+
+/// The end of what the program has written.
+fn written(ui: &mut Ui, console: &str) {
+    if console.is_empty() {
+        ui.weak("The program has written nothing yet.");
+        return;
+    }
+    // All of a long boot would take too long to lay out in every frame.
+    const SHOWN: usize = 20_000;
+    let mut from = console.len().saturating_sub(SHOWN);
+    while !console.is_char_boundary(from) {
+        from += 1;
+    }
+    ui.label(mono(&console[from..]));
 }
 
 const CARD_HEIGHT: f32 = 172.0;
@@ -570,15 +673,19 @@ fn stage_card(ui: &mut Ui, sim: &Sim, hart: usize, stage: Stage) {
         if let Some(traced) = sim.timeline(hart).at(stage) {
             let text = instruction(traced.insn, traced.fetched, traced.pc);
             line(ui, mono(text).strong());
-            let place = match sim.symbols.at(now.pc) {
-                Some(name) => format!("{:x} {name}", now.pc),
+            // The name comes first, as there is often no room for both.
+            let place = match sim.program.symbols.at(now.pc) {
+                Some(name) => format!("{name} {:x}", now.pc),
                 None => format!("{:x}", now.pc),
             };
             line(ui, mono(&place).weak()).on_hover_text(mono(&place));
         }
         ui.label(words::stage(stage, probe));
         for (name, value) in values(stage, probe) {
-            line(ui, mono(format!("{name} {value}")));
+            ui.horizontal(|ui| {
+                ui.weak(name);
+                line(ui, mono(&value)).on_hover_text(mono(&value));
+            });
         }
     });
 }
@@ -677,6 +784,7 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
     let first = (last + 1).saturating_sub(columns).max(1);
     let shown: Vec<_> = (sim.timeline(hart).traced().iter())
         .filter(|t| t.spans.last().is_some_and(|span| span.last >= first))
+        .filter(|t| !ROM.contains(&t.pc))
         .collect();
 
     ui.horizontal(|ui| {
@@ -752,7 +860,7 @@ fn diagram(ui: &mut Ui, sim: &Sim, hart: usize) {
 
             response.on_hover_ui(|ui| {
                 ui.label(mono(instruction(traced.insn, traced.fetched, traced.pc)).strong());
-                if let Some(name) = sim.symbols.at(traced.pc) {
+                if let Some(name) = sim.program.symbols.at(traced.pc) {
                     ui.label(mono(name));
                 }
                 for span in &traced.spans {
@@ -798,9 +906,10 @@ impl eframe::App for App {
                 .map(|file| file.path().to_path_buf())
         });
         if let Some(path) = dropped {
-            self.open(&path);
+            self.open(Source::Elf(path), None);
         }
         self.keys(ui);
+        self.advance_skip(ui);
 
         Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -824,8 +933,14 @@ impl eframe::App for App {
                 self.console(ui);
             });
         }
-        CentralPanel::default().show(ui, |ui| match &self.sim {
-            Some(sim) => {
+        CentralPanel::default().show(ui, |ui| match (&self.sim, &self.skip) {
+            (_, Some(skip)) => {
+                let scroll = ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink(false);
+                scroll.show(ui, |ui| written(ui, &skip.console));
+            }
+            (Some(sim), None) => {
                 self.stages(ui, sim);
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
@@ -848,7 +963,7 @@ impl eframe::App for App {
                     View::Predictor => memory::predictor(ui, sim, self.hart),
                 }
             }
-            None => {
+            (None, None) => {
                 ui.centered_and_justified(|ui| {
                     ui.label("Open an RV64 ELF file, or drop one here.");
                 });

@@ -294,7 +294,7 @@ fn line_details(ui: &mut Ui, sim: &Sim, at: (usize, usize), now: &Line, old: &Li
     if (now.state(), now.addr) != (old.state(), old.addr) && describe(now) != describe(old) {
         text += &format!(" (was {})", describe(old));
     }
-    if let Some(name) = sim.symbols.at(now.addr).filter(|_| now.is_valid()) {
+    if let Some(name) = sim.program.symbols.at(now.addr).filter(|_| now.is_valid()) {
         text += &format!(", {name}");
     }
     ui.strong(text);
@@ -422,7 +422,7 @@ pub fn shared(ui: &mut Ui, sim: &Sim) {
                     return;
                 }
                 ui.label(mono(format!("{:x}", line.addr)));
-                if let Some(name) = sim.symbols.at(line.addr) {
+                if let Some(name) = sim.program.symbols.at(line.addr) {
                     ui.label(mono(name));
                 }
                 ui.label(match line {
@@ -577,7 +577,7 @@ fn past(ui: &mut Ui, sim: &Sim, now: &HartContents, before: &HartContents) {
     for i in 0..8 {
         let index = (now.return_top as usize + 8 - i) % 8;
         let addr = now.returns[index];
-        let name = sim.symbols.at(addr).unwrap_or_default();
+        let name = sim.program.symbols.at(addr).unwrap_or_default();
         let text = if addr == 0 {
             "none".into()
         } else {
@@ -619,7 +619,7 @@ fn past(ui: &mut Ui, sim: &Sim, now: &HartContents, before: &HartContents) {
 }
 
 fn branches(ui: &mut Ui, sim: &Sim, now: &HartContents, before: &HartContents) {
-    let place = |addr: u64| match sim.symbols.at(addr) {
+    let place = |addr: u64| match sim.program.symbols.at(addr) {
         Some(name) => format!("{addr:x} {name}"),
         None => format!("{addr:x}"),
     };

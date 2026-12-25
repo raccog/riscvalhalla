@@ -7,6 +7,7 @@ pub mod elf;
 pub mod fdt;
 pub mod float;
 pub mod hart;
+pub mod harts;
 pub mod isa;
 pub mod lockstep;
 pub mod platform;

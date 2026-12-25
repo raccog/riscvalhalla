@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva23 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-xv6 bench-elfs profile profile-cpu profile-xv6 clean lint sim xv6 linux opensbi linux-kernel linux-initramfs linux-images linux-kvm linux-rtl sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test xv6-riscv rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-tests board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -208,12 +208,22 @@ rtl:
 # The ISA tests and random programs that the core can run, in lockstep with the
 # simulator, then with Spike.
 rtl-tests: riscv-tests
-	cargo test --release --features rtl --test rtl --test coherence
+	cargo test --release --features rtl --test rtl --test coherence --test handover
 
 # The desktop viewer of the core's pipeline. VIEWER_ARGS takes its options, such as
 # --harts 2, and ELF= the program.
 viewer:
 	cd viewer && cargo run --release -- $(VIEWER_ARGS) $(abspath $(ELF))
+
+# Linux in the viewer, from the shell's prompt on, or with VIEWER_ARGS='--from start_kernel'
+# from a function of the kernel or OpenSBI. The simulator gets there in seconds.
+viewer-linux:
+	@$(MAKE) linux-images ISA=rtl SMP=$(LINUX_SMP)
+	cd viewer && cargo run --release -- --harts $(HARTS) --linux \
+		$(addprefix --symbols $(CURDIR)/target/linux/rtl/build/,\
+		kernel$(if $(LINUX_SMP),-smp)/vmlinux opensbi/platform/generic/firmware/fw_jump.elf) \
+		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
+		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
 # against binutils.

@@ -6,6 +6,7 @@
 //! Each retirement becomes a `Commit`, which the lockstep checker compares with
 //! a `Hart` narrowed to the ISA that the core's `misa` claims.
 
+pub mod handover;
 mod machine;
 mod memory;
 mod model;

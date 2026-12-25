@@ -2,6 +2,7 @@
 //! says.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use eframe::egui::accesskit::Role;
@@ -11,6 +12,7 @@ use egui_kittest::kittest::Queryable;
 use riscvalhalla::rtl::contents::{Count, LineState};
 use riscvalhalla::rtl::probe::{Reason, Stage};
 use viewer::app::App;
+use viewer::program::{Place, Program, Source};
 use viewer::sim::{Back, Config, Ended, Goal, Registers, Sim};
 
 const BASE: u64 = 0x8000_0000;
@@ -115,6 +117,22 @@ fn window(app: App) -> Harness<'static, App> {
         .build_eframe(|_| app)
 }
 
+fn load(path: &Path) -> Sim {
+    let program = Program::load(&Source::Elf(path.into())).unwrap();
+    Sim::new(Rc::new(program), &Config::default()).unwrap()
+}
+
+/// Linux from a directory with its images and `vmlinux`.
+fn linux(images: &Path, harts: usize) -> Source {
+    let suffix = if harts > 1 { "-smp" } else { "" };
+    Source::Linux {
+        opensbi: images.join("fw_jump.bin"),
+        kernel: images.join(format!("Image{suffix}")),
+        initrd: Some(images.join("initramfs.cpio.gz")),
+        symbols: vec![images.join(format!("build/kernel{suffix}/vmlinux"))],
+    }
+}
+
 fn sim<'a>(harness: &'a Harness<'_, App>) -> &'a Sim {
     harness.state().sim.as_ref().unwrap()
 }
@@ -122,7 +140,11 @@ fn sim<'a>(harness: &'a Harness<'_, App>) -> &'a Sim {
 #[test]
 fn steps_by_cycle_and_instruction() {
     let path = write_elf("steps.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     harness.run();
     let start = sim(&harness).cycles();
     assert_eq!(sim(&harness).probe(0).stage(Stage::Decode).pc, BASE);
@@ -160,7 +182,11 @@ fn target<'a>(harness: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
 #[test]
 fn runs_to_an_address() {
     let path = write_elf("address.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     harness.run();
     let mut run_to = |text: &str| {
         let field = target(&harness);
@@ -192,7 +218,11 @@ fn runs_to_an_address() {
 #[test]
 fn says_what_is_wrong_with_an_address() {
     let path = write_elf("wrong.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     harness.run();
     target(&harness).focus();
     harness.run();
@@ -204,10 +234,82 @@ fn says_what_is_wrong_with_an_address() {
     assert!(!harness.state().is_running());
 }
 
+/// To the add in the loop: the simulator gets there as the RTL core does, which then goes on.
+#[test]
+fn skips_to_an_address() {
+    let path = write_elf("skips.elf", &SUM);
+    let source = Source::Elf(path.clone());
+    let mut slow = load(&path);
+    let goal = Goal::Address {
+        hart: 0,
+        addr: BASE + 0x14,
+    };
+    slow.run(goal, Duration::MAX);
+
+    for config in [
+        Config::default(),
+        Config {
+            check: true,
+            ..Config::default()
+        },
+    ] {
+        let mut harness = window(App::new(config, Some(source.clone()), None));
+        harness.run();
+        target(&harness).focus();
+        harness.run();
+        target(&harness).type_text("80000014");
+        harness.run();
+        harness.get_by_label("Skip to").click();
+        harness.run();
+        let began = sim(&harness).cycles();
+        assert_eq!(sim(&harness).probe(0).stage(Stage::Decode).pc, BASE + 0x14);
+        assert_eq!(sim(&harness).finished(0), 0);
+        assert!(!sim(&harness).can_go_back());
+        let there = slow.registers(0);
+        let now = sim(&harness).registers(0);
+        assert_eq!((now.x, now.privilege), (there.x, there.privilege));
+
+        // It starts there again too, and that is as far as it goes back.
+        harness.key_press(Key::R);
+        harness.run();
+        assert_eq!(sim(&harness).cycles(), began);
+        for _ in 0..30 {
+            harness.key_press(Key::ArrowRight);
+            harness.run();
+        }
+        assert!(sim(&harness).finished(0) > 0);
+        for _ in 0..40 {
+            harness.key_press(Key::ArrowUp);
+            harness.run();
+        }
+        assert_eq!(sim(&harness).cycles(), began);
+        assert_eq!(sim(&harness).registers(0).x, there.x);
+        harness.key_press(Key::Space);
+        harness.run();
+        assert_eq!(sim(&harness).ended, Some(Ended::Passed));
+        assert_eq!(sim(&harness).registers(0).x[12], 18);
+    }
+}
+
+#[test]
+fn says_that_it_does_not_get_there() {
+    let source = Source::Elf(write_elf("never.elf", &SUM));
+    let place = Place::Code("80000040".into());
+    let mut harness = window(App::new(Config::default(), Some(source), Some(place)));
+    harness.run();
+    harness.get_by_label("The program ended before it got to 80000040.");
+    // It is at its start instead.
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Decode).pc, BASE);
+}
+
 #[test]
 fn says_what_decode_waits_for() {
     let path = write_elf("waits.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     for _ in 0..500 {
         harness.key_press(Key::ArrowRight);
         harness.run();
@@ -236,7 +338,7 @@ fn runs_to_the_end_and_starts_again() {
             ..Config::default()
         },
     ] {
-        let mut harness = window(App::new(config, Some(&path)));
+        let mut harness = window(App::new(config, Some(Source::Elf(path.clone())), None));
         harness.key_press(Key::Space);
         for _ in 0..200 {
             harness.step();
@@ -258,7 +360,11 @@ fn runs_to_the_end_and_starts_again() {
 #[test]
 fn shows_what_the_caches_and_predictor_hold() {
     let path = write_elf("contents.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     harness.key_press(Key::Space);
     for _ in 0..200 {
         harness.step();
@@ -301,7 +407,11 @@ fn shows_what_the_caches_and_predictor_hold() {
 #[test]
 fn sums() {
     let path = write_elf("sums.elf", &SUM);
-    let mut harness = window(App::new(Config::default(), Some(&path)));
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(path.clone())),
+        None,
+    ));
     harness.key_press(Key::Space);
     for _ in 0..200 {
         harness.step();
@@ -356,7 +466,11 @@ fn goes_back_the_way_it_came() {
             (Key::ArrowRight, Key::ArrowLeft),
             (Key::ArrowDown, Key::ArrowUp),
         ] {
-            let mut harness = window(App::new(config.clone(), Some(&path)));
+            let mut harness = window(App::new(
+                config.clone(),
+                Some(Source::Elf(path.clone())),
+                None,
+            ));
             harness.run();
             let mut press = |key: Key| {
                 harness.key_press(key);
@@ -386,7 +500,7 @@ fn goes_back_the_way_it_came() {
 fn goes_back_a_long_way() {
     const LONG: Duration = Duration::from_secs(600);
     let path = write_elf("echo.elf", &ECHO);
-    let mut sim = Sim::load(&path, &Config::default()).unwrap();
+    let mut sim = load(&path);
     let run_to = |sim: &mut Sim, cycle: u64| {
         let left = sim.run(Goal::Cycles(cycle - sim.cycles()), LONG);
         assert_eq!((left, sim.cycles()), (None, cycle));
@@ -433,12 +547,68 @@ fn goes_back_a_long_way() {
 
 /// Pictures of a program after some instructions and then cycles: VIEWER_ELF, VIEWER_STEPS,
 /// VIEWER_CYCLES, all after running to VIEWER_TO, and with VIEWER_VIEW open, and where to put them, VIEWER_OUT. This needs a GPU or a software Vulkan.
+/// Needs the images: VIEWER_LINUX is the directory. With VIEWER_CHECK every instruction is
+/// compared with the simulator.
+#[test]
+#[ignore = "boots Linux"]
+fn linux_takes_commands() {
+    let images = std::env::var("VIEWER_LINUX").expect("VIEWER_LINUX is not set");
+    for harts in [1, 2] {
+        let config = Config {
+            harts,
+            check: std::env::var("VIEWER_CHECK").is_ok(),
+            ..Config::default()
+        };
+        let prompt = Place::Text("/ # ".into());
+        let source = linux(Path::new(&images), harts);
+        let mut harness = window(App::new(config, Some(source), Some(prompt)));
+        let wait = |harness: &mut Harness<'_, App>, text: &str| {
+            let start = std::time::Instant::now();
+            while !(harness.state().sim.as_ref()).is_some_and(|sim| sim.console.contains(text)) {
+                harness.step();
+                let sim = harness.state().sim.as_ref();
+                assert_eq!(sim.and_then(|sim| sim.ended.clone()), None);
+                let console = sim.map(|sim| &sim.console);
+                assert!(start.elapsed().as_secs() < 600, "{console:?}");
+            }
+            let cycles = sim(harness).cycles();
+            println!(
+                "{harts} cores, {text:?}: {cycles} cycles, {:?}",
+                start.elapsed()
+            );
+        };
+        wait(&mut harness, "/ # ");
+        harness.key_press(Key::Space);
+        let mut say = |text: &str| harness.state_mut().sim.as_mut().unwrap().send(text);
+        // What it answers must not be in what is typed, as that is sent back.
+        say("echo a$((6 * 7))b $(grep -c ^processor /proc/cpuinfo)c\n");
+        wait(&mut harness, &format!("a42b {harts}c"));
+
+        harness.key_press(Key::Space);
+        harness.run();
+        let there = look(sim(&harness));
+        let sim = harness.state_mut().sim.as_mut().unwrap();
+        for (back, count) in [(Back::Cycles(3000), 3000), (Back::Cycles(1), 1)] {
+            let way = sim.go_back(back).unwrap();
+            assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+            assert!(look(sim) != there);
+            assert_eq!(sim.run(Goal::Cycles(count), Duration::from_secs(600)), None);
+            assert!(look(sim) == there);
+        }
+        // Back to where it began, where the console has the boot.
+        let way = sim.go_back(Back::Cycles(u64::MAX)).unwrap();
+        assert_eq!(sim.run(way, Duration::from_secs(600)), None);
+        assert_eq!(sim.cycles(), sim.began);
+        assert!(sim.console.contains("Welcome") && sim.console.ends_with("/ # "));
+    }
+}
+
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
     use eframe::egui::Theme;
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let (elf, out) = (var("VIEWER_ELF"), var("VIEWER_OUT"));
+    let out = var("VIEWER_OUT");
     let steps: u64 = var("VIEWER_STEPS").parse().unwrap();
     let harts = std::env::var("VIEWER_HARTS").map_or(1, |n| n.parse().unwrap());
     let size = std::env::var("VIEWER_WIDTH").map_or(1440.0, |n| n.parse().unwrap());
@@ -447,12 +617,29 @@ fn pictures() {
             harts,
             ..Config::default()
         };
-        let mut app = App::new(config, Some(Path::new(&elf)));
+        // Linux from a directory, or a program.
+        let source = match std::env::var("VIEWER_LINUX") {
+            Ok(images) => linux(Path::new(&images), harts),
+            Err(_) => Source::Elf(var("VIEWER_ELF").into()),
+        };
+        let place = match (std::env::var("VIEWER_FROM"), std::env::var("VIEWER_AFTER")) {
+            (Ok(code), _) => Some(Place::Code(code)),
+            (_, Ok(text)) => Some(Place::Text(text)),
+            _ => None,
+        };
+        let mut app = App::new(config, Some(source), place);
+        if let Some(mut skip) = app.skip.take() {
+            while !skip.run(Duration::from_secs(1)).unwrap() {}
+            app.sim = Some(Sim::after(skip).unwrap());
+        }
         let sim = app.sim.as_mut().expect("the program does not load");
+        if let Ok(line) = std::env::var("VIEWER_TYPE") {
+            sim.send(&format!("{line}\n"));
+        }
         if let Ok(to) = std::env::var("VIEWER_TO") {
             let goal = Goal::Address {
                 hart: 0,
-                addr: sim.symbols.find(&to).unwrap(),
+                addr: sim.program.symbols.find(&to).unwrap(),
             };
             sim.run(goal, std::time::Duration::from_secs(600));
         }
@@ -466,7 +653,10 @@ fn pictures() {
             .build_eframe(|_| app);
         if steps > 0 {
             harness.key_press(Key::ArrowDown);
-            harness.run();
+            harness.step();
+            while harness.state().is_running() {
+                harness.step();
+            }
         }
         for _ in 0..std::env::var("VIEWER_CYCLES").map_or(0, |n| n.parse().unwrap()) {
             harness.key_press(Key::ArrowRight);

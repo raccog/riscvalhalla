@@ -12,6 +12,13 @@ pub struct Symbols {
 }
 
 impl Symbols {
+    /// Of a program that is made of several.
+    pub fn of_all(elves: &[Elf]) -> Self {
+        let mut all: Vec<_> = elves.iter().flat_map(|elf| Self::of(elf).all).collect();
+        all.sort();
+        Self { all }
+    }
+
     pub fn of(elf: &Elf) -> Self {
         const SHF_EXECINSTR: u64 = 4;
         const NOTYPE: u8 = 0;

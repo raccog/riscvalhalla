@@ -47,6 +47,7 @@ make board-bench           # CoreMark and Dhrystone on the board
 make board-speed           # latency and speed of its memory
 make soc-bench             # the same, much shorter, in simulation
 make viewer ELF=<elf>      # a window on the core's pipeline, to step through
+make viewer-linux HARTS=2  # Linux in it, from the shell's prompt on
 make viewer-tests          # what it shows, against the core
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=2          # with two cores; the other board targets take HARTS too
@@ -719,7 +720,26 @@ has no dependencies. `--harts 2` shows either of two cores, and `--check` runs i
   PNG files.
 
 It loads ELF files at `0x80000000` with 128 MiB of RAM and the devices of the `linux` binary,
-and starts at the entry point, with nothing in a0 and a1. It does not boot Linux.
+and starts at the entry point, with nothing in a0 and a1.
+
+"Skip to" starts a program again and has the simulator run it to a function or address, which
+is hundreds of times as fast, and the RTL core goes on from there. `--from <place>` does so at
+the start, and `--after <text>` waits for something on the console. `make viewer-linux` boots
+Linux in this way, to the shell's prompt in 5 s, or with `VIEWER_ARGS='--from start_kernel'`
+to a function of the kernel or OpenSBI.
+
+- `src/rtl/handover.rs` hands over: the RAM and devices stay as they are, and a ROM just below
+  RAM has code that loads each core's registers and CSRs, as reset cannot. The caches, TLBs and
+  predictors are empty then. If the core gains a CSR or another register file, add it there.
+  In M-mode the program has to be in the first MiB of RAM, with `mstatus.MPRV` clear; the
+  simulator goes on for a few steps if it is not.
+- `src/harts.rs` has several harts of the simulator on one bus, which take turns of 500 steps.
+- `tests/handover.rs` hands over random programs at random places, compares all registers, and
+  goes on in lockstep.
+- The kernel's addresses before it turns on its page tables are not those of `vmlinux`, so
+  neither names nor "Run to" work there.
+- With `VIEWER_LINUX=<directory of the images>`, `linux_takes_commands` in `viewer/tests/ui.rs`
+  boots it on one core and two and types a command; with `VIEWER_CHECK=1` in lockstep.
 
 ### Linux on the board
 
