@@ -2,7 +2,9 @@
 // doubleword of code, and a table of two-bit counters that say whether the branch there
 // is taken, looked up by its address and the way the last branches went. It may be wrong
 // in any way, even about where there are branches, so execute checks every prediction.
-// Hence partial tags, and no reset, which lets an FPGA use LUT RAM.
+// Hence partial tags, and no reset, which lets an FPGA use block RAM.
+//
+// Both are read for the next cycle's address, which is why that is asked for too.
 module btb
   import riscv_pkg::*;
 #(
@@ -12,6 +14,8 @@ module btb
     input logic clk,
 
     /* verilator lint_off UNUSEDSIGNAL */  // the tag is partial
+    input  logic [63:3]           lookup_next,  // `lookup_addr` in the next cycle
+    input  logic [HISTORY-1:0]    history_next,
     input  logic [63:3]           lookup_addr,
     input  logic [HISTORY-1:0]    history,
     output logic                  hit,
@@ -44,24 +48,30 @@ module btb
     logic [38:1]         target;
   } entry_t;
 
-  (* ram_style = "distributed" *)logic [$bits(entry_t)-1:0] entries[ENTRIES];
-  (* ram_style = "distributed" *)logic [1:0] counts[2**COUNT_BITS];
+  (* ram_style = "block" *)logic [$bits(entry_t)-1:0] entries[ENTRIES];
+  (* ram_style = "block" *)logic [1:0] counts[2**COUNT_BITS];
   entry_t found, written;
+  logic   changed_q;
 
   initial begin
     for (int i = 0; i < ENTRIES; i++) entries[i] = '0;
     for (int i = 0; i < 2 ** COUNT_BITS; i++) counts[i] = 2'd1;
   end
 
-  assign found  = entries[lookup_addr[3+:INDEX_BITS]];
-  assign hit    = found.valid && found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
+  // The history goes to the upper bits, where addresses near each other are the same.
+  function automatic logic [COUNT_BITS-1:0] count_at(logic [COUNT_BITS-1:0] addr,
+                                                     logic [HISTORY-1:0] past);
+    return addr ^ {past, {COUNT_BITS - HISTORY{1'b0}}};
+  endfunction
+
+  // Reading an entry that is being written gives the old one. That must not be used, or a
+  // prediction that fetch has just removed would be made again for ever. An old count does
+  // no harm.
+  assign hit    = found.valid && !changed_q && found.tag == lookup_addr[TAG_LOW+:TAG_BITS];
   assign flow   = found.flow;
   assign offset = found.offset;
   assign target = {{25{found.target[38]}}, found.target, 1'b0};
-
-  // The history goes to the upper bits, where addresses near each other are the same.
-  assign index = lookup_addr[3+:COUNT_BITS] ^ {history, {COUNT_BITS - HISTORY{1'b0}}};
-  assign count = counts[index];
+  assign index  = count_at(lookup_addr[3+:COUNT_BITS], history);
 
   assign written = '{
       valid: write_valid,
@@ -72,6 +82,9 @@ module btb
   };
 
   always_ff @(posedge clk) begin
+    found     <= entries[lookup_next[3+:INDEX_BITS]];
+    count     <= counts[count_at(lookup_next[3+:COUNT_BITS], history_next)];
+    changed_q <= write && write_addr[3+:INDEX_BITS] == lookup_next[3+:INDEX_BITS];
     if (write) entries[write_addr[3+:INDEX_BITS]] <= written;
     if (count_write) counts[count_index] <= count_new;
   end

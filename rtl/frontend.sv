@@ -86,7 +86,7 @@ module frontend
 
   // ---------------------------------------------------------------- fetch
 
-  logic [63:1] fetch_pc_q;
+  logic [63:1] fetch_pc_q, fetch_pc_next;
   logic        stopped_q;  // after a fault there is nothing to fetch
   logic        accept, response, push, push_fault, restart;
 
@@ -111,7 +111,7 @@ module frontend
   // Calls that are fetched leave their return addresses on a small stack, which wraps
   // round, and returns take them off. Both may turn out not to be on the program's way.
   // Then execute puts the top back where it was, though not what has been written over.
-  past_t       past_q, past_next;
+  past_t       past_q, past_next, past_after;  // the second is after this fetch
   logic [38:1] returns_q[RETURNS];
   logic [38:1] return_top;
   logic [38:1] after_call;
@@ -121,19 +121,22 @@ module frontend
   assign after_call = {fetch_pc_q[38:3] + 36'(btb_offset == 2'd3), btb_offset + 2'd1};
 
   always_comb begin
-    past_next = past_q;
+    past_after = past_q;
     if (btb_here && btb_flow == FLOW_BRANCH)
-      past_next.history = {past_q.history[HISTORY-2:0], btb_taken};
-    if (btb_here && btb_flow == FLOW_CALL) past_next.return_top = past_q.return_top + 1'b1;
-    if (btb_here && btb_flow == FLOW_RETURN) past_next.return_top = past_q.return_top - 1'b1;
+      past_after.history = {past_q.history[HISTORY-2:0], btb_taken};
+    if (btb_here && btb_flow == FLOW_CALL) past_after.return_top = past_q.return_top + 1'b1;
+    if (btb_here && btb_flow == FLOW_RETURN) past_after.return_top = past_q.return_top - 1'b1;
+
+    past_next = past_q;
+    if (repair) past_next = repair_past;
+    else if (accept && !restart) past_next = past_after;
+    if (rst) past_next = '0;
   end
 
   always_ff @(posedge clk) begin
-    if (rst) past_q <= '0;
-    else if (repair) past_q <= repair_past;
-    else if (accept && !restart) past_q <= past_next;
+    past_q <= past_next;
     if (repair ? repair_call : accept && !restart && btb_here && btb_flow == FLOW_CALL)
-      returns_q[repair ? repair_past.return_top : past_next.return_top]
+      returns_q[repair ? repair_past.return_top : past_after.return_top]
           <= repair ? repair_return : after_call;
   end
 
@@ -142,6 +145,8 @@ module frontend
 
   btb btb (
       .clk,
+      .lookup_next(fetch_pc_next[63:3]),
+      .history_next(past_next.history),
       .lookup_addr(fetch_pc_q[63:3]),
       .history(past_q.history),
       .hit(btb_hit),
@@ -223,7 +228,16 @@ module frontend
   assign walk_cancel    = restart;
   assign in_flight_next = in_flight_q + 3'(accept) - 3'(imem_resp_valid);
 
+  always_comb begin
+    fetch_pc_next = fetch_pc_q;
+    if (rst) fetch_pc_next = reset_pc[63:1];
+    else if (restart) fetch_pc_next = restart_pc[63:1];
+    else if (accept) fetch_pc_next = btb_taken ? target[63:1] : {fetch_pc_q[63:3] + 61'd1, 2'b00};
+  end
+
   always_ff @(posedge clk) begin
+    fetch_pc_q <= fetch_pc_next;
+
     if (rst) begin
       in_flight_q <= '0;
       unwanted_q  <= '0;
@@ -234,7 +248,6 @@ module frontend
     end
 
     if (rst || restart) begin
-      fetch_pc_q <= rst ? reset_pc[63:1] : restart_pc[63:1];
       pc_q       <= rst ? reset_pc : restart_pc;
       stopped_q  <= 1'b0;
       head_q     <= '0;
@@ -242,7 +255,6 @@ module frontend
       fill_q     <= '0;
       used_q     <= '0;
     end else begin
-      if (accept) fetch_pc_q <= btb_taken ? target[63:1] : {fetch_pc_q[63:3] + 61'd1, 2'b00};
       if (push_fault) stopped_q <= 1'b1;
       if (push) tail_q <= tail_q + 2'd1;
       if (response) fill_q <= fill_q + 2'd1;
