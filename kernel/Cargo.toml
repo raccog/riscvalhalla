@@ -1,7 +1,7 @@
 # The microkernel, and the first program that it runs. They are a workspace of their own, as
 # they are built for another target than the simulator.
 [workspace]
-members = ["init"]
+members = ["abi", "capability", "init"]
 
 [package]
 name = "kernel"
@@ -24,3 +24,11 @@ panic = "abort"
 debug = true
 # Fewer functions are inlined than for speed, so more can be found in the viewer.
 opt-level = "s"
+
+[dependencies]
+abi = { path = "abi" }
+capability = { path = "capability" }
+
+# The tests of `capability` compare much.
+[profile.test]
+opt-level = 2

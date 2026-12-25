@@ -3,9 +3,27 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
+name = "capability"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "init"
 version = "0.1.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "kernel"
 version = "0.1.0"
+dependencies = [
+ "abi",
+ "capability",
+]

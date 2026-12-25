@@ -8,6 +8,7 @@ mod csr;
 mod machine;
 mod memory;
 mod paging;
+mod syscall;
 mod timer;
 mod trap;
 mod uart;

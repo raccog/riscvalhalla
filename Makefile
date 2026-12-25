@@ -218,8 +218,10 @@ kernel:
 viewer-kernel: kernel
 	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel.elf
 
-# On two harts of the simulator, and on two cores in lockstep with it.
+# The lists of capabilities on this machine, and then the kernel on two harts of the simulator,
+# and on two cores in lockstep with it.
 kernel-tests: kernel
+	cd kernel && cargo test -p capability --target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
 # The probe against the core, the viewer's window without a screen, and its disassembler

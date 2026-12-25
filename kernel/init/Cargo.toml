@@ -10,3 +10,6 @@ name = "init"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+abi = { path = "../abi" }

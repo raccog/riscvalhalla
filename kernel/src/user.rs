@@ -1,11 +1,14 @@
 //! Programs in user mode: how one is loaded and started, and what the kernel does when it
 //! traps.
 
+use abi::{right, slot};
+use capability::{Capability, Object, Table};
+
 use crate::memory::{PAGE, allocate, physical, pointer};
 use crate::paging::{AddressSpace, Permissions, USER_ADDRESSES};
+use crate::syscall::Outcome;
 use crate::trap::{INTERRUPT, Registers, describe};
-use crate::uart::Uart;
-use crate::{println, this_core, trap};
+use crate::{println, syscall, this_core, trap};
 
 /// The first program, an ELF file. `make kernel` builds it before the kernel.
 #[unsafe(no_mangle)]
@@ -17,13 +20,6 @@ const STACK_SIZE: usize = 16 << 10;
 
 const ECALL: usize = 8;
 
-/// System calls, until there are capabilities. a7 has the operation and a0 its argument, and
-/// a0 comes back with a status.
-const PRINT: usize = 0;
-const EXIT: usize = 1;
-const OK: usize = 0;
-const BAD_ARGUMENT: usize = 4;
-
 /// What there is of a program while it does not run. trap.S knows this layout.
 #[repr(C)]
 pub struct Context {
@@ -33,10 +29,13 @@ pub struct Context {
     /// What trap.S loads into sp and tp for the kernel.
     kernel_sp: usize,
     kernel_tp: usize,
+    /// Its capabilities. trap.S does not use this.
+    table: &'static Table<'static>,
 }
 
 unsafe extern "C" {
     /// In trap.S.
+    #[allow(improper_ctypes, reason = "it leaves the table alone")]
     fn enter_user(context: &mut Context) -> !;
 }
 
@@ -48,21 +47,58 @@ pub fn run() -> ! {
         space.map_user_page(page, allocate(), Permissions::USER_DATA);
     }
     space.activate();
-    // SAFETY: a page has room for it, is aligned, and only this has it. Zeroes are valid.
-    let context = unsafe { &mut *pointer::<Context>(allocate()) };
-    context.registers.0[2] = STACK_END;
-    context.pc = pc;
-    // SRET goes to user mode, as SPP is 0, and turns interrupts on there, as SPIE is 1. With FS
-    // at 0 floating-point instructions trap, as their registers are not saved.
-    context.status = 1 << 5;
+    let mut registers = Registers([0; 32]);
+    registers.0[2] = STACK_END;
     let core = this_core();
-    (context.kernel_sp, context.kernel_tp) = (core.stack_top, physical(core));
+    let thread = pointer::<Context>(allocate());
+    let context = Context {
+        registers,
+        pc,
+        // SRET goes to user mode, as SPP is 0, and turns interrupts on there, as SPIE is 1. With
+        // FS at 0 floating-point instructions trap, as their registers are not saved.
+        status: 1 << 5,
+        kernel_sp: core.stack_top,
+        kernel_tp: physical(core),
+        table: first_table(physical(thread), &space),
+    };
+    // SAFETY: a page has room for it, is aligned, and only this has it.
+    let context = unsafe {
+        thread.write(context);
+        &mut *thread
+    };
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes
     // back to what is on it now. FENCE.I is for the code that was just written.
     unsafe {
         core::arch::asm!("fence.i");
         enter_user(context)
     }
+}
+
+/// The capabilities that the first program starts with: to all that it is, and the console.
+/// Nothing destroys these objects yet.
+fn first_table(thread: usize, space: &AddressSpace) -> &'static Table<'static> {
+    const _: () = assert!(size_of::<Table>() <= PAGE);
+    let page = pointer::<Table>(allocate());
+    // SAFETY: a page has room for it, is aligned, and nothing else has it.
+    let table: &'static Table<'static> = unsafe {
+        page.write(Table::EMPTY);
+        &*page
+    };
+    let read_write = right::READ | right::WRITE;
+    for (number, object, rights) in [
+        (slot::CAP_TABLE, Object::CapTable(table), read_write),
+        (
+            slot::ADDRESS_SPACE,
+            Object::AddressSpace(space.root()),
+            right::MAP,
+        ),
+        (slot::THREAD, Object::Thread(thread), right::CONTROL),
+        (slot::CONSOLE, Object::Console, read_write),
+    ] {
+        let slot = table.slot(number).unwrap();
+        slot.create(Capability { object, rights }).unwrap();
+    }
+    table
 }
 
 /// Loads an ELF file, and returns where it starts. As it is the kernel's own, the kernel stops
@@ -111,24 +147,22 @@ extern "C" fn user_trap(context: &mut Context, cause: usize, value: usize) -> &m
         return context;
     }
     if cause == ECALL {
-        // Past the ECALL.
-        context.pc += 4;
         let x = &mut context.registers.0;
-        let (operation, argument) = (x[17], x[10]);
-        x[10] = match operation {
-            PRINT => match u8::try_from(argument) {
-                Ok(byte) => {
-                    Uart.print(byte);
-                    OK
-                }
-                Err(_) => BAD_ARGUMENT,
-            },
-            EXIT => {
-                println!("the program exited with {argument}");
+        let arguments = [x[11], x[12], x[13], x[14], x[15]];
+        let (status, result) = match syscall::call(context.table, x[17], x[10], arguments) {
+            Ok(Outcome::Done(result)) => (0, result),
+            Ok(Outcome::Exit(code)) => {
+                println!("the program exited with {code}");
                 trap::idle()
             }
-            _ => BAD_ARGUMENT,
+            // At the ECALL, which then finds less to do. The interrupt is taken before that, as
+            // soon as user mode has interrupts on.
+            Ok(Outcome::Again) => return context,
+            Err(error) => (error as usize, 0),
         };
+        (x[10], x[11]) = (status, result);
+        // Past the ECALL.
+        context.pc += 4;
         return context;
     }
     println!(

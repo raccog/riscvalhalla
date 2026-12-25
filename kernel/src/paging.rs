@@ -73,6 +73,11 @@ impl AddressSpace {
         Self { root }
     }
 
+    /// The physical address of its root table, which says which one it is.
+    pub fn root(&self) -> usize {
+        self.root
+    }
+
     pub fn map_user_page(&mut self, address: usize, page: usize, permissions: Permissions) {
         assert!(
             USER_ADDRESSES.contains(&address),

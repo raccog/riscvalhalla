@@ -38,6 +38,11 @@ pub fn idle() -> ! {
     }
 }
 
+/// Whether there is something for `take_interrupts`.
+pub fn interrupt_is_pending() -> bool {
+    csr::read!("sip") & csr::read!("sie") != 0
+}
+
 /// Does what the pending interrupts ask for, if there are any.
 pub fn take_interrupts() {
     let pending = csr::read!("sip");

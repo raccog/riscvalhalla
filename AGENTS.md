@@ -990,8 +990,12 @@ make viewer-kernel                               # build it and step through it
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
 - `init/` is the first program. It is a crate of its own, and the kernel's image has its ELF file.
-  `user.rs` loads it, and has the two system calls that there are until programs have
-  capabilities. The viewer does not know the names of its functions.
+  `user.rs` loads it. The viewer does not know the names of its functions.
+- `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
+  rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
+  calls. Each names a capability, and is checked in the order that the design says.
+- `capability/` has the tables, and the list by which a capability's copies are revoked. It has
+  nothing of the hardware, so its tests run on the host, against a simple model of the tree.
 - Nothing tells the kernel how fast `time` runs. It is built for the board's 12 MHz, or for
   what `KERNEL_TIME_HZ` says.
 - The UART's speed is what the boot ROM made it.

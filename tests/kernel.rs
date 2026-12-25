@@ -14,7 +14,12 @@ use riscvalhalla::{Access, Bus, Elf, Hart};
 
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
-const PROGRAM: &str = "hello from user mode\nthe program exited with 0\n";
+const PROGRAM: &str = "\
+hello from user mode
+a copy was revoked
+without the console, nothing can print
+the program exited with 0
+";
 const AFTER: &str = "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\n";
 const MAX_STEPS: u64 = 10_000_000;
 /// The last tick is at 1.2 million cycles, and there is to be nothing for long after it.
@@ -340,11 +345,11 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     let said = output(&core.machine.system.bus);
     assert_eq!(said, format!("{BEFORE}{PROGRAM}{AFTER}"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
-    // Core 1's interrupt of core 0 in machine mode, and a system call for each byte and to exit.
-    // The kernel looks for its own interrupts, so they do not trap.
-    let calls = PROGRAM.find('\n').unwrap() + 2;
-    let expected = [((0, true, 3), 1), ((0, false, 8), calls)];
-    assert_eq!(traps, BTreeMap::from(expected));
+    // Core 1's interrupt of core 0 in machine mode, and system calls. The kernel looks for its
+    // own interrupts, so they do not trap.
+    assert_eq!(traps.remove(&(0, true, 3)), Some(1));
+    assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
+    assert_eq!(traps, BTreeMap::new());
 }
 
 /// What a program must not do, and what the kernel says of it, before it goes on.
@@ -461,28 +466,162 @@ fn stops_a_program() {
     });
 }
 
-/// The kernel answers a system call that there is not, and one with a bad argument.
+const ECALL: u32 = 0x0000_0073;
+
+/// li register, value
+fn load_immediate(register: u32, value: i32) -> u32 {
+    assert!((-2048..2048).contains(&value));
+    (value << 20) as u32 | register << 7 | 0x13
+}
+
+/// A system call: the operation, the slot, and the arguments from a1 on.
+fn call(operation: i32, slot: i32, arguments: &[i32]) -> Vec<u32> {
+    let mut program = vec![load_immediate(17, operation), load_immediate(10, slot)];
+    program.extend(
+        (11..)
+            .zip(arguments)
+            .map(|(x, &value)| load_immediate(x, value)),
+    );
+    program.push(ECALL);
+    program
+}
+
+/// Runs this as the program, with `input` typed, and returns the code that it exits with: what
+/// is in this register after its last instruction.
+fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32, input: &[u8]) -> u64 {
+    let mut program = program.concat();
+    // mv a1, register; then Thread.Exit
+    program.push(register << 15 | 11 << 7 | 0x13);
+    program.extend(call(0x30, 3, &[]));
+    let mut system = system(elf);
+    patch_program(&mut system, elf, &program);
+    for &byte in input {
+        system.bus.uart_mut().unwrap().push_rx(byte);
+    }
+    let mut harts = Harts::new(system, 2);
+    run_until(&mut harts, "done", has_said("tick 1\n"));
+    let said = output(&harts.current().bus);
+    let code = said.strip_prefix(&format!("{BEFORE}the program exited with "));
+    let code = code.and_then(|rest| rest.strip_suffix("\ntick 1\n"));
+    code.unwrap_or_else(|| panic!("{said}")).parse().unwrap()
+}
+
+/// What the first program does not try itself: calls that are wrong in more than one way get the
+/// first error in the order of the design, and nothing takes a number that is out of range.
 #[test]
 fn refuses_system_calls() {
+    const STATUS: u32 = 10;
     let elf = kernel();
-    for (operation, argument) in [(2, 0), (0x7ff, 0), (0, 0x100)] {
-        let mut system = system(&elf);
-        // li a7, operation; li a0, argument; ecall; li a7, 1; ecall
-        let load = |register: u32, value: u32| value << 20 | register << 7 | 0x13;
-        const ECALL: u32 = 0x0000_0073;
-        let program = [
-            load(17, operation),
-            load(10, argument),
-            ECALL,
-            load(17, 1),
-            ECALL,
-        ];
-        patch_program(&mut system, &elf, &program);
-        let mut harts = Harts::new(system, 2);
-        run_until(&mut harts, "done", has_said("tick 1\n"));
-        let expected = format!("{BEFORE}the program exited with 4\ntick 1\n");
-        assert_eq!(output(&harts.current().bus), expected);
+    let [
+        bad_slot,
+        wrong_kind,
+        no_right,
+        bad_argument,
+        slot_in_use,
+        would_block,
+    ] = [1, 2, 3, 4, 5, 6];
+    // Of the console, to slot 16.
+    let copy = |rights| call(0x10, 1, &[16, 4, rights]);
+    let last = |program: Vec<u32>| vec![program];
+    let attempts = [
+        // Operations that there are not, with a capability and without.
+        (last(call(0x15, 1, &[])), bad_argument),
+        (last(call(0, 4, &[])), bad_argument),
+        (last(call(-1, 4, &[])), bad_argument),
+        (last(call(-1, 5, &[])), bad_slot),
+        // Slots that there are not.
+        (last(call(0x20, 64, &[1])), bad_slot),
+        (last(call(0x20, -1, &[1])), bad_slot),
+        (last(call(0x14, 1, &[-1])), bad_slot),
+        (last(call(0x10, 1, &[64, 4, 3])), bad_slot),
+        (last(call(0x10, 1, &[0, 4, 3])), bad_slot),
+        (last(call(0x10, 1, &[16, 0, 3])), bad_slot),
+        (last(call(0x10, 1, &[16, -1, 3])), bad_slot),
+        (last(call(0x11, 1, &[16, 17])), bad_slot),
+        (last(call(0x12, 1, &[16])), bad_slot),
+        (last(call(0x13, 1, &[16])), bad_slot),
+        // Every operation wants a kind.
+        (last(call(0x10, 4, &[16, 4, 3])), wrong_kind),
+        (last(call(0x11, 4, &[16, 4])), wrong_kind),
+        (last(call(0x12, 3, &[4])), wrong_kind),
+        (last(call(0x13, 2, &[4])), wrong_kind),
+        (last(call(0x14, 4, &[4])), wrong_kind),
+        (last(call(0x20, 3, &[0])), wrong_kind),
+        (last(call(0x21, 1, &[])), wrong_kind),
+        (last(call(0x30, 4, &[])), wrong_kind),
+        // The right comes before the arguments.
+        (vec![copy(1), call(0x20, 16, &[0])], no_right),
+        (vec![copy(2), call(0x21, 16, &[])], no_right),
+        (
+            vec![call(0x10, 1, &[16, 1, 1]), call(0x13, 16, &[-1])],
+            no_right,
+        ),
+        (
+            vec![call(0x10, 1, &[16, 1, 2]), call(0x14, 16, &[4])],
+            no_right,
+        ),
+        (
+            vec![call(0x10, 1, &[16, 3, 0]), call(0x30, 16, &[9])],
+            no_right,
+        ),
+        // Arguments.
+        (last(call(0x20, 4, &[0])), bad_argument),
+        (last(call(0x20, 4, &[17])), bad_argument),
+        (last(call(0x20, 4, &[-1])), bad_argument),
+        (last(copy(0x100)), bad_argument),
+        (last(call(0x11, 1, &[4, 4])), slot_in_use),
+        (last(call(0x21, 4, &[])), would_block),
+        // And some that are right.
+        (last(copy(3)), 0),
+        (vec![copy(1), call(0x13, 1, &[16])], 0),
+    ];
+    std::thread::scope(|scope| {
+        for (program, status) in &attempts {
+            let elf = &elf;
+            scope.spawn(move || {
+                let got = exit_code(elf, program, STATUS, b"");
+                assert_eq!(got, *status, "{program:x?}");
+            });
+        }
+    });
+}
+
+#[test]
+fn reads_the_console() {
+    const RESULT: u32 = 11;
+    let elf = kernel();
+    let read = || call(0x21, 4, &[]);
+    assert_eq!(exit_code(&elf, &[read()], RESULT, b"xy"), b'x'.into());
+    assert_eq!(
+        exit_code(&elf, &[read(), read()], RESULT, b"xy"),
+        b'y'.into()
+    );
+}
+
+/// All registers but a0 and a1 are as they were after a system call.
+#[test]
+fn keeps_registers_in_a_system_call() {
+    let elf = kernel();
+    let mut system = system(&elf);
+    patch_program(&mut system, &elf, &[ECALL]);
+    let mut harts = Harts::new(system, 2);
+    let in_user_mode = |hart: &mut Hart| hart.csrs.privilege == Privilege::User;
+    run_until(&mut harts, "in user mode", in_user_mode);
+    let hart = harts.current();
+    let start = hart.pc;
+    for x in 1..32 {
+        hart.regs.set(x, 0x0101_0101_0101_0101 * x as u64);
     }
+    // CapTable.Inspect of slot 4
+    for (x, value) in [(17, 0x14), (10, 1), (11, 4)] {
+        hart.regs.set(x, value);
+    }
+    let mut expected = hart.regs.snapshot();
+    (expected[10], expected[11]) = (0, 0x302);
+    run_until(&mut harts, "back", |hart| {
+        hart.csrs.privilege == Privilege::User && hart.pc == start + 4
+    });
+    assert_eq!(harts.current().regs.snapshot(), expected);
 }
 
 /// A stack that is full gets to the page below it, and is reported from another.
