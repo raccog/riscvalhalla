@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -340,7 +340,7 @@ viewer-kernel: kernel-simulated
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
-kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
+kernel-tests: fs-tests kernel-simulated kernel-testers target/kernel-login.elf
 	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
@@ -348,6 +348,16 @@ kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
 # The IP stack on this machine, with a network that is not real.
 ip-tests:
 	cd kernel && cargo test -p ip --target $$(rustc --print host-tuple)
+
+# The block devices, filesystem and image tool run on the host, without the simulator.
+HOST_TARGET = $(shell rustc --print host-tuple)
+fs-tests:
+	cd kernel && cargo test -p block -p fs --features fs/host --target $(HOST_TARGET)
+
+fs-image:
+	cd kernel && cargo build --release -p fs --bin fs-image --features host --target $(HOST_TARGET)
+	@mkdir -p target
+	cp kernel/target/$(HOST_TARGET)/release/fs-image target/fs-image
 
 # Up here, as a rule only depends on what has been defined before it.
 SOC_DIR := target/soc

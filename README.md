@@ -155,8 +155,32 @@ The shell on the serial line asks for a password if the kernel is built with
 That one is unencrypted, so use it only on a network that you trust. The same goes for network
 boot, which has no authentication.
 
-There is no file system yet, and no way to send a program to the running system: the shell's `run`
-starts those that are built into the image.
+The shell's `run` starts programs built into the image. The filesystem library runs on the host,
+and there is no way yet to send a program to the running system.
+
+### Filesystem images on the host
+
+The block devices in `kernel/block` and the filesystem in `kernel/fs` run on the Mac or Linux
+host with Rust and Make alone. From the repository root, try a round trip through a new image.
+
+    make fs-tests
+    make fs-image
+    target/fs-image create target/files.img 64
+    target/fs-image mkdir target/files.img /docs
+    target/fs-image put target/files.img README.md /docs/readme
+    target/fs-image ls target/files.img /docs
+    target/fs-image get target/files.img /docs/readme target/readme.copy
+    cmp README.md target/readme.copy
+    target/fs-image check target/files.img
+
+Each command opens the image afresh. `create` takes a size in MiB and `get` needs a new
+destination. Both refuse to overwrite host files. `put` replaces an existing file inside
+the image. See `target/fs-image --help` for `cat`, `mv`, `truncate` and `rm`.
+
+The image holds a single RVHFS001 volume. Use the tool to access it. The boot ROM's SD
+card images have a partition table and a different layout. The microkernel has no driver
+or file server for this volume yet. Keep images you want to save outside `target/`,
+which `make clean` removes.
 
 ## The viewer
 

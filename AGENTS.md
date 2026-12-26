@@ -53,6 +53,8 @@ make viewer-kernel         # the microkernel in it, built first
 make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
 make ip-tests              # test the IP stack in kernel/ip on this machine
+make fs-tests              # block devices, filesystem and image tool on this machine
+make fs-image              # build target/fs-image for the host
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
 make kernel-ssh-tests      # its SSH server, on the simulated board, with OpenSSH (needs QEMU)
@@ -1342,6 +1344,36 @@ make viewer-kernel                               # build it and step through it
   same places in the cache.
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
+
+### Block devices and filesystem
+
+`make fs-tests` and `make fs-image` select the host target explicitly, as `kernel/`
+defaults to bare-metal RISC-V. The libraries build for that target too, with
+`cd kernel && cargo build --release -p block -p fs --lib`. Both are `no_std` and
+`fs` needs an allocator. There is no file server or device driver in the kernel yet.
+
+- `block/` has `BlockDevice`, addressed in 512-byte sectors, a borrowed `MemoryDisk`
+  and a bounded `Partition`. The `host` feature adds `FileDisk`, which locks a regular
+  file and flushes with `sync_all`. A volume on an SD card would use a `Partition`
+  over its data sectors. Formatting a whole card would overwrite the partition table.
+- `fs/src/lib.rs` has `FileSystem<D>`. `format` discards the old directory and
+  `mount` checks an existing volume. Paths start at `/`, with UTF-8 components of
+  1 to 56 bytes, no NUL, `.` or `..`. The root has no record. Each other inode stores
+  its name and parent, so a rename across directories needs one inode change.
+- `fs/src/disk.rs` encodes RVHFS001 in little endian. A volume has 3 to 262,144
+  whole 4 KiB blocks. Block 0 holds the header, log descriptor and redo copy in its
+  first three sectors. Next comes one block of 32 inodes for every 512 blocks of
+  volume size, rounded up. The rest holds data and indirect blocks. Twelve direct
+  pointers and one block of 1,024 pointers allow 4 MiB plus 48 KiB per file.
+- Mount rebuilds block ownership in RAM, checks names and ancestry, and rejects
+  duplicate or out-of-range blocks. Checksums cover metadata, leaving file contents
+  unchecked. Each edit needs free space for the changed blocks until commit.
+  The device must honor flushes and atomic sector writes. A committed log entry is
+  replayed at mount, including by `fs-image check`. After `NeedsRemount`, take
+  back the device with `into_device` and mount again.
+- `fs/tests/files.rs` interrupts an edit at each write and flush and remounts,
+  and compares random edits with a byte vector. `fs/tests/image.rs` runs the tool
+  as separate processes. The example in README.md uses a standalone volume.
 
 ### SSH
 
