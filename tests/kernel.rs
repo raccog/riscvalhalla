@@ -1178,14 +1178,25 @@ fn keeps_registers_in_a_system_call() {
 #[test]
 fn stops_what_runs_on_the_other_core() {
     let elf = load("kernel-cores.elf");
+    let lines: String = (0..10)
+        .map(|i| format!("{i}: this line is long enough to be printed for a while\n"))
+        .collect();
     let expected = format!(
         "three get the same\nprogram 15 was stopped: load page fault, cause 13, at 0x, value \
-         {DEVICES:#x}\nwhat is unmapped is gone on both cores\none of two is left\n\
+         {DEVICES:#x}\nwhat is unmapped is gone on both cores\n{lines}one of two is left\n\
          20 programs were stopped on the other core\n"
     );
     // Without what differs, which is how long one program that computes takes, and two at once.
     let parts = |said: &str| {
-        let said = without_pc(said.strip_prefix(BEFORE).expect(said));
+        let mut said = without_pc(said.strip_prefix(BEFORE).expect(said));
+        // Those that end while the console server prints. They can be anywhere in its lines.
+        for number in 16..26 {
+            let report = format!(
+                "program {number} was stopped: load page fault, cause 13, at 0x, value 0x8\n"
+            );
+            assert_eq!(said.matches(&report).count(), 1, "{report}{said}");
+            said = said.replace(&report, "");
+        }
         let (times, rest) = said.split_once('\n').unwrap();
         let mut times = times.split(|c: char| !c.is_ascii_digit());
         let mut next = || times.find(|part| !part.is_empty()).unwrap().parse::<u64>();

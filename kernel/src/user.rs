@@ -13,7 +13,7 @@ use crate::cores::{self, Locked};
 use crate::memory::{PAGE, allocate, allocate_pages, clear, physical, pointer, take_rest};
 use crate::paging::{self, Permissions};
 use crate::trap::{INTERRUPT, describe};
-use crate::{machine, plic, println, syscall, this_core, timer, trap};
+use crate::{machine, plic, println, report, syscall, this_core, timer, trap};
 
 // `INIT`, the first program, and `OTHERS`, as ELF files. build.rs makes it of what `make kernel`
 // has built before.
@@ -355,7 +355,7 @@ extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
     if cause == ECALL {
         syscall::call(scheduler, thread);
     } else {
-        println!(
+        report!(
             "program {} was stopped: {}, cause {cause}, at {:#x}, value {value:#x}",
             thread.id,
             describe(cause),

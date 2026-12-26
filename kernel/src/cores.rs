@@ -96,6 +96,16 @@ pub fn stop(core: usize) {
     }
 }
 
+/// Has all other cores leave their programs. They go on once this one has unlocked.
+pub fn stop_others() {
+    for (core, state) in others() {
+        // One that sleeps, or has not started, has no program to leave.
+        if ![0, paging::kernel()].contains(&state.space.load(Relaxed)) {
+            stop(core);
+        }
+    }
+}
+
 /// Sets this core up for a program.
 pub fn use_space(satp: usize) {
     let state = own();

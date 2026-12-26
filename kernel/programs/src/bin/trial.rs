@@ -83,7 +83,12 @@ fn check() -> ! {
     }
     let ask = |request| call(slot::ENDPOINT, [request, 0, 0, 0, 0]).map(|answer| answer[0]);
     assert_eq!(ask(console::CLOSE), Ok(1));
-    assert_eq!(ask(console::ACCEPT), Ok(console::SHOWS_NOTHING));
+    // The first is for TCP port 23.
+    let shows = ask(console::ACCEPT);
+    assert!(matches!(
+        shows,
+        Ok(console::SHOWS_ITSELF | console::SHOWS_NOTHING)
+    ));
     for request in [
         0,
         console::LABEL,

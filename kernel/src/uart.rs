@@ -31,7 +31,7 @@ impl Uart {
         // SAFETY: these are the UART's registers, on every machine that the kernel runs on. It
         // faults on accesses wider than a byte.
         unsafe {
-            while read_volatile(LSR) & LSR_THRE == 0 {}
+            wait();
             write_volatile(THR, byte);
         }
     }
@@ -44,7 +44,26 @@ impl fmt::Write for Uart {
     }
 }
 
-/// Prints a line. There is no lock, so only one core may do so at a time.
+/// Returns once the serial line can take another byte. Its driver may have been stopped after it
+/// found that out for itself, and would write one now.
+pub fn wait() {
+    // SAFETY: as in `send`.
+    while unsafe { read_volatile(LSR) } & LSR_THRE == 0 {}
+}
+
+/// Prints a line about a program while others may run. The driver of the serial line does not get in
+/// between, on whichever core it is.
+#[macro_export]
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        $crate::cores::stop_others();
+        $crate::println!($($arg)*);
+        $crate::uart::wait();
+    }};
+}
+
+/// Prints a line. Only one core may do so at a time, and the driver writes in between if it runs on
+/// another. Once there are programs, use `report`.
 #[macro_export]
 macro_rules! println {
     ($($arg:tt)*) => {{

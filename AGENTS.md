@@ -1166,7 +1166,8 @@ make viewer-kernel                               # build it and step through it
     the path of a call need cache lines of their own.
 - `println!` is for what the kernel itself reports, and writes to the UART behind the back of its
   driver, `console/`. So that can come in the middle of a program's line. Use it only with the
-  kernel's lock.
+  kernel's lock, and `report!` once there are programs. That has the other core leave its program
+  first, or the driver would write between the kernel's letters.
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. The kernel takes pages for
   itself only at boot, and frees none.

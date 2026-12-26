@@ -11,7 +11,7 @@ use capability::{Capability, Frame, Object, Slot, Table};
 
 use crate::paging::Permissions;
 use crate::user::Scheduler;
-use crate::{paging, println, trap, user};
+use crate::{paging, report, trap, user};
 
 /// Makes the system call that the running thread's registers ask for, and writes what it
 /// returns. Another thread may be running then.
@@ -348,7 +348,7 @@ impl Call<'_> {
             return Err(Error::BadArgument);
         }
         if self.operation == operation::THREAD_EXIT {
-            println!("program {} exited with {}", thread.id, self.arguments[0]);
+            report!("program {} exited with {}", thread.id, self.arguments[0]);
             self.scheduler.exit();
             return Ok(Outcome::Left);
         }

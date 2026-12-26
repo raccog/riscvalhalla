@@ -227,6 +227,32 @@ fn unmaps_for_all() {
     take_memory_back();
 }
 
+extern "C" fn crash(_: usize) -> ! {
+    while GO.0.load(Acquire) == 0 {
+        spin_loop();
+    }
+    // SAFETY: none, as nothing is there. That ends the thread.
+    unsafe { read_volatile(8 as *const usize) };
+    unreachable!()
+}
+
+/// What the kernel says about a thread comes in one piece, also while the console server prints. The
+/// test looks at that.
+fn reports_in_one_piece() {
+    for i in 0..10 {
+        GO.0.store(0, Relaxed);
+        start_thread(0, crash);
+        settle();
+        GO.0.store(1, Release);
+        let _ = writeln!(
+            Server,
+            "{i}: this line is long enough to be printed for a while"
+        );
+        settle();
+        take_memory_back();
+    }
+}
+
 extern "C" fn run_code(i: usize) -> ! {
     let mut last = 0;
     loop {
@@ -431,6 +457,8 @@ pub fn first() -> ! {
     changes_code_for_all();
     unmaps_for_all();
     let _ = writeln!(Server, "what is unmapped is gone on both cores");
+    settle();
+    reports_in_one_piece();
 
     let [code, constants, _] = parts();
     for (slot, (start, pages)) in IMAGE.into_iter().zip([code, constants]) {
