@@ -42,7 +42,7 @@ class Client:
     def __init__(self, case, *options, key=None, command=()):
         self.process = subprocess.Popen(
             ["ssh", "-v", "-F", "none", "-p", str(case.port), "-i", key or case.key, "-tt",
-             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=200",
+             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=3000",
              "-o", f"UserKnownHostsFile={case.directory}/known", "-o", "GlobalKnownHostsFile=none",
              "-o", "StrictHostKeyChecking=accept-new", "-o", "NumberOfPasswordPrompts=0",
              *options, "anyone@127.0.0.1", *command],
@@ -75,9 +75,9 @@ class Client:
             pass
         return self.process.wait(), self.said.decode(errors="replace")
 
-    def ask(self, line):
+    def ask(self, line, seconds=100):
         self.process.stdin.write(line + b"\r")
-        return self.wait_for(b"\n> ").replace(b"\r", b"").decode()
+        return self.wait_for(b"\n> ", seconds).replace(b"\r", b"").decode()
 
 
 class Case:
@@ -194,14 +194,17 @@ def refuses(case, rng):
 def much(case, rng):
     """With new keys for the encryption again and again, and the other algorithms."""
     key, _ = case.host_key()
-    client = case.log_in("-o", "RekeyLimit=1K", "-o", "Ciphers=aes256-ctr",
+    client = case.log_in("-o", "RekeyLimit=4K", "-o", "Ciphers=aes256-ctr",
                          "-o", "KexAlgorithms=curve25519-sha256")
-    for i in range(12):
+    began = time.monotonic()
+    for _ in range(12):
         text = rng.randbytes(30).hex()
-        said = client.ask(b"echo " + text.encode())
+        # A change of the keys takes seconds here, and one line can need two.
+        said = client.ask(b"echo " + text.encode(), 300)
         if f"\n{text}\n" not in said:
             raise Error(f"echo {text}: {said!r}")
     count = client.said.count(b"SSH2_MSG_NEWKEYS received")
+    print(f"    new keys {count} times in {time.monotonic() - began:.0f} s", flush=True)
     if count < 3:
         raise Error(f"new keys came {count} times")
     leave(client)

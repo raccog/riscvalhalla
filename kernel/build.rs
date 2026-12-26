@@ -13,11 +13,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KERNEL_PROGRAMS");
     println!("cargo:rerun-if-env-changed=SSH_KEYS");
     let ssh_server = (!variable("SSH_KEYS").unwrap_or_default().is_empty()).then_some("ssh-server");
-    let default = ["init", "console", "ethernet", "network", "shell", "shell", "entropy"]
-        .into_iter()
-        .chain(ssh_server)
-        .map(|name| format!("{here}/target/{target}/release/{name}"))
-        .collect::<Vec<_>>();
+    let default = [
+        "init", "console", "ethernet", "network", "shell", "shell", "entropy",
+    ]
+    .into_iter()
+    .chain(ssh_server)
+    .map(|name| format!("{here}/target/{target}/release/{name}"))
+    .collect::<Vec<_>>();
     let files = variable("KERNEL_PROGRAMS").unwrap_or(default.join(":"));
 
     let mut statics = String::new();
@@ -40,7 +42,9 @@ fn main() {
             ("INIT".into(), "&INIT".into())
         } else {
             let name = format!("PROGRAM_{i}");
-            statics.push_str(&format!("static {name}: &[u8] = include_bytes!({file:?});\n"));
+            statics.push_str(&format!(
+                "static {name}: &[u8] = include_bytes!({file:?});\n"
+            ));
             (name.clone(), name)
         };
         let _ = name;
@@ -49,6 +53,9 @@ fn main() {
     }
 
     let (_, others) = names.split_first().unwrap();
-    let source = format!("{statics}static OTHERS: &[&[u8]] = &[{}];\n", others.join(", "));
+    let source = format!(
+        "{statics}static OTHERS: &[&[u8]] = &[{}];\n",
+        others.join(", ")
+    );
     std::fs::write(format!("{out}/programs.rs"), source).unwrap();
 }

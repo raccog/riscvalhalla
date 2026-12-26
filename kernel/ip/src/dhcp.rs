@@ -128,7 +128,13 @@ impl Outgoing {
         match self.kind {
             OutgoingKind::Discover => {
                 push(&[OPT_MSG_TYPE, 1, MSG_DISCOVER]);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
+                push(&[
+                    OPT_PARAM_LIST,
+                    3,
+                    OPT_SUBNET_MASK,
+                    OPT_ROUTER,
+                    OPT_LEASE_TIME,
+                ]);
             }
             OutgoingKind::RequestSelecting {
                 requested_ip,
@@ -139,11 +145,23 @@ impl Outgoing {
                 push(&requested_ip);
                 push(&[OPT_SERVER_ID, 4]);
                 push(&server_id);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
+                push(&[
+                    OPT_PARAM_LIST,
+                    3,
+                    OPT_SUBNET_MASK,
+                    OPT_ROUTER,
+                    OPT_LEASE_TIME,
+                ]);
             }
             OutgoingKind::RequestRenewOrRebind => {
                 push(&[OPT_MSG_TYPE, 1, MSG_REQUEST]);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
+                push(&[
+                    OPT_PARAM_LIST,
+                    3,
+                    OPT_SUBNET_MASK,
+                    OPT_ROUTER,
+                    OPT_LEASE_TIME,
+                ]);
             }
         }
         dhcp_buf[at] = OPT_END;
@@ -358,9 +376,10 @@ impl Dhcp {
                 if !ipv4::is_unicast(reply.yiaddr) {
                     return None;
                 }
-                let server_id = reply.server_id.filter(|&ip| ipv4::is_unicast(ip)).or_else(
-                    || ipv4::is_unicast(src_ip).then_some(src_ip),
-                )?;
+                let server_id = reply
+                    .server_id
+                    .filter(|&ip| ipv4::is_unicast(ip))
+                    .or_else(|| ipv4::is_unicast(src_ip).then_some(src_ip))?;
                 self.state = State::Requesting {
                     xid,
                     offered_ip: reply.yiaddr,
@@ -384,7 +403,8 @@ impl Dhcp {
                 }
                 match reply.msg_type {
                     MSG_ACK => {
-                        let lease = build_lease(&reply, server_id, src_ip, server_mac, src_mac, now)?;
+                        let lease =
+                            build_lease(&reply, server_id, src_ip, server_mac, src_mac, now)?;
                         let ip = lease.ip;
                         self.state = State::Bound(lease);
                         Some(Some(ip))

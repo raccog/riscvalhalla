@@ -113,8 +113,5 @@ pub fn write_frame<'a>(
 /// Whether `ip` is a valid unicast host address (not unspecified, broadcast, loopback, or
 /// multicast).
 pub fn is_unicast(ip: [u8; 4]) -> bool {
-    ip != [0, 0, 0, 0]
-        && ip != [255, 255, 255, 255]
-        && ip[0] != 127
-        && ip[0] & 0xf0 != 0xe0
+    ip != [0, 0, 0, 0] && ip != [255, 255, 255, 255] && ip[0] != 127 && ip[0] & 0xf0 != 0xe0
 }

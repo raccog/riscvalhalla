@@ -187,12 +187,7 @@ impl Arp {
 
     /// Returns the cached MAC for `ip` if fresh; otherwise schedules an ARP request to resolve it
     /// (sent on the next `flush`/`poll`).
-    pub fn resolve(
-        &mut self,
-        ip: [u8; 4],
-        own_ip: Option<[u8; 4]>,
-        now: u64,
-    ) -> Option<[u8; 6]> {
+    pub fn resolve(&mut self, ip: [u8; 4], own_ip: Option<[u8; 4]>, now: u64) -> Option<[u8; 6]> {
         if let Some(mac) = self.lookup(ip, now) {
             return Some(mac);
         }
@@ -228,13 +223,7 @@ impl Arp {
     }
 
     /// Processes an incoming ARP payload per RFC 826.
-    pub fn receive(
-        &mut self,
-        payload: &[u8],
-        own_mac: [u8; 6],
-        own_ip: Option<[u8; 4]>,
-        now: u64,
-    ) {
+    pub fn receive(&mut self, payload: &[u8], own_mac: [u8; 6], own_ip: Option<[u8; 4]>, now: u64) {
         let Some(packet) = Packet::parse(payload) else {
             return;
         };

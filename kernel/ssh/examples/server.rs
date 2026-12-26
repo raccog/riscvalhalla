@@ -4,8 +4,9 @@
 //!
 //! It is as the one in `ssh-server/`, but for how it gets and sends bytes.
 
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use ssh::{BUFFER, Ended, HostKey, Session};
@@ -24,16 +25,23 @@ fn main() {
         String::from_utf8_lossy(&ssh::fingerprint(&host_key))
     );
     for stream in listener.incoming() {
-        println!("{:?}", serve(stream.unwrap(), &host_key, &allowed));
+        let mut stream = stream.unwrap();
+        println!("{:?}", serve(&mut stream, &host_key, &allowed));
+        // Closing it before all has been read would take back what was sent.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.shutdown(Shutdown::Write);
+        while matches!(stream.read(&mut [0; 1000]), Ok(1..)) {}
     }
 }
 
-fn serve(mut stream: TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Result<(), Ended> {
+fn serve(stream: &mut TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Result<(), Ended> {
     stream.set_nonblocking(true).unwrap();
     let (mut input, mut output) = ([0; BUFFER], [0; BUFFER]);
     let mut session = Session::new(&mut input, &mut output, host_key, allowed);
     let start = Instant::now();
-    let (mut chunk, mut to_print, mut line) = (Vec::new(), b"> ".to_vec(), Vec::new());
+    let (mut chunk, mut to_print, mut line) =
+        (Vec::new(), VecDeque::from([b"> ".to_vec()]), Vec::new());
     let mut leaving = false;
     loop {
         session.advance()?;
@@ -61,18 +69,27 @@ fn serve(mut stream: TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Res
                     moved = true;
                     for &byte in &bytes[..count] {
                         line.push(byte);
-                        if matches!(byte, b'\r' | b'\n') {
+                        if !matches!(byte, b'\r' | b'\n') {
+                            to_print.push_back(vec![byte]);
+                        } else {
                             leaving |= line.starts_with(b"exit");
-                            to_print.extend_from_slice(b"\r\n");
-                            to_print.append(&mut line);
-                            to_print.extend_from_slice(b"\n> ");
+                            line.splice(0..0, *b"\r\n");
+                            line.extend(b"\n> ");
+                            to_print.extend(line.chunks(32).map(<[u8]>::to_vec));
+                            line.clear();
                         }
                     }
                 }
             }
-            let printed = session.write(&to_print)?;
-            to_print.drain(..printed);
-            moved |= printed > 0;
+            // One piece at a time, as the board's shell has it.
+            if let Some(piece) = to_print.front_mut() {
+                let printed = session.write(piece)?;
+                piece.drain(..printed);
+                if piece.is_empty() {
+                    to_print.pop_front();
+                }
+                moved |= printed > 0;
+            }
         } else if start.elapsed() > Duration::from_secs(30) {
             return Err(Ended);
         }
