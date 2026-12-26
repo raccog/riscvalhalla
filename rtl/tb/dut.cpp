@@ -111,12 +111,14 @@ struct Dut {
   Probe probes[HARTS] = {};
   Contents contents[HARTS] = {};
   SharedContents shared = {};
+  std::vector<LineEvent> lines;
   std::vector<uint8_t> saved;
 #endif
 
   void eval(bool clk) {
 #if PROBE
     probe_target = probes;
+    lines_target = &lines;
 #endif
     top->clk = clk;
     top->eval();
@@ -171,6 +173,9 @@ void NAME(cycle)(void *handle, const SystemInputs *in, const HartInputs *harts_i
                  SystemOutputs *out, HartOutputs *harts_out) {
   auto *dut = static_cast<Dut *>(handle);
   MODEL &t = *dut->top;
+#if PROBE
+  dut->lines.clear();
+#endif
   t.mem_req_ready = in->mem_req_ready;
   t.mem_rvalid = in->mem_rvalid;
   t.mem_rerr = in->mem_rerr;
@@ -305,6 +310,13 @@ uint32_t NAME(l2)(void *handle, uint64_t addr, uint64_t *data) {
 // The pipeline of a hart as it was in the last cycle.
 const Probe *NAME(probe)(void *handle, uint32_t hart) {
   return &static_cast<Dut *>(handle)->probes[hart];
+}
+
+// What happened to lines in the last cycle. Valid until the next.
+const LineEvent *NAME(lines)(void *handle, size_t *count) {
+  const auto &lines = static_cast<Dut *>(handle)->lines;
+  *count = lines.size();
+  return lines.data();
 }
 
 // What the caches and predictors hold after the last cycle, of each hart and of the shared

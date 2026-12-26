@@ -6,7 +6,7 @@
 //! it says that RAM held before is compared with a copy of it.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 #[allow(dead_code)]
@@ -19,6 +19,7 @@ use random_program::{
 use riscvalhalla::platform::{CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
 use riscvalhalla::rtl::contents::{Contents, Count, Flow, LineState, SharedCount};
 use riscvalhalla::rtl::history::History;
+use riscvalhalla::rtl::lines::{Lines, What};
 use riscvalhalla::rtl::probe::{End, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Access, Clint, Hart, Plic, Uart16550};
@@ -67,6 +68,39 @@ fn check_caches(core: &mut RtlCore, contents: &Contents, at: &str, seen: &mut BT
     }
 }
 
+/// What has happened to the lines, one thing after another, has to lead to what the caches
+/// hold.
+fn check_lines(lines: &Lines, contents: &Contents, at: &str, seen: &mut BTreeSet<String>) {
+    let mut held = HashMap::new();
+    for (line, all) in lines.all() {
+        let mut last = 0;
+        for happening in all {
+            for change in happening.changes() {
+                let state = held.entry((change.hart, line));
+                let state = state.or_insert(LineState::Invalid);
+                assert_eq!(*state, change.from, "{at}, {line:x}: {happening:x?}");
+                *state = change.to;
+                assert!(change.cycle >= last, "{at}, {line:x}: {happening:x?}");
+                last = change.cycle;
+            }
+            seen.insert(format!("{:?}", happening.what));
+            if happening.sender().is_some() {
+                seen.insert(format!("{:?} from a core", happening.what));
+            }
+            if happening.is_between_cores() {
+                assert_ne!(happening.what, What::Alone);
+            }
+        }
+    }
+    held.retain(|_, state| *state != LineState::Invalid);
+    let mut there = HashMap::new();
+    for (hart, contents) in contents.harts.iter().enumerate() {
+        let valid = contents.caches[1].iter().flatten().filter(|l| l.is_valid());
+        there.extend(valid.map(|l| ((hart, l.addr), l.state())));
+    }
+    assert_eq!(held, there, "{at}");
+}
+
 /// A core, or some, with a random program.
 fn load(seed: u64, harts: usize, no_caches: bool) -> RtlCore {
     let mut system = Hart::new();
@@ -103,8 +137,25 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
     // Jumps that the predictor should know when they retire, and those that it did. Others may
     // have taken their entries since they were in execute.
     let (mut jumps, mut known) = (0, 0);
+    let mut lines = Lines::default();
+    // What each instruction in commit has caused so far.
+    let mut caused = vec![Vec::new(); harts];
     while core.cycles() < CYCLES {
         core.cycle().unwrap();
+        lines.observe(core.cycles(), core.machine.model.lines());
+        for event in core.machine.model.lines() {
+            if let Some(access) = event.access().filter(|access| access.by.is_instruction()) {
+                caused[access.hart].push(access);
+            }
+        }
+        for &(hart, store) in core.machine.stores() {
+            let changes = lines.of(store.addr & !63).flat_map(|h| h.changes());
+            let last = changes.filter(|change| change.hart == hart).last();
+            let state = last.map(|change| change.to);
+            if !no_caches && store.addr >> 31 == 1 {
+                assert_eq!(state, Some(LineState::Modified), "seed {seed}: {store:x?}");
+            }
+        }
         for (hart, count) in fetches.iter_mut().enumerate() {
             let bus = &core.machine.model.harts_out[hart];
             if bus.imem_resp_valid {
@@ -119,6 +170,7 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
             let at = format!("seed {seed}, cycle {}", core.cycles());
             let contents = core.machine.model.contents();
             check_caches(&mut core, &contents, &at, &mut seen);
+            check_lines(&lines, &contents, &at, &mut seen);
             for (hart, contents) in contents.harts.iter().enumerate() {
                 assert_eq!(contents.count(Count::Fetches), fetches[hart], "{at}");
                 // One may still wait for its line.
@@ -200,6 +252,12 @@ fn run(seed: u64, harts: usize, no_caches: bool) -> BTreeSet<String> {
         let mut in_handler = false;
         while let Some(commit) = core.take_retired() {
             let hart = commit.hart;
+            for access in caused[hart].drain(..) {
+                let at = format!("seed {seed}, hart {hart}, cycle {}", core.cycles());
+                assert_eq!(access.pc, commit.pc, "{at}: {access:x?}");
+                let accesses = [0x03, 0x07, 0x0f, 0x23, 0x27, 0x2f].contains(&(access.insn & 0x7f));
+                assert!(accesses, "{at}: {access:x?}");
+            }
             // JAL, and only now and then, as it takes long to look.
             if commit.trap.is_none() && commit.insn & 0x7f == 0x6f && commit.order % 8 == 0 {
                 let contents = core.machine.model.contents();
@@ -245,19 +303,27 @@ fn the_probe_shows_what_the_core_does() {
         seen.extend(run(seed, 2, false));
     }
     let expected = [
+        "Alone",
         "Commit waits",
         "Decode waits",
         "Dropped",
+        "Evicted",
         "Exclusive line",
         "Execute waits",
+        "Fetch",
         "Invalid line",
         "Jumps",
         "Memory waits",
         "Modified line",
+        "Read",
+        "Read from a core",
         "Retired",
         "Shared line",
         "Translated",
         "Trapped",
+        "Upgrade",
+        "Write",
+        "Write from a core",
     ];
     assert_eq!(seen, expected.map(String::from).into());
 }
@@ -271,8 +337,9 @@ fn hash(value: impl Hash) -> u64 {
 /// Runs a core for a cycle. Returns what can be seen of it: always the pipeline, the buses
 /// and what retired; and now and then all of the caches and predictors, of RAM as programs see
 /// it and behind the caches, and of the devices.
-fn cycle_and_look(core: &mut RtlCore, harts: usize) -> u64 {
+fn cycle_and_look(core: &mut RtlCore, harts: usize, lines: &mut Lines) -> u64 {
     core.cycle().unwrap();
+    lines.observe(core.cycles(), core.machine.model.lines());
     let mut seen = String::new();
     while let Some(commit) = core.take_retired() {
         seen += &format!("{commit:?}");
@@ -326,9 +393,10 @@ fn goes_back_and_does_the_same_again() {
         // By cycle, from the first.
         let mut looks = Vec::new();
         history.keep(&mut core, 0);
-        let mut run_to = |core: &mut RtlCore, history: &mut History<u64>, end: u64| {
+        let mut lines = Lines::default();
+        let mut run_to = |core: &mut RtlCore, history: &mut History<u64>, lines: &mut Lines, end| {
             while core.cycles() < end {
-                let look = cycle_and_look(core, harts);
+                let look = cycle_and_look(core, harts, lines);
                 let cycle = core.cycles();
                 if looks.len() < cycle as usize {
                     looks.push(look);
@@ -343,7 +411,8 @@ fn goes_back_and_does_the_same_again() {
                 }
             }
         };
-        run_to(&mut core, &mut history, LAST);
+        run_to(&mut core, &mut history, &mut lines, LAST);
+        let happened: BTreeMap<_, _> = lines.all().map(|(at, all)| (at, all.clone())).collect();
         let mut rng = Rng::new(seed);
         let mut changed = 0;
         for _ in 0..8 {
@@ -357,12 +426,13 @@ fn goes_back_and_does_the_same_again() {
             let with = history.go_back(&mut core, |cycle, _| cycle <= target);
             assert_eq!(with, Some(&from));
             assert_eq!(core.cycles(), from);
+            lines.go_back(from);
             // What was kept is as far apart as it was from the last cycle, at most.
             assert!(target - from <= 1000 + LAST / 8, "{target} from {kept:?}");
-            run_to(&mut core, &mut history, target);
+            run_to(&mut core, &mut history, &mut lines, target);
             // Some of the time it goes on from there, and some of the time further back.
             if rng.next().is_multiple_of(2) {
-                run_to(&mut core, &mut history, (target + 6000).min(LAST));
+                run_to(&mut core, &mut history, &mut lines, (target + 6000).min(LAST));
             }
             let mut before = vec![0; DRAM_SIZE as usize];
             for (page, bytes) in before.chunks_mut(4096).enumerate() {
@@ -372,7 +442,9 @@ fn goes_back_and_does_the_same_again() {
             changed += (before != ram(&core)) as u32;
         }
         assert!(changed > 0, "seed {seed}");
-        run_to(&mut core, &mut history, LAST);
+        run_to(&mut core, &mut history, &mut lines, LAST);
+        let again: BTreeMap<_, _> = lines.all().map(|(at, all)| (at, all.clone())).collect();
+        assert_eq!(again, happened, "seed {seed}");
         // Fewer than one for each interval.
         assert!(history.cycles().count() < 20);
     }

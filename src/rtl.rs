@@ -15,6 +15,8 @@ pub mod contents;
 #[cfg(feature = "probe")]
 pub mod history;
 #[cfg(feature = "probe")]
+pub mod lines;
+#[cfg(feature = "probe")]
 pub mod probe;
 
 use std::collections::{BTreeMap, VecDeque};

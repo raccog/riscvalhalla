@@ -15,6 +15,7 @@ use riscvalhalla::rtl::probe::{End, Probe, Stage};
 use crate::costs;
 use crate::csrs::Csrs;
 use crate::disasm::{FLOAT_NAMES, csr_name, disassemble};
+use crate::lines::{Go, LineView};
 use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
 use crate::ram::{Format, Memory};
@@ -77,6 +78,7 @@ pub struct App {
     pub memory: Memory,
     pub traps: Traps,
     csrs: Csrs,
+    pub line: LineView,
     input: String,
     /// The address or function to run to, as it was typed, and what is wrong with it.
     target: String,
@@ -158,6 +160,7 @@ impl App {
             memory: Memory::default(),
             traps: Traps::default(),
             csrs: Csrs::default(),
+            line: LineView::default(),
             input: String::new(),
             target: String::new(),
             target_error: None,
@@ -180,6 +183,7 @@ impl App {
         // Whatever it was, it may be right after a restart.
         if self.source.as_ref() != Some(&source) {
             self.code = SourceView::default();
+            self.line = LineView::default();
         }
         self.source = Some(source.clone());
         self.place = place.clone();
@@ -367,7 +371,7 @@ impl App {
                 }
                 sim.ended.is_none().then_some(goal)
             }
-            (Goal::Forever | Goal::Address { .. } | Goal::Trap { .. }, _) => {
+            (Goal::Forever | Goal::Address { .. } | Goal::Trap { .. } | Goal::Line(_), _) => {
                 sim.run_until(goal, FRAME, &mut stop)
             }
             _ if goal.is_back() => sim.run(goal, FRAME_BACK),
@@ -618,6 +622,11 @@ impl App {
             if let Some(Goal::Trap { .. }) = self.goal {
                 ui.separator();
                 ui.colored_label(palette.status(Status::Waits), "Running to the next trap");
+            }
+            if let Some(Goal::Line(line)) = self.goal {
+                ui.separator();
+                let text = format!("Running to the next change of the line at {line:x}");
+                ui.colored_label(palette.status(Status::Waits), text);
             }
             if self.goal.is_some_and(|goal| goal.is_back()) {
                 ui.separator();
@@ -1140,6 +1149,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         let mut watch = None;
+        let mut go = None;
         if self.sim.is_some() {
             if self.trace.is_some() {
                 Panel::right("trace")
@@ -1180,7 +1190,10 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(4.0);
-                let is_cache = matches!(self.view, View::Data | View::Instructions | View::Shared);
+                let is_cache = matches!(
+                    self.view,
+                    View::Data | View::Instructions | View::Shared | View::Line
+                );
                 match self.view {
                     _ if is_cache && !sim.config.caches => {
                         ui.weak("The core runs without its caches.");
@@ -1206,8 +1219,12 @@ impl eframe::App for App {
                             self.view = View::Memory;
                         }
                     }
-                    View::Data => memory::cache(ui, sim, self.hart, 1, &mut self.selected),
-                    View::Instructions => memory::cache(ui, sim, self.hart, 0, &mut self.selected),
+                    View::Data | View::Instructions => {
+                        let which = (self.view == View::Data) as usize;
+                        let wanted = memory::cache(ui, sim, self.hart, which, &mut self.selected);
+                        watch = wanted.map(Action::Line).or(watch);
+                    }
+                    View::Line => go = self.line.show(ui, sim, self.hart),
                     View::Shared => memory::shared(ui, sim),
                     View::Tlbs => memory::tlbs(ui, sim, self.hart),
                     View::Predictor => memory::predictor(ui, sim, self.hart),
@@ -1223,6 +1240,18 @@ impl eframe::App for App {
         match watch {
             Some(Action::Find(watch)) => self.start_search(ui, watch, false),
             Some(Action::Trace(watch)) => self.start_trace(ui, watch),
+            Some(Action::Line(addr)) => {
+                self.line.choose(addr);
+                self.view = View::Line;
+            }
+            None => {}
+        }
+        match go.filter(|_| self.goal.is_none()) {
+            Some(Go::Next(line)) => self.start(Goal::Line(line)),
+            Some(Go::To(cycle)) => {
+                let now = self.sim.as_ref().map_or(cycle, Sim::cycles);
+                self.start_back(Back::Cycles(now - cycle));
+            }
             None => {}
         }
     }

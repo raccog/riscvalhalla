@@ -23,6 +23,8 @@ fn name(watch: Watch) -> String {
 pub(crate) enum Action {
     Find(Watch),
     Trace(Watch),
+    /// Show how the line of this physical address moved between the caches.
+    Line(u64),
 }
 
 pub(crate) fn watch_menu(response: &Response, watch: Watch) -> Option<Action> {
@@ -35,6 +37,12 @@ pub(crate) fn watch_menu(response: &Response, watch: Watch) -> Option<Action> {
         }
         if ui.button("Trace value").clicked() {
             action = Some(Action::Trace(watch));
+            ui.close();
+        }
+        if let Watch::Memory { pa, .. } = watch
+            && ui.button("Show how its line moved").clicked()
+        {
+            action = Some(Action::Line(pa));
             ui.close();
         }
     });

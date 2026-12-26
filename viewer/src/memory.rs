@@ -23,13 +23,14 @@ pub enum View {
     Data,
     Instructions,
     Shared,
+    Line,
     Tlbs,
     Predictor,
     Performance,
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 11] = [
+    pub const ALL: [(Self, &str); 12] = [
         (Self::Cycles, "Last cycles"),
         (Self::Source, "Source"),
         (Self::Traps, "Traps"),
@@ -38,6 +39,7 @@ impl View {
         (Self::Data, "Data cache"),
         (Self::Instructions, "Instruction cache"),
         (Self::Shared, "Shared cache"),
+        (Self::Line, "Line between cores"),
         (Self::Tlbs, "TLBs"),
         (Self::Predictor, "Branch predictor"),
         (Self::Performance, "Performance"),
@@ -47,7 +49,7 @@ impl View {
 /// The set and way of the line that was clicked on, in each of the core's caches.
 pub type Selected = [Option<(usize, usize)>; 2];
 
-fn state_name(state: LineState) -> &'static str {
+pub(crate) fn state_name(state: LineState) -> &'static str {
     match state {
         LineState::Invalid => "empty",
         LineState::Shared => "shared",
@@ -57,7 +59,7 @@ fn state_name(state: LineState) -> &'static str {
 }
 
 impl Palette {
-    fn line(&self, state: LineState) -> Color32 {
+    pub(crate) fn line(&self, state: LineState) -> Color32 {
         match state {
             LineState::Invalid => self.pick(0x2c2e33, 0xe4e6ea),
             LineState::Shared => self.pick(0x3f74b5, 0x3b74b8),
@@ -87,7 +89,7 @@ fn share(ui: &mut Ui, part: u64, all: u64, what: &str) {
 }
 
 /// A coloured square with what it stands for, which stay together where a line ends.
-fn key(ui: &mut Ui, colour: Color32, text: &str) {
+pub(crate) fn key(ui: &mut Ui, colour: Color32, text: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
         ui.painter().rect_filled(rect, 2.0, colour);
@@ -134,8 +136,15 @@ pub(crate) fn marked(ui: &mut Ui, text: String, changed: bool) {
 
 // ------------------------------------------------------------ a core's caches
 
-/// `which` is 0 for the instruction cache and 1 for the data cache.
-pub fn cache(ui: &mut Ui, sim: &Sim, hart: usize, which: usize, selected: &mut Selected) {
+/// `which` is 0 for the instruction cache and 1 for the data cache. Returns the address of a
+/// line whose way between the cores someone wants to see.
+pub fn cache(
+    ui: &mut Ui,
+    sim: &Sim,
+    hart: usize,
+    which: usize,
+    selected: &mut Selected,
+) -> Option<u64> {
     let palette = Palette::of(ui);
     let (now, before) = (
         &sim.contents().harts[hart],
@@ -188,9 +197,17 @@ pub fn cache(ui: &mut Ui, sim: &Sim, hart: usize, which: usize, selected: &mut S
         .flat_map(|set| (0..4).map(move |way| (set, way)))
         .filter(|&(set, way)| differs(&lines[set][way], &old[set][way]))
         .collect();
+    let mut wanted = None;
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         if let Some((set, way)) = selected[which] {
-            line_details(ui, sim, (set, way), &lines[set][way], &old[set][way]);
+            let line = &lines[set][way];
+            line_details(ui, sim, (set, way), line, &old[set][way]);
+            if is_data && line.is_valid() {
+                let button = ui.small_button("Show how it moved");
+                if button.on_hover_text("Between the cores' caches").clicked() {
+                    wanted = Some(line.addr);
+                }
+            }
             ui.add_space(6.0);
         }
         // Of a long run nearly all have changed, and a list of them says nothing.
@@ -210,6 +227,7 @@ pub fn cache(ui: &mut Ui, sim: &Sim, hart: usize, which: usize, selected: &mut S
             ui.weak("No line changed in the last step. Click on one to see what is in it.");
         }
     });
+    wanted
 }
 
 /// Whether two are of any difference to the program: not in which way goes next, nor in what

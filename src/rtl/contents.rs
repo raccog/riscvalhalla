@@ -46,6 +46,18 @@ pub enum LineState {
     Modified,
 }
 
+impl LineState {
+    /// `line_state_t` in riscv_pkg.sv.
+    pub(super) fn of(state: u8) -> Self {
+        match state {
+            0 => Self::Invalid,
+            1 => Self::Shared,
+            2 => Self::Exclusive,
+            _ => Self::Modified,
+        }
+    }
+}
+
 /// A line of a core's cache.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,12 +72,7 @@ pub struct Line {
 
 impl Line {
     pub fn state(&self) -> LineState {
-        match self.state {
-            0 => LineState::Invalid,
-            1 => LineState::Shared,
-            2 => LineState::Exclusive,
-            _ => LineState::Modified,
-        }
+        LineState::of(self.state)
     }
 
     pub fn is_valid(&self) -> bool {

@@ -339,6 +339,15 @@ fn value(registers: &Registers, name: &str) -> Option<u64> {
     Some(if addr == SATP { root(value) } else { value })
 }
 
+/// Where in memory a register points, or a variable or address is, for a core. An address
+/// that is not mapped is taken to be physical.
+pub(crate) fn physical(sim: &Sim, hart: usize, text: &str) -> Result<u64, String> {
+    let registers = sim.registers(hart);
+    let addr = (sim.program.symbols).find_any(text, |name| value(&registers, name))?;
+    let reader = Reader::new(sim, &registers, Space::Core, false);
+    Ok(reader.physical(addr).unwrap_or(addr))
+}
+
 /// Reads memory now, or as it was at the last mark, by the addresses that a core uses, or
 /// used then.
 struct Reader<'a> {

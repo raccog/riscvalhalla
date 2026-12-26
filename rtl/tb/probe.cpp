@@ -7,6 +7,7 @@
 thread_local Probe *probe_target;
 thread_local Contents *contents_target;
 thread_local SharedContents *shared_target;
+thread_local std::vector<LineEvent> *lines_target;
 
 extern "C" {
 
@@ -127,6 +128,22 @@ void contents_past(int hart, int history, int return_top, const long long *retur
   c.history = history;
   c.return_top = return_top;
   memcpy(c.returns, returns, sizeof c.returns);
+}
+
+void lines_event(int kind, int hart, int from, int to, int extra, long long addr, int by,
+                 long long pc, int insn, int fetched) {
+  LineEvent e = {};
+  e.kind = kind;
+  e.hart = hart;
+  e.from = from;
+  e.to = to;
+  e.extra = extra;
+  e.by = by;
+  e.insn = insn;
+  e.fetched = fetched;
+  e.addr = addr;
+  e.pc = pc;
+  lines_target->push_back(e);
 }
 
 // cycles.sv calls this. The probe has the same reasons, stage by stage.

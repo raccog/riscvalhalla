@@ -10,6 +10,7 @@ use riscvalhalla::harts::Harts;
 use riscvalhalla::rtl::contents::Contents;
 use riscvalhalla::rtl::handover::{ROM, can_hand_back, hand_back, hand_over};
 use riscvalhalla::rtl::history::History;
+use riscvalhalla::rtl::lines::Lines;
 use riscvalhalla::rtl::probe::{Probe, Reason, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
 use riscvalhalla::{Bus, Hart};
@@ -106,6 +107,8 @@ pub enum Goal {
         hart: usize,
         kinds: Kinds,
     },
+    /// Until a data cache has the line at an address in another state than before.
+    Line(u64),
 }
 
 impl Goal {
@@ -201,6 +204,8 @@ pub struct Sim {
     harts: Vec<HartView>,
     /// What the cycles of each went to, over time.
     records: Vec<Record>,
+    /// How the lines have moved between the caches.
+    lines: Lines,
     /// The registers at the last `mark`.
     before: Vec<Registers>,
     /// Empty if the core is checked, as what it is compared with cannot go back.
@@ -322,6 +327,7 @@ impl Sim {
             core,
             harts,
             records: vec![Record::default(); config.harts],
+            lines: Lines::default(),
             before: Vec::new(),
             history: History::default(),
             console,
@@ -406,6 +412,11 @@ impl Sim {
     pub fn cost_parts(&self, hart: usize, from: u64, to: u64, most: u64) -> Vec<Part> {
         let now = self.cycles() - self.began;
         self.records[hart].parts(from, to, most, now, &self.harts[hart].costs)
+    }
+
+    /// What has happened to the lines of the caches.
+    pub fn lines(&self) -> &Lines {
+        &self.lines
     }
 
     pub fn registers(&self, hart: usize) -> Registers {
@@ -575,6 +586,7 @@ impl Sim {
             self.console.truncate(view.console);
             self.typed_given = view.typed;
             self.ended = None;
+            self.lines.go_back(self.core.cycles());
             let now = self.core.cycles() - self.began;
             self.records
                 .iter_mut()
@@ -616,6 +628,7 @@ impl Sim {
             self.ended = Some(Ended::Error(message));
         }
         let cycle = self.core.cycles();
+        self.lines.observe(cycle, self.core.machine.model.lines());
         for (i, hart) in self.harts.iter_mut().enumerate() {
             if let Some(reg) = hart.next_writer.take() {
                 hart.writers[reg] = cycle - 1;
@@ -745,6 +758,11 @@ impl Sim {
                 Goal::Trap { hart, kinds } => {
                     let trap = self.probe(*hart).trap();
                     if trap.is_some_and(|(interrupt, cause, _)| kinds.have(interrupt, cause)) {
+                        return None;
+                    }
+                }
+                Goal::Line(line) => {
+                    if self.lines.changed_in(*line, self.cycles()) {
                         return None;
                     }
                 }

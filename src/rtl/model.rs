@@ -6,6 +6,8 @@ use std::path::Path;
 #[cfg(feature = "probe")]
 use super::contents::{Contents, HartContents, SharedContents};
 #[cfg(feature = "probe")]
+use super::lines::LineEvent;
+#[cfg(feature = "probe")]
 use super::probe::Probe;
 
 /// Ways of each data cache.
@@ -146,6 +148,8 @@ struct Functions {
     #[cfg(feature = "probe")]
     probe: unsafe extern "C" fn(*mut c_void, u32) -> *const Probe,
     #[cfg(feature = "probe")]
+    lines: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const LineEvent,
+    #[cfg(feature = "probe")]
     contents: unsafe extern "C" fn(*mut c_void, *mut *const SharedContents) -> *const HartContents,
     #[cfg(feature = "probe")]
     save: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const u8,
@@ -154,7 +158,7 @@ struct Functions {
 }
 
 macro_rules! functions {
-    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $contents:ident, $save:ident, $restore:ident) => {{
+    ($new:ident, $free:ident, $cycle:ident, $csr:ident, $caches:ident, $l2:ident, $probe:ident, $lines:ident, $contents:ident, $save:ident, $restore:ident) => {{
         unsafe extern "C" {
             fn $new(vcd_path: *const c_char, reset_pc: u64, mode: u32, zimt: bool) -> *mut c_void;
             fn $free(dut: *mut c_void);
@@ -177,6 +181,8 @@ macro_rules! functions {
             #[cfg(feature = "probe")]
             fn $probe(dut: *mut c_void, hart: u32) -> *const Probe;
             #[cfg(feature = "probe")]
+            fn $lines(dut: *mut c_void, count: *mut usize) -> *const LineEvent;
+            #[cfg(feature = "probe")]
             fn $contents(
                 dut: *mut c_void,
                 shared: *mut *const SharedContents,
@@ -195,6 +201,8 @@ macro_rules! functions {
             l2: $l2,
             #[cfg(feature = "probe")]
             probe: $probe,
+            #[cfg(feature = "probe")]
+            lines: $lines,
             #[cfg(feature = "probe")]
             contents: $contents,
             #[cfg(feature = "probe")]
@@ -240,15 +248,15 @@ impl Model {
         let functions = match harts {
             1 => functions!(
                 dut1_new, dut1_free, dut1_cycle, dut1_csr, dut1_caches, dut1_l2, dut1_probe,
-                dut1_contents, dut1_save, dut1_restore
+                dut1_lines, dut1_contents, dut1_save, dut1_restore
             ),
             2 => functions!(
                 dut2_new, dut2_free, dut2_cycle, dut2_csr, dut2_caches, dut2_l2, dut2_probe,
-                dut2_contents, dut2_save, dut2_restore
+                dut2_lines, dut2_contents, dut2_save, dut2_restore
             ),
             3 => functions!(
                 dut3_new, dut3_free, dut3_cycle, dut3_csr, dut3_caches, dut3_l2, dut3_probe,
-                dut3_contents, dut3_save, dut3_restore
+                dut3_lines, dut3_contents, dut3_save, dut3_restore
             ),
             _ => panic!("no model of {harts} harts"),
         };
@@ -334,6 +342,21 @@ impl Model {
         // SAFETY: as in `cycle`; what this points to is part of `dut`, and changes only
         // in `cycle`, which borrows `self` for itself. The struct matches probe.h's.
         unsafe { &*(self.functions.probe)(self.dut, hart as u32) }
+    }
+
+    /// What happened to lines in the last cycle.
+    #[cfg(feature = "probe")]
+    pub fn lines(&self) -> &[LineEvent] {
+        let mut count = 0;
+        // SAFETY: as in `probe`. It returns `count` structs, which match probe.h's, or
+        // possibly null if there are none.
+        unsafe {
+            let events = (self.functions.lines)(self.dut, &mut count);
+            match count {
+                0 => &[],
+                _ => std::slice::from_raw_parts(events, count),
+            }
+        }
     }
 
     /// What the caches and predictors hold after the last cycle.

@@ -2,6 +2,7 @@
 // structs.
 #pragma once
 #include <cstdint>
+#include <vector>
 
 struct StageProbe {
   uint8_t valid, moves, ahead, dropped, trap, reason;
@@ -64,6 +65,17 @@ struct SharedContents {
   uint32_t sets;
   SharedLine lines[1024][4];
 };
+
+// Something that happens to a line in a cycle, as lines.sv has it. src/rtl/lines.rs has the
+// same struct.
+struct LineEvent {
+  uint8_t kind, hart, from, to, extra, by;
+  uint32_t insn, fetched;
+  uint64_t addr, pc;
+};
+
+// Of the last cycle of the simulation that is being evaluated.
+extern thread_local std::vector<LineEvent> *lines_target;
 
 extern thread_local Contents *contents_target;
 extern thread_local SharedContents *shared_target;

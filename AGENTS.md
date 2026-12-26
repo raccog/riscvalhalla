@@ -730,9 +730,9 @@ Dhrystone also spends 3% in the divider, and CoreMark 4% waiting for products.
 `viewer/` is a desktop app (egui) that runs the RTL core and shows each stage in each cycle:
 the instruction, why it waits or why there is none, its operands and where they are forwarded
 from, the registers and CSRs with what has changed, a diagram of the last instructions, what
-caused the last traps, memory, and what the caches, TLBs and branch predictor hold. It steps
-by cycle or by instruction, forwards and back, and runs to a function or address, or to the
-next trap. It is a workspace of its own, so that this crate has no dependencies. `--harts 2`
+caused the last traps, memory, what the caches, TLBs and branch predictor hold, and how a line
+moves between the cores' caches. It steps by cycle or by instruction, forwards and back, and
+runs to a function or address, or to the next trap. It is a workspace of its own, so that this crate has no dependencies. `--harts 2`
 shows either of two cores, and `--check` runs in lockstep.
 
 - `rtl/tb/probe.sv` is bound into the core by the Cargo feature `probe`, beside `cycles.sv`,
@@ -744,13 +744,20 @@ shows either of two cores, and `--check` runs in lockstep.
   cycle, so it does it only when `probe_show` rises, which the viewer has it do once for each
   frame. It is what the last cycle left, while the probe has the pipeline during it.
   `src/rtl/contents.rs` has it in Rust. The sizes in both are those of the RTL.
+- `rtl/tb/lines.sv`, bound in the same way, tells of each transaction of the interconnect for a
+  line, what every data cache does about it, and which access it is for. It speaks only when a
+  line changes hands or state, so not of hits that change nothing. `src/rtl/lines.rs` makes
+  a `Happening` of the cycles that belong together, and forgets the later ones on the way back.
+  It keeps 400,000, then drops those of the older half of the time.
 - `src/rtl/probe.rs` has what `probe.sv` tells as `Probe`, and `Timeline`, which follows each
   instruction through the stages. It is an error if a stage does not get what the one before
   it sent.
 - `tests/probe.rs` runs random programs and compares both with what the core retires, and the
   contents with the testbench's own view of the caches, with where accesses were translated
-  to, and with the jumps. After a change to the pipeline, the caches, the TLBs or the
-  predictor, change `probe.sv` and `contents.sv`, and run it.
+  to, and with the jumps. What happened to the lines has to add up to what the caches hold, and
+  be for the instruction that retires next. After a change to the pipeline, the caches, the
+  interconnect, the TLBs or the predictor, change `probe.sv`, `contents.sv` and `lines.sv`, and
+  run it.
 - Registers and CSRs are as the instruction in the write stage leaves them.
 - "Source" (`viewer/src/source.rs`) follows each core's commit stage, then write, then the
   oldest instruction still on its way. In an empty pipeline it keeps the last one that
@@ -787,6 +794,13 @@ shows either of two cores, and `--check` runs in lockstep.
   belongs there too: `describes_the_bits_that_csrs_have` compares them with the bits that a
   program can change in the simulator. For `mip` it adds what the devices ask for, which the
   list of CSRs leaves out.
+- "Line between cores" (`viewer/src/lines.rs`) follows one line: a lane for each core with its
+  MESI state, time going down, and for each change who wanted it and why the others did what
+  they did. It stays with the physical line, also if it was chosen by a register. Without one it
+  lists the lines that went between the cores the most, which also finds false sharing. The
+  words follow the rules of `dcache.sv` and `coherent_bus.sv`: if those change, change them too.
+  A row is one transaction, whose changes are some cycles apart: hover for each, and "Next
+  change" stops at each.
 - "Performance" has the cycles per instruction of each core over time, and what the cycles of
   the core shown went to (`viewer/src/costs.rs`), by the reasons of `rtl/tb/cycles.sv`, which
   charges each cycle to one thing. A new reason needs a place in `GROUPS`. What is recorded are

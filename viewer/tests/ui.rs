@@ -1334,7 +1334,8 @@ fn linux_takes_commands() {
 
 /// Pictures of a program after some instructions and then cycles, with something open:
 /// VIEWER_ELF, VIEWER_STEPS, VIEWER_CYCLES and VIEWER_VIEW, which is what to click on, with
-/// commas between, and where to put them, VIEWER_OUT. VIEWER_AT is for the view of memory.
+/// commas between, and where to put them, VIEWER_OUT. VIEWER_AT is for the view of memory,
+/// and VIEWER_LINE for that of a line.
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
 /// VIEWER_SKIP, took VIEWER_TRAPS traps, of the kind VIEWER_KIND if there is one, and ran to
 /// VIEWER_TO. VIEWER_WATCH finds the last change to the named register or memory value.
@@ -1403,6 +1404,9 @@ fn pictures() {
         }
         if let Ok(at) = std::env::var("VIEWER_AT") {
             app.memory.go_to_register(&at);
+        }
+        if let Ok(at) = std::env::var("VIEWER_LINE") {
+            app.line.choose(sim.program.symbols.find_any(&at, |_| None).unwrap());
         }
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))
@@ -1874,6 +1878,92 @@ fn goes_back_to_the_core_that_changed_a_byte() {
     assert_eq!(sim.probe(1).stage(Stage::Commit).pc, BASE + 16);
     sim.run(Goal::ToCycle(end.cycle), Duration::MAX);
     assert!(look(&sim) == end);
+}
+
+/// Waits until what a button has begun is over.
+fn settle(harness: &mut Harness<'_, App>) {
+    harness.step();
+    let start = std::time::Instant::now();
+    while harness.state().is_running() {
+        harness.step();
+        assert!(start.elapsed().as_secs() < 60);
+    }
+    harness.run();
+}
+
+/// Counts in memory for ever.
+const COUNTS: [u32; 5] = [
+    0x0000_0517, // auipc a0,0
+    0x0405_2583, // loop: lw a1,64(a0)
+    0x0015_8593, // addi a1,a1,1
+    0x04b5_2023, // sw a1,64(a0)
+    0xff5f_f06f, // j loop
+];
+
+/// Both cores store to one line, again and again. The view follows it from change to change
+/// and back, and says why each came.
+#[test]
+fn follows_a_line_between_the_cores() {
+    let path = write_elf("line.elf", &COUNTS);
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut harness = window(App::new(config, Some(Source::Elf(path)), None));
+    harness.run();
+    let states = |sim: &Sim| -> Vec<LineState> {
+        let holds = |hart: usize| {
+            let mut lines = sim.contents().harts[hart].caches[1].iter().flatten();
+            let found = lines.find(|l| l.is_valid() && l.addr == BASE + 64);
+            found.map_or(LineState::Invalid, |l| l.state())
+        };
+        (0..2).map(holds).collect()
+    };
+    let press = |harness: &mut Harness<'_, App>, label: &str| {
+        harness.get_by_label(label).click();
+        settle(harness);
+    };
+    press(&mut harness, "Line between cores");
+    assert!(says(&harness, "No core has taken a line from the other yet"));
+    harness.state_mut().line.choose(BASE + 65);
+    harness.run();
+    assert!(says(&harness, "80000040 to 8000007f"));
+
+    let mut way = vec![(sim(&harness).cycles(), states(sim(&harness)))];
+    for _ in 0..12 {
+        press(&mut harness, "Next change");
+        let now = (sim(&harness).cycles(), states(sim(&harness)));
+        let before = way.last().unwrap();
+        assert!(now.0 > before.0 && now.1 != before.1, "{now:?} after {before:?}");
+        way.push(now);
+    }
+    assert!(says(&harness, "has it modified, so it sends the line and keeps it as shared."));
+    assert!(says(&harness, "sw a1,64(a0)"));
+    let all: Vec<_> = sim(&harness).lines().of(BASE + 64).cloned().collect();
+    let end = sim(&harness).cycles();
+    for there in way.iter().rev().skip(1).take(10) {
+        press(&mut harness, "Previous change");
+        assert_eq!((sim(&harness).cycles(), states(sim(&harness))), *there);
+    }
+    while sim(&harness).cycles() < end {
+        press(&mut harness, "Next change");
+    }
+    assert!(sim(&harness).lines().of(BASE + 64).eq(&all));
+
+    // A click on what happened goes back to it.
+    let rows = harness.query_all_by_label_contains("gives it up.");
+    // Not the first, of which only the end may be in view.
+    let mut at: Vec<_> = rows.map(|row| row.rect().center()).collect();
+    at.sort_by(|a, b| a.y.total_cmp(&b.y));
+    click(&mut harness, at[1]);
+    settle(&mut harness);
+    let now = (sim(&harness).cycles(), states(sim(&harness)));
+    assert!(now.0 < end && way.contains(&now), "{now:?} of {way:?}");
+
+    press(&mut harness, "Choose a line");
+    harness.get_by_role_and_label(Role::Link, "80000040").click();
+    harness.run();
+    assert!(says(&harness, "80000040 to 8000007f"));
 }
 
 fn find_last_change(harness: &mut Harness<'_, App>, label: &str) {

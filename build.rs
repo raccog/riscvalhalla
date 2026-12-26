@@ -376,6 +376,7 @@ fn build_rtl(manifest_dir: &Path, out_dir: &Path) {
         sources.push(rtl.join("tb/cycles.sv"));
         sources.push(rtl.join("tb/probe.sv"));
         sources.push(rtl.join("tb/contents.sv"));
+        sources.push(rtl.join("tb/lines.sv"));
     }
 
     let root = run(Command::new(&verilator).args(["--getenv", "VERILATOR_ROOT"]));
