@@ -66,10 +66,10 @@ impl Symbols {
             };
             let name = names.data.get(name_at..).unwrap_or_default();
             let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            let name = String::from_utf8_lossy(&name[..end]).into_owned();
+            let name = String::from_utf8_lossy(&name[..end]);
             // The assembler marks where code and data begin with `$x` and the like.
             if !name.is_empty() && !name.starts_with(['$', '.']) {
-                list.push((word(8), word(16), name));
+                list.push((word(8), word(16), readable(&name)));
             }
         }
         all.sorted()
@@ -119,7 +119,11 @@ impl Symbols {
             u64::from_str_radix(digits, 16).map_err(|_| format!("{text} is no number"))
         };
         let text = text.trim();
+        let whole = readable(text);
+        let is_whole = symbols.iter().copied().flatten().any(|(.., known)| *known == whole);
         let (name, offset) = match text.split_once(['+', '-']) {
+            // Those of Rust can have either in them.
+            _ if is_whole => (&whole[..], 0),
             Some((name, offset)) => {
                 let is_less = text[name.len()..].starts_with('-');
                 let offset = hex(offset.trim())?;
@@ -135,8 +139,9 @@ impl Symbols {
         if let Some(value) = register(name) {
             return Ok(value.wrapping_add(offset));
         }
+        let as_known = readable(name);
         let mut named: Vec<u64> = (symbols.iter().copied().flatten())
-            .filter(|(.., known)| known == name)
+            .filter(|(.., known)| *known == as_known)
             .map(|(start, ..)| *start)
             .collect();
         named.sort();
@@ -159,6 +164,15 @@ impl Symbols {
             }
         };
         Ok(start.wrapping_add(offset))
+    }
+}
+
+/// A name as it is in the source, if Rust has encoded it: `kernel::memory::USED`. Others stay
+/// as they are.
+fn readable(name: &str) -> String {
+    match rustc_demangle::try_demangle(name) {
+        Ok(name) => format!("{name:#}"),
+        Err(_) => name.to_string(),
     }
 }
 
@@ -197,6 +211,27 @@ mod tests {
         assert_eq!(symbols.at(0x304).unwrap(), "loop+0x104");
         assert_eq!(symbols.at_any(0x204).unwrap(), "loop+0x4");
         assert_eq!(symbols.at_any(0x304).unwrap(), "count+0x4");
+    }
+
+    #[test]
+    fn decodes_the_names_of_rust() {
+        let encoded = "_RNvNtCseZnUWJHHJB7_6kernel6memory4USED";
+        assert_eq!(readable(encoded), "kernel::memory::USED");
+        assert_eq!(readable(&format!("{encoded}.llvm.11394878223142168010")), readable(encoded));
+        assert_eq!(readable("_RNvCseZnUWJHHJB7_6kernel12CORE_1_IS_UP.0"), "kernel::CORE_1_IS_UP.0");
+        for other in ["main", "_start", "_R", "jiffies_64", "ratelimit.0"] {
+            assert_eq!(readable(other), other);
+        }
+        let symbols = Symbols {
+            code: vec![(0x100, 8, "<fn() -> u8 as kernel::Run>::run".into())],
+            data: vec![(0x200, 8, readable(encoded))],
+            ..Symbols::default()
+        };
+        let find = |text: &str| symbols.find_any(text, |_| None);
+        assert_eq!(find("<fn() -> u8 as kernel::Run>::run"), Ok(0x100));
+        assert_eq!(find("kernel::memory::USED"), Ok(0x200));
+        assert_eq!(find("kernel::memory::USED+4"), Ok(0x204));
+        assert_eq!(find(encoded), Ok(0x200));
     }
 
     #[test]

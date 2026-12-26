@@ -52,8 +52,9 @@ fn wanted<'a>(names: &Names, all: impl Iterator<Item = &'a Happening>) -> String
     let mut found: Vec<(String, usize)> = Vec::new();
     for (addr, count) in addrs {
         let Some(name) = names.at(addr) else { continue };
-        let variable = |name: &str| name.split('+').next().map(String::from);
-        match found.iter_mut().find(|(n, _)| variable(n) == variable(&name)) {
+        let variable = |name: &str| name.rsplit_once("+0x").map_or(name, |(name, _)| name).len();
+        let is_same = |known: &str| known[..variable(known)] == name[..variable(&name)];
+        match found.iter_mut().find(|(known, _)| is_same(known)) {
             Some((_, all)) => *all += count,
             None => found.push((name, count)),
         }
