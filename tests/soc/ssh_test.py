@@ -89,16 +89,24 @@ class Case:
     def __init__(self, args, directory, options):
         self.key, self.directory, self.clients = args.key, directory, []
         self.args = args
-        self.port, self.plain_port = free_ports(2)
+        net = f"{directory}/net"
+        self.start_network(net)
         self.ssh = ["ssh", "-q", "-T", "-F", "none", "-p", str(self.port), "-i", self.key,
                     "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=3000",
                     "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
                     "anyone@127.0.0.1"]
-        net = f"{directory}/net"
-        self.qemu = simnet.start(net, [f"{self.port}:22", f"{self.plain_port}:23"])
         # The simulation could write to the card, but this kernel does not.
         self.line = SimLine([args.sim, "--sd", args.card, "--net", net, *options])
         self.board = Board(self.line, 60)
+
+    def start_network(self, net):
+        """Something else can take a port before QEMU does, which then ends at once."""
+        for _ in range(5):
+            self.port, self.plain_port = free_ports(2)
+            self.qemu = simnet.start(net, [f"{self.port}:22", f"{self.plain_port}:23"])
+            if self.qemu.poll() is None:
+                return
+        raise Error(f"QEMU ended with status {self.qemu.returncode}, five times")
 
     def stop(self):
         for process in [self.qemu, self.line.process, *self.clients]:
