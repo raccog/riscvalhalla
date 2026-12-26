@@ -9,7 +9,9 @@ use sunset::ed25519_dalek::SigningKey;
 use sunset::{ChanData, ChanHandle, CliEvent, CliSessionExit, Client, Event, Runner};
 
 use crate::public_key::{PublicKey, hash_to_text, parse_line, to_binary};
-use crate::{ATTEMPTS, BUFFER, Ended, HostKey, Session, fingerprint, host_key, host_key_of};
+use crate::{
+    ATTEMPTS, BUFFER, Ended, HostKey, LONGEST_COMMAND, Session, fingerprint, host_key, host_key_of,
+};
 
 /// So that a failure comes again.
 struct Random(u64);
@@ -86,7 +88,7 @@ struct Visitor {
 #[derive(Clone, Copy)]
 enum Wants {
     Shell,
-    Command,
+    Command(&'static str),
     Subsystem,
 }
 
@@ -127,7 +129,7 @@ impl Visitor {
                 }
                 Event::Cli(CliEvent::SessionOpened(mut opened)) => match self.wants {
                     Wants::Shell => opened.shell()?,
-                    Wants::Command => opened.exec("caps")?,
+                    Wants::Command(command) => opened.exec(command)?,
                     Wants::Subsystem => opened.subsystem("sftp")?,
                 },
                 Event::Cli(CliEvent::SessionExit(CliSessionExit::Status(status))) => {
@@ -211,10 +213,10 @@ fn exit_has_a_status() {
     with_session(|session| {
         let mut visitor = Visitor::new(&[1]);
         assert_eq!(visitor.talk_to(session), Ok(()));
-        assert_eq!(session.exit(), Ok(true));
+        assert_eq!(session.exit(3), Ok(true));
         assert_eq!(session.write(b"more"), Err(Ended));
         assert_eq!(visitor.talk_to(session), Ok(()));
-        assert_eq!(visitor.status, Some(0));
+        assert_eq!(visitor.status, Some(3));
     });
 }
 
@@ -278,9 +280,52 @@ fn the_attempts_are_counted() {
     }
 }
 
+/// The end of what a visitor sends is not the end of the visit, and what was sent before it comes first.
 #[test]
-fn there_is_only_the_shell() {
-    for wants in [Wants::Command, Wants::Subsystem] {
+fn a_command_and_its_input() {
+    for command in [
+        "",
+        "put a",
+        core::str::from_utf8(&[b'x'; LONGEST_COMMAND]).unwrap(),
+    ] {
+        with_session(|session| {
+            let mut visitor = Visitor::new(&[1]);
+            visitor.wants = Wants::Command(command.to_owned().leak());
+            assert_eq!(visitor.talk_to(session), Ok(()));
+            assert!(session.has_shell());
+            assert_eq!(session.command(), Some(command.as_bytes()));
+
+            let channel = visitor.channel.as_ref().unwrap();
+            let sent = (visitor.runner).write_channel(channel, ChanData::Normal, b"a\x03\0");
+            assert_eq!(sent.unwrap(), 3);
+            assert_eq!(visitor.talk_to(session), Ok(()));
+            let mut bytes = [0; 32];
+            assert_eq!(session.read(&mut bytes), Ok(Some(3)));
+            assert_eq!(&bytes[..3], b"a\x03\0");
+            assert_eq!(session.read(&mut bytes), Ok(None));
+            let channel = visitor.channel.as_ref().unwrap();
+            visitor.runner.channel_send_eof(channel).unwrap();
+            assert_eq!(visitor.talk_to(session), Ok(()));
+            assert_eq!(session.read(&mut bytes), Ok(Some(0)));
+            assert!(!session.has_left());
+            assert_eq!(session.write(b"done"), Ok(4));
+            assert_eq!(visitor.talk_to(session), Ok(()));
+            let channel = visitor.channel.as_ref().unwrap();
+            let count = (visitor.runner).read_channel(channel, ChanData::Normal, &mut bytes);
+            assert_eq!(&bytes[..count.unwrap()], b"done");
+
+            let channel = visitor.channel.take().unwrap();
+            visitor.runner.channel_done(channel).unwrap();
+            assert_eq!(visitor.talk_to(session), Ok(()));
+            assert!(session.has_left());
+        });
+    }
+}
+
+#[test]
+fn others_than_a_shell_are_refused() {
+    let long = core::str::from_utf8(&[b'x'; LONGEST_COMMAND + 1]).unwrap();
+    for wants in [Wants::Command(long.to_owned().leak()), Wants::Subsystem] {
         with_session(|session| {
             let mut visitor = Visitor::new(&[1]);
             visitor.wants = wants;

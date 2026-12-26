@@ -25,6 +25,12 @@ path = "src/bin/trial.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "sendable"
+path = "src/bin/sendable.rs"
+test = false
+bench = false
+
 [dependencies]
 abi = { path = "../abi" }
 program = { path = "../program" }

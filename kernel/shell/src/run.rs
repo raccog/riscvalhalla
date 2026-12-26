@@ -12,10 +12,11 @@ use program::{
 };
 
 use crate::inbox::{Event, REPLY, give_to_program, start_watcher};
+use crate::sent::{self, Sent};
 use crate::terminal::{Ended, LONGEST, Terminal};
 
 /// Their names and files. build.rs makes it.
-pub static PROGRAMS_HERE: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/programs.rs"));
+static PROGRAMS_HERE: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 /// Slots of the shell. All but the first two are made of `MEMORY`, for one program at a time. It is
 /// apart from what the shell itself needs, as nothing may be left of it when it is used again.
@@ -33,7 +34,7 @@ const WINDOW: usize = 27;
 const PAGES: core::ops::Range<usize> = 32..64;
 
 /// Of `slot::MEMORY`, which has 4096. The rest is for the shell's own objects.
-const MEMORY_PAGES: usize = 4096 - 16;
+const MEMORY_PAGES: usize = 4096 - 16 - sent::PAGES;
 /// In each slot of `PAGES`. The kernel can do nothing else while it maps them.
 const PAGES_AT_ONCE: usize = 64;
 
@@ -66,13 +67,23 @@ impl From<Error> for Problem {
     }
 }
 
+/// The file of a program that the kernel came with.
+pub fn in_image(name: &[u8]) -> Option<&'static [u8]> {
+    let found = PROGRAMS_HERE.iter().find(|(of, _)| of.as_bytes() == name);
+    found.map(|&(_, file)| file)
+}
+
+/// A page below the stack stays free, so that one that is full is noticed.
+pub fn check(file: &[u8]) -> Result<Program<'_>, Refused> {
+    Program::check(file, PROGRAMS.start..STACK.start - PAGE)
+}
+
 /// The program that is named first in the line, with the rest of it. Without a name it says which
-/// there are.
-pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<(), Ended> {
+/// there are. Returns what came of it, as `Next::Prompt` has it.
+pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, Ended> {
     let end = line.iter().position(|&byte| byte == b' ');
     let (name, rest) = line.split_at(end.unwrap_or(line.len()));
-    let found = PROGRAMS_HERE.iter().find(|(of, _)| of.as_bytes() == name);
-    let Some((_, file)) = found else {
+    let Some(file) = in_image(name).or_else(|| sent.find(name)) else {
         if !name.is_empty() {
             let _ = writeln!(Server, "there is no such program");
         }
@@ -80,8 +91,11 @@ pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<(), Ended> {
         for (name, _) in PROGRAMS_HERE {
             let _ = write!(Server, " {name}");
         }
+        for (name, size) in sent.list() {
+            let _ = write!(Server, " {name} ({size} bytes, sent)");
+        }
         let _ = writeln!(Server);
-        return Ok(());
+        return Ok(usize::from(!name.is_empty()));
     };
     let ended = match load(file, rest.trim_ascii()) {
         Ok(()) => serve(terminal).map(Ok),
@@ -89,7 +103,12 @@ pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<(), Ended> {
     };
     // This stops it if it still runs, wherever it is, and with it the watcher.
     let stopped = revoke(MEMORY);
-    let _ = match ended? {
+    let ended = ended?;
+    let status = match ended {
+        Ok(End::Result(result)) if stopped.is_ok() => result,
+        _ => 1,
+    };
+    let _ = match ended {
         _ if stopped.is_err() => writeln!(Server, "its memory cannot be had back: {stopped:?}"),
         Ok(End::Result(0)) => Ok(()),
         Ok(End::Result(result)) => writeln!(Server, "it ended with {result}"),
@@ -99,14 +118,12 @@ pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<(), Ended> {
         Err(Problem::Refused(why)) => writeln!(Server, "it cannot be started: {why:?}"),
         Err(Problem::Kernel(why)) => writeln!(Server, "the kernel does not start it: {why:?}"),
     };
-    Ok(())
+    Ok(status)
 }
 
 /// Makes the program, and starts it.
 fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
-    // A page below the stack stays free, so that one that is full is noticed.
-    let program =
-        Program::check(file, PROGRAMS.start..STACK.start - PAGE).map_err(Problem::Refused)?;
+    let program = check(file).map_err(Problem::Refused)?;
     const TABLE_REACH: usize = 512 * PAGE;
     let tables: usize = (program.parts())
         .map(|part| (part.end() - 1) / TABLE_REACH - part.address / TABLE_REACH + 1)
@@ -201,7 +218,7 @@ fn serve(terminal: &mut Terminal) -> Result<End, Ended> {
         if is_reading {
             let mut bytes = [0; console::MOST];
             let count = terminal.typed.take(&mut bytes);
-            if count > 0 {
+            if count > 0 || terminal.input_over {
                 is_reading = false;
                 let [a, b, c, d] = words(&bytes);
                 let _ = reply(READING, [count, a, b, c, d]);
@@ -213,6 +230,11 @@ fn serve(terminal: &mut Terminal) -> Result<End, Ended> {
             Event::Typed(_, 0) => return Err(Ended),
             Event::Typed(bytes, count) => {
                 terminal.typed.add(&bytes[..count]);
+                continue;
+            }
+            // The program goes on, and its reads get 0 bytes.
+            Event::InputOver => {
+                terminal.input_over = true;
                 continue;
             }
             Event::Ended => return Ok(End::Crashed),

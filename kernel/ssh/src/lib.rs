@@ -1,5 +1,5 @@
 //! One visitor of the SSH server. `sunset` has the protocol, and this what it leaves to a server: who
-//! may log in, how often one may try, and that there is one shell and nothing else. Bytes come and go
+//! may log in, how often one may try, and that there is one shell or one command, and nothing else. Bytes come and go
 //! by its functions, none of which waits.
 //!
 //! How long a visitor may take to log in is for the caller, which has a clock.
@@ -20,6 +20,9 @@ pub const ATTEMPTS: usize = 6;
 /// What a packet may have at most, either way. The longest that OpenSSH sends is its list of
 /// algorithms, some 1,600 bytes, and a channel gets at most 1,000 at a time.
 pub const BUFFER: usize = 4096;
+
+/// Of a command, in bytes. A longer one is refused.
+pub const LONGEST_COMMAND: usize = 256;
 
 /// The same for the same secret, and of no use to find that out.
 pub fn host_key_of(secret: &[u8; 32]) -> HostKey {
@@ -60,6 +63,8 @@ pub struct Session<'a> {
     logged_in: bool,
     channel: Option<ChanHandle>,
     has_shell: bool,
+    /// Which the shell is to run, in place of a prompt, and how long it is.
+    command: Option<([u8; LONGEST_COMMAND], usize)>,
 }
 
 impl<'a> Session<'a> {
@@ -77,6 +82,7 @@ impl<'a> Session<'a> {
             logged_in: false,
             channel: None,
             has_shell: false,
+            command: None,
         }
     }
 
@@ -137,8 +143,20 @@ impl<'a> Session<'a> {
                         self.has_shell = true;
                     }
                 }
-                ServEvent::SessionExec(_)
-                | ServEvent::SessionSubsystem(_)
+                ServEvent::SessionExec(request) => {
+                    let new = request.raw_command()?.0;
+                    let mut command = [0; LONGEST_COMMAND];
+                    let length = new.len();
+                    if self.has_shell || length > LONGEST_COMMAND {
+                        request.fail()?;
+                    } else {
+                        command[..length].copy_from_slice(new);
+                        self.command = Some((command, length));
+                        request.succeed()?;
+                        self.has_shell = true;
+                    }
+                }
+                ServEvent::SessionSubsystem(_)
                 | ServEvent::SessionEnv(_)
                 | ServEvent::SessionWinChange(_)
                 | ServEvent::PollAgain => {}
@@ -150,9 +168,19 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Whether the visitor has logged in and asked for a shell.
+    /// Whether the visitor has logged in and asked for a shell, or for a command.
     pub fn has_shell(&self) -> bool {
         self.logged_in && self.has_shell
+    }
+
+    pub fn command(&self) -> Option<&[u8]> {
+        let (command, length) = self.command.as_ref()?;
+        Some(&command[..*length])
+    }
+
+    /// Whether the visitor has gone, or takes no more output. One whose input has ended may be there.
+    pub fn has_left(&self) -> bool {
+        (self.channel.as_ref()).is_none_or(|channel| self.runner.is_channel_closed(channel))
     }
 
     /// Whether `receive` would take anything.
@@ -188,13 +216,13 @@ impl<'a> Session<'a> {
         Ok(ended.then_some(0))
     }
 
-    /// The shell has ended well, and all that it printed was taken. Returns false if there is no room to
-    /// say so yet. Afterwards there is only what is left to send.
-    pub fn exit(&mut self) -> Result<bool, Ended> {
+    /// The shell has ended, with this for `ssh` to end with, and all that it printed was taken. Returns
+    /// false if there is no room to say so yet. Afterwards there is only what is left to send.
+    pub fn exit(&mut self, status: u32) -> Result<bool, Ended> {
         let Some(channel) = self.channel.take() else {
             return Ok(true);
         };
-        match self.runner.channel_exit_status(&channel, 0) {
+        match self.runner.channel_exit_status(&channel, status) {
             Ok(()) => {}
             Err(sunset::Error::BusySend { .. }) => {
                 self.channel = Some(channel);

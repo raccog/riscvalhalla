@@ -14,6 +14,7 @@ import random
 import re
 import select
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -87,7 +88,12 @@ class Case:
 
     def __init__(self, args, directory, options):
         self.key, self.directory, self.clients = args.key, directory, []
+        self.args = args
         self.port, self.plain_port = free_ports(2)
+        self.ssh = ["ssh", "-q", "-T", "-F", "none", "-p", str(self.port), "-i", self.key,
+                    "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=3000",
+                    "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
+                    "anyone@127.0.0.1"]
         net = f"{directory}/net"
         self.qemu = simnet.start(net, [f"{self.port}:22", f"{self.plain_port}:23"])
         # The simulation could write to the card, but this kernel does not.
@@ -177,7 +183,7 @@ def works(case, rng):
 
 
 def refuses(case, rng):
-    """Everything but the right key, and commands and files even for that."""
+    """Everything but the right key, and `sftp` and long commands even for that."""
     key, _ = case.host_key()
     wrong = case.make_key("ed25519")
     for options in ({"key": wrong}, {"key": case.make_key("rsa")},
@@ -187,10 +193,10 @@ def refuses(case, rng):
         status, said = Client(case, *extra, **options).end()
         if status != 255 or DENIED not in said or "Authenticated" in said:
             raise Error(f"{options}, {password}: status {status}, {said!r}")
-    client = Client(case, "-T", "-o", "RequestTTY=no", command=["caps"])
-    status, said = client.end(200)
-    if status == 0 or "table" in said or "Authenticated" not in said:
-        raise Error(f"a command: status {status}, {said!r}")
+    for options, command in ((["-s"], "sftp"), ([], "echo " + 252 * "a")):
+        status, said = Client(case, *options, command=[command]).end(200)
+        if status != 255 or "Authenticated" not in said:
+            raise Error(f"{command}: status {status}, {said!r}")
     leave(case.log_in(seconds=200))
     return key
 
@@ -255,6 +261,142 @@ def runs(case, rng):
     leave(client)
     line.write(b"run hello\r")
     wait_for(case.board, b"\r\nhello\r\n> ", 100)
+    return key
+
+
+class Files:
+    """Programs for `put`: `sendable` with other bytes in it, and what it prints of them."""
+
+    def __init__(self, args, rng):
+        with open(args.program, "rb") as file:
+            self.file = file.read()
+        with open(os.path.join(HERE, "../../kernel/programs/src/sendable.bytes"), "rb") as file:
+            self.replaced = file.read()
+        expect("the bytes to replace", self.file.count(self.replaced), 1)
+        self.rng = rng
+
+    def new(self):
+        """A file, and its number. It has every value that a byte can have, so Ctrl-C too."""
+        new = bytes(range(256)) + self.rng.randbytes(len(self.replaced) - 256)
+        total = 0xcbf29ce484222325
+        for byte in new:
+            total = (total ^ byte) * 0x100000001b3 % 2**64
+        return self.file.replace(self.replaced, new), f"{total:016x}\n"
+
+
+def tiny(result):
+    """The smallest program: it ends with this."""
+    # li a7, ENDPOINT_CALL; li a0, slot::ENDPOINT; li a1, console::END; li a2, result; li a6, 0;
+    # ecall; j .
+    values = ((17, 0x60), (10, 5), (11, 32), (12, result), (16, 0))
+    code = struct.pack("<7I", *(value << 20 | to << 7 | 0x13 for to, value in values), 0x73, 0x6f)
+    start = 1 << 32
+    header = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 243, 1, start, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    part = struct.pack("<IIQQQQQQ", 1, 5, 120, start, start, len(code), len(code), 4096)
+    return header + part + code
+
+
+def command(case, line, data=b"", seconds=300):
+    """As `ssh board LINE < FILE`. Returns the status and what came."""
+    began = time.monotonic()
+    done = subprocess.run([*case.ssh, line], input=data, timeout=seconds, capture_output=True)
+    print(f"    {line[:20]!r} with {len(data)} bytes took {time.monotonic() - began:.0f} s", flush=True)
+    if done.stderr:
+        raise Error(f"{line}: ssh says {done.stderr!r}")
+    return done.returncode, done.stdout.decode().replace("\r\n", "\n")
+
+
+def commands(case, rng):
+    """Without a prompt. The end of what is typed is not the end of the visit."""
+    key, _ = case.host_key()
+    said = command(case, "uptime")
+    if said[0] != 0 or not re.fullmatch(r"\d+:\d\d:\d\d, in hours, minutes and seconds\n", said[1]):
+        raise Error(f"uptime: {said}")
+    expect("nonsense", command(case, "nonsense"), (1, "there is no such command; try help\n"))
+    expect("no input", command(case, "run primes 12"), (0, "2\n3\n5\n7\n11\n"))
+    expect("a result", command(case, "run trial end xyz"), (4, "it ended with 4\n"))
+    expect("some input", command(case, "run trial read", b"abcq"), (0, "got abcq\n"))
+    long = "echo " + 251 * "a"
+    expect("a long one", command(case, long), (0, long[5:] + "\n"))
+    # Lines for the prompt, and no more after them. The program is not stopped by that.
+    done = subprocess.run(case.ssh, input=b"run primes 5\n", timeout=300, capture_output=True)
+    expect("lines", (done.returncode, done.stdout.replace(b"\r", b"")[-20:]), (0, b"run primes 5\n2\n3\n5\n> "[-20:]))
+    # Whoever is stopped, by the test or by Ctrl-C, stops the program.
+    client = Client(case, command=["run trial compute"])
+    client.wait_for(b"compute\r\n", 200)
+    client.process.kill()
+    client = Client(case, command=["run trial compute"])
+    client.wait_for(b"compute\r\n", 200)
+    client.process.stdin.write(b"\x03")
+    client.wait_for(b"^C\r\n")
+    expect("after Ctrl-C", client.end()[0], 1)
+    return key
+
+
+def sends(case, rng):
+    """Programs that `run` starts and the kernel did not come with."""
+    key, _ = case.host_key()
+    files = Files(case.args, rng)
+    for _ in range(2):
+        file, total = files.new()
+        expect("put", command(case, "put new", file), (0, f"{len(file)} bytes, for run\n"))
+        expect("run", command(case, "run new", b"a\nbc"), (4, f"{total}a\nbcit ended with 4\n"))
+    return key
+
+
+def keeps_the_old(case, rng):
+    """What is not a whole program does not take the place of one."""
+    key, _ = case.host_key()
+    files = Files(case.args, rng)
+    file, total = files.new()
+    expect("put", command(case, "put new", file)[0], 0)
+    # Of another program, as the same bytes in the place of the old ones would do no harm.
+    with open(os.path.join(os.path.dirname(case.args.program), "trial"), "rb") as other:
+        other = other.read()
+    for what, data, why in (("cut short", other[:300], "Damaged"), ("nothing", b"", "NoProgram"),
+                            ("no program", b"#!/bin/sh\n", "NoProgram")):
+        want = (1, f"{len(data)} bytes came, which cannot be started: {why}\n")
+        expect(what, command(case, "put new", data), want)
+    expect("the last whole one", command(case, "run new"), (0, total))
+    # The connection breaks when some of it has come.
+    client = subprocess.Popen([*case.ssh, "put new"], stdin=subprocess.PIPE)
+    case.clients.append(client)
+    client.stdin.write(other[:len(other) // 2])
+    client.stdin.flush()
+    time.sleep(100)
+    expect("half of a file", client.poll(), None)
+    client.kill()
+    expect("still the last whole one", command(case, "run new"), (0, total))
+    return key
+
+
+def fills_up(case, rng):
+    """There is room for seven programs."""
+    key, _ = case.host_key()
+    for name in range(1, 8):
+        expect("put", command(case, f"put p-{name}", tiny(name)), (0, "148 bytes, for run\n"))
+    # These are refused before all has come.
+    more = tiny(8) + bytes(5000)
+    expect("an eighth", command(case, "put p-8", more),
+           (1, "there are 7 programs already; drop removes one\n"))
+    expect("one of them anew", command(case, "put p-4", tiny(44))[0], 0)
+    client = case.log_in()
+    said = client.ask(b"run")
+    expect("the list", sorted(re.findall(r"p-\d \(148 bytes, sent\)", said)),
+           [f"p-{name} (148 bytes, sent)" for name in range(1, 8)])
+    for name in range(1, 8):
+        result = 44 if name == 4 else name
+        expect(name, client.ask(f"run p-{name}".encode()), f"run p-{name}\nit ended with {result}\n> ")
+    expect("drop", client.ask(b"drop p-4"), "drop p-4\n> ")
+    expect("what is no more", client.ask(b"run p-4").split("\n")[1], "there is no such program")
+    leave(client)
+    expect("in its place", command(case, "put p.8_", tiny(8))[0], 0)
+    expect("a bad name", command(case, "put a/b", more),
+           (1, "a name has 1 to 16 letters, digits, or - _ .\n"))
+    expect("a name of the kernel's", command(case, "put hello", more),
+           (1, "the kernel has a program with that name\n"))
+    expect("the new one", command(case, "run p.8_"), (8, "it ended with 8\n"))
     return key
 
 
@@ -341,6 +483,8 @@ def main():
     parser.add_argument("sim")
     parser.add_argument("card", help="an image of an SD card with the kernel")
     parser.add_argument("key", help="the private key that it lets in")
+    parser.add_argument("--program", metavar="ELF", help="`sendable`, to send it", default=os.path.join(
+        HERE, "../../kernel/target/ssh/riscv64imac-unknown-none-elf/release/sendable"))
     parser.add_argument("--only", nargs="+", metavar="CASE", help="such as is_silent")
     args = parser.parse_args()
     # A key that others can read is refused by `ssh`.
@@ -351,7 +495,8 @@ def main():
         with open(secret, "wb") as file:
             file.write(os.urandom(32))
         has_secret = ["--secret", secret]
-        cases = [(works, []), (refuses, []), (runs, []), (much, []), (is_silent, has_secret),
+        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []),
+                 (fills_up, []), (is_silent, has_secret),
                  (breaks_off, has_secret), (does_not_start, STUCK)]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
 
@@ -371,7 +516,7 @@ def main():
             print(f"PASS {action.__name__} ({time.monotonic() - began:.0f} s)", flush=True)
             return True, result
 
-        with concurrent.futures.ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(min(10, os.cpu_count() or 1)) as pool:
             results = list(pool.map(attempt, enumerate(cases)))
     if not all(passed for passed, _ in results):
         sys.exit(1)

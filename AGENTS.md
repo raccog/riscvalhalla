@@ -1391,7 +1391,7 @@ ssh <address>                                 # as any user
   counts on what this one leaves to it. That has no limit on time or attempts, says nothing of a wrong
   signature, and does not end a channel by itself.
 - Only keys of the type ssh-ed25519 can log in, no passwords. There is one session at a time, with a
-  shell and nothing else: no commands, files or forwarding. A visitor has 30 seconds to log in and six
+  prompt or one command (see "Sending programs"), and nothing else: no `sftp`, `scp` or forwarding. A visitor has 30 seconds to log in and six
   attempts, and the next one waits for as long. A kernel with `SSH_KEYS` has no shell on port 23, and
   the one over SSH asks for no password.
 - The server never waits for the network server. The requests `ACCEPT_NOW`, `READ_NOW` and `PRINT_NOW`
@@ -1443,7 +1443,7 @@ their own in `tests/support/shell-password.txt`, and `target/kernel-login.elf` a
 or the visitor goes. They are in `kernel/programs/`: `hello` prints its arguments, `primes` counts, and
 `trial` is only in the kernels for tests.
 
-- To add one, put it into `programs/`, and its name into `programs()` in `shell/build.rs`. Its ELF file
+- To have one in the kernel, put it into `programs/`, and its name into `programs()` in `shell/build.rs`. Its ELF file
   becomes a part of the shell's image, so all have to fit into the 2 MiB of the kernel.
 - `_start` gets the address of what was typed behind the name: `program::started::line`. It ends with
   `end(0)`. Any other number is shown, and one that ends otherwise "crashed". The kernel says why on
@@ -1463,6 +1463,31 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   program never asks. Ctrl-C drops what came before it.
 - A program that prints to a visitor whose computer takes nothing any more waits, and the shell with it,
   also for Ctrl-C, until the connection ends.
+
+### Sending programs
+
+```sh
+make send PROGRAM=primes2 BOARD=<address>      # builds kernel/programs/src/bin/primes2.rs, and sends it
+ssh <address> put primes2 < primes2.elf        # the same with a file that is there already
+ssh <address> run primes2 1000                 # or at the prompt; ssh -t for Ctrl-C
+ssh <address> drop primes2
+```
+
+This needs no new kernel. `shell/src/sent.rs` keeps up to 7 programs of up to 512 KiB in the memory of the
+SSH shell, 4 MiB that `run` leaves of its 16, until the kernel starts again. The serial shell has none of them. Nothing in the
+kernel's image has to know their names, and they can do what other programs of `run` can.
+
+- `ssh board COMMAND` works with all commands of the shell. Its status is 0, or what a program ended with, at
+  most 254, or 1 if anything else went wrong. Lines end with `\r\n` there too.
+- `put` writes to a place that is free, and only when all has come and `loader/` accepts it does it take the
+  name. So a connection that breaks, or a damaged file, never harms the program that had the name before.
+- The end of the input is not the end of the visit: a `READ` is then answered with `INPUT_OVER`, once, and the
+  next one waits until the visitor has gone, which is a 0. At `INPUT_OVER` a program goes on, and its own reads
+  get 0 bytes. At a 0 it is stopped. Servers without commands never say `INPUT_OVER`.
+- What is sent to a program that does not read is kept up to 256 bytes, as at the prompt, and the rest is
+  lost: the shell has to go on reading to notice Ctrl-C and that the visitor has gone.
+- While somebody is at the prompt, `ssh board put` waits.
+- `sendable` is only for the tests, which replace 2 KiB in its file, `sendable.bytes`, and it shows what came.
 
 ## Keeping the arch-test config in step
 

@@ -48,6 +48,8 @@ enum Reader {
 pub enum Event {
     /// These bytes, and how many. 0 is that nothing more will come in this session.
     Typed([u8; console::MOST], usize),
+    /// Nothing more will be typed, but the visitor is there.
+    InputOver,
     /// Of a program. It is to be answered by `REPLY`.
     Asked(Message),
     /// The program is there no more, and has not said why.
@@ -91,6 +93,9 @@ impl Inbox {
                         exit(3)
                     }
                     self.reader = Reader::Waits;
+                    if count == console::INPUT_OVER {
+                        return Event::InputOver;
+                    }
                     return Event::Typed(bytes(words), count.min(console::MOST));
                 }
                 Ok(Received::Message(_, ENDED)) => return Event::Ended,

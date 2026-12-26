@@ -102,7 +102,7 @@ fn serve(stream: &mut TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Re
             moved = true;
         }
         if leaving && to_print.is_empty() && !has_exited {
-            has_exited = session.exit()?;
+            has_exited = session.exit(0)?;
             continue;
         }
         if has_exited && session.to_send().is_empty() {

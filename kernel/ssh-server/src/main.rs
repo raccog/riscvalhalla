@@ -20,10 +20,12 @@ use ssh::{BUFFER, Ended, HostKey, Session, fingerprint, host_key, host_key_of};
 /// Who may log in. build.rs makes it.
 static ALLOWED: &[PublicKey] = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
 
+const _: () = assert!(ssh::LONGEST_COMMAND == console::LONGEST_COMMAND);
+
 /// A visitor has so long to log in and to ask for a shell, or one who says nothing would keep out all
 /// others.
 const TIME_TO_LOG_IN: usize = 30 * TIME_HZ;
-/// And so long to take what is left once the shell has ended.
+/// And so long to take what is left and to hang up once the shell has ended.
 const TIME_TO_LEAVE: usize = 5 * TIME_HZ;
 
 const NEVER: usize = usize::MAX;
@@ -110,7 +112,8 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
         end: 0,
     };
     let mut deadline = time() + TIME_TO_LOG_IN;
-    let mut is_leaving = false;
+    // The status, once the shell has ended.
+    let mut leaves_with = None;
     let mut has_exited = false;
     // After it has said that there is nothing, the network server signals when there is something.
     let mut has_news = true;
@@ -127,14 +130,15 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
             return Err(Ended);
         }
         session.advance()?;
-        let mut has_moved = false;
-        if !is_leaving {
-            has_moved |= take_input(&mut session, &mut received, &mut has_news)?;
+        // Also of one that is leaving. `ssh` hangs up by itself, and if this closed the connection before
+        // that, while something still comes, it would say that the connection broke.
+        let mut has_moved = take_input(&mut session, &mut received, &mut has_news)?;
+        if leaves_with.is_none() {
             match shell.answer(Some(&mut session))? {
                 Outcome::Nothing => {}
                 Outcome::Something => has_moved = true,
-                Outcome::Closed => {
-                    is_leaving = true;
+                Outcome::Closed(status) => {
+                    leaves_with = Some(status);
                     deadline = time() + TIME_TO_LEAVE;
                 }
             }
@@ -145,17 +149,16 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
                 next_packet = again;
             }
         }
-        if is_leaving && !has_exited {
+        if let Some(status) = leaves_with
+            && !has_exited
+        {
             // Or `ssh` would take it for a connection that broke.
-            has_exited = session.exit()?;
+            has_exited = session.exit(status)?;
             has_moved |= has_exited;
         }
         has_moved |= send_output(&mut session)?;
         if has_moved {
             continue;
-        }
-        if has_exited && session.to_send().is_empty() {
-            return Ok(());
         }
         let wake = next_packet.map_or(deadline, |at| at.min(deadline));
         if timer != Some(wake) {

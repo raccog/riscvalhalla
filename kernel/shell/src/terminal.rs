@@ -1,12 +1,13 @@
 //! What the shell reads and writes by: a server that takes the requests of `abi::console`.
 
 use abi::{console, slot};
-use program::{call, print};
+use program::{bytes, call, print};
 
 use crate::inbox::{Event, Inbox};
 
 /// Of a line, in bytes. The rest is dropped.
 pub const LONGEST: usize = 256;
+const _: () = assert!(LONGEST == console::LONGEST_COMMAND);
 
 /// Ctrl-C.
 const INTERRUPT: u8 = 3;
@@ -20,6 +21,10 @@ pub struct Terminal {
     after_return: bool,
     /// The visitor has shown elsewhere who it is.
     pub logged_in: bool,
+    /// It came with one command, and gets no prompt.
+    pub is_commanded: bool,
+    /// Nothing more will be typed in this session, beside what is in `typed`.
+    pub input_over: bool,
 }
 
 /// What has come and is not used yet.
@@ -90,27 +95,47 @@ impl Terminal {
             shows: false,
             after_return: false,
             logged_in: false,
+            is_commanded: false,
+            input_over: false,
         }
     }
 
     /// Waits until somebody is there. None if nobody can come: the server has gone, or has no
-    /// connections.
-    pub fn accept(&mut self) -> Option<()> {
+    /// connections. Else the line has the command, if it came with one, and this returns its length.
+    pub fn accept(&mut self, line: &mut [u8; LONGEST]) -> Option<usize> {
         let answer = call(slot::ENDPOINT, [console::ACCEPT, 0, 0, 0, 0]);
         let (shows, logged_in) = match answer {
             Ok([console::SHOWS_NOTHING, ..]) => (true, false),
             Ok([console::SHOWS_ITSELF, ..]) => (false, false),
             // Whoever has the server's end of this could type anything anyway, so it can be trusted.
-            Ok([console::LOGGED_IN, ..]) => (true, true),
+            Ok([console::LOGGED_IN | console::COMMANDED, ..]) => (true, true),
             _ => return None,
         };
         (self.shows, self.logged_in) = (shows, logged_in);
-        Some(())
+        self.input_over = false;
+        self.is_commanded = matches!(answer, Ok([console::COMMANDED, ..]));
+        if !self.is_commanded {
+            return Some(0);
+        }
+        let mut length = 0;
+        for (part, to) in line.chunks_mut(console::MOST).enumerate() {
+            let request = console::COMMAND + 256 * part;
+            let Ok([count, words @ ..]) = call(slot::ENDPOINT, [request, 0, 0, 0, 0]) else {
+                return None;
+            };
+            let count = count.min(to.len());
+            to[..count].copy_from_slice(&bytes(words)[..count]);
+            length += count;
+            if count < console::MOST {
+                break;
+            }
+        }
+        Some(length)
     }
 
-    /// Nothing of this session is left for the next.
-    pub fn close(&mut self) {
-        let _ = call(slot::ENDPOINT, [console::CLOSE, 0, 0, 0, 0]);
+    /// Nothing of this session is left for the next. The status is 0 if all went well.
+    pub fn close(&mut self, status: usize) {
+        let _ = call(slot::ENDPOINT, [console::CLOSE, status, 0, 0, 0]);
         self.inbox.close();
         self.typed = Typed::new();
         self.after_return = false;
@@ -119,10 +144,14 @@ impl Terminal {
     fn byte(&mut self) -> Result<u8, Ended> {
         let mut byte = [0];
         while self.typed.take(&mut byte) == 0 {
+            if self.input_over {
+                return Err(Ended);
+            }
             self.inbox.read_on();
             match self.inbox.next() {
                 Event::Typed(_, 0) => return Err(Ended),
                 Event::Typed(bytes, count) => self.typed.add(&bytes[..count]),
+                Event::InputOver => self.input_over = true,
                 // There is no program.
                 _ => {}
             }

@@ -234,8 +234,19 @@ pub mod console {
     pub const SHOWS_NOTHING: usize = 2;
     /// As `SHOWS_NOTHING`, and the visitor has logged in already.
     pub const LOGGED_IN: usize = 3;
+    /// The same, but there is one command to run, and no prompt. How long it is comes in a2, at most
+    /// `LONGEST_COMMAND` bytes.
+    pub const COMMANDED: usize = 4;
+    pub const LONGEST_COMMAND: usize = 256;
+    /// Answers with a part of the command, as to `READ`. Added to this are 256 times which part, each
+    /// of `MOST` bytes but the last.
+    pub const COMMAND: usize = 7;
+    /// The answer to a `READ` if nothing more will be typed, but somebody is still there. It comes
+    /// once. The next `READ` waits until nobody is, and is answered with 0.
+    pub const INPUT_OVER: usize = MOST + 2;
     /// Ends the connection, and forgets what has come and was not read. Answers with 1. A read that
-    /// still waits is answered with 0.
+    /// still waits is answered with 0. a2 has what came of the session, where 0 is that all went
+    /// well, for a server that can pass that on.
     pub const CLOSE: usize = 5;
     /// Only a shell has this, for a program that it has started, which is over. a2 has what came of
     /// it. There is no answer.

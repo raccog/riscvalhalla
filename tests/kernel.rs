@@ -350,7 +350,9 @@ fn runs_commands() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let help = session.run("help\r");
-    for command in ["help", "echo", "run", "uptime", "caps", "net", "exit"] {
+    for command in [
+        "help", "echo", "run", "put", "drop", "uptime", "caps", "net", "exit",
+    ] {
         assert!(help.contains(&format!("\n{command} ")), "{command}: {help}");
     }
     let caps = "caps
@@ -374,6 +376,11 @@ fn runs_commands() {
     assert_eq!(session.run("net\r"), "net\nthere is no network\n");
     let unknown = "there is no such command; try help\n";
     assert_eq!(session.run("caps2\r"), format!("caps2\n{unknown}"));
+    // Only a command over SSH has an input that ends.
+    let only = "put works only as: ssh ADDRESS put NAME < FILE\n";
+    assert_eq!(session.run("put a\r"), format!("put a\n{only}"));
+    let nothing = "nothing with that name was sent\n";
+    assert_eq!(session.run("drop a\r"), format!("drop a\n{nothing}"));
 
     // Every end of a line, and none twice.
     for end in ["\r", "\n", "\r\n"] {

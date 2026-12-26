@@ -59,6 +59,8 @@ pub struct Shell {
     asked: [Option<Asked>; 2],
     /// From the answer to `ACCEPT` until `CLOSE`.
     is_open: bool,
+    /// It has been told that nothing more will be typed.
+    knows_input_over: bool,
     printed: Printed,
 }
 
@@ -68,8 +70,8 @@ pub enum Outcome {
     /// There is none, or it has to wait, or only its text was taken.
     Nothing,
     Something,
-    /// The shell has ended the session.
-    Closed,
+    /// The shell has ended the session, with this for its status.
+    Closed(u32),
 }
 
 impl Shell {
@@ -77,6 +79,7 @@ impl Shell {
         Self {
             asked: [None, None],
             is_open: false,
+            knows_input_over: false,
             printed: Printed {
                 bytes: [0; MOST_IN_PACKET],
                 count: 0,
@@ -133,7 +136,7 @@ impl Shell {
         // After `CLOSE` this ends a read, so that it does not get what the next visitor types.
         let read = self.answer_one(READ, session)?;
         Ok(match (other, read) {
-            (Outcome::Closed, _) => Outcome::Closed,
+            (Outcome::Closed(status), _) => Outcome::Closed(status),
             (Outcome::Nothing, Outcome::Nothing) => Outcome::Nothing,
             _ => Outcome::Something,
         })
@@ -153,8 +156,19 @@ impl Shell {
             }
             (console::ACCEPT, 0) => {
                 self.is_open = true;
+                self.knows_input_over = false;
                 self.printed.count = 0;
-                [console::LOGGED_IN, 0, 0, 0, 0]
+                match session.and_then(|session| session.command()) {
+                    Some(command) => [console::COMMANDED, command.len(), 0, 0, 0],
+                    None => [console::LOGGED_IN, 0, 0, 0, 0],
+                }
+            }
+            (console::COMMAND, part) if self.is_open => {
+                let command = session.and_then(|session| session.command());
+                let part = command.and_then(|command| command.chunks(console::MOST).nth(part));
+                let part = part.unwrap_or(&[]);
+                let [a, b, c, d] = words(part);
+                [part.len(), a, b, c, d]
             }
             (console::CLOSE, 0) => {
                 // The visitor is to see all of it, if there still is one.
@@ -167,7 +181,8 @@ impl Shell {
                     });
                 }
                 self.is_open = false;
-                outcome = Outcome::Closed;
+                // `ssh` ends with the lowest byte of this, and with 255 for what goes wrong by itself.
+                outcome = Outcome::Closed(rest[0].min(254) as u32);
                 [1, 0, 0, 0, 0]
             }
             (console::READ, 0) if self.is_open => {
@@ -176,6 +191,12 @@ impl Shell {
                     None => 0,
                     Some(session) => match session.read(&mut data)? {
                         None => return Ok(Outcome::Nothing),
+                        Some(0) if session.has_left() => 0,
+                        Some(0) if self.knows_input_over => return Ok(Outcome::Nothing),
+                        Some(0) => {
+                            self.knows_input_over = true;
+                            console::INPUT_OVER
+                        }
                         Some(count) => count,
                     },
                 };

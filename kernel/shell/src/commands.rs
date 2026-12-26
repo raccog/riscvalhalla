@@ -6,10 +6,12 @@ use abi::{Error, TIME_HZ, kind, network, right, slot};
 use program::{Lines, Server, call, inspect, print, time};
 
 use crate::run;
+use crate::sent::Sent;
 use crate::terminal::{Ended, Terminal};
 
 pub enum Next {
-    Prompt,
+    /// What came of the command: 0 if it did what it should, what a program ended with, or else 1.
+    Prompt(usize),
     Exit,
 }
 
@@ -17,32 +19,46 @@ const HELP: &str = "\
 help    this
 echo    prints the rest of the line
 run     starts a program, such as run primes 100; Ctrl-C stops it
+put     takes a program over SSH: ssh ADDRESS put NAME < FILE
+drop    removes one of those
 uptime  how long the board has been running
 caps    what this shell has capabilities for
 net     the IP address, and how many frames have come and gone
 exit    ends the session
 ";
 
-pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<Next, Ended> {
+pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next, Ended> {
     let line = line.trim_ascii();
     let end = line.iter().position(|&byte| byte == b' ');
     let (command, rest) = line.split_at(end.unwrap_or(line.len()));
+    let rest = rest.trim_ascii();
     // If nobody is there any more, the next line says so.
-    let _ = match command {
+    let printed = match command {
         b"" => Ok(()),
         b"help" => Server.write_str(HELP),
-        b"echo" => echo(rest.trim_ascii()),
+        b"echo" => echo(rest),
         b"uptime" => uptime(),
         b"caps" => caps(),
         b"net" => net(),
         b"run" => {
-            run::run(terminal, rest.trim_ascii())?;
-            Ok(())
+            return Ok(Next::Prompt(run::run(terminal, sent, rest)?));
+        }
+        b"put" => {
+            let is_there = sent.put(terminal, rest)?;
+            return Ok(Next::Prompt(usize::from(!is_there)));
+        }
+        b"drop" if sent.drop(rest) => Ok(()),
+        b"drop" => {
+            let _ = writeln!(Server, "nothing with that name was sent");
+            return Ok(Next::Prompt(1));
         }
         b"exit" => return Ok(Next::Exit),
-        _ => writeln!(Server, "there is no such command; try help"),
+        _ => {
+            let _ = writeln!(Server, "there is no such command; try help");
+            return Ok(Next::Prompt(1));
+        }
     };
-    Ok(Next::Prompt)
+    Ok(Next::Prompt(usize::from(printed.is_err())))
 }
 
 /// These may not be text.
