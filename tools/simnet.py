@@ -32,6 +32,18 @@ class Files(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def start(net, forwards):
+    """QEMU, for a board with `--net net`. The forwards are as on the command line."""
+    forwards = "".join(",hostfwd=tcp:127.0.0.1:{}-:{}".format(*f.split(":")) for f in forwards)
+    return subprocess.Popen([
+        "qemu-system-riscv64", "-machine", "none", "-display", "none", "-monitor", "none",
+        "-netdev", f"user,id=user{forwards}",
+        "-netdev", f"dgram,id=board,local.type=unix,local.path={net}.host,"
+                   f"remote.type=unix,remote.path={net}.board",
+        "-netdev", "hubport,id=port0,hubid=0,netdev=user",
+        "-netdev", "hubport,id=port1,hubid=0,netdev=board"], stdin=subprocess.DEVNULL)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--www", metavar="DIR", help="run an HTTP server for this directory")
@@ -46,16 +58,9 @@ def main():
         www = http.server.ThreadingHTTPServer(("127.0.0.1", args.port),
                                               functools.partial(Files, directory=args.www))
         threading.Thread(target=www.serve_forever, daemon=True).start()
-    forwards = "".join(",hostfwd=tcp:127.0.0.1:{}-:{}".format(*f.split(":")) for f in args.forward)
     with tempfile.TemporaryDirectory(prefix="simnet") as directory:
         net = f"{directory}/net"
-        qemu = subprocess.Popen([
-            "qemu-system-riscv64", "-machine", "none", "-display", "none", "-monitor", "none",
-            "-netdev", f"user,id=user{forwards}",
-            "-netdev", f"dgram,id=board,local.type=unix,local.path={net}.host,"
-                       f"remote.type=unix,remote.path={net}.board",
-            "-netdev", "hubport,id=port0,hubid=0,netdev=user",
-            "-netdev", "hubport,id=port1,hubid=0,netdev=board"], stdin=subprocess.DEVNULL)
+        qemu = start(net, args.forward)
         try:
             status = subprocess.run([a.replace("{net}", net) for a in args.command]).returncode
         finally:

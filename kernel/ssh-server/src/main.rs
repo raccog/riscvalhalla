@@ -12,9 +12,7 @@ mod shell;
 use core::fmt::Write;
 
 use abi::{DEVICES, TIME_HZ, console, right, slot};
-use program::{
-    Server, bind_thread, bytes, call, delete, exit, map, set_timer, time, unmap, words,
-};
+use program::{Server, bind_thread, bytes, call, delete, exit, map, set_timer, time, unmap, words};
 use shell::{Outcome, Shell};
 use ssh::public_key::PublicKey;
 use ssh::{BUFFER, Ended, HostKey, Session, fingerprint, host_key, host_key_of};
@@ -36,10 +34,7 @@ extern "C" fn _start() -> ! {
         exit(2)
     }
     let Some(random) = random::fresh() else {
-        let _ = writeln!(
-            Server,
-            "SSH does not start, as there are no random numbers"
-        );
+        let _ = writeln!(Server, "SSH does not start, as there are no random numbers");
         exit(1)
     };
     let (key, origin) = match board_secret() {

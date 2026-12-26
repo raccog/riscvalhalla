@@ -105,12 +105,14 @@ controller, and a shell, where `help` lists the commands. It needs Rust's bare-m
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf
     make kernel PASSWORD_FILE=<file>       # with a login, see "The login password" in AGENTS.md
+    make kernel SSH_KEYS=<file>.pub        # with an SSH server, see "SSH" in AGENTS.md
     make kernel STACK=echo                 # sends back test frames, without the IP stack
     make ip-tests                          # test that stack on this machine
     make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
     make run-kernel                        # build it and run it in this terminal; Ctrl-A x quits
     make run-kernel RUN_ARGS=--rtl         # the same on the RTL core, much slower
     make kernel-net-tests                  # its Ethernet driver, on the simulated board
+    make kernel-ssh-tests                  # its SSH server there, with OpenSSH
     make viewer-kernel                     # build it and step through it
 
 `make run ELF=<elf>` runs any other program that way, on two harts unless `HARTS` says otherwise.

@@ -1,6 +1,9 @@
 # Builds the Nexys A7-100T bitstream. `make fpga` runs this in target/fpga-2, or
-# target/fpga for one core, which has bootrom.hex and the .init files. The arguments
+# target/fpga for one core, which has bootrom.hex, secret.hex and the .init files. The arguments
 # are the number of cores and then the sources, packages first.
+#
+# nexys_a7.bit and routed.dcp have the board's secret in them, if it has one, so they are not
+# for anybody else.
 #
 # Fails if timing is not met. Leaves nexys_a7.bit, routed.dcp, utilization.rpt and
 # timing.rpt.

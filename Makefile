@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -300,7 +300,9 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 # programs' symbols, as the simulation takes long to load them.
 KERNEL_SSH := target/kernel-ssh.elf
 KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH)
-target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH): KERNEL_TESTERS_HZ := 12000000
+target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
+# A second of the kernel's is so short that the tests can wait for the 30 that a visitor has.
+$(KERNEL_SSH): KERNEL_TESTERS_HZ := 1200000
 SSH_TEST_KEY := target/ssh-test/id_ed25519
 $(KERNEL_SSH): LOGIN_KEYS := $(CURDIR)/$(SSH_TEST_KEY).pub
 $(KERNEL_SSH): $(SSH_TEST_KEY).pub
@@ -335,7 +337,7 @@ kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
 kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
-	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p random -p simulated-network \
+	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
@@ -355,6 +357,12 @@ kernel-entropy-tests: $(SOC_SMP_SIM) $(KERNEL_ENTROPY)
 	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_ENTROPY) target/kernel-entropy.bin
 	tools/sdimage.py --mib 64 target/kernel-entropy.img target/kernel-entropy.bin@0x80000000
 	tests/soc/entropy_test.py $(SOC_SMP_SIM) target/kernel-entropy.img
+
+# The SSH server, there too, with the clients of OpenSSH and QEMU's network.
+kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH)
+	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
+	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
+	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
 # against binutils. The debug target has line numbers for the source view.
@@ -534,10 +542,23 @@ PORT     ?= /dev/ttyUSB1
 FPGA_SRC := $(SOC_SRC) rtl/fpga/rings.sv rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
 FPGA_ROM := $(SOC_DIR)/bootrom.hex $(wildcard rtl/fpga/litedram/*.init)
 
-$(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
+# The board's secret, from which its SSH server makes the host key: 32 random bytes in a file outside
+# the repository. It needs to be given only once, as it stays in target/ then:
+#
+#   (umask 077 && head -c 32 /dev/urandom > ~/.riscvalhalla-board-secret)
+#   make fpga SECRET_FILE=~/.riscvalhalla-board-secret
+SECRET_FILE ?=
+FPGA_SECRET := $(FPGA_DIR)/secret.hex
+.PHONY: fpga-secret
+fpga-secret:
+$(FPGA_SECRET): fpga-secret
+	@mkdir -p $(FPGA_DIR)
+	@rtl/fpga/secrethex.py $@ $(SECRET_FILE)
+
+$(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) $(FPGA_SECRET) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
 	@mkdir -p $(FPGA_DIR)
 	cp $(FPGA_ROM) $(FPGA_DIR)/
-	cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
+	umask 077 && cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
 		-tclargs $(HARTS) $(abspath $(FPGA_SRC))
 
 fpga: $(FPGA_BIT)

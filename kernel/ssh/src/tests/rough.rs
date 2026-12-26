@@ -34,7 +34,13 @@ fn number(bytes: &[u8]) -> Vec<u8> {
 fn frame(payload: &[u8], counted: usize) -> Vec<u8> {
     let padding = 4 + 7 - (payload.len() + 1 + 4 + counted - 1) % 8;
     let length = (1 + payload.len() + padding) as u32;
-    [&length.to_be_bytes()[..], &[padding as u8][..], payload, &vec![0; padding]].concat()
+    [
+        &length.to_be_bytes()[..],
+        &[padding as u8][..],
+        payload,
+        &vec![0; padding],
+    ]
+    .concat()
 }
 
 fn hello() -> Vec<u8> {
@@ -106,7 +112,15 @@ impl Rough {
 
         let shared = number(&x25519(secret, their_public.try_into().unwrap()));
         let mut hash = Sha256::new();
-        for part in [VERSION, version, &hello(), their_hello, host_key, &public, their_public] {
+        for part in [
+            VERSION,
+            version,
+            &hello(),
+            their_hello,
+            host_key,
+            &public,
+            their_public,
+        ] {
             hash.add(&string(part));
         }
         hash.add(&shared);
@@ -133,7 +147,9 @@ impl Rough {
         let mut nonce = [0; 12];
         nonce[8..].copy_from_slice(&self.sequence.to_be_bytes());
         self.sequence += 1;
-        let [content, length] = self.keys.map(|key| ChaCha20::new(&key.into(), &nonce.into()));
+        let [content, length] = self
+            .keys
+            .map(|key| ChaCha20::new(&key.into(), &nonce.into()));
         let (mut content, mut length) = (content, length);
         let mut bytes = frame(payload, 0);
         length.apply_keystream(&mut bytes[..4]);

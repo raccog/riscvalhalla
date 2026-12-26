@@ -45,7 +45,12 @@ fn with_session<T>(test: impl FnOnce(&mut Session) -> T) -> T {
     let (mut input, mut output) = ([0; BUFFER], [0; BUFFER]);
     let allowed = [public(&user_key(9)), public(&user_key(1))];
     let host_key = host_key(&[5; 32]);
-    test(&mut Session::new(&mut input, &mut output, &host_key, &allowed))
+    test(&mut Session::new(
+        &mut input,
+        &mut output,
+        &host_key,
+        &allowed,
+    ))
 }
 
 /// Gives it all of this, as the server program would, and returns what it says.
@@ -165,14 +170,18 @@ fn the_right_key_gets_a_shell() {
         let channel = visitor.channel.as_ref().unwrap();
         let mut bytes = [0; 32];
         assert_eq!(session.read(&mut bytes), Ok(None));
-        let sent = visitor.runner.write_channel(channel, ChanData::Normal, b"help\r");
+        let sent = visitor
+            .runner
+            .write_channel(channel, ChanData::Normal, b"help\r");
         assert_eq!(sent.unwrap(), 5);
         assert_eq!(session.write(b"> "), Ok(2));
         assert_eq!(visitor.talk_to(session), Ok(()));
         assert_eq!(session.read(&mut bytes), Ok(Some(5)));
         assert_eq!(&bytes[..5], b"help\r");
         let channel = visitor.channel.as_ref().unwrap();
-        let count = visitor.runner.read_channel(channel, ChanData::Normal, &mut bytes);
+        let count = visitor
+            .runner
+            .read_channel(channel, ChanData::Normal, &mut bytes);
         assert_eq!(&bytes[..count.unwrap()], b"> ");
     });
 }
@@ -189,7 +198,9 @@ fn much_goes_through_unchanged() {
         while back.len() < sent.len() {
             let channel = visitor.channel.as_ref().unwrap();
             let more = &sent[typed..];
-            let count = visitor.runner.write_channel(channel, ChanData::Normal, more);
+            let count = visitor
+                .runner
+                .write_channel(channel, ChanData::Normal, more);
             typed += count.unwrap();
             assert_eq!(visitor.talk_to(session), Ok(()));
             let mut bytes = [0; 32];
@@ -201,7 +212,9 @@ fn much_goes_through_unchanged() {
             let channel = visitor.channel.as_ref().unwrap();
             let mut bytes = [0; 5000];
             while visitor.runner.read_channel_ready().is_some() {
-                let count = visitor.runner.read_channel(channel, ChanData::Normal, &mut bytes);
+                let count = visitor
+                    .runner
+                    .read_channel(channel, ChanData::Normal, &mut bytes);
                 back.extend_from_slice(&bytes[..count.unwrap()]);
             }
         }
@@ -339,7 +352,9 @@ fn damage(random: &mut Random, bytes: &mut Vec<u8>) {
                 let length = [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX, 35000][random.below(6)];
                 bytes[at..at + 4].copy_from_slice(&length.to_be_bytes());
             }
-            _ => bytes[at..end].iter_mut().for_each(|byte| *byte ^= random.next() as u8),
+            _ => bytes[at..end]
+                .iter_mut()
+                .for_each(|byte| *byte ^= random.next() as u8),
         }
     }
 }

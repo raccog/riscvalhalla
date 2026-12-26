@@ -246,6 +246,7 @@ module nexys_a7 #(
 
   soc #(
       .BOOT_ROM("bootrom.hex"),
+      .SECRET("secret.hex"),
       .CLOCKS_PER_TICK(4),
       .HARTS(HARTS)
   ) soc (

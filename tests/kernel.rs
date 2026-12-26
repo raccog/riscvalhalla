@@ -638,6 +638,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     assert_eq!(traps.remove(&(0, true, 3)), Some(1));
     assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
     assert_eq!(traps.remove(&(0, false, 7)), Some(2), "programs 3 and 7");
+    assert_eq!(traps.remove(&(0, false, 5)), Some(1), "the board's secret");
     // The UART's, and the end of a turn, can come while a program runs, but need not.
     traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
     assert_eq!(traps, BTreeMap::new());

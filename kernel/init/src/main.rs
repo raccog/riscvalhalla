@@ -1,7 +1,7 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
 //! it was loaded, and that its capabilities allow what they should and nothing else. Then it
-//! starts the others: the console server, by which it prints, the entropy server, the Ethernet driver, the network
-//! server and the shells.
+//! starts the others: the console server, by which it prints, the entropy server, the Ethernet driver,
+//! the network server, the shells and the SSH server.
 
 #![no_std]
 #![no_main]

@@ -193,7 +193,9 @@ impl<'a> Session<'a> {
         if self.runner.is_channel_closed(channel) {
             return Err(Ended);
         }
-        Ok(self.runner.write_channel(channel, ChanData::Normal, bytes)?)
+        Ok(self
+            .runner
+            .write_channel(channel, ChanData::Normal, bytes)?)
     }
 }
 

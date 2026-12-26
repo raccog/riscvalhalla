@@ -55,6 +55,7 @@ make kernel                # build the microkernel into target/kernel.elf
 make ip-tests              # test the IP stack in kernel/ip on this machine
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
+make kernel-ssh-tests      # its SSH server, on the simulated board, with OpenSSH (needs QEMU)
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=1          # with one core, not two; the other targets with cores take HARTS too
 make clean                 # cargo clean
@@ -1090,11 +1091,12 @@ of how random the real ones are.
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs up to seven programs in user mode. The first starts the others, and then only waits. The second
+runs up to eight programs in user mode. The first starts the others, and then only waits. The second
 drives the UART, and prints and reads for the others. The third drives the Ethernet controller, or
 simulates one. The fourth is the network server, which has the IP stack. The fifth is a login shell on
-the serial line, and the sixth the same on TCP port 23. The seventh is the entropy server, which has
-random numbers; see "Random numbers" above. The design, with the steps still to come, is in a document
+the serial line, and the sixth the same over SSH, or on TCP port 23. The seventh is the entropy
+server, which has random numbers; see "Random numbers" above. The eighth is the SSH server, if the
+kernel is built with keys that may log in; see "SSH" below. The design, with the steps still to come, is in a document
 of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
@@ -1125,7 +1127,7 @@ make viewer-kernel                               # build it and step through it
   once, and nothing is freed yet.
 - `init/` is the first program, `console/` the second, which is the UART's driver, `ethernet/` or
   `simulated-ethernet/` the third, `network/` the fourth, and `shell/` the fifth and the sixth, with
-  one copy of it in the image, and `entropy/` the seventh. They are crates of their own, with `program/` for what they share, and the kernel's image has their
+  one copy of it in the image, `entropy/` the seventh, and `ssh-server/` the eighth. They are crates of their own, with `program/` for what they share, and the kernel's image has their
   ELF files. `user.rs` loads all and starts the first, which decides what the others may do. The
   viewer does not know the names of their functions.
 - Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
@@ -1263,10 +1265,50 @@ make viewer-kernel                               # build it and step through it
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 
+### SSH
+
+```
+make kernel SSH_KEYS=~/.ssh/id_ed25519.pub    # who may log in; more files in quotes
+ssh <address>                                 # as any user
+```
+
+- `ssh/` has a visitor's session, with nothing of the hardware, and `ssh-server/` is the program: the
+  connection, the clock, the random numbers and the host key. The protocol and its cryptography are the
+  crate `sunset`'s, of exactly the version 0.6.0. **Read what a newer one changes before you take it:**
+  the server counts on what this one leaves to it. That has no limit on time or attempts, says nothing
+  of a wrong signature, and never ends a channel by itself, so `exit` closes the TCP connection and
+  `ssh` ends with status 255.
+- Only keys of the type ssh-ed25519 can log in, no passwords. There is one session at a time, with a
+  shell and nothing else: no commands, files or forwarding. A visitor has 30 seconds to log in and six
+  attempts, and the next one waits for as long. A kernel with `SSH_KEYS` has no shell on port 23, and
+  the one over SSH asks for no password.
+- The server never waits for the network server. The requests `ACCEPT_NOW`, `READ_NOW` and `PRINT_NOW`
+  of `abi::console` say at once what is possible, and after a "not now" there is a signal when to ask
+  again. To the shell it is a server like the console server.
+- The host key is made from the board's secret, 32 bytes at `0x100b0000` that are part of the
+  bitstream, so it stays the same with every kernel. Only the first program gets that page, and hands
+  it to the SSH server, which gives it up once it has the key. Without a secret the host key is a new
+  one at each boot. The server says on the serial line which it is, and its fingerprint:
+  compare that at the first login.
+- `make fpga SECRET_FILE=~/.riscvalhalla-board-secret` puts the secret into the bitstream. The Makefile
+  says how to make that file. **`nexys_a7.bit`, `routed.dcp` and `secret.hex` in `target/fpga*/` have
+  the secret in them, so never share or commit them.** Whoever controls machine mode or the debug port
+  can read it too, and so can root in Linux on that board.
+- Random numbers come only from the entropy server, by the crate `getrandom`'s custom backend. There
+  is nothing to fall back to: without them SSH does not start, and says so, and if they fail later the
+  connection is closed. So there is no SSH in the simulator, but only on the board and in the simulation of
+  the whole design, with `--secret FILE` for a secret and `--ring` for bad oscillators.
+- The kernel's image has to end within 2 MiB (`kernel.ld`), so the server's ELF file has no symbols.
+- `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
+  with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
+  `make kernel-ssh-tests` boots six simulated boards for OpenSSH's client.
+- `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
+  same session on this machine, to try other clients with.
+
 ### The login password
 
-The fifth program is a login shell, on the serial line. With a password and a network there is one on
-TCP port 23 too: `nc <address> 23`. That sends the password unencrypted, and `nc`
+The fifth program is a login shell, on the serial line. With a password, a network and no `SSH_KEYS` there
+is one on TCP port 23 too: `nc <address> 23`. That sends the password unencrypted, and `nc`
 shows it as it is typed, so use it only on a network that you trust. `make kernel PASSWORD_FILE=<file>` has it
 ask for the password in that file, which is one line of at least 16 characters, outside of the
 repository. `(umask 077; openssl rand -hex 16 > ~/.riscvalhalla-password)` makes one. Only a random salt and
