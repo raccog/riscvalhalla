@@ -140,8 +140,9 @@ impl<'a> Session<'a> {
                 ServEvent::SessionExec(_)
                 | ServEvent::SessionSubsystem(_)
                 | ServEvent::SessionEnv(_)
+                | ServEvent::SessionWinChange(_)
                 | ServEvent::PollAgain => {}
-                ServEvent::Defunct => return Err(Ended),
+                ServEvent::Disconnected(_) | ServEvent::Defunct => return Err(Ended),
             }
             if self.failed >= ATTEMPTS {
                 return Err(Ended);
@@ -185,6 +186,24 @@ impl<'a> Session<'a> {
         }
         let ended = self.runner.is_channel_eof(channel) || self.runner.is_channel_closed(channel);
         Ok(ended.then_some(0))
+    }
+
+    /// The shell has ended well, and all that it printed was taken. Returns false if there is no room to
+    /// say so yet. Afterwards there is only what is left to send.
+    pub fn exit(&mut self) -> Result<bool, Ended> {
+        let Some(channel) = self.channel.take() else {
+            return Ok(true);
+        };
+        match self.runner.channel_exit_status(&channel, 0) {
+            Ok(()) => {}
+            Err(sunset::Error::BusySend { .. }) => {
+                self.channel = Some(channel);
+                return Ok(false);
+            }
+            Err(_) => return Err(Ended),
+        }
+        self.runner.channel_done(channel)?;
+        Ok(true)
     }
 
     /// From the shell. Returns how many bytes there was room for.

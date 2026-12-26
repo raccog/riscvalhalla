@@ -108,6 +108,7 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
     };
     let mut deadline = time() + TIME_TO_LOG_IN;
     let mut is_leaving = false;
+    let mut has_exited = false;
     loop {
         if time() >= deadline {
             return Err(Ended);
@@ -133,11 +134,16 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
                 deadline = NEVER;
             }
         }
+        if is_leaving && !has_exited {
+            // Or `ssh` would take it for a connection that broke.
+            has_exited = session.exit()?;
+            has_moved |= has_exited;
+        }
         has_moved |= send_output(&mut session)?;
         if has_moved {
             continue;
         }
-        if is_leaving && session.to_send().is_empty() {
+        if has_exited && session.to_send().is_empty() {
             return Ok(());
         }
         let _ = set_timer(slot::SSH_NOTIFICATION, deadline);

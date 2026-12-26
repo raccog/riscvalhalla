@@ -42,7 +42,7 @@ fn serve(stream: &mut TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Re
     let start = Instant::now();
     let (mut chunk, mut to_print, mut line) =
         (Vec::new(), VecDeque::from([b"> ".to_vec()]), Vec::new());
-    let mut leaving = false;
+    let (mut leaving, mut has_exited) = (false, false);
     loop {
         session.advance()?;
         let mut moved = false;
@@ -60,7 +60,7 @@ fn serve(stream: &mut TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Re
             chunk.drain(..taken);
             moved |= taken > 0;
         }
-        if session.has_shell() {
+        if session.has_shell() && !has_exited {
             let mut bytes = [0; 32];
             match session.read(&mut bytes)? {
                 None => {}
@@ -101,7 +101,11 @@ fn serve(stream: &mut TcpStream, host_key: &HostKey, allowed: &[[u8; 32]]) -> Re
             }
             moved = true;
         }
-        if leaving && to_print.is_empty() && session.to_send().is_empty() {
+        if leaving && to_print.is_empty() && !has_exited {
+            has_exited = session.exit()?;
+            continue;
+        }
+        if has_exited && session.to_send().is_empty() {
             return Ok(());
         }
         if !moved {

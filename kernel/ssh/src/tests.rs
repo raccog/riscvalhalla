@@ -6,7 +6,7 @@ mod rough;
 use password::Sha256;
 use rough::{Rough, string};
 use sunset::ed25519_dalek::SigningKey;
-use sunset::{ChanData, ChanHandle, CliEvent, Client, Event, Runner};
+use sunset::{ChanData, ChanHandle, CliEvent, CliSessionExit, Client, Event, Runner};
 
 use crate::public_key::{PublicKey, hash_to_text, parse_line, to_binary};
 use crate::{ATTEMPTS, BUFFER, Ended, HostKey, Session, fingerprint, host_key, host_key_of};
@@ -80,6 +80,7 @@ struct Visitor {
     wants: Wants,
     logged_in: bool,
     channel: Option<ChanHandle>,
+    status: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +99,7 @@ impl Visitor {
             wants: Wants::Shell,
             logged_in: false,
             channel: None,
+            status: None,
         }
     }
 
@@ -128,6 +130,9 @@ impl Visitor {
                     Wants::Command => opened.exec("caps")?,
                     Wants::Subsystem => opened.subsystem("sftp")?,
                 },
+                Event::Cli(CliEvent::SessionExit(CliSessionExit::Status(status))) => {
+                    self.status = Some(status);
+                }
                 _ => {}
             }
             if is_new {
@@ -199,6 +204,18 @@ fn a_login_fits_into_the_stack() {
     };
     let thread = std::thread::Builder::new().stack_size(size << 10);
     thread.spawn(login).unwrap().join().unwrap();
+}
+
+#[test]
+fn exit_has_a_status() {
+    with_session(|session| {
+        let mut visitor = Visitor::new(&[1]);
+        assert_eq!(visitor.talk_to(session), Ok(()));
+        assert_eq!(session.exit(), Ok(true));
+        assert_eq!(session.write(b"more"), Err(Ended));
+        assert_eq!(visitor.talk_to(session), Ok(()));
+        assert_eq!(visitor.status, Some(0));
+    });
 }
 
 /// More than fits into any window, both ways, and the shell reads 32 bytes at a time.

@@ -12,9 +12,10 @@ doctest = false
 
 [dependencies]
 password = { path = "../password" }
-# Exactly this one, as the server counts on what it does not do. The key exchange with ML-KEM is among
+# Exactly this one, as the server counts on what it does not do. It is from after 0.6.0, in which a
+# server cannot send an exit status, and then `ssh` always ends with status 255. The key exchange with ML-KEM is among
 # the default features, and OpenSSH warns of servers without it.
-sunset = "=0.6.0"
+sunset = { git = "https://github.com/mkj/sunset", rev = "a1e07b5f17852c67c3682232be151611677021df" }
 
 # For the tests' own client, which breaks the protocol on purpose. All are among sunset's own.
 [dev-dependencies]
