@@ -267,7 +267,7 @@ kernel-simulated: kernel
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
 # sake.
-KERNEL_SCENARIOS := exit fault loop signals read tags heap
+KERNEL_SCENARIOS := exit fault loop signals read tags heap hand
 KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
@@ -345,6 +345,10 @@ kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
 ip-tests:
 	cd kernel && cargo test -p ip --target $$(rustc --print host-tuple)
 
+# Up here, as a rule only depends on what has been defined before it.
+SOC_DIR := target/soc
+SOC_SMP_SIM := $(SOC_DIR)/sim2/Vsoc
+
 # The network server, in the simulation of the whole design, which boots each kernel from a network
 # that then tests it.
 kernel-net-tests: $(SOC_SMP_SIM) $(KERNEL_NET_TESTERS) target/kernel-net-login.elf \
@@ -406,7 +410,6 @@ rtl-ethernet-test: $(ETHERNET_DIR)/Vethernet
 # The core with its boot ROM, devices and RAM (rtl/soc), as on the board, simulated
 # from the serial line in. It has more RAM than the board: the riscv-tests that use
 # virtual memory need 2 MiB.
-SOC_DIR      := target/soc
 SOC_SIM      := $(SOC_DIR)/sim/Vsoc
 SOC_CC       := $(RISCV_PREFIX)gcc -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	-nostdlib -nostartfiles -ffreestanding -static -Wl,--no-warn-rwx-segments
@@ -492,8 +495,6 @@ soc-tests: soc-sd-tests $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 
 # Two cores: a program for both, with the devices' second set of registers, then the
 # tests for one core, which the second sits out.
-SOC_SMP_SIM := $(SOC_DIR)/sim2/Vsoc
-
 $(SOC_SMP_SIM): $(SOC_SRC) rtl/tb/soc_sim.cpp $(wildcard rtl/tb/*_model.h rtl/tb/*_phy.h rtl/tb/sd_card.h rtl/tb/jtag.h) $(SOC_DIR)/bootrom.hex
 	verilator --cc --exe --build -j 0 -O3 --trace -Wno-fatal --top-module soc -GHARTS=2 \
 		-GBOOT_ROM='"$(CURDIR)/$(SOC_DIR)/bootrom.hex"' \

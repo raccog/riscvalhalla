@@ -3,7 +3,7 @@
 //! A thread is always in one place: it runs, is in the ready queue or the urgent one, is in one of
 //! the queues of an endpoint, is named by the one capability to answer it, or waits for signals. A
 //! message goes straight from the registers of one thread to those of another once both are there,
-//! so there are no buffers.
+//! so there are no buffers. It can bring a capability with it, which is copied at that moment too.
 
 mod clock;
 pub mod signal;
@@ -65,6 +65,8 @@ pub struct Thread<'a> {
     through: Cell<Option<&'a Slot<'a>>>,
     /// While it receives, the slot for the capability to answer.
     reply: Cell<Option<&'a Slot<'a>>>,
+    /// While its message waits, and until one comes to it, be that an answer or not.
+    carries: Cell<Carries<'a>>,
     /// Whose signals it gets.
     notification: Cell<Option<&'a Notification<'a>>>,
     /// An interrupt came for it, and it has not waited since.
@@ -92,6 +94,7 @@ impl<'a> Thread<'a> {
             next: Cell::new(None),
             through: Cell::new(None),
             reply: Cell::new(None),
+            carries: Cell::new(Carries::NOTHING),
             notification: Cell::new(None),
             urgent: Cell::new(false),
             left: Cell::new(0),
@@ -120,6 +123,37 @@ impl<'a> Thread<'a> {
             to.context.registers[x].set(self.context.registers[x].get());
         }
         to.context.registers[A0].set(0);
+    }
+}
+
+/// The slots for capabilities that go with messages.
+#[derive(Clone, Copy)]
+pub struct Carries<'a> {
+    /// Of what is given with the message that is sent.
+    pub give: Option<&'a Slot<'a>>,
+    /// For what is given with the message that comes.
+    pub accept: Option<&'a Slot<'a>>,
+}
+
+impl<'a> Carries<'a> {
+    pub const NOTHING: Self = Self {
+        give: None,
+        accept: None,
+    };
+
+    fn check(&self) -> Result<(), Error> {
+        if let Some(give) = self.give {
+            give.to_copy()?;
+        }
+        self.accept.map_or(Ok(()), Slot::expect_empty)
+    }
+
+    /// Copies what this gives to where the other accepts. Nothing is overwritten, so whoever has
+    /// filled that slot meanwhile keeps this from coming.
+    fn give_to(&self, other: Self) {
+        if let (Some(give), Some(accept)) = (self.give, other.accept) {
+            let _ = give.copy_to(accept, !0);
+        }
     }
 }
 
@@ -294,49 +328,78 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     /// The running thread sends its message through the slot, which has this endpoint and label,
     /// and waits for the answer. If nobody can receive it, the call ends at once.
-    pub fn call(&self, through: &'a Slot<'a>, endpoint: &'a Endpoint<'a>, label: usize) {
-        let Some(caller) = self.running() else { return };
+    pub fn call(
+        &self,
+        through: &'a Slot<'a>,
+        endpoint: &'a Endpoint<'a>,
+        label: usize,
+        carries: Carries<'a>,
+    ) -> Result<(), Error> {
+        carries.check()?;
+        let Some(caller) = self.running() else {
+            return Ok(());
+        };
         if endpoint.ways_to_receive.get() == 0 {
-            return caller.set_result(Err(Error::Gone));
+            return Err(Error::Gone);
         }
+        caller.carries.set(carries);
         caller.urgent.set(false);
         while let Some(receiver) = endpoint.receivers.pop() {
             receiver.through.set(None);
             let Some(slot) = receiver.reply.take() else {
                 unreachable!("it does not receive")
             };
-            if slot.expect_empty().is_err() {
+            if (slot
+                .expect_empty()
+                .and_then(|_| receiver.carries.get().check()))
+            .is_err()
+            {
                 self.wake(receiver, Err(Error::SlotInUse));
                 continue;
             }
             Self::deliver(caller, label, receiver, slot);
             self.switch_to(receiver);
-            return;
+            return Ok(());
         }
         self.wait(caller, State::Calling, through, &endpoint.callers);
         self.next_turn();
+        Ok(())
     }
 
     /// The running thread takes a message through the slot, which has this endpoint, or waits for
-    /// one. The capability to answer goes into the slot `reply`. Signals come first, so that
-    /// messages cannot keep a driver from its device.
+    /// one. The capability to answer goes into the slot `reply`, and one that comes with the message
+    /// into `accept`. Signals come first, so that messages cannot keep a driver from its device.
     pub fn receive(
         &self,
         through: &'a Slot<'a>,
         endpoint: &'a Endpoint<'a>,
         reply: &'a Slot<'a>,
+        accept: Option<&'a Slot<'a>>,
     ) -> Result<(), Error> {
         reply.expect_empty()?;
-        if !self.take_or_wait(through, endpoint, reply) {
+        let carries = Carries { give: None, accept };
+        carries.check()?;
+        if accept.is_some_and(|accept| core::ptr::eq(accept, reply)) {
+            return Err(Error::BadArgument);
+        }
+        if !self.take_or_wait(through, endpoint, reply, carries) {
             self.next_turn();
         }
         Ok(())
     }
 
     /// The running thread answers `caller`, by the capability in this slot, which is used up.
-    pub fn reply(&self, slot: &'a Slot<'a>, caller: &'a Thread<'a>) {
-        self.answer(slot, caller);
+    pub fn reply(
+        &self,
+        slot: &'a Slot<'a>,
+        caller: &'a Thread<'a>,
+        give: Option<&'a Slot<'a>>,
+    ) -> Result<(), Error> {
+        let carries = Carries { give, accept: None };
+        carries.check()?;
+        self.answer(slot, caller, carries);
         self.go_on_with_turn(caller);
+        Ok(())
     }
 
     /// The same, and then `receive`.
@@ -346,14 +409,21 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         caller: &'a Thread<'a>,
         through: &'a Slot<'a>,
         endpoint: &'a Endpoint<'a>,
-    ) {
-        self.answer(slot, caller);
-        if self.take_or_wait(through, endpoint, slot) {
+        carries: Carries<'a>,
+    ) -> Result<(), Error> {
+        carries.check()?;
+        self.answer(slot, caller, carries);
+        let accept = Carries {
+            give: None,
+            ..carries
+        };
+        if self.take_or_wait(through, endpoint, slot, accept) {
             self.go_on_with_turn(caller);
         } else {
             // It would be the first anyway.
             self.switch_to(caller);
         }
+        Ok(())
     }
 
     /// `Slot::delete`
@@ -424,6 +494,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         through: &'a Slot<'a>,
         endpoint: &'a Endpoint<'a>,
         reply: &'a Slot<'a>,
+        accept: Carries<'a>,
     ) -> bool {
         let Some(receiver) = self.running() else {
             return false;
@@ -432,10 +503,18 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             receiver.set_status(Error::Signalled as usize, signals);
             return true;
         }
-        let Some(caller) = endpoint.callers.pop() else {
-            receiver.reply.set(Some(reply));
-            self.wait(receiver, State::Receiving, through, &endpoint.receivers);
-            return false;
+        receiver.carries.set(accept);
+        let caller = loop {
+            let Some(caller) = endpoint.callers.pop() else {
+                receiver.reply.set(Some(reply));
+                self.wait(receiver, State::Receiving, through, &endpoint.receivers);
+                return false;
+            };
+            // Somebody may have taken away what it gives. The message would make no sense without.
+            match caller.carries.get().give.map(Slot::to_copy) {
+                Some(Err(_)) => self.wake(caller, Err(Error::Gone)),
+                _ => break caller,
+            }
         };
         // It would not wait any more if its capability had gone.
         let through = caller.through.take().and_then(Slot::get);
@@ -455,16 +534,23 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         let created = slot.create(capability);
         debug_assert!(created.is_ok());
         caller.send_message(receiver);
+        let carries = caller.carries.get();
+        carries.give_to(receiver.carries.replace(Carries::NOTHING));
+        caller.carries.set(Carries {
+            give: None,
+            ..carries
+        });
         receiver.context.registers[LABEL].set(label);
         caller.state.set(State::AwaitingReply);
         caller.calls.set(caller.calls.get() + 1);
         receiver.serve(caller);
     }
 
-    fn answer(&self, slot: &'a Slot<'a>, caller: &'a Thread<'a>) {
+    fn answer(&self, slot: &'a Slot<'a>, caller: &'a Thread<'a>, carries: Carries<'a>) {
         if let Some(thread) = self.running() {
             thread.send_message(caller);
         }
+        carries.give_to(caller.carries.replace(Carries::NOTHING));
         // Not that of this type, which would take the answer for lost.
         let deleted = slot.delete();
         debug_assert!(deleted.is_ok());
@@ -486,6 +572,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     fn end_wait(&self, thread: &'a Thread<'a>) {
         thread.through.set(None);
         thread.reply.set(None);
+        thread.carries.set(Carries::NOTHING);
         self.make_ready(thread);
     }
 

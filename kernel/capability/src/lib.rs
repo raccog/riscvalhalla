@@ -171,14 +171,21 @@ impl<'a> Slot<'a> {
         }
     }
 
+    /// What it has, if that can be copied.
+    pub fn to_copy(&self) -> Result<Capability<'a>, Error> {
+        match self.get().ok_or(Error::BadSlot)? {
+            Capability {
+                object: Object::Reply(_),
+                ..
+            } => Err(Error::BadArgument),
+            capability => Ok(capability),
+        }
+    }
+
     /// Copies it to an empty slot. The copy has no right that this has not.
     pub fn copy_to(&'a self, to: &'a Self, rights: u8) -> Result<(), Error> {
         to.expect_empty()?;
-        let capability = self.get().ok_or(Error::BadSlot)?;
-        if let Object::Reply(_) = capability.object {
-            return Err(Error::BadArgument);
-        }
-        self.derive(to, capability, rights);
+        self.derive(to, self.to_copy()?, rights);
         Ok(())
     }
 

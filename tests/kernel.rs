@@ -936,8 +936,15 @@ fn refuses_system_calls() {
             no_right,
         ),
         // Arguments.
-        (last(call(0x60, 5, &[0, 0, 0, 0, 0, 1])), bad_argument),
-        (last(call(0x61, 5, &[16, 1])), bad_argument),
+        // With slots of what is to be given and accepted.
+        (last(call(0x60, 5, &[0, 0, 0, 0, 0, -1])), bad_argument),
+        (last(call(0x60, 5, &[0, 0, 0, 0, 0, 16])), bad_slot),
+        (last(call(0x60, 5, &[0, 0, 0, 0, 0, 64])), bad_slot),
+        (last(call(0x60, 5, &[0, 0, 0, 0, 0, 5 << 8])), slot_in_use),
+        (last(call(0x61, 5, &[16, 13])), slot_in_use),
+        (last(call(0x61, 5, &[16, 16])), bad_argument),
+        (last(call(0x61, 5, &[16, 64])), bad_slot),
+        (last(call(0x61, 5, &[16, 1 << 8])), bad_slot),
         (last(call(0x61, 5, &[0, 0])), bad_slot),
         (last(call(0x61, 5, &[64, 0])), bad_slot),
         (last(call(0x61, 5, &[13, 0])), slot_in_use),
@@ -1045,6 +1052,14 @@ fn runs_the_testers() {
             "the memory is right\nprogram 3 exited with 0\n\
              there is no memory tagging\nprogram 1 exited with 0\n"
                 .into(),
+        ),
+        (
+            "hand",
+            format!(
+                "the capabilities are right\n{}the first program has its pages still\n{}",
+                stopped(3, DEVICES),
+                stopped(1, DEVICES + (1 << 20))
+            ),
         ),
     ];
     let with_tags = "\

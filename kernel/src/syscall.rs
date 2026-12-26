@@ -5,7 +5,7 @@
 
 use abi::{Error, operation, right};
 use capability::thread::signal::Notification;
-use capability::thread::{Endpoint, Thread};
+use capability::thread::{Carries, Endpoint, Thread};
 use capability::{Capability, Frame, Object, Slot, Table};
 
 use crate::user::Scheduler;
@@ -126,20 +126,18 @@ impl Call<'_> {
             }
             operation::ENDPOINT_CALL => {
                 let by = self.endpoint(slot, right::SEND)?;
-                if self.arguments[5] != 0 {
-                    return Err(Error::BadArgument);
-                }
-                self.scheduler.call(by.slot, by.endpoint, by.label);
+                let carries = self.carries(self.arguments[5])?;
+                self.scheduler
+                    .call(by.slot, by.endpoint, by.label, carries)?;
                 Ok(Outcome::Left)
             }
             operation::ENDPOINT_RECEIVE => {
                 let by = self.endpoint(slot, right::RECEIVE)?;
-                let [reply, reserved, ..] = self.arguments;
-                if reserved != 0 {
-                    return Err(Error::BadArgument);
-                }
+                let [reply, accept, ..] = self.arguments;
                 let reply = self.thread.table.slot(reply)?;
-                self.scheduler.receive(by.slot, by.endpoint, reply)?;
+                let accept = self.slot_or_none(accept)?;
+                self.scheduler
+                    .receive(by.slot, by.endpoint, reply, accept)?;
                 Ok(Outcome::Left)
             }
             operation::REPLY_SEND | operation::REPLY_SEND_AND_RECEIVE => {
@@ -148,16 +146,37 @@ impl Call<'_> {
                 };
                 allow(capability, right::SEND)?;
                 let slot = self.thread.table.slot(slot)?;
+                let slots = self.arguments[5];
                 if self.operation == operation::REPLY_SEND {
-                    self.scheduler.reply(slot, caller);
+                    let give = self.slot_or_none(slots)?;
+                    self.scheduler.reply(slot, caller, give)?;
                     return Ok(Outcome::Done(0));
                 }
-                let by = self.endpoint(self.arguments[5], right::RECEIVE)?;
+                let by = self.endpoint(slots & 0xff, right::RECEIVE)?;
+                let carries = self.carries(slots >> 8)?;
                 self.scheduler
-                    .reply_and_receive(slot, caller, by.slot, by.endpoint);
+                    .reply_and_receive(slot, caller, by.slot, by.endpoint, carries)?;
                 Ok(Outcome::Left)
             }
             _ => Err(Error::BadArgument),
+        }
+    }
+
+    /// Of `abi::slots`.
+    fn carries(&self, slots: usize) -> Result<Carries<'static>, Error> {
+        if slots >> 16 != 0 {
+            return Err(Error::BadArgument);
+        }
+        Ok(Carries {
+            give: self.slot_or_none(slots & 0xff)?,
+            accept: self.slot_or_none(slots >> 8)?,
+        })
+    }
+
+    fn slot_or_none(&self, number: usize) -> Result<Option<&'static Slot<'static>>, Error> {
+        match number {
+            0 => Ok(None),
+            _ => self.thread.table.slot(number).map(Some),
         }
     }
 

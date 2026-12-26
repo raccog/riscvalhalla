@@ -49,10 +49,12 @@ pub mod operation {
     /// can be mapped once.
     pub const FRAME_MAP: usize = 0x50;
     pub const FRAME_UNMAP: usize = 0x51;
-    /// Sends a message, and waits for the answer, which is another. a6 is to be 0.
+    /// Sends a message, and waits for the answer, which is another. a6 has the slots for
+    /// capabilities, see `slots`.
     pub const ENDPOINT_CALL: usize = 0x60;
     /// Takes an empty slot of the caller's table, and waits for a message. The slot then has the
-    /// capability to answer it, and a6 the label that it came with. a2 is to be 0.
+    /// capability to answer it, and a6 the label that it came with. a2 has
+    /// another empty slot, for a capability that may come with the message, or 0.
     pub const ENDPOINT_RECEIVE: usize = 0x61;
     /// Takes signals, bits 0 to 62, and gives them to the thread that the notification is bound to.
     pub const NOTIFICATION_SIGNAL: usize = 0x70;
@@ -64,11 +66,22 @@ pub mod operation {
     pub const IRQ_BIND: usize = 0x80;
     /// The interrupt can come again. It does so at once if the device still asks for it.
     pub const IRQ_ACKNOWLEDGE: usize = 0x81;
-    /// Answers with a message, once.
+    /// Answers with a message, once. a6 has the slot of a capability to give with it, or 0.
     pub const REPLY_SEND: usize = 0x90;
-    /// The same, and then receives from the endpoint in the slot that a6 has. The capability to
-    /// answer the next message comes into the same slot as this one's.
+    /// The same, and then receives from the endpoint in the slot that bits 0 to 7 of a6 have. Those
+    /// above are `slots`. The capability to answer the next message comes into the same slot as this
+    /// one's.
     pub const REPLY_SEND_AND_RECEIVE: usize = 0x91;
+}
+
+/// The slots of a capability to give with a message, and of one to accept with the next that
+/// comes, which has to be empty. Either can be 0, for none.
+///
+/// Who accepts gets a copy that descends from the one given, so that can be revoked. Nothing says
+/// whether one came but that the slot is not empty any more. If nobody accepts it, or the slot
+/// has been filled meanwhile, the message comes without it.
+pub const fn slots(give: usize, accept: usize) -> usize {
+    give | accept << 8
 }
 
 /// Where a program can have device pages.

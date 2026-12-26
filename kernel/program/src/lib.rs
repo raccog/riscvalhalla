@@ -110,8 +110,14 @@ pub fn exit(code: usize) -> ! {
 }
 
 pub fn call(endpoint: usize, message: Message) -> Result<Message, Error> {
+    call_with(endpoint, message, 0)
+}
+
+/// Gives a capability, accepts one with the answer, or both. The last argument is `abi::slots`.
+pub fn call_with(endpoint: usize, message: Message, slots: usize) -> Result<Message, Error> {
     let [a1, a2, a3, a4, a5] = message;
-    let answer = system_call(operation::ENDPOINT_CALL, endpoint, [a1, a2, a3, a4, a5, 0])?;
+    let registers = [a1, a2, a3, a4, a5, slots];
+    let answer = system_call(operation::ENDPOINT_CALL, endpoint, registers)?;
     Ok(split(answer).0)
 }
 
@@ -126,7 +132,14 @@ pub enum Received {
 
 /// The capability to answer a message comes into the slot `reply`.
 pub fn receive(endpoint: usize, reply: usize) -> Result<Received, Error> {
-    let registers = [reply, 0, 0, 0, 0, 0];
+    receive_with(endpoint, reply, 0)
+}
+
+/// A capability that comes with the message goes into the slot `accept`. It has to be empty, so a
+/// server has to delete what it does not want before it receives again. The sender chose what it
+/// is, so look at it with `inspect`.
+pub fn receive_with(endpoint: usize, reply: usize, accept: usize) -> Result<Received, Error> {
+    let registers = [reply, accept, 0, 0, 0, 0];
     received(ecall(operation::ENDPOINT_RECEIVE, endpoint, registers))
 }
 
@@ -143,8 +156,13 @@ fn received((status, x): (usize, Registers)) -> Result<Received, Error> {
 }
 
 pub fn reply(slot: usize, message: Message) -> Result<(), Error> {
+    reply_with(slot, message, 0)
+}
+
+/// Gives the capability in the slot `give`.
+pub fn reply_with(slot: usize, message: Message, give: usize) -> Result<(), Error> {
     let [a1, a2, a3, a4, a5] = message;
-    system_call(operation::REPLY_SEND, slot, [a1, a2, a3, a4, a5, 0]).map(|_| ())
+    system_call(operation::REPLY_SEND, slot, [a1, a2, a3, a4, a5, give]).map(|_| ())
 }
 
 pub fn reply_and_receive(
@@ -152,8 +170,19 @@ pub fn reply_and_receive(
     message: Message,
     endpoint: usize,
 ) -> Result<Received, Error> {
+    reply_and_receive_with(slot, message, endpoint, 0)
+}
+
+/// Gives a capability with the answer, accepts one with the next message, or both. The last
+/// argument is `abi::slots`.
+pub fn reply_and_receive_with(
+    slot: usize,
+    message: Message,
+    endpoint: usize,
+    slots: usize,
+) -> Result<Received, Error> {
     let [a1, a2, a3, a4, a5] = message;
-    let registers = [a1, a2, a3, a4, a5, endpoint];
+    let registers = [a1, a2, a3, a4, a5, endpoint | slots << 8];
     received(ecall(operation::REPLY_SEND_AND_RECEIVE, slot, registers))
 }
 

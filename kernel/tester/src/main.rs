@@ -7,6 +7,7 @@
 #![no_main]
 
 mod entropy;
+mod hand;
 mod heap;
 mod messages;
 mod network;
@@ -37,6 +38,7 @@ extern "C" fn _start() -> ! {
                 "tags" => tags::first(),
                 "network" | "loopback" => network::first(),
                 "heap" => heap::first(),
+                "hand" => hand::first(),
                 "entropy" => entropy::first(),
                 _ => messages::first(),
             }
@@ -44,6 +46,7 @@ extern "C" fn _start() -> ! {
         ("read", false) => reading::other(),
         ("tags", false) => tags::other(),
         ("heap", false) => heap::other(),
+        ("hand", false) => hand::other(),
         _ => messages::other(),
     }
 }

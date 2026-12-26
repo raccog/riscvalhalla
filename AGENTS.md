@@ -1249,6 +1249,14 @@ make viewer-kernel                               # build it and step through it
   they wait, as it may take over. So `only_call` in `program/` has the first program give up its own
   once a server has one, or the end of the server would go unnoticed. It cannot take the server's
   back after that.
+- A message or an answer can bring one capability (`abi::slots`, and `call_with` and the like in
+  `program/`). It is a copy that descends from the sender's, so the sender can revoke it. Only
+  `inspect` tells the receiver whether one came, and it has to look anyway, as the sender chose
+  what it is. The kernel copies when it delivers the message, from what is in the slot then.
+  - A server that accepts one has to empty the slot before it receives again. One that expects none
+    names no slot, so that its table cannot be filled.
+  - Do not map pages that came from a client that you do not trust. It can revoke them at any time,
+    and the next access then ends the server. Give the client pages of the server's instead.
 - `abi/` has what the kernel and programs agree on: the registers and numbers of system calls,
   rights, errors, and where the first program finds its capabilities. `syscall.rs` makes the
   calls. Each names a capability, and is checked in the order that the design says.
@@ -1265,10 +1273,12 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages, input, tags and the allocator by themselves, and also run on the board:
-  `make netboot ELF=target/kernel-signals.elf`. Their turns are shorter, for the RTL's sake.
+  signals, device pages, input, tags, the allocator and capabilities in messages by themselves,
+  and also run on the board: `make netboot ELF=target/kernel-signals.elf`. Their turns are
+  shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 2,397 cycles with warm caches (2026-12-25).
+  call takes, there and back: 2,745 cycles with warm caches (2026-12-26), of which 104 came with
+  the slots for capabilities.
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 
