@@ -111,6 +111,7 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
     };
     let mut deadline = time() + TIME_TO_LOG_IN;
     let mut is_leaving = false;
+    let mut has_exited = false;
     // After it has said that there is nothing, the network server signals when there is something.
     let mut has_news = true;
     // When the timer ends the wait, or nothing that is known.
@@ -144,11 +145,16 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
                 next_packet = again;
             }
         }
+        if is_leaving && !has_exited {
+            // Or `ssh` would take it for a connection that broke.
+            has_exited = session.exit()?;
+            has_moved |= has_exited;
+        }
         has_moved |= send_output(&mut session)?;
         if has_moved {
             continue;
         }
-        if is_leaving && session.to_send().is_empty() {
+        if has_exited && session.to_send().is_empty() {
             return Ok(());
         }
         let wake = next_packet.map_or(deadline, |at| at.min(deadline));

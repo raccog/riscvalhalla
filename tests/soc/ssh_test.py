@@ -132,7 +132,9 @@ def expect(what, got, want):
 
 def leave(client):
     client.process.stdin.write(b"exit\r")
-    client.end()
+    status, said = client.end()
+    if status != 0:
+        raise Error(f"after exit: status {status}, {said[-600:]!r}")
 
 
 def works(case, rng):

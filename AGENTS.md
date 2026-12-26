@@ -1384,10 +1384,12 @@ ssh <address>                                 # as any user
 
 - `ssh/` has a visitor's session, with nothing of the hardware, and `ssh-server/` is the program: the
   connection, the clock, the random numbers and the host key. The protocol and its cryptography are the
-  crate `sunset`'s, of exactly the version 0.6.0. **Read what a newer one changes before you take it:**
-  the server counts on what this one leaves to it. That has no limit on time or attempts, says nothing
-  of a wrong signature, and never ends a channel by itself, so `exit` closes the TCP connection and
-  `ssh` ends with status 255.
+  crate `sunset`'s, of exactly the commit in `ssh/Cargo.toml`, from between the versions 0.6.0 and the
+  next. In 0.6.0 a server cannot send an exit status, so `ssh` ended with status 255. The commit after
+  this one, 1c16551, breaks the window of a channel once much has been typed, which
+  `much_goes_through_unchanged` shows. **Read what a newer one changes before you take it:** the server
+  counts on what this one leaves to it. That has no limit on time or attempts, says nothing of a wrong
+  signature, and does not end a channel by itself.
 - Only keys of the type ssh-ed25519 can log in, no passwords. There is one session at a time, with a
   shell and nothing else: no commands, files or forwarding. A visitor has 30 seconds to log in and six
   attempts, and the next one waits for as long. A kernel with `SSH_KEYS` has no shell on port 23, and
