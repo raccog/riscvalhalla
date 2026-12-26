@@ -1,6 +1,6 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
 //! it was loaded, and that its capabilities allow what they should and nothing else. Then it
-//! starts the others: the console server, by which it prints, the Ethernet driver, the network
+//! starts the others: the console server, by which it prints, the entropy server, the Ethernet driver, the network
 //! server and the shells.
 
 #![no_std]
@@ -12,8 +12,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, inspect, label, move_slot, receive, revoke, set_timer, start,
-    start_console_server, start_ethernet_driver, start_network_server, start_network_shell,
-    start_shell, table,
+    start_console_server, start_entropy_server, start_ethernet_driver, start_network_server,
+    start_network_shell, start_shell, table,
 };
 
 const SPARE: usize = 16;
@@ -31,6 +31,10 @@ extern "C" fn _start() -> ! {
     check_capabilities();
     assert_eq!(start_console_server(), Ok(()));
     assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
+    // It ends at once where there are no ring oscillators, and else takes 175 ms to be ready. Only the
+    // network server waits for that.
+    let given = start_entropy_server(slot::SEVENTH_CAP_TABLE, slot::SEVENTH_THREAD);
+    assert_eq!(given, Ok(()));
     // It ends at once where there is no Ethernet, and the kernel says so before anything else is said.
     assert_eq!(start_ethernet_driver(), Ok(()));
     let has_network = start_network_server().unwrap();
@@ -70,7 +74,9 @@ fn check_capabilities() {
             | slot::ETHERNET_ENDPOINT
             | slot::NETWORK_ENDPOINT
             | slot::ENTROPY_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
-            slot::UART | slot::ETHERNET | slot::ENTROPY | slot::FRAMES => has(kind::FRAME, READ_WRITE),
+            slot::UART | slot::ETHERNET | slot::ENTROPY | slot::FRAMES => {
+                has(kind::FRAME, READ_WRITE)
+            }
             slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
             slot::NOTIFICATION
             | slot::ETHERNET_NOTIFICATION
@@ -82,17 +88,20 @@ fn check_capabilities() {
             | slot::THIRD_CAP_TABLE
             | slot::FOURTH_CAP_TABLE
             | slot::FIFTH_CAP_TABLE
-            | slot::SIXTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            | slot::SIXTH_CAP_TABLE
+            | slot::SEVENTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::SECOND_ADDRESS_SPACE
             | slot::THIRD_ADDRESS_SPACE
             | slot::FOURTH_ADDRESS_SPACE
             | slot::FIFTH_ADDRESS_SPACE
-            | slot::SIXTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
+            | slot::SIXTH_ADDRESS_SPACE
+            | slot::SEVENTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::SECOND_THREAD
             | slot::THIRD_THREAD
             | slot::FOURTH_THREAD
             | slot::FIFTH_THREAD
-            | slot::SIXTH_THREAD => has(kind::THREAD, right::CONTROL),
+            | slot::SIXTH_THREAD
+            | slot::SEVENTH_THREAD => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

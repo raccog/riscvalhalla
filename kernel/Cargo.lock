@@ -22,6 +22,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "entropy"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "program",
+ "random",
+]
+
+[[package]]
 name = "ethernet"
 version = "0.1.0"
 dependencies = [
@@ -33,15 +42,6 @@ dependencies = [
 [[package]]
 name = "frames"
 version = "0.1.0"
-
-[[package]]
-name = "entropy"
-version = "0.1.0"
-dependencies = [
- "abi",
- "program",
- "random",
-]
 
 [[package]]
 name = "heap"

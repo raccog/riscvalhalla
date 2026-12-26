@@ -76,7 +76,7 @@ const FRAMES_PAGES: usize = 16;
 const ENTROPY: Frame = Frame::new(0x100a_0000, 1);
 
 /// Where the first program has what each program is: its table, address space and thread.
-const PROGRAMS: [[usize; 3]; 6] = [
+const PROGRAMS: [[usize; 3]; 7] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -102,6 +102,11 @@ const PROGRAMS: [[usize; 3]; 6] = [
         slot::SIXTH_CAP_TABLE,
         slot::SIXTH_ADDRESS_SPACE,
         slot::SIXTH_THREAD,
+    ],
+    [
+        slot::SEVENTH_CAP_TABLE,
+        slot::SEVENTH_ADDRESS_SPACE,
+        slot::SEVENTH_THREAD,
     ],
 ];
 const _: () = assert!(OTHERS.len() < PROGRAMS.len());

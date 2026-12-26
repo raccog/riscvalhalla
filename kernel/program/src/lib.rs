@@ -256,7 +256,8 @@ pub fn start_entropy_server(table: usize, thread: usize) -> Result<(), Error> {
 }
 
 /// The same for the fourth program and the network server, if the driver is still there. Returns
-/// whether it is. Without it, all calls to the network server end with `Gone`.
+/// whether it is. Without it, all calls to the network server end with `Gone`. With the IP stack it
+/// asks the entropy server, which has to be started before.
 pub fn start_network_server() -> Result<bool, Error> {
     match call(slot::ETHERNET_ENDPOINT, [ethernet::ADDRESS, 0, 0, 0, 0]) {
         Ok(_) => {}
@@ -273,6 +274,7 @@ pub fn start_network_server() -> Result<bool, Error> {
         (slot::FRAMES, right::READ | right::WRITE),
         (slot::ETHERNET_ENDPOINT, right::SEND),
         (slot::ETHERNET_NOTIFICATION, right::SIGNAL),
+        (slot::ENTROPY_ENDPOINT, right::SEND),
     ] {
         copy_into(slot::FOURTH_CAP_TABLE, slot, slot, rights)?;
     }

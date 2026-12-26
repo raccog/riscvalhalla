@@ -248,8 +248,11 @@ def loopback(board, network, rng):
 
 
 def logs_in(board, network, rng):
-    """Someone logs in over TCP, asks for the address, and leaves by `exit`."""
-    wait_for(board, READY, 300)
+    """Someone logs in over TCP, asks for the address, and leaves by `exit`. The
+    simulated ring oscillators are good, so the network server has to have a random number."""
+    said = wait_for(board, READY, 300)
+    if b"no random numbers" in said or b"program 7" in said:
+        raise Error(f"the entropy server: {said!r}")
     visitor = Visitor(network, 40000)
     visitor.wait_for(b"password: ")
     with open(PASSWORD, "rb") as file:

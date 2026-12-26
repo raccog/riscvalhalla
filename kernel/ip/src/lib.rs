@@ -49,7 +49,8 @@ pub struct Stack {
 const _: () = assert!(size_of::<Stack>() <= 28 * 1024);
 
 impl Stack {
-    /// So far `random` is only the time since the start, so others may guess it.
+    /// Others must not guess `random`, but may work it out from the numbers that TCP starts from: what
+    /// makes those of it is no cryptographic generator.
     pub fn new(mac: [u8; 6], random: u64) -> Self {
         Self {
             mac,

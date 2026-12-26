@@ -1063,7 +1063,10 @@ of how random the real ones are.
 - The tests are those of NIST SP 800-90B, 4.4: 81 equal samples in a row, or 824 of 1,024 equal
   to the first. A third is ours, for patterns of up to 8 samples, which pass the other two. The
   limits are for 0.5 bits per sample and a false alarm in 2^40.
-- So far only `kernel-entropy.elf` has the server, a kernel for its tests, and no program uses it.
+- The network server asks for a random number before it starts, for the numbers that TCP starts from.
+  It says "there are no random numbers" and takes the time if it gets none, as in the simulator,
+  which has no such device. What `kernel/ip` makes of the number is no cryptographic generator
+  (splitmix64), so who sees two of those numbers can work out the next, with some 2^32 tries.
 - `make kernel-entropy-tests` boots that in ten simulations at once, with rings that are good, stuck,
   repeat or fail later, for a minute and a half. After a change to the tests of the samples, break
   one on purpose and see that this fails.
@@ -1073,10 +1076,12 @@ of how random the real ones are.
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs up to six programs in user mode. The first starts the others, and then only waits. The second
+runs up to seven programs in user mode. The first starts the others, and then only waits. The second
 drives the UART, and prints and reads for the others. The third drives the Ethernet controller, or
 simulates one. The fourth is the network server, which has the IP stack. The fifth is a login shell on
-the serial line, and the sixth the same on TCP port 23. The design, with the steps still to come, is in a document of its own:
+the serial line, and the sixth the same on TCP port 23. The seventh is the entropy server, which has
+random numbers; see "Random numbers" above. The design, with the steps still to come, is in a document
+of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
 ```
@@ -1106,7 +1111,7 @@ make viewer-kernel                               # build it and step through it
   once, and nothing is freed yet.
 - `init/` is the first program, `console/` the second, which is the UART's driver, `ethernet/` or
   `simulated-ethernet/` the third, `network/` the fourth, and `shell/` the fifth and the sixth, with
-  one copy of it in the image. They are crates of their own, with `program/` for what they share, and the kernel's image has their
+  one copy of it in the image, and `entropy/` the seventh. They are crates of their own, with `program/` for what they share, and the kernel's image has their
   ELF files. `user.rs` loads all and starts the first, which decides what the others may do. The
   viewer does not know the names of their functions.
 - Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
@@ -1136,6 +1141,7 @@ make viewer-kernel                               # build it and step through it
 - `target/kernel.elf` has the real driver. The simulator and the viewer have no Ethernet, so there the
   kernel says at the start that program 3 was stopped, by a store access fault at the controller's
   first register, and the rest goes on.
+  The same goes for program 7 and the ring oscillators, which `kernel-simulated.elf` lacks too.
 - `stand_in.rs` in `network/` can take the place of the IP stack: a `Stack` that sends back frames of the
   EtherType 0x88b5, with the addresses swapped. `make kernel STACK=echo` builds the kernel with it.
   `tools/board-frames` and most of `make kernel-net-tests` need that.

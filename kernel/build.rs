@@ -11,7 +11,7 @@ fn main() {
     let [here, target, out] =
         ["CARGO_MANIFEST_DIR", "TARGET", "OUT_DIR"].map(|name| variable(name).unwrap());
     println!("cargo:rerun-if-env-changed=KERNEL_PROGRAMS");
-    let default = ["init", "console", "ethernet", "network", "shell", "shell"]
+    let default = ["init", "console", "ethernet", "network", "shell", "shell", "entropy"]
         .map(|name| format!("{here}/target/{target}/release/{name}"));
     let files = variable("KERNEL_PROGRAMS").unwrap_or(default.join(":"));
 

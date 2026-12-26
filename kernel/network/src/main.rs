@@ -13,6 +13,8 @@ mod stand_in;
 
 use core::fmt::Write;
 
+#[cfg(not(feature = "echo"))]
+use abi::entropy;
 use abi::{DEVICES, TIME_HZ, TIMER, console, ethernet, network, right, slot};
 use frames::Shared;
 #[cfg(not(feature = "echo"))]
@@ -124,9 +126,11 @@ extern "C" fn _start() -> ! {
     };
     let [address, ..] = ask_driver(ethernet::ADDRESS);
     let [_, _, mac @ ..] = (address as u64).to_be_bytes();
+    // Before any frame can come, as this waits.
+    let random = random();
     let _ = writeln!(Server, "the network server is ready");
     ask_driver(ethernet::START);
-    serve(link, mac)
+    serve(link, mac, random)
 }
 
 /// Without a driver there is no network, and whoever asks for it is to be told so.
@@ -134,10 +138,29 @@ fn ask_driver(request: usize) -> Message {
     call(slot::ETHERNET_ENDPOINT, [request, 0, 0, 0, 0]).unwrap_or_else(|_| exit(1))
 }
 
-fn serve(link: Frames, mac: [u8; 6]) -> ! {
+/// For what others should not guess, such as the numbers that TCP starts from. The time will do if
+/// there is nothing better, as nothing else depends on it yet.
+#[cfg(not(feature = "echo"))]
+fn random() -> u64 {
+    match call(slot::ENTROPY_ENDPOINT, [entropy::RANDOM, 0, 0, 0, 0]) {
+        Ok([count, random, ..]) if count > 0 => random as u64,
+        _ => {
+            let _ = writeln!(Server, "there are no random numbers");
+            time() as u64
+        }
+    }
+}
+
+/// What sends back test frames has no use for one.
+#[cfg(feature = "echo")]
+fn random() -> u64 {
+    0
+}
+
+fn serve(link: Frames, mac: [u8; 6], random: u64) -> ! {
     // Keep `stack` out of the `NetServer` struct literal so it is initialized in place on the
     // stack without a second temporary copy.
-    let mut stack = Stack::new(mac, time() as u64);
+    let mut stack = Stack::new(mac, random);
     let mut server = NetServer {
         link,
         sessions: [None; MAX_SESSIONS],

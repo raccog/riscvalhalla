@@ -15,12 +15,13 @@ use riscvalhalla::{Access, Bus, Elf, Hart};
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
 const PROGRAM: &str = "\
+program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008
 program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
 there is no network
 hello from user mode, by way of the console server
 > ";
-/// The end of that, which is the shell's prompt. The Ethernet driver ends at the first use of the
-/// controller, as the simulator has none, and `without_pc` leaves out where that is.
+/// The end of that, which is the shell's prompt. The entropy server and the Ethernet driver end at the
+/// first use of their device, as the simulator has none, and `without_pc` leaves out where that is.
 const READY: &str = "by way of the console server\n> ";
 /// What is typed there, and what comes back.
 const TYPED: &str = "echo abc\r";
@@ -204,13 +205,14 @@ fn boots_in_the_simulator() {
 fn has_a_simulated_network() {
     const NET: &str = "net\naddress 10.0.2.15\n\
         4 frames received, 4 sent, 0 damaged, and some lost 0 times\n> ";
-    let start = "the network server is ready\nhello from user mode, by way of the console server\n> ";
+    let start = "program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008\n\
+        there are no random numbers\nthe network server is ready\nhello from user mode, by way of the console server\n> ";
     let elf = load("kernel-simulated.elf");
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
     run_on(&mut harts);
     type_in(&mut harts.current().bus, "net\r");
-    let said = run_on(&mut harts);
+    let said = without_pc(&run_on(&mut harts));
     assert_eq!(said, format!("{BEFORE}{start}{NET}"));
 
     // On the cores, it does so in lockstep.
@@ -223,7 +225,7 @@ fn has_a_simulated_network() {
             typed = true;
         }
     }
-    let said = output(&core.machine.system.bus);
+    let said = without_pc(&output(&core.machine.system.bus));
     assert_eq!(said, format!("{BEFORE}{start}{NET}"), "on the RTL");
 }
 
@@ -461,6 +463,7 @@ fn maps_no_more_than_it_should() {
     for (number, program) in (1..).zip(programs) {
         check_pages("kernel.elf", number, &load(program));
     }
+    check_pages("kernel.elf", 7, &load("entropy.elf"));
     // Which has what kernel.elf starts only with a network.
     let programs = ["simulated-ethernet.elf", "network.elf", "shell.elf"];
     for (number, program) in (3..).zip(programs) {
@@ -634,7 +637,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     // own interrupts, so they do not trap.
     assert_eq!(traps.remove(&(0, true, 3)), Some(1));
     assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
-    assert_eq!(traps.remove(&(0, false, 7)), Some(1), "the Ethernet driver");
+    assert_eq!(traps.remove(&(0, false, 7)), Some(2), "programs 3 and 7");
     // The UART's, and the end of a turn, can come while a program runs, but need not.
     traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
     assert_eq!(traps, BTreeMap::new());

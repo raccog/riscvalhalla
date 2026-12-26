@@ -218,7 +218,7 @@ viewer-linux:
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
 # The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf,
-# ethernet.elf, simulated-ethernet.elf, network.elf and shell.elf. It needs
+# ethernet.elf, simulated-ethernet.elf, network.elf, shell.elf and entropy.elf. It needs
 # `rustup target add riscv64imac-unknown-none-elf` once.
 #
 # The shell asks for the password in PASSWORD_FILE, which has to be outside of the repository, and
@@ -239,7 +239,7 @@ KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
 	cd kernel && PASSWORD_FILE='$(password)' \
 		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
-		-p shell $(network_features) && cargo build --release
+		-p shell -p entropy $(network_features) && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
@@ -248,10 +248,11 @@ kernel:
 	cp kernel/target/$(KERNEL_TARGET)/release/simulated-ethernet target/simulated-ethernet.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/entropy target/entropy.elf
 
 # The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
 # place of the driver.
-KERNEL_SIMULATED := init console simulated-ethernet network shell shell
+KERNEL_SIMULATED := init console simulated-ethernet network shell shell entropy
 kernel-simulated: kernel
 	cd kernel && KERNEL_PROGRAMS=$(call colons,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf)) \
 		cargo build --release --target-dir target/simulated
@@ -298,9 +299,9 @@ target/kernel-echo.elf: TEST_PASSWORD :=
 $(KERNEL_LOGINS): target/kernel-%.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
 		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
-		-p shell $(LOGIN_FEATURES) && \
+		-p shell -p entropy $(LOGIN_FEATURES) && \
 		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell)) \
+		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell entropy)) \
 		cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
