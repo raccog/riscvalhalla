@@ -11,7 +11,7 @@ use program::{
     start_console_server, time, unmap, wait, yield_turn,
 };
 
-use crate::settle;
+use crate::{await_end_of_other, settle, wait_for_first};
 
 const PAGE: usize = 4096;
 const READ_WRITE: u8 = right::READ | right::WRITE;
@@ -55,7 +55,7 @@ pub fn first() -> ! {
     settle();
     // The other program goes on, and is stopped.
     assert_eq!(reply(REPLY, [2, 0, 0, 0, 0]), Ok(()));
-    settle();
+    await_end_of_other();
 
     take_the_uart_back();
     exit(0)
@@ -188,6 +188,7 @@ pub fn other() -> ! {
         let answer = call(slot::ENDPOINT_2, [number, 0, 0, 0, 0]);
         assert_eq!(answer, Ok([number, 0, 0, 0, 0]));
     }
+    wait_for_first();
     assert_eq!(map(slot::UART, HERE, right::READ), Ok(()));
     status(HERE);
     assert_eq!(unmap(slot::UART), Ok(()));

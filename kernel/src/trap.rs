@@ -2,7 +2,7 @@
 
 use core::arch::global_asm;
 
-use crate::{csr, park, println, this_core};
+use crate::{cores, csr, park, println, this_core};
 
 global_asm!(include_str!("trap.S"), include_str!("entry.S"));
 
@@ -21,7 +21,7 @@ pub struct Registers([usize; 32]);
 /// Chooses the interrupts that end a `wait` or interrupt a program. The kernel itself always runs
 /// with them off.
 pub fn enable_interrupts() {
-    // Those of devices all go to core 0.
+    // Those of devices all go to core 0. The scheduler counts on that nowhere.
     let external = usize::from(this_core().id == 0) << EXTERNAL;
     // SAFETY: that is so, and `user_trap` takes them.
     unsafe { csr::write!("sie", 1 << SOFTWARE | 1 << TIMER | external) };
@@ -34,23 +34,29 @@ pub struct Pending {
     pub external: bool,
 }
 
-/// Waits for an interrupt, and does as `take_interrupts`.
-pub fn wait() -> Pending {
+/// Waits for an interrupt.
+pub fn sleep() {
     // SAFETY: it only waits. WFI also ends for an interrupt that could not be taken now.
     unsafe { core::arch::asm!("wfi") };
+}
+
+/// The same, and does as `take_interrupts`.
+pub fn wait() -> Pending {
+    sleep();
     take_interrupts()
 }
 
-/// For a core that has nothing to run.
+/// For a core that will never have anything to run again.
 pub fn idle() -> ! {
     loop {
         wait();
     }
 }
 
-/// Whether there is something for `take_interrupts`.
-pub fn interrupt_is_pending() -> bool {
-    csr::read!("sip") & csr::read!("sie") != 0
+/// Whether what takes long is to stop: there is something for `take_interrupts`, or for another core
+/// to do in the kernel.
+pub fn is_waited_for() -> bool {
+    csr::read!("sip") & csr::read!("sie") != 0 || cores::lock_is_wanted()
 }
 
 /// Does what an interrupt from another core asks for, if there is one. Returns the others.

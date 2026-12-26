@@ -9,7 +9,7 @@ use capability::Frame;
 use capability::memory::Space;
 
 use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, allocate_uncleared, clear, physical, pointer};
-use crate::{csr, tagging};
+use crate::{cores, csr, tagging};
 
 const VALID: usize = 1 << 0;
 const READ: usize = 1 << 1;
@@ -114,7 +114,7 @@ fn table_for(
     let mut table = root;
     for level in (level + 1..=2).rev() {
         let entry = entry(table, address, level);
-        // SAFETY: only core 0 changes tables, and these are of an address space that exists.
+        // SAFETY: only who has the lock changes tables, and these are of an address space that exists.
         table = unsafe {
             if *entry == 0 {
                 *entry = take()? >> 12 << 10 | VALID;
@@ -221,12 +221,13 @@ pub fn map_frame(
             permissions,
         );
     }
-    // All of it, as an SFENCE.VMA with an address leaves out what is known of the higher tables.
-    forget_space(space);
+    let mut old = cores::TRANSLATIONS;
     if permissions.0 & EXECUTE != 0 {
         // SAFETY: it has this core fetch what was written there.
         unsafe { core::arch::asm!("fence.i") };
+        old |= cores::CODE;
     }
+    forget(space, old);
     Ok(frame.mapped_at(space.number(), address))
 }
 
@@ -244,10 +245,16 @@ pub fn unmap_frame(frame: Frame, space: &Space) {
     forget_space(space);
 }
 
-/// Has the TLBs forget what they know of it. Other cores run no programs.
+/// Has the TLBs of all cores forget what they know of it.
 pub fn forget_space(space: &Space) {
+    forget(space, cores::TRANSLATIONS);
+}
+
+fn forget(space: &Space, old: u8) {
+    // All of it, as an SFENCE.VMA with an address leaves out what is known of the higher tables.
     // SAFETY: they look it up again.
     unsafe { core::arch::asm!("sfence.vma zero, {}", in(reg) asid(space.satp)) };
+    cores::tell_others(space.satp, old);
 }
 
 /// The entry for an address in a table of this level.

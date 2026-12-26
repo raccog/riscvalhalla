@@ -79,12 +79,12 @@ pub fn first() -> ! {
 
     // It calls once this one lets it.
     assert_eq!(ask(Request::Call), Ok([0, 0]));
-    yield_turn();
+    settle();
     assert_eq!(revoke(SEND_COPY), Ok(0));
     assert_eq!(ask(Request::Gone), Ok([1, 0]));
 
     // It receives now, and does so again once it can.
-    yield_turn();
+    settle();
     assert_eq!(revoke(RECEIVE_COPY), Ok(0));
     give_endpoint();
     assert_eq!(ask(Request::Gone), Ok([1, 1]));

@@ -1,5 +1,6 @@
 //! Has threads make objects of memory and take it back at random, with real memory that is used
-//! again. After each step, what is destroyed is overwritten, and nothing may refer to it.
+//! again. After each step, what is destroyed is overwritten, and nothing may refer to it. Two cores
+//! do so in turn, and one leaves a thread that the other destroys before that is gone.
 
 extern crate std;
 
@@ -11,7 +12,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::SLOTS;
-use crate::thread::Carries;
+use crate::thread::{CORES, Carries};
 
 const PAGE: usize = Frame::PAGE;
 /// So few that they run out.
@@ -25,6 +26,9 @@ struct State {
     mapped: BTreeSet<(usize, usize)>,
     left: usize,
     cleared: usize,
+    /// Which one is in the kernel, and whether it had the other leave its thread.
+    core: usize,
+    stopped: bool,
 }
 
 #[derive(Default, Clone)]
@@ -40,6 +44,20 @@ fn fill(page: usize, with: usize) {
 }
 
 impl Hardware for Machine {
+    fn core(&self) -> usize {
+        self.0.borrow().core
+    }
+
+    fn stop_core(&self, core: usize) {
+        let mut state = self.0.borrow_mut();
+        assert_ne!(core, state.core);
+        state.stopped = true;
+    }
+
+    fn interrupt(&self, core: usize) {
+        assert_ne!(core, self.core());
+    }
+
     fn unmap(&self, frame: Frame, space: &Space) {
         let (_, address) = frame.mapped().unwrap();
         assert!(
@@ -116,8 +134,8 @@ fn context() -> Context {
         registers: [const { Cell::new(0) }; 32],
         pc: Cell::new(0),
         status: Cell::new(0),
-        kernel_sp: 0,
-        kernel_tp: 0,
+        kernel_sp: Cell::new(0),
+        kernel_tp: Cell::new(0),
     }
 }
 
@@ -300,6 +318,7 @@ impl World {
         );
         let want = notifications.iter().map(|this| address(*this)).collect();
         same(&mut scheduler.notifications_for_test().map(address), want);
+        scheduler.check_next_timer();
 
         let is_slot = |slot: Slots| {
             let table = address(slot) / PAGE * PAGE;
@@ -501,6 +520,9 @@ impl World {
                     }
                     Some(Object::Notification(notification)) => {
                         let _ = scheduler.bind_thread(a, notification);
+                        if random.below(4) == 0 {
+                            scheduler.set_timer(notification, random.below(100));
+                        }
                         if random.below(2) == 0 {
                             let _ = scheduler.give_signals(notification, 1);
                         } else if !is_first {
@@ -528,19 +550,37 @@ struct Counts {
     /// Threads that were destroyed, by what they did then.
     ended: BTreeMap<&'static str, usize>,
     supplied: usize,
+    /// Threads that ran on the other core when they were destroyed.
+    left: usize,
 }
 
 #[test]
 fn leaves_nothing_behind() {
     let mut counts = Counts::default();
     let mut left = 0;
-    for seed in 1..=300 {
+    for seed in 1..=400 {
         let mut random = Random(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
         let mut world = World::new();
         for step in 1..=4000 {
             let did = world.scheduler.threads().map(|of| (address(of), of.does()));
             let did: Vec<_> = did.collect();
-            world.step(&mut random, &mut counts);
+            // The other goes on with what it does.
+            let core = random.below(CORES);
+            (
+                world.machine.0.borrow_mut().core,
+                world.machine.0.borrow_mut().stopped,
+            ) = (core, false);
+            world.scheduler.schedule();
+            let ran = world.scheduler.runs_elsewhere();
+            if world.scheduler.running().is_some() {
+                world.step(&mut random, &mut counts);
+            }
+            let stopped = world.machine.0.borrow().stopped;
+            assert_eq!(
+                stopped,
+                ran.is_some() && world.scheduler.runs_elsewhere().is_none()
+            );
+            counts.left += usize::from(stopped);
             let is_there: BTreeSet<_> = world.scheduler.threads().map(address).collect();
             for (thread, does) in did {
                 if !is_there.contains(&thread) {
@@ -568,7 +608,8 @@ fn leaves_nothing_behind() {
                 counts.supplied += 1;
                 world.scheduler.schedule();
             }
-            assert!(world.scheduler.running().is_some());
+            let runs = world.scheduler.running();
+            assert!(runs.or(world.scheduler.runs_elsewhere()).is_some());
         }
         left += world.machine.0.borrow().left;
     }
@@ -597,6 +638,7 @@ fn leaves_nothing_behind() {
         counts.started,
         counts.answered,
         counts.stale,
+        counts.left,
         left,
     ];
     assert!(

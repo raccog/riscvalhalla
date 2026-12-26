@@ -1,6 +1,7 @@
 //! Has threads do random things, and checks after each that all are where they should be, and that
 //! each call ends with its own answer or with `Gone`. Signals are not lost either, nor are the
-//! interrupts of a device whose driver has gone.
+//! interrupts of a device whose driver has gone. Two cores do so in turn, as only one at a time is in
+//! the kernel.
 
 extern crate std;
 
@@ -30,10 +31,24 @@ struct Source {
     asks: Cell<bool>,
 }
 
+/// With the number of the core that is in the kernel, and whether that has interrupted the other.
 #[derive(Default, Clone)]
-struct Plic(Rc<[Source; SOURCES]>);
+struct Plic(Rc<[Source; SOURCES]>, Rc<Cell<usize>>, Rc<Cell<bool>>);
 
 impl Hardware for Plic {
+    fn core(&self) -> usize {
+        self.1.get()
+    }
+
+    fn stop_core(&self, _: usize) {
+        unreachable!("threads end only themselves")
+    }
+
+    fn interrupt(&self, core: usize) {
+        assert_ne!(core, self.core());
+        self.2.set(true);
+    }
+
     fn unmap(&self, _: Frame, _: &Space) {
         unreachable!("there are no frames")
     }
@@ -108,6 +123,12 @@ struct Counts {
     /// Turns that an urgent thread interrupted, and times that those had used up their share.
     interrupted: usize,
     limited: usize,
+    /// Times that a core was interrupted because there was something to do, and that a thread which
+    /// an interrupt woke was left to one that slept.
+    woken: usize,
+    left_to_sleeper: usize,
+    /// Times that a thread became urgent which ran on the other core.
+    hurried: usize,
     /// Times that a caller went on with its turn, before others.
     went_on: usize,
     /// Calls where nobody could answer any more.
@@ -129,14 +150,18 @@ struct World {
     /// When the timer of each is due.
     timers: [usize; 2],
     time: usize,
-    /// By how much urgent threads have had more than half of any time in which others were ready.
-    excess: usize,
+    /// When each core was in the kernel last, and until when it is to be there again.
+    last: [usize; CORES],
+    deadlines: [usize; CORES],
+    /// By how much urgent threads have had more than half of any time in which others were ready, on
+    /// each core.
+    excess: [usize; CORES],
     /// How much of its turn each thread has had since it was at the back of the queue.
     used: [usize; THREADS],
     /// In whose turn each runs, if not in its own, and until the answer to which message.
     serves: [Option<(usize, usize)>; THREADS],
     /// Who ran at the last check.
-    ran: Option<usize>,
+    ran: Vec<usize>,
     /// The turns that each has got.
     turns: [usize; THREADS],
     /// Who was in the queue.
@@ -160,8 +185,8 @@ fn new_thread(id: usize) -> &'static Thread<'static> {
         registers: [const { Cell::new(0) }; 32],
         pc: Cell::new(0),
         status: Cell::new(0),
-        kernel_sp: 0,
-        kernel_tp: 0,
+        kernel_sp: Cell::new(0),
+        kernel_tp: Cell::new(0),
     };
     leak(Thread::new(
         id,
@@ -222,10 +247,12 @@ impl World {
             signals: [0; 2],
             timers: [usize::MAX; 2],
             time: 0,
-            excess: 0,
+            last: [0; CORES],
+            deadlines: [0; CORES],
+            excess: [0; CORES],
             used: [0; THREADS],
             serves: [None; THREADS],
-            ran: None,
+            ran: Vec::new(),
             turns: [0; THREADS],
             line: Vec::new(),
             threads: (0..THREADS).map(new_thread).collect(),
@@ -461,7 +488,9 @@ impl World {
             self.plic.0[source].asks.set(true);
         }
         let plic = self.plic.clone();
-        for (number, source) in plic.0.iter().enumerate() {
+        // Core 0 takes them all.
+        let sources = if plic.core() == 0 { &plic.0[..] } else { &[] };
+        for (number, source) in sources.iter().enumerate() {
             if source.asks.get() && source.enabled.get() && !source.claimed.replace(true) {
                 let bound = self.irqs[number].bound.get().unwrap();
                 let same = |of: &&Notification<'static>| std::ptr::eq(*of, bound.notification);
@@ -483,45 +512,108 @@ impl World {
         assert!(runs.is_some() || nobody_can);
         // An urgent one waits only for the limit.
         let urgent_waits = self.scheduler.urgent.first.get().is_some();
-        assert!(is_urgent(runs) || !urgent_waits || !self.scheduler.has_share());
+        let sleeper = self.scheduler.sleeper().is_some();
+        counts.left_to_sleeper += usize::from(!is_urgent(runs) && urgent_waits && sleeper);
+        assert!(is_urgent(runs) || !urgent_waits || !self.scheduler.has_share() || sleeper);
     }
 
-    /// Until the next trap, which comes at the deadline or before.
-    fn let_time_pass(&mut self, random: &mut Random, counts: &Counts) {
+    /// The core goes on with its thread, or sleeps.
+    fn leave(&mut self, counts: &mut Counts) {
         let scheduler = self.scheduler;
-        let until = (scheduler.deadline().saturating_sub(self.time)).min(2 * TURN);
+        let own = self.plic.core();
+        if scheduler.running().is_none() {
+            scheduler.sleep();
+        } else if let Some(core) = scheduler.core_to_wake() {
+            assert_ne!(core, own);
+            counts.woken += 1;
+            self.deadlines[core] = self.time;
+        }
+        self.deadlines[own] = scheduler.deadline();
+        if let Some(thread) = scheduler.running() {
+            let most = if thread.urgent.get() {
+                SHARE
+            } else {
+                thread.turn().left.get()
+            };
+            assert!(most > 0 && self.deadlines[own] <= self.time + most);
+            if thread.urgent.get() && scheduler.ready.first.get().is_none() {
+                // All others have had what they wanted.
+                self.excess[own] = 0;
+            }
+        }
+        if self.plic.2.take() {
+            counts.hurried += 1;
+            let other = 1 - own;
+            self.deadlines[other] = self.time;
+            // Up to then it ran in its turn.
+            let elapsed = self.time - std::mem::replace(&mut self.last[other], self.time);
+            let whose = scheduler.cores[other].running.get().unwrap().turn();
+            let most = TURN - whose.left.get();
+            self.used[whose.id] = (self.used[whose.id] + elapsed).min(most);
+        }
+
+        // Nobody waits for a core that could run it, unless that one is on its way.
+        let ready = scheduler.ready.first.get().is_some();
+        let urgent = scheduler.urgent.first.get().is_some();
+        let cores = scheduler.cores.iter().zip(self.deadlines);
+        let mut comes = cores.clone().filter(|(_, deadline)| *deadline <= self.time);
+        if comes.any(|(core, _)| core.does.get() != Does::NotThere) {
+            return;
+        }
+        for (core, _) in cores.filter(|(core, _)| core.does.get() != Does::NotThere) {
+            match core.running.get() {
+                None => assert!(!ready && !urgent, "it sleeps"),
+                Some(thread) => assert!(
+                    !urgent || thread.urgent.get() || !core.has_share(self.time),
+                    "an urgent one waits"
+                ),
+            }
+        }
+    }
+
+    /// Until the next trap, of either core, which comes at that one's deadline or before.
+    fn let_time_pass(&mut self, random: &mut Random, counts: &mut Counts) {
+        self.leave(counts);
+        let scheduler = self.scheduler;
+        let mut core = random.below(CORES);
+        if self.deadlines[core] == usize::MAX {
+            // It sleeps, and only interrupts can wake it.
+            core = 0;
+        }
+        let until = (self.deadlines[core].saturating_sub(self.time)).min(2 * TURN);
         let mut elapsed = match random.below(4) {
             0 => until,
             1 => random.below(until + 1),
             _ => random.below(until.min(SHARE / 10) + 1),
         };
+        let first = (0..CORES).min_by_key(|&core| self.deadlines[core]).unwrap();
+        if self.deadlines[first] < self.time + elapsed {
+            core = first;
+            elapsed = self.deadlines[first].saturating_sub(self.time);
+        }
         // The kernel takes some time too.
-        elapsed += random.below(LATE);
-        self.time += elapsed;
+        self.time += elapsed + random.below(LATE);
+        self.plic.1.set(core);
+        let elapsed = self.time - std::mem::replace(&mut self.last[core], self.time);
+        let excess = &mut self.excess[core];
         let urgent = scheduler
             .running()
             .is_some_and(|thread| thread.urgent.get());
         if !urgent {
-            self.excess = self.excess.saturating_sub(elapsed);
+            *excess = excess.saturating_sub(elapsed);
             if let Some(thread) = scheduler.running() {
                 let whose = thread.turn();
                 let serves = self.serves(thread.id).map(|(whose, _)| whose);
                 assert_eq!(whose.id, serves.unwrap_or(thread.id));
                 self.used[whose.id] += elapsed.min(whose.left.get());
-                let others = scheduler.ready.first.get().is_some();
-                assert!(!others || elapsed <= whose.left.get() + LATE);
             }
         } else if scheduler.ready.first.get().is_some() {
-            self.excess += elapsed;
+            *excess += elapsed;
             // Twice what they have more than half, as they can have the end of one period and the
-            // start of the next.
-            assert!(
-                self.excess <= 2 * SHARE + 40 * LATE,
-                "{} {counts:?}",
-                self.excess
-            );
+            // start of the next. And as much before the other core made somebody ready.
+            assert!(*excess <= 3 * SHARE + 40 * LATE, "{excess} {counts:?}");
         } else {
-            self.excess = 0;
+            *excess = 0;
         }
         scheduler.clock(self.time);
     }
@@ -551,7 +643,7 @@ impl World {
             } else {
                 assert!(!line[..place].iter().any(is_old), "it goes on");
                 let has_time = self.threads[id].turn().left.get() > 0;
-                assert!(has_time || self.ran == Some(id), "it goes to the back");
+                assert!(has_time || self.ran.contains(&id), "it goes to the back");
                 counts.went_on += usize::from(!stay.is_empty());
             }
         }
@@ -561,7 +653,10 @@ impl World {
                 self.serves[id] = None;
             }
         }
-        self.ran = self.scheduler.running().map(|thread| thread.id);
+        let cores = self.scheduler.cores.iter();
+        self.ran = (cores.filter_map(|core| core.running.get()))
+            .map(|thread| thread.id)
+            .collect();
         if let Some(thread) = self.scheduler.running()
             && let Some(place) = old.iter().position(|&id| id == thread.id)
             && !thread.urgent.get()
@@ -675,8 +770,10 @@ impl World {
             assert_eq!(thread.state.get(), state);
             places[thread.id] += 1;
         };
-        if let Some(thread) = self.scheduler.running() {
-            put(thread, State::Running);
+        for core in &self.scheduler.cores {
+            if let Some(thread) = core.running.get() {
+                put(thread, State::Running);
+            }
         }
         let queues = [
             (&self.scheduler.ready, false),
@@ -788,7 +885,7 @@ fn loses_no_thread_and_no_message() {
             let mut took_away = false;
             if world.scheduler.running().is_some() {
                 took_away = world.step(&mut random, &mut counts);
-            } else if !world.scheduler.can_be_woken() {
+            } else if !world.scheduler.can_be_woken() && world.scheduler.others_sleep() {
                 counts.stuck += 1;
                 break;
             }
@@ -813,6 +910,9 @@ fn loses_no_thread_and_no_message() {
         released,
         interrupted,
         limited,
+        woken,
+        left_to_sleeper,
+        hurried,
         went_on,
         closed,
         came,
@@ -833,6 +933,9 @@ fn loses_no_thread_and_no_message() {
         released,
         interrupted,
         limited,
+        woken,
+        left_to_sleeper,
+        hurried,
         went_on,
         closed,
         came,
@@ -849,7 +952,7 @@ fn shares_a_turn() {
     let world = World::new();
     let scheduler = world.scheduler;
     let state = || {
-        let left = scheduler.deadline() - scheduler.time.get();
+        let left = scheduler.deadline() - scheduler.core().time.get();
         (scheduler.running().unwrap().id, left)
     };
     let [server, client] = [0, 1].map(|id| {
@@ -892,7 +995,7 @@ fn interrupts_a_turn() {
         scheduler.clock(now);
         scheduler.schedule();
     };
-    let left = || scheduler.deadline() - scheduler.time.get();
+    let left = || scheduler.deadline() - scheduler.core().time.get();
     let slot = |number| world.threads[0].table.get().unwrap().slot(number).unwrap();
     let (notification, irq) = (world.notifications[0], world.irqs[0]);
     let slots = [slot(IRQS), slot(NOTIFICATIONS)];
@@ -923,9 +1026,9 @@ fn interrupts_a_turn() {
     assert_eq!((running(), left()), (1, TURN - TURN / 4 - SHARE));
 
     // A timer does not interrupt.
-    scheduler.set_timer(notification, scheduler.time.get() + 1);
+    scheduler.set_timer(notification, scheduler.core().time.get() + 1);
     pass(1);
-    scheduler.expire(scheduler.time.get());
+    scheduler.expire(scheduler.core().time.get());
     pass(0);
     assert_eq!(running(), 1);
     // But an interrupt gets it out of the ready queue.
@@ -979,7 +1082,7 @@ fn answers_while_urgent() {
     assert_eq!((running(), scheduler.deadline()), (1, TURN / 4 + TURN));
     scheduler.clock(scheduler.deadline());
     scheduler.schedule();
-    let left = scheduler.deadline() - scheduler.time.get();
+    let left = scheduler.deadline() - scheduler.core().time.get();
     assert_eq!((running(), left), (2, TURN - TURN / 4));
 }
 
@@ -1012,9 +1115,13 @@ fn has_no_limit_when_alone() {
 
     scheduler.interrupt(0);
     scheduler.schedule();
+    // To see whether another core has made somebody ready.
+    assert_eq!(scheduler.deadline(), SHARE);
+    scheduler.clock(SHARE);
+    scheduler.schedule();
     assert_eq!(scheduler.deadline(), SHARE + SHARE / 2);
     scheduler.clock(scheduler.deadline());
-    scheduler.expire(scheduler.time.get());
+    scheduler.expire(scheduler.core().time.get());
     scheduler.schedule();
     assert_eq!(scheduler.running().unwrap().id, 0);
     // The period's end, as the share is still whole.
@@ -1038,7 +1145,7 @@ fn leaves_the_turn_to_the_client() {
             .bind_irq(world.irqs[0], notification, 1, slots)
             .unwrap();
         let pass = |time: usize| {
-            scheduler.clock(scheduler.time.get() + time);
+            scheduler.clock(scheduler.core().time.get() + time);
             scheduler.schedule();
         };
         let (by, reply) = (slot(0, 1), slot(0, 9));
@@ -1063,7 +1170,7 @@ fn leaves_the_turn_to_the_client() {
                     .call(slot(1, 1), endpoint, 10, Carries::NOTHING)
                     .unwrap();
                 while running() != 0 {
-                    let time = scheduler.deadline() - scheduler.time.get();
+                    let time = scheduler.deadline() - scheduler.core().time.get();
                     had[running()] += time;
                     pass(time);
                 }
@@ -1291,4 +1398,137 @@ fn carries_capabilities() {
     scheduler.reply(mine[1], caller, Some(mine[0])).unwrap();
     assert_eq!(status(1), 0);
     assert!(carries_nothing(caller));
+}
+
+/// Two threads run at once, a third gets the core of whoever has had its turn, and a core sleeps only
+/// while nobody is ready.
+#[test]
+fn runs_on_two_cores() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let on = |core: usize| world.plic.1.set(core);
+    let running = || scheduler.running().map(|thread| thread.id);
+    // The other has not come yet.
+    assert_eq!((running(), scheduler.core_to_wake()), (Some(0), None));
+    assert!(scheduler.others_sleep());
+    on(1);
+    scheduler.clock(0);
+    scheduler.schedule();
+    assert_eq!(running(), Some(1));
+    scheduler.clock(TURN);
+    scheduler.schedule();
+    assert_eq!(running(), Some(2));
+    on(0);
+    assert!(!scheduler.others_sleep());
+    scheduler.clock(TURN);
+    scheduler.schedule();
+    assert_eq!(running(), Some(3));
+    // 0 and 1 are left, and get a new turn.
+    for (core, thread) in [(1, 1), (0, 0)] {
+        on(core);
+        scheduler.exit();
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(thread), None));
+        assert_eq!(scheduler.deadline(), 2 * TURN);
+    }
+
+    // Alone, one goes on, but looks after each turn whether somebody has come.
+    on(1);
+    let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
+    let (endpoint, reply) = (world.endpoints[0], slot(1, 9));
+    (scheduler.receive(slot(1, 1), endpoint, reply, None)).unwrap();
+    assert_eq!(running(), None);
+    scheduler.sleep();
+    on(0);
+    assert!(scheduler.others_sleep());
+    scheduler.clock(2 * TURN);
+    scheduler.schedule();
+    assert_eq!((running(), scheduler.deadline()), (Some(0), 3 * TURN));
+    assert_eq!(scheduler.core_to_wake(), None);
+    // Who receives a message runs where the caller did, and the caller where there is room.
+    (scheduler.call(slot(0, 1), endpoint, 0, Carries::NOTHING)).unwrap();
+    assert_eq!((running(), scheduler.core_to_wake()), (Some(1), None));
+    scheduler.reply(reply, world.threads[0], None).unwrap();
+    assert_eq!((running(), scheduler.core_to_wake()), (Some(1), Some(1)));
+    // It is on its way.
+    assert_eq!(scheduler.core_to_wake(), None);
+    assert!(!scheduler.others_sleep());
+    on(1);
+    scheduler.clock(2 * TURN);
+    scheduler.schedule();
+    assert_eq!(running(), Some(0));
+}
+
+/// It gets a core that sleeps, or that of a program, and if neither has any of its share left, the
+/// first where a period begins.
+#[test]
+fn finds_a_core_for_an_urgent_one() {
+    for sleeps in [false, true] {
+        let world = World::new();
+        let scheduler = world.scheduler;
+        let on = |core: usize| {
+            world.plic.1.set(core);
+            scheduler.clock(
+                scheduler
+                    .cores
+                    .iter()
+                    .map(|of| of.time.get())
+                    .max()
+                    .unwrap(),
+            );
+            scheduler.schedule();
+        };
+        let running = || scheduler.running().map(|thread| thread.id);
+        let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
+        // Both notifications are of drivers, 0 and 1, and the programs are 2 and 3.
+        for id in 0..2 {
+            assert_eq!(running(), Some(id));
+            let by = slot(id, NOTIFICATIONS + id);
+            let notification = world.notifications[id];
+            scheduler.bind_thread(by, notification).unwrap();
+            let slots = [slot(id, IRQS + id), by];
+            (scheduler.bind_irq(world.irqs[id], notification, 1, slots)).unwrap();
+            assert_eq!(scheduler.wait_for_signals(by, notification), Ok(None));
+        }
+        assert_eq!(running(), Some(2));
+        on(1);
+        assert_eq!(running(), Some(3));
+        if sleeps {
+            scheduler.exit();
+            scheduler.sleep();
+        }
+
+        on(0);
+        scheduler.interrupt(0);
+        scheduler.schedule();
+        if sleeps {
+            assert_eq!((running(), scheduler.core_to_wake()), (Some(2), Some(1)));
+            // There is nothing left for this core to do about it.
+            assert_eq!(scheduler.deadline(), TURN);
+            on(1);
+            assert_eq!((running(), scheduler.core_to_wake()), (Some(0), None));
+            continue;
+        }
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(0), None));
+        // The second goes where the other program is.
+        scheduler.interrupt(1);
+        scheduler.schedule();
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(0), Some(1)));
+        on(1);
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(1), None));
+        assert_eq!(scheduler.deadline(), SHARE);
+
+        // Each core has the limit for itself.
+        scheduler.clock(SHARE);
+        scheduler.schedule();
+        assert_eq!(running(), Some(3));
+        assert_eq!(scheduler.deadline(), PERIOD);
+        on(0);
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(2), None));
+        assert_eq!(scheduler.deadline(), PERIOD);
+        scheduler.clock(PERIOD);
+        scheduler.schedule();
+        assert_eq!((running(), scheduler.core_to_wake()), (Some(1), Some(1)));
+        on(1);
+        assert_eq!(running(), Some(0));
+    }
 }

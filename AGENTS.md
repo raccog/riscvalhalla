@@ -1118,8 +1118,7 @@ of how random the real ones are.
 
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
-core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs up to eight programs in user mode. The first starts the others, and then only waits. The second
+core at once, and goes on in S-mode with paging. Two cores run up to eight programs in user mode. The first starts the others, and then only waits. The second
 drives the UART, and prints and reads for the others. The third drives the Ethernet controller, or
 simulates one. The fourth is the network server, which has the IP stack. The fifth is a login shell on
 the serial line, and the sixth the same over SSH, or on TCP port 23. The seventh is the entropy
@@ -1145,11 +1144,29 @@ make viewer-kernel                               # build it and step through it
   with the registers, and stop that core. In the viewer, "Run to trap" gets there too.
 - The kernel runs with interrupts off. `wait` looks for them itself, and only a program is
   interrupted, so any trap from the kernel is a mistake. `sscratch` is 0 while it runs. When no
-  program can run, core 0 waits for the next interrupt in `next` of `user.rs`. "no program can go
-  on" comes only if no interrupt is bound and no timer is set, so not while there is a driver.
+  program can run, a core waits for the next interrupt in `next` of `user.rs`. "no program can go
+  on" comes only if no core runs one, no interrupt is bound and no timer is set, so not while there
+  is a driver.
+- A program can run on either core, and nothing says on which. The kernel has one lock, in `cores.rs`,
+  which a core has from soon after a trap until just before the program goes on. So the rest of the
+  kernel is written as for one core, and what programs do without the kernel runs at the same time.
+  - All threads that can run are in one queue. Who receives a call runs on the caller's core. All
+    interrupts of devices go to core 0. A thread that one wakes takes a core that sleeps, or else
+    pushes aside the program on the core that took the interrupt.
+  - What ends a thread, or takes a page from an address space, returns once no other core uses it any
+    more: `stop` in `cores.rs` interrupts that core, and waits until it has saved the program's
+    registers and left its address space. Each core has notes of what it has to forget before it next
+    runs a program. In a new place where the kernel changes page tables, use `paging::forget`.
+  - A core that has the lock for long keeps the other from its interrupts. So whatever works in pieces
+    asks `trap::is_waited_for` after each, which also says whether the other core wants the lock.
+  - Mistakes with stale translations show only in the simulator, as the RTL empties its whole TLB at each
+    SFENCE.VMA, and those with stale code only on the RTL. `cores.rs` in `tester/` is run on both.
+  - Two programs that compute do 1.9 times the work of one, and a call and its answer takes 2,912
+    cycles, where it was 2,882 with one core (RTL, 2026-12-26). Counters that are used by both cores in
+    the path of a call need cache lines of their own.
 - `println!` is for what the kernel itself reports, and writes to the UART behind the back of its
-  driver, `console/`. So that can come in the middle of a program's line. It has no lock, so only
-  core 0 may use it.
+  driver, `console/`. So that can come in the middle of a program's line. Use it only with the
+  kernel's lock.
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. The kernel takes pages for
   itself only at boot, and frees none.

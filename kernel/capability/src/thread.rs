@@ -29,9 +29,9 @@ pub struct Context {
     pub registers: [Cell<usize>; 32],
     pub pc: Cell<usize>,
     pub status: Cell<usize>,
-    /// What trap.S loads into sp and tp for the kernel.
-    pub kernel_sp: usize,
-    pub kernel_tp: usize,
+    /// What trap.S loads into sp and tp for the kernel: those of the core that it runs on.
+    pub kernel_sp: Cell<usize>,
+    pub kernel_tp: Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -270,8 +270,18 @@ impl Default for Endpoint<'_> {
     }
 }
 
+/// How many cores can run threads.
+pub const CORES: usize = 2;
+
 /// What the hardware has to do with capabilities.
 pub trait Hardware {
+    /// The number of the core that this runs on, below `CORES`.
+    fn core(&self) -> usize;
+    /// Has another core leave the thread that it runs. Once this returns, all registers of that one
+    /// are saved, and the core uses neither them nor its address space.
+    fn stop_core(&self, core: usize);
+    /// Has another core trap soon, if it does not at the moment.
+    fn interrupt(&self, core: usize);
     /// Of a frame that is mapped in this address space.
     fn unmap(&self, frame: Frame, space: &Space);
     /// Fills the page of this number with zeroes.
@@ -290,20 +300,43 @@ pub trait Hardware {
     fn disable(&self, source: usize);
 }
 
-/// Which thread runs, and which could. What waits is made to go on here too, so all changes to
-/// slots go through this.
-pub struct Scheduler<'a, H> {
-    ready: Queue<'a>,
-    /// Those that are ready and urgent.
-    urgent: Queue<'a>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Does {
+    /// It has not come yet, or there is none.
+    NotThere,
+    /// It runs a thread, or looks for one. That is also so once it was woken for that.
+    Runs,
+    /// Until an interrupt.
+    Sleeps,
+}
+
+/// What each core has of its own. On cache lines of its own, as the other writes to its part just as
+/// often.
+#[repr(align(64))]
+struct Core<'a> {
     running: Cell<Option<&'a Thread<'a>>>,
-    /// At the last trap.
+    /// At its last trap.
     time: Cell<usize>,
     /// Until when the period lasts, and how much of it urgent threads have had.
     period_end: Cell<usize>,
     spent: Cell<usize>,
+    does: Cell<Does>,
+}
+
+/// Which threads run, and which could. What waits is made to go on here too, so all changes to
+/// slots go through this.
+///
+/// Only one core at a time may use this and all that it refers to. A thread belongs to no core: any
+/// takes the first that is ready.
+pub struct Scheduler<'a, H> {
+    ready: Queue<'a>,
+    /// Those that are ready and urgent.
+    urgent: Queue<'a>,
+    cores: [Core<'a>; CORES],
     /// All that there are.
     notifications: Cell<Option<&'a Notification<'a>>>,
+    /// When the first of their timers is due.
+    next_timer: Cell<usize>,
     irqs: Cell<Option<&'a Irq<'a>>>,
     pub(crate) spaces: Cell<Option<&'a Space<'a>>>,
     threads: Cell<Option<&'a Thread<'a>>>,
@@ -320,11 +353,9 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         Self {
             ready: Queue::new(),
             urgent: Queue::new(),
-            running: Cell::new(None),
-            time: Cell::new(0),
-            period_end: Cell::new(0),
-            spent: Cell::new(0),
+            cores: [const { Core::new() }; CORES],
             notifications: Cell::new(None),
+            next_timer: Cell::new(usize::MAX),
             irqs: Cell::new(None),
             spaces: Cell::new(None),
             threads: Cell::new(None),
@@ -335,9 +366,24 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         }
     }
 
-    /// The thread to run. If there is none, `schedule` may find one after an interrupt.
+    /// The thread to run on this core. If there is none, `schedule` may find one after an interrupt.
+    #[inline(always)]
     pub fn running(&self) -> Option<&'a Thread<'a>> {
-        self.running.get()
+        self.core().running.get()
+    }
+
+    /// Looked up at each use, so it has to be cheap.
+    #[inline(always)]
+    fn core(&self) -> &Core<'a> {
+        &self.cores[self.hardware.core() % CORES]
+    }
+
+    fn others(&self) -> impl Iterator<Item = (usize, &Core<'a>)> {
+        let own = self.hardware.core();
+        self.cores
+            .iter()
+            .enumerate()
+            .filter(move |&(core, _)| core != own)
     }
 
     /// To be called once for each thread.
@@ -378,12 +424,23 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 
     /// Ends a thread wherever it is, and with it the answers that it owes, and what it could
-    /// receive. If it runs, nobody does then.
+    /// receive. If it runs, nobody does then on its core.
     pub(crate) fn stop(&self, thread: &'a Thread<'a>) {
         match thread.state.replace(State::Ended) {
             State::Ended => return,
             State::Stopped | State::Waiting => {}
-            State::Running => self.running.set(None),
+            State::Running => {
+                for (number, core) in self.others() {
+                    if core.runs(thread) {
+                        // It may be anywhere in the program, or already wait for its turn here.
+                        self.hardware.stop_core(number);
+                        core.running.set(None);
+                    }
+                }
+                if self.core().runs(thread) {
+                    self.core().running.set(None);
+                }
+            }
             State::Ready if thread.urgent.get() => self.urgent.remove(thread),
             State::Ready => self.ready.remove(thread),
             state @ (State::Calling | State::Receiving) => {
@@ -678,7 +735,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     fn switch_to(&self, thread: &'a Thread<'a>) {
         thread.state.set(State::Running);
-        self.running.set(Some(thread));
+        self.core().running.set(Some(thread));
     }
 }
 
@@ -733,6 +790,11 @@ impl<'a> Thread<'a> {
 
 #[cfg(test)]
 impl<'a, H: Hardware> Scheduler<'a, H> {
+    /// What another core runs.
+    pub(crate) fn runs_elsewhere(&self) -> Option<&'a Thread<'a>> {
+        self.others().find_map(|(_, core)| core.running.get())
+    }
+
     /// Each thread is in the queue that its state says, and those have no others.
     pub(crate) fn check_queues(&self, endpoints: &[&'a Endpoint<'a>], threads: &[&'a Thread<'a>]) {
         let mut queued = 0;
@@ -755,10 +817,13 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         };
         assert_eq!(queued, threads.iter().filter(waits).count());
         let running = |thread: &&&Thread| thread.state.get() == State::Running;
-        assert_eq!(
-            threads.iter().filter(running).count(),
-            usize::from(self.running().is_some())
-        );
+        for thread in threads {
+            let on = self.cores.iter().filter(|core| core.runs(thread)).count();
+            assert_eq!(on, usize::from(running(&thread)));
+        }
+        for thread in self.cores.iter().filter_map(|core| core.running.get()) {
+            assert!(threads.iter().any(|of| core::ptr::eq(*of, thread)));
+        }
     }
 }
 

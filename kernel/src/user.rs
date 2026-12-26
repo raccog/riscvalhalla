@@ -9,6 +9,7 @@ use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
 use capability::{Capability, Frame, Object, Table};
 
+use crate::cores::{self, Locked};
 use crate::memory::{PAGE, allocate, allocate_pages, clear, physical, pointer, take_rest};
 use crate::paging::{self, Permissions};
 use crate::trap::{INTERRUPT, describe};
@@ -18,23 +19,30 @@ use crate::{machine, plic, println, syscall, this_core, timer, trap};
 // has built before.
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
-/// The 64 KiB below this are a program's stack, and there is nothing below them.
-
 const ECALL: usize = 8;
-
-/// What only core 0 uses. Other cores run no programs until the kernel has a lock.
-struct Core0<T>(T);
-
-// SAFETY: that is so.
-unsafe impl<T> Sync for Core0<T> {}
 
 pub type Scheduler = thread::Scheduler<'static, Board>;
 
-static SCHEDULER: Core0<Scheduler> = Core0(Scheduler::new(Board));
+static SCHEDULER: Locked<Scheduler> = Locked(Scheduler::new(Board));
+/// The kernel has said so.
+static NOTHING_CAN_GO_ON: Locked<Cell<bool>> = Locked(Cell::new(false));
 
 pub struct Board;
 
 impl Hardware for Board {
+    #[inline(always)]
+    fn core(&self) -> usize {
+        this_core().id
+    }
+
+    fn stop_core(&self, core: usize) {
+        cores::stop(core);
+    }
+
+    fn interrupt(&self, core: usize) {
+        machine::interrupt(core);
+    }
+
     fn unmap(&self, frame: Frame, space: &Space) {
         paging::unmap_frame(frame, space);
     }
@@ -53,9 +61,8 @@ impl Hardware for Board {
 
     fn leave(&self, space: &Space) {
         // The kernel would lose its own pages once those of the tables are used again.
-        if SPACE.0.get() == space.satp {
-            SPACE.0.set(paging::kernel());
-            paging::switch(paging::kernel());
+        if cores::uses_space(space.satp) {
+            cores::leave_space();
         }
         paging::forget_space(space);
     }
@@ -72,9 +79,6 @@ impl Hardware for Board {
         plic::disable(source);
     }
 }
-
-/// The address space that this core is set up for.
-static SPACE: Core0<Cell<usize>> = Core0(Cell::new(0));
 
 unsafe extern "C" {
     /// In trap.S.
@@ -139,10 +143,19 @@ const SLOTS: [[usize; 3]; 8] = [
 ];
 const _: () = assert!(OTHERS.len() < SLOTS.len());
 
-/// Loads all programs, and runs the first, on this core. What comes after it, `user_trap`
-/// decides.
+/// For the other cores, once the first program is to run.
+pub fn join() -> ! {
+    cores::lock();
+    SCHEDULER.0.clock(timer::now());
+    // SAFETY: as in `run`.
+    unsafe { enter_user(next()) }
+}
+
+/// Loads all programs, and runs the first, on this core, which has the lock. What comes after it,
+/// `user_trap` decides.
 pub fn run() -> ! {
     let scheduler = &SCHEDULER.0;
+    scheduler.clock(timer::now());
     let first = load_program(1, &INIT);
 
     let create = |number, object, rights| {
@@ -249,15 +262,15 @@ struct Program {
 
 /// Of a thread that starts here.
 pub fn new_context(pc: usize) -> Context {
-    let core = this_core();
     Context {
         registers: [const { Cell::new(0) }; 32],
         pc: Cell::new(pc),
         // SRET goes to user mode, as SPP is 0, and turns interrupts on there, as SPIE is 1. With
         // FS at 0 floating-point instructions trap, as their registers are not saved.
         status: Cell::new(1 << 5),
-        kernel_sp: core.stack_top,
-        kernel_tp: physical(core),
+        // `next` writes these.
+        kernel_sp: Cell::new(0),
+        kernel_tp: Cell::new(0),
     }
 }
 
@@ -328,12 +341,18 @@ fn load(space: &Space, file: &[u8]) -> usize {
 /// running thread's `Context`. Returns that of the thread to run next.
 #[unsafe(no_mangle)]
 extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
+    cores::lock();
     let scheduler = &SCHEDULER.0;
-    let thread = scheduler.running().expect("nothing ran");
     scheduler.clock(timer::now());
     if cause & INTERRUPT != 0 {
         take_interrupts(trap::take_interrupts());
-    } else if cause == ECALL {
+        return next();
+    }
+    let Some(thread) = scheduler.running() else {
+        // Another core has ended it while this one waited for the lock.
+        return next();
+    };
+    if cause == ECALL {
         syscall::call(scheduler, thread);
     } else {
         println!(
@@ -360,7 +379,8 @@ fn take_interrupts(pending: trap::Pending) {
     }
 }
 
-/// Sets this core up for the thread that is to run, and waits until there is one.
+/// Sets this core up for the thread that is to run, and waits until there is one. Without the lock
+/// afterwards.
 fn next() -> *const Context {
     let scheduler = &SCHEDULER.0;
     let thread = loop {
@@ -368,24 +388,45 @@ fn next() -> *const Context {
         // Not in the time of a driver, which has little, and does not wait for this.
         if scheduler.is_dying() && !scheduler.running().is_some_and(Thread::is_urgent) {
             // The interrupt that may stop this comes as soon as a program runs, or below.
-            scheduler.clean_up(trap::interrupt_is_pending);
+            scheduler.clean_up(trap::is_waited_for);
             scheduler.schedule();
         }
         if let Some(thread) = scheduler.running() {
             break thread;
         }
+        // Others do not have to stop a core that sleeps.
+        cores::leave_space();
         timer::set(scheduler.deadline());
-        if !scheduler.can_be_woken() {
-            println!("no program can go on");
-            trap::idle()
+        let is_done = !scheduler.is_dying();
+        if is_done {
+            scheduler.sleep();
+            if scheduler.others_sleep() && !scheduler.can_be_woken() {
+                // Another core may still have a timer, which nothing needs now.
+                if !NOTHING_CAN_GO_ON.0.replace(true) {
+                    println!("no program can go on");
+                }
+                cores::unlock();
+                trap::idle()
+            }
         }
-        let pending = trap::wait();
+        cores::unlock();
+        if is_done {
+            // An interrupt that has come since ends it at once.
+            trap::sleep();
+        }
+        cores::lock();
         scheduler.clock(timer::now());
-        take_interrupts(pending);
+        take_interrupts(trap::take_interrupts());
     };
-    if SPACE.0.replace(thread.satp) != thread.satp {
-        paging::switch(thread.satp);
-    }
+    cores::use_space(thread.satp);
     timer::set(scheduler.deadline());
+    let core = this_core();
+    thread.context.kernel_sp.set(core.stack_top);
+    thread.context.kernel_tp.set(physical(core));
+    let other = scheduler.core_to_wake();
+    cores::unlock();
+    if let Some(other) = other {
+        machine::interrupt(other);
+    }
     &thread.context
 }

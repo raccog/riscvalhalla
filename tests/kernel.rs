@@ -131,11 +131,11 @@ fn patch_program(system: &mut Hart, elf: &Elf, instructions: &[u32]) {
     system.bus.load_bytes_into_dram(at, &bytes).unwrap();
 }
 
-/// Runs two harts of the simulator until this is so, when hart 0 has the bus.
+/// Runs two harts of the simulator until this is so of the one that has the bus.
 fn run_until(harts: &mut Harts, what: &str, mut so: impl FnMut(&mut Hart) -> bool) {
     for _ in 0..MAX_STEPS {
         harts.step();
-        if harts.current().id == 0 && so(harts.current()) {
+        if so(harts.current()) {
             return;
         }
     }
@@ -555,11 +555,14 @@ fn interrupts_a_program() {
         hart.regs.set(x, 0x0101_0101_0101_0101 * x as u64);
     }
     let (pc, before) = (hart.pc, hart.regs.snapshot());
+    assert_eq!(hart.id, 0);
     interrupt(hart);
-    let (_, again) = BEFORE.split_once('\n').unwrap();
-    run_until(&mut harts, "interrupted", has_said(&again.repeat(2)));
+    run_until(&mut harts, "interrupted", |hart| {
+        hart.id == 0 && hart.csrs.privilege == Privilege::Machine
+    });
     run_until(&mut harts, "in user mode", in_user_mode);
     let hart = harts.current();
+    assert_eq!(hart.id, 0);
     assert_eq!(hart.pc, pc);
     assert_eq!(hart.regs.snapshot(), before);
 }
@@ -760,14 +763,25 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     let said = without_pc(&output(&core.machine.system.bus));
     assert_eq!(said, format!("{BEFORE}{PROGRAM}{ANSWERED}"));
     assert_eq!(privilege, [1, 1], "supervisor mode");
-    // Core 1's interrupt of core 0 in machine mode, and system calls. The kernel looks for its
-    // own interrupts, so they do not trap.
-    assert_eq!(traps.remove(&(0, true, 3)), Some(1));
-    assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
-    assert_eq!(traps.remove(&(0, false, 7)), Some(2), "programs 3 and 7");
     assert_eq!(traps.remove(&(0, false, 5)), Some(1), "the board's secret");
-    // The UART's, and the end of a turn, can come while a program runs, but need not.
-    traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
+    // Programs run on both, and where each does depends on the time.
+    let mut both = |interrupt, cause| {
+        let on = [0, 1].map(|core| traps.remove(&(core, interrupt, cause)).unwrap_or(0));
+        assert!(
+            on.iter().sum::<u32>() < 10 || !on.contains(&0),
+            "{cause}: {on:?}"
+        );
+        on.iter().sum::<u32>()
+    };
+    assert!(both(false, 8) > 80, "system calls");
+    assert_eq!(both(false, 7), 2, "programs 3 and 7");
+    // In machine mode, when one has something to do for the other.
+    assert!(both(true, 3) > 2);
+    // That and the end of a turn can come while a program runs, but need not. The kernel looks for its
+    // own interrupts, so they do not trap. Core 0 has all of the UART's.
+    both(true, 1);
+    both(true, 5);
+    traps.remove(&(0, true, 9));
     assert_eq!(traps, BTreeMap::new());
 }
 
@@ -1159,6 +1173,65 @@ fn keeps_registers_in_a_system_call() {
     assert_eq!(harts.current().regs.snapshot(), expected);
 }
 
+/// Two programs run at once, and one core takes away what the other uses. On the RTL, where the time
+/// that it takes is as on the board, the last part runs only for a while.
+#[test]
+fn stops_what_runs_on_the_other_core() {
+    let elf = load("kernel-cores.elf");
+    let expected = format!(
+        "three get the same\nprogram 15 was stopped: load page fault, cause 13, at 0x, value \
+         {DEVICES:#x}\nwhat is unmapped is gone on both cores\none of two is left\n\
+         20 programs were stopped on the other core\n"
+    );
+    // Without what differs, which is how long one program that computes takes, and two at once.
+    let parts = |said: &str| {
+        let said = without_pc(said.strip_prefix(BEFORE).expect(said));
+        let (times, rest) = said.split_once('\n').unwrap();
+        let mut times = times.split(|c: char| !c.is_ascii_digit());
+        let mut next = || times.find(|part| !part.is_empty()).unwrap().parse::<u64>();
+        let (Ok(one), Ok(two)) = (next(), next()) else {
+            panic!("{said}")
+        };
+        (one, two, rest.to_string())
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut harts = Harts::new(system(&elf), 2);
+            let last = "program 1 exited with 0\n";
+            // It takes many more steps than others.
+            for _ in 0..50 * MAX_STEPS / 100_000 {
+                (0..100_000).for_each(|_| harts.step());
+                let said = output(&harts.current().bus);
+                if said.ends_with(last) || said.contains("panicked") {
+                    break;
+                }
+            }
+            let all = "all programs were stopped on the other core\n";
+            let said = output(&harts.current().bus);
+            assert_eq!(parts(&said).2, format!("{expected}{all}{last}"));
+        });
+        scope.spawn(|| {
+            let mut core = two_cores(system(&elf), 1);
+            let mut said = String::new();
+            while core.cycles() < 12 * MAX_CYCLES
+                && !said.ends_with("20 programs were stopped on the other core\n")
+            {
+                for _ in 0..1000 {
+                    core.step().unwrap_or_else(|message| panic!("{message}"));
+                }
+                said = output(&core.machine.system.bus);
+                assert!(!said.contains("panicked"), "{said}");
+            }
+            let (one, two, rest) = parts(&said);
+            assert_eq!(rest, expected);
+            assert!(
+                18 * two <= 20 * one,
+                "two do less than 1.8 times the work of one: {said}"
+            );
+        });
+    });
+}
+
 /// `tester` checks all that it can by itself, and says when it is done.
 #[test]
 fn runs_the_testers() {
@@ -1392,25 +1465,25 @@ fn reads_what_is_typed() {
 #[ignore = "it measures"]
 fn counts_the_cycles_of_a_call() {
     let mut core = two_cores(system(&load("kernel-exit.elf")), 16);
-    let program = |core: &RtlCore| core.csrs(0)[&SATP] >> 44 & 0xffff;
+    let program = |core: &RtlCore, hart| core.csrs(hart)[&SATP] >> 44 & 0xffff;
     let mut calls = Vec::new();
-    // The cycle and the instructions so far, and whether the other program has run.
-    let mut call = None;
+    // The cycle and the instructions so far, and whether the other program has run, on each core. Both
+    // programs run on one in a call, and that may be either.
+    let mut on = [None; 2];
     while core.cycles() < 800_000 {
         let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
-        let Some(commit) = commit.filter(|commit| commit.hart == 0) else {
-            continue;
-        };
-        let (cycle, instructions) = (core.cycles(), core.retired_by(0));
+        let Some(commit) = commit else { continue };
+        let call = &mut on[commit.hart];
+        let (cycle, instructions) = (core.cycles(), core.retired_by(commit.hart));
         let user = commit.privilege == 0;
-        if user && program(&core) == 1 {
+        if user && program(&core, commit.hart) == 1 {
             if let Some((start, before, true)) = call.take() {
                 calls.push((cycle - start, instructions - before));
             }
             if commit.trap.as_ref().is_some_and(|trap| trap.cause == 8) {
-                call = Some((cycle, instructions, false));
+                *call = Some((cycle, instructions, false));
             }
-        } else if let Some((_, _, other)) = &mut call
+        } else if let Some((_, _, other)) = call
             && user
         {
             *other = true;

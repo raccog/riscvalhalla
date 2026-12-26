@@ -16,8 +16,7 @@ pub fn is_available() -> bool {
     AVAILABLE.load(Relaxed)
 }
 
-/// Finds out whether there is tagging, and leaves it off. Only for core 0, as no other runs
-/// programs.
+/// Finds out whether there is tagging, and leaves it off. For each core, and all are the same.
 pub fn detect() {
     turn(true);
     // A core without tagging leaves the bits for that at 0. Its other CSRs would trap there.

@@ -4,9 +4,7 @@
 use core::fmt::Write;
 
 use abi::{Error, TIME_HZ, ethernet, network, slot};
-use program::{
-    Server, call, exit, read, start_ethernet_driver, start_network_server, time, yield_turn,
-};
+use program::{Server, call, exit, read, start_ethernet_driver, start_network_server, time};
 
 pub fn first() -> ! {
     assert_eq!(start_ethernet_driver(), Ok(()));
@@ -14,7 +12,9 @@ pub fn first() -> ! {
         exit(0)
     }
     assert_eq!(start_network_server(), Ok(true));
-    yield_turn();
+    // It answers once it has started the driver, and frames get through.
+    let answer = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
+    assert!(answer.is_ok());
     let _ = writeln!(Server, "tell me what to do");
     loop {
         let (bytes, count) = read().unwrap();

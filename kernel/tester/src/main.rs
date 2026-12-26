@@ -7,6 +7,7 @@
 #![no_main]
 
 mod build;
+mod cores;
 mod entropy;
 mod hand;
 mod heap;
@@ -16,8 +17,10 @@ mod reading;
 mod signals;
 mod tags;
 
-use abi::{TIME_HZ, right, slot};
-use program::{copy_into, inspect, start_console_server, time, yield_turn};
+use abi::{Error, TIME_HZ, right, slot};
+use program::{
+    Received, call, copy_into, inspect, receive, start_console_server, time, yield_turn,
+};
 
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
@@ -28,6 +31,10 @@ extern "C" fn _start() -> ! {
         let print = right::SEND;
         let given = copy_into(slot::THIRD_CAP_TABLE, slot::ENDPOINT, slot::ENDPOINT, print);
         assert_eq!(given, Ok(0));
+    }
+    if is_first && matches!(env!("SCENARIO"), "signals" | "tags" | "heap") {
+        let (table, from) = (slot::THIRD_CAP_TABLE, slot::ENDPOINT_3);
+        assert_eq!(copy_into(table, from, from, right::RECEIVE), Ok(0));
     }
     match (env!("SCENARIO"), is_first) {
         ("signals", true) => signals::first(),
@@ -41,6 +48,7 @@ extern "C" fn _start() -> ! {
                 "heap" => heap::first(),
                 "hand" => hand::first(),
                 "build" => build::first(),
+                "cores" => cores::first(),
                 "entropy" => entropy::first(),
                 _ => messages::first(),
             }
@@ -54,10 +62,26 @@ extern "C" fn _start() -> ! {
 }
 
 /// Lets the console server send all that it has, so that what the kernel says next does not get
-/// into the middle of that.
+/// into the middle of that. And others get to where they wait, which nothing tells.
 fn settle() {
-    let start = time();
-    while time() - start < TIME_HZ / 200 {
+    for _ in 0..10 {
         yield_turn();
+        // Without a system call, as others may want the kernel, and run on another core.
+        let start = time();
+        while time() - start < TIME_HZ / 2000 {}
     }
+}
+
+/// Has the other program go on from `wait_for_first`, and waits until it has ended. It ends without an
+/// answer, however that may be.
+fn await_end_of_other() {
+    settle();
+    assert_eq!(call(slot::ENDPOINT_3, [0; 5]), Err(Error::Gone));
+}
+
+/// In the other program, before it does what ends it.
+fn wait_for_first() {
+    const REPLY: usize = 30;
+    let received = receive(slot::ENDPOINT_3, REPLY);
+    assert_eq!(received, Ok(Received::Message([0; 5], 0)));
 }

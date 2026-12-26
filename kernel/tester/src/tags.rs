@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::slot;
 use program::{Server, exit, start, tags, yield_turn};
 
-use crate::settle;
+use crate::{await_end_of_other, settle, wait_for_first};
 
 /// More than one page of tags is for, which are 128 KiB.
 const SIZE: usize = 256 << 10;
@@ -83,8 +83,8 @@ pub fn first() -> ! {
     assert!(start(slot::THIRD_THREAD).is_ok());
     use_memory(1);
     let _ = writeln!(Server, "the tags are right");
-    // The other one is stopped meanwhile.
-    settle();
+    // The other one is stopped by a wrong tag.
+    await_end_of_other();
     use_memory(1);
     let _ = writeln!(Server, "the first program has its tags still");
     settle();
@@ -96,7 +96,7 @@ pub fn first() -> ! {
 
 pub fn other() -> ! {
     use_memory(2);
-    settle();
+    wait_for_first();
     let word = words(3).last().unwrap();
     // SAFETY: the tag is right the first time. Then that ends the program.
     unsafe {

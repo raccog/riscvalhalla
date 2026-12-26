@@ -68,12 +68,12 @@ unsafe extern "C" {
 }
 
 /// The words of pages that are mapped.
-fn words(address: usize, pages: usize) -> *mut [usize] {
+pub fn words(address: usize, pages: usize) -> *mut [usize] {
     core::ptr::slice_from_raw_parts_mut(address as *mut usize, pages * PAGE / 8)
 }
 
 /// Makes pages that have the same as the parent's at `from`, or zeroes.
-fn load(memory: usize, to: usize, pages: usize, from: Option<usize>) {
+pub fn load(memory: usize, to: usize, pages: usize, from: Option<usize>) {
     assert_eq!(retype(memory, kind::FRAME, to, pages), Ok(()));
     assert_eq!(copy(WINDOW, to, READ_WRITE), Ok(0));
     assert_eq!(map(WINDOW, HERE, READ_WRITE), Ok(()));
@@ -91,7 +91,7 @@ fn load(memory: usize, to: usize, pages: usize, from: Option<usize>) {
 }
 
 /// Where the parts of the image are: the code, the constants, and the data, which may be empty.
-fn parts() -> [(usize, usize); 3] {
+pub fn parts() -> [(usize, usize); 3] {
     let [constants, data, end] = [
         &raw const __rodata_start,
         &raw const __data_start,

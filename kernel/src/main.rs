@@ -4,6 +4,7 @@
 #![no_std]
 #![no_main]
 
+mod cores;
 mod csr;
 mod machine;
 mod memory;
@@ -24,8 +25,9 @@ unsafe extern "C" {
     safe fn park() -> !;
 }
 
-/// Also in entry.S and kernel.ld.
-const CORES: usize = 2;
+/// Also in entry.S and kernel.ld, which have 2.
+use capability::thread::CORES;
+const _: () = assert!(CORES == 2);
 
 /// What each core has of its own. entry.S makes these, and trap.S reads the last.
 #[repr(C)]
@@ -38,6 +40,7 @@ struct Core {
 }
 
 /// The `Core` that this runs on. Its address is in tp, which the compiler does not use.
+#[inline(always)]
 fn this_core() -> &'static Core {
     let core: *const Core;
     // SAFETY: entry.S puts it there, and trap.S when it comes from a program. None ever changes.
@@ -51,16 +54,17 @@ fn this_core() -> &'static Core {
 static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
 
 /// Where every core gets to in supervisor mode, on a stack of its own and with interrupts off,
-/// where they stay while the kernel runs. The others come once core 0 has interrupted them.
+/// where they stay while the kernel runs. The others come once core 0 has interrupted them, and wait
+/// for the lock, which that has until the first program runs.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main() -> ! {
     let core = this_core();
     if core.id != 0 {
         paging::enable();
         trap::enable_interrupts();
-        // Only core 0 prints, but for what stops a core, so that needs no lock yet.
+        tagging::detect();
         machine::interrupt(0);
-        trap::idle()
+        user::join()
     }
     println!("hello from supervisor mode");
     paging::make_kernel_tables();
@@ -68,6 +72,7 @@ extern "C" fn kernel_main() -> ! {
     plic::reset();
     tagging::detect();
     trap::enable_interrupts();
+    cores::lock();
     machine::interrupt(1);
     // Not for longer than a turn, as a design with one core has no core 1.
     timer::set(timer::now() + capability::thread::TURN);
@@ -77,10 +82,13 @@ extern "C" fn kernel_main() -> ! {
     user::run()
 }
 
-/// Another core has interrupted this one. Core 1 does so once, when it is ready.
+/// Another core has interrupted this one. Core 1 does so first when it is ready. Later all do, to have
+/// a core look for something to run, for which it is enough that it has trapped.
 fn interrupted() {
-    println!("core 1 is in supervisor mode too");
-    CORE_1_IS_UP.store(true, Relaxed);
+    if this_core().id == 0 && !CORE_1_IS_UP.load(Relaxed) {
+        println!("core 1 is in supervisor mode too");
+        CORE_1_IS_UP.store(true, Relaxed);
+    }
 }
 
 #[panic_handler]

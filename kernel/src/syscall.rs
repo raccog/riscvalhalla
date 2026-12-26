@@ -34,7 +34,7 @@ pub fn call(scheduler: &Scheduler, thread: &'static Thread<'static>) {
         Ok(Outcome::Done(result)) => thread.set_result(Ok(result)),
         Ok(Outcome::Left) => {}
         // Which then finds less to do. The interrupt is taken before that, as soon as user mode
-        // has interrupts on.
+        // has interrupts on, or the other core has the lock before.
         Ok(Outcome::Again) => thread.context.pc.set(pc),
         Err(error) => thread.set_result(Err(error)),
     }
@@ -220,7 +220,7 @@ impl Call<'_> {
             _ => return Err(Error::BadArgument),
         };
         let to = self.table.slot(to)?;
-        let stop = trap::interrupt_is_pending;
+        let stop = trap::is_waited_for;
         Ok(match self.scheduler.retype(from, to, new, pages, stop)? {
             true => Outcome::Done(0),
             false => Outcome::Again,
@@ -319,7 +319,7 @@ impl Call<'_> {
             operation::CAP_TABLE_MOVE => self.scheduler.move_slot(source()?, slot)?,
             operation::CAP_TABLE_DELETE => self.scheduler.delete(slot)?,
             operation::CAP_TABLE_REVOKE => {
-                if !self.scheduler.revoke(slot, trap::interrupt_is_pending)? {
+                if !self.scheduler.revoke(slot, trap::is_waited_for)? {
                     return Ok(Outcome::Again);
                 }
             }

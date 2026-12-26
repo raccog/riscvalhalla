@@ -13,7 +13,7 @@ use abi::slot;
 use program::memory::{Allocator, Memory};
 use program::{Server, exit, start, tags, yield_turn};
 
-use crate::settle;
+use crate::{await_end_of_other, wait_for_first};
 
 // By a name of its own, so that it is left out of the other scenarios.
 #[unsafe(link_section = ".tagged.heap")]
@@ -53,8 +53,8 @@ pub fn first() -> ! {
     assert!(start(slot::THIRD_THREAD).is_ok());
     use_memory(1);
     let _ = writeln!(Server, "the memory is right");
-    // The other one is stopped meanwhile.
-    (0..8).for_each(|_| settle());
+    // The other one is stopped by a wrong tag, if there are any.
+    await_end_of_other();
     if tags::random().is_none() {
         let _ = writeln!(Server, "there is no memory tagging");
         exit(0)
@@ -73,8 +73,7 @@ pub fn first() -> ! {
 
 pub fn other() -> ! {
     use_memory(2);
-    // The first says something now.
-    (0..4).for_each(|_| settle());
+    wait_for_first();
     if tags::random().is_none() {
         exit(0)
     }

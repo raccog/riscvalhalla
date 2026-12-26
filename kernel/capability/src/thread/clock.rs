@@ -4,10 +4,15 @@
 //!
 //! Each thread has its own rest of a turn, and gets a new one only at the back of the queue. Whoever
 //! serves another does so in that one's turn.
+//!
+//! All cores take from the same queues, and each has the limit for itself. What an interrupt wakes
+//! runs on a core that sleeps, if there is one, and otherwise on the one that took the interrupt.
+
+use core::cell::Cell;
 
 use abi::TIME_HZ;
 
-use super::{Hardware, Scheduler, State, Thread};
+use super::{Core, Does, Hardware, Scheduler, State, Thread};
 
 /// How long a program's turn is: 10 ms.
 pub const TURN: usize = TIME_HZ / 100;
@@ -17,6 +22,12 @@ pub const SHARE: usize = TIME_HZ / 1000;
 pub const PERIOD: usize = 2 * SHARE;
 
 impl<'a> Thread<'a> {
+    fn begin_turn(&self) {
+        self.left.set(TURN);
+        #[cfg(test)]
+        self.turns.set(self.turns.get() + 1);
+    }
+
     /// It works for this caller now, or for whoever that one works for.
     pub(super) fn serve(&'a self, caller: &'a Thread<'a>) {
         let whose = caller.turn();
@@ -44,17 +55,53 @@ impl<'a> Thread<'a> {
     }
 }
 
+impl<'a> Core<'a> {
+    pub(super) const fn new() -> Self {
+        Self {
+            running: Cell::new(None),
+            time: Cell::new(0),
+            period_end: Cell::new(0),
+            spent: Cell::new(0),
+            does: Cell::new(Does::NotThere),
+        }
+    }
+
+    pub(super) fn runs(&self, thread: &Thread<'a>) -> bool {
+        (self.running.get()).is_some_and(|running| core::ptr::eq(running, thread))
+    }
+
+    /// Begins a period if the last one is over.
+    fn renew_share(&self, now: usize) {
+        if now >= self.period_end.get() {
+            self.period_end.set(now + PERIOD);
+            self.spent.set(0);
+        }
+    }
+
+    pub(super) fn has_share(&self, now: usize) -> bool {
+        self.spent.get() < SHARE || now >= self.period_end.get()
+    }
+}
+
 impl<'a, H: Hardware> Scheduler<'a, H> {
     /// To be called at each trap, before anything else, with the time.
     pub fn clock(&self, now: usize) {
-        let elapsed = now - self.time.replace(now);
-        match self.running() {
+        let core = self.core();
+        core.does.set(Does::Runs);
+        self.count_time(core, now);
+    }
+
+    /// What a core has run since it was last looked at.
+    #[inline(always)]
+    fn count_time(&self, core: &Core<'a>, now: usize) {
+        let elapsed = now - core.time.replace(now);
+        match core.running.get() {
             Some(thread) if thread.urgent.get() => {
                 // It takes nothing from anybody while nobody else is ready.
                 if self.ready.first.get().is_some() {
-                    self.spent.set(self.spent.get() + elapsed);
+                    core.spent.set(core.spent.get() + elapsed);
                 }
-                self.renew_share();
+                core.renew_share(now);
             }
             Some(thread) => {
                 let left = &thread.turn().left;
@@ -64,19 +111,54 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         }
     }
 
-    /// Begins a period if the last one is over.
-    fn renew_share(&self) {
-        if self.time.get() >= self.period_end.get() {
-            self.period_end.set(self.time.get() + PERIOD);
-            self.spent.set(0);
-        }
-    }
-
     pub(super) fn has_share(&self) -> bool {
-        self.spent.get() < SHARE || self.time.get() >= self.period_end.get()
+        let core = self.core();
+        core.has_share(core.time.get())
     }
 
-    /// Decides who is to run now. To be called before a program goes on.
+    /// This core has nothing to run, and will wait for an interrupt.
+    pub fn sleep(&self) {
+        self.core().does.set(Does::Sleeps);
+    }
+
+    /// Whether no other core has a thread to run, or was woken to look for one.
+    pub fn others_sleep(&self) -> bool {
+        self.others().all(|(_, core)| core.does.get() != Does::Runs)
+    }
+
+    /// Another core that there is something to do for, which is to be interrupted. To be called
+    /// before a program goes on, after `schedule`.
+    #[inline(always)]
+    pub fn core_to_wake(&self) -> Option<usize> {
+        // Mostly nobody waits, and this is in the way of each call.
+        let urgent = self.urgent.first.get().is_some();
+        if !urgent && self.ready.first.get().is_none() {
+            return None;
+        }
+        self.find_core(urgent)
+    }
+
+    #[inline(never)]
+    fn find_core(&self, urgent: bool) -> Option<usize> {
+        if let Some((number, core)) = self.sleeper() {
+            // So that it is not woken for the next one too, or taken for one that will do nothing.
+            core.does.set(Does::Runs);
+            return Some(number);
+        }
+        let now = self.core().time.get();
+        let is_for = |core: &Core<'a>| {
+            (core.running.get()).is_some_and(|thread| !thread.urgent.get() && core.has_share(now))
+        };
+        let found = self.others().find(|&(_, core)| urgent && is_for(core));
+        found.map(|(number, _)| number)
+    }
+
+    pub(super) fn sleeper(&self) -> Option<(usize, &Core<'a>)> {
+        self.others()
+            .find(|(_, core)| core.does.get() == Does::Sleeps)
+    }
+
+    /// Decides who is to run now on this core. To be called before a program goes on.
     pub fn schedule(&self) {
         let others = self.ready.first.get().is_some();
         let Some(thread) = self.running() else {
@@ -86,31 +168,44 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             if others && !self.has_share() {
                 self.end_turn();
             }
-        } else if self.urgent.first.get().is_some() && self.has_share() {
+        } else if self.urgent.first.get().is_some() && self.has_share() && self.sleeper().is_none()
+        {
             // It goes on where it was.
             thread.state.set(State::Ready);
             self.ready.push_first(thread);
             self.next_turn();
-        } else if others && thread.turn().left.get() == 0 {
-            self.end_turn();
+        } else if thread.turn().left.get() == 0 {
+            match others {
+                true => self.end_turn(),
+                false => thread.turn().begin_turn(),
+            }
         }
     }
 
     /// When `schedule` could decide otherwise with no other cause than the time, or a timer is
     /// due. All ones is for never.
+    ///
+    /// A turn ends even if nobody is ready, as another core can make somebody so at any time, and
+    /// does not say so.
     pub fn deadline(&self) -> usize {
-        let now = self.time.get();
-        let others = self.ready.first.get().is_some();
-        let end = match self.running() {
-            Some(thread) if thread.urgent.get() && others => {
-                (now + SHARE.saturating_sub(self.spent.get())).min(self.period_end.get())
+        let core = self.core();
+        let now = core.time.get();
+        let end = match core.running.get() {
+            Some(thread) if thread.urgent.get() => match self.ready.first.get() {
+                Some(_) => {
+                    (now + SHARE.saturating_sub(core.spent.get())).min(core.period_end.get())
+                }
+                None => now + SHARE,
+            },
+            Some(thread) => {
+                let turn = now + thread.turn().left.get();
+                // If this core could run it now, another was woken for that.
+                match self.urgent.first.get() {
+                    Some(_) if !core.has_share(now) => turn.min(core.period_end.get()),
+                    _ => turn,
+                }
             }
-            Some(thread) if !thread.urgent.get() => {
-                let urgent = self.urgent.first.get().map(|_| self.period_end.get());
-                let turn = others.then_some(now + thread.turn().left.get());
-                urgent.into_iter().chain(turn).min().unwrap_or(usize::MAX)
-            }
-            _ => usize::MAX,
+            None => usize::MAX,
         };
         end.min(self.next_timer())
     }
@@ -124,11 +219,12 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 
     pub(super) fn next_turn(&self) {
-        self.running.set(None);
+        let core = self.core();
+        core.running.set(None);
         if (self.has_share() || self.ready.first.get().is_none())
             && let Some(thread) = self.urgent.pop()
         {
-            self.renew_share();
+            core.renew_share(core.time.get());
             self.switch_to(thread);
         } else if let Some(thread) = self.ready.pop() {
             self.switch_to(thread);
@@ -142,9 +238,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             self.urgent.push(thread);
         } else {
             thread.serves.set(None);
-            thread.left.set(TURN);
-            #[cfg(test)]
-            thread.turns.set(thread.turns.get() + 1);
+            thread.begin_turn();
             self.ready.push(thread);
         }
     }
@@ -167,7 +261,17 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 thread.urgent.set(true);
                 self.make_ready(thread);
             }
-            State::Running if !thread.urgent.replace(true) => self.renew_share(),
+            State::Running if !thread.urgent.get() => {
+                let now = self.core().time.get();
+                for (number, core) in self.others().filter(|(_, core)| core.runs(thread)) {
+                    // Until now it ran in its turn. That core has to look when its share ends.
+                    self.count_time(core, now.max(core.time.get()));
+                    self.hardware.interrupt(number);
+                }
+                thread.urgent.set(true);
+                let core = self.cores.iter().find(|core| core.runs(thread));
+                core.inspect(|core| core.renew_share(now));
+            }
             // Once it goes on, it finds the signal.
             _ => {}
         }

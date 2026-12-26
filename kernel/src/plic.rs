@@ -1,5 +1,5 @@
 //! The interrupt controller. The kernel keeps it, and gives programs only the interrupts of
-//! single sources. All of them go to core 0, which runs the programs.
+//! single sources. All of them go to core 0, but whichever core runs the driver completes them.
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -16,7 +16,7 @@ const CLAIM: usize = BASE + 0x20_1004;
 const SOURCES: usize = 16;
 
 fn read(register: usize) -> u32 {
-    // SAFETY: only this file uses these registers, and only core 0 gets here.
+    // SAFETY: only this file uses these registers, with the lock, or before other cores run.
     unsafe { read_volatile(register as *const u32) }
 }
 

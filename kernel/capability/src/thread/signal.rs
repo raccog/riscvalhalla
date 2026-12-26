@@ -92,6 +92,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     pub(crate) fn remove_notification(&self, notification: &'a Notification<'a>) {
         memory::remove(&self.notifications, notification, |of| &of.next);
+        self.find_next_timer();
     }
 
     fn notifications(&self) -> impl Iterator<Item = &'a Notification<'a>> + use<'a, H> {
@@ -105,6 +106,12 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     #[cfg(test)]
     pub(crate) fn notifications_for_test(&self) -> impl Iterator<Item = &'a Notification<'a>> {
         self.notifications()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_next_timer(&self) {
+        let timers = self.notifications().map(|this| this.timer.get());
+        assert_eq!(self.next_timer(), timers.min().unwrap_or(NEVER));
     }
 
     /// Whether something can still come that wakes a thread.
@@ -166,13 +173,23 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     /// All ones is for never.
     pub fn set_timer(&self, notification: &Notification<'a>, time: usize) {
-        notification.timer.set(time);
+        let old = notification.timer.replace(time);
+        if time < self.next_timer.get() {
+            self.next_timer.set(time);
+        } else if old == self.next_timer.get() {
+            self.find_next_timer();
+        }
     }
 
-    /// When `expire` is to be called next, or all ones.
+    /// When `expire` is to be called next, or all ones. This is asked for at each trap, too often to go
+    /// through all of them.
     pub fn next_timer(&self) -> usize {
+        self.next_timer.get()
+    }
+
+    fn find_next_timer(&self) {
         let timers = self.notifications().map(|this| this.timer.get());
-        timers.min().unwrap_or(NEVER)
+        self.next_timer.set(timers.min().unwrap_or(NEVER));
     }
 
     /// Gives the signals of all timers that are due.
@@ -184,6 +201,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 self.signal(notification, TIMER, false);
             }
         }
+        self.find_next_timer();
     }
 
     /// The running thread gives another these signals. If it is urgent, so is the other: that one
