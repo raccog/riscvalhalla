@@ -11,7 +11,7 @@ use crate::icmp;
 use crate::ipv4;
 use crate::tcp::{
     self, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, INITIAL_RTO, MAX_CONNECTIONS,
-    MAX_LISTENERS, MAX_RETRIES, MSS, RX_BUF_SIZE, TIME_WAIT_DURATION,
+    MAX_LISTENERS, MAX_RETRIES, MSS, RX_BUF_SIZE, TIME_WAIT_DURATION, TX_BUF_SIZE,
 };
 use crate::udp;
 use crate::{Connection, FRAME, Link, Stack, parse_ipv4};
@@ -2602,4 +2602,29 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
         assert_eq!(c_received.len(), to_send.len(), "seed {seed}: byte count mismatch");
         assert_eq!(c_received, to_send, "seed {seed}: echoed bytes corrupted");
     }
+}
+
+#[test]
+fn tcp_can_write_distinguishes_full_buffer_from_closed() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, 9, IP);
+    assert!(stack.listen(23));
+
+    let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 46_000, 23, 1_000, 4096, 0);
+    assert!(stack.can_write(conn));
+
+    // Fill the entire send buffer: write returns 0, but can_write is still true.
+    let full = vec![b'x'; TX_BUF_SIZE];
+    assert_eq!(stack.write(conn, &full), TX_BUF_SIZE);
+    assert_eq!(stack.write(conn, b"more"), 0);
+    assert!(stack.can_write(conn));
+
+    // After peer sends RST, can_write becomes false.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 46_000, 23, c_seq, s_seq, FLAG_RST, 0, None, &[],
+    ));
+    stack.poll(&mut link, 1_000);
+    assert!(!stack.can_write(conn));
+    stack.close(conn);
+    assert!(!stack.can_write(conn));
 }

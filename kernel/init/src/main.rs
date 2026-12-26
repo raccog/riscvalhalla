@@ -11,7 +11,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, inspect, label, move_slot, receive, revoke, set_timer, start,
-    start_console_server, start_network_server, start_shell, table, yield_turn,
+    start_console_server, start_network_server, start_network_shell, start_shell, table,
+    yield_turn,
 };
 
 const SPARE: usize = 16;
@@ -33,13 +34,18 @@ extern "C" fn _start() -> ! {
     assert_eq!(start_network_server(), Ok(()));
     yield_turn();
     let counters = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
-    if counters == Err(Error::Gone) {
+    let has_network = counters != Err(Error::Gone);
+    if !has_network {
         let _ = writeln!(Server, "there is no network");
     }
     let printed = writeln!(Server, "hello from user mode, by way of the console server");
     assert!(printed.is_ok());
     check_labels();
     assert_eq!(start_shell(), Ok(()));
+    let has_password = !option_env!("PASSWORD_FILE").unwrap_or("").is_empty();
+    if has_network && has_password {
+        assert_eq!(start_network_shell(), Ok(()));
+    }
     // It has nothing more to do. Nobody calls by this endpoint, so that is for good.
     let _ = receive(slot::ENDPOINT_2, SPARE);
     unreachable!()
@@ -61,18 +67,22 @@ fn check_capabilities() {
             }
             slot::UART | slot::ETHERNET => has(kind::FRAME, READ_WRITE),
             slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
-            slot::NOTIFICATION | slot::NETWORK_NOTIFICATION | slot::FOURTH_NOTIFICATION => {
-                has(kind::NOTIFICATION, SIGNAL_WAIT)
-            }
-            slot::SECOND_CAP_TABLE | slot::THIRD_CAP_TABLE | slot::FOURTH_CAP_TABLE => {
-                has(kind::CAP_TABLE, READ_WRITE)
-            }
-            slot::SECOND_ADDRESS_SPACE | slot::THIRD_ADDRESS_SPACE | slot::FOURTH_ADDRESS_SPACE => {
-                has(kind::ADDRESS_SPACE, right::MAP)
-            }
-            slot::SECOND_THREAD | slot::THIRD_THREAD | slot::FOURTH_THREAD => {
-                has(kind::THREAD, right::CONTROL)
-            }
+            slot::NOTIFICATION
+            | slot::NETWORK_NOTIFICATION
+            | slot::FOURTH_NOTIFICATION
+            | slot::FIFTH_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
+            slot::SECOND_CAP_TABLE
+            | slot::THIRD_CAP_TABLE
+            | slot::FOURTH_CAP_TABLE
+            | slot::FIFTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            slot::SECOND_ADDRESS_SPACE
+            | slot::THIRD_ADDRESS_SPACE
+            | slot::FOURTH_ADDRESS_SPACE
+            | slot::FIFTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
+            slot::SECOND_THREAD
+            | slot::THIRD_THREAD
+            | slot::FOURTH_THREAD
+            | slot::FIFTH_THREAD => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

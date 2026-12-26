@@ -31,7 +31,7 @@ const AFTER: &str = "no program can go on\n";
 const DEVICES: u64 = 0x1_8000_0000;
 const MAX_STEPS: u64 = 10_000_000;
 /// Whatever is to come has come long before.
-const MAX_CYCLES: u64 = 1_500_000;
+const MAX_CYCLES: u64 = 2_500_000;
 
 fn load(name: &str) -> Elf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

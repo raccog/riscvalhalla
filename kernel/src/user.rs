@@ -70,7 +70,7 @@ const ETHERNET: Frame = Frame::new(0x1009_0000, 16);
 const ETHERNET_IRQ: usize = 7;
 
 /// Where the first program has what each program is: its table, address space and thread.
-const PROGRAMS: [[usize; 3]; 4] = [
+const PROGRAMS: [[usize; 3]; 5] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -86,6 +86,11 @@ const PROGRAMS: [[usize; 3]; 4] = [
         slot::FOURTH_CAP_TABLE,
         slot::FOURTH_ADDRESS_SPACE,
         slot::FOURTH_THREAD,
+    ],
+    [
+        slot::FIFTH_CAP_TABLE,
+        slot::FIFTH_ADDRESS_SPACE,
+        slot::FIFTH_THREAD,
     ],
 ];
 const _: () = assert!(OTHERS.len() < PROGRAMS.len());
@@ -152,6 +157,7 @@ pub fn run() -> ! {
     ];
     create_device(slots, ETHERNET, ETHERNET_IRQ);
     create_notification(slot::FOURTH_NOTIFICATION);
+    create_notification(slot::FIFTH_NOTIFICATION);
 
     scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

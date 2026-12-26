@@ -273,7 +273,7 @@ target/kernel-login.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
 		cargo build --release --target-dir target/login -p init -p console -p network -p shell && \
 		programs=$(CURDIR)/kernel/target/login/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$$programs/init:$$programs/console:$$programs/network:$$programs/shell \
+		KERNEL_PROGRAMS=$$programs/init:$$programs/console:$$programs/network:$$programs/shell:$$programs/shell \
 		cargo build --release --target-dir target/login
 	@mkdir -p target
 	cp kernel/target/login/$(KERNEL_TARGET)/release/kernel $@

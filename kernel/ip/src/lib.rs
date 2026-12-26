@@ -162,6 +162,12 @@ impl Stack {
         self.tcp.read(from, bytes)
     }
 
+    /// Whether `to` is still open for writing (distinguishes a full send buffer from a closed
+    /// connection when `write` returns 0).
+    pub fn can_write(&self, to: Connection) -> bool {
+        self.tcp.can_write(to)
+    }
+
     /// Returns how many bytes it had room for.
     pub fn write(&mut self, to: Connection, bytes: &[u8]) -> usize {
         self.tcp.write(to, bytes)

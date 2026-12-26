@@ -1,7 +1,7 @@
 //! What is in the place of the IP stack in `ip/` until that is ready, behind the same functions. It
 //! sends back the frames of an experiment.
 
-use ip::{Buffer, FRAME, Link};
+use ip::{Buffer, Connection, FRAME, Link};
 
 /// Reserved for experiments.
 const ETHER_TYPE: [u8; 2] = [0x88, 0xb5];
@@ -27,6 +27,28 @@ impl Stack {
     pub fn address(&self) -> Option<[u8; 4]> {
         None
     }
+
+    pub fn listen(&mut self, _port: u16) -> bool {
+        false
+    }
+
+    pub fn accept(&mut self, _port: u16) -> Option<Connection> {
+        None
+    }
+
+    pub fn read(&mut self, _from: Connection, _bytes: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    pub fn can_write(&self, _to: Connection) -> bool {
+        false
+    }
+
+    pub fn write(&mut self, _to: Connection, _bytes: &[u8]) -> usize {
+        0
+    }
+
+    pub fn close(&mut self, _connection: Connection) {}
 
     /// Handles every frame that has come, and sends what is due. Returns the time in microseconds
     /// at which it has to be called again even if nothing comes.

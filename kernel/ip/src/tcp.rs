@@ -761,6 +761,20 @@ impl Tcp {
         }
     }
 
+    /// Whether `to` is an open connection that can still accept outgoing bytes (even if its send
+    /// buffer is temporarily full).
+    pub fn can_write(&self, to: Connection) -> bool {
+        let Some((idx, generation)) = decode_handle(to) else {
+            return false;
+        };
+        let Some(conn) = self.connections[idx].as_ref() else {
+            return false;
+        };
+        conn.generation == generation
+            && !conn.app_closed
+            && matches!(conn.state, ConnState::Established | ConnState::CloseWait)
+    }
+
     /// Queues as many bytes from `bytes` as fit in the send buffer, returning the count accepted.
     pub fn write(&mut self, to: Connection, bytes: &[u8]) -> usize {
         let Some(conn) = self.conn_mut(to) else {

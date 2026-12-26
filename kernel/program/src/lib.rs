@@ -9,7 +9,7 @@ use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
-use abi::{Error, console, operation, right, slot};
+use abi::{Error, console, network, operation, right, slot};
 
 /// a1 to a6, and a1 to a5 of a message.
 type Registers = [usize; 6];
@@ -246,21 +246,44 @@ pub fn start_network_server() -> Result<(), Error> {
 
 /// The same for the fourth program and the shell, on the serial line.
 pub fn start_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::FOURTH_CAP_TABLE,
+        slot::FOURTH_THREAD,
+        slot::FOURTH_NOTIFICATION,
+        slot::ENDPOINT,
+        4,
+    )
+}
+
+/// The same for the fifth program and the shell, over the network on TCP port 23.
+pub fn start_network_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::FIFTH_CAP_TABLE,
+        slot::FIFTH_THREAD,
+        slot::FIFTH_NOTIFICATION,
+        slot::NETWORK_ENDPOINT,
+        network::SHELL_PORT,
+    )
+}
+
+fn start_shell_instance(
+    table: usize,
+    thread: usize,
+    notification: usize,
+    terminal_endpoint: usize,
+    terminal_label: usize,
+) -> Result<(), Error> {
     const LABELLED: usize = 16;
-    /// Of the network server's endpoint. It is no TCP port, so it does not allow to use one.
-    const NO_PORT: usize = 1 << 16;
-    let table = slot::FOURTH_CAP_TABLE;
     for (to, from, number) in [
-        (slot::ENDPOINT, slot::ENDPOINT, 4),
-        (slot::STATUS, slot::NETWORK_ENDPOINT, NO_PORT),
+        (slot::ENDPOINT, terminal_endpoint, terminal_label),
+        (slot::STATUS, slot::NETWORK_ENDPOINT, network::NO_PORT),
     ] {
         label(LABELLED, from, right::SEND, number)?;
         copy_into(table, to, LABELLED, right::SEND)?;
         delete(LABELLED)?;
     }
-    let from = slot::FOURTH_NOTIFICATION;
-    copy_into(table, slot::SHELL_NOTIFICATION, from, right::WAIT)?;
-    start(slot::FOURTH_THREAD).map(|_| ())
+    copy_into(table, slot::SHELL_NOTIFICATION, notification, right::WAIT)?;
+    start(thread).map(|_| ())
 }
 
 /// What has been typed, by the console server. Waits until there is something.

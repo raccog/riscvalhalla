@@ -14,18 +14,74 @@ mod stand_in;
 
 use core::fmt::Write;
 
-use abi::{DEVICES, TIME_HZ, TIMER, network, right, slot};
+use abi::{DEVICES, TIME_HZ, TIMER, console, network, right, slot};
 use ethernet::{Ethernet, MAC};
+use ip::Connection;
 #[cfg(feature = "ip-stack")]
 use ip::Stack;
 use program::{
-    Message, Received, Server, acknowledge, bind_irq, bind_thread, exit, map, receive, reply, time,
+    Message, Received, Server, acknowledge, bind_irq, bind_thread, bytes, exit, map, move_slot,
+    receive, reply, time, words,
 };
 #[cfg(not(feature = "ip-stack"))]
 use stand_in::Stack;
 
-/// Where the capability to answer comes.
+/// Where the capability to answer comes, and from which slot on parked replies live.
 const REPLY: usize = 16;
+const WAITING: usize = 24;
+/// How many answers can wait at once (slots 24..32).
+const MOST_WAITING: usize = 8;
+/// Maximum active per-port byte-stream sessions.
+const MAX_SESSIONS: usize = 4;
+/// Close an idle TCP session after 10 minutes without incoming bytes.
+const IDLE_TIMEOUT_US: u64 = 10 * 60 * 1_000_000;
+
+#[derive(Clone, Copy)]
+struct Session {
+    port: u16,
+    conn: Connection,
+    idle_at: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Accept {
+        port: u16,
+    },
+    Read {
+        port: u16,
+    },
+    Print {
+        port: u16,
+        data: [u8; console::MOST],
+        count: usize,
+        sent: usize,
+    },
+}
+
+impl Pending {
+    fn port(&self) -> u16 {
+        match *self {
+            Self::Accept { port } | Self::Read { port } | Self::Print { port, .. } => port,
+        }
+    }
+
+    fn kind_index(&self) -> usize {
+        match self {
+            Self::Accept { .. } => 0,
+            Self::Read { .. } => 1,
+            Self::Print { .. } => 2,
+        }
+    }
+}
+
+struct NetServer {
+    link: Ethernet,
+    sessions: [Option<Session>; MAX_SESSIONS],
+    /// Oldest waiting requests first, each paired with its parked reply slot.
+    waiting: [Option<(Pending, usize)>; MOST_WAITING],
+    dirty: bool,
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
@@ -49,28 +105,46 @@ extern "C" fn _start() -> ! {
     serve(link)
 }
 
-fn serve(mut link: Ethernet) -> ! {
+fn serve(link: Ethernet) -> ! {
+    // Keep `stack` out of the `NetServer` struct literal so it is initialized in place on the
+    // stack without a second temporary copy.
     let mut stack = Stack::new(MAC, time() as u64);
+    let mut server = NetServer {
+        link,
+        sessions: [None; MAX_SESSIONS],
+        waiting: [None; MOST_WAITING],
+        dirty: false,
+    };
     let mut timer = None;
     loop {
-        // Before it acknowledges the interrupt. A frame that comes after the last look has set
+        // Before acknowledging the interrupt: a frame that arrives after the last poll sets
         // INT_SOURCE again.
-        let next = stack.poll(&mut link, microseconds());
-        if next != timer {
-            timer = next;
-            let at = next.map_or(usize::MAX, |next| next as usize * TIME_HZ / 1_000_000);
+        let now = microseconds();
+        let mut next = stack.poll(&mut server.link, now);
+        server.expire_idle(&mut stack, now);
+        server.serve_waiting(&mut stack, now);
+        if server.dirty {
+            server.dirty = false;
+            next = stack.poll(&mut server.link, microseconds());
+        }
+        let deadline = server.next_deadline(next);
+        if deadline != timer {
+            timer = deadline;
+            let at = deadline.map_or(usize::MAX, microseconds_to_ticks);
             let _ = program::set_timer(slot::NETWORK_NOTIFICATION, at);
         }
         let _ = acknowledge(slot::ETHERNET_IRQ);
         match receive(slot::NETWORK_ENDPOINT, REPLY) {
-            Ok(Received::Message(message, _)) => {
-                let _ = reply(REPLY, answer(&link, &stack, message));
+            Ok(Received::Message(message, label)) => {
+                if let Some(answer) = server.request(&mut stack, message, label, microseconds()) {
+                    let _ = reply(REPLY, answer);
+                }
             }
             Ok(Received::Signals(signals)) => {
                 if signals & TIMER != 0 {
                     timer = None;
                 }
-                link.clear_interrupts();
+                server.link.clear_interrupts();
             }
             // What it needs was taken away.
             Err(_) => exit(1),
@@ -79,28 +153,267 @@ fn serve(mut link: Ethernet) -> ! {
 }
 
 fn microseconds() -> u64 {
-    (time() * 1_000_000 / TIME_HZ) as u64
+    (u128::from(time() as u64) * 1_000_000 / TIME_HZ as u128) as u64
 }
 
-fn answer(link: &Ethernet, stack: &Stack, [request, ..]: Message) -> Message {
-    let counters = link.counters;
-    match request {
-        network::ADDRESS => {
-            let address = stack.address().map_or(0, u32::from_be_bytes);
-            [address as usize, 0, 0, 0, 0]
+fn microseconds_to_ticks(us: u64) -> usize {
+    let ticks = (u128::from(us) * TIME_HZ as u128).div_ceil(1_000_000);
+    ticks.min(usize::MAX as u128) as usize
+}
+
+fn number(answer: usize) -> Message {
+    [answer, 0, 0, 0, 0]
+}
+
+fn port_from_label(label: usize) -> Option<u16> {
+    (1..=usize::from(u16::MAX))
+        .contains(&label)
+        .then_some(label as u16)
+}
+
+impl NetServer {
+    fn session_index(&self, port: u16) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|slot| slot.is_some_and(|s| s.port == port))
+    }
+
+    fn insert_session(&mut self, session: Session) -> bool {
+        if let Some(slot) = self.sessions.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(session);
+            true
+        } else {
+            false
         }
-        network::COUNTERS => [
-            counters.received,
-            counters.sent,
-            counters.damaged,
-            counters.overruns,
-            0,
-        ],
-        // Only in the kernels that test, as anybody can ask for it.
-        network::FAULT if option_env!("SCENARIO").is_some() => {
-            // SAFETY: there is nothing, so this traps, which is what it is for.
-            [unsafe { core::ptr::read_volatile(core::ptr::without_provenance(8)) }; 5]
+    }
+
+    fn expire_idle(&mut self, stack: &mut Stack, now: u64) {
+        for slot in &mut self.sessions {
+            if let Some(session) = *slot
+                && now >= session.idle_at
+            {
+                stack.close(session.conn);
+                *slot = None;
+                self.dirty = true;
+            }
         }
-        _ => [0; 5],
+    }
+
+    fn next_deadline(&self, stack_next: Option<u64>) -> Option<u64> {
+        let idle = self
+            .sessions
+            .iter()
+            .flatten()
+            .map(|session| session.idle_at)
+            .min();
+        match (stack_next, idle) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn has_waiting(&self, port: u16, kind_index: usize) -> bool {
+        self.waiting
+            .iter()
+            .flatten()
+            .any(|(req, _)| req.port() == port && req.kind_index() == kind_index)
+    }
+
+    /// Handles an incoming message. Returns `Some(answer)` to reply immediately, or `None` if the
+    /// reply capability was parked in `self.waiting`.
+    fn request(
+        &mut self,
+        stack: &mut Stack,
+        [request, rest @ ..]: Message,
+        label: usize,
+        now: u64,
+    ) -> Option<Message> {
+        let counters = self.link.counters;
+        match (request % 256, request / 256) {
+            (console::LABEL, 0) => Some(number(label)),
+            (network::ADDRESS, 0) => {
+                let address = stack.address().map_or(0, u32::from_be_bytes);
+                Some(number(address as usize))
+            }
+            (network::COUNTERS, 0) => Some([
+                counters.received,
+                counters.sent,
+                counters.damaged,
+                counters.overruns,
+                0,
+            ]),
+            // Only in the kernels that test, as anybody can ask for it.
+            (network::FAULT, 0) if option_env!("SCENARIO").is_some() => {
+                // SAFETY: there is nothing, so this traps, which is what it is for.
+                Some([unsafe { core::ptr::read_volatile(core::ptr::without_provenance(8)) }; 5])
+            }
+            (console::CLOSE, 0) => {
+                let Some(port) = port_from_label(label) else {
+                    return Some(number(0));
+                };
+                if let Some(idx) = self.session_index(port) {
+                    let session = self.sessions[idx].take().unwrap();
+                    stack.close(session.conn);
+                    self.dirty = true;
+                }
+                Some(number(1))
+            }
+            (console::ACCEPT, 0) => {
+                let Some(port) = port_from_label(label) else {
+                    return Some(number(0));
+                };
+                if !stack.listen(port) {
+                    return Some(number(0));
+                }
+                let mut pending = Pending::Accept { port };
+                if !self.has_waiting(port, pending.kind_index())
+                    && let Some(answer) = self.try_pending(stack, &mut pending, now)
+                {
+                    return Some(answer);
+                }
+                self.park(pending)
+            }
+            (console::READ, 0) => {
+                let Some(port) = port_from_label(label) else {
+                    return Some(number(0));
+                };
+                let mut pending = Pending::Read { port };
+                if !self.has_waiting(port, pending.kind_index())
+                    && let Some(answer) = self.try_pending(stack, &mut pending, now)
+                {
+                    return Some(answer);
+                }
+                self.park(pending)
+            }
+            (console::PRINT, count @ 1..=console::MOST) => {
+                let Some(port) = port_from_label(label) else {
+                    return Some(number(0));
+                };
+                let mut pending = Pending::Print {
+                    port,
+                    data: bytes(rest),
+                    count,
+                    sent: 0,
+                };
+                if !self.has_waiting(port, pending.kind_index())
+                    && let Some(answer) = self.try_pending(stack, &mut pending, now)
+                {
+                    return Some(answer);
+                }
+                self.park(pending)
+            }
+            _ => Some(number(0)),
+        }
+    }
+
+    fn park(&mut self, pending: Pending) -> Option<Message> {
+        let Some(place) = self.waiting.iter().position(Option::is_none) else {
+            return Some(number(0));
+        };
+        let in_use = |slot: &usize| self.waiting.iter().flatten().any(|(_, by)| by == slot);
+        let Some(slot) = (WAITING..WAITING + MOST_WAITING).find(|slot| !in_use(slot)) else {
+            return Some(number(0));
+        };
+        if move_slot(slot, REPLY).is_err() {
+            return Some(number(0));
+        }
+        self.waiting[place] = Some((pending, slot));
+        None
+    }
+
+    /// Tries to advance or complete a single request. Returns `Some(answer)` when ready to reply.
+    fn try_pending(
+        &mut self,
+        stack: &mut Stack,
+        pending: &mut Pending,
+        now: u64,
+    ) -> Option<Message> {
+        match pending {
+            Pending::Accept { port } => {
+                let port = *port;
+                if self.session_index(port).is_some() {
+                    return None;
+                }
+                let conn = stack.accept(port)?;
+                if !self.insert_session(Session {
+                    port,
+                    conn,
+                    idle_at: now.saturating_add(IDLE_TIMEOUT_US),
+                }) {
+                    stack.close(conn);
+                    self.dirty = true;
+                    return Some(number(0));
+                }
+                // `nc` echoes locally, so the shell does not echo back.
+                Some(number(console::SHOWS_ITSELF))
+            }
+            Pending::Read { port } => {
+                let Some(idx) = self.session_index(*port) else {
+                    return Some(number(0));
+                };
+                let conn = self.sessions[idx].unwrap().conn;
+                let mut buf = [0u8; console::MOST];
+                let count = stack.read(conn, &mut buf)?;
+                if count == 0 {
+                    return Some(number(0));
+                }
+                self.sessions[idx].as_mut().unwrap().idle_at = now.saturating_add(IDLE_TIMEOUT_US);
+                self.dirty = true;
+                let [a, b, c, d] = words(&buf);
+                Some([count, a, b, c, d])
+            }
+            Pending::Print {
+                port,
+                data,
+                count,
+                sent,
+            } => {
+                let Some(idx) = self.session_index(*port) else {
+                    return Some(number(0));
+                };
+                let conn = self.sessions[idx].unwrap().conn;
+                if !stack.can_write(conn) {
+                    return Some(number(0));
+                }
+                let wrote = stack.write(conn, &data[*sent..*count]);
+                if wrote > 0 {
+                    *sent += wrote;
+                    self.dirty = true;
+                }
+                if *sent == *count {
+                    Some(number(*count))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn serve_waiting(&mut self, stack: &mut Stack, now: u64) {
+        let mut kept = [None; MOST_WAITING];
+        let mut kept_len = 0;
+        // Track (port, kind) pairs that are blocked so later queued requests on the same port keep
+        // their FIFO order.
+        let mut blocked: [(u16, usize); MOST_WAITING] = [(0, 0); MOST_WAITING];
+        let mut blocked_len = 0;
+
+        for (mut pending, slot) in core::mem::replace(&mut self.waiting, [None; MOST_WAITING])
+            .into_iter()
+            .flatten()
+        {
+            let key = (pending.port(), pending.kind_index());
+            let is_blocked = blocked[..blocked_len].contains(&key);
+            if !is_blocked && let Some(answer) = self.try_pending(stack, &mut pending, now) {
+                let _ = reply(slot, answer);
+                continue;
+            }
+            if !is_blocked {
+                blocked[blocked_len] = key;
+                blocked_len += 1;
+            }
+            kept[kept_len] = Some((pending, slot));
+            kept_len += 1;
+        }
+        self.waiting = kept;
     }
 }

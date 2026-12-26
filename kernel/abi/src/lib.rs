@@ -137,11 +137,16 @@ pub mod slot {
     pub const ETHERNET: usize = 36;
     pub const ETHERNET_IRQ: usize = 37;
     pub const NETWORK_NOTIFICATION: usize = 38;
-    /// What the shell is, and a notification for its timer.
+    /// What the serial shell is, and a notification for its timer.
     pub const FOURTH_CAP_TABLE: usize = 39;
     pub const FOURTH_ADDRESS_SPACE: usize = 40;
     pub const FOURTH_THREAD: usize = 41;
+    /// What the network shell is, and a notification for its timer.
+    pub const FIFTH_CAP_TABLE: usize = 42;
+    pub const FIFTH_ADDRESS_SPACE: usize = 43;
+    pub const FIFTH_THREAD: usize = 44;
     pub const FOURTH_NOTIFICATION: usize = 45;
+    pub const FIFTH_NOTIFICATION: usize = 46;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
     /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
@@ -179,6 +184,11 @@ pub mod network {
     pub const COUNTERS: usize = 64;
     /// Has it fault, in the kernels that test.
     pub const FAULT: usize = 65;
+    /// Label for the network server's endpoint that names no TCP port, allowing only status
+    /// requests.
+    pub const NO_PORT: usize = 1 << 16;
+    /// TCP port for the network login shell.
+    pub const SHELL_PORT: usize = 23;
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.
