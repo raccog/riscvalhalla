@@ -757,6 +757,10 @@ shows either of two cores, and `--check` runs in lockstep.
   finished. It looks up the PC in the ELF's DWARF line tables, or those of the symbol files
   for Linux. Where there is no source it uses the instructions of the core's `Timeline`.
   `make viewer-tests` builds `tests/debug/target.S` with line numbers to check both cores.
+- Source breakpoints (`viewer/src/source/breakpoints.rs`) use the file and line across
+  all cores, or the PC in the instruction view. Run, Run to and Run to trap check for
+  new instructions in commit on every cycle, even at slow speeds. Steps, simulator
+  skips and replay ignore breakpoints. Restart resolves the lines in the reloaded ELF.
 - "Memory" shows what is at an address, function, variable or register, of which it follows
   the value, and `satp` stands for its page table. It is RAM as programs see it
   (`Machine::system`), so also what is only in a cache yet, and as the last cycle leaves it: a

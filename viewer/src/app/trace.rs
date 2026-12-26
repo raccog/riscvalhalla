@@ -20,6 +20,7 @@ impl App {
     pub(super) fn start_trace(&mut self, ui: &Ui, watch: Watch) {
         let Some(sim) = &self.sim else { return };
         self.goal = None;
+        self.code.breaks.resume();
         self.report = None;
         self.error = None;
         match Trace::new(sim, watch) {

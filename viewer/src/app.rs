@@ -178,6 +178,9 @@ impl App {
         self.target_error = None;
         self.error = None;
         // Whatever it was, it may be right after a restart.
+        if self.source.as_ref() != Some(&source) {
+            self.code = SourceView::default();
+        }
         self.source = Some(source.clone());
         self.place = place.clone();
         if let Err(message) = self.load(&source, place) {
@@ -187,6 +190,10 @@ impl App {
 
     fn load(&mut self, source: &Source, place: Option<Place>) -> Result<(), String> {
         let program = Rc::new(Program::load(source)?);
+        let mut breaks = std::mem::take(&mut self.code.breaks);
+        breaks.reload(&program);
+        self.code = SourceView::default();
+        self.code.breaks = breaks;
         match place {
             Some(place) => {
                 self.skip = Some(Skip::new(program, &self.config, &place)?);
@@ -197,7 +204,6 @@ impl App {
                 self.skip = None;
             }
         }
-        self.code = SourceView::default();
         Ok(())
     }
 
@@ -261,6 +267,7 @@ impl App {
             && self.skip.is_none()
         {
             self.error = None;
+            self.code.breaks.resume();
             self.report = None;
             self.trace = None;
             sim.mark();
@@ -275,6 +282,7 @@ impl App {
             && self.skip.is_none()
         {
             self.error = None;
+            self.code.breaks.resume();
             self.report = None;
             self.trace = None;
             match sim.go_back(back) {
@@ -311,6 +319,7 @@ impl App {
     fn skip_to_target(&mut self) {
         let Some(sim) = &mut self.sim else { return };
         self.error = None;
+        self.code.breaks.resume();
         self.report = None;
         self.trace = None;
         match Skip::onward(sim, &Place::Code(self.target.clone())) {
@@ -341,6 +350,11 @@ impl App {
         let (Some(goal), Some(sim)) = (self.goal, &mut self.sim) else {
             return;
         };
+        let mut hit = None;
+        let mut stop = |sim: &Sim| {
+            hit = self.code.breaks.hit(sim);
+            hit.is_some()
+        };
         self.goal = match (goal, self.speed) {
             (Goal::Forever, Some(speed)) => {
                 self.owed += ui.input(|i| i.stable_dt).min(0.5) * speed as f32;
@@ -349,13 +363,23 @@ impl App {
                     self.owed -= cycles as f32;
                     // As if each were a step of its own.
                     sim.mark();
-                    sim.run(Goal::Cycles(cycles), FRAME);
+                    sim.run_until(Goal::Cycles(cycles), FRAME, &mut stop);
                 }
                 sim.ended.is_none().then_some(goal)
+            }
+            (Goal::Forever | Goal::Address { .. } | Goal::Trap { .. }, _) => {
+                sim.run_until(goal, FRAME, &mut stop)
             }
             _ if goal.is_back() => sim.run(goal, FRAME_BACK),
             _ => sim.run(goal, FRAME),
         };
+        if let Some(hart) = hit {
+            self.goal = None;
+            self.hart = hart;
+            self.view = View::Source;
+            self.code.center(hart);
+            return;
+        }
         let has_trapped = matches!(goal, Goal::Trap { .. }) && sim.ended.is_none();
         if self.goal.is_some() {
             ui.ctx().request_repaint();

@@ -692,12 +692,30 @@ impl Sim {
     /// Runs towards a goal for a limited time. Returns what is left of it, or None when it
     /// has been reached or the program has ended.
     pub fn run(&mut self, goal: Goal, budget: Duration) -> Option<Goal> {
-        let left = self.run_cycles(goal, budget);
+        self.run_until(goal, budget, |_| false)
+    }
+
+    pub(crate) fn run_until(
+        &mut self,
+        goal: Goal,
+        budget: Duration,
+        stop: impl FnMut(&Self) -> bool,
+    ) -> Option<Goal> {
+        let left = self.run_checking(goal, budget, stop);
         self.look_inside();
         left
     }
 
-    fn run_cycles(&mut self, mut goal: Goal, budget: Duration) -> Option<Goal> {
+    fn run_cycles(&mut self, goal: Goal, budget: Duration) -> Option<Goal> {
+        self.run_checking(goal, budget, |_| false)
+    }
+
+    fn run_checking(
+        &mut self,
+        mut goal: Goal,
+        budget: Duration,
+        mut stop: impl FnMut(&Self) -> bool,
+    ) -> Option<Goal> {
         // Asking for the time costs about as much as a few cycles.
         const BETWEEN_LOOKS: u64 = 64;
         let start = Instant::now();
@@ -713,6 +731,9 @@ impl Sim {
             };
             let stayed = matches!(goal, Goal::Address { hart, .. } if stays(self, hart));
             self.cycle();
+            if stop(self) {
+                return None;
+            }
             match &mut goal {
                 Goal::Forever | Goal::ToCycle(_) | Goal::ToFinish { .. } => {}
                 Goal::Address { hart, addr } => {

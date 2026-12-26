@@ -80,6 +80,12 @@ and opens the source files on disk. Build with `-g` and keep those files availab
 Use `make -B riscv-tests` once to rebuild older test binaries with line numbers.
 Where a line or file is missing, the pane shows recent instructions instead.
 
+Click an executable line in **Source** to set a breakpoint for all cores. A red
+dot marks the line in every pane. **Run** pauses when a core reaches the line
+in Commit and selects that core. Click the line again to remove the breakpoint,
+or use **Breakpoints** to remove one or clear them all. In the instruction view,
+click an instruction to break at its address. Breakpoints survive **Restart**.
+
 Right-click an integer or floating-point register or a value in **Memory** and
 choose **Find last change**. The viewer goes back to the cycle the value changed,
 selects the core that changed it and highlights the instruction in **Source**.

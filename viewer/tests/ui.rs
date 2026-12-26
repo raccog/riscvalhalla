@@ -1338,7 +1338,8 @@ fn linux_takes_commands() {
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
 /// VIEWER_SKIP, took VIEWER_TRAPS traps, of the kind VIEWER_KIND if there is one, and ran to
 /// VIEWER_TO. VIEWER_WATCH finds the last change to the named register or memory value.
-/// VIEWER_TRACE traces its inputs instead. This needs a GPU or a software Vulkan.
+/// VIEWER_TRACE traces its inputs instead. VIEWER_BREAK clicks a visible source
+/// line and runs to it. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -1438,6 +1439,17 @@ fn pictures() {
             if let Ok(node) = std::env::var("VIEWER_NODE") {
                 visit_writer(&mut harness, &node);
             }
+        }
+        if let Ok(line) = std::env::var("VIEWER_BREAK") {
+            harness
+                .get_all_by_label_contains(&line)
+                .next()
+                .unwrap()
+                .click();
+            harness.run();
+            harness.get_by_label("Run").click();
+            harness.run_steps(6);
+            assert!(!harness.state().is_running(), "did not reach {line}");
         }
         let picture = harness.render().unwrap();
         picture
@@ -2193,4 +2205,75 @@ fn traces_a_memory_cell_and_cancels_replay() {
             (0, None)
         ]
     );
+}
+
+#[test]
+fn a_source_breakpoint_stops_each_core_once_per_line() {
+    let Ok(elf) = std::env::var("VIEWER_DEBUG_ELF") else {
+        return;
+    };
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut harness = window(App::new(config, Some(Source::Elf(elf.into())), None));
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_by_label_contains(".globl _start").click();
+    harness.run();
+    assert!(says(&harness, "No instruction at target.S:"));
+    // la expands to two instructions. Continue must reach the other core.
+    harness.get_by_label_contains("la    sp, stacks").click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    harness.get_by_label("Restart").click();
+    harness.run();
+    let mut seen = [false; 2];
+    for _ in 0..2 {
+        harness.get_by_label("Run").click();
+        harness.run_steps(6);
+        assert!(!harness.state().is_running());
+        let hart = harness.state().hart();
+        assert!(says(
+            &harness,
+            &format!("Breakpoint · Core {hart} · target.S:")
+        ));
+        let sim = sim(&harness);
+        let start = sim.program.symbols.find("_start").unwrap();
+        assert_eq!(sim.probe(hart).stage(Stage::Commit).pc, start + 4);
+        seen[hart] = true;
+    }
+    assert_eq!(seen, [true, true]);
+    harness
+        .get_all_by_label_contains("la    sp, stacks")
+        .last()
+        .unwrap()
+        .click();
+    harness.run();
+    assert!(!says(&harness, "Breakpoints ("));
+}
+
+#[test]
+fn assembly_breakpoints_work_without_line_tables() {
+    let elf = Source::Elf(write_elf("breakpoints.elf", &SUM));
+    let mut harness = window(App::new(Config::default(), Some(elf), None));
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_all_by_label("80000000").last().unwrap().click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert!(says(&harness, "Breakpoint · Core 0 · 80000000"));
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, BASE);
+    harness.get_by_label("Breakpoints (1)").click();
+    harness.run();
+    harness.get_by_label("Clear all").click();
+    harness.run();
+    assert!(!says(&harness, "Breakpoints ("));
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert_eq!(sim(&harness).ended, Some(Ended::Passed));
 }

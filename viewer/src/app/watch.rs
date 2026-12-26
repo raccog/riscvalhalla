@@ -61,6 +61,7 @@ impl App {
     pub(super) fn start_search(&mut self, ui: &Ui, watch: Watch, previous: bool) {
         let Some(sim) = &self.sim else { return };
         self.goal = None;
+        self.code.breaks.resume();
         self.trace = None;
         self.error = None;
         if !previous {

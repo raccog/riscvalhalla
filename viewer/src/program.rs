@@ -19,7 +19,7 @@ use crate::symbols::Symbols;
 const DRAM_SIZE: u64 = 128 << 20;
 
 /// Where a program is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Source {
     Elf(PathBuf),
     /// The images are no ELF files, so the names of the functions come from elsewhere:

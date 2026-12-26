@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use addr2line::Context;
-use eframe::egui::{Align, Color32, Frame, Label, Layout, Rect, ScrollArea, Ui, vec2};
+use eframe::egui::{Align, Color32, Frame, Label, Layout, Rect, ScrollArea, Sense, Ui, vec2};
 use gimli::{Dwarf, EndianRcSlice, LittleEndian};
 use riscvalhalla::Elf;
 use riscvalhalla::rtl::handover::ROM;
@@ -13,6 +13,9 @@ use riscvalhalla::rtl::probe::{End, Stage, Timeline, Traced};
 
 use crate::app::{Palette, instruction, mono};
 use crate::sim::Sim;
+
+mod breakpoints;
+use breakpoints::{Breakpoints, Point};
 
 /// One per ELF, including the symbol files for Linux. addr2line reads the line tables
 /// of individual compilation units on demand.
@@ -73,6 +76,7 @@ fn current(timeline: &Timeline) -> Option<(&Traced, Option<Stage>)> {
 
 #[derive(Default)]
 pub(crate) struct SourceView {
+    pub breaks: Breakpoints,
     files: HashMap<PathBuf, Result<Vec<String>, String>>,
     panes: Vec<Pane>,
     center: Option<usize>,
@@ -109,6 +113,7 @@ impl SourceView {
         selected: &mut usize,
         writer: Option<(usize, Stage)>,
     ) {
+        self.breaks.controls(ui);
         let count = sim.config.harts;
         self.panes.resize_with(count, Pane::default);
         ui.columns(count, |columns| {
@@ -190,7 +195,9 @@ impl SourceView {
                     ui.add(Label::new(mono(title).strong()).truncate())
                         .on_hover_text(at.file.display().to_string());
                     ui.separator();
-                    pane.source(ui, lines, at, color, center);
+                    if let Some(point) = pane.source(ui, lines, at, color, center, &self.breaks) {
+                        self.breaks.toggle(point, &sim.program);
+                    }
                     return;
                 }
                 Ok(_) => "Line outside file",
@@ -209,7 +216,9 @@ impl SourceView {
         }
         ui.separator();
         pane.last = None;
-        assembly(ui, timeline, t, color, center);
+        if let Some(point) = assembly(ui, timeline, t, color, center, &self.breaks) {
+            self.breaks.toggle(point, &sim.program);
+        }
     }
 }
 
@@ -223,7 +232,8 @@ impl Pane {
         at: Location,
         color: Color32,
         center: bool,
-    ) {
+        breaks: &Breakpoints,
+    ) -> Option<Point> {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut scroll = ScrollArea::both().id_salt("source").auto_shrink(false);
         let y = (at.line - 1) as f32 * ROW;
@@ -235,25 +245,37 @@ impl Pane {
             let top = (y + (ROW - height) / 2.0).max(0.0);
             scroll = scroll.scroll_offset(vec2(0.0, top));
         }
+        let mut clicked = None;
         let shown = scroll.show_rows(ui, ROW, lines.len(), |ui, rows| {
             for i in rows {
-                row(
+                if row(
                     ui,
                     i + 1 == at.line,
                     color,
                     format!("{:>4}", i + 1),
                     &lines[i],
-                );
+                    breaks.marked(&at.file, i + 1),
+                ) {
+                    clicked = Some(Point::Line(at.file.clone(), i + 1));
+                }
             }
         });
         self.offset = shown.state.clamped_offset().y;
         self.last = Some(at);
+        clicked
     }
 }
 
 /// The instructions seen by this core, including any younger ones still in flight.
 /// In particular this works for compressed instructions and for code only in RAM.
-fn assembly(ui: &mut Ui, timeline: &Timeline, now: &Traced, color: Color32, center: bool) {
+fn assembly(
+    ui: &mut Ui,
+    timeline: &Timeline,
+    now: &Traced,
+    color: Color32,
+    center: bool,
+    breaks: &Breakpoints,
+) -> Option<Point> {
     let shown: Vec<_> = timeline
         .traced()
         .iter()
@@ -270,15 +292,33 @@ fn assembly(ui: &mut Ui, timeline: &Timeline, now: &Traced, color: Color32, cent
             (shown.len() as f32 * ROW - ui.available_height()).max(0.0),
         ));
     }
+    let mut clicked = None;
     scroll.show_rows(ui, ROW, shown.len(), |ui, rows| {
         for t in &shown[rows] {
             let op = instruction(t.insn, t.fetched, t.pc);
-            row(ui, t.id == now.id, color, format!("{:x}", t.pc), &op);
+            if row(
+                ui,
+                t.id == now.id,
+                color,
+                format!("{:x}", t.pc),
+                &op,
+                breaks.address(t.pc),
+            ) {
+                clicked = Some(Point::Address(t.pc));
+            }
         }
     });
+    clicked
 }
 
-fn row(ui: &mut Ui, active: bool, color: Color32, number: String, text: &str) {
+fn row(
+    ui: &mut Ui,
+    active: bool,
+    color: Color32,
+    number: String,
+    text: &str,
+    marked: bool,
+) -> bool {
     if active {
         let y = ui.next_widget_position().y;
         let rect = Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=y + ROW);
@@ -287,16 +327,39 @@ fn row(ui: &mut Ui, active: bool, color: Color32, number: String, text: &str) {
         ui.painter()
             .rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 0.0, color);
     }
-    ui.horizontal(|ui| {
+    let line = ui.horizontal(|ui| {
         ui.set_height(ROW);
-        ui.add_space(6.0);
+        ui.add_space(18.0);
         let number = mono(number);
-        ui.label(if active {
+        let number = if active {
             number.color(color)
         } else {
             number.weak()
-        });
+        };
+        ui.add(Label::new(number).selectable(false));
         let code = mono(text);
-        ui.add(Label::new(if active { code.strong() } else { code }).extend());
+        ui.add(
+            Label::new(if active { code.strong() } else { code })
+                .selectable(false)
+                .extend(),
+        );
     });
+    let dot = line.response.rect.left_center() + vec2(11.0, 0.0);
+    let response = line
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
+    let red = Palette::of(ui).pick(0xff6868, 0xc32635);
+    if marked {
+        ui.painter().circle_filled(dot, 4.5, red);
+    } else if response.hovered() {
+        ui.painter().circle_stroke(dot, 4.5, (1.5, red));
+    }
+    response
+        .on_hover_text(if marked {
+            "Remove breakpoint"
+        } else {
+            "Break here on any core"
+        })
+        .clicked()
 }
