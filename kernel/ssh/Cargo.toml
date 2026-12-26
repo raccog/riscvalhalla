@@ -1,0 +1,23 @@
+# An SSH connection as the board's server has it, with nothing of the hardware, so that its tests run
+# on the host. The protocol and its cryptography are from others: see THIRD-PARTY.md.
+[package]
+name = "ssh"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+password = { path = "../password" }
+# Exactly this one, as the server counts on what it does not do. The key exchange with ML-KEM is among
+# the default features, and OpenSSH warns of servers without it.
+sunset = "=0.6.0"
+
+# For the tests' own client, which breaks the protocol on purpose. All are among sunset's own.
+[dev-dependencies]
+chacha20 = "0.9"
+poly1305 = "0.9"
+x25519-dalek = { version = "3.0", default-features = false }

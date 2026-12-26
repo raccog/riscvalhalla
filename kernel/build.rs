@@ -11,8 +11,13 @@ fn main() {
     let [here, target, out] =
         ["CARGO_MANIFEST_DIR", "TARGET", "OUT_DIR"].map(|name| variable(name).unwrap());
     println!("cargo:rerun-if-env-changed=KERNEL_PROGRAMS");
+    println!("cargo:rerun-if-env-changed=SSH_KEYS");
+    let ssh_server = (!variable("SSH_KEYS").unwrap_or_default().is_empty()).then_some("ssh-server");
     let default = ["init", "console", "ethernet", "network", "shell", "shell", "entropy"]
-        .map(|name| format!("{here}/target/{target}/release/{name}"));
+        .into_iter()
+        .chain(ssh_server)
+        .map(|name| format!("{here}/target/{target}/release/{name}"))
+        .collect::<Vec<_>>();
     let files = variable("KERNEL_PROGRAMS").unwrap_or(default.join(":"));
 
     let mut statics = String::new();

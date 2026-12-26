@@ -729,6 +729,34 @@ impl Tcp {
         None
     }
 
+    /// Whether `accept` would return a connection.
+    pub fn is_waiting(&self, port: u16) -> bool {
+        self.connections.iter().flatten().any(|conn| {
+            conn.local_port == port
+                && !conn.accepted
+                && matches!(conn.state, ConnState::Established | ConnState::CloseWait)
+        })
+    }
+
+    /// Whether `read` would return something, be it only that no more comes.
+    pub fn can_read(&self, from: Connection) -> bool {
+        self.conn(from).is_none_or(|conn| {
+            conn.rx_len > 0
+                || !matches!(
+                    conn.state,
+                    ConnState::Established | ConnState::FinWait1 | ConnState::FinWait2
+                )
+        })
+    }
+
+    /// Whether the send buffer has room. That of a connection that is closed has none.
+    pub fn has_room(&self, to: Connection) -> bool {
+        self.can_write(to)
+            && self
+                .conn(to)
+                .is_some_and(|conn| conn.tx_len < TX_BUF_SIZE)
+    }
+
     /// Reads received in-order bytes into `bytes`. Returns `None` if open with no bytes yet, or
     /// `Some(0)` once the peer has closed (or the connection is lost) and all buffered bytes have
     /// been drained.
@@ -1129,6 +1157,12 @@ impl Tcp {
             }
             ConnState::Closed => None,
         }
+    }
+
+    fn conn(&self, handle: Connection) -> Option<&TcpConn> {
+        let (idx, generation) = decode_handle(handle)?;
+        let conn = self.connections[idx].as_ref()?;
+        (conn.generation == generation && !conn.app_closed).then_some(conn)
     }
 
     fn conn_mut(&mut self, handle: Connection) -> Option<&mut TcpConn> {

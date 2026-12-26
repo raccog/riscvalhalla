@@ -36,6 +36,18 @@ impl Stack {
         None
     }
 
+    pub fn is_waiting(&self, _port: u16) -> bool {
+        false
+    }
+
+    pub fn can_read(&self, _from: Connection) -> bool {
+        true
+    }
+
+    pub fn has_room(&self, _to: Connection) -> bool {
+        false
+    }
+
     pub fn read(&mut self, _from: Connection, _bytes: &mut [u8]) -> Option<usize> {
         Some(0)
     }

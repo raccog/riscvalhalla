@@ -282,6 +282,44 @@ pub fn start_network_server() -> Result<bool, Error> {
     start(slot::FOURTH_THREAD).map(|_| true)
 }
 
+/// Gives the eighth program what the SSH server needs, among it the page with the board's secret, which
+/// this program does not have any more then, and starts it. The entropy server and the network server
+/// have to be started before.
+pub fn start_ssh_server() -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    const TABLE: usize = slot::EIGHTH_CAP_TABLE;
+    give_console(TABLE, slot::EIGHTH_THREAD)?;
+    label(
+        LABELLED,
+        slot::NETWORK_ENDPOINT,
+        right::SEND,
+        network::SSH_PORT,
+    )?;
+    copy_into(TABLE, slot::SSH_PORT, LABELLED, right::SEND)?;
+    delete(LABELLED)?;
+    for (slot, rights) in [
+        (slot::SSH_ENDPOINT, right::RECEIVE),
+        (slot::SSH_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::ENTROPY_ENDPOINT, right::SEND),
+    ] {
+        copy_into(TABLE, slot, slot, rights)?;
+    }
+    copy_into(
+        slot::FOURTH_CAP_TABLE,
+        slot::SSH_NOTIFICATION,
+        slot::SSH_NOTIFICATION,
+        right::SIGNAL,
+    )?;
+    let secret = [slot::SECRET, slot::SECRET, 0, 0];
+    match table(operation::CAP_TABLE_MOVE, TABLE, secret) {
+        // Not every board has that page.
+        Ok(_) | Err(Error::BadSlot) => {}
+        Err(error) => return Err(error),
+    }
+    only_call(slot::SSH_ENDPOINT)?;
+    start(slot::EIGHTH_THREAD).map(|_| ())
+}
+
 /// Lets a program print, with this label.
 fn give_console(table: usize, number: usize) -> Result<(), Error> {
     const LABELLED: usize = 16;
@@ -298,6 +336,17 @@ pub fn start_shell() -> Result<(), Error> {
         slot::FIFTH_NOTIFICATION,
         slot::ENDPOINT,
         4,
+    )
+}
+
+/// The same for the sixth program and the shell, by way of the SSH server.
+pub fn start_ssh_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::SIXTH_CAP_TABLE,
+        slot::SIXTH_THREAD,
+        slot::SIXTH_NOTIFICATION,
+        slot::SSH_ENDPOINT,
+        5,
     )
 }
 

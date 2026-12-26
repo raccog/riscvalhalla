@@ -103,9 +103,19 @@ impl Frames {
     }
 }
 
+/// Which requests that never wait were answered with "not now", so the SSH server wants a signal once
+/// that is over.
+#[derive(Default)]
+struct Refused {
+    accept: bool,
+    read: bool,
+    print: bool,
+}
+
 struct NetServer {
     link: Frames,
     sessions: [Option<Session>; MAX_SESSIONS],
+    refused: Refused,
     /// Oldest waiting requests first, each paired with its parked reply slot.
     waiting: [Option<(Pending, usize)>; MOST_WAITING],
     dirty: bool,
@@ -164,6 +174,7 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
     let mut server = NetServer {
         link,
         sessions: [None; MAX_SESSIONS],
+        refused: Refused::default(),
         waiting: [None; MOST_WAITING],
         dirty: false,
     };
@@ -174,6 +185,7 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
         let mut next = stack.poll(&mut server.link, now);
         server.expire_idle(&mut stack, now);
         server.serve_waiting(&mut stack, now);
+        server.tell_ssh_server(&stack);
         if server.dirty {
             server.dirty = false;
             next = stack.poll(&mut server.link, microseconds());
@@ -345,8 +357,94 @@ impl NetServer {
                 }
                 self.park(pending)
             }
+            // One program can be told of news, and this is its port.
+            (console::ACCEPT_NOW, 0) if label == network::SSH_PORT => {
+                let port = label as u16;
+                let accepted = stack.listen(port)
+                    && self.session_index(port).is_none()
+                    && self.accept(stack, port, now) == Some(true);
+                self.refused.accept = !accepted;
+                Some(number(accepted.into()))
+            }
+            (console::READ_NOW, 0) if label == network::SSH_PORT => {
+                let answer = self.read(stack, label as u16, now);
+                self.refused.read = answer.is_none();
+                Some(match answer {
+                    None => number(0),
+                    Some([0, ..]) => number(console::ENDED),
+                    Some(answer) => answer,
+                })
+            }
+            (console::PRINT_NOW, count @ 1..=console::MOST) if label == network::SSH_PORT => {
+                let wrote = self.write(stack, label as u16, &bytes(rest)[..count]);
+                self.refused.print = wrote.is_some_and(|wrote| wrote < count);
+                Some(number(wrote.unwrap_or(console::ENDED)))
+            }
             _ => Some(number(0)),
         }
+    }
+
+    /// Signals once for all that is not refused any more.
+    fn tell_ssh_server(&mut self, stack: &Stack) {
+        const PORT: u16 = network::SSH_PORT as u16;
+        let session = self.session_index(PORT).and_then(|at| self.sessions[at]);
+        // Whoever has no connection any more is to hear of that too.
+        let (can_read, can_print) = session.map_or((true, true), |session| {
+            let conn = session.conn;
+            let lost = !stack.can_write(conn);
+            (stack.can_read(conn), stack.has_room(conn) || lost)
+        });
+        let refused = &mut self.refused;
+        let news = (refused.accept && session.is_none() && stack.is_waiting(PORT))
+            || (refused.read && can_read)
+            || (refused.print && can_print);
+        if news {
+            *refused = Refused::default();
+            let _ = signal(slot::SSH_NOTIFICATION, network::SSH_NEWS);
+        }
+    }
+
+    /// None if nobody has come, and false if there is no room for one who has.
+    fn accept(&mut self, stack: &mut Stack, port: u16, now: u64) -> Option<bool> {
+        let conn = stack.accept(port)?;
+        let has_room = self.insert_session(Session {
+            port,
+            conn,
+            idle_at: now.saturating_add(IDLE_TIMEOUT_US),
+        });
+        if !has_room {
+            stack.close(conn);
+            self.dirty = true;
+        }
+        Some(has_room)
+    }
+
+    /// The answer to `READ`, or None if nothing has come yet.
+    fn read(&mut self, stack: &mut Stack, port: u16, now: u64) -> Option<Message> {
+        let Some(idx) = self.session_index(port) else {
+            return Some(number(0));
+        };
+        let conn = self.sessions[idx].unwrap().conn;
+        let mut buf = [0u8; console::MOST];
+        let count = stack.read(conn, &mut buf)?;
+        if count == 0 {
+            return Some(number(0));
+        }
+        self.sessions[idx].as_mut().unwrap().idle_at = now.saturating_add(IDLE_TIMEOUT_US);
+        self.dirty = true;
+        let [a, b, c, d] = words(&buf);
+        Some([count, a, b, c, d])
+    }
+
+    /// How many bytes there was room for, or None if the connection has ended.
+    fn write(&mut self, stack: &mut Stack, port: u16, data: &[u8]) -> Option<usize> {
+        let conn = self.sessions[self.session_index(port)?].unwrap().conn;
+        if !stack.can_write(conn) {
+            return None;
+        }
+        let wrote = stack.write(conn, data);
+        self.dirty |= wrote > 0;
+        Some(wrote)
     }
 
     fn park(&mut self, pending: Pending) -> Option<Message> {
@@ -377,52 +475,21 @@ impl NetServer {
                 if self.session_index(port).is_some() {
                     return None;
                 }
-                let conn = stack.accept(port)?;
-                if !self.insert_session(Session {
-                    port,
-                    conn,
-                    idle_at: now.saturating_add(IDLE_TIMEOUT_US),
-                }) {
-                    stack.close(conn);
-                    self.dirty = true;
-                    return Some(number(0));
-                }
                 // `nc` echoes locally, so the shell does not echo back.
-                Some(number(console::SHOWS_ITSELF))
+                let has_room = self.accept(stack, port, now)?;
+                Some(number(if has_room { console::SHOWS_ITSELF } else { 0 }))
             }
-            Pending::Read { port } => {
-                let Some(idx) = self.session_index(*port) else {
-                    return Some(number(0));
-                };
-                let conn = self.sessions[idx].unwrap().conn;
-                let mut buf = [0u8; console::MOST];
-                let count = stack.read(conn, &mut buf)?;
-                if count == 0 {
-                    return Some(number(0));
-                }
-                self.sessions[idx].as_mut().unwrap().idle_at = now.saturating_add(IDLE_TIMEOUT_US);
-                self.dirty = true;
-                let [a, b, c, d] = words(&buf);
-                Some([count, a, b, c, d])
-            }
+            Pending::Read { port } => self.read(stack, *port, now),
             Pending::Print {
                 port,
                 data,
                 count,
                 sent,
             } => {
-                let Some(idx) = self.session_index(*port) else {
+                let Some(wrote) = self.write(stack, *port, &data[*sent..*count]) else {
                     return Some(number(0));
                 };
-                let conn = self.sessions[idx].unwrap().conn;
-                if !stack.can_write(conn) {
-                    return Some(number(0));
-                }
-                let wrote = stack.write(conn, &data[*sent..*count]);
-                if wrote > 0 {
-                    *sent += wrote;
-                    self.dirty = true;
-                }
+                *sent += wrote;
                 if *sent == *count {
                     Some(number(*count))
                 } else {

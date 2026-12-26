@@ -4,7 +4,7 @@
 members = [
     "abi", "capability", "console", "entropy", "ethernet", "frames", "heap", "init", "ip", "network",
     "password", "program", "random", "shell", "simulated-ethernet",
-    "simulated-network", "tester",
+    "simulated-network", "ssh", "ssh-server", "tester",
 ]
 
 [package]

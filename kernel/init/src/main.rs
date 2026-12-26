@@ -13,8 +13,16 @@ use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, inspect, label, move_slot, receive, revoke, set_timer, start,
     start_console_server, start_entropy_server, start_ethernet_driver, start_network_server,
-    start_network_shell, start_shell, table,
+    start_network_shell, start_shell, start_ssh_server, start_ssh_shell, table,
 };
+
+/// Whether the kernel has the SSH server, with keys of those who may log in.
+const HAS_SSH: bool = is_set(option_env!("SSH_KEYS"));
+const HAS_PASSWORD: bool = is_set(option_env!("PASSWORD_FILE"));
+
+const fn is_set(variable: Option<&str>) -> bool {
+    matches!(variable, Some(value) if !value.is_empty())
+}
 
 const SPARE: usize = 16;
 
@@ -48,10 +56,16 @@ extern "C" fn _start() -> ! {
     assert!(printed.is_ok());
     check_labels();
     assert_eq!(start_shell(), Ok(()));
-    let has_password = !option_env!("PASSWORD_FILE").unwrap_or("").is_empty();
-    if has_network && has_password {
+    if has_network && HAS_SSH {
+        assert_eq!(start_ssh_server(), Ok(()));
+        assert_eq!(start_ssh_shell(), Ok(()));
+    } else if has_network && HAS_PASSWORD {
+        // Which has the password come over the network as it is, so not where there is a better way.
         assert_eq!(start_network_shell(), Ok(()));
     }
+    // Only the SSH server is to have the secret, and else nobody.
+    let _ = delete(slot::SECRET);
+    assert_eq!(inspect(slot::SECRET), Err(Error::BadSlot));
     // It has nothing more to do. Nobody calls by this endpoint, so that is for good.
     let _ = receive(slot::ENDPOINT_2, SPARE);
     unreachable!()
@@ -73,6 +87,7 @@ fn check_capabilities() {
             | slot::ENDPOINT_3
             | slot::ETHERNET_ENDPOINT
             | slot::NETWORK_ENDPOINT
+            | slot::SSH_ENDPOINT
             | slot::ENTROPY_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
             slot::UART | slot::ETHERNET | slot::ENTROPY | slot::FRAMES => {
                 has(kind::FRAME, READ_WRITE)
@@ -81,6 +96,7 @@ fn check_capabilities() {
             slot::NOTIFICATION
             | slot::ETHERNET_NOTIFICATION
             | slot::NETWORK_NOTIFICATION
+            | slot::SSH_NOTIFICATION
             | slot::FIFTH_NOTIFICATION
             | slot::SIXTH_NOTIFICATION
             | slot::ENTROPY_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
@@ -102,6 +118,11 @@ fn check_capabilities() {
             | slot::FIFTH_THREAD
             | slot::SIXTH_THREAD
             | slot::SEVENTH_THREAD => has(kind::THREAD, right::CONTROL),
+            // Not every board has that page.
+            slot::SECRET if inspect(slot).is_ok() => has(kind::FRAME, right::READ),
+            slot::EIGHTH_CAP_TABLE if HAS_SSH => has(kind::CAP_TABLE, READ_WRITE),
+            slot::EIGHTH_ADDRESS_SPACE if HAS_SSH => has(kind::ADDRESS_SPACE, right::MAP),
+            slot::EIGHTH_THREAD if HAS_SSH => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

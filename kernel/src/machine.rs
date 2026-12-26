@@ -1,6 +1,8 @@
 //! The part in machine mode. It sets each core up for the kernel, and then only passes on
 //! interrupts from other cores, which the hardware has no way to send to supervisor mode.
 
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use crate::trap::{INTERRUPT, Registers, report};
 use crate::{csr, kernel_main, park};
 
@@ -9,6 +11,14 @@ const CLINT: usize = 0x0200_0000;
 /// Software interrupts, in `mip` and `mie`.
 const MSI: usize = 1 << 3;
 const SSI: usize = 1 << 1;
+
+/// The page with the board's secret, which boards have since the SSH server.
+pub const SECRET: usize = 0x100b_0000;
+static HAS_SECRET: AtomicBool = AtomicBool::new(false);
+
+pub fn has_secret() -> bool {
+    HAS_SECRET.load(Relaxed)
+}
 
 unsafe extern "C" {
     /// In trap.S.
@@ -34,6 +44,9 @@ pub fn interrupt(core: usize) {
 /// Called by entry.S on each core, which then executes MRET.
 #[unsafe(no_mangle)]
 extern "C" fn machine_setup() {
+    if csr::read!("mhartid") == 0 {
+        HAS_SECRET.store(can_load(SECRET), Relaxed);
+    }
     // SAFETY: nothing here has an effect on machine mode before that MRET.
     unsafe {
         // Every exception goes to the kernel, but for an ECALL from the kernel itself, as it
@@ -57,6 +70,29 @@ extern "C" fn machine_setup() {
         csr::write!("mstatus", 1 << 11);
         csr::write!("mepc", kernel_main as *const () as usize);
     }
+}
+
+/// Whether there is something at this address, as nothing tells the kernel what the board has. Only
+/// for `machine_setup`, which sets what a trap changes, and only for what a load does not change.
+fn can_load(address: usize) -> bool {
+    let found: usize;
+    // SAFETY: a trap goes to the end of this, with the registers as they are, and then the vector is
+    // again what it was.
+    unsafe {
+        core::arch::asm!(
+            "la {vector}, 2f",
+            "csrrw {vector}, mtvec, {vector}",
+            "li {found}, 0",
+            "ld {address}, 0({address})",
+            "li {found}, 1",
+            ".balign 4",
+            "2: csrw mtvec, {vector}",
+            vector = out(reg) _,
+            found = out(reg) found,
+            address = inout(reg) address => _,
+        );
+    }
+    found != 0
 }
 
 #[unsafe(no_mangle)]

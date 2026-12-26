@@ -1,0 +1,20 @@
+# The SSH server, which is the eighth program: between the network server and a shell.
+[package]
+name = "ssh-server"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "build.rs"
+
+[[bin]]
+name = "ssh-server"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+program = { path = "../program" }
+ssh = { path = "../ssh" }
+# What the cryptography gets its random numbers by. .cargo/config.toml has it ask this program.
+getrandom = "0.4"

@@ -232,14 +232,18 @@ network_features = $(if $(filter-out ip echo,$(STACK)),$(error STACK has to be i
 TEST_PASSWORD := $(CURDIR)/tests/support/shell-password.txt
 password = $(if $(filter $(CURDIR)/%,$(abspath $(PASSWORD_FILE))),$(error PASSWORD_FILE has to be \
 	outside of the repository, so that it is never committed),$(abspath $(PASSWORD_FILE)))
+# SSH_KEYS names files with the public keys of who may log in by SSH, such as ~/.ssh/id_ed25519.pub.
+# With them the kernel has the SSH server, on port 22, and nothing listens on port 23.
+ssh_keys = $(abspath $(patsubst ~/%,$(HOME)/%,$(SSH_KEYS)))
 # A list as KERNEL_PROGRAMS has it.
 empty :=
 colons = $(subst $(empty) ,:,$(strip $(1)))
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
-	cd kernel && PASSWORD_FILE='$(password)' \
+	cd kernel && export PASSWORD_FILE='$(password)' SSH_KEYS='$(ssh_keys)' && \
 		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
-		-p shell -p entropy $(network_features) && cargo build --release
+		-p shell -p entropy $(if $(ssh_keys),-p ssh-server) $(network_features) && \
+		cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
@@ -249,10 +253,12 @@ kernel:
 	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/entropy target/entropy.elf
+	$(if $(ssh_keys),cp kernel/target/$(KERNEL_TARGET)/release/ssh-server target/ssh-server.elf)
 
 # The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
 # place of the driver.
-KERNEL_SIMULATED := init console simulated-ethernet network shell shell entropy
+KERNEL_SIMULATED = init console simulated-ethernet network shell shell entropy \
+	$(if $(ssh_keys),ssh-server)
 kernel-simulated: kernel
 	cd kernel && KERNEL_PROGRAMS=$(call colons,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf)) \
 		cargo build --release --target-dir target/simulated
@@ -290,18 +296,31 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 
 # The kernel as it is used, but with the tests' password. The first has time that goes ten times as
 # fast. The second is to log in over the network. The third sends back test frames, and has no
-# password.
-KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf
-target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
+# password. The fourth has the SSH server, for a key that is made for the tests, and without the
+# programs' symbols, as the simulation takes long to load them.
+KERNEL_SSH := target/kernel-ssh.elf
+KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH)
+target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH): KERNEL_TESTERS_HZ := 12000000
+SSH_TEST_KEY := target/ssh-test/id_ed25519
+$(KERNEL_SSH): LOGIN_KEYS := $(CURDIR)/$(SSH_TEST_KEY).pub
+$(KERNEL_SSH): $(SSH_TEST_KEY).pub
+$(KERNEL_SSH): STRIP_LOGIN = $(RISCV_PREFIX)strip $$programs/init $$programs/console \
+	$$programs/ethernet $$programs/network $$programs/shell $$programs/entropy &&
+$(SSH_TEST_KEY).pub:
+	@mkdir -p $(@D)
+	rm -f $(SSH_TEST_KEY)
+	ssh-keygen -q -t ed25519 -N '' -C test -f $(SSH_TEST_KEY)
 target/kernel-echo.elf: LOGIN_FEATURES := --features network/echo
 target/kernel-echo.elf: TEST_PASSWORD :=
 .PHONY: $(KERNEL_LOGINS)
 $(KERNEL_LOGINS): target/kernel-%.elf:
-	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
+	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' SSH_KEYS='$(LOGIN_KEYS)' \
+		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
 		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
-		-p shell -p entropy $(LOGIN_FEATURES) && \
-		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell entropy)) \
+		-p shell -p entropy $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
+		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && $(STRIP_LOGIN) \
+		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell \
+			entropy $(if $(LOGIN_KEYS),ssh-server))) \
 		cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
@@ -313,6 +332,7 @@ viewer-kernel: kernel-simulated
 # The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
+kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
 kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
 	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p random -p simulated-network \

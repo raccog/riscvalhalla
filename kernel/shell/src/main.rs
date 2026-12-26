@@ -38,7 +38,9 @@ extern "C" fn _start() -> ! {
 
 fn serve(terminal: &mut Terminal) -> Result<(), Ended> {
     let mut line = [0; LONGEST];
-    if let Some(password) = &PASSWORD {
+    if terminal.logged_in {
+        let _ = writeln!(Server, "help has the commands");
+    } else if let Some(password) = &PASSWORD {
         let allowed = log_in(terminal, password, &mut line);
         // It has no business in memory any more.
         core::hint::black_box(&mut line).fill(0);

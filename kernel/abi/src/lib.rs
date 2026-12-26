@@ -166,6 +166,17 @@ pub mod slot {
     pub const ENTROPY_ENDPOINT: usize = 56;
     pub const ENTROPY: usize = 57;
     pub const ENTROPY_NOTIFICATION: usize = 58;
+    /// What the SSH server is and gets: where it receives the shell's requests, a notification for news
+    /// from the network server and its timer, and the page with the board's secret. The last is
+    /// there only if the board has that page.
+    pub const EIGHTH_CAP_TABLE: usize = 59;
+    pub const EIGHTH_ADDRESS_SPACE: usize = 60;
+    pub const EIGHTH_THREAD: usize = 61;
+    pub const SSH_ENDPOINT: usize = 14;
+    pub const SSH_NOTIFICATION: usize = 15;
+    pub const SECRET: usize = 62;
+    /// In the SSH server's own table: its TCP port.
+    pub const SSH_PORT: usize = 4;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
     /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
@@ -188,8 +199,22 @@ pub mod console {
     pub const ACCEPT: usize = 4;
     pub const SHOWS_ITSELF: usize = 1;
     pub const SHOWS_NOTHING: usize = 2;
+    /// As `SHOWS_NOTHING`, and the visitor has logged in already.
+    pub const LOGGED_IN: usize = 3;
     /// Ends the connection, and forgets what has come and was not read. Answers with 1.
     pub const CLOSE: usize = 5;
+
+    /// These never wait. Only the network server has them, and only for `network::SSH_PORT`. After an
+    /// answer that means "not now" it gives the notification of who asked the signal
+    /// `network::SSH_NEWS`, once it is worth asking again.
+    ///
+    /// Answers with 1 if somebody has connected, and with 0 if not.
+    pub const ACCEPT_NOW: usize = 8;
+    /// As `READ`, but with 0 if nothing has come yet, and with `ENDED` if nothing more will.
+    pub const READ_NOW: usize = 9;
+    /// As `PRINT`, but answers with how many bytes there was room for, 0 or more, or with `ENDED`.
+    pub const PRINT_NOW: usize = 10;
+    pub const ENDED: usize = MOST + 1;
 }
 
 /// What the Ethernet driver is asked, in a1, or what simulates one. It answers anything else with 0.
@@ -227,6 +252,10 @@ pub mod network {
     pub const NO_PORT: usize = 1 << 16;
     /// TCP port for the network login shell.
     pub const SHELL_PORT: usize = 23;
+    /// TCP port of the SSH server, and the signal of its notification by which the network server says
+    /// that something it could not do before may work now.
+    pub const SSH_PORT: usize = 22;
+    pub const SSH_NEWS: usize = 1 << 0;
 }
 
 /// What the entropy server is asked, in a1. It answers anything else with 0.

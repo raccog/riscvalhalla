@@ -15,6 +15,8 @@ pub struct Terminal {
     shows: bool,
     /// A line feed after this belongs to it.
     after_return: bool,
+    /// The visitor has shown elsewhere who it is.
+    pub logged_in: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,9 +39,11 @@ impl Terminal {
     /// connections.
     pub fn accept() -> Option<Self> {
         let answer = call(slot::ENDPOINT, [console::ACCEPT, 0, 0, 0, 0]);
-        let shows = match answer {
-            Ok([console::SHOWS_NOTHING, ..]) => true,
-            Ok([console::SHOWS_ITSELF, ..]) => false,
+        let (shows, logged_in) = match answer {
+            Ok([console::SHOWS_NOTHING, ..]) => (true, false),
+            Ok([console::SHOWS_ITSELF, ..]) => (false, false),
+            // Whoever has the server's end of this could type anything anyway, so it can be trusted.
+            Ok([console::LOGGED_IN, ..]) => (true, true),
             _ => return None,
         };
         Some(Self {
@@ -48,6 +52,7 @@ impl Terminal {
             count: 0,
             shows,
             after_return: false,
+            logged_in,
         })
     }
 

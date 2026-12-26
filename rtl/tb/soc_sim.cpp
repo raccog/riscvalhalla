@@ -4,7 +4,7 @@
 // litedram_model.h stands in for, and 50 MHz for the Ethernet PHY (ethernet_phy.h).
 //
 //   soc_sim [--vcd FILE] [--sd FILE] [--net NAME] [--jtag PORT] [--seed N]
-//           [--ring RING=PATTERN[@MS]]...
+//           [--ring RING=PATTERN[@MS]]... [--secret FILE]
 //
 // --sd puts a card in the slot, which reads and writes the file (sd_card.h). A program
 // can reset the design, as on the board. If one turns it off, it stays in reset.
@@ -16,6 +16,8 @@
 //
 // --seed is for the noise of the ring oscillators, and --ring gives one of them a pattern in
 // place of that (ring_model.h).
+//
+// --secret gives the board the first 32 bytes of the file as its secret (peripherals.sv).
 //
 // The line runs at the boot ROM's rate, a bit per 16 clocks, and the design has to
 // find that for itself: this end does not look at the UART's divisor. It runs a
@@ -34,6 +36,7 @@
 #include <string>
 
 #include "Vsoc.h"
+#include "Vsoc___024root.h"
 #include "ethernet_phy.h"
 #include "jtag.h"
 #include "litedram_model.h"
@@ -170,6 +173,7 @@ class Network {
 int main(int argc, char **argv) {
   VerilatedContext context;
   const char *vcd_path = nullptr, *sd_path = nullptr, *net_name = nullptr, *jtag_port = nullptr;
+  const char *secret_path = nullptr;
   Rings rings;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--vcd") && i + 1 < argc) {
@@ -184,9 +188,11 @@ int main(int argc, char **argv) {
       rings.seed(strtoull(argv[++i], nullptr, 0));
     } else if (!strcmp(argv[i], "--ring") && i + 1 < argc && rings.set(argv[i + 1])) {
       i++;
+    } else if (!strcmp(argv[i], "--secret") && i + 1 < argc) {
+      secret_path = argv[++i];
     } else {
       fprintf(stderr, "usage: soc_sim [--vcd FILE] [--sd FILE] [--net NAME] [--jtag PORT] [--seed N] "
-                      "[--ring RING=PATTERN[@MS]]...\n");
+                      "[--ring RING=PATTERN[@MS]]... [--secret FILE]\n");
       return 2;
     }
   }
@@ -197,6 +203,18 @@ int main(int argc, char **argv) {
     vcd = std::make_unique<VerilatedVcdC>();
     soc.trace(vcd.get(), 99);
     vcd->open(vcd_path);
+  }
+
+  if (secret_path) {
+    uint64_t secret[4];
+    FILE *file = fopen(secret_path, "rb");
+    if (!file || fread(secret, sizeof secret, 1, file) != 1) {
+      fprintf(stderr, "soc_sim: %s has no 32 bytes\n", secret_path);
+      return 2;
+    }
+    fclose(file);
+    soc.eval();  // which runs the `initial` blocks
+    for (int i = 0; i < 4; i++) soc.rootp->soc__DOT__peripherals__DOT__secret[i] = secret[i];
   }
 
   Sender sender;

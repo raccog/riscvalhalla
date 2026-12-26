@@ -82,6 +82,11 @@ impl Hmac {
     }
 }
 
+/// HMAC with SHA-256, for keys that are made from a secret.
+pub fn hmac(key: &[u8], message: &[u8]) -> Hash {
+    Hmac::new(key).of(&[message])
+}
+
 fn sha256(parts: &[&[u8]]) -> Hash {
     let mut hash = Sha256::new();
     parts.iter().for_each(|part| hash.add(part));

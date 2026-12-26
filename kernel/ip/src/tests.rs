@@ -2682,3 +2682,52 @@ fn tcp_can_write_distinguishes_full_buffer_from_closed() {
     stack.close(conn);
     assert!(!stack.can_write(conn));
 }
+
+/// What the network server asks before it tells the SSH server that there is news.
+#[test]
+fn tcp_says_what_would_work() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(6), IP);
+    assert!(stack.listen(22));
+    assert!(!stack.is_waiting(22));
+    // Not before the connection is open, nor for another port.
+    link.put(&build_tcp_frame(
+        PEER_MAC, MAC, PEER_IP, IP, 50_000, 22, 99, 0, FLAG_SYN, 4096, None, &[],
+    ));
+    stack.poll(&mut link, 0);
+    assert!(!stack.is_waiting(22));
+    let (_, syn_ack) = parse_tcp_frame(&link.sent.remove(0));
+    let sequence = syn_ack.seq.wrapping_add(1);
+    let mut send = |stack: &mut Stack, seq, ack, flags, data: &[u8]| {
+        link.put(&build_tcp_frame(
+            PEER_MAC, MAC, PEER_IP, IP, 50_000, 22, seq, ack, flags, 4096, None, data,
+        ));
+        stack.poll(&mut link, 1);
+    };
+    send(&mut stack, 100, sequence, FLAG_ACK, &[]);
+    assert!(stack.is_waiting(22) && !stack.is_waiting(23));
+    let conn = stack.accept(22).unwrap();
+    assert!(!stack.is_waiting(22));
+
+    assert!(!stack.can_read(conn));
+    send(&mut stack, 100, sequence, FLAG_ACK, b"ab");
+    assert!(stack.can_read(conn));
+    assert_eq!(stack.read(conn, &mut [0; 8]), Some(2));
+    assert!(!stack.can_read(conn));
+
+    assert!(stack.has_room(conn));
+    assert_eq!(stack.write(conn, &[0; TX_BUF_SIZE + 1]), TX_BUF_SIZE);
+    assert!(!stack.has_room(conn) && stack.can_write(conn));
+    send(&mut stack, 102, sequence.wrapping_add(1), FLAG_ACK, &[]);
+    assert!(!stack.has_room(conn), "nothing of that was sent yet, so this acknowledges nothing");
+    send(&mut stack, 102, sequence.wrapping_add(1), FLAG_ACK, &[]);
+    assert!(stack.has_room(conn));
+
+    // That nothing more comes can be read too.
+    send(&mut stack, 102, sequence, FLAG_ACK | FLAG_FIN, &[]);
+    assert!(stack.can_read(conn) && stack.has_room(conn));
+    send(&mut stack, 103, sequence, FLAG_RST, &[]);
+    assert!(stack.can_read(conn) && !stack.has_room(conn) && !stack.can_write(conn));
+    stack.close(conn);
+    assert!(stack.can_read(conn) && !stack.has_room(conn));
+}

@@ -5,6 +5,7 @@ module soc
   import riscv_pkg::*;
 #(
     parameter string BOOT_ROM        = "",
+    parameter string SECRET          = "",  // a file; see peripherals.sv
     parameter int    CLOCKS_PER_TICK = 4,
     parameter int    DRAM_BITS       = 27,  // of its size in bytes: 128 MiB
     parameter int    HARTS           = 1,
@@ -245,6 +246,7 @@ module soc
 
   peripherals #(
       .BOOT_ROM(BOOT_ROM),
+      .SECRET(SECRET),
       .CLOCKS_PER_TICK(CLOCKS_PER_TICK),
       .HARTS(HARTS)
   ) peripherals (

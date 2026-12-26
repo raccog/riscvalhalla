@@ -160,6 +160,21 @@ impl Stack {
         self.tcp.accept(port)
     }
 
+    /// Whether `accept` would return a connection.
+    pub fn is_waiting(&self, port: u16) -> bool {
+        self.tcp.is_waiting(port)
+    }
+
+    /// Whether `read` would not return None.
+    pub fn can_read(&self, from: Connection) -> bool {
+        self.tcp.can_read(from)
+    }
+
+    /// Whether `write` would take at least a byte.
+    pub fn has_room(&self, to: Connection) -> bool {
+        self.tcp.has_room(to)
+    }
+
     /// None if nothing has come yet. Some(0) once the other end has closed or is lost.
     pub fn read(&mut self, from: Connection, bytes: &mut [u8]) -> Option<usize> {
         self.tcp.read(from, bytes)
