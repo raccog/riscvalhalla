@@ -1,225 +1,205 @@
 # riscvalhalla
 
-An RV64 interpreting RISC-V simulator written in Rust. It targets the RVA22 profile.
+A 64-bit RISC-V computer built from scratch: a simulator, a processor that runs on an FPGA, and an
+operating system for it.
 
-## Prerequisites
+- **A simulator** in Rust, with no dependencies. It boots Linux and is the reference that the
+  processor is checked against.
+- **A processor** in SystemVerilog, with two cores and coherent caches. It boots Linux on a
+  Digilent Nexys A7-100T board, with Ethernet and GDB over JTAG.
+- **A microkernel** in Rust, with capabilities and drivers in user mode. It runs on both cores
+  without any firmware below it, and you can log in to its shell over SSH.
+- **A viewer**, a desktop app that shows what the processor does in every cycle.
 
-    rustc / cargo             # Rust 2024 edition
-    riscv64-elf-gcc riscv64-elf-binutils verilator yosys
+The simulator and the processor both implement the RVA22 profile, which is RV64GC with bit
+manipulation, cache management and a few more extensions.
 
-riscv-arch-test generates its tests rather than shipping them, so building that
-suite needs a little more:
+## Try it
 
-    riscv64-unknown-elf-gcc   # GCC 15 or newer
-    sail_riscv_sim            # 0.13.1 or newer, the reference model
-    uv (or mise)              # runs the generator
-    ruby + bundler            # runs the UDB gem the generator leans on
+The microkernel in the simulator needs only [Rust](https://rustup.rs) and Make:
 
-## Setup
+    git clone https://github.com/raccog/riscvalhalla.git
+    cd riscvalhalla
+    rustup target add riscv64imac-unknown-none-elf
+    make run-kernel
 
-Initialize `riscv-tests`, `riscv-arch-test`, `opensbi`, `linux`, and `busybox`:
+It boots on two simulated cores, with a simulated network, to a shell. `Ctrl-A x` quits.
+
+    > net
+    address 10.0.2.15
+    4 frames received, 4 sent, 0 damaged, and some lost 0 times
+    > run primes 10
+    2
+    3
+    5
+    7
+
+## What is where
+
+| Directory | Contents |
+| --- | --- |
+| `src/` | the simulator, and the code that checks the processor against it |
+| `rtl/` | the processor: cores and caches, devices (`soc/`), board (`fpga/`) and test benches (`tb/`) |
+| `kernel/` | the microkernel, its drivers, IP stack, SSH server, shell and programs |
+| `viewer/` | the viewer |
+| `tests/` | tests for the simulator, the processor and the microkernel |
+| `tools/`, `scripts/` | loading programs onto the board, network boot, building Linux, profiling |
+| `config/` | descriptions of the processor for the test generator, and Linux's configuration |
+| `bench/`, `benches/` | CoreMark and Dhrystone for the processor, and benchmarks of the simulator |
+
+[AGENTS.md](AGENTS.md) is the detailed manual. It says how each part is designed, how to test a
+change to it, and what has been measured.
+
+## Setup for the rest
+
+The tests, Linux and the processor need the submodules, of which Linux is the largest:
 
     git submodule update --init --recursive --recommend-shallow
 
-## Building & Testing
+What else you need depends on what you build:
 
-Build the ISA test suites and run all unit and ISA tests:
+| For | You need |
+| --- | --- |
+| `riscv-tests`, and programs for the board | `riscv64-elf-gcc` and `riscv64-elf-binutils` |
+| the processor in simulation, and the viewer | a recent [Verilator](https://www.veripool.org/verilator/) 5 (5.020, which Ubuntu 24.04 has, is too old) and a C++ compiler |
+| `riscv-arch-test` | `riscv64-unknown-elf-gcc` 15 or newer, `sail_riscv_sim` 0.13.1 or newer, `uv` or `mise`, and Ruby with Bundler |
+| Linux images | `riscv64-linux-gnu-gcc` on Linux, or Docker elsewhere |
+| the board | Vivado, Python with pyserial, and `dtc` for Linux |
+| debugging with GDB | OpenOCD 0.12 or newer, and a GDB that knows RISC-V |
 
-    make tests
+## The simulator
 
-Once the test ELFs are built (`make riscv-tests` and `make riscv-arch-test`),
-you can run tests directly with Cargo:
+It interprets RV64GC and the rest of RVA22, with M, S and U modes and Sv39 paging. It has the
+devices that Linux needs: a CLINT, a PLIC, a 16550 UART and a virtio disk.
 
-    cargo test                                     # unit tests + both ISA suites
-    cargo test --test riscv_tests -- rv64ui_p      # filter by suite or test name
-    cargo test --test arch_tests                   # riscv-arch-test suite only
-    cargo test --lib                               # unit tests, no ELFs needed
+    cargo run --bin simulate -- --trace <elf>    # one test program, with each instruction
+    make run ELF=<elf>                           # any program, with its serial line in this terminal
+    make linux                                   # build OpenSBI, Linux and BusyBox, and boot them
 
-`build.rs` discovers the built ELFs and generates one `#[test]` per binary for
-both suites:
+`poweroff` or `Ctrl-A x` ends Linux. Options go through `LINUX_ARGS`, such as
+`make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`, and
+`cargo run --release --bin linux -- --help` lists them.
 
-  - **riscv-tests** — the Berkeley suite (`tests/riscv_tests.rs`).
-  - **riscv-arch-test** — generated against `config/riscvalhalla-rv64gc`
-    (`tests/arch_tests.rs`). The tests probe for exactly what that config
-    claims, so keep it in step with what `src/hart.rs` and `src/csr.rs`
-    execute: claiming an extension the hart does not have fails every test in
-    the preamble, and dropping one that it does have leaves it untested.
+`ISA=rtl` cuts the simulator, the Linux images and the arch tests down to exactly what the
+processor has. The two differ only in small things, which AGENTS.md lists.
 
-### Checking against Spike
+`--zimt` adds memory tagging by the draft [Zimt](https://github.com/riscv/riscv-memory-tagging)
+extension: a load or store in user mode traps if its pointer's tag is not that of the memory. It is
+off by default, as the draft can still change.
 
-    make lockstep riscv-tests/isa/rv64ui-p-add   # one ELF
-    make lockstep-tests                          # both ISA suites
+## The processor
 
-These repeat every step on [Spike](https://github.com/riscv-software-src/riscv-isa-sim)
-and stop at the first difference in PC, registers, CSRs, stores or traps. Spike
-has to be installed under `~/riscv/spike` (override with `SPIKE`):
+Each core is a pipelined, in-order design that finishes at most one instruction per cycle. It has a
+branch predictor, two levels of TLB, a pipelined floating-point unit, and 16 KiB each of
+instruction and data cache. The data caches are kept coherent with MESI, and all cores share a
+256 KiB L2 cache.
 
-    ../configure --prefix=$HOME/riscv/spike && make install   # in riscv-isa-sim/build
+The design around the cores has a DDR2 controller, a serial line, an SD card controller,
+100 Mbit/s Ethernet, a random number source made of ring oscillators, and a debug module. The DDR2
+controller is [LiteDRAM](https://github.com/enjoy-digital/litedram), and all else is written for
+this project.
 
-## The SystemVerilog core
+On the Nexys A7-100T, with two cores:
 
-`rtl/` is a core with M, S and U modes and Sv39: RV64GC and the rest
-of what RVA22 requires, with some smaller extensions beyond it. It runs in
-[Verilator](https://www.veripool.org/verilator/), with the simulator repeating
-every instruction and stopping at the first difference:
+| | |
+| --- | --- |
+| Clock | 48 MHz |
+| CoreMark, on one core | 2.41 per MHz |
+| Dhrystone, on one core | 1.17 DMIPS per MHz |
+| LUTs | 40,377 of 63,400 |
+| Block RAMs | 114 of 135 |
 
-    make rtl riscv-tests/isa/rv64ui-p-add                      # one ELF
-    make rtl RTL_ARGS="--vcd add.vcd" riscv-tests/isa/rv64ui-p-add
-    make rtl-tests                                             # riscv-tests and random programs
-    make rtl-tests-spike                                       # the same, against Spike
-    make viewer ELF=riscv-tests/isa/rv64ui-p-add               # step through it on two cores in a window
-    make viewer-linux                                          # the same with Linux, from its prompt on
+### In simulation
 
-Open **Source** below the pipeline to follow all cores side by side. Click a core
-in its pane to see its pipeline and registers. **Center** returns to the current
-line after scrolling. The highlight follows commit, as **Run to** does. Each pane
-names the stage it shows when commit is empty.
+    make rtl riscv-tests/isa/rv64ui-p-add                              # one program
+    make rtl RTL_ARGS="--vcd add.vcd" riscv-tests/isa/rv64ui-p-add     # with a waveform
+    make linux-rtl                                                     # Linux, in a few minutes
 
-The viewer reads DWARF line numbers from the ELF (or Linux's `--symbols` files)
-and opens the source files on disk. Build with `-g` and keep those files available.
-Use `make -B riscv-tests` once to rebuild older test binaries with line numbers.
-Where a line or file is missing, the pane shows recent instructions instead.
+`make rtl` runs the simulator beside the processor, compares the two after every instruction, and
+stops at the first difference.
 
-Click an executable line in **Source** to set a breakpoint for all cores. A red
-dot marks the line in every pane. **Run** pauses when a core reaches the line
-in Commit and selects that core. Click the line again to remove the breakpoint,
-or use **Breakpoints** to remove one or clear them all. In the instruction view,
-click an instruction to break at its address. Breakpoints survive **Restart**.
+### On the board
 
-Right-click an integer or floating-point register or a value in **Memory** and
-choose **Find last change**. The viewer goes back to the cycle the value changed,
-selects the core that changed it and highlights the instruction in **Source**.
-Use **Previous change** to follow the value further back. A memory search follows
-the selected physical bytes across all cores, even if the mapping changes.
-The search stops at the start of the current RTL run. If it finds nothing or
-you press Escape to cancel, you return to the cycle where you started.
+    make fpga                      # build the bitstream, about 10 minutes
+    make fpga-program              # load it
+    make board-linux               # boot Linux over the serial line, and be its console
+    make netboot ELF=<elf>         # or serve a program to the board over the network
+    make board-console             # the terminal for that
 
-Choose **Trace value** from the same menu to see how the value was computed.
-Expand an instruction to follow its register inputs and the physical bytes it
-read. The tree includes writes of the same value and can show several stores
-from different cores for a single load. Click a writer to visit that cycle in
-**Source**, then use **Back to cycle** to return. **Close trace** leaves you at
-the cycle on screen. Tracing stops at device reads and the start of this RTL
-run. Large trees stop at 16 levels of inputs or 160 nodes.
+Linux gets an address by DHCP and has an SSH server that lets in this computer's own keys. The
+board can also boot from an SD card (`make sd-image`), but that has only been tried in simulation.
 
-The simulator can be cut down to what the core has, with images and tests to
-match. Without `ISA`, everything is built for the full simulator:
+All of these are for two cores. `HARTS=1` builds and runs a design with one.
 
-    make linux ISA=rtl                     # OpenSBI, Linux and BusyBox
-    make riscv-arch-test ISA=rtl           # then `cargo test` and `make rtl-tests` run these too
-    cargo run --bin simulate -- --isa rtl riscv-tests/isa/rv64ui-p-add
+For GDB, start `openocd -f tools/openocd/nexys_a7.cfg` and connect with
+`gdb -ex 'target extended-remote :3333' <elf>`. The cores show up as threads.
 
 ## The microkernel
 
-`kernel/` is the start of a microkernel in Rust that runs on the core without firmware
-below it. So far it has four programs, which can do only what they have capabilities for, and send
-each other messages. The first starts the others: the drivers of the serial line and of the Ethernet
-controller, and a shell, where `help` lists the commands. It needs Rust's bare-metal RISC-V target:
+The kernel starts in machine mode, with no OpenSBI, and does only what it has to: address spaces,
+threads, messages and capabilities. A program can use only what it has a capability for, and that
+goes for memory, devices and other programs alike. The drivers, the IP stack, the SSH server and
+the shell are all programs in user mode, and each can run on either core.
 
-    rustup target add riscv64imac-unknown-none-elf
-    make kernel                            # target/kernel.elf
-    make kernel PASSWORD_FILE=<file>       # with a login, see "The login password" in AGENTS.md
-    make kernel SSH_KEYS=<file>.pub        # with an SSH server, see "SSH" in AGENTS.md
-    make kernel STACK=echo                 # sends back test frames, without the IP stack
-    make ip-tests                          # test that stack on this machine
-    make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
-    make run-kernel                        # build it and run it in this terminal; Ctrl-A x quits
-    make run-kernel RUN_ARGS=--rtl         # the same on the RTL core, much slower
-    make kernel-net-tests                  # its Ethernet driver, on the simulated board
-    make kernel-ssh-tests                  # its SSH server there, with OpenSSH
-    make viewer-kernel                     # build it and step through it
+    make kernel SSH_KEYS=~/.ssh/id_ed25519.pub    # target/kernel.elf, with an SSH server for that key
+    make netboot ELF=target/kernel.elf            # serve it to the board
+    make run-kernel RUN_ARGS=--rtl                # or run it on the simulated processor, slowly
 
-`make run ELF=<elf>` runs any other program that way, on two harts unless `HARTS` says otherwise.
+On the board it gets an address by DHCP, and says on the serial line which host key it has. Then
+`ssh <address>` opens the shell. SSH takes only Ed25519 keys, and uses the
+[sunset](https://github.com/mkj/sunset) crate. It needs the board's random numbers, so it does not
+run in the simulator.
 
-## Measuring simulator speed
+The shell on the serial line asks for a password if the kernel is built with
+`PASSWORD_FILE=<file>`. With a password and no `SSH_KEYS`, there is also a shell on TCP port 23.
+That one is unencrypted, so use it only on a network that you trust. The same goes for network
+boot, which has no authentication.
 
-    make bench                 # run all benchmarks
-    make bench-cpu             # Berkeley quicksort and matrix multiplication
+There is no file system yet, and no way to send a program to the running system: the shell's `run`
+starts those that are built into the image.
 
-Each benchmark reports host wall time and millions of retired guest
-instructions per second (MIPS) using an optimized simulator. Build time
-is excluded.
+## The viewer
 
-`bench-cpu` builds the self-checking RV64GC programs from
-`riscv-tests/benchmarks` with `riscv64-unknown-elf-gcc` (override
-`BENCH_CC` to use another RISC-V GCC with C library headers). Quicksort
-sorts 2,048 integers. The matrix benchmark multiplies double-precision
-matrices and checks the result against a reference calculation. Each
-time covers guest entry through successful exit, including verification.
-The reported run is the median of 21 runs after one warmup.
+    make viewer ELF=riscv-tests/isa/rv64ui-p-add
+    make viewer-kernel             # the microkernel
+    make viewer-linux              # Linux, from its shell prompt on
 
-### Profiling
+The viewer runs the SystemVerilog, and steps through it by cycle or by instruction, forwards and
+back. It shows:
 
-    make profile               # profile the CPU benchmarks
-    make profile-cpu           # profile Berkeley qsort and mm (or PROFILE_BENCH=qsort|mm)
+- the pipeline of each core, with the reason for every stall
+- the source line that each core is at; click a line to set a breakpoint
+- registers, CSRs, memory and page tables, and why each trap came
+- what the caches, TLBs and branch predictor hold, and how a line moves between the cores
+- where the cycles went
 
-Profiling builds the benchmark binary with the `profiling` Cargo profile
-(release optimizations plus debug info and frame pointers), loops the workload
-for at least `PROFILE_SECS` seconds (default `5`; set `0` for a single run),
-prints the top functions by self time, and writes the full demangled report
-under `target/profile/`.
+**Skip to** runs ahead to a function in the simulator, which is hundreds of times as fast, and goes
+on in the processor from there. Right-click a register or a value in memory for **Find last
+change**, which goes back to the instruction that changed it, or **Trace value**, which shows how
+it was computed.
 
-On macOS it defaults to the built-in `sample` tool (no Xcode or `sudo`
-required); on Linux it defaults to `perf`. Override the backend with
-`PROFILER=sample|perf|samply|xctrace`.
+Source lines need an ELF file built with `-g`. Without that, the viewer shows instructions.
 
-## Running Single ELFs & Debugging
+## Tests
 
-Run a single ELF directly (with optional instruction tracing):
+    cargo test --lib           # the simulator's unit tests, which need nothing else
+    make tests                 # those, riscv-tests and riscv-arch-test on the simulator
+    make rtl-tests             # the processor: the ISA tests, random programs and cache coherence
+    make soc-smp-tests         # two cores with all devices, as on the board
+    make kernel-tests          # the microkernel, in the simulator and on the processor
+    make viewer-tests          # what the viewer shows, against the processor
+    make fpga-tests            # on the board itself
 
-    cargo run --bin simulate -- --trace riscv-tests/isa/rv64ui-p-add
-    make sim SIM_ARGS=--trace riscv-tests/isa/rv64ui-p-add
+`cargo test` has one test for each ISA test program, so you can pick some by name, as in
+`cargo test --test riscv_tests -- rv64ui_p`.
 
-Compare against the Sail reference model:
+The simulator itself can be checked step by step against two others:
 
-    make sail riscv-tests/isa/rv64ui-p-add
-    make saildiff riscv-arch-test/work/riscvalhalla-rv64gc/elfs/rv64i/I/I-add-00.elf
+    make lockstep <elf>        # against Spike, installed in ~/riscv/spike or where SPIKE says
+    make lockstep-tests        # the same, for all ISA tests
+    make saildiff <elf>        # against the Sail model, by the order of instructions only
 
-## User-mode pointer masking
-
-With Ssnpm and Supm, supervisor software can use `senvcfg.PMM` (bits 33–32)
-to select how many high bits U-mode data pointers can use for tags. Write
-`00` to disable masking (the reset value), `10` for 7 bits, or `11` for 16.
-Writing `01` preserves the previous setting.
-
-Bare mode clears the tag bits. Sv39 sign-extends the remaining address
-before checking that it is canonical. Data faults report the transformed
-address. `MPRV` selects the effective privilege and `MXR` disables masking
-even in Bare mode. Instruction fetches always use the full address.
-
-## Memory tagging
-
-`--zimt` (for `simulate`, `run` and `linux`) adds the draft
-[Zimt](https://github.com/riscv/riscv-memory-tagging) extension, v0.51: each 16 bytes of
-memory have a 4-bit tag, and a U-mode load or store traps if the top four bits of its
-pointer differ. The draft can still change, so it is off by default. "Memory tagging" in
-[AGENTS.md](AGENTS.md) has the CSRs and bits.
-
-## Performance monitoring
-
-There are two HPM counters, `hpmcounter3` and `hpmcounter4`, as in the RTL core. The
-others read as zero. Both support Sscofpmf. In the low 56 bits of
-`mhpmevent3` and `mhpmevent4`, select `1` for cycles (one per hart
-step, including stalls and traps) or `2` for retired instructions. Selector
-`0` disables counting. Unsupported selectors read back as `0`.
-
-Set `MINH`, `SINH`, or `UINH` to exclude a privilege mode. A counter that
-wraps with `OF` clear sets `OF` and requests interrupt 13. Counting continues.
-Clear `mip.LCOFIP` (or delegated `sip.LCOFIP`) to acknowledge the interrupt.
-Read `scountovf` to identify the counters, reload them, and clear their
-`OF` bits to rearm.
-
-## Booting OpenSBI and Linux
-
-Build OpenSBI (`opensbi/`), the Linux kernel (`linux/`), and the BusyBox initramfs (`busybox/`) into `target/linux/` and boot them (`Ctrl-A x` or `poweroff` exits):
-
-    make linux-images
-    make linux
-    cargo run --release --bin linux -- target/linux/fw_jump.bin target/linux/Image target/linux/initramfs.cpio.gz
-
-On Linux hosts with `riscv64-linux-gnu-gcc` installed, `scripts/build-linux.sh` cross-compiles natively; on macOS (or with `LINUX_BUILD_BACKEND=docker`), it builds inside the Docker image defined in `config/linux/Dockerfile`. Individual images can be built with `make opensbi`, `make linux-kernel`, and `make linux-initramfs` (set `FORCE=1` to rebuild when outputs are already up to date).
-
-Pass `--help` for options (`--disk`, `--persist`, `--dtb`, `--cmdline`, `--dram-mb`, `--input`, `--until`, `--max-steps`, `--no-reboot`, `--trace`), or pass them through `LINUX_ARGS` (e.g. `make linux LINUX_ARGS='--input "uname -a\npoweroff\n"'`).
+`make bench` measures how fast the simulator is, and `make profile` where its time goes.
 
 ## License
 
