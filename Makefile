@@ -556,7 +556,7 @@ $(FPGA_SECRET): fpga-secret
 	@rtl/fpga/secrethex.py $@ $(SECRET_FILE)
 
 $(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) $(FPGA_SECRET) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
-	@mkdir -p $(FPGA_DIR)
+	@mkdir -p $(FPGA_DIR) && chmod 700 $(FPGA_DIR)  # the files that Vivado overwrites keep their mode
 	cp $(FPGA_ROM) $(FPGA_DIR)/
 	umask 077 && cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
 		-tclargs $(HARTS) $(abspath $(FPGA_SRC))
