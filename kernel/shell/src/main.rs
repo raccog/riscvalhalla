@@ -26,15 +26,12 @@ extern "C" fn _start() -> ! {
     if bind_thread(slot::SHELL_NOTIFICATION).is_err() {
         exit(2)
     }
-    let mut failures = 0;
     loop {
-        let mut terminal = Terminal::accept();
-        match serve(&mut terminal) {
-            Ok(()) => failures = 0,
-            // The server has gone, if this goes on.
-            Err(Ended) if failures == 10 => exit(1),
-            Err(Ended) => failures += 1,
-        }
+        // None if the server has gone. A visitor may leave at any time, and the next is served.
+        let Some(mut terminal) = Terminal::accept() else {
+            exit(1)
+        };
+        let _ = serve(&mut terminal);
         terminal.close();
     }
 }

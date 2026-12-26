@@ -5,7 +5,8 @@
 
 Each kernel boots over the network of netboot_test.py, so its driver finds the controller as the
 boot ROM has left it. The network then sends frames of an EtherType for experiments, 0x88b5,
-which the server sends back with the addresses swapped.
+which the server sends back with the addresses swapped. The kernel with the IP stack gets visitors
+on TCP port 23 instead, who log in.
 """
 import argparse
 import concurrent.futures
@@ -13,16 +14,21 @@ import errno
 import os
 import random
 import re
+import struct
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netboot_test  # noqa: E402
-from netboot_test import ALL_MAC, BOARD_MAC, HOST_MAC, netboot, wait_for  # noqa: E402
+from netboot_test import (ALL_MAC, BOARD, BOARD_MAC, HOST, HOST_MAC, checksum,  # noqa: E402
+                          netboot, wait_for)
 
 Error = netboot_test.Error
 TYPE = b"\x88\xb5"
 READY = b"the network server is ready\r\n"
+PASSWORD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../support/shell-password.txt")
+SHELL_PORT = 23
+FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
 
 
 class Network(netboot_test.Network):
@@ -31,10 +37,18 @@ class Network(netboot_test.Network):
     def __init__(self, *args):
         super().__init__(*args)
         self.back = []
+        self.visitors = {}  # by their port
 
     def take(self, frame):
         if frame[12:14] == TYPE:
             self.back.append(frame)
+        elif frame[12:14] == b"\x08\0" and frame[23] == 6:
+            length = struct.unpack(">H", frame[16:18])[0]
+            segment = frame[34:14 + length]
+            self.expect("the TCP sum", tcp_checksum(frame[26:30], frame[30:34], segment), 0)
+            visitor = self.visitors.get(struct.unpack(">H", segment[2:4])[0])
+            if visitor:
+                visitor.take(segment)
         else:
             super().take(frame)
 
@@ -54,6 +68,78 @@ class Network(netboot_test.Network):
         while len(self.back) < count and time.monotonic() < end:
             time.sleep(0.01)
         return len(self.back) >= count
+
+
+def tcp_checksum(source, target, segment):
+    data = source + target + struct.pack(">HH", 6, len(segment)) + segment
+    return checksum(data + bytes(len(data) % 2))
+
+
+class Visitor:
+    """Someone with a TCP connection to the shell. The network here loses nothing, so this sends
+    nothing again but its SYN. `take` runs in the network's thread."""
+
+    def __init__(self, network, port):
+        self.network, self.port = network, port
+        self.sequence, self.next = 1000, 0
+        self.data = b""
+        self.open = self.ended = self.reset = False
+        network.visitors[port] = self
+        end = time.monotonic() + 60
+        while not self.open:
+            if time.monotonic() > end:
+                raise Error(f"no connection from port {port}")
+            # Until the shell is there, this is refused.
+            self.send(SYN)
+            self.wait(lambda: self.open, 3)
+
+    def send(self, flags, data=b""):
+        def header(total):
+            return struct.pack(">HHIIBBHHH", self.port, SHELL_PORT, self.sequence, self.next,
+                               5 << 4, flags, 8000, total, 0)
+        segment = header(tcp_checksum(HOST, BOARD, header(0) + data)) + data
+        ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(segment), 1, 0, 64, 6, 0, HOST, BOARD)
+        ip = ip[:10] + struct.pack(">H", checksum(ip)) + ip[12:]
+        self.network.put((BOARD_MAC + HOST_MAC + b"\x08\0" + ip + segment).ljust(60, b"\0"))
+
+    def take(self, segment):
+        sequence, _, offset, flags = struct.unpack(">IIBB", segment[4:14])
+        data = segment[(offset >> 4) * 4:]
+        if flags & RST:
+            self.reset = self.open
+        elif flags & SYN:
+            if not self.open:
+                self.sequence, self.next = self.sequence + 1, (sequence + 1) % 2**32
+                self.open = True
+            self.send(ACK)
+        elif data or flags & FIN:
+            if sequence == self.next:
+                self.data += data
+                self.next = (sequence + len(data) + (flags & FIN)) % 2**32
+                self.ended = self.ended or bool(flags & FIN)
+            self.send(ACK)
+
+    def type(self, data):
+        self.send(ACK | PSH, data)
+        self.sequence += len(data)
+
+    def hang_up(self):
+        self.send(ACK | FIN)
+        self.sequence += 1
+
+    def wait(self, done, seconds=60):
+        end = time.monotonic() + seconds
+        while not done() and time.monotonic() < end:
+            time.sleep(0.01)
+        return done()
+
+    def wait_for(self, text, seconds=60):
+        """Takes what came up to the end of this."""
+        if not self.wait(lambda: text in self.data, seconds):
+            raise Error(f"no {text!r} over TCP, but {self.data!r}, reset: {self.reset}")
+        at = self.data.index(text) + len(text)
+        said, self.data = self.data[:at], self.data[at:]
+        return said
 
 
 def frame(rng, length, target=BOARD_MAC, kind=TYPE):
@@ -146,6 +232,35 @@ def loopback(board, network, rng):
     wait_for(board, b"program 3 exited with 0", 60)
 
 
+def logs_in(board, network, rng):
+    """Someone logs in over TCP, asks for the address, and leaves by `exit`."""
+    wait_for(board, READY, 300)
+    visitor = Visitor(network, 40000)
+    visitor.wait_for(b"password: ")
+    with open(PASSWORD, "rb") as file:
+        visitor.type(file.read().strip() + b"\n")
+    # The hash takes a while in the simulation.
+    visitor.wait_for(b"> ", 180)
+    visitor.type(b"net\n")
+    said = visitor.wait_for(b" times\r\n")
+    if b"address 10.1.2.77\r\n" not in said:
+        raise Error(f"net: {said!r}")
+    visitor.type(b"exit\n")
+    if not visitor.wait(lambda: visitor.ended):
+        raise Error("exit does not end the connection")
+
+
+def hang_up(board, network, rng):
+    """However many leave without `exit`, the shell is there for the next."""
+    wait_for(board, READY, 300)
+    for port in range(41000, 41013):
+        visitor = Visitor(network, port)
+        visitor.wait_for(b"password: ")
+        visitor.hang_up()
+        if not visitor.wait(lambda: visitor.ended):
+            raise Error("the board does not end the connection")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("sim")
@@ -154,7 +269,8 @@ def main():
     parser.add_argument("--only", nargs="+", metavar="KERNEL", help="such as kernel-loopback")
     args = parser.parse_args()
     tests = [("kernel", echoes), ("kernel-network", beside_a_busy_program),
-             ("kernel-loopback", loopback)]
+             ("kernel-loopback", loopback), ("kernel-net-login", logs_in),
+             ("kernel-net-login", hang_up)]
     tests = [test for test in tests if test[0] in (args.only or [test[0]])]
 
     def attempt(test):
@@ -165,12 +281,13 @@ def main():
             netboot_test.run(args.sim, lambda board, network: action(board, network, rng), server,
                              network=Network)
         except Error as error:
-            print(f"FAIL {name}, seed {seed}: {error}", flush=True)
+            print(f"FAIL {name}, {action.__name__}, seed {seed}: {error}", flush=True)
             return False
-        print(f"PASS {name}, seed {seed} ({time.monotonic() - began:.0f} s)", flush=True)
+        took = time.monotonic() - began
+        print(f"PASS {name}, {action.__name__}, seed {seed} ({took:.0f} s)", flush=True)
         return True
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(min(len(tests), os.cpu_count() or 1)) as pool:
         results = pool.map(attempt, [(*test, seed) for seed in range(args.seeds) for test in tests])
         sys.exit(0 if all(list(results)) else 1)
 

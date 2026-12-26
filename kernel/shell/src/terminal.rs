@@ -33,17 +33,22 @@ pub struct Line {
 }
 
 impl Terminal {
-    /// Waits until somebody is there.
-    pub fn accept() -> Self {
-        // If the server has gone, the first read says so too.
+    /// Waits until somebody is there. None if nobody can come: the server has gone, or has no
+    /// connections.
+    pub fn accept() -> Option<Self> {
         let answer = call(slot::ENDPOINT, [console::ACCEPT, 0, 0, 0, 0]);
-        Self {
+        let shows = match answer {
+            Ok([console::SHOWS_NOTHING, ..]) => true,
+            Ok([console::SHOWS_ITSELF, ..]) => false,
+            _ => return None,
+        };
+        Some(Self {
             bytes: [0; console::MOST],
             next: 0,
             count: 0,
-            shows: matches!(answer, Ok([console::SHOWS_NOTHING, ..])),
+            shows,
             after_return: false,
-        }
+        })
     }
 
     pub fn close(self) {

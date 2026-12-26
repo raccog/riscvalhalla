@@ -267,16 +267,21 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS): target/kernel-%.elf:
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
-# The kernel as it is used, but with the tests' password, and time that goes ten times as fast.
-.PHONY: target/kernel-login.elf
-target/kernel-login.elf:
+# The kernel as it is used, but with the tests' password. The first has time that goes ten times as
+# fast. The other has the IP stack, to log in over the network.
+KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf
+target/kernel-net-login.elf: KERNEL_TESTERS_HZ := 12000000
+target/kernel-net-login.elf: LOGIN_FEATURES := --features network/ip-stack
+.PHONY: $(KERNEL_LOGINS)
+$(KERNEL_LOGINS): target/kernel-%.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
-		cargo build --release --target-dir target/login -p init -p console -p network -p shell && \
-		programs=$(CURDIR)/kernel/target/login/$(KERNEL_TARGET)/release && \
+		cargo build --release --target-dir target/$* -p init -p console -p network -p shell \
+		$(LOGIN_FEATURES) && \
+		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
 		KERNEL_PROGRAMS=$$programs/init:$$programs/console:$$programs/network:$$programs/shell:$$programs/shell \
-		cargo build --release --target-dir target/login
+		cargo build --release --target-dir target/$*
 	@mkdir -p target
-	cp kernel/target/login/$(KERNEL_TARGET)/release/kernel $@
+	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
 viewer-kernel: kernel
@@ -296,7 +301,7 @@ ip-tests:
 
 # The network server, in the simulation of the whole design, which boots each kernel from a network
 # that then tests it.
-kernel-net-tests: $(SOC_SMP_SIM) kernel $(KERNEL_NET_TESTERS)
+kernel-net-tests: $(SOC_SMP_SIM) kernel $(KERNEL_NET_TESTERS) target/kernel-net-login.elf
 	tests/soc/kernel_net_test.py $(NET_TEST_ARGS) $(SOC_SMP_SIM) target
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
