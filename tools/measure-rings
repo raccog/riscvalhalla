@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Fetches raw samples of the ring oscillators from a board that runs target/soc/rings.elf.
+
+    tools/measure-rings SELECT INTERVAL SAMPLES BUSY FILE
+
+SELECT is a ring, 0 to 7, or 8 for all of them, and SAMPLES is how many of each. FILE gets a byte for
+each sample: 0 or 1, or with SELECT 8 the samples of ring 0 to 7 in its bits 0 to 7.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import board  # noqa: E402
+
+CLOCK = 48_000_000
+
+
+class Rings:
+    def __init__(self, port="/dev/ttyUSB1"):
+        self.line = board.Board(board.SerialLine(port), 20)
+        self.kept = b""
+
+    def take(self, count, seconds):
+        end = time.monotonic() + seconds
+        while len(self.kept) < count:
+            if time.monotonic() > end:
+                raise TimeoutError(f"{len(self.kept)} of {count} bytes came: {self.kept[-60:]!r}")
+            self.kept += self.line.receive(0.2)
+        taken, self.kept = self.kept[:count], self.kept[count:]
+        return taken
+
+    def until(self, text, seconds):
+        end = time.monotonic() + seconds
+        while text not in self.kept:
+            if time.monotonic() > end:
+                raise TimeoutError(f"no {text!r}: {self.kept[-60:]!r}")
+            self.kept += self.line.receive(0.2)
+        before, _, self.kept = self.kept.partition(text)
+        return before
+
+    def samples(self, select, interval, count, busy):
+        """The samples as the board sent them, 64 bits to a word."""
+        words = -(-count // (8 if select == 8 else 64))
+        for byte in b"%d %d %d %d\n" % (select, interval, words, busy):
+            self.line.line.write(bytes([byte]))
+            time.sleep(0.002)
+        self.until(b"samples ", words * (8 if select == 8 else 64) * interval / CLOCK * 1.1 + 10)
+        lost, ticks, total = map(int, self.until(b"\r\n", 5).split())
+        data = self.take(8 * words, words * 8 / 100_000 + 10)
+        if sum(int.from_bytes(data[i:i + 8], "little") for i in range(0, len(data), 8)) % 2**64 != total:
+            raise ValueError("the samples were damaged on the way")
+        if lost:
+            raise ValueError("the board was too slow for all of the samples")
+        self.until(b"ready\r\n", 5)
+        return data, ticks
+
+
+def main():
+    if len(sys.argv) != 6:
+        sys.exit(__doc__)
+    select, interval, count, busy = map(int, sys.argv[1:5])
+    data, _ = Rings().samples(select, interval, count, busy)
+    if select != 8:
+        data = bytes(byte >> bit & 1 for byte in data for bit in range(8))
+    with open(sys.argv[5], "wb") as file:
+        file.write(data[:count])
+
+
+if __name__ == "__main__":
+    main()

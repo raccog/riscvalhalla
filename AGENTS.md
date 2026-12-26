@@ -628,8 +628,8 @@ before, and in MB/s for whole lines in order:
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
 `make fpga`, `fpga-program` and `fpga-tests` are for a design with two cores, kept in
-`target/fpga-2`; `HARTS=1` gives them one with one core, in `target/fpga`. With two it uses 39,986 LUTs, about 14,400 for each core, and 114
-block RAMs, and meets 48 MHz with 0.6 ns of slack. `fpga-tests` runs `smp.c` and `tags.c` too. A riscv-test never
+`target/fpga-2`; `HARTS=1` gives them one with one core, in `target/fpga`. With two it uses 40,377 LUTs, about 14,400 for each core, and 114
+block RAMs, and meets 48 MHz with 0.3 ns of slack. `fpga-tests` runs `smp.c` and `tags.c` too. A riscv-test never
 lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
 starts.
 
@@ -1053,9 +1053,20 @@ How the core does the small extensions:
 simulation has none: there `ring_model.h` makes them up from a seed, so what comes out says nothing
 of how random the real ones are.
 
-- **Not tried in Vivado or on the board yet** (2026-12-25): neither the loops, nor their constraints
-  in `nexys_a7.xdc`, nor how much each ring jitters. Until that is measured, the 0.5 bits of
-  entropy per sample that the tests' limits stand for is an assumption.
+- On the board (2026-12-25, two cores at 48 MHz, room temperature, one board) NIST's `ea_non_iid`
+  gives 0.74 to 0.88 bits per sample, from a million samples of each ring at 8,192 clocks, with the
+  cores idle and busy. That is more than the 0.5 bits that the tests' limits stand for. For scale, it
+  gives 0.83 for NIST's own file of true random bits. All eight rings and their constraints get
+  through Vivado: 40,377 LUTs in all, and 0.308 ns of slack.
+- **How much of that is thermal noise is not known.** The rings lose step within some 2 us, at least
+  ten times faster than thermal noise explains, and partly together, as from noise on the supply.
+  That hides the thermal part, so NIST's number holds only for who cannot know that noise. The
+  device cannot show a ring's period either: samples are whole clocks apart, so only its distance
+  from a multiple of 48 MHz shows. By Vivado's delays it is between 0.8 and 2.6 ns.
+- `tests/soc/rings.c` sends raw samples from the board. Serve it with `tools/netboot.py
+  target/soc/rings.elf`, wait for "ready", and `tools/measure-rings SELECT INTERVAL SAMPLES BUSY
+  FILE` writes a byte per sample. A single ring's file goes into `ea_non_iid -i -a FILE 1` as it is;
+  with SELECT 8, split it into a file for each bit first.
 - `kernel/entropy/` is the server, and `kernel/random/` its tests and hashing, which run on the
   host too. It answers the request `abi::entropy::RANDOM` with 32 bytes, or with none if fewer than
   four rings are good. A ring that fails stays out until the next start. The first answer waits
