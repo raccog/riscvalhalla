@@ -24,6 +24,8 @@ struct Counters {
     lost: usize,
 }
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let ready = map(slot::FRAMES, DEVICES.start, right::READ | right::WRITE)

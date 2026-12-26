@@ -5,6 +5,7 @@
 pub mod memory;
 pub mod started;
 pub mod tags;
+pub mod version;
 
 use core::arch::asm;
 use core::fmt::{self, Write};

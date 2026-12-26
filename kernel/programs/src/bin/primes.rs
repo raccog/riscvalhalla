@@ -8,6 +8,8 @@ use core::fmt::Write;
 use program::Lines;
 use program::started::{end, line};
 
+program::version!("0.1.0");
+
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
     // SAFETY: that is what the shell has put there.

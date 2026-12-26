@@ -22,6 +22,8 @@ use program::{
     Received, call, copy_into, inspect, receive, start_console_server, time, yield_turn,
 };
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     // Only the first program has the others' threads.

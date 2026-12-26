@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 
+use abi::note;
+
 pub const PAGE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,37 @@ impl<'a> Program<'a> {
     pub fn parts(&self) -> impl Iterator<Item = Part<'a>> {
         // `check` has seen that there are no errors.
         (0..self.count).filter_map(|i| self.part(i, usize::MAX).ok().flatten())
+    }
+
+    /// What it says of itself, if that is a word of visible characters.
+    pub fn version(&self) -> Option<&'a str> {
+        const NOTE: usize = 4;
+        const VERSION_AT: usize = 20;
+        let version = |i: usize| {
+            // `check` has seen that the headers are there.
+            let header = self.headers + i * PART_HEADER;
+            let field = |at, size| number(self.file, header + at, size).ok();
+            if field(0, 4)? != NOTE || field(32, 8)? != VERSION_AT + note::LONGEST_VERSION {
+                return None;
+            }
+            let start = field(8, 8)?;
+            let file = self.file.get(start..)?;
+            let bytes = file.get(..VERSION_AT + note::LONGEST_VERSION)?;
+            let sizes = [
+                note::NAME.len(),
+                note::LONGEST_VERSION,
+                note::VERSION as usize,
+            ];
+            let is_it =
+                (sizes.iter().enumerate()).all(|(i, &size)| number(bytes, 4 * i, 4) == Ok(size));
+            if !is_it || bytes[12..VERSION_AT] != *note::NAME {
+                return None;
+            }
+            let version = bytes[VERSION_AT..].split(|&byte| byte == 0).next()?;
+            let is_word = !version.is_empty() && version.iter().all(u8::is_ascii_graphic);
+            is_word.then(|| core::str::from_utf8(version).ok())?
+        };
+        (0..self.count).find_map(version)
     }
 
     /// None if that is nothing to load.

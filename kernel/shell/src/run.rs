@@ -1,7 +1,7 @@
 //! Starts a program, and serves it until it is over. It has a small part of what the shell has: it
 //! prints and reads by the shell, and has a timer.
 
-use core::fmt::Write;
+use core::fmt::{Display, Write, from_fn};
 
 use abi::{DEVICES, Error, PROGRAMS, STACK, console, kind, right, slot};
 use loader::{Access, PAGE, Program, Refused};
@@ -78,6 +78,12 @@ pub fn check(file: &[u8]) -> Result<Program<'_>, Refused> {
     Program::check(file, PROGRAMS.start..STACK.start - PAGE)
 }
 
+/// Shows the version of a program behind a space, or nothing if it has none.
+fn version(file: &[u8]) -> impl Display {
+    let version = check(file).ok().and_then(|program| program.version());
+    from_fn(move |to| version.map_or(Ok(()), |version| write!(to, " {version}")))
+}
+
 /// The program that is named first in the line, with the rest of it. Without a name it says which
 /// there are. Returns what came of it, as `Next::Prompt` has it.
 pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, Ended> {
@@ -88,11 +94,17 @@ pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, E
             let _ = writeln!(Server, "there is no such program");
         }
         let _ = Server.write_str("the programs are:");
-        for (name, _) in PROGRAMS_HERE {
-            let _ = write!(Server, " {name}");
+        for (i, &(name, file)) in PROGRAMS_HERE.iter().enumerate() {
+            let comma = if i > 0 { "," } else { "" };
+            let _ = write!(Server, "{comma} {name}{}", version(file));
         }
-        for (name, size) in sent.list() {
-            let _ = write!(Server, " {name} ({size} bytes, sent)");
+        for (name, file) in sent.list() {
+            let _ = write!(
+                Server,
+                ", {name}{} ({} bytes, sent)",
+                version(file),
+                file.len()
+            );
         }
         let _ = writeln!(Server);
         return Ok(usize::from(!name.is_empty()));

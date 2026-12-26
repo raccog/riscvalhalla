@@ -12,6 +12,8 @@ use program::{Lines, exit, print, read};
 /// The tests put other bytes here, in the file, to see that it came whole.
 static REPLACED: [u8; 2048] = *include_bytes!("../sendable.bytes");
 
+program::version!("0.1.0");
+
 #[unsafe(no_mangle)]
 extern "C" fn _start(_: usize) -> ! {
     // SAFETY: it is there. The compiler is not to know what the tests put there.

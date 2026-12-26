@@ -14,6 +14,8 @@ use program::{Server, bind_thread, call, copy, exit, inspect, print, read, set_t
 static mut GIVEN: usize = 0x0123_4567_89ab_cdef;
 static mut ZEROED: [usize; 1000] = [0; 1000];
 
+program::version!("0.1.0");
+
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
     // SAFETY: that is what the shell has put there.

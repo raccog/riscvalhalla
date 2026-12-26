@@ -28,6 +28,8 @@ const REPLY: usize = 16;
 /// Behind the controller's 64 KiB.
 const FRAMES: usize = DEVICES.start + (64 << 10);
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let both = right::READ | right::WRITE;

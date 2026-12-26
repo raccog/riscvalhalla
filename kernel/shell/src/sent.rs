@@ -77,10 +77,10 @@ impl Sent {
         Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, LONGEST) })
     }
 
-    /// Their names and sizes.
-    pub fn list(&self) -> impl Iterator<Item = (&str, usize)> {
-        let named = self.places.iter().flatten();
-        named.map(|it| (core::str::from_utf8(it.name()).unwrap_or("?"), it.size))
+    /// Their names and files.
+    pub fn list(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let names = self.places.iter().flatten().map(Named::name);
+        names.filter_map(|name| Some((core::str::from_utf8(name).ok()?, self.find(name)?)))
     }
 
     /// Returns whether there was one.

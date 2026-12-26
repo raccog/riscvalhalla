@@ -37,6 +37,28 @@ fn main() {
     };
     std::fs::write(format!("{out}/kept.rs"), source).unwrap();
     std::fs::write(format!("{out}/programs.rs"), programs()).unwrap();
+    std::fs::write(format!("{out}/versions.txt"), versions()).unwrap();
+}
+
+/// Of the kernel and its programs, from where Cargo has them. `version!` puts the same into each file.
+fn versions() -> String {
+    println!("cargo:rerun-if-env-changed=SSH_KEYS");
+    let has_ssh = std::env::var("SSH_KEYS").is_ok_and(|keys| !keys.is_empty());
+    let programs = ["init", "console", "ethernet", "network", "shell", "entropy"];
+    let ssh = has_ssh.then_some("ssh-server");
+    let directories = programs.into_iter().chain(ssh).map(|name| (name, name));
+    let lines = [("kernel", ".")].into_iter().chain(directories);
+    let lines = lines.map(|(name, directory)| {
+        let file = format!("../{directory}/Cargo.toml");
+        println!("cargo:rerun-if-changed={file}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let version = text
+            .lines()
+            .find_map(|line| line.strip_prefix("version = "));
+        let version = version.unwrap_or_else(|| panic!("no version in {file}"));
+        format!("{name} {}\n", version.trim_matches('"'))
+    });
+    lines.collect()
 }
 
 /// Their names and files.

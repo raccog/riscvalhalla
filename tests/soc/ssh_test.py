@@ -313,6 +313,9 @@ def commands(case, rng):
     said = command(case, "uptime")
     if said[0] != 0 or not re.fullmatch(r"\d+:\d\d:\d\d, in hours, minutes and seconds\n", said[1]):
         raise Error(f"uptime: {said}")
+    said = command(case, "version")
+    if not re.fullmatch(r"kernel \d+\.\d+\.\d+\n([a-z-]+ \d+\.\d+\.\d+\n){6}ssh-server \d+\.\d+\.\d+\n", said[1]):
+        raise Error(f"version: {said}")
     expect("nonsense", command(case, "nonsense"), (1, "there is no such command; try help\n"))
     expect("no input", command(case, "run primes 12"), (0, "2\n3\n5\n7\n11\n"))
     expect("a result", command(case, "run trial end xyz"), (4, "it ended with 4\n"))
@@ -359,6 +362,8 @@ def keeps_the_old(case, rng):
         want = (1, f"{len(data)} bytes came, which cannot be started: {why}\n")
         expect(what, command(case, "put new", data), want)
     expect("the last whole one", command(case, "run new"), (0, total))
+    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.1.0, new 0.1.0 ({len(file)} bytes, sent)\n"
+    expect("the list", command(case, "run"), (0, listed))
     # The connection breaks when some of it has come.
     client = subprocess.Popen([*case.ssh, "put new"], stdin=subprocess.PIPE)
     case.clients.append(client)

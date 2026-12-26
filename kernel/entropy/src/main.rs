@@ -37,6 +37,8 @@ struct Server {
     source: Source,
 }
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let ready = map(slot::ENTROPY, DEVICES.start, right::READ | right::WRITE)

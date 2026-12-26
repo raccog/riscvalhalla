@@ -123,6 +123,8 @@ struct NetServer {
     more_follows: bool,
 }
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let ready = map(slot::FRAMES, DEVICES.start, right::READ | right::WRITE)

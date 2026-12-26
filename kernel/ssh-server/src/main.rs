@@ -30,6 +30,8 @@ const TIME_TO_LEAVE: usize = 5 * TIME_HZ;
 
 const NEVER: usize = usize::MAX;
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     if bind_thread(slot::SSH_NOTIFICATION).is_err() {

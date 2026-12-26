@@ -191,3 +191,49 @@ fn survives_damage() {
         "{accepted}, {refused}"
     );
 }
+
+/// Whatever is in the note, or where it says that it is.
+#[test]
+fn has_a_version() {
+    let note = |version: &[u8]| {
+        let mut note = [8_u32, 16, 1].map(u32::to_le_bytes).concat();
+        note.extend(b"program\0");
+        note.extend(version);
+        note.resize(36, 0);
+        note
+    };
+    let with = |note: &[u8], offset: u64, size: u64| {
+        let mut headers = headers();
+        headers[2] = Header {
+            kind: 4,
+            ..load(4, offset, 0, size, size)
+        };
+        let mut file = file(&headers, START);
+        file.extend(note);
+        let program = Program::check(&file, WITHIN).unwrap();
+        program.version().map(str::to_owned)
+    };
+    let good = note(b"1.20.3");
+    assert_eq!(with(&good, 0x2000, 36).as_deref(), Some("1.20.3"));
+    let long = b"123456.789.12345";
+    assert_eq!(with(&note(long), 0x2000, 36).unwrap().as_bytes(), long);
+    for bad in [&b""[..], b"1 2", b"1\x1b[2J", b"\xff"] {
+        assert_eq!(with(&note(bad), 0x2000, 36), None);
+    }
+    for (offset, size) in [
+        (0x2001, 36),
+        (0x1fff, 36),
+        (u64::MAX, 36),
+        (0x2000, 35),
+        (0x2000, 0),
+    ] {
+        assert_eq!(with(&good, offset, size), None);
+    }
+    for at in 0..20 {
+        let mut other = good.clone();
+        other[at] ^= 1;
+        assert_eq!(with(&other, 0x2000, 36), None, "{at}");
+    }
+    let file = file(&headers(), START);
+    assert_eq!(Program::check(&file, WITHIN).unwrap().version(), None);
+}

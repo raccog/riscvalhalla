@@ -7,6 +7,7 @@ PHDRS {
   rodata PT_LOAD FLAGS(4);
   data   PT_LOAD FLAGS(6);
   tagged PT_LOAD FLAGS(0x100006);
+  note   PT_NOTE FLAGS(4);
 }
 
 SECTIONS {
@@ -26,6 +27,9 @@ SECTIONS {
   . = ALIGN(4K);
   __data_end = .;
   .tagged (NOLOAD) : { *(.tagged .tagged.*) } :tagged
+
+  /* What `version!` makes. It is only in the file, not in memory. */
+  .note.version : { KEEP(*(.note.version)) } :note
 
   /DISCARD/ : { *(.eh_frame*) }
 }

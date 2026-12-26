@@ -15,6 +15,9 @@ pub enum Next {
     Exit,
 }
 
+/// Of all that is built with this shell, a line for each. build.rs makes it.
+const VERSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/versions.txt"));
+
 const HELP: &str = "\
 help    this
 echo    prints the rest of the line
@@ -22,6 +25,7 @@ run     starts a program, such as run primes 100; Ctrl-C stops it
 put     takes a program over SSH: ssh ADDRESS put NAME < FILE
 drop    removes one of those
 uptime  how long the board has been running
+version what the kernel and its own programs have for versions
 caps    what this shell has capabilities for
 net     the IP address, and how many frames have come and gone
 exit    ends the session
@@ -38,6 +42,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next
         b"help" => Server.write_str(HELP),
         b"echo" => echo(rest),
         b"uptime" => uptime(),
+        b"version" => Server.write_str(VERSIONS),
         b"caps" => caps(),
         b"net" => net(),
         b"run" => {

@@ -102,6 +102,14 @@ pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
 /// tags of what is there are checked, if the core has memory tagging.
 pub const TAGGED_SEGMENT: usize = 1 << 20;
 
+/// The ELF note with a program's version.
+pub mod note {
+    pub const NAME: &[u8; 8] = b"program\0";
+    pub const VERSION: u32 = 1;
+    /// Zeroes are behind a shorter one.
+    pub const LONGEST_VERSION: usize = 16;
+}
+
 /// The signal of a notification's own timer.
 pub const TIMER: usize = 1 << 63;
 

@@ -39,6 +39,8 @@ struct Server {
     waiting: [Option<(Request, usize)>; MOST_WAITING],
 }
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let ready = map(slot::UART, DEVICES.start, right::READ | right::WRITE)

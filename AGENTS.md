@@ -1416,7 +1416,7 @@ ssh <address>                                 # as any user
 - The kernel's image has to end within 2 MiB (`kernel.ld`), so the server's ELF file has no symbols.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
-  `make kernel-ssh-tests` boots seven simulated boards for OpenSSH's client.
+  `make kernel-ssh-tests` boots eleven simulated boards for OpenSSH's client.
 - `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
   same session on this machine, to try other clients with.
 
@@ -1463,6 +1463,21 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   program never asks. Ctrl-C drops what came before it.
 - A program that prints to a visitor whose computer takes nothing any more waits, and the shell with it,
   also for Ctrl-C, until the connection ends.
+
+### Versions
+
+`version` in the shell lists the kernel and its own programs, and `run` without a name has those of the
+programs that it can start, also of those that were sent.
+
+- The number of the kernel, `init`, the servers, the drivers and the shell is `version` in their
+  `Cargo.toml`. The programs in `kernel/programs/` are one package, so each has its own in its file, such as
+  `program::version!("0.1.0")`. **Raise it in the change that changes what the program does:** the last
+  number for a correction, the middle one for something new.
+- `version!` puts it into the program's ELF file, as a note, which `riscv64-unknown-elf-readelf -n` finds.
+  `loader/` reads it there for `run`. A program without one is only shown without it.
+- The list of `version` is made when the shell is built, in its `build.rs`. `make kernel` builds the rest
+  with it, and `tests/kernel.rs` compares it with the files. It has `ethernet` also in `kernel-simulated.elf`,
+  where `simulated-ethernet` is in its place.
 
 ### Sending programs
 

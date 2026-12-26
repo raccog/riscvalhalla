@@ -104,6 +104,24 @@ fn without_pc(said: &str) -> String {
     said.split_inclusive('\n').map(line).collect()
 }
 
+/// Of a program of `make kernel`, by the note in its file.
+fn version(name: &str) -> String {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(name);
+    let file = std::fs::read(file).unwrap();
+    let start = b"\x08\0\0\0\x10\0\0\0\x01\0\0\0program\0";
+    let found: Vec<_> = (0..file.len())
+        .filter(|&at| file[at..].starts_with(start))
+        .collect();
+    // The shell has the files of other programs in it, before its own.
+    let version = &file[found.last().unwrap() + start.len()..][..16];
+    String::from_utf8(version.to_vec())
+        .unwrap()
+        .trim_end_matches('\0')
+        .into()
+}
+
 fn type_in(bus: &mut Bus, text: &str) {
     let uart = bus.uart_mut().unwrap();
     text.bytes().for_each(|byte| uart.push_rx(byte));
@@ -351,7 +369,7 @@ fn runs_commands() {
     session.run(&format!("{}\r", password()));
     let help = session.run("help\r");
     for command in [
-        "help", "echo", "run", "put", "drop", "uptime", "caps", "net", "exit",
+        "help", "echo", "run", "put", "drop", "uptime", "version", "caps", "net", "exit",
     ] {
         assert!(help.contains(&format!("\n{command} ")), "{command}: {help}");
     }
@@ -374,6 +392,14 @@ fn runs_commands() {
     assert!(uptime.starts_with("uptime\n0:00:"), "{uptime}");
     // The Ethernet driver was stopped at the start.
     assert_eq!(session.run("net\r"), "net\nthere is no network\n");
+    // What it says is what is in the files.
+    let said = session.run("version\r");
+    let mut lines = said.lines().skip(1);
+    let kernel = lines.next().unwrap().strip_prefix("kernel ").unwrap();
+    assert_eq!(kernel.split('.').count(), 3, "{said}");
+    let programs = ["init", "console", "ethernet", "network", "shell", "entropy"];
+    let found = programs.map(|name| format!("{name} {}", version(&format!("{name}.elf"))));
+    assert_eq!(lines.collect::<Vec<_>>(), found);
     let unknown = "there is no such command; try help\n";
     assert_eq!(session.run("caps2\r"), format!("caps2\n{unknown}"));
     // Only a command over SSH has an input that ends.
@@ -400,7 +426,7 @@ fn runs_programs() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let caps = session.run("caps\r");
-    let list = "the programs are: hello primes trial\n";
+    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.1.0\n";
     assert_eq!(session.run("run\r"), format!("run\n{list}"));
     assert_eq!(
         session.run("run x a\r"),

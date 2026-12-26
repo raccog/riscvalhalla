@@ -26,6 +26,8 @@ const _: () = assert!(password::LONGEST <= LONGEST);
 
 const ATTEMPTS: usize = 3;
 
+program::version!();
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     if bind_thread(slot::SHELL_NOTIFICATION).is_err() {

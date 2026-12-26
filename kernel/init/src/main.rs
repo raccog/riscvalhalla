@@ -30,6 +30,8 @@ const SPARE: usize = 16;
 static GIVEN: AtomicUsize = AtomicUsize::new(0x0123_4567_89ab_cdef);
 static ZEROED: [AtomicUsize; 1000] = [const { AtomicUsize::new(0) }; 1000];
 
+program::version!();
+
 /// The kernel has set sp.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
