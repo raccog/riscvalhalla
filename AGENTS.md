@@ -54,6 +54,7 @@ make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
 make ip-tests              # test the IP stack in kernel/ip on this machine
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
+make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=1          # with one core, not two; the other targets with cores take HARTS too
 make clean                 # cargo clean
@@ -550,8 +551,8 @@ hardware from one.
 addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2.
 
 - `soc.sv` — the cores, `memory_system`, `dram_bridge.sv` and `peripherals.sv`: the
-  boot ROM (`0x1000`), CLINT, PLIC, UART, SPI, Ethernet and power control behind an address
-  decoder. Anything else is an access fault. The header of `peripherals.sv` gives the port that every
+  boot ROM (`0x1000`), CLINT, PLIC, UART, SPI, Ethernet, the sampler of the ring oscillators and power control
+  behind an address decoder. Anything else is an access fault. The header of `peripherals.sv` gives the port that every
   device has.
 - `dram_bridge.sv` — takes lines from the caches' memory port to LiteDRAM's native
   port, across to its clock through three `afifo.sv`. Its header says what the native
@@ -565,6 +566,8 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   incoherent.
 - `ethernet.sv` — a 100 Mbit/s full-duplex Ethernet controller at `0x10090000`, PLIC source
   7; see "Ethernet" below.
+- `entropy.sv` — samples eight ring oscillators for random numbers, at `0x100a0000`, without an
+  interrupt; see "Random numbers" below.
 - Power control, in `peripherals.sv`, takes the codes of `src/syscon.rs` at `0x100000`. A
   reset does all that CPU_RESET does. For `poweroff` the board is held in reset until
   CPU_RESET is pressed.
@@ -595,6 +598,8 @@ addresses, and `rtl/fpga/` puts that on a Nexys A7-100T with its 128 MiB of DDR2
   controller and the DDR2, with rough timing, so the simulation says nothing about
   calibration or the pins.
 - `tb/ethernet_phy.h` — the simulated board's Ethernet PHY, which is as strict.
+- `tb/ring_model.h` — the simulated ring oscillators, for `Vsoc --seed N --ring RING=PATTERN[@MS]`,
+  where a ring repeats a pattern of bits, from a time on if one is given.
 - `tb/sd_card.h` — the simulated card, for `Vsoc --sd FILE`. It ends the simulation on what
   the specification forbids, such as a clock that is too fast.
 
@@ -1040,6 +1045,28 @@ How the core does the small extensions:
   Ziccrse, Ziccamoa, Zicclsm, Za64rs (a reservation is 8 bytes, lost with its line),
   Zic64b, and Ssccptr (the walker reads through the data cache). The arch tests check
   Svbare, Svade, Sstvala, Sstvecd, Sscounterenw and Ssu64xl.
+
+### Random numbers
+
+`rtl/fpga/rings.sv` has eight ring oscillators, of which `rtl/soc/entropy.sv` takes a sample every
+8,192 clocks (171 us). Its header has the registers. The oscillators are an input of `soc.sv`, as a
+simulation has none: there `ring_model.h` makes them up from a seed, so what comes out says nothing
+of how random the real ones are.
+
+- **Not tried in Vivado or on the board yet** (2026-12-25): neither the loops, nor their constraints
+  in `nexys_a7.xdc`, nor how much each ring jitters. Until that is measured, the 0.5 bits of
+  entropy per sample that the tests' limits stand for is an assumption.
+- `kernel/entropy/` is the server, and `kernel/random/` its tests and hashing, which run on the
+  host too. It answers the request `abi::entropy::RANDOM` with 32 bytes, or with none if fewer than
+  four rings are good. A ring that fails stays out until the next start. The first answer waits
+  for 1,024 samples of each ring, 175 ms.
+- The tests are those of NIST SP 800-90B, 4.4: 81 equal samples in a row, or 824 of 1,024 equal
+  to the first. A third is ours, for patterns of up to 8 samples, which pass the other two. The
+  limits are for 0.5 bits per sample and a false alarm in 2^40.
+- So far only `kernel-entropy.elf` has the server, a kernel for its tests, and no program uses it.
+- `make kernel-entropy-tests` boots that in ten simulations at once, with rings that are good, stuck,
+  repeat or fail later, for a minute and a half. After a change to the tests of the samples, break
+  one on purpose and see that this fails.
 
 ## The microkernel
 
