@@ -141,23 +141,23 @@ fn ask_driver(request: usize) -> Message {
 /// For what others should not guess, such as the numbers that TCP starts from. The time will do if
 /// there is nothing better, as nothing else depends on it yet.
 #[cfg(not(feature = "echo"))]
-fn random() -> u64 {
+fn random() -> [u8; 32] {
     match call(slot::ENTROPY_ENDPOINT, [entropy::RANDOM, 0, 0, 0, 0]) {
-        Ok([count, random, ..]) if count > 0 => random as u64,
+        Ok([32, random @ ..]) => bytes(random),
         _ => {
             let _ = writeln!(Server, "there are no random numbers");
-            time() as u64
+            bytes([time(); 4])
         }
     }
 }
 
 /// What sends back test frames has no use for one.
 #[cfg(feature = "echo")]
-fn random() -> u64 {
-    0
+fn random() -> [u8; 32] {
+    [0; 32]
 }
 
-fn serve(link: Frames, mac: [u8; 6], random: u64) -> ! {
+fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
     // Keep `stack` out of the `NetServer` struct literal so it is initialized in place on the
     // stack without a second temporary copy.
     let mut stack = Stack::new(mac, random);

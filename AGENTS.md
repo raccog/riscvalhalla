@@ -1076,8 +1076,9 @@ of how random the real ones are.
   limits are for 0.5 bits per sample and a false alarm in 2^40.
 - The network server asks for a random number before it starts, for the numbers that TCP starts from.
   It says "there are no random numbers" and takes the time if it gets none, as in the simulator,
-  which has no such device. What `kernel/ip` makes of the number is no cryptographic generator
-  (splitmix64), so who sees two of those numbers can work out the next, with some 2^32 tries.
+  which has no such device. `kernel/ip` makes the numbers as RFC 6528 has it: SHA-256 of a secret
+  and of both ends' addresses and ports, plus a clock. The first 8 of the 32 random bytes are for
+  DHCP's and IP's IDs, which others can see, and only the rest is that secret.
 - `make kernel-entropy-tests` boots that in ten simulations at once, with rings that are good, stuck,
   repeat or fail later, for a minute and a half. After a change to the tests of the samples, break
   one on purpose and see that this fails.

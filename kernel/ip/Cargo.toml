@@ -9,3 +9,6 @@ license = "Apache-2.0"
 [lib]
 bench = false
 doctest = false
+
+[dependencies]
+password = { path = "../password" }

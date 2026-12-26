@@ -24,6 +24,13 @@ const PEER_IP: [u8; 4] = [10, 1, 2, 3];
 
 const OTHER_IP: [u8; 4] = [10, 1, 2, 99];
 
+/// What a stack is given, with this number for the IDs.
+fn random(ids: u64) -> [u8; 32] {
+    let mut random = [0x5a; 32];
+    random[..8].copy_from_slice(&ids.to_le_bytes());
+    random
+}
+
 fn build_arp_frame(dst: [u8; 6], src: [u8; 6], packet: Packet, padded: bool) -> Vec<u8> {
     let len = if padded { 60 } else { FRAME_LEN };
     let mut frame = vec![0u8; len];
@@ -77,7 +84,7 @@ fn arp_reply(
 #[test]
 fn takes_every_frame() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
     let mut frame = [0; FRAME];
     frame[..6].copy_from_slice(&MAC);
     frame[12..14].copy_from_slice(&[0x88, 0xb5]);
@@ -109,7 +116,7 @@ fn the_fake_link_keeps_the_order_and_can_be_full() {
 fn replies_to_arp_request_for_our_address() {
     for padded in [false, true] {
         let mut link = FakeLink::new();
-        let mut stack = Stack::with_address(MAC, 1, IP);
+        let mut stack = Stack::with_address(MAC, random(1), IP);
         assert_eq!(stack.address(), Some(IP));
 
         link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, IP, padded));
@@ -143,7 +150,7 @@ fn replies_to_arp_request_for_our_address() {
 #[test]
 fn replies_to_unicast_arp_request() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.put(&arp_request(MAC, PEER_MAC, PEER_IP, IP, true));
     stack.poll(&mut link, 500);
@@ -169,7 +176,7 @@ fn replies_to_unicast_arp_request() {
 #[test]
 fn ignores_arp_request_for_other_address() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, OTHER_IP, true));
     let next = stack.poll(&mut link, 1_000);
@@ -182,7 +189,7 @@ fn ignores_arp_request_for_other_address() {
 #[test]
 fn ignores_arp_when_no_address_set() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 1);
+    let mut stack = Stack::new(MAC, random(1));
     stack.set_address(None);
     assert_eq!(stack.address(), None);
 
@@ -196,7 +203,7 @@ fn ignores_arp_when_no_address_set() {
 #[test]
 fn ignores_arp_addressed_to_another_mac() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
     let other_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
 
     link.put(&arp_request(other_mac, PEER_MAC, PEER_IP, IP, true));
@@ -209,7 +216,7 @@ fn ignores_arp_addressed_to_another_mac() {
 #[test]
 fn replies_to_arp_probe_without_caching_zero_ip() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.put(&arp_request(BROADCAST, PEER_MAC, [0, 0, 0, 0], IP, true));
     stack.poll(&mut link, 100);
@@ -228,7 +235,7 @@ fn replies_to_arp_probe_without_caching_zero_ip() {
 #[test]
 fn rejects_malformed_and_invalid_arp_frames() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     // Truncated Ethernet header.
     link.put(&[0xff; 13]);
@@ -282,7 +289,7 @@ fn rejects_malformed_and_invalid_arp_frames() {
 #[test]
 fn updates_existing_cache_entry_from_gratuitous_and_unrelated_arp() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     // First learn PEER_IP via a request targeting us.
     link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, IP, false));
@@ -313,7 +320,7 @@ fn updates_existing_cache_entry_from_gratuitous_and_unrelated_arp() {
 #[test]
 fn does_not_reply_to_arp_reply() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.put(&arp_reply(MAC, PEER_MAC, PEER_IP, MAC, IP));
     stack.poll(&mut link, 100);
@@ -325,7 +332,7 @@ fn does_not_reply_to_arp_reply() {
 #[test]
 fn arp_cache_expires_after_ttl() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.put(&arp_reply(MAC, PEER_MAC, PEER_IP, MAC, IP));
     stack.poll(&mut link, 10_000);
@@ -340,7 +347,7 @@ fn arp_cache_expires_after_ttl() {
 #[test]
 fn arp_cache_evicts_oldest_when_full() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     // Fill all 16 cache slots at increasing timestamps.
     for i in 0..16u8 {
@@ -373,7 +380,7 @@ fn arp_cache_evicts_oldest_when_full() {
 #[test]
 fn resolves_unknown_ip_and_retries_until_reply() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     assert_eq!(stack.arp_resolve(PEER_IP, 1_000), None);
     // Calling resolve again while pending does not queue a second request.
@@ -421,7 +428,7 @@ fn resolves_unknown_ip_and_retries_until_reply() {
 #[test]
 fn resolution_times_out_after_max_attempts() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     let mut now = 5_000;
     assert_eq!(stack.arp_resolve(PEER_IP, now), None);
@@ -443,7 +450,7 @@ fn resolution_times_out_after_max_attempts() {
 #[test]
 fn resolve_ignores_non_unicast_and_own_ip() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     for bad_ip in [
         [0, 0, 0, 0],
@@ -461,7 +468,7 @@ fn resolve_ignores_non_unicast_and_own_ip() {
 #[test]
 fn queues_arp_replies_when_link_is_full() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     for i in 0..5u8 {
         let mac = [0x02, 0x00, 0x00, 0x00, 0x03, i + 1];
@@ -499,7 +506,7 @@ fn queues_arp_replies_when_link_is_full() {
 #[test]
 fn set_address_clears_stale_queued_replies() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.room = 0;
     link.put(&arp_request(BROADCAST, PEER_MAC, PEER_IP, IP, false));
@@ -515,8 +522,8 @@ fn set_address_clears_stale_queued_replies() {
 
 #[test]
 fn two_stacks_resolve_each_other() {
-    let mut a = Stack::with_address(MAC, 1, IP);
-    let mut b = Stack::with_address(PEER_MAC, 2, PEER_IP);
+    let mut a = Stack::with_address(MAC, random(1), IP);
+    let mut b = Stack::with_address(PEER_MAC, random(2), PEER_IP);
     let mut link_a = FakeLink::new();
     let mut link_b = FakeLink::new();
 
@@ -627,7 +634,7 @@ fn checksum_matches_rfc_1071_and_handles_odd_lengths() {
 #[test]
 fn replies_to_icmp_echo_request() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 42, IP);
+    let mut stack = Stack::with_address(MAC, random(42), IP);
 
     // Empty (padded to 60 bytes with non-zero trailing garbage), 1-byte odd, 56-byte Linux ping
     // with DF set, 57-byte odd, and max-MTU 1472-byte echo.
@@ -682,7 +689,7 @@ fn replies_to_icmp_echo_request() {
 #[test]
 fn replies_to_icmp_echo_with_ipv4_options() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     let data = b"hello with options";
     let icmp_len = icmp::HEADER_LEN + data.len();
@@ -726,7 +733,7 @@ fn replies_to_icmp_echo_with_ipv4_options() {
 #[test]
 fn drops_ipv4_with_bad_checksum_or_lengths() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     let valid = build_icmp_frame(
         MAC,
@@ -798,7 +805,7 @@ fn drops_ipv4_with_bad_checksum_or_lengths() {
 #[test]
 fn drops_fragmented_ipv4_packets() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     // MF set with offset 0, non-zero offset, and both MF and offset.
     for flags in [0x2000u16, 0x0001, 0x00b9, 0x2008] {
@@ -824,7 +831,7 @@ fn drops_fragmented_ipv4_packets() {
 #[test]
 fn drops_icmp_with_bad_checksum_length_type_or_code() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     let valid = build_icmp_frame(
         MAC,
@@ -910,7 +917,7 @@ fn drops_icmp_with_bad_checksum_length_type_or_code() {
 #[test]
 fn ignores_ipv4_for_other_or_invalid_addresses() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
     let echo = icmp::Packet::EchoRequest {
         id: 1,
         seq: 1,
@@ -952,7 +959,7 @@ fn ignores_ipv4_for_other_or_invalid_addresses() {
     assert!(link.sent.is_empty());
 
     // No local IP configured.
-    let mut unconfigured = Stack::new(MAC, 1);
+    let mut unconfigured = Stack::new(MAC, random(1));
     unconfigured.set_address(None);
     link.put(&build_icmp_frame(MAC, PEER_MAC, PEER_IP, IP, 0, echo));
     unconfigured.poll(&mut link, 0);
@@ -962,7 +969,7 @@ fn ignores_ipv4_for_other_or_invalid_addresses() {
 #[test]
 fn icmp_echo_checksum_boundary_values() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     // Request whose checksum is 0x0000: 0x0800 + 0xf7ff = 0xffff -> !0xffff = 0x0000.
     let req_zero_sum = build_icmp_frame(
@@ -1025,7 +1032,7 @@ fn icmp_echo_checksum_boundary_values() {
 #[test]
 fn queues_icmp_reply_when_link_is_full() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
 
     link.room = 0;
     link.put(&build_icmp_frame(
@@ -1304,7 +1311,7 @@ impl FakeDhcpServer {
 fn dhcp_acquires_lease_and_answers_arp_and_ping() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 12345);
+    let mut stack = Stack::new(MAC, random(12345));
     assert_eq!(stack.address(), None);
 
     // First poll sends DHCPDISCOVER immediately.
@@ -1378,7 +1385,7 @@ fn dhcp_acquires_lease_and_answers_arp_and_ping() {
 fn dhcp_handles_lost_and_repeated_answers() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 77);
+    let mut stack = Stack::new(MAC, random(77));
 
     // 1st DISCOVER is lost.
     let t0 = 1_000_000;
@@ -1431,7 +1438,7 @@ fn dhcp_handles_lost_and_repeated_answers() {
 fn dhcp_falls_back_to_discover_after_request_timeouts() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 99);
+    let mut stack = Stack::new(MAC, random(99));
 
     let mut now = 0u64;
     stack.poll(&mut link, now);
@@ -1471,7 +1478,7 @@ fn dhcp_falls_back_to_discover_after_request_timeouts() {
 fn dhcp_handles_nak_in_requesting() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 5);
+    let mut stack = Stack::new(MAC, random(5));
 
     stack.poll(&mut link, 0);
     let d1_raw = link.sent.remove(0);
@@ -1495,7 +1502,7 @@ fn dhcp_handles_nak_in_requesting() {
 fn dhcp_renews_at_t1_rebinds_at_t2_and_expires() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 314);
+    let mut stack = Stack::new(MAC, random(314));
 
     // Acquire a 60-second lease at t = 1_000_000.
     let t_bind = 1_000_000;
@@ -1566,7 +1573,7 @@ fn dhcp_renews_at_t1_rebinds_at_t2_and_expires() {
 fn dhcp_releases_address_on_nak_during_renew() {
     let server = FakeDhcpServer::new();
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 42);
+    let mut stack = Stack::new(MAC, random(42));
 
     stack.poll(&mut link, 0);
     let d = link.sent.remove(0);
@@ -1598,7 +1605,7 @@ fn dhcp_works_when_server_omits_lease_time_and_udp_checksum() {
         ..FakeDhcpServer::new()
     };
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 7);
+    let mut stack = Stack::new(MAC, random(7));
 
     stack.poll(&mut link, 0);
     let d = link.sent.remove(0);
@@ -1620,7 +1627,7 @@ fn dhcp_works_when_server_omits_lease_time_and_udp_checksum() {
 #[test]
 fn dhcp_retries_when_link_is_full() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::new(MAC, 1);
+    let mut stack = Stack::new(MAC, random(1));
 
     link.room = 0;
     // TX full: nothing sent and no busy-loop timer returned.
@@ -1744,7 +1751,7 @@ fn tcp_connect(
 #[test]
 fn tcp_handshake_echo_and_graceful_close() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 1, IP);
+    let mut stack = Stack::with_address(MAC, random(1), IP);
     assert!(stack.listen(23));
     assert_eq!(stack.accept(23), None);
 
@@ -1850,7 +1857,7 @@ fn tcp_handshake_echo_and_graceful_close() {
 #[test]
 fn tcp_server_initiated_close_flushes_pending_data() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 2, IP);
+    let mut stack = Stack::with_address(MAC, random(2), IP);
     assert!(stack.listen(80));
 
     let (conn, mut c_seq, mut s_seq) = tcp_connect(&mut stack, &mut link, 41_000, 80, 500, 4096, 0);
@@ -1901,7 +1908,7 @@ fn tcp_server_initiated_close_flushes_pending_data() {
 #[test]
 fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 3, IP);
+    let mut stack = Stack::with_address(MAC, random(3), IP);
     assert!(stack.listen(23));
 
     // SYN to closed port 9999 -> RST|ACK.
@@ -1954,7 +1961,7 @@ fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
 #[test]
 fn tcp_listen_limits_and_multiple_connections() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 4, IP);
+    let mut stack = Stack::with_address(MAC, random(4), IP);
 
     assert!(!stack.listen(0));
     for p in 1..=MAX_LISTENERS as u16 {
@@ -2018,7 +2025,7 @@ fn tcp_listen_limits_and_multiple_connections() {
 #[test]
 fn tcp_out_of_order_overlapping_reassembly_and_ooo_fin() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 5, IP);
+    let mut stack = Stack::with_address(MAC, random(5), IP);
     assert!(stack.listen(23));
 
     let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 42_000, 23, 10_000, 4096, 0);
@@ -2108,7 +2115,7 @@ fn tcp_out_of_order_overlapping_reassembly_and_ooo_fin() {
 #[test]
 fn tcp_retransmits_syn_ack_data_and_fast_retransmits() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 6, IP);
+    let mut stack = Stack::with_address(MAC, random(6), IP);
     assert!(stack.listen(23));
 
     // 1. Drop initial SYN-ACK -> RTO retransmits identical SYN-ACK.
@@ -2187,7 +2194,7 @@ fn tcp_retransmits_syn_ack_data_and_fast_retransmits() {
 #[test]
 fn tcp_window_update_and_zero_window_probe() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 7, IP);
+    let mut stack = Stack::with_address(MAC, random(7), IP);
     assert!(stack.listen(23));
 
     let (conn, mut c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 44_000, 23, 2_000, 4096, 0);
@@ -2266,10 +2273,57 @@ fn tcp_window_update_and_zero_window_probe() {
     assert_eq!(&collected, b"probe-me");
 }
 
+/// The number that the server's side of a new connection starts from.
+fn initial_sequence(random: [u8; 32], address: [u8; 4], port: u16, now: u64) -> u32 {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random, address);
+    assert!(stack.listen(23));
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        address,
+        port,
+        23,
+        1000,
+        0,
+        FLAG_SYN,
+        4096,
+        None,
+        &[],
+    ));
+    stack.poll(&mut link, now);
+    parse_tcp_frame(&link.sent.remove(0)).1.seq
+}
+
+#[test]
+fn tcp_initial_sequence_numbers_follow_rfc_6528() {
+    const SECOND: u64 = 1_000_000;
+    let random: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let first = initial_sequence(random, IP, 40_000, SECOND);
+    // Worked out with Python's hashlib.
+    assert_eq!(first, 0xb80e_02a7);
+    // The same two ends go on from there with the time, 250,000 a second.
+    let later = initial_sequence(random, IP, 40_000, 3 * SECOND);
+    assert_eq!(later.wrapping_sub(first), 500_000);
+
+    // What others can see says nothing of it, and everything else changes it.
+    let mut other_ids = random;
+    other_ids[..8].fill(0xff);
+    assert_eq!(initial_sequence(other_ids, IP, 40_000, SECOND), first);
+    assert_ne!(initial_sequence(random, IP, 40_001, SECOND), first);
+    assert_ne!(initial_sequence(random, OTHER_IP, 40_000, SECOND), first);
+    for i in 8..32 {
+        let mut other = random;
+        other[i] ^= 1;
+        assert_ne!(initial_sequence(other, IP, 40_000, SECOND), first, "{i}");
+    }
+}
+
 #[test]
 fn tcp_sequence_number_wraparound() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 8, IP);
+    let mut stack = Stack::with_address(MAC, random(8), IP);
     assert!(stack.listen(23));
 
     // Start client ISN just before u32::MAX so data + OOO + FIN wrap across 0.
@@ -2363,7 +2417,7 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
     for seed in [1u64, 2, 3] {
         let mut rng = Rng(seed ^ 0xdead_beef_cafe_babe);
         let mut link = FakeLink::new();
-        let mut stack = Stack::with_address(MAC, seed, IP);
+        let mut stack = Stack::with_address(MAC, random(seed), IP);
         assert!(stack.listen(23));
 
         // 32 KiB payload with distinct pattern.
@@ -2607,7 +2661,7 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
 #[test]
 fn tcp_can_write_distinguishes_full_buffer_from_closed() {
     let mut link = FakeLink::new();
-    let mut stack = Stack::with_address(MAC, 9, IP);
+    let mut stack = Stack::with_address(MAC, random(9), IP);
     assert!(stack.listen(23));
 
     let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 46_000, 23, 1_000, 4096, 0);

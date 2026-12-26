@@ -31,7 +31,7 @@ fn gives_an_address_and_pings() {
         network: Network::new(),
         to_board: VecDeque::new(),
     };
-    let mut stack = Stack::new([2, 1, 1, 1, 1, 1], 1);
+    let mut stack = Stack::new([2, 1, 1, 1, 1, 1], [1; 32]);
     // Without any time to wait for a second try.
     for _ in 0..10 {
         stack.poll(&mut wire, 0);
@@ -48,7 +48,7 @@ fn gives_an_address_and_pings() {
 fn takes_any_frame() {
     let mut network = Network::new();
     let mut sent: Vec<Vec<u8>> = Vec::new();
-    let mut stack = Stack::new([2, 1, 1, 1, 1, 1], 1);
+    let mut stack = Stack::new([2, 1, 1, 1, 1, 1], [1; 32]);
     struct Keeps<'a>(&'a mut Vec<Vec<u8>>);
     impl Link for Keeps<'_> {
         fn receive(&mut self, _: &mut [u8; FRAME]) -> Option<usize> {

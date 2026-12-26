@@ -2,6 +2,8 @@
 //! sliding windows, out-of-order reassembly, RTO retransmission, fast retransmit, zero-window
 //! probing, and graceful/reset teardown. No heap allocation.
 
+use password::Sha256;
+
 use crate::checksum::Checksum;
 use crate::{Connection, Link, ethernet, ipv4};
 
@@ -653,7 +655,7 @@ impl TcpConn {
 
 /// TCP protocol state: listening ports, active connections, and pending RSTs.
 pub struct Tcp {
-    rng: u64,
+    secret: [u8; 24],
     next_generation: usize,
     listeners: [u16; MAX_LISTENERS],
     connections: [Option<TcpConn>; MAX_CONNECTIONS],
@@ -663,10 +665,14 @@ pub struct Tcp {
 }
 
 impl Tcp {
-    pub fn new(mac: [u8; 6], random: u64) -> Self {
-        let mac_mix = u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
+    /// `secret` is for the initial sequence numbers.
+    ///
+    /// Within `Stack::new` the compiler would have a second copy of all buffers on the stack at once,
+    /// for which the network server's 64 KiB are too few.
+    #[inline(never)]
+    pub fn new(secret: [u8; 24]) -> Self {
         Self {
-            rng: random ^ mac_mix ^ 0x517c_c1b7_2722_0a95,
+            secret,
             next_generation: 1,
             listeners: [0; MAX_LISTENERS],
             connections: [const { None }; MAX_CONNECTIONS],
@@ -857,7 +863,7 @@ impl Tcp {
                 && self.is_listening(seg.dst_port)
             {
                 self.connections[idx] = None;
-                self.open_passive(idx, src_mac, src_ip, &seg, now);
+                self.open_passive(idx, src_mac, src_ip, dst_ip, &seg, now);
                 return;
             }
 
@@ -889,7 +895,7 @@ impl Tcp {
         }
         if seg.flags & FLAG_SYN != 0 && self.is_listening(seg.dst_port) {
             if let Some(idx) = self.alloc_slot() {
-                self.open_passive(idx, src_mac, src_ip, &seg, now);
+                self.open_passive(idx, src_mac, src_ip, dst_ip, &seg, now);
             }
             return;
         }
@@ -1008,12 +1014,13 @@ impl Tcp {
         idx: usize,
         src_mac: [u8; 6],
         src_ip: [u8; 4],
+        dst_ip: [u8; 4],
         seg: &Segment<'_>,
         now: u64,
     ) {
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let iss = self.next_iss(now);
+        let iss = self.initial_sequence((dst_ip, seg.dst_port), (src_ip, seg.src_port), now);
         let peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS);
         let mut conn = TcpConn::new_syn_received(
             generation,
@@ -1139,13 +1146,17 @@ impl Tcp {
         self.rst_len += 1;
     }
 
-    fn next_iss(&mut self, now: u64) -> u32 {
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15 ^ now);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        (z as u32) ^ ((z >> 32) as u32)
+    /// As RFC 6528 has it: a clock of 4 us, from a start that is different for every pair of ends and
+    /// that nobody can tell without the secret, whatever other connections they have seen.
+    fn initial_sequence(&self, here: ([u8; 4], u16), there: ([u8; 4], u16), now: u64) -> u32 {
+        let mut hash = Sha256::new();
+        hash.add(&self.secret);
+        for (address, port) in [here, there] {
+            hash.add(&address);
+            hash.add(&port.to_be_bytes());
+        }
+        let start = u32::from_be_bytes(*hash.finish().first_chunk().unwrap());
+        start.wrapping_add((now / 4) as u32)
     }
 }
 
