@@ -75,6 +75,9 @@ pub struct DataResponse {
 /// An access that a hart has made for an instruction not yet retired.
 #[derive(Clone, Copy, Debug)]
 pub struct Made {
+    /// When the data bus answered, including for each half of a split load.
+    #[cfg(feature = "probe")]
+    pub cycle: u64,
     pub request: DataRequest,
     pub response: DataResponse,
     /// Another hart has written to the doubleword since. Only an instruction that
@@ -259,7 +262,13 @@ impl Machine {
         }
         system.bus.device_log = Some(Box::new(DeviceLog::default()));
         Ok(Self {
-            model: Model::new(options.harts, options.mode, options.vcd, system.pc, options.zimt),
+            model: Model::new(
+                options.harts,
+                options.mode,
+                options.vcd,
+                system.pc,
+                options.zimt,
+            ),
             mode: options.mode,
             stall_state: options.stall_seed.map(|seed| seed | 1),
             latency: options.latency.max(1),
@@ -733,6 +742,8 @@ impl Machine {
             return Ok(());
         }
         let made = Made {
+            #[cfg(feature = "probe")]
+            cycle: self.cycles,
             request,
             response,
             overwritten: false,

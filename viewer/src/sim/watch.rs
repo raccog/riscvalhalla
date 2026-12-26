@@ -11,7 +11,7 @@ use super::{Back, Goal, Sim};
 
 /// Memory is fixed to the physical bytes that were selected, even if a pointer
 /// or page table subsequently changes. All harts can write those bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Watch {
     Integer { hart: usize, reg: usize },
     Float { hart: usize, reg: usize },
@@ -36,7 +36,7 @@ impl Watch {
         }
     }
 
-    fn value(self, sim: &Sim) -> Option<u64> {
+    pub(super) fn value(self, sim: &Sim) -> Option<u64> {
         match self {
             Self::Integer { hart, reg } if hart < sim.config.harts => {
                 sim.probe(hart).x.get(reg).copied()

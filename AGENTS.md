@@ -800,6 +800,13 @@ shows either of two cores, and `--check` runs in lockstep.
   can have stores to the selected physical bytes, from any core. Replay checks each change
   within an interval, even if a later instruction puts the old value back. "Source" shows
   the writer in write for registers and in commit for memory.
+- "Trace value" (`viewer/src/sim/trace.rs`) follows writers even when they write the same
+  value. `Traced::sources` comes from the operands at issue. At commit the probe sees the
+  register values the instruction used, including results forwarded to it. `HartView` keeps
+  the retirement cycle of each visible register's writer. A load's physical bytes and the
+  cycle each access was answered come from `Machine::made`. Replay looks up the last store
+  to each byte as of that cycle, across all cores. Only one window of instructions is kept
+  during the search. The tree stays open while visiting its writers.
 - What was typed at the console comes again in the same cycle, until something else is typed.
 - `viewer/src/disasm.rs` names the instructions, from the expanded form. If the core gains
   some, add them to its table; `make viewer-tests` compares it with objdump.

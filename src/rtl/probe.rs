@@ -224,6 +224,8 @@ pub struct Traced {
     pub pc: u64,
     pub insn: u32,
     pub fetched: u32,
+    /// Registers read when decode issued, in the order of Probe::operands.
+    pub sources: [Option<u8>; 5],
     pub spans: Vec<Span>,
     pub end: Option<End>,
 }
@@ -299,19 +301,27 @@ impl Timeline {
                     pc: now.pc,
                     insn: now.insn,
                     fetched: now.fetched,
+                    sources: [None; 5],
                     spans: Vec::with_capacity(5),
                     end: None,
                 });
             }
             if id.is_some() != now.valid {
-                return Err(format!("cycle {cycle}: {stage:?} should hold {id:?}: {now:x?}"));
+                return Err(format!(
+                    "cycle {cycle}: {stage:?} should hold {id:?}: {now:x?}"
+                ));
             }
             self.at[i] = id;
             let Some(id) = id else { continue };
 
             let traced = self.get_mut(id);
+            if stage == Stage::Decode && now.moves {
+                traced.sources = probe.operands.map(|op| op.used.then_some(op.number));
+            }
             if traced.pc != now.pc {
-                return Err(format!("cycle {cycle}: {stage:?} has {now:x?}, not {traced:x?}"));
+                return Err(format!(
+                    "cycle {cycle}: {stage:?} has {now:x?}, not {traced:x?}"
+                ));
             }
             match traced.spans.last_mut() {
                 Some(span) if span.stage == stage => span.last = cycle,

@@ -150,7 +150,7 @@ impl SourceView {
                     None => ui.weak("Last finished"),
                 };
                 label.on_hover_text(if writer.is_some() {
-                    "The instruction that changed the watched value."
+                    "The instruction that wrote the selected value."
                 } else {
                     "Follows commit, then write, then the oldest instruction still on its way."
                 });

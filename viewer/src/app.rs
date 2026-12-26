@@ -23,8 +23,9 @@ use crate::source::SourceView;
 use crate::traps::Traps;
 use crate::words::{self, Status};
 
+mod trace;
 mod watch;
-pub(crate) use watch::watch_menu;
+pub(crate) use watch::{Action, watch_menu};
 
 /// How long to simulate before the window is drawn again.
 const FRAME: Duration = Duration::from_millis(12);
@@ -62,6 +63,7 @@ pub struct App {
     error: Option<String>,
     goal: Option<Goal>,
     search: Option<Search>,
+    trace: Option<trace::Pane>,
     report: Option<watch::Report>,
     speed: Option<u32>,
     /// Of a slow run, the time not yet simulated.
@@ -143,6 +145,7 @@ impl App {
             error: None,
             goal: None,
             search: None,
+            trace: None,
             report: None,
             speed: None,
             owed: 0.0,
@@ -170,6 +173,7 @@ impl App {
     pub fn open(&mut self, source: Source, place: Option<Place>) {
         self.goal = None;
         self.search = None;
+        self.trace = None;
         self.report = None;
         self.target_error = None;
         self.error = None;
@@ -240,7 +244,11 @@ impl App {
     }
 
     pub fn is_running(&self) -> bool {
-        self.goal.is_some() || self.search.is_some()
+        self.goal.is_some() || self.searching()
+    }
+
+    fn searching(&self) -> bool {
+        self.search.is_some() || self.trace.as_ref().is_some_and(|p| !p.trace.ready())
     }
 
     fn has_ended(&self) -> bool {
@@ -254,6 +262,7 @@ impl App {
         {
             self.error = None;
             self.report = None;
+            self.trace = None;
             sim.mark();
             self.goal = Some(goal);
             self.owed = 0.0;
@@ -267,6 +276,7 @@ impl App {
         {
             self.error = None;
             self.report = None;
+            self.trace = None;
             match sim.go_back(back) {
                 Ok(goal) => self.goal = Some(goal),
                 Err(message) => self.error = Some(message),
@@ -302,6 +312,7 @@ impl App {
         let Some(sim) = &mut self.sim else { return };
         self.error = None;
         self.report = None;
+        self.trace = None;
         match Skip::onward(sim, &Place::Code(self.target.clone())) {
             Ok(skip) => self.skip = Some(skip),
             Err(message) => self.target_error = Some(message),
@@ -607,7 +618,7 @@ impl App {
 
     /// While the simulator goes on, what is shown is where it began.
     fn fade(&self, ui: &mut Ui) {
-        if self.skip.is_some() || self.search.is_some() {
+        if self.skip.is_some() || self.searching() {
             ui.disable();
         }
     }
@@ -638,7 +649,7 @@ impl App {
         }
     }
 
-    fn registers(&mut self, ui: &mut Ui) -> Option<Watch> {
+    fn registers(&mut self, ui: &mut Ui) -> Option<Action> {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Integer, "Registers");
             ui.selectable_value(&mut self.tab, Tab::Float, "Floating point");
@@ -647,7 +658,7 @@ impl App {
         ui.separator();
         let sim = self.sim.as_ref()?;
         if self.tab != Tab::Csrs {
-            ui.weak("Right-click to find the last change.");
+            ui.weak("Right-click to trace a value or find its last change.");
         }
         let (now, before) = (sim.registers(self.hart), sim.before(self.hart));
         // Name, number, value now and before.
@@ -710,8 +721,8 @@ impl App {
                             Watch::Integer { hart, reg: i }
                         };
                         for response in [&title, &number, &shown] {
-                            if watch_menu(response, watch) {
-                                search = Some(watch);
+                            if let Some(action) = watch_menu(response, watch) {
+                                search = Some(action);
                             }
                         }
                     }
@@ -753,18 +764,20 @@ impl App {
     }
 
     fn console(&mut self, ui: &mut Ui) {
+        let enabled = self.skip.is_none() && !self.searching();
         let Some(sim) = &mut self.sim else { return };
         ui.horizontal(|ui| {
             ui.strong("Console");
             let edit = TextEdit::singleline(&mut self.input)
                 .hint_text("Type a line for the program")
                 .desired_width(260.0);
-            let response = ui.add_enabled(self.skip.is_none() && self.search.is_none(), edit);
+            let response = ui.add_enabled(enabled, edit);
             if response.enabled()
                 && response.lost_focus()
                 && ui.input(|i| i.key_pressed(Key::Enter))
             {
                 sim.send(&format!("{}\n", self.input));
+                self.trace = None;
                 self.input.clear();
                 response.request_focus();
             }
@@ -1083,33 +1096,42 @@ impl eframe::App for App {
         if let Some(path) = dropped {
             self.open(Source::Elf(path), None);
         }
-        if self.search.is_none() {
+        if !self.searching() {
             self.keys(ui);
         }
         self.advance_skip(ui);
         self.advance_search(ui);
+        self.advance_trace(ui);
 
         Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
-            if self.search.is_none() {
+            if !self.searching() {
                 self.toolbar(ui);
             }
             // The step that a button has asked for is made before anything is shown.
             self.advance(ui);
             self.state_line(ui);
             self.watch_controls(ui);
+            self.trace_progress(ui);
             ui.add_space(4.0);
         });
         let mut watch = None;
         if self.sim.is_some() {
-            let registers = Panel::right("registers")
-                .default_size(270.0)
-                .size_range(230.0..=420.0);
-            registers.show(ui, |ui| {
-                ui.add_space(4.0);
-                self.fade(ui);
-                watch = self.registers(ui);
-            });
+            if self.trace.is_some() {
+                Panel::right("trace")
+                    .default_size(390.0)
+                    .size_range(270.0..=640.0)
+                    .show(ui, |ui| self.trace_panel(ui));
+            } else {
+                let registers = Panel::right("registers")
+                    .default_size(270.0)
+                    .size_range(230.0..=420.0);
+                registers.show(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.fade(ui);
+                    watch = self.registers(ui);
+                });
+            }
             let console = Panel::bottom("console").resizable(true).default_size(120.0);
             console.show(ui, |ui| {
                 ui.add_space(4.0);
@@ -1174,8 +1196,10 @@ impl eframe::App for App {
                 });
             }
         });
-        if let Some(watch) = watch {
-            self.start_search(ui, watch, false);
+        match watch {
+            Some(Action::Find(watch)) => self.start_search(ui, watch, false),
+            Some(Action::Trace(watch)) => self.start_trace(ui, watch),
+            None => {}
         }
     }
 }

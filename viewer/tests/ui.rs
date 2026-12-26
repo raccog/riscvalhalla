@@ -22,6 +22,7 @@ use viewer::csrs;
 use viewer::disasm::csr_name;
 use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
+use viewer::sim::trace::Trace;
 use viewer::sim::{Back, Change, Config, Ended, Goal, Registers, Search, Sim, Watch};
 use viewer::traps::{Kind, Kinds};
 
@@ -1337,7 +1338,7 @@ fn linux_takes_commands() {
 /// All that is after it began at VIEWER_FROM or VIEWER_AFTER, got VIEWER_TYPE, skipped to
 /// VIEWER_SKIP, took VIEWER_TRAPS traps, of the kind VIEWER_KIND if there is one, and ran to
 /// VIEWER_TO. VIEWER_WATCH finds the last change to the named register or memory value.
-/// This needs a GPU or a software Vulkan.
+/// VIEWER_TRACE traces its inputs instead. This needs a GPU or a software Vulkan.
 #[test]
 #[ignore = "makes pictures, not a test"]
 fn pictures() {
@@ -1431,6 +1432,12 @@ fn pictures() {
         }
         if let Ok(label) = std::env::var("VIEWER_WATCH") {
             find_last_change(&mut harness, &label);
+        }
+        if let Ok(label) = std::env::var("VIEWER_TRACE") {
+            trace_value(&mut harness, &label);
+            if let Ok(node) = std::env::var("VIEWER_NODE") {
+                visit_writer(&mut harness, &node);
+            }
         }
         let picture = harness.render().unwrap();
         picture
@@ -1803,6 +1810,13 @@ fn goes_back_to_a_float_change() {
     let mut sim = load(&path);
     sim.run(Goal::Cycles(200), Duration::MAX);
     let watch = Watch::Float { hart: 0, reg: 10 };
+    // The trace follows the second writer even though only the first changed fa0.
+    let mut trace = Trace::new(&sim, watch).unwrap();
+    finish_trace(&mut trace, &mut sim);
+    assert_eq!(trace.nodes[0].writer.unwrap().pc, BASE + 16);
+    let source = &trace.nodes[trace.nodes[0].inputs[0]];
+    assert_eq!(source.watch, Watch::Integer { hart: 0, reg: 6 });
+    assert_eq!(source.writer.unwrap().pc, BASE + 8);
     let change = last_change(&mut sim, watch, false).unwrap();
     assert_eq!(change.after, u64::MAX);
     assert_eq!(sim.probe(0).stage(Stage::Write).pc, BASE + 12);
@@ -1951,6 +1965,232 @@ fn searches_only_since_the_last_skip() {
     let watch = Watch::Integer { hart: 0, reg: 12 };
     let change = last_change(sim, watch, false).unwrap();
     assert_eq!((change.before, change.after), (5, 11));
+    let mut trace = Trace::new(sim, watch).unwrap();
+    finish_trace(&mut trace, sim);
+    let input = &trace.nodes[trace.nodes[0].inputs[0]];
+    assert_eq!(input.value, 5);
+    assert_eq!(input.note, Some("At start of RTL run"));
     assert_eq!(last_change(sim, watch, true), None);
     assert_eq!(sim.cycles(), change.cycle);
+}
+
+// Core 1 stores 40 twice. Core 0 waits, reads the byte, adds two and overwrites
+// it in RAM. Tracing the sum must find the second store, even though it changed
+// nothing, and must ignore the store after the load.
+const SHARED_SUM: [u32; 16] = [
+    0xf140_22f3, // csrr t0,mhartid
+    0x0000_0517, // auipc a0,0
+    0x0002_8a63, // beqz t0,reader
+    0x0280_0313, // li t1,40
+    0x0265_0e23, // sb t1,60(a0)
+    0x0265_0e23, // sb t1,60(a0)
+    0x0000_006f, // j .
+    0x2000_0393, // reader: li t2,512
+    0xfff3_8393, // addi t2,t2,-1
+    0xfe03_9ee3, // bnez t2,-4
+    0x03c5_4503, // lbu a0,60(a0)
+    0x0020_0593, // li a1,2
+    0x00b5_0633, // add a2,a0,a1
+    0x0000_0e17, // auipc t3,0
+    0x000e_0623, // sb zero,12(t3)
+    0x0000_006f, // j .
+];
+
+fn finish_trace(trace: &mut Trace, sim: &mut Sim) {
+    while !trace.advance(sim, Duration::from_millis(5)).unwrap() {}
+}
+
+#[test]
+fn traces_the_value_a_load_actually_read() {
+    let elf = Source::Elf(write_elf("shared-sum.elf", &SHARED_SUM));
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut sim = Sim::new(Rc::new(Program::load(&elf).unwrap()), &config).unwrap();
+    sim.run(Goal::Cycles(12_345), Duration::MAX);
+    let origin = look(&sim);
+    assert_eq!(sim.registers(0).x[12], 42);
+    let mut byte = [1];
+    assert!(sim.read_ram(BASE + 64, &mut byte));
+    assert_eq!(byte, [0]);
+    let mut trace = Trace::new(&sim, Watch::Integer { hart: 0, reg: 12 }).unwrap();
+    finish_trace(&mut trace, &mut sim);
+    assert!(look(&sim) == origin);
+    let root = &trace.nodes[0];
+    assert_eq!(root.value, 42);
+    assert_eq!(root.writer.unwrap().pc, BASE + 48);
+    let inputs: Vec<_> = root.inputs.iter().map(|&i| trace.nodes[i].value).collect();
+    assert_eq!(inputs, [40, 2], "{:#?}", trace.nodes);
+    let load = &trace.nodes[root.inputs[0]];
+    assert_eq!(load.writer.unwrap().pc, BASE + 40);
+    let store = load.inputs[0];
+    assert_eq!(
+        trace.nodes[store].watch,
+        Watch::Memory {
+            pa: BASE + 64,
+            size: 1
+        }
+    );
+    let writer = trace.nodes[store].writer.unwrap();
+    assert_eq!((writer.hart, writer.pc), (1, BASE + 20));
+    assert_eq!(trace.nodes[load.inputs[1]].value, BASE + 4);
+    let data = trace.nodes[store].inputs[1];
+    assert_eq!(trace.nodes[data].value, 40);
+    assert_eq!(trace.nodes[data].writer.unwrap().pc, BASE + 12);
+    for i in [store, 0, data] {
+        trace.jump(Some(i));
+        finish_trace(&mut trace, &mut sim);
+        let at = trace.nodes[i].writer.unwrap();
+        assert_eq!(sim.cycles(), at.cycle);
+        assert_eq!(sim.timeline(at.hart).at(at.stage).unwrap().pc, at.pc);
+    }
+    trace.jump(None);
+    finish_trace(&mut trace, &mut sim);
+    assert!(look(&sim) == origin);
+}
+
+fn finish_replay(harness: &mut Harness<'_, App>) {
+    harness.step();
+    while harness.state().is_running() {
+        harness.step();
+    }
+    harness.run_steps(32);
+}
+
+fn trace_value(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_label(label).click_secondary();
+    harness.run();
+    harness.get_by_label("Trace value").click();
+    finish_replay(harness);
+}
+
+fn visit_writer(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_label_contains(label).click();
+    finish_replay(harness);
+}
+
+#[test]
+fn visits_a_value_trace_across_the_cores() {
+    let elf = Source::Elf(write_elf("trace-window.elf", &SHARED_SUM));
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut harness = window(App::new(config, Some(elf), None));
+    let sim = harness.state_mut().sim.as_mut().unwrap();
+    sim.run(Goal::Cycles(2700), Duration::MAX);
+    let origin = look(sim);
+    harness.run();
+    trace_value(&mut harness, "a2");
+    harness.get_by_label("Value trace");
+    assert!(says(&harness, "a2 = 0x2a"));
+    assert!(says(&harness, "a1 = 0x2"));
+    visit_writer(&mut harness, "[80000040] 1 B = 0x28");
+    assert_eq!(harness.state().hart(), 1);
+    harness.get_by_label("80000014  sb t1,60(a0)");
+    visit_writer(&mut harness, "a2 = 0x2a");
+    assert_eq!(harness.state().hart(), 0);
+    harness.get_by_label("80000030  add a2,a0,a1");
+    visit_writer(&mut harness, "Back to cycle 2700");
+    assert!(look(self::sim(&harness)) == origin);
+    harness.get_by_label("Close trace").click();
+    harness.run();
+    harness.get_by_label("Registers");
+}
+
+#[test]
+fn traces_individual_bytes_and_both_halves_of_a_load() {
+    let elf = Source::Elf(write_elf(
+        "trace-split.elf",
+        &[
+            0x0000_0517, // auipc a0,0
+            0x02a0_0313, // li t1,42
+            0x0465_00a3, // sb t1,65(a0)
+            0x0465_0423, // sb t1,72(a0)
+            0x0415_3603, // ld a2,65(a0)
+            0x0000_006f,
+        ],
+    ));
+    for config in [
+        Config::default(),
+        Config {
+            check: true,
+            ..Config::default()
+        },
+        Config {
+            caches: false,
+            ..Config::default()
+        },
+    ] {
+        let mut sim = Sim::new(Rc::new(Program::load(&elf).unwrap()), &config).unwrap();
+        sim.run(Goal::Cycles(500), Duration::MAX);
+        let mut trace = Trace::new(&sim, Watch::Integer { hart: 0, reg: 12 }).unwrap();
+        finish_trace(&mut trace, &mut sim);
+        let root = &trace.nodes[0];
+        assert_eq!(root.value, 42 | (42 << 56));
+        let low = &trace.nodes[root.inputs[0]];
+        let high = &trace.nodes[root.inputs[1]];
+        assert_eq!(
+            low.watch,
+            Watch::Memory {
+                pa: BASE + 65,
+                size: 7
+            }
+        );
+        assert_eq!(low.value, 42);
+        assert_eq!(trace.nodes[low.inputs[0]].writer.unwrap().pc, BASE + 8);
+        assert_eq!(trace.nodes[low.inputs[1]].note, Some("At start of RTL run"));
+        assert_eq!(
+            high.watch,
+            Watch::Memory {
+                pa: BASE + 72,
+                size: 1
+            }
+        );
+        assert_eq!(high.value, 42);
+        assert_eq!(high.writer.unwrap().pc, BASE + 12);
+    }
+}
+
+#[test]
+fn traces_a_memory_cell_and_cancels_replay() {
+    let elf = Source::Elf(write_elf("trace-ram.elf", &STORES));
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let mut sim = Sim::new(Rc::new(Program::load(&elf).unwrap()), &config).unwrap();
+    sim.run(Goal::Cycles(2100), Duration::MAX);
+    let origin = look(&sim);
+    let watch = Watch::Memory {
+        pa: BASE + 64,
+        size: 8,
+    };
+    let mut trace = Trace::new(&sim, watch).unwrap();
+    assert!(!trace.advance(&mut sim, Duration::ZERO).unwrap());
+    assert!(sim.cycles() < origin.cycle);
+    trace.cancel();
+    finish_trace(&mut trace, &mut sim);
+    assert!(look(&sim) == origin);
+
+    let mut trace = Trace::new(&sim, watch).unwrap();
+    finish_trace(&mut trace, &mut sim);
+    let parts: Vec<_> = trace.nodes[0]
+        .inputs
+        .iter()
+        .map(|&i| {
+            let n = &trace.nodes[i];
+            (n.value, n.writer.map(|w| w.pc))
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (0, None),
+            (0, Some(BASE + 28)),
+            (5, Some(BASE + 24)),
+            (0, None)
+        ]
+    );
 }

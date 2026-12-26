@@ -19,16 +19,26 @@ fn name(watch: Watch) -> String {
     }
 }
 
-pub(crate) fn watch_menu(response: &Response, watch: Watch) -> bool {
-    let mut find = false;
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Find(Watch),
+    Trace(Watch),
+}
+
+pub(crate) fn watch_menu(response: &Response, watch: Watch) -> Option<Action> {
+    let mut action = None;
     response.context_menu(|ui| {
         ui.weak(name(watch));
         if ui.button("Find last change").clicked() {
-            find = true;
+            action = Some(Action::Find(watch));
+            ui.close();
+        }
+        if ui.button("Trace value").clicked() {
+            action = Some(Action::Trace(watch));
             ui.close();
         }
     });
-    find
+    action
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +50,10 @@ pub(super) struct Report {
 
 impl App {
     pub(super) fn writer(&self) -> Option<(usize, Stage)> {
+        if let Some(pane) = &self.trace {
+            let writer = pane.trace.writer().filter(|_| pane.trace.ready())?;
+            return Some((writer.hart, writer.stage));
+        }
         let report = self.report.filter(|_| self.search.is_none())?;
         Some((report.change?.hart, report.watch.stage()))
     }
@@ -47,6 +61,7 @@ impl App {
     pub(super) fn start_search(&mut self, ui: &Ui, watch: Watch, previous: bool) {
         let Some(sim) = &self.sim else { return };
         self.goal = None;
+        self.trace = None;
         self.error = None;
         if !previous {
             self.report = None;

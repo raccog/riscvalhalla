@@ -88,6 +88,14 @@ the selected physical bytes across all cores, even if the mapping changes.
 The search stops at the start of the current RTL run. If it finds nothing or
 you press Escape to cancel, you return to the cycle where you started.
 
+Choose **Trace value** from the same menu to see how the value was computed.
+Expand an instruction to follow its register inputs and the physical bytes it
+read. The tree includes writes of the same value and can show several stores
+from different cores for a single load. Click a writer to visit that cycle in
+**Source**, then use **Back to cycle** to return. **Close trace** leaves you at
+the cycle on screen. Tracing stops at device reads and the start of this RTL
+run. Large trees stop at 16 levels of inputs or 160 nodes.
+
 The simulator can be cut down to what the core has, with images and tests to
 match. Without `ISA`, everything is built for the full simulator:
 

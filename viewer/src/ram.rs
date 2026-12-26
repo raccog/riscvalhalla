@@ -12,7 +12,7 @@ use eframe::egui::{
 use riscvalhalla::csr::{PAGE_SIZE, SATP};
 use riscvalhalla::regs::REG_NAMES;
 
-use crate::app::{Palette, mono, watch_menu};
+use crate::app::{Action, Palette, mono, watch_menu};
 use crate::disasm::csr_name;
 use crate::memory::{held_by, marked};
 use crate::paging::{Entry, Space, Table, Walk, root};
@@ -137,7 +137,7 @@ impl Memory {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, sim: &Sim, hart: usize) -> Option<Watch> {
+    pub(crate) fn show(&mut self, ui: &mut Ui, sim: &Sim, hart: usize) -> Option<Action> {
         let registers = sim.registers(hart);
         self.choose(ui);
         let found = (sim.program.symbols).find_any(&self.at.text, |name| value(&registers, name));
@@ -224,7 +224,7 @@ impl Memory {
                 "In the last step. Memory is as this cycle leaves it. A store is made while it is in commit, so \
                  it can be here a cycle before its instruction finishes.",
             );
-            ui.weak("Right-click a value to find its last change.");
+            ui.weak("Right-click to trace a value or find its last change.");
         });
     }
 
@@ -323,7 +323,7 @@ enum Link {
     /// Follow a pointer, possibly into a different address space.
     Go(u64, Option<Space>, Format),
     /// Find the instruction that changed the cell itself.
-    Watch(Watch),
+    Watch(Action),
 }
 
 /// The value of a register or CSR.
@@ -475,8 +475,8 @@ impl Cell {
             }
             ui.label(mono(format!("{name:WIDTH$}")).weak());
         }
-        if search {
-            Some(Link::Watch(watch))
+        if let Some(action) = search {
+            Some(Link::Watch(action))
         } else {
             link.filter(|_| clicked)
         }

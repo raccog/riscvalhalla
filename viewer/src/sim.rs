@@ -20,6 +20,7 @@ use crate::traps::{Found, Kinds, Trap};
 
 mod watch;
 pub use watch::{Change, Search, Watch};
+pub mod trace;
 
 /// Instructions that the pipeline diagram can go back to.
 const HISTORY: usize = 256;
@@ -156,6 +157,10 @@ struct HartView {
     /// retirement may still be one cycle ahead of the probe.
     changed_x: [u64; 32],
     changed_f: [u64; 32],
+    /// Retirement cycle of the writer of each visible x and f register, even
+    /// for a write of its old value. The next retirement becomes visible in Write.
+    writers: [u64; 64],
+    next_writer: Option<usize>,
     /// As the instruction in the write stage leaves them, like the probe's registers.
     csrs: BTreeMap<u16, u64>,
     /// Written by what retired at the end of the last cycle, which is in write in the next.
@@ -300,6 +305,8 @@ impl Sim {
                 timeline: Timeline::new(HISTORY),
                 changed_x: [0; 32],
                 changed_f: [0; 32],
+                writers: [0; 64],
+                next_writer: None,
                 csrs: core.csrs(hart).clone(),
                 next_csrs: Vec::new(),
                 traps: VecDeque::new(),
@@ -610,6 +617,9 @@ impl Sim {
         }
         let cycle = self.core.cycles();
         for (i, hart) in self.harts.iter_mut().enumerate() {
+            if let Some(reg) = hart.next_writer.take() {
+                hart.writers[reg] = cycle - 1;
+            }
             let probe = self.core.machine.model.probe(i);
             if let Err(message) = hart.timeline.observe(cycle, probe) {
                 self.ended = Some(Ended::Error(message));
@@ -640,11 +650,13 @@ impl Sim {
             let probe = self.core.machine.model.probe(commit.hart);
             let hart = &mut self.harts[commit.hart];
             for &(reg, value) in &commit.x_writes {
+                hart.next_writer = Some(reg as usize);
                 if probe.x[reg as usize] != value {
                     hart.changed_x[reg as usize] = cycle + 1;
                 }
             }
             for &(reg, value) in &commit.f_writes {
+                hart.next_writer = Some(32 + reg as usize);
                 if probe.f[reg as usize] != value {
                     hart.changed_f[reg as usize] = cycle + 1;
                 }
