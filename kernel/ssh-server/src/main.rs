@@ -44,6 +44,9 @@ extern "C" fn _start() -> ! {
             "a new one at each start, as the board has no secret",
         ),
     };
+    // This opens the port. Nobody can have come yet, but whoever reads the line below may do so at
+    // once, and would be refused.
+    let _ = call(slot::SSH_PORT, [console::ACCEPT_NOW, 0, 0, 0, 0]);
     let _ = writeln!(
         Server,
         "the SSH host key is SHA256:{}, {origin}",
