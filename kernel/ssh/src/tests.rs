@@ -186,6 +186,21 @@ fn the_right_key_gets_a_shell() {
     });
 }
 
+/// A program has 64 KiB of stack. This has the client's part in it too, and the target needs about as
+/// much as the host.
+#[test]
+fn a_login_fits_into_the_stack() {
+    let size = std::env::var("SSH_TEST_STACK").map_or(64, |size| size.parse().unwrap());
+    let login = || {
+        with_session(|session| {
+            assert_eq!(Visitor::new(&[1]).talk_to(session), Ok(()));
+            assert!(session.has_shell());
+        });
+    };
+    let thread = std::thread::Builder::new().stack_size(size << 10);
+    thread.spawn(login).unwrap().join().unwrap();
+}
+
 /// More than fits into any window, both ways, and the shell reads 32 bytes at a time.
 #[test]
 fn much_goes_through_unchanged() {
