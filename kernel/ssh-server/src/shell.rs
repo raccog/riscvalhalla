@@ -1,13 +1,16 @@
-//! The other side: the shell, for which this is a server like the console server. It has one thread,
-//! so it asks for one thing at a time.
+//! The other side: the shell, for which this is a server like the console server. It has one thread
+//! that only reads, and one for all else, so it asks for at most two things at a time.
 
 use abi::{console, slot};
 use program::{Message, Received, bytes, exit, move_slot, receive, reply, words};
 use ssh::{Ended, Session};
 
-/// Where the capability to answer comes, and where it is for as long as the shell has to wait.
+/// Where the capability to answer comes, and where it is for as long as the shell has to wait: for a
+/// read, and for all else.
 const REPLY: usize = 16;
-const WAITING: usize = 17;
+const WAITING: [usize; 2] = [17, 18];
+const READ: usize = 0;
+const OTHER: usize = 1;
 
 struct Asked {
     message: Message,
@@ -17,7 +20,8 @@ struct Asked {
 }
 
 pub struct Shell {
-    asked: Option<Asked>,
+    /// A read, and anything else.
+    asked: [Option<Asked>; 2],
     /// From the answer to `ACCEPT` until `CLOSE`.
     is_open: bool,
 }
@@ -35,7 +39,7 @@ pub enum Outcome {
 impl Shell {
     pub const fn new() -> Self {
         Self {
-            asked: None,
+            asked: [None, None],
             is_open: false,
         }
     }
@@ -48,11 +52,16 @@ impl Shell {
     pub fn wait(&mut self) {
         match receive(slot::SSH_ENDPOINT, REPLY) {
             Ok(Received::Message(message, label)) => {
-                if self.asked.is_some() || move_slot(WAITING, REPLY).is_err() {
+                let of = if message[0] == console::READ {
+                    READ
+                } else {
+                    OTHER
+                };
+                if self.asked[of].is_some() || move_slot(WAITING[of], REPLY).is_err() {
                     let _ = reply(REPLY, [0; 5]);
                     return;
                 }
-                self.asked = Some(Asked {
+                self.asked[of] = Some(Asked {
                     message,
                     label,
                     printed: 0,
@@ -64,9 +73,20 @@ impl Shell {
         }
     }
 
-    /// Answers if that is possible now. Without a visitor, all that it can do is to wait for one.
-    pub fn answer(&mut self, session: Option<&mut Session>) -> Result<Outcome, Ended> {
-        let Some(asked) = &mut self.asked else {
+    /// Answers what is possible now. Without a visitor, all that it can do is to wait for one.
+    pub fn answer(&mut self, mut session: Option<&mut Session>) -> Result<Outcome, Ended> {
+        let other = self.answer_one(OTHER, session.as_deref_mut())?;
+        // After `CLOSE` this ends a read, so that it does not get what the next visitor types.
+        let read = self.answer_one(READ, session)?;
+        Ok(match (other, read) {
+            (Outcome::Closed, _) => Outcome::Closed,
+            (Outcome::Nothing, Outcome::Nothing) => Outcome::Nothing,
+            _ => Outcome::Something,
+        })
+    }
+
+    fn answer_one(&mut self, of: usize, session: Option<&mut Session>) -> Result<Outcome, Ended> {
+        let Some(asked) = &mut self.asked[of] else {
             return Ok(Outcome::Nothing);
         };
         let [request, rest @ ..] = asked.message;
@@ -114,8 +134,8 @@ impl Shell {
             },
             _ => [0; 5],
         };
-        self.asked = None;
-        let _ = reply(WAITING, answer);
+        self.asked[of] = None;
+        let _ = reply(WAITING[of], answer);
         Ok(outcome)
     }
 }

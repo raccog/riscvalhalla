@@ -3,7 +3,10 @@
 use core::fmt::{self, Write};
 
 use abi::{Error, TIME_HZ, kind, network, right, slot};
-use program::{Server, call, inspect, print, time};
+use program::{Lines, Server, call, inspect, print, time};
+
+use crate::run;
+use crate::terminal::{Ended, Terminal};
 
 pub enum Next {
     Prompt,
@@ -13,13 +16,14 @@ pub enum Next {
 const HELP: &str = "\
 help    this
 echo    prints the rest of the line
+run     starts a program, such as run primes 100; Ctrl-C stops it
 uptime  how long the board has been running
 caps    what this shell has capabilities for
 net     the IP address, and how many frames have come and gone
 exit    ends the session
 ";
 
-pub fn run(line: &[u8]) -> Next {
+pub fn run(terminal: &mut Terminal, line: &[u8]) -> Result<Next, Ended> {
     let line = line.trim_ascii();
     let end = line.iter().position(|&byte| byte == b' ');
     let (command, rest) = line.split_at(end.unwrap_or(line.len()));
@@ -31,10 +35,14 @@ pub fn run(line: &[u8]) -> Next {
         b"uptime" => uptime(),
         b"caps" => caps(),
         b"net" => net(),
-        b"exit" => return Next::Exit,
+        b"run" => {
+            run::run(terminal, rest.trim_ascii())?;
+            Ok(())
+        }
+        b"exit" => return Ok(Next::Exit),
         _ => writeln!(Server, "there is no such command; try help"),
     };
-    Next::Prompt
+    Ok(Next::Prompt)
 }
 
 /// These may not be text.
@@ -57,6 +65,7 @@ fn uptime() -> fmt::Result {
 }
 
 fn caps() -> fmt::Result {
+    let mut lines = Lines::default();
     for slot in 1.. {
         let (kind, rights) = match inspect(slot) {
             Ok(found) => (found & 0xff, (found >> 8) as u8),
@@ -74,15 +83,16 @@ fn caps() -> fmt::Result {
             kind::NOTIFICATION => ("notification", ["signal", "wait"]),
             kind::IRQ => ("interrupt", ["control", ""]),
             kind::REPLY => ("answer", ["send", ""]),
+            kind::UNTYPED => ("memory", ["retype", ""]),
             _ => ("something new", ["", ""]),
         };
-        write!(Server, "{slot:2}  {name:13}")?;
+        write!(lines, "{slot:2}  {name:13}")?;
         for (bit, name) in [right::READ, right::WRITE].into_iter().zip(names) {
             if rights & bit != 0 {
-                write!(Server, " {name}")?;
+                write!(lines, " {name}")?;
             }
         }
-        writeln!(Server)?;
+        writeln!(lines)?;
     }
     Ok(())
 }

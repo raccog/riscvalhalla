@@ -5,12 +5,15 @@
 #![no_main]
 
 mod commands;
+mod inbox;
+mod run;
 mod terminal;
 
 use core::fmt::Write;
 
 use abi::{TIME_HZ, slot};
 use commands::Next;
+use inbox::Inbox;
 use password::Kept;
 use program::{Server, bind_thread, exit, print, set_timer, time, wait};
 use terminal::{Ended, LONGEST, Terminal, Typing};
@@ -26,11 +29,15 @@ extern "C" fn _start() -> ! {
     if bind_thread(slot::SHELL_NOTIFICATION).is_err() {
         exit(2)
     }
+    let Ok(inbox) = Inbox::new().and_then(|inbox| run::prepare().map(|()| inbox)) else {
+        exit(2)
+    };
+    let mut terminal = Terminal::new(inbox);
     loop {
         // None if the server has gone. A visitor may leave at any time, and the next is served.
-        let Some(mut terminal) = Terminal::accept() else {
+        if terminal.accept().is_none() {
             exit(1)
-        };
+        }
         let _ = serve(&mut terminal);
         terminal.close();
     }
@@ -55,7 +62,7 @@ fn serve(terminal: &mut Terminal) -> Result<(), Ended> {
         if read.cut {
             let _ = writeln!(Server, "only the first {LONGEST} bytes of that count");
         }
-        if let Next::Exit = commands::run(&line[..read.length]) {
+        if let Next::Exit = commands::run(terminal, &line[..read.length])? {
             return Ok(());
         }
     }

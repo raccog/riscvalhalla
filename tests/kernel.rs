@@ -350,7 +350,7 @@ fn runs_commands() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let help = session.run("help\r");
-    for command in ["help", "echo", "uptime", "caps", "net", "exit"] {
+    for command in ["help", "echo", "run", "uptime", "caps", "net", "exit"] {
         assert!(help.contains(&format!("\n{command} ")), "{command}: {help}");
     }
     let caps = "caps
@@ -360,6 +360,12 @@ fn runs_commands() {
  4  notification  wait
  5  endpoint      send
  6  endpoint      send
+ 7  memory        retype
+ 8  endpoint      send receive
+ 9  memory        retype
+10  table         read write
+11  thread        control
+17  answer        send
 ";
     assert_eq!(session.run("caps\r"), caps);
     let uptime = session.run("uptime\r");
@@ -379,6 +385,127 @@ fn runs_commands() {
         assert_eq!(&said[session.seen..], "", "{end:?}");
     }
     assert_eq!(session.run("\r"), "\n");
+}
+
+/// By the shell on the serial line. What the kernel says of a crash comes there too.
+#[test]
+fn runs_programs() {
+    let mut session = Session::new();
+    session.run(&format!("{}\r", password()));
+    let caps = session.run("caps\r");
+    let list = "the programs are: hello primes trial\n";
+    assert_eq!(session.run("run\r"), format!("run\n{list}"));
+    assert_eq!(
+        session.run("run x a\r"),
+        format!("run x a\nthere is no such program\n{list}")
+    );
+    assert_eq!(
+        session.run("run  hello  a  b \r"),
+        "run  hello  a  b \nhello a b\n"
+    );
+    assert_eq!(
+        session.run("run primes 12\r"),
+        "run primes 12\n2\n3\n5\n7\n11\n"
+    );
+    assert_eq!(
+        session.run("run primes x\r"),
+        "run primes x\nprimes takes a number, up to which it counts\nit ended with 1\n"
+    );
+    // All that a line has room for.
+    let long = "x".repeat(200);
+    let said = session.run(&format!("run hello {long}\r"));
+    assert_eq!(said, format!("run hello {long}\nhello {long}\n"));
+
+    let check = |session: &mut Session| {
+        assert_eq!(
+            session.run("run trial check\r"),
+            "run trial check\nall is as it should be\n"
+        );
+    };
+    check(&mut session);
+    for (what, how) in [
+        ("crash", "was stopped: load page fault"),
+        ("deep", "was stopped: store page fault"),
+        ("exit", "exited with 3"),
+        ("panic", "as it was told"),
+    ] {
+        let said = session.run(&format!("run trial {what}\r"));
+        assert!(said.contains(how), "{said}");
+        assert!(said.ends_with("\nit crashed\n"), "{said}");
+    }
+    check(&mut session);
+
+    // Ctrl-C, whatever it does. What came before that is lost, and what comes after it is not.
+    for what in ["compute", "print", "read"] {
+        type_in(
+            &mut session.harts.current().bus,
+            &format!("run trial {what}\r"),
+        );
+        (0..MAX_STEPS / 5).for_each(|_| session.harts.step());
+        let said = session.run("abc\x03");
+        assert!(said.ends_with("^C\n"), "{said}");
+        assert_eq!(said.contains("on and on\non and on\n"), what == "print");
+        assert_eq!(session.run("echo a\r"), "echo a\na\n", "{what}");
+    }
+    assert!(session.run("run primes\r\x03echo a\r").ends_with("^C\n"));
+    assert_eq!(session.until("\n> "), "echo a\na\n> ");
+    // At the prompt it drops the line.
+    assert_eq!(session.run("echo a\x03"), "echo a^C\n");
+
+    // It gets what is typed for it, also before it has started, and the prompt what is left.
+    type_in(&mut session.harts.current().bus, "run trial read\rab\x1bq");
+    let said = session.until("\n> ");
+    assert_eq!(said, "run trial read\ngot ab\\x1bq\n> ");
+    session.run("run hello\recho b\r");
+    assert_eq!(session.until("\n> "), "echo b\nb\n> ");
+
+    // Nothing is used up.
+    for i in 0..100 {
+        let said = session.run(&format!("run hello {i}\r"));
+        assert_eq!(said, format!("run hello {i}\nhello {i}\n"));
+    }
+    assert_eq!(session.run("caps\r"), caps);
+
+    // The next session begins as the first did, and gets nothing that was typed before.
+    type_in(
+        &mut session.harts.current().bus,
+        "run hello\rexit\recho x\r",
+    );
+    let said = session.until("password: ");
+    assert!(said.ends_with("> exit\npassword: "), "{said}");
+    let said = session.run(&format!("{}\r", password()));
+    assert_eq!(said, "\nhelp has the commands\n");
+    check(&mut session);
+}
+
+/// A program starts, runs and is stopped in the same way on the cores.
+#[test]
+fn runs_programs_on_two_cores() {
+    let mut core = two_cores(system(&load("kernel.elf")), 1);
+    let mut said = 0;
+    for (typed, expected) in [
+        ("", "> "),
+        ("run hello a\r", "run hello a\nhello a\n> "),
+        ("run primes\r", "run primes\n2\n3\n5\n7\n"),
+        ("\x03", "^C\n> "),
+        ("run primes 5\r", "run primes 5\n2\n3\n5\n> "),
+    ] {
+        type_in(&mut core.machine.system.bus, typed);
+        let end = core.cycles() + MAX_CYCLES;
+        loop {
+            (0..1000).for_each(|_| {
+                core.step().unwrap_or_else(|message| panic!("{message}"));
+            });
+            let output = output(&core.machine.system.bus);
+            let new = &output[said..];
+            // Only this one goes on by itself.
+            if new.ends_with(expected) || typed == "run primes\r" && new.contains(expected) {
+                said = output.len();
+                break;
+            }
+            assert!(core.cycles() < end, "no {expected:?}: {new:?}");
+        }
+    }
 }
 
 #[test]
@@ -608,7 +735,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     while core.cycles() < MAX_CYCLES {
         // None is when both sleep, which they do until a timer interrupt.
         let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
-        if !typed && core.cycles() > MAX_CYCLES / 2 {
+        if !typed && core.cycles() > MAX_CYCLES / 3 * 2 {
             assert!(commit.is_none(), "both are to sleep");
             type_in(&mut core.machine.system.bus, TYPED);
             typed = true;

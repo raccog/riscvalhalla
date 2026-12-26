@@ -1,5 +1,7 @@
 //! Puts a salt and the hash of the login password into the shell. `make kernel PASSWORD_FILE=...`
 //! says where the password is. It says nothing of what is in the file, whatever is wrong with it.
+//!
+//! The programs that `run` can start go in too. `SHELL_PROGRAMS` can name others, with colons between.
 
 use std::io::Read;
 
@@ -34,6 +36,24 @@ fn main() {
         None => "None".into(),
     };
     std::fs::write(format!("{out}/kept.rs"), source).unwrap();
+    std::fs::write(format!("{out}/programs.rs"), programs()).unwrap();
+}
+
+/// Their names and files.
+fn programs() -> String {
+    println!("cargo:rerun-if-env-changed=SHELL_PROGRAMS");
+    let [here, target] = ["CARGO_MANIFEST_DIR", "TARGET"].map(|name| std::env::var(name).unwrap());
+    let default =
+        ["hello", "primes"].map(|name| format!("{here}/../target/{target}/release/{name}"));
+    let files = std::env::var("SHELL_PROGRAMS").unwrap_or(default.join(":"));
+    let entries = files.split(':').map(|file| {
+        println!("cargo:rerun-if-changed={file}");
+        let path = std::path::Path::new(file);
+        assert!(path.exists(), "no {file}; use `make kernel`");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        format!("({name:?}, include_bytes!({file:?})), ")
+    });
+    format!("&[{}]", entries.collect::<String>())
 }
 
 fn keep(file: &str) -> Result<Kept, String> {

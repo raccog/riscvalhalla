@@ -248,7 +248,7 @@ def loopback(board, network, rng):
 
 
 def logs_in(board, network, rng):
-    """Someone logs in over TCP, asks for the address, and leaves by `exit`. The
+    """Someone logs in over TCP, asks for the address, runs programs, and leaves by `exit`. The
     simulated ring oscillators are good, so the network server has to have a random number."""
     said = wait_for(board, READY, 300)
     if b"no random numbers" in said or b"program 7" in said:
@@ -263,9 +263,29 @@ def logs_in(board, network, rng):
     said = visitor.wait_for(b" times\r\n")
     if b"address 10.1.2.77\r\n" not in said:
         raise Error(f"net: {said!r}")
+    visitor.wait_for(b"> ")
+    visitor.type(b"run primes 5\n")
+    visitor.wait_for(b"2\r\n3\r\n5\r\n> ")
+    visitor.type(b"run primes\n")
+    visitor.wait_for(b"\n13\r\n")
+    visitor.type(b"\x03")
+    visitor.wait_for(b"^C\r\n> ")
     visitor.type(b"exit\n")
     if not visitor.wait(lambda: visitor.ended):
         raise Error("exit does not end the connection")
+    # A program has the terminal when this one goes. What it did not read is not for the next.
+    for port, last in ((40001, b"run primes\n"), (40002, b"run hello a\n")):
+        visitor = Visitor(network, port)
+        visitor.wait_for(b"password: ")
+        with open(PASSWORD, "rb") as file:
+            visitor.type(file.read().strip() + b"\n")
+        said = visitor.wait_for(b"> ", 180)
+        if b"that is not it" in said:
+            raise Error(f"something was left: {said!r}")
+        visitor.type(last)
+        visitor.wait_for(b"\n5\r\n" if port == 40001 else b"hello a\r\n> ")
+        visitor.type(b"left")
+        visitor.hang_up()
 
 
 def hang_up(board, network, rng):

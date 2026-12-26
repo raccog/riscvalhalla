@@ -241,6 +241,7 @@ colons = $(subst $(empty) ,:,$(strip $(1)))
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
 	cd kernel && export PASSWORD_FILE='$(password)' SSH_KEYS='$(ssh_keys)' && \
+		cargo build --release -p programs && \
 		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
 		-p shell -p entropy $(if $(ssh_keys),-p ssh-server) $(network_features) && \
 		cargo build --release
@@ -318,9 +319,12 @@ target/kernel-echo.elf: TEST_PASSWORD :=
 $(KERNEL_LOGINS): target/kernel-%.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' SSH_KEYS='$(LOGIN_KEYS)' \
 		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
+		cargo build --release --target-dir target/$* -p programs && \
+		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
+		SHELL_PROGRAMS=$$programs/hello:$$programs/primes:$$programs/trial \
 		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
 		-p shell -p entropy $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
-		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && $(STRIP_LOGIN) \
+		$(STRIP_LOGIN) \
 		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell \
 			entropy $(if $(LOGIN_KEYS),ssh-server))) \
 		cargo build --release --target-dir target/$*
@@ -337,7 +341,7 @@ kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
 kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
-	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p random -p simulated-network -p ssh \
+	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 

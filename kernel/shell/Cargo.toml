@@ -14,6 +14,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../abi" }
+loader = { path = "../loader" }
 password = { path = "../password" }
 program = { path = "../program" }
 

@@ -89,6 +89,7 @@ impl Server {
             (console::ACCEPT, 0) => return Some(number(console::SHOWS_NOTHING)),
             (console::CLOSE, 0) => {
                 while self.typed.pop().is_some() {}
+                self.end_reads();
                 return Some(number(1));
             }
             _ => return Some(number(0)),
@@ -113,6 +114,17 @@ impl Server {
         }
         self.waiting[place] = Some((request, slot));
         None
+    }
+
+    /// Whoever reads for a session that is over would else get what is typed in the next.
+    fn end_reads(&mut self) {
+        for waiting in &mut self.waiting {
+            if let Some((_, slot)) =
+                waiting.take_if(|(request, _)| matches!(request, Request::Read))
+            {
+                let _ = reply(slot, number(0));
+            }
+        }
     }
 
     fn try_to_answer(&mut self, request: Request) -> Option<Message> {

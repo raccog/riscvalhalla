@@ -92,6 +92,9 @@ pub const fn slots(give: usize, accept: usize) -> usize {
 /// Where programs can have their pages.
 pub const PROGRAMS: core::ops::Range<usize> = 0x1_0000_0000..0x3e_0000_0000;
 
+/// Where programs have their stacks. The page below is always free.
+pub const STACK: core::ops::Range<usize> = 0x1_3fff_0000..0x1_4000_0000;
+
 /// Where the programs that the kernel starts have pages of devices.
 pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
 
@@ -209,6 +212,8 @@ pub mod slot {
     /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
     pub const STATUS: usize = 6;
+    /// Of a shell: the memory for the programs that it starts.
+    pub const MEMORY: usize = 7;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
@@ -229,8 +234,12 @@ pub mod console {
     pub const SHOWS_NOTHING: usize = 2;
     /// As `SHOWS_NOTHING`, and the visitor has logged in already.
     pub const LOGGED_IN: usize = 3;
-    /// Ends the connection, and forgets what has come and was not read. Answers with 1.
+    /// Ends the connection, and forgets what has come and was not read. Answers with 1. A read that
+    /// still waits is answered with 0.
     pub const CLOSE: usize = 5;
+    /// Only a shell has this, for a program that it has started, which is over. a2 has what came of
+    /// it. There is no answer.
+    pub const END: usize = 32;
 
     /// These never wait. Only the network server has them, and only for `network::SSH_PORT`. After an
     /// answer that means "not now" it gives the notification of who asked the signal

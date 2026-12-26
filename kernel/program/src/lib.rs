@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod memory;
+pub mod started;
 pub mod tags;
 
 use core::arch::asm;
@@ -420,6 +421,11 @@ fn start_shell_instance(
     terminal_label: usize,
 ) -> Result<(), Error> {
     const LABELLED: usize = 16;
+    // Enough for a program of some megabytes, and one shell cannot take it from the other.
+    const PAGES: usize = (16 << 20) >> 12;
+    retype(slot::UNTYPED, abi::kind::UNTYPED, LABELLED, PAGES)?;
+    let memory = [slot::MEMORY, LABELLED, 0, 0];
+    self::table(operation::CAP_TABLE_MOVE, table, memory)?;
     for (to, from, number) in [
         (slot::ENDPOINT, terminal_endpoint, terminal_label),
         (slot::STATUS, slot::NETWORK_ENDPOINT, network::NO_PORT),
@@ -473,6 +479,53 @@ impl Write for Server {
                     Ok(sent) if sent == part.len() => {}
                     _ => return Err(fmt::Error),
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Prints as `Server` does, but a line at once, or as much of it as there is room for. `write!` comes
+/// with many small pieces, and over SSH each request is a packet of its own.
+/// What has no end of a line waits for one.
+pub struct Lines {
+    bytes: [u8; 128],
+    count: usize,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 128],
+            count: 0,
+        }
+    }
+}
+
+impl Lines {
+    fn flush(&mut self) -> fmt::Result {
+        let count = core::mem::take(&mut self.count);
+        for part in self.bytes[..count].chunks(console::MOST) {
+            if print(part) != Ok(part.len()) {
+                return Err(fmt::Error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Write for Lines {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for &byte in text.as_bytes() {
+            // As `Server` has it, for a terminal.
+            let bytes: &[u8] = if byte == b'\n' { b"\r\n" } else { &[byte] };
+            if self.count + bytes.len() > self.bytes.len() {
+                self.flush()?;
+            }
+            self.bytes[self.count..][..bytes.len()].copy_from_slice(bytes);
+            self.count += bytes.len();
+            if byte == b'\n' {
+                self.flush()?;
             }
         }
         Ok(())

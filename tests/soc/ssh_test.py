@@ -191,6 +191,61 @@ def refuses(case, rng):
     return key
 
 
+def runs(case, rng):
+    """Programs, which Ctrl-C and the end of the connection stop, beside the shell on the serial line."""
+    key, _ = case.host_key()
+    client = case.log_in()
+    expect("hello", client.ask(b"run hello a b"), " run hello a b\nhello a b\n> "[1:])
+    said = client.ask(b"run trial check")
+    if "all is as it should be" not in said:
+        raise Error(f"check: {said!r}")
+    said = client.ask(b"run trial crash")
+    if "it crashed" not in said:
+        raise Error(f"crash: {said!r}")
+    for what, sign in ((b"trial compute", b"compute\r\n"), (b"trial read", b"read\r\n"),
+                       (b"trial print", b"on and on\r\non and on\r\n"), (b"primes", b"\n97\r\n")):
+        client.process.stdin.write(b"run " + what + b"\r")
+        client.wait_for(sign)
+        if what == b"trial read":
+            client.process.stdin.write(b"abc")
+            client.wait_for(b"got ")
+        client.process.stdin.write(b"\x03")
+        client.wait_for(b"^C\r\n> ")
+        expect(f"after {what}", client.ask(b"echo a"), "echo a\na\n> ")
+
+    # Both shells at once.
+    with open(os.path.join(HERE, "../support/shell-password.txt"), "rb") as file:
+        password = file.read().strip()
+    line = case.board.line
+    # The simulated line is so fast that the board loses what comes in one piece.
+    for at in range(0, len(password) + 1, 4):
+        line.write((password + b"\r")[at:at + 4])
+        time.sleep(0.6)
+    wait_for(case.board, b"help has the commands\r\n> ", 300)
+    line.write(b"run primes\r")
+    wait_for(case.board, b"\n11\r\n", 100)
+    client.process.stdin.write(b"run primes\r")
+    client.wait_for(b"\n11\r\n")
+    line.write(b"\x03")
+    wait_for(case.board, b"^C\r\n> ", 100)
+    # The other goes on, and ends with the connection.
+    client.wait_for(b"\r\n", 100)
+    client.wait_for(b"\r\n", 100)
+    client.process.kill()
+    client = case.log_in(seconds=300)
+    expect("the next visitor", client.ask(b"run hello"), "run hello\nhello\n> ")
+    # So does one that waits for a key.
+    client.process.stdin.write(b"run trial read\r")
+    client.wait_for(b"read\r\n")
+    client.process.kill()
+    client = case.log_in(seconds=300)
+    expect("the last visitor", client.ask(b"run hello"), "run hello\nhello\n> ")
+    leave(client)
+    line.write(b"run hello\r")
+    wait_for(case.board, b"\r\nhello\r\n> ", 100)
+    return key
+
+
 def much(case, rng):
     """With new keys for the encryption again and again, and the other algorithms."""
     key, _ = case.host_key()
@@ -284,7 +339,7 @@ def main():
         with open(secret, "wb") as file:
             file.write(os.urandom(32))
         has_secret = ["--secret", secret]
-        cases = [(works, []), (refuses, []), (much, []), (is_silent, has_secret),
+        cases = [(works, []), (refuses, []), (runs, []), (much, []), (is_silent, has_secret),
                  (breaks_off, has_secret), (does_not_start, STUCK)]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
 

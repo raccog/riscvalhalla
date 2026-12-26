@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 
-use abi::{PROGRAMS, TAGGED_SEGMENT, right, slot};
+use abi::{PROGRAMS, STACK, TAGGED_SEGMENT, right, slot};
 use capability::memory::{Space, Untyped};
 use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
@@ -19,8 +19,6 @@ use crate::{machine, plic, println, syscall, this_core, timer, trap};
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 /// The 64 KiB below this are a program's stack, and there is nothing below them.
-const STACK_END: usize = 0x1_4000_0000;
-const STACK_SIZE: usize = 64 << 10;
 
 const ECALL: usize = 8;
 
@@ -268,11 +266,11 @@ fn load_program(number: usize, file: &[u8]) -> Program {
     let space = place(paging::new_space(number));
     SCHEDULER.0.add_space(space);
     let pc = load(space, file);
-    for page in (STACK_END - STACK_SIZE..STACK_END).step_by(PAGE) {
+    for page in STACK.step_by(PAGE) {
         paging::map_user_page(space, page, allocate(), Permissions::USER_DATA);
     }
     let context = new_context(pc);
-    context.registers[2].set(STACK_END);
+    context.registers[2].set(STACK.end);
     let table = place(Table::EMPTY);
     let thread = place(Thread::new(number, space, table, context));
     SCHEDULER.0.add_thread(thread);

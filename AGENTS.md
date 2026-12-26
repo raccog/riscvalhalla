@@ -1340,7 +1340,7 @@ ssh <address>                                 # as any user
 - The kernel's image has to end within 2 MiB (`kernel.ld`), so the server's ELF file has no symbols.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
-  `make kernel-ssh-tests` boots six simulated boards for OpenSSH's client.
+  `make kernel-ssh-tests` boots seven simulated boards for OpenSSH's client.
 - `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
   same session on this machine, to try other clients with.
 
@@ -1360,6 +1360,33 @@ their own in `tests/support/shell-password.txt`, and `target/kernel-login.elf` a
 - The salt is a new one whenever the shell is built anew. Neither it nor the hash is ever in git,
   as `target/` and `kernel/target/` are ignored.
 - After a wrong password the shell waits a second, and after three it ends the session.
+
+### Programs that the shell starts
+
+`run` lists them, and `run primes 1000` starts one, which has the terminal until it ends, Ctrl-C comes
+or the visitor goes. They are in `kernel/programs/`: `hello` prints its arguments, `primes` counts, and
+`trial` is only in the kernels for tests.
+
+- To add one, put it into `programs/`, and its name into `programs()` in `shell/build.rs`. Its ELF file
+  becomes a part of the shell's image, so all have to fit into the 2 MiB of the kernel.
+- `_start` gets the address of what was typed behind the name: `program::started::line`. It ends with
+  `end(0)`. Any other number is shown, and one that ends otherwise "crashed". The kernel says why on
+  the serial line only.
+- It prints and reads by the shell, with the requests of `abi::console`, and has a timer in
+  `TIMER_NOTIFICATION`. It has nothing else: no memory to make things of, no other server, no floating
+  point and no tagged memory.
+- `loader/` checks the ELF file, and is tested on the host with damaged ones. `shell/src/run.rs` makes
+  the program out of the shell's own memory, 16 MiB that `init` gives each shell, and revokes that at
+  the end. So nothing is used up, and the kernel knows nothing of `run`.
+- `shell/src/inbox.rs` is where the shell waits for everything at once. Two threads of a few
+  instructions, without a stack, bring what is typed and the end of the program. When a session is over
+  the shell waits until the first has come back, so nothing typed gets into the next one. So **a server
+  for the shell has to answer a waiting `READ` with 0 at `CLOSE`**, and has to take a `READ` and another
+  request at once.
+- What is typed while a program does not read is kept, up to 256 bytes, and goes to the prompt if the
+  program never asks. Ctrl-C drops what came before it.
+- A program that prints to a visitor whose computer takes nothing any more waits, and the shell with it,
+  also for Ctrl-C, until the connection ends.
 
 ## Keeping the arch-test config in step
 

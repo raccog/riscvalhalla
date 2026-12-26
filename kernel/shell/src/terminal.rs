@@ -1,22 +1,70 @@
 //! What the shell reads and writes by: a server that takes the requests of `abi::console`.
 
 use abi::{console, slot};
-use program::{call, print, read};
+use program::{call, print};
+
+use crate::inbox::{Event, Inbox};
 
 /// Of a line, in bytes. The rest is dropped.
 pub const LONGEST: usize = 256;
 
+/// Ctrl-C.
+const INTERRUPT: u8 = 3;
+
 pub struct Terminal {
-    /// What has come and is not used yet.
-    bytes: [u8; console::MOST],
-    next: usize,
-    count: usize,
+    pub inbox: Inbox,
+    pub typed: Typed,
     /// Whether the other end leaves it to this one to show what is typed.
-    shows: bool,
+    pub shows: bool,
     /// A line feed after this belongs to it.
     after_return: bool,
     /// The visitor has shown elsewhere who it is.
     pub logged_in: bool,
+}
+
+/// What has come and is not used yet.
+pub struct Typed {
+    bytes: [u8; LONGEST],
+    count: usize,
+}
+
+impl Typed {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; LONGEST],
+            count: 0,
+        }
+    }
+
+    /// What there is no room for is lost, but never the last Ctrl-C, nor what comes after it.
+    pub fn add(&mut self, new: &[u8]) {
+        if new.contains(&INTERRUPT) {
+            self.count = 0;
+        }
+        let new = &new[..new.len().min(LONGEST - self.count)];
+        self.bytes[self.count..][..new.len()].copy_from_slice(new);
+        self.count += new.len();
+    }
+
+    /// Returns how many there were.
+    pub fn take(&mut self, to: &mut [u8]) -> usize {
+        let count = self.count.min(to.len());
+        to[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes.copy_within(count..self.count, 0);
+        self.count -= count;
+        count
+    }
+
+    /// Whether there is a Ctrl-C. It is taken, with all before it.
+    pub fn has_interrupt(&mut self) -> bool {
+        let bytes = &self.bytes[..self.count];
+        let Some(at) = bytes.iter().rposition(|&byte| byte == INTERRUPT) else {
+            return false;
+        };
+        self.bytes.copy_within(at + 1..self.count, 0);
+        self.count -= at + 1;
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,9 +83,19 @@ pub struct Line {
 }
 
 impl Terminal {
+    pub fn new(inbox: Inbox) -> Self {
+        Self {
+            inbox,
+            typed: Typed::new(),
+            shows: false,
+            after_return: false,
+            logged_in: false,
+        }
+    }
+
     /// Waits until somebody is there. None if nobody can come: the server has gone, or has no
     /// connections.
-    pub fn accept() -> Option<Self> {
+    pub fn accept(&mut self) -> Option<()> {
         let answer = call(slot::ENDPOINT, [console::ACCEPT, 0, 0, 0, 0]);
         let (shows, logged_in) = match answer {
             Ok([console::SHOWS_NOTHING, ..]) => (true, false),
@@ -46,30 +104,30 @@ impl Terminal {
             Ok([console::LOGGED_IN, ..]) => (true, true),
             _ => return None,
         };
-        Some(Self {
-            bytes: [0; console::MOST],
-            next: 0,
-            count: 0,
-            shows,
-            after_return: false,
-            logged_in,
-        })
+        (self.shows, self.logged_in) = (shows, logged_in);
+        Some(())
     }
 
-    pub fn close(self) {
+    /// Nothing of this session is left for the next.
+    pub fn close(&mut self) {
         let _ = call(slot::ENDPOINT, [console::CLOSE, 0, 0, 0, 0]);
+        self.inbox.close();
+        self.typed = Typed::new();
+        self.after_return = false;
     }
 
     fn byte(&mut self) -> Result<u8, Ended> {
-        if self.next == self.count {
-            (self.bytes, self.count) = read().map_err(|_| Ended)?;
-            self.next = 0;
-            if self.count == 0 {
-                return Err(Ended);
+        let mut byte = [0];
+        while self.typed.take(&mut byte) == 0 {
+            self.inbox.read_on();
+            match self.inbox.next() {
+                Event::Typed(_, 0) => return Err(Ended),
+                Event::Typed(bytes, count) => self.typed.add(&bytes[..count]),
+                // There is no program.
+                _ => {}
             }
         }
-        self.next += 1;
-        Ok(self.bytes[self.next - 1])
+        Ok(byte[0])
     }
 
     /// Without its end, which is a carriage return, a line feed or both.
@@ -102,6 +160,15 @@ impl Terminal {
                             }
                             break;
                         }
+                    }
+                }
+                // It drops the line.
+                INTERRUPT => {
+                    length = 0;
+                    cut = false;
+                    if typing == Typing::Shown {
+                        show(b"^C\r\n");
+                        return Ok(Line { length, cut });
                     }
                 }
                 0..0x20 => {}

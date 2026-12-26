@@ -1,0 +1,30 @@
+# Programs that the shell's `run` starts.
+[package]
+name = "programs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "build.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "primes"
+path = "src/bin/primes.rs"
+test = false
+bench = false
+
+# Only for the kernels that test.
+[[bin]]
+name = "trial"
+path = "src/bin/trial.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+program = { path = "../program" }
