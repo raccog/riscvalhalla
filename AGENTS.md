@@ -1058,6 +1058,8 @@ of how random the real ones are.
   cores idle and busy. That is more than the 0.5 bits that the tests' limits stand for. For scale, it
   gives 0.83 for NIST's own file of true random bits. All eight rings and their constraints get
   through Vivado: 40,377 LUTs in all, and 0.308 ns of slack.
+- Taken as bytes, a bit from each ring, the same samples have 6.49 bits per byte or more, and NIST's
+  `ea_restart` passes on 1,000 restarts of the rings with 1,000 bytes each, cores idle.
 - **How much of that is thermal noise is not known.** The rings lose step within some 2 us, at least
   ten times faster than thermal noise explains, and partly together, as from noise on the supply.
   That hides the thermal part, so NIST's number holds only for who cannot know that noise. The
