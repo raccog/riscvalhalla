@@ -58,6 +58,9 @@ dependencies = [
 [[package]]
 name = "ip"
 version = "0.1.0"
+dependencies = [
+ "password",
+]
 
 [[package]]
 name = "kernel"

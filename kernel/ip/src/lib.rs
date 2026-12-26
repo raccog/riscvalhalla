@@ -49,16 +49,18 @@ pub struct Stack {
 const _: () = assert!(size_of::<Stack>() <= 28 * 1024);
 
 impl Stack {
-    /// Others must not guess `random`, but may work it out from the numbers that TCP starts from: what
-    /// makes those of it is no cryptographic generator.
-    pub fn new(mac: [u8; 6], random: u64) -> Self {
+    /// Others must not guess `random`. They may work out its first 8 bytes, from the IDs in what is
+    /// sent, so the rest is for the numbers that TCP starts from.
+    pub fn new(mac: [u8; 6], random: [u8; 32]) -> Self {
+        let (ids, secret) = random.split_first_chunk().unwrap();
+        let ids = u64::from_le_bytes(*ids);
         Self {
             mac,
             address: FIXED_ADDRESS,
-            ip_id: random as u16,
+            ip_id: ids as u16,
             arp: arp::Arp::new(),
-            dhcp: dhcp::Dhcp::new(mac, random, FIXED_ADDRESS.is_none()),
-            tcp: tcp::Tcp::new(mac, random),
+            dhcp: dhcp::Dhcp::new(mac, ids, FIXED_ADDRESS.is_none()),
+            tcp: tcp::Tcp::new(secret.try_into().unwrap()),
             frame: Buffer([0; FRAME]),
             tx: Buffer([0; FRAME]),
             tx_len: 0,
@@ -66,7 +68,7 @@ impl Stack {
     }
 
     /// Creates a stack with a fixed IPv4 address (DHCP disabled).
-    pub fn with_address(mac: [u8; 6], random: u64, address: [u8; 4]) -> Self {
+    pub fn with_address(mac: [u8; 6], random: [u8; 32], address: [u8; 4]) -> Self {
         let mut stack = Self::new(mac, random);
         stack.set_address(Some(address));
         stack

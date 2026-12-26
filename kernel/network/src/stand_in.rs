@@ -15,7 +15,7 @@ pub struct Stack {
 
 impl Stack {
     /// The IP stack has a random number too.
-    pub fn new(mac: [u8; 6], _random: u64) -> Self {
+    pub fn new(mac: [u8; 6], _random: [u8; 32]) -> Self {
         Self {
             mac,
             frame: Buffer([0; FRAME]),
