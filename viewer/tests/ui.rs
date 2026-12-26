@@ -20,6 +20,7 @@ use viewer::app::App;
 use viewer::costs::Part;
 use viewer::csrs;
 use viewer::disasm::csr_name;
+use viewer::names::Names;
 use viewer::paging::{Space, Table};
 use viewer::program::{Place, Program, Skip, Source};
 use viewer::sim::trace::Trace;
@@ -1175,6 +1176,51 @@ fn follow_tlbs(sim: &Sim, hart: usize) -> (usize, usize) {
     )
 }
 
+/// The names that Linux's variables have by their physical addresses are those that they have
+/// by the virtual ones, which its page table leads to.
+fn names_what_linux_has(sim: &Sim) {
+    let names = Names::of(sim);
+    let find = |name: &str| sim.program.symbols.find_any(name, |_| None).unwrap();
+    let table = Table::of(&sim.registers(0), Space::Paged).unwrap();
+    let read = |addr| {
+        let mut bytes = [0; 8];
+        let is_there = sim.read_ram(addr, &mut bytes);
+        is_there.then_some(u64::from_le_bytes(bytes))
+    };
+    let physical = |va| table.walk(va, read).end.unwrap().pa;
+    let image = sim.program.linux.clone().unwrap();
+    let freed = find("__init_begin")..find("__init_end");
+    let mut named = 0;
+    for va in image.step_by(64).filter(|va| !freed.contains(va)) {
+        let name = names.at(physical(va));
+        assert_eq!(name, sim.program.symbols.at_any(va), "{va:x}");
+        named += name.is_some() as usize;
+    }
+    assert!(named > 10_000, "{named}");
+    // It gives the memory of what only the start needs to others.
+    assert_eq!(names.at(physical(freed.start)), None);
+    assert_eq!(names.physical(0, find("jiffies")), Some(physical(find("jiffies"))));
+
+    // Each core has its own of these, and works on it more than the others do.
+    let queues = find("runqueues");
+    let place = |hart| names.physical(hart, queues + 8).unwrap();
+    assert_ne!(place(0), place(1));
+    for hart in 0..sim.config.harts {
+        let name = names.at(place(hart)).unwrap();
+        assert_eq!(name, format!("core {hart}'s runqueues+0x8"));
+    }
+    let mut asked = [[0; 2]; 2];
+    for happening in sim.lines().all().flat_map(|(_, all)| all) {
+        let name = names.at(happening.access.addr).unwrap_or_default();
+        for (of, asked) in asked.iter_mut().enumerate() {
+            let is_its = name.starts_with(&format!("core {of}'s "));
+            asked[happening.access.hart] += is_its as usize;
+        }
+    }
+    println!("accesses by core to what is core 0's and 1's: {asked:?}");
+    assert!(asked[0][0] > asked[0][1] && asked[1][1] > asked[1][0]);
+}
+
 /// Needs the images: VIEWER_LINUX is the directory. With VIEWER_CHECK every instruction is
 /// compared with the simulator.
 #[test]
@@ -1211,6 +1257,7 @@ fn linux_takes_commands() {
     // What it answers must not be in what is typed, as that is sent back.
     say("echo a$((6 * 7))b $(grep -c ^processor /proc/cpuinfo)c\n");
     wait(&mut harness, &format!("a42b {harts}c"));
+    names_what_linux_has(sim(&harness));
 
     harness.key_press(Key::Space);
     harness.run();
@@ -1406,7 +1453,9 @@ fn pictures() {
             app.memory.go_to_register(&at);
         }
         if let Ok(at) = std::env::var("VIEWER_LINE") {
-            app.line.choose(sim.program.symbols.find_any(&at, |_| None).unwrap());
+            let addr = sim.program.symbols.find_any(&at, |_| None).unwrap();
+            let there = Names::of(sim).physical(hart, addr);
+            app.line.choose(there.unwrap_or(addr));
         }
         let mut harness = Harness::builder()
             .with_size(vec2(size, 860.0))

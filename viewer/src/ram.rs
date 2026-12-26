@@ -15,6 +15,7 @@ use riscvalhalla::regs::REG_NAMES;
 use crate::app::{Action, Palette, mono, watch_menu};
 use crate::disasm::csr_name;
 use crate::memory::{held_by, marked};
+use crate::names::Names;
 use crate::paging::{Entry, Space, Table, Walk, root};
 use crate::sim::{Registers, Sim, Watch};
 use crate::words::Status;
@@ -344,8 +345,20 @@ fn value(registers: &Registers, name: &str) -> Option<u64> {
 pub(crate) fn physical(sim: &Sim, hart: usize, text: &str) -> Result<u64, String> {
     let registers = sim.registers(hart);
     let addr = (sim.program.symbols).find_any(text, |name| value(&registers, name))?;
+    if let Some(pa) = Names::of(sim).physical(hart, addr) {
+        return Ok(pa);
+    }
     let reader = Reader::new(sim, &registers, Space::Core, false);
     Ok(reader.physical(addr).unwrap_or(addr))
+}
+
+/// Where a virtual address is by the page table of the first core that has one for it,
+/// whatever the mode is.
+pub(crate) fn through_table(sim: &Sim, va: u64) -> Option<u64> {
+    (0..sim.config.harts).find_map(|hart| {
+        let reader = Reader::new(sim, &sim.registers(hart), Space::Paged, false);
+        reader.walk(va).ok()?.end.ok().map(|page| page.pa)
+    })
 }
 
 /// Reads memory now, or as it was at the last mark, by the addresses that a core uses, or

@@ -9,6 +9,7 @@ pub mod csrs;
 pub mod disasm;
 pub mod lines;
 pub mod memory;
+pub mod names;
 pub mod paging;
 pub mod program;
 pub mod ram;

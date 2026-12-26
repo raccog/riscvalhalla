@@ -1,5 +1,6 @@
 //! What the viewer runs, and how it gets to where the viewer begins.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ pub struct Program {
     pub tohost: Option<u64>,
     /// Linux's table of the functions that its system calls go to.
     pub system_calls: Option<u64>,
+    /// The virtual addresses of Linux's image.
+    pub linux: Option<Range<u64>>,
     image: Image,
 }
 
@@ -67,6 +70,7 @@ impl Program {
                     system_calls: system_calls(&symbols),
                     lines: Lines::of(&elf, path).into_iter().collect(),
                     symbols,
+                    linux: None,
                     image: Image::Elf(Box::new(elf)),
                 })
             }
@@ -89,6 +93,7 @@ impl Program {
                     tohost: None,
                     system_calls: system_calls(&symbols),
                     symbols,
+                    linux: elves.iter().find_map(kernel_addresses),
                     image: Image::Linux {
                         opensbi: read(opensbi)?,
                         kernel: read(kernel)?,
@@ -134,6 +139,15 @@ impl Program {
             }
         }
     }
+}
+
+/// Those of the kernel's sections, if it is one: it is in the upper half, and firmware is not.
+fn kernel_addresses(elf: &Elf) -> Option<Range<u64>> {
+    let sections = elf.sections.iter().map(|section| &section.header);
+    let sections = sections.filter(|header| header.addr >> 63 != 0);
+    let start = sections.clone().map(|header| header.addr).min()?;
+    let end = sections.map(|header| header.addr + header.size).max()?;
+    Some(start..end)
 }
 
 fn system_calls(symbols: &Symbols) -> Option<u64> {

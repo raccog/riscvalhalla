@@ -2,6 +2,8 @@
 //! goes down. Each core has a lane that shows what its cache has of the line, and each row
 //! says what happened to it, who wanted that, and why the others did what they did.
 
+use std::collections::BTreeMap;
+
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Grid, Key, Label, Painter, Pos2,
@@ -12,6 +14,7 @@ use riscvalhalla::rtl::lines::{Access, By, Happening, Lines, Supply, What};
 
 use crate::app::{Palette, instruction, mono};
 use crate::memory::{key, state_name};
+use crate::names::Names;
 use crate::ram::physical;
 use crate::sim::Sim;
 use crate::words::Status;
@@ -37,9 +40,30 @@ fn line_of(addr: u64) -> u64 {
     addr & !(Lines::SIZE - 1)
 }
 
-/// An address as the program calls it, or as a number.
-fn place(sim: &Sim, addr: u64) -> String {
-    (sim.program.symbols.at_any(addr)).unwrap_or_else(|| format!("{addr:x}"))
+/// What the cores wanted of a line, by name, and the most wanted first. What starts the line
+/// may be something else.
+fn wanted<'a>(names: &Names, all: impl Iterator<Item = &'a Happening>) -> String {
+    const NAMED: usize = 3;
+    let mut addrs: BTreeMap<u64, usize> = BTreeMap::new();
+    for happening in all.filter(|happening| happening.what != What::Evicted) {
+        *addrs.entry(happening.access.addr).or_default() += 1;
+    }
+    // Each with the first place in it that was wanted.
+    let mut found: Vec<(String, usize)> = Vec::new();
+    for (addr, count) in addrs {
+        let Some(name) = names.at(addr) else { continue };
+        let variable = |name: &str| name.split('+').next().map(String::from);
+        match found.iter_mut().find(|(n, _)| variable(n) == variable(&name)) {
+            Some((_, all)) => *all += count,
+            None => found.push((name, count)),
+        }
+    }
+    found.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let shown: Vec<_> = found.iter().take(NAMED).map(|(name, _)| &name[..]).collect();
+    match found.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 // -------------------------------------------------------------------- words
@@ -49,9 +73,9 @@ fn capital(text: &str) -> String {
     first.to_uppercase() + rest
 }
 
-fn title(sim: &Sim, happening: &Happening) -> String {
+fn title(names: &Names, happening: &Happening) -> String {
     let Access { hart, by, addr, .. } = happening.access;
-    let at = place(sim, addr);
+    let at = names.at(addr).unwrap_or_else(|| format!("{addr:x}"));
     match (happening.what, by) {
         (What::Evicted, _) => format!("Core {hart} makes room for {at}"),
         (_, By::Load) => format!("Core {hart} loads from {at}"),
@@ -386,10 +410,11 @@ fn busiest(ui: &mut Ui, sim: &Sim) -> Option<u64> {
          went.",
     );
     let mut clicked = None;
+    let names = Names::of(sim);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let grid = Grid::new("lines").num_columns(4).striped(true);
         grid.spacing(vec2(20.0, 4.0)).show(ui, |ui| {
-            for title in ["Line", "Between cores", "In all", "Starts at"] {
+            for title in ["Line", "Between cores", "In all", "What the cores wanted"] {
                 ui.weak(title);
             }
             ui.end_row();
@@ -399,8 +424,7 @@ fn busiest(ui: &mut Ui, sim: &Sim) -> Option<u64> {
                 }
                 ui.label(moves.to_string());
                 ui.label(count.to_string());
-                let name = sim.program.symbols.at_any(line).unwrap_or_default();
-                ui.label(mono(name));
+                ui.label(mono(wanted(&names, sim.lines().of(line))));
                 ui.end_row();
             }
         });
@@ -411,14 +435,17 @@ fn busiest(ui: &mut Ui, sim: &Sim) -> Option<u64> {
     clicked
 }
 
-fn legend(ui: &mut Ui, sim: &Sim, line: u64) {
+fn legend(ui: &mut Ui, sim: &Sim, names: &Names, line: u64) {
     let palette = Palette::of(ui);
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label(mono(format!("{line:x} to {:x}", line + Lines::SIZE - 1)).strong());
-        if let Some(name) = sim.program.symbols.at_any(line) {
-            ui.label(mono(name));
+        let wanted = wanted(names, sim.lines().of(line));
+        if !wanted.is_empty() {
+            let hint = "What the cores wanted of the line";
+            (ui.add(Label::new(mono(wanted)).truncate())).on_hover_text(hint);
         }
-        ui.separator();
+    });
+    ui.horizontal_wrapped(|ui| {
         for (state, text) in [
             (LineState::Modified, "Modified: only here, and newer"),
             (LineState::Exclusive, "Exclusive: only here"),
@@ -454,7 +481,8 @@ fn arrow(painter: &Painter, from: Pos2, to: Pos2, colour: Color32, dashed: bool)
 
 fn timeline(ui: &mut Ui, sim: &Sim, line: u64) -> Option<Go> {
     let harts = sim.config.harts;
-    legend(ui, sim, line);
+    let names = Names::of(sim);
+    legend(ui, sim, &names, line);
     if !riscvalhalla::rtl::is_cacheable(line) {
         ui.weak("This is not in RAM, so no cache holds it.");
         return None;
@@ -582,7 +610,7 @@ fn timeline(ui: &mut Ui, sim: &Sim, line: u64) -> Option<Go> {
             let mut add = |text: String, font: FontId, colour| {
                 job.append(&text, 0.0, TextFormat::simple(font, colour));
             };
-            add(title(sim, happening), FontId::proportional(13.5), strong);
+            add(title(&names, happening), FontId::proportional(13.5), strong);
             let behalf = on_behalf(&happening.access);
             add(format!("   {behalf}\n"), font, weak);
             let ink = ui.visuals().text_color();
@@ -598,7 +626,7 @@ fn timeline(ui: &mut Ui, sim: &Sim, line: u64) -> Option<Go> {
             if response.clicked() && cycle < now {
                 go = Some(Go::To(cycle));
             }
-            response.on_hover_ui_at_pointer(|ui| details(ui, sim, happening, cycle < now));
+            response.on_hover_ui_at_pointer(|ui| details(ui, sim, &names, happening, cycle < now));
         }
     });
     if sim.lines().forgotten() > 0 {
@@ -639,11 +667,13 @@ fn arrows(
     }
 }
 
-fn details(ui: &mut Ui, sim: &Sim, happening: &Happening, before: bool) {
+fn details(ui: &mut Ui, sim: &Sim, names: &Names, happening: &Happening, before: bool) {
     let access = &happening.access;
-    ui.strong(title(sim, happening));
+    ui.strong(title(names, happening));
     if access.by.is_instruction() {
-        let text = format!("{}  {}", place(sim, access.pc), on_behalf(access));
+        let pc = sim.program.symbols.at_any(access.pc);
+        let pc = pc.unwrap_or_else(|| format!("{:x}", access.pc));
+        let text = format!("{pc}  {}", on_behalf(access));
         ui.label(mono(text));
     }
     let offset = access.addr % Lines::SIZE;

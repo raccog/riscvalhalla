@@ -800,7 +800,10 @@ shows either of two cores, and `--check` runs in lockstep.
   lists the lines that went between the cores the most, which also finds false sharing. The
   words follow the rules of `dcache.sv` and `coherent_bus.sv`: if those change, change them too.
   A row is one transaction, whose changes are some cycles apart: hover for each, and "Next
-  change" stops at each.
+  change" stops at each. The names of a line are those of what the cores wanted in it, not of
+  what starts it. Caches have physical addresses, and Linux's symbols are virtual ones:
+  `viewer/src/names.rs` goes from one to the other, also for the variables of which each core
+  has its own. What Linux allocates has no name.
 - "Performance" has the cycles per instruction of each core over time, and what the cycles of
   the core shown went to (`viewer/src/costs.rs`), by the reasons of `rtl/tb/cycles.sv`, which
   charges each cycle to one thing. A new reason needs a place in `GROUPS`. What is recorded are
