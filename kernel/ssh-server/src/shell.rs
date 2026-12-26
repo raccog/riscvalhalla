@@ -1,8 +1,8 @@
 //! The other side: the shell, for which this is a server like the console server. It has one thread
 //! that only reads, and one for all else, so it asks for at most two things at a time.
 
-use abi::{console, slot};
-use program::{Message, Received, bytes, exit, move_slot, receive, reply, words};
+use abi::{TIME_HZ, console, slot};
+use program::{Message, Received, bytes, exit, move_slot, receive, reply, time, words};
 use ssh::{Ended, Session};
 
 /// Where the capability to answer comes, and where it is for as long as the shell has to wait: for a
@@ -12,11 +12,46 @@ const WAITING: [usize; 2] = [17, 18];
 const READ: usize = 0;
 const OTHER: usize = 1;
 
+/// A packet takes some milliseconds to encrypt and send, however little is in it. So what comes this
+/// soon after one waits for the next. What is typed comes slower, so it is shown at once.
+const BETWEEN_PACKETS: usize = TIME_HZ / 100;
+/// And no longer than until there is as much as this.
+const MOST_IN_PACKET: usize = 1000;
+
 struct Asked {
     message: Message,
     label: usize,
-    /// Of what is to be printed.
-    printed: usize,
+}
+
+/// What the shell has printed, and is not in a packet yet.
+struct Printed {
+    bytes: [u8; MOST_IN_PACKET],
+    count: usize,
+    last_packet: usize,
+}
+
+impl Printed {
+    /// Returns false if there is not enough room.
+    fn add(&mut self, new: &[u8]) -> bool {
+        let Some(to) = self.bytes.get_mut(self.count..self.count + new.len()) else {
+            return false;
+        };
+        to.copy_from_slice(new);
+        self.count += new.len();
+        true
+    }
+
+    /// Returns whether there was room for anything in the session.
+    fn write(&mut self, session: &mut Session) -> Result<bool, Ended> {
+        let written = session.write(&self.bytes[..self.count])?;
+        if written == 0 {
+            return Ok(false);
+        }
+        self.bytes.copy_within(written..self.count, 0);
+        self.count -= written;
+        self.last_packet = time();
+        Ok(true)
+    }
 }
 
 pub struct Shell {
@@ -24,12 +59,13 @@ pub struct Shell {
     asked: [Option<Asked>; 2],
     /// From the answer to `ACCEPT` until `CLOSE`.
     is_open: bool,
+    printed: Printed,
 }
 
 /// What came of the shell's request.
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
-    /// There is none, or it has to wait.
+    /// There is none, or it has to wait, or only its text was taken.
     Nothing,
     Something,
     /// The shell has ended the session.
@@ -41,6 +77,11 @@ impl Shell {
         Self {
             asked: [None, None],
             is_open: false,
+            printed: Printed {
+                bytes: [0; MOST_IN_PACKET],
+                count: 0,
+                last_packet: 0,
+            },
         }
     }
 
@@ -48,8 +89,8 @@ impl Shell {
         self.is_open
     }
 
-    /// Until the shell asks for something, or there is a signal.
-    pub fn wait(&mut self) {
+    /// Until the shell asks for something, or there is a signal. Returns whether it was a signal.
+    pub fn wait(&mut self) -> bool {
         match receive(slot::SSH_ENDPOINT, REPLY) {
             Ok(Received::Message(message, label)) => {
                 let of = if message[0] == console::READ {
@@ -59,18 +100,31 @@ impl Shell {
                 };
                 if self.asked[of].is_some() || move_slot(WAITING[of], REPLY).is_err() {
                     let _ = reply(REPLY, [0; 5]);
-                    return;
+                    return false;
                 }
-                self.asked[of] = Some(Asked {
-                    message,
-                    label,
-                    printed: 0,
-                });
+                self.asked[of] = Some(Asked { message, label });
+                false
             }
-            Ok(Received::Signals(_)) => {}
+            Ok(Received::Signals(_)) => true,
             // What it needs was taken away.
             Err(_) => exit(1),
         }
+    }
+
+    /// Puts what the shell has printed into a packet, unless there was one only just now. Returns
+    /// whether it did, and when to try again if only the time is missing.
+    pub fn send(&mut self, session: &mut Session) -> Result<(bool, Option<usize>), Ended> {
+        let printed = &mut self.printed;
+        if printed.count == 0 {
+            return Ok((false, None));
+        }
+        let at = printed.last_packet.saturating_add(BETWEEN_PACKETS);
+        // A request that did not fit in may be as long as this.
+        let is_full = printed.count > MOST_IN_PACKET - console::MOST;
+        if time() < at && !is_full {
+            return Ok((false, Some(at)));
+        }
+        Ok((printed.write(session)?, None))
     }
 
     /// Answers what is possible now. Without a visitor, all that it can do is to wait for one.
@@ -86,7 +140,7 @@ impl Shell {
     }
 
     fn answer_one(&mut self, of: usize, session: Option<&mut Session>) -> Result<Outcome, Ended> {
-        let Some(asked) = &mut self.asked[of] else {
+        let Some(asked) = &self.asked[of] else {
             return Ok(Outcome::Nothing);
         };
         let [request, rest @ ..] = asked.message;
@@ -99,9 +153,19 @@ impl Shell {
             }
             (console::ACCEPT, 0) => {
                 self.is_open = true;
+                self.printed.count = 0;
                 [console::LOGGED_IN, 0, 0, 0, 0]
             }
             (console::CLOSE, 0) => {
+                // The visitor is to see all of it, if there still is one.
+                if let Some(session) = session
+                    && self.printed.count > 0
+                {
+                    return Ok(match self.printed.write(session)? {
+                        true => Outcome::Something,
+                        false => Outcome::Nothing,
+                    });
+                }
                 self.is_open = false;
                 outcome = Outcome::Closed;
                 [1, 0, 0, 0, 0]
@@ -120,15 +184,12 @@ impl Shell {
             }
             (console::PRINT, count @ 1..=console::MOST) if self.is_open => match session {
                 None => [0; 5],
-                Some(session) => {
-                    let printed = session.write(&bytes(rest)[asked.printed..count])?;
-                    asked.printed += printed;
-                    if asked.printed < count {
-                        return Ok(match printed {
-                            0 => Outcome::Nothing,
-                            _ => Outcome::Something,
-                        });
-                    }
+                Some(_) if !self.printed.add(&bytes(rest)[..count]) => {
+                    return Ok(Outcome::Nothing);
+                }
+                Some(_) => {
+                    // `send` comes next, and then there is nothing to do before the shell goes on.
+                    outcome = Outcome::Nothing;
                     [count, 0, 0, 0, 0]
                 }
             },

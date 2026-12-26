@@ -251,6 +251,8 @@ pub mod console {
     pub const READ_NOW: usize = 9;
     /// As `PRINT`, but answers with how many bytes there was room for, 0 or more, or with `ENDED`.
     pub const PRINT_NOW: usize = 10;
+    /// The same, but the next request comes at once, so there is no need to send this before that.
+    pub const PRINT_PART: usize = 11;
     pub const ENDED: usize = MOST + 1;
 }
 

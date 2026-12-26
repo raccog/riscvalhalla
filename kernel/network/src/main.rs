@@ -119,6 +119,8 @@ struct NetServer {
     /// Oldest waiting requests first, each paired with its parked reply slot.
     waiting: [Option<(Pending, usize)>; MOST_WAITING],
     dirty: bool,
+    /// The SSH server has more to print, and its next request is about to come.
+    more_follows: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -177,26 +179,31 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
         refused: Refused::default(),
         waiting: [None; MOST_WAITING],
         dirty: false,
+        more_follows: false,
     };
     let mut timer = None;
     loop {
-        // A frame that comes after the last poll comes with a signal, which ends the wait below.
-        let now = microseconds();
-        let mut next = stack.poll(&mut server.link, now);
-        server.expire_idle(&mut stack, now);
-        server.serve_waiting(&mut stack, now);
-        server.tell_ssh_server(&stack);
-        if server.dirty {
-            server.dirty = false;
-            next = stack.poll(&mut server.link, microseconds());
+        // Each poll would send what there is, however little. This is only once, as whoever said so may
+        // have ended.
+        if !core::mem::take(&mut server.more_follows) {
+            // A frame that comes after the last poll comes with a signal, which ends the wait below.
+            let now = microseconds();
+            let mut next = stack.poll(&mut server.link, now);
+            server.expire_idle(&mut stack, now);
+            server.serve_waiting(&mut stack, now);
+            server.tell_ssh_server(&stack);
+            if server.dirty {
+                server.dirty = false;
+                next = stack.poll(&mut server.link, microseconds());
+            }
+            let deadline = server.next_deadline(next);
+            if deadline != timer {
+                timer = deadline;
+                let at = deadline.map_or(usize::MAX, microseconds_to_ticks);
+                let _ = program::set_timer(slot::NETWORK_NOTIFICATION, at);
+            }
+            server.link.tell_driver();
         }
-        let deadline = server.next_deadline(next);
-        if deadline != timer {
-            timer = deadline;
-            let at = deadline.map_or(usize::MAX, microseconds_to_ticks);
-            let _ = program::set_timer(slot::NETWORK_NOTIFICATION, at);
-        }
-        server.link.tell_driver();
         match receive(slot::NETWORK_ENDPOINT, REPLY) {
             Ok(Received::Message(message, label)) => {
                 if let Some(answer) = server.request(&mut stack, message, label, microseconds()) {
@@ -375,8 +382,11 @@ impl NetServer {
                     Some(answer) => answer,
                 })
             }
-            (console::PRINT_NOW, count @ 1..=console::MOST) if label == network::SSH_PORT => {
+            (kind @ (console::PRINT_NOW | console::PRINT_PART), count @ 1..=console::MOST)
+                if label == network::SSH_PORT =>
+            {
                 let wrote = self.write(stack, label as u16, &bytes(rest)[..count]);
+                self.more_follows = kind == console::PRINT_PART && wrote == Some(count);
                 self.refused.print = wrote.is_some_and(|wrote| wrote < count);
                 Some(number(wrote.unwrap_or(console::ENDED)))
             }

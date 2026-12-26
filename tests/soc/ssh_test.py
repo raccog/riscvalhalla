@@ -77,7 +77,9 @@ class Client:
 
     def ask(self, line, seconds=100):
         self.process.stdin.write(line + b"\r")
-        return self.wait_for(b"\n> ", seconds).replace(b"\r", b"").decode()
+        said = self.wait_for(b"\n> ", seconds).replace(b"\r", b"")
+        # What `ssh -v` says of itself can come between any two packets, so in the middle of a line.
+        return re.sub(rb"debug1: [^\n]*\n", b"", said).decode()
 
 
 class Case:
@@ -196,6 +198,9 @@ def runs(case, rng):
     key, _ = case.host_key()
     client = case.log_in()
     expect("hello", client.ask(b"run hello a b"), " run hello a b\nhello a b\n> "[1:])
+    primes = [n for n in range(2, 300) if all(n % d for d in range(2, int(n ** 0.5) + 1))]
+    expect("primes", client.ask(b"run primes 300"),
+           "run primes 300\n" + "".join(f"{prime}\n" for prime in primes) + "> ")
     said = client.ask(b"run trial check")
     if "all is as it should be" not in said:
         raise Error(f"check: {said!r}")
@@ -209,8 +214,13 @@ def runs(case, rng):
         if what == b"trial read":
             client.process.stdin.write(b"abc")
             client.wait_for(b"got ")
+        if what == b"trial print":
+            client.wait_for(sign * 15)
         client.process.stdin.write(b"\x03")
-        client.wait_for(b"^C\r\n> ")
+        said = client.wait_for(b"^C\r\n> ")
+        # Lines share packets here, which end anywhere in one. If one were lost, this would show it.
+        if what == b"trial print" and not re.fullmatch(rb"(on and on\r\n)*(on and on|\r)?\^C\r\n> ", said):
+            raise Error(f"it printed {said!r}")
         expect(f"after {what}", client.ask(b"echo a"), "echo a\na\n> ")
 
     # Both shells at once.

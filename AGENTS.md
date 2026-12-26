@@ -1345,6 +1345,9 @@ ssh <address>                                 # as any user
 - The server never waits for the network server. The requests `ACCEPT_NOW`, `READ_NOW` and `PRINT_NOW`
   of `abi::console` say at once what is possible, and after a "not now" there is a signal when to ask
   again. To the shell it is a server like the console server.
+- A packet takes over 2 ms to encrypt and send, however little is in it. So what the shell prints within
+  10 ms of the last packet waits for the next, and the first after a pause goes at once. `PRINT_PART`
+  tells the network server that more follows, or it would send a segment for every 32 bytes.
 - The host key is made from the board's secret, 32 bytes at `0x100b0000` that are part of the
   bitstream, so it stays the same with every kernel. Only the first program gets that page, and hands
   it to the SSH server, which gives it up once it has the key. Without a secret the host key is a new

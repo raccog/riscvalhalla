@@ -111,7 +111,12 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
     };
     let mut deadline = time() + TIME_TO_LOG_IN;
     let mut is_leaving = false;
+    // After it has said that there is nothing, the network server signals when there is something.
+    let mut has_news = true;
+    // When the timer ends the wait, or nothing that is known.
+    let mut timer = None;
     loop {
+        let mut next_packet = None;
         if time() >= deadline {
             return Err(Ended);
         }
@@ -123,7 +128,7 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
         session.advance()?;
         let mut has_moved = false;
         if !is_leaving {
-            has_moved |= take_input(&mut session, &mut received)?;
+            has_moved |= take_input(&mut session, &mut received, &mut has_news)?;
             match shell.answer(Some(&mut session))? {
                 Outcome::Nothing => {}
                 Outcome::Something => has_moved = true,
@@ -134,6 +139,9 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
             }
             if shell.is_open() {
                 deadline = NEVER;
+                let (has_sent, again) = shell.send(&mut session)?;
+                has_moved |= has_sent;
+                next_packet = again;
             }
         }
         has_moved |= send_output(&mut session)?;
@@ -143,20 +151,37 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
         if is_leaving && session.to_send().is_empty() {
             return Ok(());
         }
-        let _ = set_timer(slot::SSH_NOTIFICATION, deadline);
-        shell.wait();
+        let wake = next_packet.map_or(deadline, |at| at.min(deadline));
+        if timer != Some(wake) {
+            timer = Some(wake);
+            let _ = set_timer(slot::SSH_NOTIFICATION, wake);
+        }
+        if shell.wait() {
+            has_news = true;
+            timer = None;
+        }
     }
 }
 
 /// At most until a packet is complete. Returns whether there was anything.
-fn take_input(session: &mut Session, received: &mut Received) -> Result<bool, Ended> {
+fn take_input(
+    session: &mut Session,
+    received: &mut Received,
+    has_news: &mut bool,
+) -> Result<bool, Ended> {
     let mut has_moved = false;
     while session.can_receive() {
         if received.next == received.end {
+            if !*has_news {
+                break;
+            }
             let answer = call(slot::SSH_PORT, [console::READ_NOW, 0, 0, 0, 0]);
             let [count, data @ ..] = answer.map_err(|_| Ended)?;
             match count {
-                0 => break,
+                0 => {
+                    *has_news = false;
+                    break;
+                }
                 1..=console::MOST => {
                     (received.bytes, received.next, received.end) = (bytes(data), 0, count);
                 }
@@ -183,7 +208,11 @@ fn send_output(session: &mut Session) -> Result<bool, Ended> {
             return Ok(has_moved);
         }
         let [a, b, c, d] = words(part);
-        let request = console::PRINT_NOW + 256 * part.len();
+        let kind = match part.len() == data.len() {
+            true => console::PRINT_NOW,
+            false => console::PRINT_PART,
+        };
+        let request = kind + 256 * part.len();
         let answer = call(slot::SSH_PORT, [request, a, b, c, d]).map_err(|_| Ended)?;
         let count = answer[0];
         if count > part.len() {
