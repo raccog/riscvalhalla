@@ -1,5 +1,5 @@
-//! Physical memory. Until programs supply the kernel's memory, it takes what it needs for good,
-//! from behind its own image on.
+//! Physical memory. At boot the kernel takes what it needs for good, from behind its own image on.
+//! The rest is for programs to hand out, and later the kernel has only what they give it.
 
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -26,13 +26,32 @@ pub fn allocate() -> usize {
     allocate_pages(1)
 }
 
-/// The same for pages that follow one another.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+/// All pages that are left: the number of the first, and how many. Nothing can be allocated any more.
+pub fn take_rest() -> (usize, usize) {
+    let end = RAM + RAM_SIZE;
+    let first = physical(&raw const __kernel_end) + USED.swap(RAM_SIZE, Relaxed);
+    (first / PAGE, (end - first) / PAGE)
+}
+
+/// The same as `allocate` for pages that follow one another.
 pub fn allocate_pages(count: usize) -> usize {
-    static USED: AtomicUsize = AtomicUsize::new(0);
+    let first = allocate_uncleared(count);
+    (0..count).for_each(|i| clear(first + i * PAGE));
+    first
+}
+
+/// For what is cleared once it is used, if ever.
+pub fn allocate_uncleared(count: usize) -> usize {
     let size = count * PAGE;
     let first = physical(&raw const __kernel_end) + USED.fetch_add(size, Relaxed);
     assert!(first + size <= RAM + RAM_SIZE, "out of memory");
-    // SAFETY: it is RAM behind the kernel's image, and each page is handed out once.
-    unsafe { pointer::<u8>(first).write_bytes(0, size) };
     first
+}
+
+/// A page of RAM that nothing has a reference to.
+pub fn clear(page: usize) {
+    // SAFETY: the kernel hands out each page once, and `capability` only when nothing has it.
+    unsafe { pointer::<u8>(page).write_bytes(0, PAGE) };
 }

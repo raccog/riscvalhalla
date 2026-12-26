@@ -12,6 +12,7 @@ use core::cell::Cell;
 
 use abi::{Error, right};
 
+use crate::memory::{self, Space};
 use crate::{Capability, Frame, Object, Slot, Table};
 pub use clock::{PERIOD, SHARE, TURN};
 use signal::{Irq, Notification};
@@ -54,9 +55,12 @@ pub struct Thread<'a> {
     pub context: Context,
     /// The kernel's own number for it.
     pub id: usize,
-    /// What the kernel switches to its address space with.
-    pub space: usize,
-    pub table: &'a Table<'a>,
+    /// Its address space and table, or None once that was destroyed. Then it never runs again.
+    pub space: Cell<Option<&'a Space<'a>>>,
+    /// What the hardware switches to for that. It is here too, as each object begins a page, and the
+    /// first lines of many pages do not fit into the cache at once.
+    pub satp: usize,
+    pub table: Cell<Option<&'a Table<'a>>>,
     state: Cell<State>,
     /// Its neighbours in the queue that it is in.
     previous: Cell<Option<&'a Thread<'a>>>,
@@ -67,6 +71,8 @@ pub struct Thread<'a> {
     reply: Cell<Option<&'a Slot<'a>>>,
     /// While its message waits, and until one comes to it, be that an answer or not.
     carries: Cell<Carries<'a>>,
+    /// While it waits for an answer, where the capability to give that is.
+    pub(crate) answered_by: Cell<Option<&'a Slot<'a>>>,
     /// Whose signals it gets.
     notification: Cell<Option<&'a Notification<'a>>>,
     /// An interrupt came for it, and it has not waited since.
@@ -77,32 +83,47 @@ pub struct Thread<'a> {
     serves: Cell<Option<(&'a Thread<'a>, usize)>>,
     /// How many calls of this thread have been received.
     calls: Cell<usize>,
+    /// In the list of all.
+    next_of_all: Cell<Option<&'a Thread<'a>>>,
     /// How many turns it has got.
     #[cfg(test)]
     turns: Cell<usize>,
 }
 
 impl<'a> Thread<'a> {
-    pub fn new(id: usize, space: usize, table: &'a Table<'a>, context: Context) -> Self {
+    pub fn new(id: usize, space: &'a Space<'a>, table: &'a Table<'a>, context: Context) -> Self {
         Self {
             context,
             id,
-            space,
-            table,
+            space: Cell::new(Some(space)),
+            satp: space.satp,
+            table: Cell::new(Some(table)),
             state: Cell::new(State::Stopped),
             previous: Cell::new(None),
             next: Cell::new(None),
             through: Cell::new(None),
             reply: Cell::new(None),
             carries: Cell::new(Carries::NOTHING),
+            answered_by: Cell::new(None),
             notification: Cell::new(None),
             urgent: Cell::new(false),
             left: Cell::new(0),
             serves: Cell::new(None),
             calls: Cell::new(0),
+            next_of_all: Cell::new(None),
             #[cfg(test)]
             turns: Cell::new(0),
         }
+    }
+
+    pub fn is_urgent(&self) -> bool {
+        self.urgent.get()
+    }
+
+    fn forget_wait(&self) {
+        self.through.set(None);
+        self.reply.set(None);
+        self.carries.set(Carries::NOTHING);
     }
 
     /// Writes what its system call returns.
@@ -251,8 +272,17 @@ impl Default for Endpoint<'_> {
 
 /// What the hardware has to do with capabilities.
 pub trait Hardware {
-    /// Of a frame that is mapped.
-    fn unmap(&self, frame: Frame);
+    /// Of a frame that is mapped in this address space.
+    fn unmap(&self, frame: Frame, space: &Space);
+    /// Fills the page of this number with zeroes.
+    fn clear(&self, page: usize);
+    /// Puts a value there. The memory is used for something else only once nothing refers to the
+    /// value any more.
+    fn place<'a, T: 'a>(&self, page: usize, value: T) -> &'a T;
+    /// Makes a root table in this page, and returns what to switch to it with.
+    fn make_root(&self, page: usize) -> usize;
+    /// Forgets all translations of an address space, and does not use its tables any more.
+    fn leave(&self, space: &Space);
     /// Lets this source interrupt.
     fn enable(&self, source: usize);
     /// Does nothing for a source that is not enabled.
@@ -275,7 +305,14 @@ pub struct Scheduler<'a, H> {
     /// All that there are.
     notifications: Cell<Option<&'a Notification<'a>>>,
     irqs: Cell<Option<&'a Irq<'a>>>,
-    hardware: H,
+    pub(crate) spaces: Cell<Option<&'a Space<'a>>>,
+    threads: Cell<Option<&'a Thread<'a>>>,
+    /// The highest number that one had.
+    pub(crate) last_space: Cell<usize>,
+    pub(crate) last_thread: Cell<usize>,
+    /// Tables that were destroyed, and that may still have something in them.
+    pub(crate) dying: Cell<Option<&'a Table<'a>>>,
+    pub(crate) hardware: H,
 }
 
 impl<'a, H: Hardware> Scheduler<'a, H> {
@@ -289,6 +326,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             spent: Cell::new(0),
             notifications: Cell::new(None),
             irqs: Cell::new(None),
+            spaces: Cell::new(None),
+            threads: Cell::new(None),
+            last_space: Cell::new(0),
+            last_thread: Cell::new(0),
+            dying: Cell::new(None),
             hardware,
         }
     }
@@ -296,6 +338,26 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     /// The thread to run. If there is none, `schedule` may find one after an interrupt.
     pub fn running(&self) -> Option<&'a Thread<'a>> {
         self.running.get()
+    }
+
+    /// To be called once for each thread.
+    pub fn add_thread(&self, thread: &'a Thread<'a>) {
+        self.last_thread.set(self.last_thread.get().max(thread.id));
+        (thread.next_of_all).set(self.threads.replace(Some(thread)));
+    }
+
+    pub(crate) fn threads(&self) -> impl Iterator<Item = &'a Thread<'a>> + use<'a, H> {
+        core::iter::successors(self.threads.get(), |thread| thread.next_of_all.get())
+    }
+
+    /// Of one that has stopped.
+    pub(crate) fn remove_thread(&self, thread: &'a Thread<'a>) {
+        memory::remove(&self.threads, thread, |thread| &thread.next_of_all);
+        for other in self.threads() {
+            if (other.serves.get()).is_some_and(|(whose, _)| core::ptr::eq(whose, thread)) {
+                other.serves.set(None);
+            }
+        }
     }
 
     /// Of a thread that has never run.
@@ -308,13 +370,47 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         Ok(())
     }
 
-    /// The running thread ends, and with it the answers that it owes, and what it could receive.
+    /// The running thread ends.
     pub fn exit(&self) {
         let Some(thread) = self.running() else { return };
-        thread.state.set(State::Ended);
+        self.stop(thread);
+        self.next_turn();
+    }
+
+    /// Ends a thread wherever it is, and with it the answers that it owes, and what it could
+    /// receive. If it runs, nobody does then.
+    pub(crate) fn stop(&self, thread: &'a Thread<'a>) {
+        match thread.state.replace(State::Ended) {
+            State::Ended => return,
+            State::Stopped | State::Waiting => {}
+            State::Running => self.running.set(None),
+            State::Ready if thread.urgent.get() => self.urgent.remove(thread),
+            State::Ready => self.ready.remove(thread),
+            state @ (State::Calling | State::Receiving) => {
+                let through = thread.through.get().and_then(Slot::get);
+                let Some(Object::Endpoint(endpoint, _)) = through.map(|of| of.object) else {
+                    unreachable!("it waits through no endpoint")
+                };
+                match state {
+                    State::Calling => endpoint.callers.remove(thread),
+                    _ => endpoint.receivers.remove(thread),
+                }
+            }
+            State::AwaitingReply => {
+                if let Some(slot) = thread.answered_by.get() {
+                    // Not that of this type, which would wake it.
+                    let deleted = slot.delete();
+                    debug_assert!(deleted.is_ok());
+                }
+            }
+        }
         thread.urgent.set(false);
-        self.unbind_thread();
-        for slot in thread.table.slots() {
+        thread.forget_wait();
+        Self::unbind(thread);
+        let Some(table) = thread.table.get() else {
+            return;
+        };
+        for slot in table.slots() {
             let owes = |of: Capability| {
                 matches!(of.object, Object::Reply(_)) || of.receives_from().is_some()
             };
@@ -323,7 +419,6 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 let _ = self.delete(slot);
             }
         }
-        self.next_turn();
     }
 
     /// The running thread sends its message through the slot, which has this endpoint and label,
@@ -429,14 +524,17 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     /// `Slot::delete`
     pub fn delete(&self, slot: &'a Slot<'a>) -> Result<(), Error> {
         let capability = slot.get().ok_or(Error::BadSlot)?;
+        let was_last = slot.is_last();
         slot.delete()?;
-        self.emptied(slot, capability);
+        self.emptied(slot, capability, was_last);
         Ok(())
     }
 
     /// `Slot::revoke`
     pub fn revoke(&self, slot: &'a Slot<'a>, stop: impl Fn() -> bool) -> Result<bool, Error> {
-        slot.revoke(stop, |slot, capability| self.emptied(slot, capability))
+        slot.revoke(stop, |slot, capability, was_last| {
+            self.emptied(slot, capability, was_last)
+        })
     }
 
     /// `Slot::move_to`
@@ -450,13 +548,14 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 object: Object::Reply(_) | Object::Frame(_),
                 ..
             }) => {}
-            Some(capability) => self.emptied(from, capability),
+            Some(capability) => self.emptied(from, capability, false),
         }
         Ok(())
     }
 
-    /// Ends the waits that needed what this slot had.
-    fn emptied(&self, slot: &'a Slot<'a>, capability: Capability<'a>) {
+    /// Ends the waits that needed what this slot had, and destroys the object if nothing else has
+    /// a capability to it.
+    fn emptied(&self, slot: &'a Slot<'a>, capability: Capability<'a>, was_last: bool) {
         match capability.object {
             Object::Endpoint(endpoint, _) => {
                 if endpoint.ways_to_receive.get() == 0 {
@@ -481,10 +580,13 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                 }
             }
             Object::Reply(caller) => self.wake(caller, Err(Error::Gone)),
-            Object::Frame(frame) if frame.mapped().is_some() => self.hardware.unmap(frame),
+            Object::Frame(frame) => self.unmap(frame),
             Object::Notification(notification) => self.notification_emptied(slot, notification),
             Object::Irq(irq) => self.irq_emptied(slot, irq),
             _ => {}
+        }
+        if was_last {
+            self.destroy(capability.object);
         }
     }
 
@@ -526,7 +628,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 
     /// The slot is empty.
-    fn deliver(caller: &'a Thread<'a>, label: usize, receiver: &'a Thread<'a>, slot: &Slot<'a>) {
+    fn deliver(caller: &'a Thread<'a>, label: usize, receiver: &'a Thread<'a>, slot: &'a Slot<'a>) {
         let capability = Capability {
             object: Object::Reply(caller),
             rights: right::SEND,
@@ -570,15 +672,93 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 
     fn end_wait(&self, thread: &'a Thread<'a>) {
-        thread.through.set(None);
-        thread.reply.set(None);
-        thread.carries.set(Carries::NOTHING);
+        thread.forget_wait();
         self.make_ready(thread);
     }
 
     fn switch_to(&self, thread: &'a Thread<'a>) {
         thread.state.set(State::Running);
         self.running.set(Some(thread));
+    }
+}
+
+/// For the tests of `memory`.
+#[cfg(test)]
+impl<'a> Thread<'a> {
+    pub(crate) fn does(&self) -> &'static str {
+        match self.state.get() {
+            State::Stopped => "Stopped",
+            State::Ready => "Ready",
+            State::Running => "Running",
+            State::Calling => "Calling",
+            State::Receiving => "Receiving",
+            State::AwaitingReply => "AwaitingReply",
+            State::Waiting => "Waiting",
+            State::Ended => "Ended",
+        }
+    }
+
+    /// Passes on all slots and threads that this refers to. `reply` is the address of the slot that
+    /// has the capability to answer it.
+    pub(crate) fn check_references(
+        &self,
+        slot: &dyn Fn(&'a Slot<'a>),
+        thread: &dyn Fn(&'a Thread<'a>),
+        reply: Option<usize>,
+    ) {
+        let carries = self.carries.get();
+        [
+            self.through.get(),
+            self.reply.get(),
+            carries.give,
+            carries.accept,
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(slot);
+        [self.previous.get(), self.next.get()]
+            .into_iter()
+            .flatten()
+            .chain(self.serves.get().map(|(of, _)| of))
+            .for_each(thread);
+        let by = self.answered_by.get();
+        assert_eq!(by.map(|by| by as *const Slot as usize), reply);
+        assert_eq!(reply.is_some(), self.state.get() == State::AwaitingReply);
+        if let Some(notification) = self.notification.get() {
+            let bound = notification.bound.get().unwrap();
+            assert!(core::ptr::eq(bound.0, self));
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a, H: Hardware> Scheduler<'a, H> {
+    /// Each thread is in the queue that its state says, and those have no others.
+    pub(crate) fn check_queues(&self, endpoints: &[&'a Endpoint<'a>], threads: &[&'a Thread<'a>]) {
+        let mut queued = 0;
+        let mut check = |queue: &Queue<'a>, state| {
+            for thread in queue.iter() {
+                assert!(threads.iter().any(|of| core::ptr::eq(*of, thread)));
+                assert_eq!(thread.state.get(), state);
+                queued += 1;
+            }
+        };
+        check(&self.ready, State::Ready);
+        check(&self.urgent, State::Ready);
+        for endpoint in endpoints {
+            check(&endpoint.callers, State::Calling);
+            check(&endpoint.receivers, State::Receiving);
+        }
+        let waits = |thread: &&&Thread| {
+            let state = thread.state.get();
+            matches!(state, State::Ready | State::Calling | State::Receiving)
+        };
+        assert_eq!(queued, threads.iter().filter(waits).count());
+        let running = |thread: &&&Thread| thread.state.get() == State::Running;
+        assert_eq!(
+            threads.iter().filter(running).count(),
+            usize::from(self.running().is_some())
+        );
     }
 }
 

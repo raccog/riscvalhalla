@@ -12,13 +12,14 @@ const COUNT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Entry {
-    /// The number that its address space has here, which says which tree it is of.
+    /// Which of the tables it names, which says which tree it is of.
     object: usize,
     rights: u8,
     parent: Option<usize>,
 }
 
 struct Pair {
+    objects: &'static [Table<'static>],
     slots: &'static [Slot<'static>],
     model: Vec<Option<Entry>>,
 }
@@ -37,7 +38,9 @@ impl Random {
 impl Pair {
     fn new() -> Self {
         let slots: Vec<Slot> = (0..COUNT).map(|_| Slot::EMPTY).collect();
+        let objects: Vec<Table> = (0..COUNT).map(|_| Table::EMPTY).collect();
         Self {
+            objects: Box::leak(objects.into_boxed_slice()),
             slots: Box::leak(slots.into_boxed_slice()),
             model: std::vec![None; COUNT],
         }
@@ -79,7 +82,7 @@ impl Pair {
 
     fn create(&mut self, slot: usize, object: usize) {
         let capability = Capability {
-            object: Object::AddressSpace(object),
+            object: Object::CapTable(&self.objects[object]),
             rights: 0xff,
         };
         let created = self.slots[slot].create(capability);
@@ -139,14 +142,14 @@ impl Pair {
     fn revoke(&mut self, slot: usize) -> usize {
         if self.model[slot].is_none() {
             assert_eq!(
-                self.slots[slot].revoke(|| true, |_, _| {}),
+                self.slots[slot].revoke(|| true, |_, _, _| {}),
                 Err(Error::BadSlot)
             );
             return 0;
         }
         let gone: Vec<usize> = (0..COUNT).filter(|&of| self.descends(of, slot)).collect();
         let mut stopped = 0;
-        while !self.slots[slot].revoke(|| true, |_, _| {}).unwrap() {
+        while !self.slots[slot].revoke(|| true, |_, _, _| {}).unwrap() {
             stopped += 1;
         }
         assert_eq!(stopped, gone.len().saturating_sub(1) / REVOKED_AT_ONCE);
@@ -170,10 +173,15 @@ impl Pair {
             };
             let capability = slot.get().unwrap();
             assert!(
-                matches!(capability.object, Object::AddressSpace(object) if object == entry.object)
+                matches!(capability.object, Object::CapTable(object) if std::ptr::eq(object, &self.objects[entry.object]))
             );
             assert_eq!(capability.rights, entry.rights);
             assert_eq!(slot.depth.get() as usize, self.depth(first));
+            let same = |of: &&Entry| of.object == entry.object;
+            assert_eq!(
+                slot.is_last(),
+                self.model.iter().flatten().filter(same).count() == 1
+            );
             if slot.previous.get().is_some() {
                 continue;
             }
@@ -203,11 +211,16 @@ fn agrees_with_a_tree() {
     for seed in 1..=100 {
         let mut random = Random(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
         let mut pair = Pair::new();
-        pair.create(0, usize::MAX);
-        for step in 0..3000 {
+        pair.create(0, 0);
+        let mut next = 1;
+        for _ in 0..3000 {
             let [a, b] = [(); 2].map(|_| random.below(COUNT));
             match random.below(1000) {
-                0..3 => pair.create(a, step),
+                0..3 => {
+                    // Each tree has an object of its own.
+                    pair.create(a, next);
+                    next += 1;
+                }
                 3..750 => pair.copy(a, b, random.below(256) as u8),
                 750..850 => pair.move_(a, b),
                 850..993 => pair.delete(a),

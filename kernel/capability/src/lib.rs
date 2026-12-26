@@ -8,11 +8,13 @@
 
 #![no_std]
 
+pub mod memory;
 pub mod thread;
 
 use core::cell::Cell;
 
 use abi::{Error, kind, right};
+use memory::{Space, Untyped};
 use thread::signal::{Irq, Notification};
 use thread::{Endpoint, Thread};
 
@@ -21,8 +23,7 @@ use thread::{Endpoint, Thread};
 pub enum Object<'a> {
     CapTable(&'a Table<'a>),
     Thread(&'a Thread<'a>),
-    /// By what the kernel switches to it with.
-    AddressSpace(usize),
+    AddressSpace(&'a Space<'a>),
     /// With a label, or 0. It tells who receives a message which capability it came through.
     Endpoint(&'a Endpoint<'a>, usize),
     /// The answer that this thread waits for. There is never a second one for the same.
@@ -30,23 +31,26 @@ pub enum Object<'a> {
     Frame(Frame),
     Notification(&'a Notification<'a>),
     Irq(&'a Irq<'a>),
+    Untyped(Untyped),
 }
 
-/// Pages of a device, and where this capability has them mapped.
+/// Pages of memory or of a device, and where this capability has them mapped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
     /// The physical address, and in its low bits how many pages. A slot has no room for more.
     pages: usize,
-    /// What the kernel switches to the address space with, or 0 if it is not mapped.
+    /// The number of the address space, or 0 if it is not mapped. That may exist no more.
     space: usize,
     address: usize,
 }
 
 impl Frame {
     const PAGE: usize = 4096;
+    /// To map it holds the kernel for so long.
+    pub const MOST_PAGES: usize = 512;
 
     pub const fn new(physical: usize, pages: usize) -> Self {
-        assert!(physical.is_multiple_of(Self::PAGE) && pages >= 1 && pages <= 16);
+        assert!(physical.is_multiple_of(Self::PAGE) && pages >= 1 && pages <= Self::MOST_PAGES);
         Self {
             pages: physical | pages,
             space: 0,
@@ -62,7 +66,7 @@ impl Frame {
         self.pages % Self::PAGE
     }
 
-    /// The address space and the address there.
+    /// The number of the address space, and the address there.
     pub fn mapped(&self) -> Option<(usize, usize)> {
         (self.space != 0).then_some((self.space, self.address))
     }
@@ -91,6 +95,20 @@ impl Object<'_> {
             Object::Frame(_) => kind::FRAME,
             Object::Notification(_) => kind::NOTIFICATION,
             Object::Irq(_) => kind::IRQ,
+            Object::Untyped(_) => kind::UNTYPED,
+        }
+    }
+
+    /// Of those that the kernel destroys.
+    fn is_same(&self, other: &Self) -> bool {
+        use core::ptr::eq;
+        match (self, other) {
+            (Object::CapTable(a), Object::CapTable(b)) => eq(*a, *b),
+            (Object::Thread(a), Object::Thread(b)) => eq(*a, *b),
+            (Object::AddressSpace(a), Object::AddressSpace(b)) => eq(*a, *b),
+            (Object::Endpoint(a, _), Object::Endpoint(b, _)) => eq(*a, *b),
+            (Object::Notification(a), Object::Notification(b)) => eq(*a, *b),
+            _ => false,
         }
     }
 }
@@ -149,7 +167,7 @@ impl<'a> Slot<'a> {
     }
 
     /// Puts in a capability that is no copy of another. Only the kernel makes those.
-    pub fn create(&self, capability: Capability<'a>) -> Result<(), Error> {
+    pub fn create(&'a self, capability: Capability<'a>) -> Result<(), Error> {
         self.expect_empty()?;
         self.fill(capability);
         self.depth.set(0);
@@ -158,10 +176,26 @@ impl<'a> Slot<'a> {
 
     /// Notes where a frame is mapped now.
     pub fn set_frame(&self, frame: Frame) {
+        self.set_object(Object::Frame(frame));
+    }
+
+    /// Of the same kind, for those that a capability has by itself.
+    fn set_object(&self, object: Object<'a>) {
         if let Some(mut capability) = self.get() {
-            capability.object = Object::Frame(frame);
+            capability.object = object;
             self.capability.set(Some(capability));
         }
+    }
+
+    /// Whether this is the only capability to its object. Those to one object are always
+    /// neighbours, as each copy goes next to its source.
+    fn is_last(&self) -> bool {
+        let Some(capability) = self.get() else {
+            return false;
+        };
+        let neighbours = [self.previous.get(), self.next.get()];
+        !(neighbours.into_iter().flatten().filter_map(Slot::get))
+            .any(|neighbour| neighbour.object.is_same(&capability.object))
     }
 
     pub fn expect_empty(&self) -> Result<(), Error> {
@@ -175,7 +209,7 @@ impl<'a> Slot<'a> {
     pub fn to_copy(&self) -> Result<Capability<'a>, Error> {
         match self.get().ok_or(Error::BadSlot)? {
             Capability {
-                object: Object::Reply(_),
+                object: Object::Reply(_) | Object::Untyped(_),
                 ..
             } => Err(Error::BadArgument),
             capability => Ok(capability),
@@ -209,6 +243,11 @@ impl<'a> Slot<'a> {
         if let Object::Frame(frame) = capability.object {
             capability.object = Object::Frame(frame.unmapped());
         }
+        self.add_child(to, capability);
+    }
+
+    /// Into an empty slot.
+    fn add_child(&'a self, to: &'a Self, capability: Capability<'a>) {
         to.fill(capability);
         to.depth.set(self.depth.get() + 1);
         to.link(Some(self), self.next.get());
@@ -237,13 +276,14 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
-    /// Deletes all that descends from it, and calls `emptied` for each. That may take long, so it
+    /// Deletes all that descends from it, and calls `emptied` for each, with whether it was the
+    /// last capability to its object. That may take long, so it
     /// asks now and then whether to stop. It returns whether it has finished; if not, it is to be
     /// called again.
     pub fn revoke(
         &'a self,
         stop: impl Fn() -> bool,
-        emptied: impl Fn(&'a Self, Capability<'a>),
+        emptied: impl Fn(&'a Self, Capability<'a>, bool),
     ) -> Result<bool, Error> {
         self.get().ok_or(Error::BadSlot)?;
         let mut deleted = 0;
@@ -255,11 +295,11 @@ impl<'a> Slot<'a> {
                 }
                 deleted = 0;
             }
-            let capability = descendant.get();
+            let (capability, was_last) = (descendant.get(), descendant.is_last());
             descendant.unlink();
             deleted += 1;
             if let Some(capability) = capability {
-                emptied(descendant, capability);
+                emptied(descendant, capability, was_last);
             }
         }
         Ok(true)
@@ -294,8 +334,12 @@ impl<'a> Slot<'a> {
         self.clear();
     }
 
-    /// It is empty. An endpoint counts by how many capabilities it can be received from.
-    fn fill(&self, capability: Capability<'a>) {
+    /// It is empty. An endpoint counts by how many capabilities it can be received from, and a
+    /// thread knows where the one to answer it is.
+    fn fill(&'a self, capability: Capability<'a>) {
+        if let Object::Reply(caller) = capability.object {
+            caller.answered_by.set(Some(self));
+        }
         if let Some(endpoint) = capability.receives_from() {
             endpoint.add_way_to_receive();
         }
@@ -303,8 +347,15 @@ impl<'a> Slot<'a> {
     }
 
     fn clear(&self) {
-        if let Some(endpoint) = self.capability.take().and_then(|of| of.receives_from()) {
+        let capability = self.capability.take();
+        if let Some(endpoint) = capability.and_then(|of| of.receives_from()) {
             endpoint.remove_way_to_receive();
+        }
+        if let Some(Object::Reply(caller)) = capability.map(|of| of.object)
+            // It may have moved.
+            && (caller.answered_by.get()).is_some_and(|by| core::ptr::eq(by, self))
+        {
+            caller.answered_by.set(None);
         }
         self.previous.set(None);
         self.next.set(None);

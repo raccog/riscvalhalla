@@ -4,7 +4,7 @@
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
 
-use abi::{DEVICES, Error, TIME_HZ, TIMER, right, slot};
+use abi::{DEVICES, Error, PROGRAMS, TIME_HZ, TIMER, right, slot};
 use program::{
     Received, Server, acknowledge, bind_irq, bind_thread, call, copy, copy_into, delete, exit, map,
     move_slot, print, receive, reply, reply_and_receive, revoke, set_timer, start,
@@ -63,7 +63,13 @@ pub fn first() -> ! {
 
 fn check_pages() {
     let uart = slot::UART;
-    for address in [HERE - PAGE, DEVICES.end, HERE + 8, 0, usize::MAX - PAGE + 1] {
+    for address in [
+        PROGRAMS.start - PAGE,
+        PROGRAMS.end,
+        HERE + 8,
+        0,
+        usize::MAX - PAGE + 1,
+    ] {
         let mapped = map(uart, address, READ_WRITE);
         assert_eq!(mapped, Err(Error::BadArgument), "{address:#x}");
     }

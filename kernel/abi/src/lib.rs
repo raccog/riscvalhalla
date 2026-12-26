@@ -38,15 +38,20 @@ pub mod operation {
     pub const CAP_TABLE_LABEL: usize = 0x15;
     /// Of the caller. Takes a code, which the kernel prints.
     pub const THREAD_EXIT: usize = 0x30;
-    /// Of a thread that has never run.
+    /// Of a thread that has never run. Takes the address of its first instruction, its stack
+    /// pointer, and what it finds in a0. If the first is 0, it starts as the kernel has set it up.
     pub const THREAD_START: usize = 0x31;
     /// Of the caller. Returns after all others that can run had a turn.
     pub const THREAD_YIELD: usize = 0x32;
     /// Of the caller. Takes the slot of a notification, or 0 for none. From then on, a receive
     /// also ends with `Error::Signalled` when that has signals, which are then in a1.
     pub const THREAD_BIND: usize = 0x33;
-    /// Takes the slot of an address space, an address in `DEVICES`, and rights. The capability
-    /// can be mapped once.
+    /// Makes an object: takes its `kind`, an empty slot of the caller's table, and how many pages it
+    /// is to have. For a thread these are followed by the slots of its table and its address
+    /// space. The memory can be used again once all that descends from the capability has gone.
+    pub const UNTYPED_RETYPE: usize = 0x40;
+    /// Takes the slot of an address space, an address for programs, and rights, but not both to
+    /// write and to execute. The capability can be mapped once.
     pub const FRAME_MAP: usize = 0x50;
     pub const FRAME_UNMAP: usize = 0x51;
     /// Sends a message, and waits for the answer, which is another. a6 has the slots for
@@ -84,7 +89,10 @@ pub const fn slots(give: usize, accept: usize) -> usize {
     give | accept << 8
 }
 
-/// Where a program can have device pages.
+/// Where programs can have their pages.
+pub const PROGRAMS: core::ops::Range<usize> = 0x1_0000_0000..0x3e_0000_0000;
+
+/// Where the programs that the kernel starts have pages of devices.
 pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
 
 /// In the flags of a segment of a program's ELF file, among those that are for the system: the
@@ -104,6 +112,7 @@ pub mod kind {
     pub const NOTIFICATION: usize = 7;
     pub const IRQ: usize = 8;
     pub const REPLY: usize = 9;
+    pub const UNTYPED: usize = 10;
 }
 
 /// A byte of rights. What a bit allows depends on the kind of object.
@@ -111,6 +120,10 @@ pub mod right {
     /// Of a table and a frame.
     pub const READ: u8 = 1 << 0;
     pub const WRITE: u8 = 1 << 1;
+    /// Of a frame.
+    pub const EXECUTE: u8 = 1 << 2;
+    /// Of memory to make objects of.
+    pub const RETYPE: u8 = 1 << 0;
     /// Of a thread and an interrupt.
     pub const CONTROL: u8 = 1 << 0;
     /// Of an address space.
@@ -130,6 +143,8 @@ pub mod slot {
     pub const CAP_TABLE: usize = 1;
     pub const ADDRESS_SPACE: usize = 2;
     pub const THREAD: usize = 3;
+    /// The memory that the kernel does not need. Only the first program has it.
+    pub const UNTYPED: usize = 4;
     /// Two endpoints. The console server receives from the first.
     pub const ENDPOINT: usize = 5;
     pub const ENDPOINT_2: usize = 6;
@@ -298,10 +313,13 @@ pub enum Error {
     Gone = 7,
     /// A signal ended the wait. a1 has all that there were.
     Signalled = 8,
+    /// There is too little left of what the object is to be made of, or of the pages that an
+    /// address space has for its tables.
+    NoMemory = 9,
 }
 
 impl Error {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::BadSlot,
         Self::WrongKind,
         Self::NoRight,
@@ -310,5 +328,6 @@ impl Error {
         Self::WouldBlock,
         Self::Gone,
         Self::Signalled,
+        Self::NoMemory,
     ];
 }

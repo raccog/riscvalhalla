@@ -4,10 +4,11 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use abi::{DEVICES, Error};
+use abi::{Error, PROGRAMS};
 use capability::Frame;
+use capability::memory::Space;
 
-use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, physical, pointer};
+use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, allocate_uncleared, clear, physical, pointer};
 use crate::{csr, tagging};
 
 const VALID: usize = 1 << 0;
@@ -43,15 +44,13 @@ const fn size(level: usize) -> usize {
 }
 const BIG_PAGE: usize = size(1);
 
-/// Where programs are.
-pub const USER_ADDRESSES: Range<usize> = 4 << 30..TAGS.start;
-
 /// Where a program's tags are: 4 bits for each 16 bytes below 256 GiB, themselves included. There
 /// is a root entry for them only if the program has tagged pages. The program cannot load or store
 /// here while tagging is on, though the pages have to be user pages.
 pub const TAGS: Range<usize> = 248 << 30..256 << 30;
 /// How many bytes one has a tag for.
 const BYTES_FOR_ONE_OF_TAGS: usize = 32;
+const _: () = assert!(PROGRAMS.end == TAGS.start && PROGRAMS.start == 4 << 30);
 
 unsafe extern "C" {
     // In kernel.ld, each at the start of a page.
@@ -64,108 +63,122 @@ unsafe extern "C" {
 
 type Table = [usize; 512];
 
-pub struct AddressSpace {
-    /// The physical address of its root table.
-    root: usize,
-    /// The ASID, by which the TLBs tell its translations from those of others. No two have the
-    /// same, so switching from one to another needs no SFENCE.VMA. The kernel's own is 0.
-    number: usize,
-}
-
-/// The kernel's own, which core 0 makes.
+/// The kernel's own root table, which core 0 makes.
 static KERNEL: AtomicUsize = AtomicUsize::new(0);
 
-impl AddressSpace {
-    /// With nothing but the kernel in it.
-    pub fn new(number: usize) -> Self {
-        // The bits that the cores have for it. What a write leaves out would go unnoticed.
-        assert!((1..1 << 16).contains(&number));
-        let root = allocate();
-        let kernel = pointer::<Table>(KERNEL.load(Relaxed));
-        // SAFETY: both are root tables, and nothing changes the kernel's any more.
-        unsafe {
-            for entry in [0, 2] {
-                (*pointer::<Table>(root))[entry] = (*kernel)[entry];
+/// How many pages a program that the kernel loads has for its lower tables and its tags.
+const BOOT_TABLES: usize = 12;
+
+/// For a program that the kernel loads. The number is its ASID, by which the TLBs tell its
+/// translations from those of others, so switching from one to another needs no SFENCE.VMA. The
+/// kernel's own is 0.
+pub fn new_space(number: usize) -> Space<'static> {
+    let root = allocate();
+    let tables = allocate_uncleared(BOOT_TABLES) / PAGE;
+    copy_kernel(root);
+    Space::new(satp(root, number), tables..tables + BOOT_TABLES)
+}
+
+/// Makes a root table with nothing but the kernel in it, of a page of zeroes. Its ASID is the number
+/// of that page in RAM, so no two that there are at once have the same. The kernel's image is at the
+/// start of RAM, and is longer than the numbers of `new_space`.
+pub fn make_root(root: usize) -> usize {
+    const _: () = assert!(RAM_SIZE / PAGE <= 1 << 16, "it would not fit into the ASID");
+    copy_kernel(root);
+    satp(root, (root - RAM) / PAGE)
+}
+
+fn copy_kernel(root: usize) {
+    let kernel = pointer::<Table>(KERNEL.load(Relaxed));
+    // SAFETY: both are root tables, and nothing changes the kernel's any more.
+    unsafe {
+        for entry in [0, 2] {
+            (*pointer::<Table>(root))[entry] = (*kernel)[entry];
+        }
+    }
+}
+
+const fn satp(root: usize, number: usize) -> usize {
+    const SV39: usize = 8 << 60;
+    SV39 | number << 44 | root >> 12
+}
+
+/// The table of this level that has the entry for the address. If there is none, it is made of a
+/// page of zeroes, which `take` returns.
+fn table_for(
+    root: usize,
+    address: usize,
+    level: usize,
+    mut take: impl FnMut() -> Result<usize, Error>,
+) -> Result<usize, Error> {
+    let mut table = root;
+    for level in (level + 1..=2).rev() {
+        let entry = entry(table, address, level);
+        // SAFETY: only core 0 changes tables, and these are of an address space that exists.
+        table = unsafe {
+            if *entry == 0 {
+                *entry = take()? >> 12 << 10 | VALID;
             }
-        }
-        let mut space = Self { root, number };
-        // So that to map a device needs no memory.
-        space.table_for(DEVICES.start, 0);
-        space
+            assert!(
+                *entry & (READ | EXECUTE) == 0,
+                "{address:#x} is in a larger page"
+            );
+            *entry >> 10 << 12
+        };
     }
+    Ok(table)
+}
 
-    pub fn map_user_page(&mut self, address: usize, page: usize, permissions: Permissions) {
-        assert!(
-            USER_ADDRESSES.contains(&address),
-            "{address:#x} is not a program's"
-        );
-        self.map(address, page, permissions, 0);
+/// Maps the page of this level's size. There has to be nothing yet.
+fn set_entry(entry: *mut usize, page: usize, permissions: Permissions) {
+    // SAFETY: as in `table_for`.
+    unsafe {
+        assert!(*entry == 0, "there is a page already");
+        *entry = page >> 12 << 10 | permissions.0;
     }
+}
 
-    /// The same for data whose tags are checked, which are all 0 at first. On a core without memory
-    /// tagging it is like other data.
-    pub fn map_tagged_page(&mut self, address: usize, page: usize) {
-        if !tagging::is_available() {
-            return self.map_user_page(address, page, Permissions::USER_DATA);
-        }
-        self.map_user_page(address, page, Permissions::USER_TAGGED);
-        // An access that is partly in a page beside this one has its tags checked there too.
-        for address in [address - PAGE, address, address + PAGE] {
-            let tags = (TAGS.start + address / BYTES_FOR_ONE_OF_TAGS) & !(PAGE - 1);
-            // SAFETY: as in `map`.
-            let mapped = unsafe { *entry(self.table_for(tags, 0), tags, 0) != 0 };
-            // One page has the tags for 32 others.
-            if !mapped {
-                self.map(tags, allocate(), Permissions::USER_DATA, 0);
-            }
-        }
+fn table_in(space: &Space, address: usize) -> Result<usize, Error> {
+    table_for(root(space.satp), address, 0, || {
+        let page = space.take_table()? * PAGE;
+        clear(page);
+        Ok(page)
+    })
+}
+
+/// For a program that the kernel loads, as the next. Nothing uses the address space yet.
+pub fn map_user_page(space: &Space, address: usize, page: usize, permissions: Permissions) {
+    assert!(
+        PROGRAMS.contains(&address),
+        "{address:#x} is not a program's"
+    );
+    let table = table_in(space, address).expect("it has too few pages for tables");
+    set_entry(entry(table, address, 0), page, permissions);
+}
+
+/// The same for data whose tags are checked, which are all 0 at first. On a core without memory
+/// tagging it is like other data.
+pub fn map_tagged_page(space: &Space, address: usize, page: usize) {
+    if !tagging::is_available() {
+        return map_user_page(space, address, page, Permissions::USER_DATA);
     }
-
-    /// Maps the page of this level's size. It is a mistake if there is something already.
-    fn map(&mut self, address: usize, page: usize, permissions: Permissions, level: usize) {
-        assert!(
-            (address | page).is_multiple_of(size(level)),
-            "{address:#x} is within a page"
-        );
-        let entry = entry(self.table_for(address, level), address, level);
-        // SAFETY: `entry` is in a table that only this has, as the kernel's tables are complete
-        // before another address space has them.
-        unsafe {
-            assert!(*entry == 0, "{address:#x} is mapped already");
-            *entry = page >> 12 << 10 | permissions.0;
+    map_user_page(space, address, page, Permissions::USER_TAGGED);
+    // An access that is partly in a page beside this one has its tags checked there too.
+    for address in [address - PAGE, address, address + PAGE] {
+        let tags = (TAGS.start + address / BYTES_FOR_ONE_OF_TAGS) & !(PAGE - 1);
+        let table = table_in(space, tags).expect("it has too few pages for tables");
+        let entry = entry(table, tags, 0);
+        // One page has the tags for 32 others.
+        // SAFETY: as in `table_for`.
+        if unsafe { *entry == 0 } {
+            set_entry(entry, allocate(), Permissions::USER_DATA);
         }
-    }
-
-    /// The table of this level that has the entry for the address. Makes it if there is none.
-    fn table_for(&mut self, address: usize, level: usize) -> usize {
-        let mut table = self.root;
-        for level in (level + 1..=2).rev() {
-            let entry = entry(table, address, level);
-            // SAFETY: as in `map`.
-            table = unsafe {
-                if *entry == 0 {
-                    *entry = allocate() >> 12 << 10 | VALID;
-                }
-                assert!(
-                    *entry & (READ | EXECUTE) == 0,
-                    "{address:#x} is in a larger page"
-                );
-                *entry >> 10 << 12
-            };
-        }
-        table
-    }
-
-    /// What `switch` takes for it.
-    pub fn satp(&self) -> usize {
-        const SV39: usize = 8 << 60;
-        SV39 | self.number << 44 | self.root >> 12
     }
 }
 
 /// Has this core use the address space that has this `satp`, and check tags if it has any.
 pub fn switch(satp: usize) {
-    // SAFETY: the root table of an address space is there for good.
+    // SAFETY: whoever switches knows that the address space exists.
     tagging::turn(unsafe { *entry(root(satp), TAGS.start, 2) != 0 });
     // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
     unsafe { csr::write!("satp", satp) };
@@ -175,62 +188,66 @@ fn root(satp: usize) -> usize {
     satp << 20 >> 8
 }
 
-/// The entries for a frame at this address in the address space that has this `satp`.
-fn device_entries(satp: usize, address: usize, pages: usize) -> impl Iterator<Item = *mut usize> {
-    let table = (1..=2).rev().fold(root(satp), |table, level| {
-        // SAFETY: `AddressSpace::new` has made the tables for all addresses in `DEVICES`.
-        unsafe { *entry(table, address, level) >> 10 << 12 }
-    });
-    (0..pages).map(move |page| entry(table, address + page * PAGE, 0))
+fn asid(satp: usize) -> usize {
+    satp >> 44 & 0xffff
 }
 
-/// Maps the frame at this address, and returns it as it then is.
-pub fn map_device(satp: usize, address: usize, frame: Frame, write: bool) -> Result<Frame, Error> {
+/// Maps the frame, which is not mapped, at this address, and returns it as it then is. If this fails,
+/// the address space may have some more tables, but no page.
+pub fn map_frame(
+    space: &Space,
+    address: usize,
+    frame: Frame,
+    permissions: Permissions,
+) -> Result<Frame, Error> {
     let size = frame.pages() * PAGE;
-    if !address.is_multiple_of(PAGE) || address < DEVICES.start || address > DEVICES.end - size {
+    if !address.is_multiple_of(PAGE) || address < PROGRAMS.start || address > PROGRAMS.end - size {
         return Err(Error::BadArgument);
     }
-    let entries = || device_entries(satp, address, frame.pages());
-    // SAFETY: only core 0 changes the tables of programs, here and in `unmap_device`.
-    unsafe {
-        if frame.mapped().is_some() || entries().any(|entry| *entry != 0) {
+    let addresses = || (address..address + size).step_by(PAGE);
+    for address in addresses() {
+        let table = table_in(space, address)?;
+        // SAFETY: as in `table_for`.
+        if unsafe { *entry(table, address, 0) } != 0 {
             return Err(Error::SlotInUse);
         }
-        let permissions = match write {
-            true => Permissions::USER_DATA,
-            false => Permissions::USER_CONSTANTS,
-        };
-        for (i, entry) in entries().enumerate() {
-            *entry = (frame.physical() + i * PAGE) >> 12 << 10 | permissions.0;
+    }
+    for (i, address) in addresses().enumerate() {
+        // It has all tables now.
+        let table = table_in(space, address)?;
+        set_entry(
+            entry(table, address, 0),
+            frame.physical() + i * PAGE,
+            permissions,
+        );
+    }
+    // All of it, as an SFENCE.VMA with an address leaves out what is known of the higher tables.
+    forget_space(space);
+    if permissions.0 & EXECUTE != 0 {
+        // SAFETY: it has this core fetch what was written there.
+        unsafe { core::arch::asm!("fence.i") };
+    }
+    Ok(frame.mapped_at(space.number(), address))
+}
+
+/// The frame is mapped there.
+pub fn unmap_frame(frame: Frame, space: &Space) {
+    let Some((_, address)) = frame.mapped() else {
+        return;
+    };
+    for address in (address..address + frame.pages() * PAGE).step_by(PAGE) {
+        if let Ok(table) = table_in(space, address) {
+            // SAFETY: as in `table_for`. `map_frame` has made this entry.
+            unsafe { *entry(table, address, 0) = 0 };
         }
     }
-    let mapped = frame.mapped_at(satp, address);
-    forget(mapped);
-    Ok(mapped)
+    forget_space(space);
 }
 
-/// Does nothing for a frame that is not mapped.
-pub fn unmap_device(frame: Frame) {
-    let Some((satp, address)) = frame.mapped() else {
-        return;
-    };
-    // SAFETY: as in `map_device`, which has made these entries.
-    unsafe { device_entries(satp, address, frame.pages()).for_each(|entry| *entry = 0) };
-    forget(frame);
-}
-
-/// Has the TLBs forget what they know of the frame's addresses. Other cores run no programs.
-fn forget(frame: Frame) {
-    let Some((satp, address)) = frame.mapped() else {
-        return;
-    };
-    let number = satp >> 44 & 0xffff;
-    for page in 0..frame.pages() {
-        // SAFETY: they look it up again.
-        unsafe {
-            core::arch::asm!("sfence.vma {}, {}", in(reg) address + page * PAGE, in(reg) number)
-        };
-    }
+/// Has the TLBs forget what they know of it. Other cores run no programs.
+pub fn forget_space(space: &Space) {
+    // SAFETY: they look it up again.
+    unsafe { core::arch::asm!("sfence.vma zero, {}", in(reg) asid(space.satp)) };
 }
 
 /// The entry for an address in a table of this level.
@@ -240,13 +257,15 @@ fn entry(table: usize, address: usize, level: usize) -> *mut usize {
 
 /// Makes the kernel's page tables. Core 0 does that once.
 pub fn make_kernel_tables() {
-    let mut kernel = AddressSpace {
-        root: allocate(),
-        number: 0,
-    };
-    let mut map = |range: Range<usize>, permissions, level| {
+    let root = allocate();
+    let map = |range: Range<usize>, permissions, level| {
         for page in range.step_by(size(level)) {
-            kernel.map(page, page, permissions, level);
+            assert!(
+                page.is_multiple_of(size(level)),
+                "{page:#x} is within a page"
+            );
+            let table = table_for(root, page, level, || Ok(allocate())).unwrap();
+            set_entry(entry(table, page, level), page, permissions);
         }
     };
     let device = Permissions::KERNEL_DATA;
@@ -281,16 +300,17 @@ pub fn make_kernel_tables() {
     map(machine_stacks..RAM + BIG_PAGE, Permissions::KERNEL_DATA, 0);
     map(RAM + BIG_PAGE..RAM + RAM_SIZE, Permissions::KERNEL_DATA, 1);
 
-    KERNEL.store(kernel.root, Relaxed);
+    KERNEL.store(root, Relaxed);
+}
+
+/// What to switch to for the address space with nothing but the kernel.
+pub fn kernel() -> usize {
+    satp(KERNEL.load(Relaxed), 0)
 }
 
 /// Turns paging on, on this core.
 pub fn enable() {
-    let kernel = AddressSpace {
-        root: KERNEL.load(Relaxed),
-        number: 0,
-    };
-    switch(kernel.satp());
+    switch(kernel());
     // SAFETY: it only has the TLBs forget what they may have from before.
     unsafe { core::arch::asm!("sfence.vma") };
 }

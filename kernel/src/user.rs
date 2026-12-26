@@ -3,13 +3,14 @@
 
 use core::cell::Cell;
 
-use abi::{TAGGED_SEGMENT, right, slot};
+use abi::{PROGRAMS, TAGGED_SEGMENT, right, slot};
+use capability::memory::{Space, Untyped};
 use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
 use capability::{Capability, Frame, Object, Table};
 
-use crate::memory::{PAGE, allocate, allocate_pages, physical, pointer};
-use crate::paging::{self, AddressSpace, Permissions, USER_ADDRESSES};
+use crate::memory::{PAGE, allocate, allocate_pages, clear, physical, pointer, take_rest};
+use crate::paging::{self, Permissions};
 use crate::trap::{INTERRUPT, describe};
 use crate::{machine, plic, println, syscall, this_core, timer, trap};
 
@@ -36,8 +37,29 @@ static SCHEDULER: Core0<Scheduler> = Core0(Scheduler::new(Board));
 pub struct Board;
 
 impl Hardware for Board {
-    fn unmap(&self, frame: Frame) {
-        paging::unmap_device(frame);
+    fn unmap(&self, frame: Frame, space: &Space) {
+        paging::unmap_frame(frame, space);
+    }
+
+    fn clear(&self, page: usize) {
+        clear(page * PAGE);
+    }
+
+    fn place<'a, T: 'a>(&self, page: usize, value: T) -> &'a T {
+        place_at(page * PAGE, value)
+    }
+
+    fn make_root(&self, page: usize) -> usize {
+        paging::make_root(page * PAGE)
+    }
+
+    fn leave(&self, space: &Space) {
+        // The kernel would lose its own pages once those of the tables are used again.
+        if SPACE.0.get() == space.satp {
+            SPACE.0.set(paging::kernel());
+            paging::switch(paging::kernel());
+        }
+        paging::forget_space(space);
     }
 
     fn enable(&self, source: usize) {
@@ -79,7 +101,7 @@ const ENTROPY: Frame = Frame::new(0x100a_0000, 1);
 pub const SECRET: Frame = Frame::new(machine::SECRET, 1);
 
 /// Where the first program has what each program is: its table, address space and thread.
-const PROGRAMS: [[usize; 3]; 8] = [
+const SLOTS: [[usize; 3]; 8] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -117,7 +139,7 @@ const PROGRAMS: [[usize; 3]; 8] = [
         slot::EIGHTH_THREAD,
     ],
 ];
-const _: () = assert!(OTHERS.len() < PROGRAMS.len());
+const _: () = assert!(OTHERS.len() < SLOTS.len());
 
 /// Loads all programs, and runs the first, on this core. What comes after it, `user_trap`
 /// decides.
@@ -125,29 +147,25 @@ pub fn run() -> ! {
     let scheduler = &SCHEDULER.0;
     let first = load_program(1, &INIT);
 
-    // Nothing destroys these objects yet.
     let create = |number, object, rights| {
         let slot = first.table.slot(number).unwrap();
         slot.create(Capability { object, rights }).unwrap();
         slot
     };
     let read_write = right::READ | right::WRITE;
-    let create_program = |thread: &'static Thread<'static>, slots: [usize; 3]| {
+    let create_program = |program: &Program, slots: [usize; 3]| {
         [
-            create(slots[0], Object::CapTable(thread.table), read_write),
-            create(slots[1], Object::AddressSpace(thread.space), right::MAP),
-            create(slots[2], Object::Thread(thread), right::CONTROL),
+            create(slots[0], Object::CapTable(program.table), read_write),
+            create(slots[1], Object::AddressSpace(program.space), right::MAP),
+            create(slots[2], Object::Thread(program.thread), right::CONTROL),
         ]
     };
-    create_program(first, PROGRAMS[0]);
+    create_program(&first, SLOTS[0]);
     for (i, file) in OTHERS.iter().enumerate() {
-        let thread = load_program(i + 2, file);
+        let program = load_program(i + 2, file);
         // Its own are copies, so that the first program can take them back.
-        for (slot, to) in create_program(thread, PROGRAMS[i + 1])
-            .iter()
-            .zip(PROGRAMS[0])
-        {
-            slot.copy_to(thread.table.slot(to).unwrap(), !0).unwrap();
+        for (slot, to) in create_program(&program, SLOTS[i + 1]).iter().zip(SLOTS[0]) {
+            slot.copy_to(program.table.slot(to).unwrap(), !0).unwrap();
         }
     }
     for number in [
@@ -195,7 +213,11 @@ pub fn run() -> ! {
         create(slot::SECRET, Object::Frame(SECRET), right::READ);
     }
 
-    scheduler.start(first).unwrap();
+    let (page, pages) = take_rest();
+    let rest = Object::Untyped(Untyped::new(page, pages));
+    create(slot::UNTYPED, rest, right::RETYPE);
+
+    scheduler.start(first.thread).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes
     // back to what is on it now. FENCE.I is for the code that was just written.
     unsafe {
@@ -206,24 +228,31 @@ pub fn run() -> ! {
 
 /// Puts a value into a page of its own, for good.
 fn place<T>(value: T) -> &'static T {
+    place_at(allocate(), value)
+}
+
+fn place_at<'a, T>(page: usize, value: T) -> &'a T {
     const { assert!(size_of::<T>() <= PAGE && align_of::<T>() <= PAGE) };
-    let page = pointer::<T>(allocate());
-    // SAFETY: a page has room for it, is aligned, and nothing else has it.
+    let page = pointer::<T>(page);
+    // SAFETY: a page has room for it, is aligned, and nothing else has it. `capability` uses it for
+    // something else only once nothing refers to the value.
     unsafe {
         page.write(value);
         &*page
     }
 }
 
-/// With an empty table of capabilities. The number is also that of its address space.
-fn load_program(number: usize, file: &[u8]) -> &'static Thread<'static> {
-    let mut space = AddressSpace::new(number);
-    let pc = load(&mut space, file);
-    for page in (STACK_END - STACK_SIZE..STACK_END).step_by(PAGE) {
-        space.map_user_page(page, allocate(), Permissions::USER_DATA);
-    }
+/// A program that the kernel has loaded.
+struct Program {
+    table: &'static Table<'static>,
+    space: &'static Space<'static>,
+    thread: &'static Thread<'static>,
+}
+
+/// Of a thread that starts here.
+pub fn new_context(pc: usize) -> Context {
     let core = this_core();
-    let context = Context {
+    Context {
         registers: [const { Cell::new(0) }; 32],
         pc: Cell::new(pc),
         // SRET goes to user mode, as SPP is 0, and turns interrupts on there, as SPIE is 1. With
@@ -231,19 +260,32 @@ fn load_program(number: usize, file: &[u8]) -> &'static Thread<'static> {
         status: Cell::new(1 << 5),
         kernel_sp: core.stack_top,
         kernel_tp: physical(core),
-    };
+    }
+}
+
+/// With an empty table of capabilities. The number is also that of its address space.
+fn load_program(number: usize, file: &[u8]) -> Program {
+    let space = place(paging::new_space(number));
+    SCHEDULER.0.add_space(space);
+    let pc = load(space, file);
+    for page in (STACK_END - STACK_SIZE..STACK_END).step_by(PAGE) {
+        paging::map_user_page(space, page, allocate(), Permissions::USER_DATA);
+    }
+    let context = new_context(pc);
     context.registers[2].set(STACK_END);
-    place(Thread::new(
-        number,
-        space.satp(),
-        place(Table::EMPTY),
-        context,
-    ))
+    let table = place(Table::EMPTY);
+    let thread = place(Thread::new(number, space, table, context));
+    SCHEDULER.0.add_thread(thread);
+    Program {
+        table,
+        space,
+        thread,
+    }
 }
 
 /// Loads an ELF file, and returns where it starts. As it is the kernel's own, the kernel stops
 /// if something is wrong with it.
-fn load(space: &mut AddressSpace, file: &[u8]) -> usize {
+fn load(space: &Space, file: &[u8]) -> usize {
     let number = |at: usize, size: usize| {
         let bytes = file[at..at + size].iter().rev();
         bytes.fold(0, |value, &byte| value << 8 | byte as usize)
@@ -269,15 +311,15 @@ fn load(space: &mut AddressSpace, file: &[u8]) -> usize {
         let data = &file[offset..offset + file_size];
         assert!(address % PAGE == 0 && file_size <= memory_size);
         assert!(!tagged || flags & 0b111 == 0b110, "tags are for data");
-        assert!(memory_size <= USER_ADDRESSES.end - USER_ADDRESSES.start);
+        assert!(memory_size <= PROGRAMS.end - PROGRAMS.start);
         for at in (0..memory_size).step_by(PAGE) {
             let page = allocate();
             let part = &data[at.min(file_size)..(at + PAGE).min(file_size)];
             // SAFETY: the page is new, and the rest of it stays zero.
             unsafe { pointer::<u8>(page).copy_from_nonoverlapping(part.as_ptr(), part.len()) };
             match tagged {
-                true => space.map_tagged_page(address + at, page),
-                false => space.map_user_page(address + at, page, permissions),
+                true => paging::map_tagged_page(space, address + at, page),
+                false => paging::map_user_page(space, address + at, page, permissions),
             }
         }
     }
@@ -325,6 +367,12 @@ fn next() -> *const Context {
     let scheduler = &SCHEDULER.0;
     let thread = loop {
         scheduler.schedule();
+        // Not in the time of a driver, which has little, and does not wait for this.
+        if scheduler.is_dying() && !scheduler.running().is_some_and(Thread::is_urgent) {
+            // The interrupt that may stop this comes as soon as a program runs, or below.
+            scheduler.clean_up(trap::interrupt_is_pending);
+            scheduler.schedule();
+        }
         if let Some(thread) = scheduler.running() {
             break thread;
         }
@@ -337,8 +385,8 @@ fn next() -> *const Context {
         scheduler.clock(timer::now());
         take_interrupts(pending);
     };
-    if SPACE.0.replace(thread.space) != thread.space {
-        paging::switch(thread.space);
+    if SPACE.0.replace(thread.satp) != thread.satp {
+        paging::switch(thread.satp);
     }
     timer::set(scheduler.deadline());
     &thread.context

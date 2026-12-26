@@ -1130,8 +1130,25 @@ make viewer-kernel                               # build it and step through it
   driver, `console/`. So that can come in the middle of a program's line. It has no lock, so only
   core 0 may use it.
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
-  4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
-  once, and nothing is freed yet.
+  4 GiB on. `memory.rs` has the only two functions that may count on that. The kernel takes pages for
+  itself only at boot, and frees none.
+- All RAM that is left then goes to the first program, as an `Untyped` in the slot `UNTYPED`.
+  `Untyped.Retype` makes one object of the next pages of it: `retype` in `program/`, and `build.rs`
+  in `tester/` is a whole example, which builds a program and starts it.
+  - An object is destroyed when its last capability is deleted, but its pages can only be used again
+    once nothing descends from that `Untyped` any more. Then the next object starts from its beginning.
+    So give each program an `Untyped` of its own. To revoke that ends the program wherever it is, and
+    all of its memory is back.
+  - A program whose table has a capability to itself, as all have, does not go away by itself if its
+    maker only deletes its own capabilities. Revoke.
+  - An address space brings the pages for its tables: 2 and one for each table below the root.
+    `Frame.Map` returns `NoMemory` when there is none left. A program that the kernel loads has 12.
+  - The maker finds out that its program has ended, or crashed, when it calls it by an endpoint that
+    only that one can receive from, and gets `Gone`.
+  - Pages are cleared before they are used again, some 40 us each on the board, by the one who asks.
+    An interrupt gets in after each.
+  - `capability/src/memory.rs` has this. What an object refers to has to be let go in `destroy`
+    there; `memory/tests.rs` overwrites what was destroyed, and goes on with random operations.
 - `init/` is the first program, `console/` the second, which is the UART's driver, `ethernet/` or
   `simulated-ethernet/` the third, `network/` the fourth, and `shell/` the fifth and the sixth, with
   one copy of it in the image, `entropy/` the seventh, and `ssh-server/` the eighth. They are crates of their own, with `program/` for what they share, and the kernel's image has their
@@ -1203,8 +1220,9 @@ make viewer-kernel                               # build it and step through it
   has no connections, not when visitors hang up. Its requests are those of `abi::console`, with one to wait for a
   visitor and one to end the session. That also forgets what was typed ahead. It has no heap, and
   a line longer than 256 bytes is cut, so nothing that is typed can end it.
-- Programs have devices only from `0x1_8000_0000` to `0x1_801f_ffff`. The tables for that are made
-  with the address space, so mapping needs no memory.
+- A `Frame` can be mapped anywhere in `abi::PROGRAMS`, to be read, written or run, but never to be
+  written and run at once. The programs that the kernel loads use `abi::DEVICES` for that, which is
+  far from their images.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
   program asks for it by its ELF file: what is in the section `.tagged` gets a segment with the
   flag `TAGGED_SEGMENT` of `abi/`, and only its pages are checked. The kernel loads the tags' pages
@@ -1273,12 +1291,16 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages, input, tags, the allocator and capabilities in messages by themselves,
+  signals, device pages, input, tags, the allocator, capabilities in messages and programs that build
+  others by themselves,
   and also run on the board: `make netboot ELF=target/kernel-signals.elf`. Their turns are
   shorter, for the RTL's sake.
   `KERNEL_PROGRAMS` names the programs of a kernel. `counts_the_cycles_of_a_call` says how long a
-  call takes, there and back: 2,745 cycles with warm caches (2026-12-26), of which 104 came with
-  the slots for capabilities.
+  call takes, there and back: 2,888 cycles with warm caches (2026-12-26). Capabilities in messages were 104 of
+  that, and objects that can be destroyed 143. A new field in `Object` or `Thread` can cost more than
+  it looks: a capability has to stay a few whole words, or each copy calls `memcpy`, which was 270
+  instructions, and all objects begin at the start of a page, so their first lines compete for the
+  same places in the cache.
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
 

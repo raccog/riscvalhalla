@@ -14,14 +14,17 @@ SECTIONS {
   .text : { *(.text .text.*) } :text
 
   . = ALIGN(4K);
+  __rodata_start = .;
   .rodata : { *(.srodata .srodata.*) *(.rodata .rodata.*) } :rodata
 
   . = ALIGN(4K);
+  __data_start = .;
   .data : { *(.sdata .sdata.*) *(.data .data.*) } :data
   .bss (NOLOAD) : { *(.sbss .sbss.*) *(.bss .bss.*) *(COMMON) } :data
 
   /* What has tags, at first all 0: TAGGED_SEGMENT of abi/. Most programs have nothing here. */
   . = ALIGN(4K);
+  __data_end = .;
   .tagged (NOLOAD) : { *(.tagged .tagged.*) } :tagged
 
   /DISCARD/ : { *(.eh_frame*) }

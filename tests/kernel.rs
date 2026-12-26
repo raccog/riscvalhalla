@@ -862,7 +862,7 @@ fn refuses_system_calls() {
         (last(call(-1, 13, &[])), bad_argument),
         (last(call(0x20, 13, &[1])), bad_argument),
         (last(call(0x73, 13, &[1])), bad_argument),
-        (last(call(-1, 4, &[])), bad_slot),
+        (last(call(-1, 17, &[])), bad_slot),
         // Slots that there are not.
         (last(call(0x72, 64, &[1])), bad_slot),
         (last(call(0x72, -1, &[1])), bad_slot),
@@ -875,6 +875,9 @@ fn refuses_system_calls() {
         (last(call(0x12, 1, &[16])), bad_slot),
         (last(call(0x13, 1, &[16])), bad_slot),
         // Every operation wants a kind.
+        (last(call(0x40, 13, &[5, 16, 1])), wrong_kind),
+        (last(call(0x40, 4, &[3, 16, 1, 2, 2])), wrong_kind),
+        (last(call(0x40, 4, &[3, 16, 1, 1, 1])), wrong_kind),
         (last(call(0x10, 13, &[16, 13, 3])), wrong_kind),
         (last(call(0x11, 13, &[16, 13])), wrong_kind),
         (last(call(0x12, 3, &[4])), wrong_kind),
@@ -935,7 +938,29 @@ fn refuses_system_calls() {
             vec![call(0x10, 1, &[16, 5, 1]), call(0x61, 16, &[0, 1])],
             no_right,
         ),
+        // What a thread is made with has to allow it.
+        (
+            vec![
+                call(0x10, 1, &[16, 1, 1]),
+                call(0x40, 4, &[3, 17, 1, 16, 2]),
+            ],
+            no_right,
+        ),
+        (
+            vec![
+                call(0x10, 1, &[16, 2, 0]),
+                call(0x40, 4, &[3, 17, 1, 1, 16]),
+            ],
+            no_right,
+        ),
         // Arguments.
+        (last(call(0x40, 4, &[9, 16, 1])), bad_argument),
+        (last(call(0x40, 4, &[-1, 16, 1])), bad_argument),
+        (last(call(0x40, 4, &[5, 16, 0])), bad_argument),
+        (last(call(0x40, 4, &[5, 16, -1])), bad_argument),
+        (last(call(0x40, 4, &[5, 64, 1])), bad_slot),
+        (last(call(0x40, 4, &[5, 4, 1])), slot_in_use),
+        (last(call(0x40, 4, &[3, 16, 1, 16, 2])), bad_slot),
         // With slots of what is to be given and accepted.
         (last(call(0x60, 5, &[0, 0, 0, 0, 0, -1])), bad_argument),
         (last(call(0x60, 5, &[0, 0, 0, 0, 0, 16])), bad_slot),
@@ -1061,6 +1086,14 @@ fn runs_the_testers() {
                 stopped(1, DEVICES + (1 << 20))
             ),
         ),
+        (
+            // The numbers go on after those of the programs that the kernel loads.
+            "build",
+            format!(
+                "{}program 18 exited with 4\nthe programs are right\nprogram 1 exited with 0\n",
+                stopped(17, DEVICES)
+            ),
+        ),
     ];
     let with_tags = "\
 the tags are right
@@ -1107,7 +1140,9 @@ program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
             scope.spawn(move || {
                 let mut core = two_cores(start(), 1);
                 let mut sleeps = 0;
-                while core.cycles() < MAX_CYCLES {
+                // It builds many programs.
+                let cycles = MAX_CYCLES * if scenario == "build" { 2 } else { 1 };
+                while core.cycles() < cycles {
                     let commit = core.step().unwrap_or_else(|message| panic!("{message}"));
                     sleeps += u32::from(commit.is_none());
                 }

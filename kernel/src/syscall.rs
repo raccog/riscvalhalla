@@ -3,13 +3,15 @@
 //! the slot, it is to an object of the right kind, it has the right to the operation, and the
 //! arguments are valid.
 
-use abi::{Error, operation, right};
+use abi::{Error, kind, operation, right};
+use capability::memory::{New, Space};
 use capability::thread::signal::Notification;
 use capability::thread::{Carries, Endpoint, Thread};
 use capability::{Capability, Frame, Object, Slot, Table};
 
+use crate::paging::Permissions;
 use crate::user::Scheduler;
-use crate::{paging, println, trap};
+use crate::{paging, println, trap, user};
 
 /// Makes the system call that the running thread's registers ask for, and writes what it
 /// returns. Another thread may be running then.
@@ -18,9 +20,13 @@ pub fn call(scheduler: &Scheduler, thread: &'static Thread<'static>) {
     let pc = thread.context.pc.get();
     // Past the ECALL, before the thread may have to wait.
     thread.context.pc.set(pc + 4);
+    let Some(table) = thread.table.get() else {
+        unreachable!("it does not run without a table")
+    };
     let call = Call {
         scheduler,
         thread,
+        table,
         operation: x(17),
         arguments: [x(11), x(12), x(13), x(14), x(15), x(16)],
     };
@@ -47,6 +53,7 @@ struct Call<'k> {
     scheduler: &'k Scheduler,
     /// The caller.
     thread: &'static Thread<'static>,
+    table: &'static Table<'static>,
     operation: usize,
     /// a1 to a6
     arguments: [usize; 6],
@@ -68,7 +75,7 @@ struct Through {
 
 impl Call<'_> {
     fn make(&self, slot: usize) -> Result<Outcome, Error> {
-        let capability = self.thread.table.get(slot)?;
+        let capability = self.table.get(slot)?;
         match self.operation {
             operation::CAP_TABLE_COPY..=operation::CAP_TABLE_LABEL => {
                 let Object::CapTable(target) = capability.object else {
@@ -83,11 +90,18 @@ impl Call<'_> {
                 allow(capability, right::CONTROL)?;
                 self.control(thread)
             }
+            operation::UNTYPED_RETYPE => {
+                let Object::Untyped(_) = capability.object else {
+                    return Err(Error::WrongKind);
+                };
+                allow(capability, right::RETYPE)?;
+                self.retype(self.table.slot(slot)?)
+            }
             operation::FRAME_MAP | operation::FRAME_UNMAP => {
                 let Object::Frame(frame) = capability.object else {
                     return Err(Error::WrongKind);
                 };
-                self.frame(capability, self.thread.table.slot(slot)?, frame)
+                self.frame(capability, self.table.slot(slot)?, frame)
             }
             operation::NOTIFICATION_SIGNAL => {
                 let (_, notification) = self.notification(slot, right::SIGNAL)?;
@@ -119,7 +133,7 @@ impl Call<'_> {
                 if signal >= 63 {
                     return Err(Error::BadArgument);
                 }
-                let slots = [self.thread.table.slot(slot)?, by];
+                let slots = [self.table.slot(slot)?, by];
                 self.scheduler
                     .bind_irq(irq, notification, 1 << signal, slots)?;
                 Ok(Outcome::Done(0))
@@ -134,7 +148,7 @@ impl Call<'_> {
             operation::ENDPOINT_RECEIVE => {
                 let by = self.endpoint(slot, right::RECEIVE)?;
                 let [reply, accept, ..] = self.arguments;
-                let reply = self.thread.table.slot(reply)?;
+                let reply = self.table.slot(reply)?;
                 let accept = self.slot_or_none(accept)?;
                 self.scheduler
                     .receive(by.slot, by.endpoint, reply, accept)?;
@@ -145,7 +159,7 @@ impl Call<'_> {
                     return Err(Error::WrongKind);
                 };
                 allow(capability, right::SEND)?;
-                let slot = self.thread.table.slot(slot)?;
+                let slot = self.table.slot(slot)?;
                 let slots = self.arguments[5];
                 if self.operation == operation::REPLY_SEND {
                     let give = self.slot_or_none(slots)?;
@@ -176,18 +190,61 @@ impl Call<'_> {
     fn slot_or_none(&self, number: usize) -> Result<Option<&'static Slot<'static>>, Error> {
         match number {
             0 => Ok(None),
-            _ => self.thread.table.slot(number).map(Some),
+            _ => self.table.slot(number).map(Some),
         }
     }
 
+    /// Of the memory in this slot. Apart, as what it needs on the stack would slow down the others.
+    #[inline(never)]
+    fn retype(&self, from: &'static Slot<'static>) -> Result<Outcome, Error> {
+        let [kind, to, pages, table, space, ..] = self.arguments;
+        let new = match kind {
+            kind::CAP_TABLE => New::CapTable,
+            kind::ADDRESS_SPACE => New::AddressSpace,
+            kind::FRAME => New::Frame,
+            kind::ENDPOINT => New::Endpoint,
+            kind::NOTIFICATION => New::Notification,
+            kind::UNTYPED => New::Untyped,
+            kind::THREAD => {
+                let table = self.table.get(table)?;
+                let Object::CapTable(whose) = table.object else {
+                    return Err(Error::WrongKind);
+                };
+                allow(table, right::WRITE)?;
+                New::Thread {
+                    table: whose,
+                    space: self.space(space)?,
+                    context: user::new_context(0),
+                }
+            }
+            _ => return Err(Error::BadArgument),
+        };
+        let to = self.table.slot(to)?;
+        let stop = trap::interrupt_is_pending;
+        Ok(match self.scheduler.retype(from, to, new, pages, stop)? {
+            true => Outcome::Done(0),
+            false => Outcome::Again,
+        })
+    }
+
+    /// An address space that the caller may map something into.
+    fn space(&self, slot: usize) -> Result<&'static Space<'static>, Error> {
+        let capability = self.table.get(slot)?;
+        let Object::AddressSpace(space) = capability.object else {
+            return Err(Error::WrongKind);
+        };
+        allow(capability, right::MAP)?;
+        Ok(space)
+    }
+
     fn endpoint(&self, slot: usize, right: u8) -> Result<Through, Error> {
-        let capability = self.thread.table.get(slot)?;
+        let capability = self.table.get(slot)?;
         let Object::Endpoint(endpoint, label) = capability.object else {
             return Err(Error::WrongKind);
         };
         allow(capability, right)?;
         Ok(Through {
-            slot: self.thread.table.slot(slot)?,
+            slot: self.table.slot(slot)?,
             endpoint,
             label,
         })
@@ -198,12 +255,12 @@ impl Call<'_> {
         slot: usize,
         right: u8,
     ) -> Result<(&'static Slot<'static>, &'static Notification<'static>), Error> {
-        let capability = self.thread.table.get(slot)?;
+        let capability = self.table.get(slot)?;
         let Object::Notification(notification) = capability.object else {
             return Err(Error::WrongKind);
         };
         allow(capability, right)?;
-        Ok((self.thread.table.slot(slot)?, notification))
+        Ok((self.table.slot(slot)?, notification))
     }
 
     fn frame(
@@ -213,7 +270,7 @@ impl Call<'_> {
         frame: Frame,
     ) -> Result<Outcome, Error> {
         if self.operation == operation::FRAME_UNMAP {
-            paging::unmap_device(frame);
+            self.scheduler.unmap(frame);
             slot.set_frame(frame.unmapped());
             return Ok(Outcome::Done(0));
         }
@@ -222,17 +279,20 @@ impl Call<'_> {
         if rights & !capability.rights != 0 {
             return Err(Error::NoRight);
         }
-        let capability = self.thread.table.get(space)?;
-        let Object::AddressSpace(space) = capability.object else {
-            return Err(Error::WrongKind);
+        let space = self.space(space)?;
+        const READ_WRITE: u8 = right::READ | right::WRITE;
+        const READ_EXECUTE: u8 = right::READ | right::EXECUTE;
+        let permissions = match rights {
+            right::READ => Permissions::USER_CONSTANTS,
+            READ_WRITE => Permissions::USER_DATA,
+            READ_EXECUTE => Permissions::USER_CODE,
+            // Sv39 has no pages that can only be written, and what a program writes should not run.
+            _ => return Err(Error::BadArgument),
         };
-        allow(capability, right::MAP)?;
-        // Sv39 has no pages that can only be written.
-        if rights & right::READ == 0 {
-            return Err(Error::BadArgument);
+        if self.scheduler.space_of(frame).is_some() {
+            return Err(Error::SlotInUse);
         }
-        let write = rights & right::WRITE != 0;
-        slot.set_frame(paging::map_device(space, address, frame, write)?);
+        slot.set_frame(paging::map_frame(space, address, frame, permissions)?);
         Ok(Outcome::Done(0))
     }
 
@@ -251,7 +311,7 @@ impl Call<'_> {
         )?;
         let [slot, source, rights, label, ..] = self.arguments;
         let slot = target.slot(slot)?;
-        let source = || self.thread.table.slot(source);
+        let source = || self.table.slot(source);
         let rights = || u8::try_from(rights).map_err(|_| Error::BadArgument);
         match self.operation {
             operation::CAP_TABLE_COPY => source()?.copy_to(slot, rights()?)?,
@@ -275,6 +335,13 @@ impl Call<'_> {
     fn control(&self, thread: &'static Thread<'static>) -> Result<Outcome, Error> {
         if self.operation == operation::THREAD_START {
             self.scheduler.start(thread)?;
+            let [pc, sp, value, ..] = self.arguments;
+            if pc != 0 {
+                let registers = &thread.context.registers;
+                thread.context.pc.set(pc);
+                registers[2].set(sp);
+                registers[10].set(value);
+            }
             return Ok(Outcome::Done(0));
         }
         if !core::ptr::eq(thread, self.thread) {

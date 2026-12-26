@@ -82,6 +82,7 @@ fn check_capabilities() {
             slot::CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
+            slot::UNTYPED => has(kind::UNTYPED, right::RETYPE),
             slot::ENDPOINT
             | slot::ENDPOINT_2
             | slot::ENDPOINT_3

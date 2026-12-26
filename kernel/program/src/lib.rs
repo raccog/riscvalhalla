@@ -99,6 +99,23 @@ pub fn start(thread: usize) -> Result<Registers, Error> {
     system_call(operation::THREAD_START, thread, [0; 6])
 }
 
+/// Of one that was made by `retype_thread`: at this address, with this stack pointer, and this in a0.
+pub fn start_at(thread: usize, pc: usize, sp: usize, value: usize) -> Result<(), Error> {
+    system_call(operation::THREAD_START, thread, [pc, sp, value, 0, 0, 0]).map(|_| ())
+}
+
+/// Makes an object of this `abi::kind` from memory, and puts the capability into the slot `to`.
+pub fn retype(memory: usize, kind: usize, to: usize, pages: usize) -> Result<(), Error> {
+    let registers = [kind, to, pages, 0, 0, 0];
+    system_call(operation::UNTYPED_RETYPE, memory, registers).map(|_| ())
+}
+
+/// The same for a thread, with the slots of its table and its address space.
+pub fn retype_thread(memory: usize, to: usize, table: usize, space: usize) -> Result<(), Error> {
+    let registers = [abi::kind::THREAD, to, 1, table, space, 0];
+    system_call(operation::UNTYPED_RETYPE, memory, registers).map(|_| ())
+}
+
 pub fn yield_turn() {
     // Nothing is lost if it cannot.
     let _ = system_call(operation::THREAD_YIELD, slot::THREAD, [0; 6]);
@@ -222,7 +239,12 @@ pub fn acknowledge(irq: usize) -> Result<(), Error> {
 
 /// In the program's own address space.
 pub fn map(frame: usize, address: usize, rights: u8) -> Result<(), Error> {
-    let registers = [slot::ADDRESS_SPACE, address, rights.into(), 0, 0, 0];
+    map_into(slot::ADDRESS_SPACE, frame, address, rights)
+}
+
+/// In the address space in this slot.
+pub fn map_into(space: usize, frame: usize, address: usize, rights: u8) -> Result<(), Error> {
+    let registers = [space, address, rights.into(), 0, 0, 0];
     system_call(operation::FRAME_MAP, frame, registers).map(|_| ())
 }
 

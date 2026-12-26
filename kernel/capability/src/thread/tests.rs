@@ -34,8 +34,24 @@ struct Source {
 struct Plic(Rc<[Source; SOURCES]>);
 
 impl Hardware for Plic {
-    fn unmap(&self, _: Frame) {
+    fn unmap(&self, _: Frame, _: &Space) {
         unreachable!("there are no frames")
+    }
+
+    fn clear(&self, _: usize) {
+        unreachable!("no objects are made")
+    }
+
+    fn place<'a, T: 'a>(&self, _: usize, _: T) -> &'a T {
+        unreachable!("no objects are made")
+    }
+
+    fn make_root(&self, _: usize) -> usize {
+        unreachable!("no objects are made")
+    }
+
+    fn leave(&self, _: &Space) {
+        unreachable!("no address space goes")
     }
 
     fn enable(&self, source: usize) {
@@ -147,7 +163,12 @@ fn new_thread(id: usize) -> &'static Thread<'static> {
         kernel_sp: 0,
         kernel_tp: 0,
     };
-    leak(Thread::new(id, 0, leak(Table::EMPTY), context))
+    leak(Thread::new(
+        id,
+        leak(Space::new(0, 0..0)),
+        leak(Table::EMPTY),
+        context,
+    ))
 }
 
 fn can_receive(slot: &Slot) -> bool {
@@ -215,23 +236,26 @@ impl World {
             given: [None; THREADS],
         };
         for (i, endpoint) in world.endpoints.iter().enumerate() {
-            let slot = world.threads[0].table.slot(i + 1).unwrap();
+            let slot = world.threads[0].table.get().unwrap().slot(i + 1).unwrap();
             let capability = Capability {
                 object: Object::Endpoint(endpoint, 0),
                 rights: 0xff,
             };
             slot.create(capability).unwrap();
             for thread in &world.threads[1..] {
-                let to = thread.table.slot(i + 1).unwrap();
+                let to = thread.table.get().unwrap().slot(i + 1).unwrap();
                 slot.label_to(to, 0xff, thread.id * 10 + i).unwrap();
             }
         }
         let share = |number: usize, object| {
-            let slot = world.threads[0].table.slot(number).unwrap();
+            let slot = world.threads[0].table.get().unwrap().slot(number).unwrap();
             let rights = 0xff;
-            slot.create(Capability { object, rights }).unwrap();
+            // One that nobody can delete, so that the object stays. `memory` has tests of the rest.
+            let anchor = leak(Slot::EMPTY);
+            anchor.create(Capability { object, rights }).unwrap();
+            anchor.copy_to(slot, rights).unwrap();
             for thread in &world.threads[1..] {
-                slot.copy_to(thread.table.slot(number).unwrap(), 0xff)
+                slot.copy_to(thread.table.get().unwrap().slot(number).unwrap(), 0xff)
                     .unwrap();
             }
         };
@@ -253,7 +277,7 @@ impl World {
     fn leave_one_receiver(&self) {
         for (i, thread) in self.threads.iter().enumerate().skip(1) {
             for number in 1..=self.endpoints.len() {
-                let slot = |id: usize| self.threads[id].table.slot(number).unwrap();
+                let slot = |id: usize| self.threads[id].table.get().unwrap().slot(number).unwrap();
                 self.scheduler.delete(slot(i)).unwrap();
                 let label = thread.id * 10 + number - 1;
                 (slot(0).label_to(slot(i), !right::RECEIVE, label)).unwrap();
@@ -262,7 +286,7 @@ impl World {
     }
 
     fn slot(&self, random: &mut Random) -> &'static Slot<'static> {
-        let table = self.threads[random.below(THREADS)].table;
+        let table = self.threads[random.below(THREADS)].table.get().unwrap();
         table.slot(1 + random.below(SLOTS - 1)).unwrap()
     }
 
@@ -271,7 +295,13 @@ impl World {
     fn step(&mut self, random: &mut Random, counts: &mut Counts) -> bool {
         let scheduler = self.scheduler;
         let me = scheduler.running().unwrap();
-        let own = |random: &mut Random| me.table.slot(1 + random.below(SLOTS - 1)).unwrap();
+        let own = |random: &mut Random| {
+            me.table
+                .get()
+                .unwrap()
+                .slot(1 + random.below(SLOTS - 1))
+                .unwrap()
+        };
         let (a, b) = (own(random), own(random));
         let object = a.get().map(|capability| capability.object);
         let mut some = || (random.below(3) == 0).then(|| own(random));
@@ -400,7 +430,7 @@ impl World {
                     let is_endpoint = |of: Capability| matches!(of.object, Object::Endpoint(..));
                     can_receive(slot) && slot.get().is_some_and(is_endpoint)
                 };
-                assert!(!me.table.slots().any(receives));
+                assert!(!me.table.get().unwrap().slots().any(receives));
                 return true;
             }
             _ => scheduler.end_turn(),
@@ -602,7 +632,7 @@ impl World {
                 let has_time = self.threads[whose.0].left.get() > 0;
                 self.serves[id] = has_time.then_some(whose);
                 assert_eq!(thread.context.registers[LABEL].get(), label);
-                assert!(thread.table.slots().any(|slot| matches!(
+                assert!(thread.table.get().unwrap().slots().any(|slot| matches!(
                     slot.get().map(|capability| capability.object),
                     Some(Object::Reply(of)) if of.id == caller.id
                 )));
@@ -674,7 +704,10 @@ impl World {
             assert!(queues.iter().any(|(queue, _)| queue.first.get().is_none()));
             // Also by what somebody has put into the table of one that has ended.
             let receives = |slot: &Slot<'static>| is_to(slot, endpoint) && can_receive(slot);
-            let mut tables = self.threads.iter().map(|thread| thread.table);
+            let mut tables = self
+                .threads
+                .iter()
+                .map(|thread| thread.table.get().unwrap());
             let anybody_can_receive = tables.any(|table| table.slots().any(receives));
             assert!(
                 anybody_can_receive || endpoint.callers.first.get().is_none(),
@@ -682,7 +715,7 @@ impl World {
             );
         }
         for thread in &self.threads {
-            for slot in thread.table.slots() {
+            for slot in thread.table.get().unwrap().slots() {
                 if let Some(Object::Reply(caller)) = slot.get().map(|capability| capability.object)
                 {
                     put(caller, State::AwaitingReply);
@@ -820,10 +853,10 @@ fn shares_a_turn() {
         (scheduler.running().unwrap().id, left)
     };
     let [server, client] = [0, 1].map(|id| {
-        let slot = world.threads[id].table.slot(1).unwrap();
+        let slot = world.threads[id].table.get().unwrap().slot(1).unwrap();
         (slot, world.threads[id])
     });
-    let reply = server.1.table.slot(9).unwrap();
+    let reply = server.1.table.get().unwrap().slot(9).unwrap();
     let endpoint = world.endpoints[0];
     assert_eq!(state(), (0, TURN));
     scheduler.receive(server.0, endpoint, reply, None).unwrap();
@@ -860,7 +893,7 @@ fn interrupts_a_turn() {
         scheduler.schedule();
     };
     let left = || scheduler.deadline() - scheduler.time.get();
-    let slot = |number| world.threads[0].table.slot(number).unwrap();
+    let slot = |number| world.threads[0].table.get().unwrap().slot(number).unwrap();
     let (notification, irq) = (world.notifications[0], world.irqs[0]);
     let slots = [slot(IRQS), slot(NOTIFICATIONS)];
     scheduler.bind_thread(slots[1], notification).unwrap();
@@ -913,7 +946,7 @@ fn answers_while_urgent() {
     let world = World::new();
     let scheduler = world.scheduler;
     let running = || scheduler.running().unwrap().id;
-    let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+    let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
     let endpoint = world.endpoints[0];
     let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
     let notification = world.notifications[0];
@@ -955,7 +988,7 @@ fn answers_while_urgent() {
 fn has_no_limit_when_alone() {
     let world = World::new();
     let scheduler = world.scheduler;
-    let table = world.threads[0].table;
+    let table = world.threads[0].table.get().unwrap();
     let slots = [IRQS, NOTIFICATIONS].map(|number| table.slot(number).unwrap());
     let (notification, other) = (world.notifications[0], world.notifications[1]);
     scheduler.bind_thread(slots[1], notification).unwrap();
@@ -964,7 +997,12 @@ fn has_no_limit_when_alone() {
         .unwrap();
     let wait = |slot, notification| scheduler.wait_for_signals(slot, notification).unwrap();
     wait(slots[1], notification);
-    let by = world.threads[1].table.slot(NOTIFICATIONS + 1).unwrap();
+    let by = world.threads[1]
+        .table
+        .get()
+        .unwrap()
+        .slot(NOTIFICATIONS + 1)
+        .unwrap();
     scheduler.bind_thread(by, other).unwrap();
     scheduler.set_timer(other, SHARE + SHARE / 2);
     wait(by, other);
@@ -991,7 +1029,7 @@ fn leaves_the_turn_to_the_client() {
         let world = World::new();
         let scheduler = world.scheduler;
         let running = || scheduler.running().unwrap().id;
-        let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+        let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
         let endpoint = world.endpoints[0];
         let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
         let notification = world.notifications[0];
@@ -1059,7 +1097,7 @@ fn hands_on_that_it_is_urgent() {
     let scheduler = world.scheduler;
     let running = || scheduler.running().unwrap().id;
     let [driver, server] = world.notifications;
-    let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+    let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
     let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
     scheduler.bind_thread(slots[1], driver).unwrap();
     scheduler.bind_irq(world.irqs[0], driver, 1, slots).unwrap();
@@ -1098,7 +1136,12 @@ fn is_not_urgent_for_a_timer() {
     let world = World::new();
     let scheduler = world.scheduler;
     let notification = world.notifications[0];
-    let slot = world.threads[0].table.slot(NOTIFICATIONS).unwrap();
+    let slot = world.threads[0]
+        .table
+        .get()
+        .unwrap()
+        .slot(NOTIFICATIONS)
+        .unwrap();
     scheduler.bind_thread(slot, notification).unwrap();
     scheduler.set_timer(notification, SHARE);
     scheduler.clock(SHARE);
@@ -1117,7 +1160,7 @@ fn does_not_wait_for_who_has_ended() {
     for another in [false, true] {
         let world = World::new();
         let scheduler = world.scheduler;
-        let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+        let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
         let running = || scheduler.running().unwrap().id;
         let endpoint = world.endpoints[0];
         // Thread 0 is the server. The others may only call, but for the last if so.
@@ -1174,7 +1217,7 @@ fn does_not_wait_for_who_has_ended() {
 fn carries_capabilities() {
     let world = World::new();
     let scheduler = world.scheduler;
-    let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+    let slot = |id: usize, number| world.threads[id].table.get().unwrap().slot(number).unwrap();
     let running = || scheduler.running().unwrap().id;
     let run = |id| {
         while running() != id {

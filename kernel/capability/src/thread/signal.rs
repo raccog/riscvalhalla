@@ -7,7 +7,7 @@ use core::cell::Cell;
 use abi::{Error, TIMER};
 
 use super::{Hardware, Scheduler, State, Thread};
-use crate::{Object, Slot};
+use crate::{Object, Slot, memory};
 
 const NEVER: usize = usize::MAX;
 
@@ -53,6 +53,13 @@ impl Notification<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> Notification<'a> {
+    pub(crate) fn bound_for_test(&self) -> Option<(&'a Thread<'a>, &'a Slot<'a>)> {
+        self.bound.get()
+    }
+}
+
 impl Default for Notification<'_> {
     fn default() -> Self {
         Self::new()
@@ -83,12 +90,21 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         irq.next.set(self.irqs.replace(Some(irq)));
     }
 
+    pub(crate) fn remove_notification(&self, notification: &'a Notification<'a>) {
+        memory::remove(&self.notifications, notification, |of| &of.next);
+    }
+
     fn notifications(&self) -> impl Iterator<Item = &'a Notification<'a>> + use<'a, H> {
         core::iter::successors(self.notifications.get(), |this| this.next.get())
     }
 
     fn irqs(&self) -> impl Iterator<Item = &'a Irq<'a>> + use<'a, H> {
         core::iter::successors(self.irqs.get(), |this| this.next.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notifications_for_test(&self) -> impl Iterator<Item = &'a Notification<'a>> {
+        self.notifications()
     }
 
     /// Whether something can still come that wakes a thread.
@@ -115,9 +131,13 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
 
     /// Of the running thread. Signals that it has not taken stay for the next.
     pub fn unbind_thread(&self) {
-        if let Some(thread) = self.running()
-            && let Some(notification) = thread.notification.take()
-        {
+        if let Some(thread) = self.running() {
+            Self::unbind(thread);
+        }
+    }
+
+    pub(super) fn unbind(thread: &'a Thread<'a>) {
+        if let Some(notification) = thread.notification.take() {
             notification.bound.set(None);
         }
     }

@@ -6,6 +6,7 @@
 #![no_std]
 #![no_main]
 
+mod build;
 mod entropy;
 mod hand;
 mod heap;
@@ -39,6 +40,7 @@ extern "C" fn _start() -> ! {
                 "network" | "loopback" => network::first(),
                 "heap" => heap::first(),
                 "hand" => hand::first(),
+                "build" => build::first(),
                 "entropy" => entropy::first(),
                 _ => messages::first(),
             }
