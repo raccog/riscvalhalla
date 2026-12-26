@@ -47,15 +47,15 @@ make netboot ELF=<elf>     # serve a program to a board that boots over the netw
 make netboot-linux         # serve the images of board-linux to it
 make fpga-reset            # what CPU_RESET does, over the USB cable (needs OpenOCD)
 make soc-net-tests         # network boot in simulation, with a network that loses things
-make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through; HARTS=1 for one
-make viewer-linux          # Linux in it, from the shell's prompt on; HARTS too
+make viewer ELF=<elf>      # a window on the pipelines of two cores, to step through
+make viewer-linux          # Linux in it, from the shell's prompt on
 make viewer-kernel         # the microkernel in it, built first
 make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
 make ip-tests              # test the IP stack in kernel/ip on this machine
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make soc-cycles            # a simulated board that says where the core's cycles go
-make fpga HARTS=2          # with two cores; the other board targets take HARTS too
+make fpga HARTS=1          # with one core, not two; the other targets with cores take HARTS too
 make clean                 # cargo clean
 make lint                  # cargo clippy --all-targets
 ```
@@ -286,7 +286,7 @@ the test bench has `RtlOptions::zimt`, off by default since the arch tests expec
   `RTL_HARTS=2` leaves out the runs on one core. SETTAG has
   `harts_set_tags_in_one_byte` and `walks_wait_for_settag`.
 - `tests/soc/tags.c` uses tags on two cores, with and without paging. `make soc-smp-tests` and
-  `make fpga-tests HARTS=2` run it.
+  `make fpga-tests` run it.
 - `rtl::handover` refuses a hart with memory tagging.
 
 ## Lockstep
@@ -472,7 +472,7 @@ Then break what you changed on purpose, and see that a test fails.
 ### Several cores
 
 `HARTS` is a parameter of `soc.sv`, `memory_system.sv`, `clint.sv`, `plic.sv` and
-`tb_top.sv`, and 1 by default. Hart `h` has `msip` at `4*h`, `mtimecmp` at
+`tb_top.sv`, and 1 by default there; the Makefile's is 2. Hart `h` has `msip` at `4*h`, `mtimecmp` at
 `0x4000 + 8*h`, and PLIC contexts `2*h` (M) and `2*h + 1` (S), in the RTL and in
 `Clint::with_harts` and `Plic::with_harts`. There is one `mtime`. A `Hart` of the simulator
 is one hart, and `Harts` has several take turns; `Bus::hart_lines` is for the RTL's others.
@@ -480,7 +480,7 @@ is one hart, and `Harts` has several take turns; `Bus::hart_lines` is for the RT
 - `run --rtl --harts 2`, the same with `linux`, and `rtl --harts 2` run two cores, up to 3
   (`RTL_HARTS` in `build.rs`). They need the caches, and Spike cannot be their reference.
   Without `--rtl`, `run` and `linux` have the simulator's harts take turns.
-- `make linux-rtl HARTS=2` boots `Image-smp`, which `SMP=1` makes
+- `make linux-rtl` boots `Image-smp`, which `SMP=1` makes
   `scripts/build-linux.sh` build with `config/linux/smp.config`. The firmware and
   initramfs are those of one hart: OpenSBI finds the harts in the device tree, where
   `LinuxDtbConfig::harts` puts them, and has HSM, IPIs and remote fences.
@@ -622,9 +622,9 @@ before, and in MB/s for whole lines in order:
 | one of two, the other copying | 3 | 29 to 42 | 48 | 104 | 73 | 43 |
 | one core, before the L2 | 3 | 20 to 31 | 31 | 89 | 73 | 37 |
 
-`HARTS=2` gives `make fpga`, `fpga-program` and `fpga-tests` a design with two cores,
-kept in `target/fpga-2`. It uses 39,986 LUTs, about 14,400 for each core, and 114
-block RAMs, and meets 48 MHz with 0.6 ns of slack. `fpga-tests` then runs `smp.c` and `tags.c` too. A riscv-test never
+`make fpga`, `fpga-program` and `fpga-tests` are for a design with two cores, kept in
+`target/fpga-2`; `HARTS=1` gives them one with one core, in `target/fpga`. With two it uses 39,986 LUTs, about 14,400 for each core, and 114
+block RAMs, and meets 48 MHz with 0.6 ns of slack. `fpga-tests` runs `smp.c` and `tags.c` too. A riscv-test never
 lets go of a hart other than 0, so `board.py` sends those back to the ROM before the test
 starts.
 
@@ -636,7 +636,7 @@ which Arch's `gdb` does. OpenOCD and Vivado's `hw_server`, which can outlive Viv
 have the cable at the same time.
 
 ```
-openocd -c "set HARTS 2" -f tools/openocd/nexys_a7.cfg    # the board
+openocd -f tools/openocd/nexys_a7.cfg    # the board; -c "set HARTS 1" before -f for one core
 gdb -ex 'target extended-remote :3333' kernel.elf
 
 tools/board.py --sim "target/soc/sim2/Vsoc --jtag 9824" console    # or this, and sim.cfg
@@ -842,7 +842,7 @@ something on the console. `make viewer-linux` boots Linux in this way, to the sh
 make fpga-program          # or CPU_RESET, to stop what is running
 make board-linux
 make board-linux BOARD_ARGS='--times --input cpi --until asleep'
-make fpga-program HARTS=2 && make board-linux HARTS=2   # SMP Linux
+make fpga-program HARTS=1 && make board-linux HARTS=1   # with one core
 ```
 
 `tools/board.py boot` loads the images through the boot ROM (18 s, which is the serial
@@ -868,7 +868,7 @@ CPU_RESET or `make fpga-program`.
 ### Booting from an SD card
 
 ```
-make sd-image              # target/linux/rtl/board/sdcard-1.img; HARTS=2 for two cores
+make sd-image              # target/linux/rtl/board/sdcard-2.img; HARTS=1 for one core
 make board-console         # the terminal, for a board that boots by itself
 make soc-linux             # the same boot in simulation, a few minutes
 ```
@@ -927,12 +927,12 @@ history for branches, second-level TLB and divider that stops early:
 ### Booting over the network
 
 ```
-make fpga-program HARTS=2         # once after the power has come on
+make fpga-program                 # once after the power has come on
 make netboot ELF=kernel.elf       # on a computer in the same network; runs until Ctrl-C
 make board-console                # the terminal
-make fpga-reset HARTS=2           # or CPU_RESET, to boot again, with the kernel as it is now
+make fpga-reset                   # or CPU_RESET, to boot again, with the kernel as it is now
                                   # (it cannot have the cable while Vivado's hw_server runs)
-make netboot-linux HARTS=2        # Linux, with the files of `make board-linux`
+make netboot-linux                # Linux, with the files of `make board-linux`
 ```
 
 After a reset, if no SD card has something to boot, the ROM gets an address by DHCP and asks

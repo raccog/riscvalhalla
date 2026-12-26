@@ -72,9 +72,11 @@ linux: linux-images
 	./$(LINUX_BIN) --isa $(ISA) $(LINUX_ARGS) $(LINUX_OUT)/fw_jump.bin $(LINUX_OUT)/Image $(LINUX_OUT)/initramfs.cpio.gz
 
 # The RTL core's images on the SystemVerilog core in rtl/. It takes minutes, so
-# script the console with LINUX_ARGS='--input "..."' if you will not wait. HARTS=2
-# boots a kernel built for several harts on that many cores.
-HARTS ?= 1
+# script the console with LINUX_ARGS='--input "..."' if you will not wait.
+#
+# HARTS is how many cores there are, here and in all the targets below that take it. With
+# more than one the kernel is one built for several harts.
+HARTS ?= 2
 LINUX_SMP = $(if $(filter-out 1,$(HARTS)),1)
 linux-rtl:
 	@$(MAKE) linux-images ISA=rtl SMP=$(LINUX_SMP)
@@ -86,9 +88,7 @@ linux-rtl:
 #
 #   make run ELF=target/kernel.elf
 #
-# RUN_ARGS takes its options, such as --rtl, which runs it on the SystemVerilog core. It has
-# two harts, unless HARTS is given.
-run run-kernel: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
+# RUN_ARGS takes its options, such as --rtl, which runs it on the SystemVerilog core.
 run-kernel: ISA := rtl
 run-kernel: ELF := target/kernel.elf
 run-kernel: kernel
@@ -201,9 +201,6 @@ rtl:
 # simulator, then with Spike.
 rtl-tests: riscv-tests
 	cargo test --release --features rtl --test rtl --test coherence --test handover
-
-# Two cores in the viewer, unless HARTS is given.
-viewer viewer-linux viewer-kernel: HARTS := $(if $(filter file,$(origin HARTS)),2,$(HARTS))
 
 # The desktop viewer of the core's pipeline. VIEWER_ARGS takes its options, such as
 # --check, and ELF= the program.
@@ -474,7 +471,7 @@ gdb-tests: $(SOC_SIM) $(SOC_SMP_SIM) $(DEBUG_TARGET)
 	tests/debug/gdb_test.py --harts 2 $(SOC_SMP_SIM) $(DEBUG_TARGET)
 
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
-# HARTS=2 is for two cores, which are built, programmed and tested apart from one.
+# HARTS=1 is for one core, which is built, programmed and tested apart from two.
 FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
 FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
 PORT     ?= /dev/ttyUSB1
@@ -520,8 +517,8 @@ netboot-linux: board-images
 #
 #   make board-linux BOARD_ARGS='--times --input cpi'
 #
-# HARTS=2 boots a kernel for two cores, and so needs the board programmed with
-# `make fpga-program HARTS=2`.
+# HARTS=1 boots a kernel for one core, for a board programmed with
+# `make fpga-program HARTS=1`.
 #
 # To the images it adds a device tree, a shim that turns the counters on, `cpi`, which
 # reads them, and an SSH server that lets in whoever has a key of SSH_KEYS, by default this
@@ -620,8 +617,8 @@ $(RTL_BENCH_DIR)/dhrystone-%.elf: $(DHRYSTONE_SRC) $(wildcard bench/dhrystone/*.
 board-bench: $(RTL_BENCH_BOARD)
 	tools/bench.py --port $(PORT) $(RTL_BENCH_BOARD)
 
-# How fast the memory is, by the size of what is read; with HARTS=2 also while the
-# other hart copies.
+# How fast the memory is, by the size of what is read, and if the design
+# has two cores, also while the other one copies.
 board-speed: $(SOC_DIR)/speed.elf
 	tools/board.py --port $(PORT) --timeout 120 run $<
 

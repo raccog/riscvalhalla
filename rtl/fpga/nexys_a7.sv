@@ -11,7 +11,7 @@
 // A debugger gets in over the USB cable that programs the board: OpenOCD, with
 // tools/openocd/nexys_a7.cfg.
 //
-// HARTS is the number of cores; `make fpga HARTS=2` sets it.
+// HARTS is the number of cores; `make fpga` sets it, to 2 without HARTS=1.
 //
 // LEDs: 0 is lit out of reset, 1 blinks with the clock, 2 is lit while any core
 // finishes instructions, and 3 and 4 while the UART sends and receives. 5 is lit when
