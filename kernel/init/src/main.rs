@@ -68,14 +68,16 @@ fn check_capabilities() {
             | slot::ENDPOINT_2
             | slot::ENDPOINT_3
             | slot::ETHERNET_ENDPOINT
-            | slot::NETWORK_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
-            slot::UART | slot::ETHERNET | slot::FRAMES => has(kind::FRAME, READ_WRITE),
+            | slot::NETWORK_ENDPOINT
+            | slot::ENTROPY_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
+            slot::UART | slot::ETHERNET | slot::ENTROPY | slot::FRAMES => has(kind::FRAME, READ_WRITE),
             slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
             slot::NOTIFICATION
             | slot::ETHERNET_NOTIFICATION
             | slot::NETWORK_NOTIFICATION
             | slot::FIFTH_NOTIFICATION
-            | slot::SIXTH_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
+            | slot::SIXTH_NOTIFICATION
+            | slot::ENTROPY_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
             slot::SECOND_CAP_TABLE
             | slot::THIRD_CAP_TABLE
             | slot::FOURTH_CAP_TABLE

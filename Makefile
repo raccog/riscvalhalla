@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -270,12 +270,18 @@ KERNEL_NET_TESTERS := target/kernel-network.elf target/kernel-loopback.elf
 $(KERNEL_NET_TESTERS): KERNEL_TESTERS_HZ := 12000000
 $(KERNEL_NET_TESTERS): KERNEL_OTHERS := ethernet network
 KERNEL_OTHERS := tester
-.PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS)
-$(KERNEL_TESTERS) $(KERNEL_NET_TESTERS): target/kernel-%.elf:
+# This has the entropy server there.
+KERNEL_ENTROPY := target/kernel-entropy.elf
+$(KERNEL_ENTROPY): KERNEL_TESTERS_HZ := 12000000
+$(KERNEL_ENTROPY): KERNEL_OTHERS := entropy
+# Most of a program's file is symbols, and the simulation takes long to load them.
+$(KERNEL_ENTROPY): STRIP_PROGRAMS = $(RISCV_PREFIX)strip $$programs/tester $$programs/console $$programs/entropy &&
+.PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY)
+$(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
 		cargo build --release --target-dir target/$* -p tester -p console -p ethernet -p network \
-		--features network/echo
-	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
+		-p entropy --features network/echo
+	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && $(STRIP_PROGRAMS) \
 		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,tester console $(KERNEL_OTHERS))) \
 		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
 	@mkdir -p target
@@ -308,7 +314,7 @@ viewer-kernel: kernel-simulated
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override STACK := ip
 kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
-	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p simulated-network \
+	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p random -p simulated-network \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
@@ -321,6 +327,13 @@ ip-tests:
 kernel-net-tests: $(SOC_SMP_SIM) $(KERNEL_NET_TESTERS) target/kernel-net-login.elf \
 		target/kernel-echo.elf
 	tests/soc/kernel_net_test.py $(NET_TEST_ARGS) $(SOC_SMP_SIM) target
+
+# The entropy server, there too, with ring oscillators that are good, stuck or repeat a pattern. The
+# kernel boots from an SD card.
+kernel-entropy-tests: $(SOC_SMP_SIM) $(KERNEL_ENTROPY)
+	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_ENTROPY) target/kernel-entropy.bin
+	tools/sdimage.py --mib 64 target/kernel-entropy.img target/kernel-entropy.bin@0x80000000
+	tests/soc/entropy_test.py $(SOC_SMP_SIM) target/kernel-entropy.img
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
 # against binutils. The debug target has line numbers for the source view.
@@ -497,7 +510,7 @@ FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
 FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
 PORT     ?= /dev/ttyUSB1
 
-FPGA_SRC := $(SOC_SRC) rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
+FPGA_SRC := $(SOC_SRC) rtl/fpga/rings.sv rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
 FPGA_ROM := $(SOC_DIR)/bootrom.hex $(wildcard rtl/fpga/litedram/*.init)
 
 $(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl

@@ -90,8 +90,9 @@ fn sha256(parts: &[&[u8]]) -> Hash {
 
 const BLOCK: usize = 64;
 
+/// `add` what is to be hashed, in any number of parts, and then `finish`.
 #[derive(Clone)]
-struct Sha256 {
+pub struct Sha256 {
     state: [u32; 8],
     block: [u8; BLOCK],
     /// Of all bytes so far. Those that fill no block are in `block`.
@@ -177,8 +178,14 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: START,
             block: [0; BLOCK],
@@ -186,7 +193,7 @@ impl Sha256 {
         }
     }
 
-    fn add(&mut self, mut bytes: &[u8]) {
+    pub fn add(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let at = self.length % BLOCK;
             let (now, later) = bytes.split_at(bytes.len().min(BLOCK - at));
@@ -200,7 +207,7 @@ impl Sha256 {
     }
 
     /// Adds a one, zeroes, and the length in bits at the end of a block.
-    fn finish(mut self) -> Hash {
+    pub fn finish(mut self) -> Hash {
         let bits = self.length as u64 * 8;
         let mut end = [0; BLOCK + 8];
         end[0] = 0x80;

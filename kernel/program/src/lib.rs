@@ -242,6 +242,19 @@ pub fn start_ethernet_driver() -> Result<(), Error> {
     start(slot::THIRD_THREAD).map(|_| ())
 }
 
+/// Gives the program with this table and thread what the entropy server needs, and starts it.
+pub fn start_entropy_server(table: usize, thread: usize) -> Result<(), Error> {
+    for (slot, rights) in [
+        (slot::ENTROPY_ENDPOINT, right::RECEIVE),
+        (slot::ENTROPY, right::READ | right::WRITE),
+        (slot::ENTROPY_NOTIFICATION, right::SIGNAL | right::WAIT),
+    ] {
+        copy_into(table, slot, slot, rights)?;
+    }
+    only_call(slot::ENTROPY_ENDPOINT)?;
+    start(thread).map(|_| ())
+}
+
 /// The same for the fourth program and the network server, if the driver is still there. Returns
 /// whether it is. Without it, all calls to the network server end with `Gone`.
 pub fn start_network_server() -> Result<bool, Error> {

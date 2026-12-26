@@ -33,6 +33,11 @@ module soc
     input  logic       eth_crs_dv,
     input  logic [1:0] eth_rxd,
     input  logic       eth_rx_er,
+
+    // The ring oscillators for random numbers; see entropy.sv.
+    output logic       rings_on,
+    input  logic [7:0] rings,
+
     // JTAG, from the FPGA's state machine; see debug_transport.sv. A debugger can have all
     // but itself reset, for as long as `ndmreset` is high, and `rst` must not reset the FPGA's.
     input  logic jtag_tck,
@@ -275,6 +280,8 @@ module soc
       .eth_crs_dv,
       .eth_rxd,
       .eth_rx_er,
+      .rings_on,
+      .rings,
       .debug_req,
       .debug_we,
       .debug_addr,

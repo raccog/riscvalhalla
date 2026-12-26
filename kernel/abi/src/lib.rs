@@ -158,6 +158,14 @@ pub mod slot {
     pub const SIXTH_ADDRESS_SPACE: usize = 50;
     pub const SIXTH_THREAD: usize = 51;
     pub const SIXTH_NOTIFICATION: usize = 52;
+    /// What the entropy server is and gets: where it receives requests, the device with the samples of
+    /// the ring oscillators, and a notification for its timer.
+    pub const SEVENTH_CAP_TABLE: usize = 53;
+    pub const SEVENTH_ADDRESS_SPACE: usize = 54;
+    pub const SEVENTH_THREAD: usize = 55;
+    pub const ENTROPY_ENDPOINT: usize = 56;
+    pub const ENTROPY: usize = 57;
+    pub const ENTROPY_NOTIFICATION: usize = 58;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
     /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
@@ -219,6 +227,13 @@ pub mod network {
     pub const NO_PORT: usize = 1 << 16;
     /// TCP port for the network login shell.
     pub const SHELL_PORT: usize = 23;
+}
+
+/// What the entropy server is asked, in a1. It answers anything else with 0.
+pub mod entropy {
+    /// Answers with 32, and that many random bytes in a2 to a5, or with 0 if too few of the ring
+    /// oscillators are good. In the first 0.2 s or so after its start this waits.
+    pub const RANDOM: usize = 7;
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.

@@ -1,0 +1,13 @@
+# What the entropy server does with the samples of the ring oscillators: tests them, and hashes them.
+[package]
+name = "random"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+password = { path = "../password" }

@@ -35,6 +35,15 @@ name = "frames"
 version = "0.1.0"
 
 [[package]]
+name = "entropy"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "program",
+ "random",
+]
+
+[[package]]
 name = "heap"
 version = "0.1.0"
 
@@ -78,6 +87,13 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "heap",
+]
+
+[[package]]
+name = "random"
+version = "0.1.0"
+dependencies = [
+ "password",
 ]
 
 [[package]]

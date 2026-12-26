@@ -137,3 +137,10 @@ set_false_path -quiet -through [get_nets -hierarchical -filter {mr_ff == TRUE}]
 set_false_path -quiet -to [get_pins -filter {REF_PIN_NAME == PRE} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE || ars_ff2 == TRUE}]]
 set_max_delay 2 -quiet -from [get_pins -filter {REF_PIN_NAME == C} -of_objects [get_cells -hierarchical -filter {ars_ff1 == TRUE}]] -to [get_pins -filter {REF_PIN_NAME == D} -of_objects [get_cells -hierarchical -filter {ars_ff2 == TRUE}]]
 set_false_path -to [get_pins litedram/FDCE/D]
+
+# The ring oscillators (rings.sv) are loops, which is an error for all other logic. What they
+# drive is in no clock, and goes to synchronizers. Each of these has to find something: Vivado
+# only warns if one does not, so look for that in its log. Not tried yet.
+set_property ALLOW_COMBINATORIAL_LOOPS TRUE [get_nets {ring_oscillators/g_ring[*].ring/stage[*]}]
+set_disable_timing -from I0 -to O [get_cells {ring_oscillators/g_ring[*].ring/gate}]
+set_false_path -to [get_pins {soc/peripherals/entropy/meta_q_reg[*]/D}]

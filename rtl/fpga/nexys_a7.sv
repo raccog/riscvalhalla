@@ -239,6 +239,10 @@ module nexys_a7 #(
 
   logic retire, soc_txd;
   logic eth_mdio_o, eth_mdio_oe;
+  logic rings_on;
+  logic [7:0] rings;
+
+  rings ring_oscillators (.on(rings_on), .out(rings));
 
   soc #(
       .BOOT_ROM("bootrom.hex"),
@@ -264,6 +268,8 @@ module nexys_a7 #(
       .eth_crs_dv(eth_crsdv),
       .eth_rxd,
       .eth_rx_er(eth_rxerr),
+      .rings_on,
+      .rings,
       .jtag_tck(tck),
       .jtag_test_reset(test_reset),
       .jtag_sel_dtmcs(sel_dtmcs),

@@ -1,0 +1,18 @@
+# The entropy server: it makes random numbers of the ring oscillators' samples.
+[package]
+name = "entropy"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "../program/link.rs"
+
+[[bin]]
+name = "entropy"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+program = { path = "../program" }
+random = { path = "../random" }

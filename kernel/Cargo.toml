@@ -2,8 +2,8 @@
 # they are built for another target than the simulator.
 [workspace]
 members = [
-    "abi", "capability", "console", "ethernet", "frames", "heap", "init", "ip", "network",
-    "password", "program", "shell", "simulated-ethernet",
+    "abi", "capability", "console", "entropy", "ethernet", "frames", "heap", "init", "ip", "network",
+    "password", "program", "random", "shell", "simulated-ethernet",
     "simulated-network", "tester",
 ]
 

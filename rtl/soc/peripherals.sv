@@ -9,6 +9,7 @@
 //   0xffff_ffff_ffff_f800  the debug module, 2 KiB, for the programs of a debugger only
 //   0x1005_0000  SPI, 4 KiB, for the SD card; it is source 6. Not in the simulator
 //   0x1009_0000  Ethernet, 64 KiB, half of it packet memory; source 7. Not there either
+//   0x100a_0000  samples of ring oscillators, 4 KiB; entropy.sv. Nor is this
 //
 // An access anywhere else, or of a kind that the device does not take, is answered
 // with an error. A write with no bytes enabled is one too if the write could not be.
@@ -60,6 +61,9 @@ module peripherals #(
     input  logic       eth_crs_dv,
     input  logic [1:0] eth_rxd,
     input  logic       eth_rx_er,
+    // The ring oscillators; see entropy.sv.
+    output logic       rings_on,
+    input  logic [7:0] rings,
     // To debug_module.sv, which is a device but is not reset with them.
     output logic        debug_req,
     output logic        debug_we,
@@ -92,8 +96,8 @@ module peripherals #(
     answer_q <= valid_q && !rst;
   end
 
-  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_debug;
-  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, debug_q;
+  logic at_rom, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_entropy, at_debug;
+  logic rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, entropy_q, debug_q;
 
   assign at_rom   = addr_q[63:12] == 52'h1;
   assign at_power = !fetch_q && addr_q[63:12] == 52'h100;
@@ -102,6 +106,7 @@ module peripherals #(
   assign at_uart  = !fetch_q && addr_q[63:12] == 52'h1_0000;
   assign at_spi   = !fetch_q && addr_q[63:12] == 52'h1_0050;
   assign at_eth   = !fetch_q && addr_q[63:16] == 48'h1009;
+  assign at_entropy = !fetch_q && addr_q[63:12] == 52'h1_00a0;
   assign at_debug = addr_q[63:11] == '1;
 
   assign debug_req   = valid_q && at_debug;
@@ -111,23 +116,24 @@ module peripherals #(
   assign debug_wdata = wdata_q;
 
   always_ff @(posedge clk)
-    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, debug_q} <=
-        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_debug};
+    {rom_q, power_q, clint_q, plic_q, uart_q, spi_q, eth_q, entropy_q, debug_q} <=
+        {at_rom && !we_q, at_power, at_clint, at_plic, at_uart, at_spi, at_eth, at_entropy,
+         at_debug};
 
   // --------------------------------------------------------------- answer
 
-  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata, spi_rdata, eth_rdata;
-  logic        plic_err, uart_err, spi_err, eth_err;
+  logic [63:0] rom_rdata, clint_rdata, plic_rdata, uart_rdata, spi_rdata, eth_rdata, entropy_rdata;
+  logic        plic_err, uart_err, spi_err, eth_err, entropy_err;
 
   always_ff @(posedge clk) begin
     resp_valid <= answer_q && !rst;
     resp_rdata <= ({64{rom_q}} & rom_rdata) | ({64{clint_q}} & clint_rdata)
         | ({64{plic_q}} & plic_rdata) | ({64{uart_q}} & uart_rdata)
         | ({64{spi_q}} & spi_rdata) | ({64{eth_q}} & eth_rdata)
-        | ({64{debug_q}} & debug_rdata);
+        | ({64{entropy_q}} & entropy_rdata) | ({64{debug_q}} & debug_rdata);
     resp_err <= !(rom_q || power_q || clint_q || (plic_q && !plic_err)
         || (uart_q && !uart_err) || (spi_q && !spi_err) || (eth_q && !eth_err)
-        || (debug_q && !debug_err));
+        || (entropy_q && !entropy_err) || (debug_q && !debug_err));
   end
 
   // ------------------------------------------------------------- boot ROM
@@ -277,5 +283,19 @@ module peripherals #(
       .phy_crs_dv(eth_crs_dv),
       .phy_rxd(eth_rxd),
       .phy_rx_er(eth_rx_er)
+  );
+
+  entropy entropy (
+      .clk,
+      .rst,
+      .req(valid_q && at_entropy),
+      .we(we_q),
+      .addr(addr_q[11:3]),
+      .be(be_q),
+      .wdata(wdata_q),
+      .rdata(entropy_rdata),
+      .err(entropy_err),
+      .rings_on,
+      .rings
   );
 endmodule

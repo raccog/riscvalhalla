@@ -72,6 +72,9 @@ const ETHERNET_IRQ: usize = 7;
 /// What the Ethernet driver and the network server share.
 const FRAMES_PAGES: usize = 16;
 
+/// The samples of the ring oscillators. This has no interrupt.
+const ENTROPY: Frame = Frame::new(0x100a_0000, 1);
+
 /// Where the first program has what each program is: its table, address space and thread.
 const PROGRAMS: [[usize; 3]; 6] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
@@ -140,6 +143,7 @@ pub fn run() -> ! {
         slot::ENDPOINT_3,
         slot::ETHERNET_ENDPOINT,
         slot::NETWORK_ENDPOINT,
+        slot::ENTROPY_ENDPOINT,
     ] {
         let endpoint = Object::Endpoint(place(Endpoint::new()), 0);
         create(number, endpoint, right::SEND | right::RECEIVE);
@@ -170,6 +174,8 @@ pub fn run() -> ! {
     create_notification(slot::NETWORK_NOTIFICATION);
     create_notification(slot::FIFTH_NOTIFICATION);
     create_notification(slot::SIXTH_NOTIFICATION);
+    create(slot::ENTROPY, Object::Frame(ENTROPY), read_write);
+    create_notification(slot::ENTROPY_NOTIFICATION);
 
     scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

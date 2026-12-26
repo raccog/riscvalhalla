@@ -265,7 +265,10 @@ static void test_faults(void) {
   CHECK(FAULT("ld", 0x10090000), 5);
   CHECK(FAULT("sb", 0x10090000), 7);
   CHECK(FAULT("lbu", 0x1009ffff), 0);
-  CHECK(FAULT("lw", 0x100a0000), 5);
+  CHECK(FAULT("ld", 0x100a0000), 0);
+  CHECK(FAULT("lw", 0x100a0020), 5);
+  CHECK(FAULT("sw", 0x100a0000), 7);
+  CHECK(FAULT("ld", 0x100a1000), 5);
   CHECK(FAULT("lw", 0x00100000), 0);
   CHECK(FAULT("lw", 0x00101000), 5);
   CHECK(FAULT("ld", 0x7ffffff8), 5);
@@ -322,12 +325,90 @@ static void test_ram(void) {
   CHECK(sum, 20100);
 }
 
+// ------------------------------------------------------------- oscillators
+
+#define ENTROPY(offset) REG64(0x100a0000UL + (offset))
+#define CONTROL ENTROPY(0x00)
+#define INTERVAL ENTROPY(0x08)
+#define SELECT ENTROPY(0x10)
+#define STATUS ENTROPY(0x18)
+#define DATA ENTROPY(0x20)
+
+static uint64_t next_word(void) {
+  for (int i = 0; i < 1000000; i++)
+    if (STATUS & 1) return DATA;
+  CHECK(STATUS & 1, 1);
+  return 0;
+}
+
+// Whether the samples are random is not for this to say, only that each ring changes.
+static void test_entropy(void) {
+  CONTROL = 0;
+  STATUS = 2;
+  uint64_t intervals[][2] = {{0, 16}, {15, 16}, {16, 16}, {17, 17}, {65535, 65535}, {65536, 65535},
+                             {1UL << 63, 65535}};
+  for (int i = 0; i < 7; i++) {
+    INTERVAL = intervals[i][0];
+    CHECK(INTERVAL, intervals[i][1]);
+  }
+  for (int i = 0; i < 10; i++) {
+    SELECT = i;
+    CHECK(SELECT, i < 8 ? i : 8);
+  }
+  SELECT = 1UL << 32;
+  CHECK(SELECT, 8);
+  CHECK(STATUS, 0);
+  CHECK(DATA, 0);
+
+  // 32 words of 8 samples, and then no more until there is room.
+  INTERVAL = 100;
+  uint64_t start = MTIME;
+  CONTROL = 1;
+  CHECK(CONTROL, 1);
+  while (!(STATUS & 2)) {}
+  uint64_t ticks = MTIME - start;
+  // 257 samples of 100 clocks, and four clocks to a tick.
+  CHECK(ticks >= 6400 && ticks < 6500, 1);
+  uint64_t zeroes = 0, ones = 0;
+  for (int i = 0; i < 32; i++) {
+    CHECK(STATUS & 1, 1);
+    uint64_t word = DATA;
+    for (int j = 0; j < 64; j += 8) {
+      ones |= word >> j & 0xff;
+      zeroes |= ~word >> j & 0xff;
+    }
+  }
+  CHECK(ones, 0xff);
+  CHECK(zeroes, 0xff);
+  STATUS = 2;
+  CHECK(STATUS & 2, 0);
+  next_word();
+
+  // One ring alone, 64 samples to a word. A change of what is sampled leaves nothing of before.
+  for (int ring = 0; ring < 8; ring++) {
+    while (!(STATUS & 1)) {}
+    SELECT = ring;
+    CHECK(STATUS, 0);
+    uint64_t word = next_word();
+    CHECK(word != 0 && word != ~0UL, 1);
+  }
+
+  // Off, they are all at 1, and nothing is sampled.
+  CONTROL = 0;
+  CHECK(STATUS, 0);
+  for (int i = 0; i < 1000; i++) asm volatile("nop");
+  CHECK(STATUS, 0);
+  INTERVAL = 8192;
+  SELECT = 8;
+}
+
 int main(void) {
   csr_write(mtvec, trap);
   test_clint();
   test_uart();
   test_plic();
   test_faults();
+  test_entropy();
   test_ram();
   print(failures ? "devices: FAILED\n" : "devices: all checks passed\n");
   return failures;
