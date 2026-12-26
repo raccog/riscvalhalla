@@ -12,8 +12,16 @@ pub const TYPE_ECHO_REQUEST: u8 = 8;
 /// A parsed ICMP echo message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packet<'a> {
-    EchoRequest { id: u16, seq: u16, data: &'a [u8] },
-    EchoReply { id: u16, seq: u16, data: &'a [u8] },
+    EchoRequest {
+        id: u16,
+        seq: u16,
+        data: &'a [u8],
+    },
+    EchoReply {
+        id: u16,
+        seq: u16,
+        data: &'a [u8],
+    },
 }
 
 impl<'a> Packet<'a> {

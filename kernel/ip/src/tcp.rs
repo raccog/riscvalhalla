@@ -751,7 +751,10 @@ impl Tcp {
 
     /// Whether the send buffer has room. That of a connection that is closed has none.
     pub fn has_room(&self, to: Connection) -> bool {
-        self.can_write(to) && self.conn(to).is_some_and(|conn| conn.tx_len < TX_BUF_SIZE)
+        self.can_write(to)
+            && self
+                .conn(to)
+                .is_some_and(|conn| conn.tx_len < TX_BUF_SIZE)
     }
 
     /// Reads received in-order bytes into `bytes`. Returns `None` if open with no bytes yet, or
@@ -896,10 +899,7 @@ impl Tcp {
             if let Some(rst) = rst {
                 self.enqueue_rst(rst);
             }
-            if self.connections[idx]
-                .as_ref()
-                .is_some_and(TcpConn::can_free)
-            {
+            if self.connections[idx].as_ref().is_some_and(TcpConn::can_free) {
                 self.connections[idx] = None;
             }
             return;
@@ -1002,16 +1002,7 @@ impl Tcp {
             let Some(conn) = slot else {
                 continue;
             };
-            if !flush_conn(
-                conn,
-                link,
-                tx_buf,
-                &mut scratch,
-                own_mac,
-                our_ip,
-                ip_id,
-                now,
-            ) {
+            if !flush_conn(conn, link, tx_buf, &mut scratch, own_mac, our_ip, ip_id, now) {
                 return;
             }
         }
@@ -1257,8 +1248,9 @@ fn flush_conn(
             .tx_len
             .min(in_flight_seq)
             .min(usize::from(conn.peer_mss));
-        let send_fin =
-            conn.fin_queued && data_len == conn.tx_len && seq_gt(conn.snd_nxt, conn.fin_seq());
+        let send_fin = conn.fin_queued
+            && data_len == conn.tx_len
+            && seq_gt(conn.snd_nxt, conn.fin_seq());
         let mut flags = FLAG_ACK;
         if data_len > 0 && data_len == conn.tx_len {
             flags |= FLAG_PSH;

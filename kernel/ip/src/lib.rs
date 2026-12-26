@@ -305,9 +305,13 @@ impl Stack {
                         || Some(packet.dst) == self.address
                         || (self.address.is_none() && dst_mac == self.mac);
                     if for_us
-                        && let Some(new_addr) =
-                            self.dhcp
-                                .receive(src_mac, packet.src, datagram.payload, self.mac, now)
+                        && let Some(new_addr) = self.dhcp.receive(
+                            src_mac,
+                            packet.src,
+                            datagram.payload,
+                            self.mac,
+                            now,
+                        )
                     {
                         self.apply_address(new_addr);
                     }

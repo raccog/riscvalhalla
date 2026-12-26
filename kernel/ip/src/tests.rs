@@ -1,4 +1,6 @@
-use crate::arp::{self, CACHE_TTL, FRAME_LEN, MAX_ATTEMPTS, Operation, Packet, RETRY_INTERVAL};
+use crate::arp::{
+    self, CACHE_TTL, FRAME_LEN, MAX_ATTEMPTS, Operation, Packet, RETRY_INTERVAL,
+};
 use crate::checksum::{self, Checksum};
 use crate::dhcp::{
     CLIENT_PORT, DEFAULT_LEASE_SECS, INITIAL_RETRY, MAX_REQUEST_ATTEMPTS, MESSAGE_LEN, SERVER_PORT,
@@ -268,7 +270,12 @@ fn rejects_malformed_and_invalid_arp_frames() {
 
     // Invalid sender MACs: zero, broadcast, multicast, and our own MAC.
     let spoof_ip = [10, 1, 2, 55];
-    for bad_mac in [[0; 6], BROADCAST, [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01], MAC] {
+    for bad_mac in [
+        [0; 6],
+        BROADCAST,
+        [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01],
+        MAC,
+    ] {
         link.put(&arp_request(BROADCAST, bad_mac, spoof_ip, IP, false));
     }
 
@@ -672,7 +679,10 @@ fn replies_to_icmp_echo_request() {
         assert_eq!(ip.id, 42u16.wrapping_add(index as u16));
 
         let icmp_reply = icmp::Packet::parse(ip.payload).unwrap();
-        assert_eq!(icmp_reply, icmp::Packet::EchoReply { id, seq, data });
+        assert_eq!(
+            icmp_reply,
+            icmp::Packet::EchoReply { id, seq, data }
+        );
     }
 }
 
@@ -931,7 +941,12 @@ fn ignores_ipv4_for_other_or_invalid_addresses() {
     }
 
     // Invalid source MAC (zero, broadcast, multicast, our own MAC).
-    for src_mac in [[0; 6], BROADCAST, [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01], MAC] {
+    for src_mac in [
+        [0; 6],
+        BROADCAST,
+        [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01],
+        MAC,
+    ] {
         link.put(&build_icmp_frame(MAC, src_mac, PEER_IP, IP, 0, echo));
     }
 
@@ -1354,10 +1369,7 @@ fn dhcp_acquires_lease_and_answers_arp_and_ping() {
     ));
     stack.poll(&mut link, t2 + 1_000);
     assert_eq!(link.sent.len(), 2);
-    assert_eq!(
-        Frame::parse(&link.sent[0]).unwrap().ethertype,
-        ETHERTYPE_ARP
-    );
+    assert_eq!(Frame::parse(&link.sent[0]).unwrap().ethertype, ETHERTYPE_ARP);
     let ping_ip = ipv4::Packet::parse(Frame::parse(&link.sent[1]).unwrap().payload).unwrap();
     assert_eq!(
         icmp::Packet::parse(ping_ip.payload),
@@ -1743,8 +1755,7 @@ fn tcp_handshake_echo_and_graceful_close() {
     assert!(stack.listen(23));
     assert_eq!(stack.accept(23), None);
 
-    let (conn, mut c_seq, mut s_seq) =
-        tcp_connect(&mut stack, &mut link, 40_000, 23, 1_000, 4096, 0);
+    let (conn, mut c_seq, mut s_seq) = tcp_connect(&mut stack, &mut link, 40_000, 23, 1_000, 4096, 0);
     // Second accept returns None until another connection opens.
     assert_eq!(stack.accept(23), None);
     let mut buf = [0u8; 64];
@@ -1902,18 +1913,7 @@ fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
 
     // SYN to closed port 9999 -> RST|ACK.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_000,
-        9999,
-        777,
-        0,
-        FLAG_SYN,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_000, 9999, 777, 0, FLAG_SYN, 4096, None, &[],
     ));
     stack.poll(&mut link, 0);
     assert_eq!(link.sent.len(), 1);
@@ -1924,18 +1924,7 @@ fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
 
     // Stray ACK to closed port -> RST with seq = seg.ack.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_001,
-        9999,
-        10,
-        4242,
-        FLAG_ACK,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_001, 9999, 10, 4242, FLAG_ACK, 4096, None, &[],
     ));
     stack.poll(&mut link, 100);
     assert_eq!(link.sent.len(), 1);
@@ -1945,33 +1934,11 @@ fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
 
     // RST to closed port -> no response.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_002,
-        9999,
-        10,
-        0,
-        FLAG_RST,
-        0,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_002, 9999, 10, 0, FLAG_RST, 0, None, &[],
     ));
     // Bad TCP checksum -> silently dropped.
     let mut bad = build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_003,
-        23,
-        10,
-        0,
-        FLAG_SYN,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_003, 23, 10, 0, FLAG_SYN, 4096, None, &[],
     );
     *bad.last_mut().unwrap() ^= 0xff;
     link.put(&bad);
@@ -1981,18 +1948,7 @@ fn tcp_rst_on_closed_port_and_bad_checksum_dropped() {
     // RST on an active connection transitions it to Closed; read returns Some(0) until close().
     let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 50_004, 23, 100, 4096, 300);
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_004,
-        23,
-        c_seq,
-        s_seq,
-        FLAG_RST,
-        0,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_004, 23, c_seq, s_seq, FLAG_RST, 0, None, &[],
     ));
     stack.poll(&mut link, 400);
     assert!(link.sent.is_empty());
@@ -2020,15 +1976,8 @@ fn tcp_listen_limits_and_multiple_connections() {
     let mut conns = Vec::new();
     for i in 0..MAX_CONNECTIONS {
         let port = 1001 + (i as u16);
-        let (conn, c_seq, s_seq) = tcp_connect(
-            &mut stack,
-            &mut link,
-            30_000 + i as u16,
-            port,
-            100 * i as u32,
-            4096,
-            0,
-        );
+        let (conn, c_seq, s_seq) =
+            tcp_connect(&mut stack, &mut link, 30_000 + i as u16, port, 100 * i as u32, 4096, 0);
         conns.push((conn, port, 30_000 + i as u16, c_seq, s_seq));
     }
 
@@ -2171,18 +2120,7 @@ fn tcp_retransmits_syn_ack_data_and_fast_retransmits() {
 
     // 1. Drop initial SYN-ACK -> RTO retransmits identical SYN-ACK.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        43_000,
-        23,
-        5_000,
-        0,
-        FLAG_SYN,
-        4096,
-        Some(MSS),
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 43_000, 23, 5_000, 0, FLAG_SYN, 4096, Some(MSS), &[],
     ));
     let t1 = stack.poll(&mut link, 1_000).expect("SYN-ACK RTO");
     assert_eq!(t1, 1_000 + INITIAL_RTO);
@@ -2199,18 +2137,7 @@ fn tcp_retransmits_syn_ack_data_and_fast_retransmits() {
     let c_seq = 5_001;
     let s_seq = first_sa.seq.wrapping_add(1);
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        43_000,
-        23,
-        c_seq,
-        s_seq,
-        FLAG_ACK,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 43_000, 23, c_seq, s_seq, FLAG_ACK, 4096, None, &[],
     ));
     stack.poll(&mut link, t1 + 100);
     let conn = stack.accept(23).unwrap();
@@ -2310,18 +2237,7 @@ fn tcp_window_update_and_zero_window_probe() {
 
     // 2. Peer shrinks its window to 0 while server has data to send -> zero-window probe!
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        44_000,
-        23,
-        c_seq,
-        s_seq,
-        FLAG_ACK,
-        0,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 44_000, 23, c_seq, s_seq, FLAG_ACK, 0, None, &[],
     ));
     stack.poll(&mut link, 3_000);
     assert!(link.sent.is_empty());
@@ -2339,18 +2255,7 @@ fn tcp_window_update_and_zero_window_probe() {
 
     // Peer opens window (without having accepted the probe byte) -> stack immediately sends all 8!
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        44_000,
-        23,
-        c_seq,
-        s_seq,
-        FLAG_ACK,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 44_000, 23, c_seq, s_seq, FLAG_ACK, 4096, None, &[],
     ));
     stack.poll(&mut link, probe_at + 100);
     assert!(!link.sent.is_empty());
@@ -2489,11 +2394,7 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
     }
 
     // Deliver frames through a bad wire: ~12% drop, ~12% duplicate, ~20% reorder.
-    fn deliver_bad_wire(
-        rng: &mut Rng,
-        mut frames: Vec<Vec<u8>>,
-        held: &mut Vec<Vec<u8>>,
-    ) -> Vec<Vec<u8>> {
+    fn deliver_bad_wire(rng: &mut Rng, mut frames: Vec<Vec<u8>>, held: &mut Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         // Flush any previously held frames.
         out.append(held);
@@ -2521,9 +2422,7 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
 
         // 32 KiB payload with distinct pattern.
         let total = 32 * 1024;
-        let to_send: Vec<u8> = (0..total)
-            .map(|i| ((i * 31 + seed as usize) & 0xff) as u8)
-            .collect();
+        let to_send: Vec<u8> = (0..total).map(|i| ((i * 31 + seed as usize) & 0xff) as u8).collect();
         let mut server_echo_buf = Vec::new();
         let mut server_conn: Option<Connection> = None;
         let mut server_closed = false;
@@ -2554,18 +2453,8 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
             if !c_syn_acked {
                 if now >= c_rto_at {
                     client_out.push(build_tcp_frame(
-                        PEER_MAC,
-                        MAC,
-                        PEER_IP,
-                        IP,
-                        c_port,
-                        23,
-                        c_iss,
-                        0,
-                        FLAG_SYN,
-                        4096,
-                        Some(MSS),
-                        &[],
+                        PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_iss, 0, FLAG_SYN, 4096,
+                        Some(MSS), &[],
                     ));
                     c_snd_nxt = c_iss.wrapping_add(1);
                     c_rto_at = now + 200_000;
@@ -2702,18 +2591,8 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
                     }
                     if let Some(rcv_nxt) = c_rcv_nxt {
                         client_acks.push(build_tcp_frame(
-                            PEER_MAC,
-                            MAC,
-                            PEER_IP,
-                            IP,
-                            c_port,
-                            23,
-                            c_snd_nxt,
-                            rcv_nxt,
-                            FLAG_ACK,
-                            4096,
-                            None,
-                            &[],
+                            PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_snd_nxt, rcv_nxt, FLAG_ACK,
+                            4096, None, &[],
                         ));
                     }
                     continue;
@@ -2756,18 +2635,8 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
                     c_rcv_nxt = Some(rcv_nxt);
                     if need_ack {
                         client_acks.push(build_tcp_frame(
-                            PEER_MAC,
-                            MAC,
-                            PEER_IP,
-                            IP,
-                            c_port,
-                            23,
-                            c_snd_nxt,
-                            rcv_nxt,
-                            FLAG_ACK,
-                            4096,
-                            None,
-                            &[],
+                            PEER_MAC, MAC, PEER_IP, IP, c_port, 23, c_snd_nxt, rcv_nxt, FLAG_ACK,
+                            4096, None, &[],
                         ));
                     }
                 }
@@ -2784,11 +2653,7 @@ fn tcp_large_transfer_over_lossy_reordering_duplicating_link() {
 
         assert!(c_fin_acked, "seed {seed}: client FIN was not ACKed");
         assert!(c_peer_fin, "seed {seed}: server FIN did not arrive");
-        assert_eq!(
-            c_received.len(),
-            to_send.len(),
-            "seed {seed}: byte count mismatch"
-        );
+        assert_eq!(c_received.len(), to_send.len(), "seed {seed}: byte count mismatch");
         assert_eq!(c_received, to_send, "seed {seed}: echoed bytes corrupted");
     }
 }
@@ -2810,18 +2675,7 @@ fn tcp_can_write_distinguishes_full_buffer_from_closed() {
 
     // After peer sends RST, can_write becomes false.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        46_000,
-        23,
-        c_seq,
-        s_seq,
-        FLAG_RST,
-        0,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 46_000, 23, c_seq, s_seq, FLAG_RST, 0, None, &[],
     ));
     stack.poll(&mut link, 1_000);
     assert!(!stack.can_write(conn));
@@ -2838,18 +2692,7 @@ fn tcp_says_what_would_work() {
     assert!(!stack.is_waiting(22));
     // Not before the connection is open, nor for another port.
     link.put(&build_tcp_frame(
-        PEER_MAC,
-        MAC,
-        PEER_IP,
-        IP,
-        50_000,
-        22,
-        99,
-        0,
-        FLAG_SYN,
-        4096,
-        None,
-        &[],
+        PEER_MAC, MAC, PEER_IP, IP, 50_000, 22, 99, 0, FLAG_SYN, 4096, None, &[],
     ));
     stack.poll(&mut link, 0);
     assert!(!stack.is_waiting(22));
@@ -2876,10 +2719,7 @@ fn tcp_says_what_would_work() {
     assert_eq!(stack.write(conn, &[0; TX_BUF_SIZE + 1]), TX_BUF_SIZE);
     assert!(!stack.has_room(conn) && stack.can_write(conn));
     send(&mut stack, 102, sequence.wrapping_add(1), FLAG_ACK, &[]);
-    assert!(
-        !stack.has_room(conn),
-        "nothing of that was sent yet, so this acknowledges nothing"
-    );
+    assert!(!stack.has_room(conn), "nothing of that was sent yet, so this acknowledges nothing");
     send(&mut stack, 102, sequence.wrapping_add(1), FLAG_ACK, &[]);
     assert!(stack.has_room(conn));
 
