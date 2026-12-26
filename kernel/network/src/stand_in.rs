@@ -1,5 +1,5 @@
-//! What is in the place of the IP stack in `ip/` until that is ready, behind the same functions. It
-//! sends back the frames of an experiment.
+//! What can take the place of the IP stack in `ip/`, behind the same functions, to test all that is
+//! below it. It sends back the frames of an experiment.
 
 use ip::{Buffer, Connection, FRAME, Link};
 
@@ -14,7 +14,7 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// The IP stack is to have a random number too.
+    /// The IP stack has a random number too.
     pub fn new(mac: [u8; 6], _random: u64) -> Self {
         Self {
             mac,

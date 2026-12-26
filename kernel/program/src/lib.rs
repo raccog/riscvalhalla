@@ -9,7 +9,7 @@ use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
-use abi::{Error, console, network, operation, right, slot};
+use abi::{Error, console, ethernet, network, operation, right, slot};
 
 /// a1 to a6, and a1 to a5 of a message.
 type Registers = [usize; 6];
@@ -171,6 +171,12 @@ pub fn wait(notification: usize) -> Result<usize, Error> {
     system_call(operation::NOTIFICATION_WAIT, notification, [0; 6]).map(|x| x[0])
 }
 
+/// Gives signals to the thread that the notification is bound to, without waiting for it.
+pub fn signal(notification: usize, signals: usize) -> Result<(), Error> {
+    let registers = [signals, 0, 0, 0, 0, 0];
+    system_call(operation::NOTIFICATION_SIGNAL, notification, registers).map(|_| ())
+}
+
 pub fn set_timer(notification: usize, time: usize) -> Result<(), Error> {
     let registers = [time, 0, 0, 0, 0, 0];
     system_call(operation::NOTIFICATION_SET_TIMER, notification, registers).map(|_| ())
@@ -218,49 +224,74 @@ pub fn start_console_server() -> Result<(), Error> {
     start(slot::SECOND_THREAD).map(|_| ())
 }
 
-/// The same for the third program and the network server, which can also print.
-pub fn start_network_server() -> Result<(), Error> {
-    const LABELLED: usize = 16;
-    label(LABELLED, slot::ENDPOINT, right::SEND, slot::THIRD_THREAD)?;
-    for (to, from, rights) in [
-        (slot::ENDPOINT, LABELLED, right::SEND),
-        (
-            slot::NETWORK_ENDPOINT,
-            slot::NETWORK_ENDPOINT,
-            right::RECEIVE,
-        ),
-        (slot::ETHERNET, slot::ETHERNET, right::READ | right::WRITE),
-        (slot::ETHERNET_IRQ, slot::ETHERNET_IRQ, right::CONTROL),
-        (
-            slot::NETWORK_NOTIFICATION,
-            slot::NETWORK_NOTIFICATION,
-            right::SIGNAL | right::WAIT,
-        ),
+/// The same for the third program and the Ethernet driver, or what simulates one. It can print too.
+/// That one has no use for the controller, but nothing here knows which of them it is.
+pub fn start_ethernet_driver() -> Result<(), Error> {
+    give_console(slot::THIRD_CAP_TABLE, slot::THIRD_THREAD)?;
+    for (slot, rights) in [
+        (slot::ETHERNET_ENDPOINT, right::RECEIVE),
+        (slot::ETHERNET, right::READ | right::WRITE),
+        (slot::ETHERNET_IRQ, right::CONTROL),
+        (slot::ETHERNET_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::FRAMES, right::READ | right::WRITE),
+        (slot::NETWORK_NOTIFICATION, right::SIGNAL),
     ] {
-        copy_into(slot::THIRD_CAP_TABLE, to, from, rights)?;
+        copy_into(slot::THIRD_CAP_TABLE, slot, slot, rights)?;
     }
-    delete(LABELLED)?;
-    only_call(slot::NETWORK_ENDPOINT)?;
+    only_call(slot::ETHERNET_ENDPOINT)?;
     start(slot::THIRD_THREAD).map(|_| ())
 }
 
-/// The same for the fourth program and the shell, on the serial line.
+/// The same for the fourth program and the network server, if the driver is still there. Returns
+/// whether it is. Without it, all calls to the network server end with `Gone`.
+pub fn start_network_server() -> Result<bool, Error> {
+    match call(slot::ETHERNET_ENDPOINT, [ethernet::ADDRESS, 0, 0, 0, 0]) {
+        Ok(_) => {}
+        Err(Error::Gone) => {
+            only_call(slot::NETWORK_ENDPOINT)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    give_console(slot::FOURTH_CAP_TABLE, slot::FOURTH_THREAD)?;
+    for (slot, rights) in [
+        (slot::NETWORK_ENDPOINT, right::RECEIVE),
+        (slot::NETWORK_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::FRAMES, right::READ | right::WRITE),
+        (slot::ETHERNET_ENDPOINT, right::SEND),
+        (slot::ETHERNET_NOTIFICATION, right::SIGNAL),
+    ] {
+        copy_into(slot::FOURTH_CAP_TABLE, slot, slot, rights)?;
+    }
+    only_call(slot::NETWORK_ENDPOINT)?;
+    start(slot::FOURTH_THREAD).map(|_| true)
+}
+
+/// Lets a program print, with this label.
+fn give_console(table: usize, number: usize) -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    label(LABELLED, slot::ENDPOINT, right::SEND, number)?;
+    copy_into(table, slot::ENDPOINT, LABELLED, right::SEND)?;
+    delete(LABELLED).map(|_| ())
+}
+
+/// The same for the fifth program and the shell, on the serial line.
 pub fn start_shell() -> Result<(), Error> {
     start_shell_instance(
-        slot::FOURTH_CAP_TABLE,
-        slot::FOURTH_THREAD,
-        slot::FOURTH_NOTIFICATION,
+        slot::FIFTH_CAP_TABLE,
+        slot::FIFTH_THREAD,
+        slot::FIFTH_NOTIFICATION,
         slot::ENDPOINT,
         4,
     )
 }
 
-/// The same for the fifth program and the shell, over the network on TCP port 23.
+/// The same for the sixth program and the shell, over the network on TCP port 23.
 pub fn start_network_shell() -> Result<(), Error> {
     start_shell_instance(
-        slot::FIFTH_CAP_TABLE,
-        slot::FIFTH_THREAD,
-        slot::FIFTH_NOTIFICATION,
+        slot::SIXTH_CAP_TABLE,
+        slot::SIXTH_THREAD,
+        slot::SIXTH_NOTIFICATION,
         slot::NETWORK_ENDPOINT,
         network::SHELL_PORT,
     )

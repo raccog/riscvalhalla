@@ -22,6 +22,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethernet"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "frames",
+ "program",
+]
+
+[[package]]
+name = "frames"
+version = "0.1.0"
+
+[[package]]
 name = "heap"
 version = "0.1.0"
 
@@ -50,6 +63,7 @@ name = "network"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "frames",
  "ip",
  "program",
 ]
@@ -73,6 +87,24 @@ dependencies = [
  "abi",
  "password",
  "program",
+]
+
+[[package]]
+name = "simulated-ethernet"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "frames",
+ "ip",
+ "program",
+ "simulated-network",
+]
+
+[[package]]
+name = "simulated-network"
+version = "0.1.0"
+dependencies = [
+ "ip",
 ]
 
 [[package]]

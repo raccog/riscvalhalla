@@ -1,6 +1,7 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
 //! it was loaded, and that its capabilities allow what they should and nothing else. Then it
-//! starts the others: the console server, by which it prints, the network server and the shell.
+//! starts the others: the console server, by which it prints, the Ethernet driver, the network
+//! server and the shells.
 
 #![no_std]
 #![no_main]
@@ -11,8 +12,8 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, inspect, label, move_slot, receive, revoke, set_timer, start,
-    start_console_server, start_network_server, start_network_shell, start_shell, table,
-    yield_turn,
+    start_console_server, start_ethernet_driver, start_network_server, start_network_shell,
+    start_shell, table,
 };
 
 const SPARE: usize = 16;
@@ -31,10 +32,11 @@ extern "C" fn _start() -> ! {
     assert_eq!(start_console_server(), Ok(()));
     assert_eq!(start(slot::SECOND_THREAD), Err(Error::BadArgument));
     // It ends at once where there is no Ethernet, and the kernel says so before anything else is said.
-    assert_eq!(start_network_server(), Ok(()));
-    yield_turn();
+    assert_eq!(start_ethernet_driver(), Ok(()));
+    let has_network = start_network_server().unwrap();
+    // Either the server is ready once it has answered, or it is gone.
     let counters = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
-    let has_network = counters != Err(Error::Gone);
+    assert_eq!(counters.is_ok(), has_network);
     if !has_network {
         let _ = writeln!(Server, "there is no network");
     }
@@ -62,27 +64,33 @@ fn check_capabilities() {
             slot::CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
-            slot::ENDPOINT | slot::ENDPOINT_2 | slot::ENDPOINT_3 | slot::NETWORK_ENDPOINT => {
-                has(kind::ENDPOINT, right::SEND | right::RECEIVE)
-            }
-            slot::UART | slot::ETHERNET => has(kind::FRAME, READ_WRITE),
+            slot::ENDPOINT
+            | slot::ENDPOINT_2
+            | slot::ENDPOINT_3
+            | slot::ETHERNET_ENDPOINT
+            | slot::NETWORK_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
+            slot::UART | slot::ETHERNET | slot::FRAMES => has(kind::FRAME, READ_WRITE),
             slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
             slot::NOTIFICATION
+            | slot::ETHERNET_NOTIFICATION
             | slot::NETWORK_NOTIFICATION
-            | slot::FOURTH_NOTIFICATION
-            | slot::FIFTH_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
+            | slot::FIFTH_NOTIFICATION
+            | slot::SIXTH_NOTIFICATION => has(kind::NOTIFICATION, SIGNAL_WAIT),
             slot::SECOND_CAP_TABLE
             | slot::THIRD_CAP_TABLE
             | slot::FOURTH_CAP_TABLE
-            | slot::FIFTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            | slot::FIFTH_CAP_TABLE
+            | slot::SIXTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::SECOND_ADDRESS_SPACE
             | slot::THIRD_ADDRESS_SPACE
             | slot::FOURTH_ADDRESS_SPACE
-            | slot::FIFTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
+            | slot::FIFTH_ADDRESS_SPACE
+            | slot::SIXTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::SECOND_THREAD
             | slot::THIRD_THREAD
             | slot::FOURTH_THREAD
-            | slot::FIFTH_THREAD => has(kind::THREAD, right::CONTROL),
+            | slot::FIFTH_THREAD
+            | slot::SIXTH_THREAD => has(kind::THREAD, right::CONTROL),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

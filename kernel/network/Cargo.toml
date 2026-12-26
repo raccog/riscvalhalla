@@ -1,4 +1,4 @@
-# The network server, which is the third program: it drives the Ethernet controller.
+# The network server, which is the fourth program: it has the IP stack.
 [package]
 name = "network"
 version = "0.1.0"
@@ -13,10 +13,11 @@ test = false
 bench = false
 
 [features]
-# The IP stack in place of the stand-in: `make kernel STACK=ip`.
-ip-stack = []
+# In place of the IP stack, what sends back test frames: `make kernel STACK=echo`.
+echo = []
 
 [dependencies]
 abi = { path = "../abi" }
+frames = { path = "../frames" }
 ip = { path = "../ip" }
 program = { path = "../program" }

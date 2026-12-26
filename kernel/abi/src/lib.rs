@@ -54,6 +54,8 @@ pub mod operation {
     /// Takes an empty slot of the caller's table, and waits for a message. The slot then has the
     /// capability to answer it, and a6 the label that it came with. a2 is to be 0.
     pub const ENDPOINT_RECEIVE: usize = 0x61;
+    /// Takes signals, bits 0 to 62, and gives them to the thread that the notification is bound to.
+    pub const NOTIFICATION_SIGNAL: usize = 0x70;
     /// Of what is bound to the caller. Waits for signals, and returns and clears them.
     pub const NOTIFICATION_WAIT: usize = 0x71;
     /// Takes the `time` for the signal `TIMER`, or all ones for none.
@@ -127,26 +129,35 @@ pub mod slot {
     pub const UART: usize = 11;
     pub const UART_IRQ: usize = 12;
     pub const NOTIFICATION: usize = 13;
-    /// What the third program is, if there is one.
+    /// What the third program is, if there is one. It is the Ethernet driver.
     pub const THIRD_CAP_TABLE: usize = 32;
     pub const THIRD_ADDRESS_SPACE: usize = 33;
     pub const THIRD_THREAD: usize = 34;
-    /// What the network server gets: where it receives requests, the Ethernet controller, its
-    /// interrupt, and a notification for that.
-    pub const NETWORK_ENDPOINT: usize = 35;
+    /// What the Ethernet driver gets: where it receives requests, the controller, its interrupt, and
+    /// a notification for that.
+    pub const ETHERNET_ENDPOINT: usize = 35;
     pub const ETHERNET: usize = 36;
     pub const ETHERNET_IRQ: usize = 37;
-    pub const NETWORK_NOTIFICATION: usize = 38;
+    pub const ETHERNET_NOTIFICATION: usize = 38;
+    /// The memory in which frames go between the driver and the network server, which both have. Each
+    /// has the other's notification too, to say that there is something new.
+    pub const FRAMES: usize = 39;
+    /// What the network server is, where it receives requests, and its notification.
+    pub const FOURTH_CAP_TABLE: usize = 40;
+    pub const FOURTH_ADDRESS_SPACE: usize = 41;
+    pub const FOURTH_THREAD: usize = 42;
+    pub const NETWORK_ENDPOINT: usize = 43;
+    pub const NETWORK_NOTIFICATION: usize = 44;
     /// What the serial shell is, and a notification for its timer.
-    pub const FOURTH_CAP_TABLE: usize = 39;
-    pub const FOURTH_ADDRESS_SPACE: usize = 40;
-    pub const FOURTH_THREAD: usize = 41;
+    pub const FIFTH_CAP_TABLE: usize = 45;
+    pub const FIFTH_ADDRESS_SPACE: usize = 46;
+    pub const FIFTH_THREAD: usize = 47;
+    pub const FIFTH_NOTIFICATION: usize = 48;
     /// What the network shell is, and a notification for its timer.
-    pub const FIFTH_CAP_TABLE: usize = 42;
-    pub const FIFTH_ADDRESS_SPACE: usize = 43;
-    pub const FIFTH_THREAD: usize = 44;
-    pub const FOURTH_NOTIFICATION: usize = 45;
-    pub const FIFTH_NOTIFICATION: usize = 46;
+    pub const SIXTH_CAP_TABLE: usize = 49;
+    pub const SIXTH_ADDRESS_SPACE: usize = 50;
+    pub const SIXTH_THREAD: usize = 51;
+    pub const SIXTH_NOTIFICATION: usize = 52;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
     /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
@@ -173,6 +184,23 @@ pub mod console {
     pub const CLOSE: usize = 5;
 }
 
+/// What the Ethernet driver is asked, in a1, or what simulates one. It answers anything else with 0.
+/// Frames go another way, by the memory `slot::FRAMES`.
+pub mod ethernet {
+    /// Answers with the MAC address, the first of its six numbers highest.
+    pub const ADDRESS: usize = 1;
+    /// Turns the controller on. Answers with 1.
+    pub const START: usize = 2;
+    /// Answers as to `network::COUNTERS`.
+    pub const COUNTERS: usize = 3;
+    /// Has it fault, in the kernels that test.
+    pub const FAULT: usize = 4;
+    /// The signals of its notification: from the controller, and from the network server, which has
+    /// something to send or has made room.
+    pub const INTERRUPT: usize = 1 << 0;
+    pub const NEWS: usize = 1 << 1;
+}
+
 /// What the network server is asked, in a1. It answers anything else with 0. It is to have the
 /// console server's requests too, for connections, so these are apart from them.
 pub mod network {
@@ -184,6 +212,8 @@ pub mod network {
     pub const COUNTERS: usize = 64;
     /// Has it fault, in the kernels that test.
     pub const FAULT: usize = 65;
+    /// The signal of its notification by which the driver says that there is something new.
+    pub const NEWS: usize = 1 << 0;
     /// Label for the network server's endpoint that names no TCP port, allowing only status
     /// requests.
     pub const NO_PORT: usize = 1 << 16;

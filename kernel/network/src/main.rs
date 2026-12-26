@@ -1,5 +1,6 @@
-//! The network server: it drives the Ethernet controller, with the IP stack in the same program. It
-//! waits in one place, for requests, for frames, and for the time that the stack asks for.
+//! The network server, which has the IP stack. The frames come from the Ethernet driver, or from what
+//! simulates one: it cannot tell. It waits in one place, for requests, for frames, and for the time
+//! that the stack asks for.
 //!
 //! While frames can come, it must not print: it would then wait for the console server, which other
 //! programs can keep from running for longer than the buffers last.
@@ -7,23 +8,21 @@
 #![no_std]
 #![no_main]
 
-mod ethernet;
-mod loopback;
-#[cfg(not(feature = "ip-stack"))]
+#[cfg(feature = "echo")]
 mod stand_in;
 
 use core::fmt::Write;
 
-use abi::{DEVICES, TIME_HZ, TIMER, console, network, right, slot};
-use ethernet::{Ethernet, MAC};
-use ip::Connection;
-#[cfg(feature = "ip-stack")]
+use abi::{DEVICES, TIME_HZ, TIMER, console, ethernet, network, right, slot};
+use frames::Shared;
+#[cfg(not(feature = "echo"))]
 use ip::Stack;
+use ip::{Connection, FRAME, Link};
 use program::{
-    Message, Received, Server, acknowledge, bind_irq, bind_thread, bytes, exit, map, move_slot,
-    receive, reply, time, words,
+    Message, Received, Server, bind_thread, bytes, call, exit, map, move_slot, receive, reply,
+    signal, time, words,
 };
-#[cfg(not(feature = "ip-stack"))]
+#[cfg(feature = "echo")]
 use stand_in::Stack;
 
 /// Where the capability to answer comes, and from which slot on parked replies live.
@@ -75,8 +74,35 @@ impl Pending {
     }
 }
 
+/// The way to the driver.
+struct Frames {
+    received: frames::Consumer<'static, 32>,
+    to_send: frames::Producer<'static, 10>,
+}
+
+const _: () = assert!(FRAME == frames::FRAME);
+
+impl Link for Frames {
+    fn receive(&mut self, frame: &mut [u8; FRAME]) -> Option<usize> {
+        self.received.receive(frame)
+    }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        self.to_send.send(frame)
+    }
+}
+
+impl Frames {
+    fn tell_driver(&mut self) {
+        // Both, as each forgets it then.
+        if self.to_send.take_news() | self.received.take_news() {
+            let _ = signal(slot::ETHERNET_NOTIFICATION, ethernet::NEWS);
+        }
+    }
+}
+
 struct NetServer {
-    link: Ethernet,
+    link: Frames,
     sessions: [Option<Session>; MAX_SESSIONS],
     /// Oldest waiting requests first, each paired with its parked reply slot.
     waiting: [Option<(Pending, usize)>; MOST_WAITING],
@@ -85,30 +111,33 @@ struct NetServer {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
-    let ready = map(slot::ETHERNET, DEVICES.start, right::READ | right::WRITE)
+    let ready = map(slot::FRAMES, DEVICES.start, right::READ | right::WRITE)
         .and_then(|()| bind_thread(slot::NETWORK_NOTIFICATION));
     if ready.is_err() {
         exit(2)
     }
-    // SAFETY: the controller is mapped there now, and only this uses it.
-    let mut link = unsafe { Ethernet::new(DEVICES.start) };
-    if bind_irq(slot::ETHERNET_IRQ, slot::NETWORK_NOTIFICATION, 0).is_err() {
-        exit(2)
-    }
-    if option_env!("SCENARIO") == Some("loopback") {
-        let count = loopback::run(&mut link);
-        let _ = writeln!(Server, "{count} frames came back unchanged");
-        exit(0)
-    }
+    // SAFETY: the kernel has made it for this, and it is mapped there now.
+    let shared = unsafe { Shared::at(DEVICES.start) };
+    let link = Frames {
+        received: frames::Consumer::new(&shared.received),
+        to_send: frames::Producer::new(&shared.to_send),
+    };
+    let [address, ..] = ask_driver(ethernet::ADDRESS);
+    let [_, _, mac @ ..] = (address as u64).to_be_bytes();
     let _ = writeln!(Server, "the network server is ready");
-    link.turn_on();
-    serve(link)
+    ask_driver(ethernet::START);
+    serve(link, mac)
 }
 
-fn serve(link: Ethernet) -> ! {
+/// Without a driver there is no network, and whoever asks for it is to be told so.
+fn ask_driver(request: usize) -> Message {
+    call(slot::ETHERNET_ENDPOINT, [request, 0, 0, 0, 0]).unwrap_or_else(|_| exit(1))
+}
+
+fn serve(link: Frames, mac: [u8; 6]) -> ! {
     // Keep `stack` out of the `NetServer` struct literal so it is initialized in place on the
     // stack without a second temporary copy.
-    let mut stack = Stack::new(MAC, time() as u64);
+    let mut stack = Stack::new(mac, time() as u64);
     let mut server = NetServer {
         link,
         sessions: [None; MAX_SESSIONS],
@@ -117,8 +146,7 @@ fn serve(link: Ethernet) -> ! {
     };
     let mut timer = None;
     loop {
-        // Before acknowledging the interrupt: a frame that arrives after the last poll sets
-        // INT_SOURCE again.
+        // A frame that comes after the last poll comes with a signal, which ends the wait below.
         let now = microseconds();
         let mut next = stack.poll(&mut server.link, now);
         server.expire_idle(&mut stack, now);
@@ -133,7 +161,7 @@ fn serve(link: Ethernet) -> ! {
             let at = deadline.map_or(usize::MAX, microseconds_to_ticks);
             let _ = program::set_timer(slot::NETWORK_NOTIFICATION, at);
         }
-        let _ = acknowledge(slot::ETHERNET_IRQ);
+        server.link.tell_driver();
         match receive(slot::NETWORK_ENDPOINT, REPLY) {
             Ok(Received::Message(message, label)) => {
                 if let Some(answer) = server.request(&mut stack, message, label, microseconds()) {
@@ -144,7 +172,6 @@ fn serve(link: Ethernet) -> ! {
                 if signals & TIMER != 0 {
                     timer = None;
                 }
-                server.link.clear_interrupts();
             }
             // What it needs was taken away.
             Err(_) => exit(1),
@@ -228,20 +255,13 @@ impl NetServer {
         label: usize,
         now: u64,
     ) -> Option<Message> {
-        let counters = self.link.counters;
         match (request % 256, request / 256) {
             (console::LABEL, 0) => Some(number(label)),
             (network::ADDRESS, 0) => {
                 let address = stack.address().map_or(0, u32::from_be_bytes);
                 Some(number(address as usize))
             }
-            (network::COUNTERS, 0) => Some([
-                counters.received,
-                counters.sent,
-                counters.damaged,
-                counters.overruns,
-                0,
-            ]),
+            (network::COUNTERS, 0) => Some(ask_driver(ethernet::COUNTERS)),
             // Only in the kernels that test, as anybody can ask for it.
             (network::FAULT, 0) if option_env!("SCENARIO").is_some() => {
                 // SAFETY: there is nothing, so this traps, which is what it is for.

@@ -1,11 +1,13 @@
 //! Checks the driver with the PHY's loopback, which sends back what it gets, and needs no cable.
 //! The frames are of all kinds of lengths, as in `tests/soc/ethernet.c`.
 
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 use abi::{TIME_HZ, TIMER, slot};
-use ip::{Buffer, FRAME, Link};
+use frames::{FRAME, Words};
 use program::{Received, acknowledge, receive, set_timer, time};
 
-use crate::ethernet::{Ethernet, MAC};
+use crate::controller::{Ethernet, MAC};
 
 const FRAMES: usize = 400;
 /// No more are on their way than there are buffers for.
@@ -37,18 +39,20 @@ fn set_mode(link: &Ethernet, address: usize, mode: u32) {
 }
 
 /// Returns its length.
-fn fill(Buffer(frame): &mut Buffer, number: usize) -> usize {
+fn fill(frame: &Words, number: usize) -> usize {
     let mut seed = number as u64;
-    // SAFETY: any bytes are a u64.
-    let (_, words, end) = unsafe { frame.align_to_mut::<u64>() };
-    for word in words {
+    for word in frame {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        *word = seed ^ seed >> 32;
+        word.store(seed ^ seed >> 32, Relaxed);
     }
-    end.copy_from_slice(&[number as u8, !number as u8]);
-    frame[..6].copy_from_slice(&MAC);
+    let [a, b, c, d, e, f] = MAC;
+    let first = frame[0].load(Relaxed) & 0xffff << 48;
+    frame[0].store(
+        first | u64::from_le_bytes([a, b, c, d, e, f, 0, 0]),
+        Relaxed,
+    );
     match number {
         0..60 => 60 + number,
         _ if number.is_multiple_of(16) => FRAME,
@@ -72,20 +76,24 @@ pub fn run(link: &mut Ethernet) -> usize {
     came_back
 }
 
-/// By words, as a byte at a time takes longer than all the rest.
-fn is_same(Buffer(a): &Buffer, Buffer(b): &Buffer, length: usize) -> bool {
-    // SAFETY: as above.
-    let [(_, a, a_end), (_, b, b_end)] =
-        [a, b].map(|bytes| unsafe { bytes[..length].align_to::<u64>() });
-    a.iter().eq(b) && a_end == b_end
+fn is_same(a: &Words, b: &Words, length: usize) -> bool {
+    a.iter().zip(b).enumerate().all(|(at, (a, b))| {
+        let differ = a.load(Relaxed) ^ b.load(Relaxed);
+        // Behind the end is something else.
+        match length.saturating_sub(8 * at) {
+            0 => true,
+            rest @ 1..8 => differ << (64 - 8 * rest) == 0,
+            _ => differ == 0,
+        }
+    })
 }
 
 fn exchange(link: &mut Ethernet) -> usize {
-    let (mut out, mut back) = (Buffer([0; FRAME]), Buffer([0; FRAME]));
+    let [out, back]: [Words; 2] = [const { [const { AtomicU64::new(0) }; _] }; 2];
     let (mut sent, mut received) = (0, 0);
     loop {
-        while let Some(length) = link.receive(&mut back.0) {
-            if length != fill(&mut out, received) || !is_same(&back, &out, length) {
+        while let Some(length) = link.receive(&back) {
+            if length != fill(&out, received) || !is_same(&back, &out, length) {
                 return received;
             }
             received += 1;
@@ -94,14 +102,14 @@ fn exchange(link: &mut Ethernet) -> usize {
             return received;
         }
         while sent < FRAMES && sent - received < MOST {
-            let length = fill(&mut out, sent);
-            if !link.send(&out.0[..length]) {
+            let length = fill(&out, sent);
+            if !link.send(&out, length) {
                 break;
             }
             sent += 1;
         }
-        let _ = set_timer(slot::NETWORK_NOTIFICATION, time() + TIME_HZ / 20);
-        match receive(slot::NETWORK_ENDPOINT, crate::REPLY) {
+        let _ = set_timer(slot::ETHERNET_NOTIFICATION, time() + TIME_HZ / 20);
+        match receive(slot::ETHERNET_ENDPOINT, crate::REPLY) {
             Ok(Received::Signals(signals)) if signals & TIMER == 0 => {
                 link.clear_interrupts();
                 let _ = acknowledge(slot::ETHERNET_IRQ);

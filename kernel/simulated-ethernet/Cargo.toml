@@ -1,0 +1,20 @@
+# What takes the place of the Ethernet driver, as the third program, where there is no controller.
+[package]
+name = "simulated-ethernet"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "../program/link.rs"
+
+[[bin]]
+name = "simulated-ethernet"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+frames = { path = "../frames" }
+ip = { path = "../ip" }
+program = { path = "../program" }
+simulated-network = { path = "../simulated-network" }

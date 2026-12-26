@@ -105,7 +105,7 @@ controller, and a shell, where `help` lists the commands. It needs Rust's bare-m
     rustup target add riscv64imac-unknown-none-elf
     make kernel                            # target/kernel.elf
     make kernel PASSWORD_FILE=<file>       # with a login, see "The login password" in AGENTS.md
-    make kernel STACK=ip                   # with the IP stack in kernel/ip, not the test echo
+    make kernel STACK=echo                 # sends back test frames, without the IP stack
     make ip-tests                          # test that stack on this machine
     make kernel-tests                      # boot it on two cores, in the simulator and in Verilator
     make run-kernel                        # build it and run it in this terminal; Ctrl-A x quits

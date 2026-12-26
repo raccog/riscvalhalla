@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """Sends test frames to the board, and says which of them come back.
 
-The microkernel sends back every frame of EtherType 0x88b5, which is reserved for experiments, with
-the addresses swapped. To send those takes root, so what it does as root, and what it can be
+The microkernel, if it is built with STACK=echo, sends back every frame of EtherType 0x88b5, which is
+reserved for experiments, with the addresses swapped. To send those takes root, so what it does as root, and what it can be
 asked for, is little:
 
 - As root it opens one raw socket for that type, and then gives root up for good, before it looks
@@ -13,7 +13,7 @@ asked for, is little:
 - It gets only frames of that type, and only tells how many were right.
 - It writes no file and runs no other program.
 
-The board has to be running target/kernel.elf:
+The board has to be running target/kernel.elf from `make kernel STACK=echo`:
 
     sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100
 """

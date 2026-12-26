@@ -2,8 +2,9 @@
 //! copied: it cannot reach any other.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::Ordering::Relaxed;
 
-use ip::{FRAME, Link};
+use frames::{FRAME, Words};
 
 /// What is on.
 const MODER: usize = 0x00;
@@ -134,8 +135,9 @@ fn wrap(i: usize) -> u32 {
     }
 }
 
-impl Link for Ethernet {
-    fn receive(&mut self, frame: &mut [u8; FRAME]) -> Option<usize> {
+impl Ethernet {
+    /// Copies out the oldest frame that has come. Returns its length.
+    pub fn receive(&mut self, frame: &Words) -> Option<usize> {
         loop {
             let i = SENDERS + self.next_to_receive;
             let status = self.read(descriptor(i));
@@ -146,7 +148,11 @@ impl Link for Ethernet {
             // It takes some that are longer than they may be.
             let good = status & ERRORS == 0 && length <= FRAME;
             if good {
-                copy_from(self.packet(i), &mut frame[..length]);
+                let packet = self.packet(i);
+                for (at, word) in frame.iter().enumerate().take(length.div_ceil(8)) {
+                    // SAFETY: a buffer is longer than a frame.
+                    word.store(unsafe { read_volatile(packet.add(at)) }, Relaxed);
+                }
                 self.counters.received += 1;
             } else {
                 self.counters.damaged += 1;
@@ -159,57 +165,21 @@ impl Link for Ethernet {
         }
     }
 
-    fn send(&mut self, frame: &[u8]) -> bool {
+    /// Returns false if there is no room now. The frame is not longer than `FRAME`.
+    pub fn send(&mut self, frame: &Words, length: usize) -> bool {
         let i = self.next_to_send;
-        if frame.len() > FRAME || self.read(descriptor(i)) & READY != 0 {
+        if self.read(descriptor(i)) & READY != 0 {
             return false;
         }
-        copy_to(self.packet(i), frame);
-        let length = (frame.len() as u32) << 16;
-        self.write(descriptor(i), length | READY | INTERRUPT | wrap(i));
+        let packet = self.packet(i);
+        for (at, word) in frame.iter().enumerate().take(length.div_ceil(8)) {
+            // SAFETY: as above.
+            unsafe { write_volatile(packet.add(at), word.load(Relaxed)) };
+        }
+        let status = (length as u32) << 16 | READY | INTERRUPT | wrap(i);
+        self.write(descriptor(i), status);
         self.next_to_send = (i + 1) % SENDERS;
         self.counters.sent += 1;
         true
-    }
-}
-
-/// Without a byte at a time if the frame is aligned.
-fn copy_from(mut packet: *const u64, frame: &mut [u8]) {
-    let mut next = || {
-        // SAFETY: a buffer is longer than a frame.
-        let word = unsafe { read_volatile(packet) };
-        packet = packet.wrapping_add(1);
-        word
-    };
-    // SAFETY: any bytes are a u64.
-    let (before, words, after) = unsafe { frame.align_to_mut::<u64>() };
-    if before.is_empty() {
-        words.iter_mut().for_each(|word| *word = next());
-        after.copy_from_slice(&next().to_le_bytes()[..after.len()]);
-    } else {
-        for bytes in frame.chunks_mut(8) {
-            bytes.copy_from_slice(&next().to_le_bytes()[..bytes.len()]);
-        }
-    }
-}
-
-fn copy_to(mut packet: *mut u64, frame: &[u8]) {
-    let mut put = |word| {
-        // SAFETY: as above.
-        unsafe { write_volatile(packet, word) };
-        packet = packet.wrapping_add(1);
-    };
-    let word = |bytes: &[u8]| {
-        let mut all = [0; 8];
-        all[..bytes.len()].copy_from_slice(bytes);
-        u64::from_le_bytes(all)
-    };
-    // SAFETY: as above.
-    let (before, words, after) = unsafe { frame.align_to::<u64>() };
-    if before.is_empty() {
-        words.iter().for_each(|&word| put(word));
-        put(word(after));
-    } else {
-        frame.chunks(8).for_each(|bytes| put(word(bytes)));
     }
 }

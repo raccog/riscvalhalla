@@ -166,7 +166,23 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         }
     }
 
-    /// Only interrupts are urgent. Otherwise every program with a timer could get ahead of others.
+    /// The running thread gives another these signals. If it is urgent, so is the other: that one
+    /// goes on with the work that the interrupt began, and in the same limit.
+    pub fn give_signals(
+        &self,
+        notification: &'a Notification<'a>,
+        signals: usize,
+    ) -> Result<(), Error> {
+        if signals == 0 || signals & TIMER != 0 {
+            return Err(Error::BadArgument);
+        }
+        let urgent = (self.running()).is_some_and(|thread| thread.urgent.get());
+        self.signal(notification, signals, urgent);
+        Ok(())
+    }
+
+    /// Only interrupts are urgent, and what they lead to. Otherwise every program with a timer could
+    /// get ahead of others.
     fn signal(&self, notification: &'a Notification<'a>, signals: usize, urgent: bool) {
         (notification.signals).set(notification.signals.get() | signals);
         let Some((thread, _)) = notification.bound.get() else {

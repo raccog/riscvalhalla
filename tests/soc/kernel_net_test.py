@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Tests the network server of the microkernel in the simulation of the whole design.
+"""Tests the Ethernet driver and the network server of the microkernel in the simulation of the whole design.
 
     tests/soc/kernel_net_test.py target/soc/sim2/Vsoc target
 
 Each kernel boots over the network of netboot_test.py, so its driver finds the controller as the
 boot ROM has left it. The network then sends frames of an EtherType for experiments, 0x88b5,
-which the server sends back with the addresses swapped. The kernel with the IP stack gets visitors
-on TCP port 23 instead, who log in.
+which most of them send back with the addresses swapped. The one with the IP stack gets visitors on
+TCP port 23 instead, who log in.
 """
 import argparse
 import concurrent.futures
@@ -156,7 +156,7 @@ def expect(what, got, want):
 
 
 def echoes(board, network, rng):
-    """The kernel as it is used: frames come back while keys do too, and only those that should."""
+    """The kernel as it is used, but with the echo: frames come back while keys do too, and only those that should."""
     wait_for(board, READY, 300)
     wait_for(board, b"> ", 60)
     board.line.write(b"k")
@@ -217,7 +217,7 @@ def beside_a_busy_program(board, network, rng):
     expect("of a few, lost", lost, 0)
     board.line.write(b"f")
     said = wait_for(board, b"this goes on\r\n", 60)
-    if b"program 3 was stopped: load page fault" not in said:
+    if b"program 4 was stopped: load page fault" not in said:
         raise Error(f"the kernel said {said!r}")
     board.line.write(b"x")
     wait_for(board, b"no such key\r\n", 60)
@@ -225,6 +225,21 @@ def beside_a_busy_program(board, network, rng):
     network.put(sent[0])
     time.sleep(1)
     expect("after the end", network.back, [])
+
+
+def driver_faults(board, network, rng):
+    """The network server goes with the driver, and nothing else does."""
+    wait_for(board, b"tell me what to do\r\n", 300)
+    network.put(frame(rng, 100))
+    if not network.wait_for_back(1):
+        raise Error("no frame came back")
+    board.line.write(b"d")
+    said = wait_for(board, b"this goes on\r\n", 60)
+    if (b"program 3 was stopped: load page fault" not in said
+            or b"program 4 exited with 1" not in said):
+        raise Error(f"the kernel said {said!r}")
+    board.line.write(b"x")
+    wait_for(board, b"no such key\r\n", 60)
 
 
 def loopback(board, network, rng):
@@ -268,7 +283,8 @@ def main():
     parser.add_argument("--seeds", type=int, default=1, help="how often (%(default)s)")
     parser.add_argument("--only", nargs="+", metavar="KERNEL", help="such as kernel-loopback")
     args = parser.parse_args()
-    tests = [("kernel", echoes), ("kernel-network", beside_a_busy_program),
+    tests = [("kernel-echo", echoes), ("kernel-network", beside_a_busy_program),
+             ("kernel-network", driver_faults),
              ("kernel-loopback", loopback), ("kernel-net-login", logs_in),
              ("kernel-net-login", hang_up)]
     tests = [test for test in tests if test[0] in (args.only or [test[0]])]

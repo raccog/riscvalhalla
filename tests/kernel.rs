@@ -19,8 +19,8 @@ program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
 there is no network
 hello from user mode, by way of the console server
 > ";
-/// The end of that, which is the shell's prompt. The network server ends at the first use of the
-/// Ethernet controller, as the simulator has none, and `without_pc` leaves out where that is.
+/// The end of that, which is the shell's prompt. The Ethernet driver ends at the first use of the
+/// controller, as the simulator has none, and `without_pc` leaves out where that is.
 const READY: &str = "by way of the console server\n> ";
 /// What is typed there, and what comes back.
 const TYPED: &str = "echo abc\r";
@@ -198,6 +198,35 @@ fn boots_in_the_simulator() {
     }
 }
 
+/// With a program that simulates the Ethernet controller, the board gets an address, and is pinged:
+/// it sends DISCOVER, REQUEST, an answer to ARP and one to the ping, and gets as many.
+#[test]
+fn has_a_simulated_network() {
+    const NET: &str = "net\naddress 10.0.2.15\n\
+        4 frames received, 4 sent, 0 damaged, and some lost 0 times\n> ";
+    let start = "the network server is ready\nhello from user mode, by way of the console server\n> ";
+    let elf = load("kernel-simulated.elf");
+    let mut harts = Harts::new(system(&elf), 2);
+    run_until(&mut harts, "done", has_said(READY));
+    run_on(&mut harts);
+    type_in(&mut harts.current().bus, "net\r");
+    let said = run_on(&mut harts);
+    assert_eq!(said, format!("{BEFORE}{start}{NET}"));
+
+    // On the cores, it does so in lockstep.
+    let mut core = two_cores(system(&elf), 1);
+    let mut typed = false;
+    while core.cycles() < 2 * MAX_CYCLES {
+        core.step().unwrap_or_else(|message| panic!("{message}"));
+        if !typed && core.cycles() > MAX_CYCLES {
+            type_in(&mut core.machine.system.bus, "net\r");
+            typed = true;
+        }
+    }
+    let said = output(&core.machine.system.bus);
+    assert_eq!(said, format!("{BEFORE}{start}{NET}"), "on the RTL");
+}
+
 /// The `run` binary, on two harts and on two cores: what the kernel says comes out, and what is
 /// typed goes in.
 #[test]
@@ -333,7 +362,7 @@ fn runs_commands() {
     assert_eq!(session.run("caps\r"), caps);
     let uptime = session.run("uptime\r");
     assert!(uptime.starts_with("uptime\n0:00:"), "{uptime}");
-    // The network server was stopped at the start.
+    // The Ethernet driver was stopped at the start.
     assert_eq!(session.run("net\r"), "net\nthere is no network\n");
     let unknown = "there is no such command; try help\n";
     assert_eq!(session.run("caps2\r"), format!("caps2\n{unknown}"));
@@ -428,9 +457,14 @@ fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>)
 /// Every page that the first program can reach or that the kernel has beside it.
 #[test]
 fn maps_no_more_than_it_should() {
-    let programs = ["init.elf", "console.elf", "network.elf", "shell.elf"];
+    let programs = ["init.elf", "console.elf", "ethernet.elf"];
     for (number, program) in (1..).zip(programs) {
-        check_pages(number, &load(program));
+        check_pages("kernel.elf", number, &load(program));
+    }
+    // Which has what kernel.elf starts only with a network.
+    let programs = ["simulated-ethernet.elf", "network.elf", "shell.elf"];
+    for (number, program) in (3..).zip(programs) {
+        check_pages("kernel-simulated.elf", number, &load(program));
     }
 
     // Once it runs, the console server has the UART, and nothing else more.
@@ -455,11 +489,11 @@ fn in_program(hart: &Hart, number: u64) -> bool {
 }
 
 /// As the program with this number starts.
-fn check_pages(number: u64, program: &Elf) {
+fn check_pages(kernel: &str, number: u64, program: &Elf) {
     const CODE: u64 = 0x6b;
     const CONSTANTS: u64 = 0x63;
     const DATA: u64 = 0xe7;
-    let elf = kernel();
+    let elf = load(kernel);
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "in user mode", |hart| in_program(hart, number));
     let hart = harts.current();
@@ -600,7 +634,7 @@ fn boot_on_two_cores(elf: &Elf, latency: u64) {
     // own interrupts, so they do not trap.
     assert_eq!(traps.remove(&(0, true, 3)), Some(1));
     assert!(traps.remove(&(0, false, 8)) > Some(80), "{traps:?}");
-    assert_eq!(traps.remove(&(0, false, 7)), Some(1), "the network server");
+    assert_eq!(traps.remove(&(0, false, 7)), Some(1), "the Ethernet driver");
     // The UART's, and the end of a turn, can come while a program runs, but need not.
     traps.retain(|&(core, interrupt, cause), _| core == 1 || !interrupt || !matches!(cause, 5 | 9));
     assert_eq!(traps, BTreeMap::new());
@@ -823,7 +857,7 @@ fn refuses_system_calls() {
         (last(call(0, 13, &[])), bad_argument),
         (last(call(-1, 13, &[])), bad_argument),
         (last(call(0x20, 13, &[1])), bad_argument),
-        (last(call(0x70, 13, &[1])), bad_argument),
+        (last(call(0x73, 13, &[1])), bad_argument),
         (last(call(-1, 4, &[])), bad_slot),
         // Slots that there are not.
         (last(call(0x72, 64, &[1])), bad_slot),
@@ -848,6 +882,7 @@ fn refuses_system_calls() {
         (last(call(0x50, 11, &[3, 0, 1])), wrong_kind),
         (last(call(0x51, 13, &[])), wrong_kind),
         (last(call(0x60, 13, &[])), wrong_kind),
+        (last(call(0x70, 12, &[1])), wrong_kind),
         (last(call(0x71, 12, &[])), wrong_kind),
         (last(call(0x72, 11, &[1])), wrong_kind),
         (last(call(0x80, 13, &[13, 1])), wrong_kind),
@@ -856,6 +891,7 @@ fn refuses_system_calls() {
         (last(call(0x61, 1, &[16])), wrong_kind),
         (last(call(0x90, 5, &[])), wrong_kind),
         // The right comes before the arguments.
+        (vec![copy(2), call(0x70, 16, &[0])], no_right),
         (vec![copy(1), call(0x71, 16, &[])], no_right),
         (vec![copy(1), call(0x72, 16, &[1])], no_right),
         (vec![copy(1), call(0x33, 3, &[16])], no_right),
@@ -915,7 +951,11 @@ fn refuses_system_calls() {
         (last(call(0x80, 12, &[13, -1])), bad_argument),
         (last(copy(0x100)), bad_argument),
         (last(call(0x11, 1, &[13, 13])), slot_in_use),
+        // The highest signal is the timer's.
+        (last(call(0x70, 13, &[0])), bad_argument),
+        (last(call(0x70, 13, &[-1])), bad_argument),
         // And some that are right.
+        (last(call(0x70, 13, &[1])), 0),
         (last(copy(3)), 0),
         (vec![copy(1), call(0x13, 1, &[16])], 0),
     ];

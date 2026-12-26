@@ -1,0 +1,9 @@
+# The memory in which frames go between the Ethernet driver and the network server.
+[package]
+name = "frames"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+doctest = false

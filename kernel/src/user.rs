@@ -8,7 +8,7 @@ use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
 use capability::{Capability, Frame, Object, Table};
 
-use crate::memory::{PAGE, allocate, physical, pointer};
+use crate::memory::{PAGE, allocate, allocate_pages, physical, pointer};
 use crate::paging::{self, AddressSpace, Permissions, USER_ADDRESSES};
 use crate::trap::{INTERRUPT, describe};
 use crate::{plic, println, syscall, this_core, timer, trap};
@@ -69,8 +69,11 @@ const UART_IRQ: usize = 10;
 const ETHERNET: Frame = Frame::new(0x1009_0000, 16);
 const ETHERNET_IRQ: usize = 7;
 
+/// What the Ethernet driver and the network server share.
+const FRAMES_PAGES: usize = 16;
+
 /// Where the first program has what each program is: its table, address space and thread.
-const PROGRAMS: [[usize; 3]; 5] = [
+const PROGRAMS: [[usize; 3]; 6] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -91,6 +94,11 @@ const PROGRAMS: [[usize; 3]; 5] = [
         slot::FIFTH_CAP_TABLE,
         slot::FIFTH_ADDRESS_SPACE,
         slot::FIFTH_THREAD,
+    ],
+    [
+        slot::SIXTH_CAP_TABLE,
+        slot::SIXTH_ADDRESS_SPACE,
+        slot::SIXTH_THREAD,
     ],
 ];
 const _: () = assert!(OTHERS.len() < PROGRAMS.len());
@@ -130,6 +138,7 @@ pub fn run() -> ! {
         slot::ENDPOINT,
         slot::ENDPOINT_2,
         slot::ENDPOINT_3,
+        slot::ETHERNET_ENDPOINT,
         slot::NETWORK_ENDPOINT,
     ] {
         let endpoint = Object::Endpoint(place(Endpoint::new()), 0);
@@ -153,11 +162,14 @@ pub fn run() -> ! {
     let slots = [
         slot::ETHERNET,
         slot::ETHERNET_IRQ,
-        slot::NETWORK_NOTIFICATION,
+        slot::ETHERNET_NOTIFICATION,
     ];
     create_device(slots, ETHERNET, ETHERNET_IRQ);
-    create_notification(slot::FOURTH_NOTIFICATION);
+    let frames = Frame::new(allocate_pages(FRAMES_PAGES), FRAMES_PAGES);
+    create(slot::FRAMES, Object::Frame(frames), read_write);
+    create_notification(slot::NETWORK_NOTIFICATION);
     create_notification(slot::FIFTH_NOTIFICATION);
+    create_notification(slot::SIXTH_NOTIFICATION);
 
     scheduler.start(first).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

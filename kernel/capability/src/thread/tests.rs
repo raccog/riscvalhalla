@@ -64,6 +64,9 @@ impl Random {
     }
 }
 
+/// The signal that threads give each other here.
+const GIVEN: usize = 1 << 40;
+
 /// What a thread waits for, as the test sees it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Waits {
@@ -82,6 +85,7 @@ struct Counts {
     slots_in_use: usize,
     stuck: usize,
     signalled: usize,
+    given: usize,
     waited: usize,
     waits_gone: usize,
     released: usize,
@@ -279,16 +283,22 @@ impl World {
                 }
             }
             (0..60, Some(Object::Notification(notification))) => {
-                match random.below(4) {
+                let same = |of: &&Notification<'static>| std::ptr::eq(*of, notification);
+                let number = self.notifications.iter().position(same).unwrap();
+                match random.below(6) {
                     0 | 1 => {
                         let bound = scheduler.bind_thread(a, notification);
                         assert!(matches!(bound, Ok(()) | Err(Error::SlotInUse)));
                     }
                     2 => {
                         let time = self.time + random.below(4 * PERIOD);
-                        let same = |of: &&Notification<'static>| std::ptr::eq(*of, notification);
-                        self.timers[self.notifications.iter().position(same).unwrap()] = time;
+                        self.timers[number] = time;
                         scheduler.set_timer(notification, time);
+                    }
+                    3 | 4 => {
+                        self.signals[number] |= GIVEN;
+                        scheduler.give_signals(notification, GIVEN).unwrap();
+                        counts.given += 1;
                     }
                     _ => scheduler.unbind_thread(),
                 }
@@ -688,6 +698,7 @@ fn loses_no_thread_and_no_message() {
         slots_in_use,
         stuck,
         signalled,
+        given,
         waited,
         waits_gone,
         released,
@@ -704,6 +715,7 @@ fn loses_no_thread_and_no_message() {
         slots_in_use,
         stuck,
         signalled,
+        given,
         waited,
         waits_gone,
         released,
@@ -934,6 +946,47 @@ fn leaves_the_turn_to_the_client() {
         // The next is whoever has waited, and it has a whole turn less what it has had.
         assert_eq!(running(), 2);
         assert_eq!(had[1], TURN);
+    }
+}
+
+/// What an interrupt began goes on in the thread that the driver tells of it, in the same share. One
+/// that is not urgent does not make others so.
+#[test]
+fn hands_on_that_it_is_urgent() {
+    let world = World::new();
+    let scheduler = world.scheduler;
+    let running = || scheduler.running().unwrap().id;
+    let [driver, server] = world.notifications;
+    let slot = |id: usize, number| world.threads[id].table.slot(number).unwrap();
+    let slots = [slot(0, IRQS), slot(0, NOTIFICATIONS)];
+    scheduler.bind_thread(slots[1], driver).unwrap();
+    scheduler.bind_irq(world.irqs[0], driver, 1, slots).unwrap();
+    let wait_0 = || scheduler.wait_for_signals(slots[1], driver);
+    assert_eq!(wait_0(), Ok(None));
+    let by = slot(1, NOTIFICATIONS + 1);
+    scheduler.bind_thread(by, server).unwrap();
+    assert_eq!(scheduler.wait_for_signals(by, server), Ok(None));
+    assert_eq!(running(), 2);
+
+    scheduler.interrupt(0);
+    scheduler.schedule();
+    assert_eq!(running(), 0);
+    scheduler.clock(SHARE / 4);
+    scheduler.give_signals(server, 2).unwrap();
+    scheduler.schedule();
+    assert_eq!(running(), 0);
+    assert_eq!(wait_0(), Ok(None));
+    // Before those that were ready, and only for the rest of the share.
+    assert_eq!((running(), scheduler.deadline()), (1, SHARE));
+    assert_eq!(scheduler.wait_for_signals(by, server), Ok(None));
+
+    assert_eq!(running(), 2);
+    scheduler.give_signals(server, 2).unwrap();
+    scheduler.schedule();
+    assert_eq!(running(), 2);
+    for wrong in [0, TIMER, TIMER | 1] {
+        let given = scheduler.give_signals(server, wrong);
+        assert_eq!(given, Err(Error::BadArgument));
     }
 }
 

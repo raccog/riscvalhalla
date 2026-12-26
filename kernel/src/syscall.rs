@@ -89,6 +89,12 @@ impl Call<'_> {
                 };
                 self.frame(capability, self.thread.table.slot(slot)?, frame)
             }
+            operation::NOTIFICATION_SIGNAL => {
+                let (_, notification) = self.notification(slot, right::SIGNAL)?;
+                self.scheduler
+                    .give_signals(notification, self.arguments[0])?;
+                Ok(Outcome::Done(0))
+            }
             operation::NOTIFICATION_WAIT | operation::NOTIFICATION_SET_TIMER => {
                 let (slot, notification) = self.notification(slot, right::WAIT)?;
                 if self.operation == operation::NOTIFICATION_SET_TIMER {

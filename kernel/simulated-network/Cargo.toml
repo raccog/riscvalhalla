@@ -1,0 +1,14 @@
+# The network that `simulated-ethernet` has behind it. It makes no system calls, so that `cargo test`
+# can run it on the host.
+[package]
+name = "simulated-network"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+ip = { path = "../ip" }

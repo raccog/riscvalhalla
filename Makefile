@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-testers kernel-tests kernel-net-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests ip-tests rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -90,8 +90,8 @@ linux-rtl:
 #
 # RUN_ARGS takes its options, such as --rtl, which runs it on the SystemVerilog core.
 run-kernel: ISA := rtl
-run-kernel: ELF := target/kernel.elf
-run-kernel: kernel
+run-kernel: ELF := target/kernel-simulated.elf
+run-kernel: kernel-simulated
 run run-kernel:
 	@cargo build --quiet --release $(if $(filter --rtl,$(RUN_ARGS)),--features rtl) --bin run
 	./$(RUN_BIN) --isa $(ISA) --harts $(HARTS) $(RUN_ARGS) $(ELF)
@@ -218,28 +218,44 @@ viewer-linux:
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
 # The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf,
-# network.elf and shell.elf. It needs `rustup target add riscv64imac-unknown-none-elf` once.
+# ethernet.elf, simulated-ethernet.elf, network.elf and shell.elf. It needs
+# `rustup target add riscv64imac-unknown-none-elf` once.
 #
 # The shell asks for the password in PASSWORD_FILE, which has to be outside of the repository, and
 # only its hash gets into the image. The tests have a password of their own, and a kernel without.
 PASSWORD_FILE ?=
-# STACK=ip has the network server use the IP stack in kernel/ip, not the stand-in that sends back
-# test frames.
-STACK ?=
+# STACK=echo has the network server send back test frames, for tools/board-frames, in place of the
+# IP stack in kernel/ip.
+STACK ?= ip
+network_features = $(if $(filter-out ip echo,$(STACK)),$(error STACK has to be ip or echo),$(if \
+	$(filter echo,$(STACK)),--features network/echo))
 TEST_PASSWORD := $(CURDIR)/tests/support/shell-password.txt
 password = $(if $(filter $(CURDIR)/%,$(abspath $(PASSWORD_FILE))),$(error PASSWORD_FILE has to be \
 	outside of the repository, so that it is never committed),$(abspath $(PASSWORD_FILE)))
+# A list as KERNEL_PROGRAMS has it.
+empty :=
+colons = $(subst $(empty) ,:,$(strip $(1)))
 KERNEL_TARGET := riscv64imac-unknown-none-elf
 kernel:
 	cd kernel && PASSWORD_FILE='$(password)' \
-		cargo build --release -p init -p console -p network -p shell \
-		$(if $(STACK),--features network/$(STACK)-stack) && cargo build --release
+		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
+		-p shell $(network_features) && cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/ethernet target/ethernet.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/simulated-ethernet target/simulated-ethernet.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
+
+# The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
+# place of the driver.
+KERNEL_SIMULATED := init console simulated-ethernet network shell shell
+kernel-simulated: kernel
+	cd kernel && KERNEL_PROGRAMS=$(call colons,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf)) \
+		cargo build --release --target-dir target/simulated
+	cp kernel/target/simulated/$(KERNEL_TARGET)/release/kernel target/kernel-simulated.elf
 
 # The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
 # on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
@@ -248,48 +264,52 @@ KERNEL_SCENARIOS := exit fault loop signals read tags heap
 KERNEL_TESTERS_HZ ?= 1200000
 KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
 kernel-testers: $(KERNEL_TESTERS)
-# These have the network server in place of the second tester, and turns as on the board, where they
-# are to run.
+# These have the Ethernet driver and the network server in place of the second tester, and turns as on
+# the board, where they are to run.
 KERNEL_NET_TESTERS := target/kernel-network.elf target/kernel-loopback.elf
 $(KERNEL_NET_TESTERS): KERNEL_TESTERS_HZ := 12000000
-$(KERNEL_NET_TESTERS): KERNEL_THIRD := network
-KERNEL_THIRD := tester
+$(KERNEL_NET_TESTERS): KERNEL_OTHERS := ethernet network
+KERNEL_OTHERS := tester
 .PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS)
 $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS): target/kernel-%.elf:
 	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
-		cargo build --release --target-dir target/$* -p tester -p console -p network
+		cargo build --release --target-dir target/$* -p tester -p console -p ethernet -p network \
+		--features network/echo
 	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$$programs/tester:$$programs/console:$$programs/$(KERNEL_THIRD) \
+		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,tester console $(KERNEL_OTHERS))) \
 		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
 # The kernel as it is used, but with the tests' password. The first has time that goes ten times as
-# fast. The other has the IP stack, to log in over the network.
-KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf
-target/kernel-net-login.elf: KERNEL_TESTERS_HZ := 12000000
-target/kernel-net-login.elf: LOGIN_FEATURES := --features network/ip-stack
+# fast. The second is to log in over the network. The third sends back test frames, and has no
+# password.
+KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf
+target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
+target/kernel-echo.elf: LOGIN_FEATURES := --features network/echo
+target/kernel-echo.elf: TEST_PASSWORD :=
 .PHONY: $(KERNEL_LOGINS)
 $(KERNEL_LOGINS): target/kernel-%.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
-		cargo build --release --target-dir target/$* -p init -p console -p network -p shell \
-		$(LOGIN_FEATURES) && \
+		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
+		-p shell $(LOGIN_FEATURES) && \
 		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$$programs/init:$$programs/console:$$programs/network:$$programs/shell:$$programs/shell \
+		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell)) \
 		cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
 
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
-viewer-kernel: kernel
-	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel.elf
+viewer-kernel: kernel-simulated
+	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel-simulated.elf
 
 # The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
 # and on two cores in lockstep with it.
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
-kernel-tests kernel-net-tests: override STACK :=
-kernel-tests: kernel kernel-testers target/kernel-login.elf
-	cd kernel && cargo test -p capability -p heap -p ip -p password --target $$(rustc --print host-tuple)
+kernel-tests kernel-net-tests: override STACK := ip
+kernel-tests: kernel-simulated kernel-testers target/kernel-login.elf
+	cd kernel && cargo test -p capability -p frames -p heap -p ip -p password -p simulated-network \
+		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
 
 # The IP stack on this machine, with a network that is not real.
@@ -298,7 +318,8 @@ ip-tests:
 
 # The network server, in the simulation of the whole design, which boots each kernel from a network
 # that then tests it.
-kernel-net-tests: $(SOC_SMP_SIM) kernel $(KERNEL_NET_TESTERS) target/kernel-net-login.elf
+kernel-net-tests: $(SOC_SMP_SIM) $(KERNEL_NET_TESTERS) target/kernel-net-login.elf \
+		target/kernel-echo.elf
 	tests/soc/kernel_net_test.py $(NET_TEST_ARGS) $(SOC_SMP_SIM) target
 
 # The probe against the core, the viewer's window without a screen, and its disassembler

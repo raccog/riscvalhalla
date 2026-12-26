@@ -1,0 +1,18 @@
+# The Ethernet driver, which is the third program.
+[package]
+name = "ethernet"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "../program/link.rs"
+
+[[bin]]
+name = "ethernet"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+frames = { path = "../frames" }
+program = { path = "../program" }

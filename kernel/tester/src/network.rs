@@ -1,13 +1,19 @@
 //! Does what it is told by keys, as a network has to be there from outside. tests/soc/kernel_net_test.py
-//! is that.
+//! is that. The driver tests itself in the scenario "loopback".
 
 use core::fmt::Write;
 
-use abi::{Error, TIME_HZ, network, slot};
-use program::{Server, call, read, start_network_server, time, yield_turn};
+use abi::{Error, TIME_HZ, ethernet, network, slot};
+use program::{
+    Server, call, exit, read, start_ethernet_driver, start_network_server, time, yield_turn,
+};
 
 pub fn first() -> ! {
-    assert_eq!(start_network_server(), Ok(()));
+    assert_eq!(start_ethernet_driver(), Ok(()));
+    if env!("SCENARIO") == "loopback" {
+        exit(0)
+    }
+    assert_eq!(start_network_server(), Ok(true));
     yield_turn();
     let _ = writeln!(Server, "tell me what to do");
     loop {
@@ -22,6 +28,14 @@ pub fn first() -> ! {
                     let answer = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
                     assert_eq!(answer, Err(Error::Gone));
                     writeln!(Server, "the network server is gone, and this goes on")
+                }
+                b'd' => {
+                    let answer = call(slot::ETHERNET_ENDPOINT, [ethernet::FAULT, 0, 0, 0, 0]);
+                    assert_eq!(answer, Err(Error::Gone));
+                    // The server finds out when it needs it.
+                    let answer = call(slot::NETWORK_ENDPOINT, [network::COUNTERS, 0, 0, 0, 0]);
+                    assert_eq!(answer, Err(Error::Gone));
+                    writeln!(Server, "the driver is gone, and this goes on")
                 }
                 _ => writeln!(Server, "no such key"),
             };

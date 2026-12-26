@@ -23,7 +23,7 @@ make linux                 # build images and boot OpenSBI + Linux in the simula
 make linux ISA=rtl         # same, with the images and the simulator cut to what the RTL core has
 make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
 make run ELF=<elf>         # run a program with its serial line on this terminal, on two harts
-make run-kernel            # the microkernel that way, built first; RUN_ARGS=--rtl for the RTL core
+make run-kernel            # the microkernel that way, with a simulated network, built first; RUN_ARGS=--rtl for the RTL core
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
@@ -1046,10 +1046,10 @@ How the core does the small extensions:
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
 core at once, and goes on in S-mode with paging. So far both of two cores get there, and core 0
-runs up to five programs in user mode. The first starts the others, and then only waits. The second
-drives the UART, and prints and reads for the others. The third drives the Ethernet controller, and
-has the IP stack. The fourth is a login shell on the serial line, and the fifth the same on TCP port
-23. The design, with the steps still to come, is in a document of its own:
+runs up to six programs in user mode. The first starts the others, and then only waits. The second
+drives the UART, and prints and reads for the others. The third drives the Ethernet controller, or
+simulates one. The fourth is the network server, which has the IP stack. The fifth is a login shell on
+the serial line, and the sixth the same on TCP port 23. The design, with the steps still to come, is in a document of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
 ```
@@ -1077,8 +1077,9 @@ make viewer-kernel                               # build it and step through it
 - `paging.rs` has the kernel in every address space, at its physical addresses, and programs from
   4 GiB on. `memory.rs` has the only two functions that may count on that. Pages are handed out
   once, and nothing is freed yet.
-- `init/` is the first program, `console/` the second, which is the UART's driver, `network/` the
-  third, and `shell/` the fourth and the fifth, with one copy of it in the image. They are crates of their own, with `program/` for what they share, and the kernel's image has their
+- `init/` is the first program, `console/` the second, which is the UART's driver, `ethernet/` or
+  `simulated-ethernet/` the third, `network/` the fourth, and `shell/` the fifth and the sixth, with
+  one copy of it in the image. They are crates of their own, with `program/` for what they share, and the kernel's image has their
   ELF files. `user.rs` loads all and starts the first, which decides what the others may do. The
   viewer does not know the names of their functions.
 - Each address space has its own ASID, so a switch only writes `satp`. Turns last 10 ms. The timer
@@ -1087,39 +1088,58 @@ make viewer-kernel                               # build it and step through it
   `Notification`, which gets signals from the interrupt and its own timer. `plic.rs` completes a
   source before it disables it: the PLIC ignores what completes a source that is not enabled, and
   that would then never interrupt again.
-- `network/` has the Ethernet driver in `ethernet.rs`, and in `stand_in.rs` what takes the place of
-  the IP stack: a `Stack` that sends back frames of the EtherType 0x88b5, with the addresses
-  swapped. `tools/board-frames` and `make kernel-net-tests` need that. The simulator and the viewer have
-  no Ethernet, so there the kernel says at the start that program 3 was stopped, by a store access
-  fault at the controller's first register, and the rest goes on. The first program then says that there
-  is no network.
+- `ethernet/` is the Ethernet driver. It moves frames between the controller and 64 KiB of RAM that it
+  shares with the network server, and knows nothing of what is in them. `frames/` is what is in that
+  memory: a queue of 32 frames to the server and one of 10 to the driver. Neither side trusts what the
+  other writes there. `make kernel-tests` tests it on the host.
+- The two tell each other of something new by `Notification.Signal`, operation 0x70. If the one that
+  signals is urgent, the other becomes so too, in the same limit, so what an interrupt began is not
+  left behind a busy program. The other's requests, for the MAC address, to start, and for the counters,
+  are the messages of `abi::ethernet`.
+- What the server has no room for stays in the controller, so frames are lost, and that is counted, only
+  there.
+- If the driver ends, the network server ends too, when it next asks it for something, such as for
+  `net`. If the driver has ended at the start, `init/` does not start the server, and says that there is
+  no network.
+- `simulated-ethernet/` takes the driver's place where there is no controller, with the same memory,
+  requests and signals, so the network server cannot tell. Behind it is `simulated-network/`, a
+  network with one other computer, 10.0.2.2. That gives the board 10.0.2.15 by DHCP, answers ARP and
+  sends one ping. Nobody can connect from outside. `make kernel-simulated` builds
+  `target/kernel-simulated.elf` with it, which `make run-kernel` and `make viewer-kernel` use.
+- `target/kernel.elf` has the real driver. The simulator and the viewer have no Ethernet, so there the
+  kernel says at the start that program 3 was stopped, by a store access fault at the controller's
+  first register, and the rest goes on.
+- `stand_in.rs` in `network/` can take the place of the IP stack: a `Stack` that sends back frames of the
+  EtherType 0x88b5, with the addresses swapped. `make kernel STACK=echo` builds the kernel with it.
+  `tools/board-frames` and most of `make kernel-net-tests` need that.
 - `ip/` is the IP stack: do not add protocols to it unasked. It has the trait `Link`, by which a
   stack gets and sends frames, and `Stack`, with ARP, IPv4 without fragments, answers to pings, a
   DHCP client and TCP. It allocates nothing and never waits: `poll` handles all that has come, and
   says when it has to be called again. TCP only takes connections, on up to 4 ports, and has 4 at
   once, each with 3 KiB to receive and 2 KiB to send. `IP_ADDRESS=10.1.2.77` at build time sets a
   fixed address, without DHCP. `make ip-tests` runs its tests on the host, with the network in
-  `fake.rs`. `make kernel STACK=ip` has the network server use it in place of the stand-in, which is
-  still the default.
+  `fake.rs`. The network server uses it unless `STACK=echo` is given.
 - For connections the network server takes the requests of `abi::console`. The label of the
   capability is the TCP port, and `NO_PORT` allows only to ask for the status. It closes a
   connection from which nothing has come for 10 minutes.
-- The network server must not print while the controller is on. It would wait for the console server,
-  which other programs can keep from running for longer than the 17 buffers last, some 2 ms. It
-  counts instead, and answers the request `network::COUNTERS`. The controller does not say how many
+- The driver and the network server must not print while the controller is on. They would wait for the console server,
+  which other programs can keep from running for longer than the 17 buffers last, some 2 ms. The driver
+  counts instead, and the server passes that on for the request `network::COUNTERS`. The controller does not say how many
   frames it had no buffer for, only that there were some.
-- Beside a program that never waits, 22 of 100 frames of 1,514 bytes without a pause are lost, and
-  24 of 100 of 60 bytes (simulated board, 2026-12-25), as drivers get half of the core. With
+- Beside a program that never waits, 38 of 100 frames of 1,514 bytes without a pause are lost, and
+  51 of 100 of 60 bytes (simulated board, 2026-12-25), as drivers get half of the core. It was 22 and
+  24 while the driver and the server were one program. With
   nothing else running, bursts of 14 lose none.
 - `make kernel-net-tests` boots four kernels over the network in the simulation of the whole
-  design, and checks what comes back: `kernel.elf`, `kernel-network.elf`, with a busy program and a
-  server that faults, `kernel-net-login.elf`, which has the IP stack, and where one visitor logs in
-  over TCP and 13 others hang up, and `kernel-loopback.elf`, which sends 400 frames through the
-  PHY's loopback. That needs no network, so it is also the one for the board: `make netboot
-  ELF=target/kernel-loopback.elf`, where it passed (2026-12-25).
+  design, and checks what comes back: `kernel-echo.elf`, `kernel-network.elf`, with a busy program, and
+  a server and a driver that fault, `kernel-net-login.elf`, which has the IP stack, and where one
+  visitor logs in over TCP and 13 others hang up, and `kernel-loopback.elf`, whose driver sends 400
+  frames through the PHY's loopback. That needs no network, so it is also the one for the board: `make
+  netboot ELF=target/kernel-loopback.elf`, where it passed before the driver was a program of its own
+  (2026-12-25).
 - `tools/board-frames` sends frames of that EtherType to the board over the real network, and says
-  which come back. The board has to be running `target/kernel.elf`, as most of the others do not
-  answer: `sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100`, with the interface of
+  which come back. The board has to be running `target/kernel.elf` from `make kernel
+  STACK=echo`: `sudo tools/board-frames enp6s0 02:72:76:68:61:37 60 1514x100`, with the interface of
   this computer and the board's address. All 101 came back (2026-12-25). Bursts beside a busy
   program have not been tried on the board.
 - `shell/` reads and prints only by the `ENDPOINT` that it is given, so the same program serves the
@@ -1198,8 +1218,8 @@ make viewer-kernel                               # build it and step through it
 
 ### The login password
 
-The fourth program is a login shell, on the serial line. With `STACK=ip`, a password and a network
-there is one on TCP port 23 too: `nc <address> 23`. That sends the password unencrypted, and `nc`
+The fifth program is a login shell, on the serial line. With a password and a network there is one on
+TCP port 23 too: `nc <address> 23`. That sends the password unencrypted, and `nc`
 shows it as it is typed, so use it only on a network that you trust. `make kernel PASSWORD_FILE=<file>` has it
 ask for the password in that file, which is one line of at least 16 characters, outside of the
 repository. `(umask 077; openssl rand -hex 16 > ~/.riscvalhalla-password)` makes one. Only a random salt and
