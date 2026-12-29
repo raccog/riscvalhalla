@@ -1,6 +1,9 @@
 // Checks the SPI controller, against a card in the slot: identification, reads, writes
 // and interrupts. It writes to the card's last-but-one MiB of the first 34 and puts back
 // what was there. Returns the number of failures.
+//
+// With SIMULATOR it is for the one in src/spi.rs, whose frames take no time, and which has no
+// boot ROM.
 #include "soc.h"
 
 #define SPI 0x10050000UL
@@ -107,7 +110,9 @@ static uint8_t write_data(uint8_t token, const uint8_t *from, uint16_t spoil) {
 static void test_registers(void) {
   CHECK(FMT, 0x80000);
   CHECK(CSDEF, 1);
+#ifndef SIMULATOR
   CHECK(CSMODE, 3);  // as the boot ROM left it
+#endif
   CSDEF = 0xffffffff;
   CHECK(CSDEF, 1);
   SCKDIV = 0xffffffff;
@@ -120,6 +125,7 @@ static void test_registers(void) {
   CHECK(RXMARK, 3);
   CHECK(IP, 1);
 
+#ifndef SIMULATOR
   // The FIFOs, with the card not selected. Eight frames wait behind the one going out.
   SCKDIV = 100;
   TXDATA = 0xff;
@@ -154,6 +160,7 @@ static void test_registers(void) {
   int count = 0;
   while (!(RXDATA & EMPTY)) count++;
   CHECK(count, 8);
+#endif
 }
 
 static void test_card(void) {

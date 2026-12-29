@@ -13,10 +13,11 @@ use crate::decode::Instr;
 use crate::harts::Harts;
 use crate::isa::IsaSubset;
 use crate::lockstep::Lockstep;
-use crate::platform::{LINUX_DRAM_SIZE, SYSCON_BASE};
+use crate::platform::{LINUX_DRAM_SIZE, SYSCON_BASE, insert_card};
 use crate::regs::{NUM_REGS, REG_NAMES};
 #[cfg(feature = "rtl")]
 use crate::rtl::{RtlCore, RtlOptions, add_boot_rom};
+use crate::spi::SdCard;
 use crate::{Hart, Syscon, SysconAction, Uart16550};
 
 const INPUT_POLL_INTERVAL: u64 = 4096;
@@ -25,6 +26,8 @@ const INPUT_POLL_INTERVAL: u64 = 4096;
 pub const OPTIONS_HELP: &str = "\
 \x20 --disk <path>             Optional VirtIO-blk disk image
   --persist                 Write modified VirtIO disk image back on exit
+  --card <path>             A file that is the SD card in the board's slot; what the guest
+                            writes is in it at once
   --dram-mb <N>             DRAM size in MiB (default: 256)
   --isa <name>              rva22 or rtl, which traps on the rest (default: rva22)
   --zimt                    Add memory tagging for U-mode, a draft that Linux does not
@@ -52,6 +55,7 @@ Interactive controls (when stdin is a TTY):
 pub struct Options {
     pub disk: Option<PathBuf>,
     pub persist: bool,
+    pub card: Option<PathBuf>,
     pub dram_size: u64,
     pub isa: Option<IsaSubset>,
     pub zimt: bool,
@@ -72,6 +76,7 @@ impl Default for Options {
         Self {
             disk: None,
             persist: false,
+            card: None,
             dram_size: LINUX_DRAM_SIZE,
             isa: None,
             zimt: false,
@@ -104,6 +109,7 @@ impl Options {
         };
         match arg {
             "--disk" => self.disk = Some(value()?.into()),
+            "--card" => self.card = Some(value()?.into()),
             "--persist" => self.persist = true,
             "--dram-mb" => {
                 let mb = number(value()?)?;
@@ -418,6 +424,11 @@ pub fn run(
 ) -> Result<ExitCode, String> {
     let build = |disk| {
         let mut hart = load(disk)?;
+        if let Some(path) = &options.card {
+            let card = SdCard::open(path);
+            let card = card.map_err(|e| format!("SD card {}: {e}", path.display()))?;
+            insert_card(&mut hart, Some(card));
+        }
         if options.zimt {
             hart.csrs.enable_zimt();
         }

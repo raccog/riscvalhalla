@@ -1,6 +1,7 @@
 use crate::elf::{ET_EXEC, PT_LOAD};
 use crate::fdt::{LinuxDtbConfig, build_linux_dtb};
 use crate::isa::IsaSubset;
+use crate::spi::{SdCard, Spi};
 use crate::{Clint, Elf, Hart, Plic, Syscon, Uart16550, VirtioBlk};
 
 pub const TOHOST_PASS: u64 = 1;
@@ -29,6 +30,11 @@ pub const PLIC_SIZE: u64 = 0x0040_0000;
 pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_SIZE: u64 = 0x0000_1000;
 pub const UART_IRQ: u32 = 10;
+
+/// The board's, which Linux is not told of here, as it has the disk below.
+pub const SPI_BASE: u64 = 0x1005_0000;
+pub const SPI_SIZE: u64 = 0x0000_1000;
+pub const SPI_IRQ: u32 = 6;
 
 pub const VIRTIO0_BASE: u64 = 0x1000_1000;
 pub const VIRTIO0_SIZE: u64 = 0x0000_1000;
@@ -97,7 +103,8 @@ pub struct LinuxLoadConfig<'a> {
 
 /// Configure a hart for booting OpenSBI and Linux on a QEMU-virt-compatible
 /// memory map: SiFive test syscon, CLINT, PLIC, 16550 UART (IRQ 10), and
-/// optional VirtIO-blk MMIO v2 (IRQ 1). The CLINT and PLIC serve `harts` harts.
+/// optional VirtIO-blk MMIO v2 (IRQ 1). Beside them there is the board's controller for an SD card,
+/// with an empty slot. The CLINT and PLIC serve `harts` harts.
 pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>) {
     hart.bus
         .attach(SYSCON_BASE, SYSCON_SIZE, Box::new(Syscon::new()));
@@ -111,6 +118,7 @@ pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>
         UART_IRQ,
         Box::new(Uart16550::new()),
     );
+    insert_card(hart, None);
     if let Some(disk_bytes) = disk {
         hart.bus.attach_with_irq(
             VIRTIO0_BASE,
@@ -120,6 +128,12 @@ pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>
         );
     }
     hart.sync_bus_state();
+}
+
+/// Puts a card into the slot, or takes it out, while the power is off.
+pub fn insert_card(hart: &mut Hart, card: Option<SdCard>) {
+    let spi = Box::new(Spi::new(card));
+    hart.bus.attach_with_irq(SPI_BASE, SPI_SIZE, SPI_IRQ, spi);
 }
 
 /// A machine with `elf` in its RAM and Linux's devices, whose harts are to start at its entry

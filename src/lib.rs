@@ -16,6 +16,7 @@ pub mod plic;
 pub mod regs;
 #[cfg(feature = "rtl")]
 pub mod rtl;
+pub mod spi;
 #[cfg(feature = "spike")]
 pub mod spike;
 pub mod syscon;
@@ -30,6 +31,7 @@ pub use clint::Clint;
 pub use elf::Elf;
 pub use hart::Hart;
 pub use plic::Plic;
+pub use spi::{SdCard, Spi};
 pub use syscon::{Syscon, SysconAction};
 pub use tlb::Tlb;
 pub use trap::{Exception, Interrupt, Trap};

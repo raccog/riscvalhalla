@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send card-tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -512,6 +512,15 @@ soc-sd-tests: $(SOC_SIM) $(SOC_DIR)/sdcard.elf $(addprefix $(SOC_DIR)/,blank-car
 	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/hello-card.img" --until 'primes below' console
 	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/bad-card.img" --until 'image is damaged' console
 	tools/board.py --timeout 60 --sim "$(SOC_SIM) --sd $(SOC_DIR)/hello-card.img" test $(SOC_DIR)/sdcard.elf
+
+# The same program with the controller and the card of the simulator.
+$(SOC_DIR)/sdcard-simulator.elf: tests/soc/sdcard.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
+	@mkdir -p $(@D)
+	$(SOC_CC) -O2 -Wall -DSIMULATOR -T tests/soc/link.ld -o $@ tests/soc/start.S $<
+
+card-tests: $(SOC_DIR)/sdcard-simulator.elf $(SOC_DIR)/blank-card.img
+	cargo build --quiet --release --bin run
+	target/release/run --isa rtl --card $(SOC_DIR)/blank-card.img --max-steps 100000000 --until 'all checks passed' $<
 
 soc-tests: soc-sd-tests $(SOC_SIM) $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf
 	tools/board.py --timeout 300 --sim $(SOC_SIM) test $(SOC_PROGRAMS) $(SOC_DIR)/memory-short.elf $(SOC_TESTS) $(SOC_VM_TESTS)

@@ -5,7 +5,11 @@ use crate::clint::Clint;
 use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::{MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP};
 use crate::elf::{ET_EXEC, Elf, PT_LOAD};
+#[cfg(feature = "probe")]
+use crate::platform::SPI_BASE;
 use crate::plic::{PLIC_CONTEXT_M, PLIC_CONTEXT_S, PLIC_HART_CONTEXTS, PLIC_NUM_SOURCES, Plic};
+#[cfg(feature = "probe")]
+use crate::spi::Spi;
 use crate::trap::{Exception, Trap};
 use crate::uart::Uart16550;
 use crate::virtio::VirtioBlk;
@@ -45,6 +49,12 @@ pub trait Device {
     fn reset(&mut self) {}
 
     fn irq_pending(&self) -> bool {
+        false
+    }
+
+    /// Whether that can only change when it is read or written, so that it need not be asked before
+    /// each instruction.
+    fn irq_changes_by_access_only(&self) -> bool {
         false
     }
 
@@ -262,6 +272,7 @@ pub(crate) struct SavedDevices {
     clint: Option<Clint>,
     plic: Option<Plic>,
     uart: Option<Uart16550>,
+    spi: Option<Spi>,
     irq_state: BusIrqState,
     irq_dirty: bool,
 }
@@ -1017,6 +1028,7 @@ impl Bus {
             clint: self.clint.as_ref().map(|slot| slot.device.clone()),
             plic: self.plic.as_ref().map(|slot| slot.device.clone()),
             uart: self.uart.as_ref().map(|slot| slot.device.clone()),
+            spi: self.device::<Spi>(SPI_BASE).cloned(),
             irq_state: self.cached_irq_state,
             irq_dirty: self.irq_dirty,
         }
@@ -1033,6 +1045,9 @@ impl Bus {
         put(&mut self.clint, &saved.clint);
         put(&mut self.plic, &saved.plic);
         put(&mut self.uart, &saved.uart);
+        if let (Some(spi), Some(saved)) = (self.device_mut::<Spi>(SPI_BASE), &saved.spi) {
+            spi.clone_from(saved);
+        }
         self.cached_irq_state = saved.irq_state;
         self.irq_dirty = saved.irq_dirty;
     }
@@ -1071,6 +1086,7 @@ impl Bus {
 
     #[inline(never)]
     fn poll_irqs_slow(&mut self) -> BusIrqState {
+        let mut keep_polling = false;
         if let Some(ref mut plic_slot) = self.plic {
             let plic = &mut plic_slot.device;
             if let Some(ref uart_slot) = self.uart
@@ -1095,6 +1111,7 @@ impl Bus {
                 for &(dev_base, id) in &self.extra_irq_devices {
                     if let Some(m) = self.devices.get(&dev_base) {
                         plic.set_irq(id, m.device.irq_pending());
+                        keep_polling |= !m.device.irq_changes_by_access_only();
                     }
                 }
             }
@@ -1106,8 +1123,8 @@ impl Bus {
         };
         self.cached_irq_state = state;
         // Custom/extra devices could change `irq_pending()` via interior
-        // mutability, so keep polling whenever any are attached.
-        self.irq_dirty = !self.extra_irq_devices.is_empty();
+        // mutability, so keep polling whenever any that does not say otherwise is attached.
+        self.irq_dirty = keep_polling;
         state
     }
 
