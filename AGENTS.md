@@ -1544,7 +1544,8 @@ volume, both programs end at the start, calls to them end with `Gone`, and all e
 - `run` gives a program `/data/<its name>`, through which 8 things can be open at once, and closes all of them at the end, however
   it ended. Two shells that run the same program share that directory.
 - After an error the server sets up the card again at the next request, so a card can be pulled out and
-  put back. What was open is closed then.
+  put back. What was open is closed then. A shell whose name was only half sent when another's request met
+  the error gets the error too, instead of having the rest taken for the name.
 - Limits: 4 MiB and 48 KiB for a file, 56 bytes for a name, 32 things open in all, one request at a time,
   no quotas.
 - `tests/kernel.rs` has the tests of all of it in the simulator, among them a power cut at each write, and

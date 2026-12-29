@@ -68,6 +68,8 @@ pub struct Storage<S: Source> {
     /// None after an error, until the next request.
     volume: Option<Volume<S>>,
     opened: BTreeMap<usize, Opened>,
+    /// The roots for which an error of someone else's request came between the parts of a name.
+    cut_off: Vec<usize>,
     last_label: usize,
 }
 
@@ -139,6 +141,7 @@ impl<S: Source> Storage<S> {
             source,
             volume: None,
             opened: BTreeMap::new(),
+            cut_off: Vec::new(),
             last_label: LAST_ROOT,
         }
     }
@@ -157,6 +160,11 @@ impl<S: Source> Storage<S> {
     }
 
     pub fn answer(&mut self, label: usize, message: Message) -> Answer {
+        if let Some(at) = self.cut_off.iter().position(|&root| root == label) {
+            // Else the rest would be taken for all of the name, which can be that of another file.
+            self.cut_off.swap_remove(at);
+            return Answer::new([Error::Failed as usize, 0, 0, 0, 0]);
+        }
         let answer = match self.start() {
             Ok(()) => self.try_answer(label, message),
             Err(Problem::Damaged) => Err(Error::Damaged),
@@ -164,6 +172,14 @@ impl<S: Source> Storage<S> {
         };
         answer.unwrap_or_else(|error| {
             if matches!(error, Error::Failed | Error::Damaged) {
+                // All else is closed for good, but a root is open again at once.
+                let roots = self.opened.range(..=LAST_ROOT).filter(|&(&root, opened)| {
+                    let Thing::Directory(_, name) = &opened.thing else {
+                        return false;
+                    };
+                    root != label && !name.is_empty()
+                });
+                self.cut_off.extend(roots.map(|(&root, _)| root));
                 self.opened.clear();
                 self.volume = None;
             }

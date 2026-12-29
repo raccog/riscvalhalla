@@ -494,6 +494,33 @@ fn a_card_that_comes_back() {
     assert_eq!(server.cat(SHELL, "file"), Ok(data(10_000)));
 }
 
+/// The first part of a name is forgotten then. The rest alone must not be taken for the name.
+#[test]
+fn an_error_between_the_parts_of_a_name() {
+    let (first, last) = ("directory/", "file");
+    let name = [first, last].concat();
+    let mut server = Server::new();
+    server.change(SHELL, MAKE_DIRECTORY, "directory").unwrap();
+    server.put(SHELL, &name, b"1").unwrap();
+    server.put(SHELL, last, b"2").unwrap();
+    server.ask(SHELL, message(NAME, first.as_bytes())).unwrap();
+    server.disk.0.borrow_mut().is_out = true;
+    // The second time it fails as it cannot start the card, and nothing is open any more.
+    for _ in 0..2 {
+        let failed = server.put(SHELL + 1, "other", b"3");
+        assert_eq!(failed, Err(Error::Failed));
+    }
+    server.disk.0.borrow_mut().is_out = false;
+    server.put(SHELL + 1, "other", b"3").unwrap();
+    let remove = || message(REMOVE, last.as_bytes());
+    assert_eq!(server.ask(SHELL, remove()), Err(Error::Failed));
+    assert_eq!(server.cat(SHELL, &name), Ok(b"1".into()));
+    assert_eq!(server.cat(SHELL, last), Ok(b"2".into()));
+    // Only that one is refused.
+    server.ask(SHELL, remove()).unwrap();
+    assert_eq!(server.cat(SHELL, last), Err(Error::NotFound));
+}
+
 /// After an error at each write of a new file in turn, there is the old one or the new one.
 #[test]
 fn errors_at_each_write() {
