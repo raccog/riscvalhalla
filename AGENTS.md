@@ -419,6 +419,22 @@ ID and device tree in a0 and a1. The boot takes a few minutes and has no
 reference. If one fails, add `--lockstep self`, which stops at the first wrong
 step but is slower.
 
+### Formal checks
+
+`rtl/formal/run.sh [check...]` checks one core with
+[riscv-formal](https://github.com/YosysHQ/riscv-formal): that no program, no memory timing and
+no interrupt makes an RV64I instruction go wrong within 15 cycles of reset. It needs Docker
+and the OSS CAD Suite. This is a trial, and covers no more than its files say:
+
+- `formal_core.sv` reports each instruction the way riscv-formal wants it, by looking into the
+  core. What is assumed is at its end: no paging, no pointer masking, no errors on the data bus.
+- `core.ys` cuts off the branch predictor's tables, the FPU, the multiplier, the divider and
+  `bitmanip.sv`. They give any value at any time, so their own results are not checked.
+- `pc_bwd`, `causal` and `unique` say little of a core that finishes in order.
+
+A failure may be a state that the core cannot be in. Look at `trace.vcd` in the check's folder
+before believing it. After a change here, break the core on purpose and see that a check fails.
+
 ### Caches
 
 Each core has an instruction cache and a write-back data cache, of 16 KiB in four
