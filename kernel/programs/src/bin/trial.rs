@@ -3,12 +3,16 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::fmt::Write;
-use core::hint::spin_loop;
+use core::hint::{black_box, spin_loop};
 
 use abi::files::{Error as FileError, LIMITED, MOST_OPEN, READ_ONLY};
 use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot};
 use program::files::{Directory, Problem};
+use program::memory::{Allocator, Memory};
 use program::started::{CALLED_BY_WATCHER, FILES, TIMER_NOTIFICATION, end, line};
 use program::{Server, bind_thread, call, copy, exit, inspect, print, read, set_timer, time, wait};
 
@@ -16,7 +20,14 @@ use program::{Server, bind_thread, call, copy, exit, inspect, print, read, set_t
 static mut GIVEN: usize = 0x0123_4567_89ab_cdef;
 static mut ZEROED: [usize; 1000] = [0; 1000];
 
-program::version!("0.2.0");
+/// So that the shell has to load memory with tags.
+#[unsafe(link_section = ".tagged")]
+static MEMORY: Memory<{ 300 << 10 }> = Memory::new();
+#[global_allocator]
+// SAFETY: it is in that section, and nothing else uses it.
+static ALLOCATOR: Allocator = unsafe { Allocator::new(&MEMORY) };
+
+program::version!("0.3.0");
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
@@ -46,6 +57,8 @@ extern "C" fn _start(argument: usize) -> ! {
         },
         b"files" => files(),
         b"hold" => hold(),
+        b"heap" => heap(),
+        b"overrun" => overrun(),
         // Replaces a file by one of so many bytes.
         b"write" => write(rest.trim_ascii()),
         // SAFETY: only this thread has that.
@@ -123,6 +136,30 @@ fn files() -> usize {
         refused(FileError::TooManyOpen)
     );
     let _ = writeln!(Server, "its files are as they should be");
+    0
+}
+
+/// Most of its memory, more than once.
+fn heap() -> usize {
+    for round in 0..3 {
+        let lists: Vec<Vec<usize>> = (0..60)
+            .map(|i| (0..500).map(|j| i * j + round).collect())
+            .collect();
+        for (i, list) in lists.iter().enumerate() {
+            assert!((list.iter().enumerate()).all(|(j, &x)| x == i * j + round));
+        }
+    }
+    let _ = writeln!(Server, "its memory is as it should be");
+    0
+}
+
+/// Writes past the end of a piece of memory.
+fn overrun() -> usize {
+    let mut piece = alloc::vec![0u8; 48];
+    let start = black_box(piece.as_mut_ptr());
+    // SAFETY: that is not so, but there is more of the heap. With memory tagging it ends the program.
+    unsafe { start.add(48).write_volatile(1) };
+    let _ = writeln!(Server, "nobody noticed");
     0
 }
 

@@ -333,6 +333,7 @@ fn load(space: &Space, file: &[u8]) -> usize {
         let permissions = match flags & 0b111 {
             0b101 => Permissions::USER_CODE,
             0b100 => Permissions::USER_CONSTANTS,
+            0b110 if tagged => Permissions::user_tagged(),
             0b110 => Permissions::USER_DATA,
             flags => panic!("a segment with flags {flags:#b}"),
         };
@@ -345,10 +346,7 @@ fn load(space: &Space, file: &[u8]) -> usize {
             let part = &data[at.min(file_size)..(at + PAGE).min(file_size)];
             // SAFETY: the page is new, and the rest of it stays zero.
             unsafe { pointer::<u8>(page).copy_from_nonoverlapping(part.as_ptr(), part.len()) };
-            match tagged {
-                true => paging::map_tagged_page(space, address + at, page),
-                false => paging::map_user_page(space, address + at, page, permissions),
-            }
+            paging::map_user_page(space, address + at, page, permissions);
         }
     }
     number(24, 8)

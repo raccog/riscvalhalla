@@ -19,8 +19,6 @@ pub enum Refused {
     WritableCode,
     /// It is to be where it cannot, or in the place of something else.
     Place,
-    /// It wants memory with tags, which a program that is started like this cannot have.
-    NeedsTags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +26,8 @@ pub enum Access {
     Code,
     Constants,
     Data,
+    /// The same, and its tags are checked.
+    Tagged,
 }
 
 /// Pages that belong together.
@@ -154,16 +154,16 @@ impl<'a> Program<'a> {
         if kind != LOAD || size == 0 {
             return Ok(None);
         }
+        let tagged = flags & abi::TAGGED_SEGMENT != 0;
         let access = match flags & 0b111 {
+            0b110 if tagged => Access::Tagged,
+            0b100..=0b101 if tagged => return Err(Refused::Damaged),
             0b101 => Access::Code,
             0b100 => Access::Constants,
             0b110 => Access::Data,
             0b111 | 0b011 => return Err(Refused::WritableCode),
             _ => return Err(Refused::Damaged),
         };
-        if flags & abi::TAGGED_SEGMENT != 0 {
-            return Err(Refused::NeedsTags);
-        }
         let file_end = offset.checked_add(file_size).ok_or(Refused::Damaged)?;
         let data = self.file.get(offset..file_end).ok_or(Refused::Damaged)?;
         if file_size > size {

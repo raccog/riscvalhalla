@@ -102,6 +102,20 @@ pub const DEVICES: core::ops::Range<usize> = 0x1_8000_0000..0x1_8020_0000;
 /// tags of what is there are checked, if the core has memory tagging.
 pub const TAGGED_SEGMENT: usize = 1 << 20;
 
+/// For `FRAME_MAP`, beside `READ` and `WRITE`, but not a right: tags are checked there, which are all 0
+/// at first, if the core has memory tagging. What they need comes out of the address space's pages
+/// for tables, as `pages_for_tags` has it. Each address space has tags of its own for a frame.
+pub const TAGGED: u8 = 1 << 7;
+
+/// The most pages that an address space needs for the tags of what is mapped at `start..end`: 4 KiB
+/// of tags are for 128 KiB, also for the page on each side, and they have page tables too.
+pub const fn pages_for_tags(start: usize, end: usize) -> usize {
+    const PAGE: usize = 4096;
+    let (first, last) = ((start - PAGE) / 32 / PAGE, end / 32 / PAGE);
+    let tables = last / 512 - first / 512 + 1;
+    last - first + 1 + tables + 1
+}
+
 /// The ELF note with a program's version.
 pub mod note {
     pub const NAME: &[u8; 8] = b"program\0";

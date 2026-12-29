@@ -276,6 +276,7 @@ impl Call<'_> {
         }
         let [space, address, rights, ..] = self.arguments;
         let rights = u8::try_from(rights).map_err(|_| Error::BadArgument)?;
+        let (tagged, rights) = (rights & abi::TAGGED != 0, rights & !abi::TAGGED);
         if rights & !capability.rights != 0 {
             return Err(Error::NoRight);
         }
@@ -283,6 +284,8 @@ impl Call<'_> {
         const READ_WRITE: u8 = right::READ | right::WRITE;
         const READ_EXECUTE: u8 = right::READ | right::EXECUTE;
         let permissions = match rights {
+            READ_WRITE if tagged => Permissions::user_tagged(),
+            _ if tagged => return Err(Error::BadArgument),
             right::READ => Permissions::USER_CONSTANTS,
             READ_WRITE => Permissions::USER_DATA,
             READ_EXECUTE => Permissions::USER_CODE,

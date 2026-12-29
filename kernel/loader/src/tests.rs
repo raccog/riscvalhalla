@@ -96,10 +96,10 @@ fn refuses_what_cannot_be() {
     assert_eq!(refused(|all| all[0].flags = 7), Some(WritableCode));
     assert_eq!(refused(|all| all[3].flags = 7), Some(WritableCode));
     assert_eq!(refused(|all| all[3].flags = 2), Some(Damaged));
-    assert_eq!(
-        refused(|all| all[3].flags |= abi::TAGGED_SEGMENT as u32),
-        Some(NeedsTags)
-    );
+    // Only data can have tags.
+    let tagged = abi::TAGGED_SEGMENT as u32;
+    assert_eq!(refused(|all| all[3].flags |= tagged), None);
+    assert_eq!(refused(|all| all[0].flags |= tagged), Some(Damaged));
     // Outside of the file, also by more than there are numbers for.
     assert_eq!(refused(|all| all[3].offset = 0x1ff0), Some(Damaged));
     assert_eq!(refused(|all| all[3].offset = u64::MAX - 5), Some(Damaged));

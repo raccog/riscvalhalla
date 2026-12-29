@@ -4,7 +4,7 @@
 use core::fmt::{Display, Write, from_fn};
 
 use abi::files::{Error as FileError, LIMITED};
-use abi::{DEVICES, Error, PROGRAMS, STACK, console, kind, right, slot};
+use abi::{DEVICES, Error, PROGRAMS, STACK, TAGGED, console, kind, pages_for_tags, right, slot};
 use loader::{Access, PAGE, Program, Refused};
 use program::started::{self, CALLED_BY_WATCHER, TIMER_NOTIFICATION};
 use program::{
@@ -167,8 +167,12 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
         .map(|part| (part.end() - 1) / TABLE_REACH - part.address / TABLE_REACH + 1)
         .sum();
     retype(MEMORY, kind::CAP_TABLE, TABLE, 1)?;
+    let tags: usize = (program.parts())
+        .filter(|part| part.access == Access::Tagged)
+        .map(|part| pages_for_tags(part.address, part.end()))
+        .sum();
     // Two for itself, one for the tables' table, and one for the stack's.
-    let pages = tables.checked_add(4).ok_or(Problem::TooLarge)?;
+    let pages = tables + tags + 4;
     retype(MEMORY, kind::ADDRESS_SPACE, SPACE, pages)?;
     retype_thread(MEMORY, THREAD, TABLE, SPACE)?;
     retype(MEMORY, kind::NOTIFICATION, TIMER, 1)?;
@@ -180,6 +184,7 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
             Access::Code => right::READ | right::EXECUTE,
             Access::Constants => right::READ,
             Access::Data => right::READ | right::WRITE,
+            Access::Tagged => right::READ | right::WRITE | TAGGED,
         };
         for first in (0..part.pages).step_by(PAGES_AT_ONCE) {
             let slot = slots.next().ok_or(Problem::TooLarge)?;

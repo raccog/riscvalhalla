@@ -36,6 +36,14 @@ impl Permissions {
     pub const USER_CONSTANTS: Self = Self(VALID | READ | USER | ACCESSED);
     pub const USER_DATA: Self = Self(VALID | READ | WRITE | USER | ACCESSED | DIRTY);
     const USER_TAGGED: Self = Self(Self::USER_DATA.0 | TAGGED);
+
+    /// For data whose tags are checked. On a core without memory tagging it is like other data.
+    pub fn user_tagged() -> Self {
+        match tagging::is_available() {
+            true => Self::USER_TAGGED,
+            false => Self::USER_DATA,
+        }
+    }
 }
 
 /// The bytes that an entry of a table stands for: level 0 has the pages of 4 KiB.
@@ -66,8 +74,9 @@ type Table = [usize; 512];
 /// The kernel's own root table, which core 0 makes.
 static KERNEL: AtomicUsize = AtomicUsize::new(0);
 
-/// How many pages a program that the kernel loads has for its lower tables and its tags.
-const BOOT_TABLES: usize = 12;
+/// How many pages a program that the kernel loads has for its lower tables and its tags. The file
+/// server needs the most, for its heap of 2 MiB.
+const BOOT_TABLES: usize = 12 + abi::pages_for_tags(PROGRAMS.start, PROGRAMS.start + (2 << 20));
 
 /// For a program that the kernel loads. The number is its ASID, by which the TLBs tell its
 /// translations from those of others, so switching from one to another needs no SFENCE.VMA. The
@@ -154,26 +163,35 @@ pub fn map_user_page(space: &Space, address: usize, page: usize, permissions: Pe
     );
     let table = table_in(space, address).expect("it has too few pages for tables");
     set_entry(entry(table, address, 0), page, permissions);
+    if permissions.0 & TAGGED != 0 {
+        clear_tags(space, address..address + PAGE).expect("it has too few pages for tags");
+    }
 }
 
-/// The same for data whose tags are checked, which are all 0 at first. On a core without memory
-/// tagging it is like other data.
-pub fn map_tagged_page(space: &Space, address: usize, page: usize) {
-    if !tagging::is_available() {
-        return map_user_page(space, address, page, Permissions::USER_DATA);
-    }
-    map_user_page(space, address, page, Permissions::USER_TAGGED);
-    // An access that is partly in a page beside this one has its tags checked there too.
-    for address in [address - PAGE, address, address + PAGE] {
-        let tags = (TAGS.start + address / BYTES_FOR_ONE_OF_TAGS) & !(PAGE - 1);
-        let table = table_in(space, tags).expect("it has too few pages for tables");
-        let entry = entry(table, tags, 0);
-        // One page has the tags for 32 others.
+/// Makes the tags of these pages 0. Those of others stay as they are.
+fn clear_tags(space: &Space, pages: Range<usize>) -> Result<(), Error> {
+    let tags = |address| TAGS.start + address / BYTES_FOR_ONE_OF_TAGS;
+    // An access that is partly in a page beside these has its tags checked there too.
+    let first = tags(pages.start - PAGE) & !(PAGE - 1);
+    for at in (first..=tags(pages.end)).step_by(PAGE) {
+        let entry = entry(table_in(space, at)?, at, 0);
         // SAFETY: as in `table_for`.
         if unsafe { *entry == 0 } {
-            set_entry(entry, allocate(), Permissions::USER_DATA);
+            let page = space.take_table()? * PAGE;
+            clear(page);
+            set_entry(entry, page, Permissions::USER_DATA);
         }
     }
+    // What was mapped here before may have left some.
+    for at in pages.step_by(PAGE).map(tags) {
+        let entry = entry(table_in(space, at)?, at, 0);
+        // SAFETY: as in `table_for`, and the page is one that was made above.
+        unsafe {
+            let page = *entry >> 10 << 12;
+            pointer::<u8>(page + at % PAGE).write_bytes(0, PAGE / BYTES_FOR_ONE_OF_TAGS);
+        }
+    }
+    Ok(())
 }
 
 /// Has this core use the address space that has this `satp`, and check tags if it has any.
@@ -193,7 +211,7 @@ fn asid(satp: usize) -> usize {
 }
 
 /// Maps the frame, which is not mapped, at this address, and returns it as it then is. If this fails,
-/// the address space may have some more tables, but no page.
+/// the address space may have some more tables, for tags too, but no page.
 pub fn map_frame(
     space: &Space,
     address: usize,
@@ -210,6 +228,14 @@ pub fn map_frame(
         // SAFETY: as in `table_for`.
         if unsafe { *entry(table, address, 0) } != 0 {
             return Err(Error::SlotInUse);
+        }
+    }
+    if permissions.0 & TAGGED != 0 {
+        clear_tags(space, address..address + size)?;
+        // These may be the first that the running program has. Another core that runs it comes by
+        // `switch`, after `forget`.
+        if cores::uses_space(space.satp) {
+            tagging::turn(true);
         }
     }
     for (i, address) in addresses().enumerate() {

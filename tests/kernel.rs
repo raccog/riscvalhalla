@@ -293,6 +293,14 @@ impl Session {
 
     fn with_card(card: Option<SdCard>) -> Self {
         let mut system = system(&load("kernel-login.elf"));
+        // As on the board. Without a card it is tested without tagging too.
+        if card.is_some() {
+            system.csrs.enable_zimt();
+        }
+        Self::with_system(system, card)
+    }
+
+    fn with_system(mut system: Hart, card: Option<SdCard>) -> Self {
         insert_card(&mut system, card);
         let harts = Harts::new(system, 2);
         let mut session = Self { harts, seen: 0 };
@@ -469,7 +477,7 @@ fn runs_programs() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let caps = session.run("caps\r");
-    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.2.0\n";
+    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.3.0\n";
     assert_eq!(session.run("run\r"), format!("run\n{list}"));
     assert_eq!(
         session.run("run x a\r"),
@@ -552,6 +560,64 @@ fn runs_programs() {
     let said = session.run(&format!("{}\r", password()));
     assert_eq!(said, "\nhelp has the commands\n");
     check(&mut session);
+}
+
+/// Programs that `run` starts can have memory with tags, and those that have none are as ever.
+#[test]
+fn runs_programs_with_tags() {
+    for tagging in [false, true] {
+        let start = if tagging { system_with_tags } else { system };
+        let mut session = Session::with_system(start(&load("kernel-login.elf")), None);
+        session.run(&format!("{}\r", password()));
+        let caps = session.says("caps");
+        // Each has tags of its own, which are 0 at first.
+        for _ in 0..3 {
+            assert_eq!(
+                session.says("run trial heap"),
+                "its memory is as it should be\n"
+            );
+            let said = session.says("run trial overrun");
+            if tagging {
+                assert!(
+                    said.contains("was stopped: wrong memory tag, cause 18"),
+                    "{said}"
+                );
+                assert!(said.ends_with("\nit crashed\n"), "{said}");
+            } else {
+                assert_eq!(said, "nobody noticed\n");
+            }
+        }
+        assert_eq!(session.says("run trial check"), "all is as it should be\n");
+        assert_eq!(session.says("run hello a"), "hello a\n");
+        assert_eq!(session.says("caps"), caps);
+    }
+}
+
+/// The heap of the file server has tags, and nothing else of the ten programs.
+#[test]
+fn file_server_has_tags() {
+    const HEAP: u64 = DEVICES + (2 << 20);
+    let volume = Volume::new("tags");
+    volume.tool("create", &["4"]);
+    let mut session = Session::log_in(Some(volume.card()));
+    type_in(&mut session.harts.current().bus, "ls\r");
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..MAX_STEPS {
+        session.harts.step();
+        let hart = session.harts.current();
+        let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
+        if hart.csrs.privilege != Privilege::User || seen.contains_key(&root) {
+            continue;
+        }
+        let mut all = Vec::new();
+        leaves(&mut hart.bus, root, 0, 2, &mut all);
+        let tagged = all.iter().filter(|leaf| leaf.3 & MTAG != 0);
+        seen.insert(root, tagged.map(|leaf| leaf.0).collect::<Vec<_>>());
+    }
+    let mut tagged = seen.values().filter(|tagged| !tagged.is_empty());
+    let expected = (0..512).map(|i| HEAP + 4096 * i).collect::<Vec<_>>();
+    assert_eq!(tagged.next(), Some(&expected));
+    assert_eq!(tagged.next(), None);
 }
 
 const VOLUME_AT: usize = (2048 + (32 << 11)) * 512;
@@ -1700,6 +1766,10 @@ fn runs_the_testers() {
                 .into(),
         ),
         (
+            "mapping",
+            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+        ),
+        (
             "hand",
             format!(
                 "the capabilities are right\n{}the first program has its pages still\n{}",
@@ -1727,10 +1797,15 @@ the memory is right
 program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 ";
+    let mapping_with_tags = "\
+the tags of mapped memory are right
+program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+";
     // The other programs do not notice that the cores have tagging.
     let expected = |scenario: &str, expected: &String, tagging| match scenario {
         "tags" if tagging => with_tags.into(),
         "heap" if tagging => heap_with_tags.into(),
+        "mapping" if tagging => mapping_with_tags.into(),
         _ => expected.clone(),
     };
     let runs = [false, true].into_iter().flat_map(|tagging| {

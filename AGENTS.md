@@ -1273,15 +1273,20 @@ make viewer-kernel                               # build it and step through it
   far from their images.
 - `tagging.rs` has memory tagging (see above), if the core has it, which it finds out at boot. A
   program asks for it by its ELF file: what is in the section `.tagged` gets a segment with the
-  flag `TAGGED_SEGMENT` of `abi/`, and only its pages are checked. The kernel loads the tags' pages
-  with the program, all 0 at first, at the same addresses in every address space, the last 8 GiB
-  below 256 GiB. `switch` turns the checks on for a program that has these and off for others. A
+  flag `TAGGED_SEGMENT` of `abi/`, and only its pages are checked. Or it maps a frame with
+  `TAGGED` beside the rights. The tags are all 0 then, also where something else was mapped before.
+  They are at the same addresses in every address space, the last 8 GiB below 256 GiB. `switch` turns the checks on for a program that has these and off for others. A
   wrong tag ends the program, as other faults do. `tags.rs` in `program/` has the instructions.
+- The pages of the tags come out of the address space's own pages for tables, never out of the kernel's.
+  Whoever makes an address space for tagged memory adds `pages_for_tags`, as the shell does for `run`.
+  Those that the kernel loads have enough for 2 MiB. Tags belong to an address space, not to a frame.
+- With the first frame that is tagged, the checks begin on every core that runs the program.
 - For a program without tags, all this adds 21 cycles to a call and its answer, of 2,342 with
   warm caches (2026-12-25).
 - `heap/` has the allocator for programs, apart from the hardware so that `make kernel-tests` can
   test it on the host, and `memory.rs` in `program/` makes it a `#[global_allocator]` for `Box`,
-  `Vec` and so on. A program gives it a static in `.tagged`; `heap.rs` in `tester/` is an example.
+  `Vec` and so on. A program gives it a static in `.tagged`, as `heap.rs` in `tester/` does, or memory that
+  it maps itself, as the file server does.
   - Each piece gets a random tag. The header before each piece and all free memory have tag 0,
     which no piece has. So whoever runs past the end of a piece, or uses a freed one before its
     memory is given out again, always gets to a wrong tag.
@@ -1339,7 +1344,7 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages, input, tags, the allocator, capabilities in messages and programs that build
+  signals, device pages, input, tags, the allocator, mapping memory with tags, capabilities in messages and programs that build
   others by themselves,
   and also run on the board: `make netboot ELF=target/kernel-signals.elf`. Their turns are
   shorter, for the RTL's sake.
@@ -1498,8 +1503,8 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   the serial line only.
 - It prints and reads by the shell, with the requests of `abi::console`, and has a timer in
   `TIMER_NOTIFICATION`. With an SD card it also has a directory of its
-  own, in `started::FILES`. It has nothing else: no memory to make things of, no other server, no floating
-  point and no tagged memory.
+  own, in `started::FILES`. It has nothing else: no memory to make things of, no other server and no
+  floating point. It can have tagged memory, in the section `.tagged`, and so the allocator.
 - `loader/` checks the ELF file, and is tested on the host with damaged ones. `shell/src/run.rs` makes
   the program out of the shell's own memory, 16 MiB that `init` gives each shell, and revokes that at
   the end. So nothing is used up, and the kernel knows nothing of `run`.

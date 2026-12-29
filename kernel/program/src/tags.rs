@@ -1,5 +1,5 @@
-//! Memory tagging. Each 16 bytes of a static in the section `.tagged` have a tag of 4 bits, 0 at
-//! first. A load or store there by a pointer whose top 4 bits differ from it ends the program,
+//! Memory tagging. Each 16 bytes of a static in the section `.tagged`, and of what is mapped
+//! with `abi::TAGGED`, have a tag of 4 bits, 0 at first. A load or store there by a pointer whose top 4 bits differ from it ends the program,
 //! but for one relative to sp. On a core without tagging nothing is checked. The assembler does
 //! not know these instructions.
 
@@ -21,7 +21,7 @@ pub fn random() -> Option<usize> {
 /// # Safety
 ///
 /// Nothing may use this memory by a pointer with another tag any more. It is whole granules, all
-/// in the section `.tagged`.
+/// in the section `.tagged` or mapped with `abi::TAGGED`.
 pub unsafe fn set<T>(pointer: *mut T, bytes: usize) {
     let mut at = pointer as usize;
     assert!((at | bytes).is_multiple_of(GRANULE));

@@ -11,6 +11,7 @@ mod cores;
 mod entropy;
 mod hand;
 mod heap;
+mod mapping;
 mod messages;
 mod network;
 mod reading;
@@ -48,6 +49,7 @@ extern "C" fn _start() -> ! {
                 "tags" => tags::first(),
                 "network" | "loopback" => network::first(),
                 "heap" => heap::first(),
+                "mapping" => mapping::first(),
                 "hand" => hand::first(),
                 "build" => build::first(),
                 "cores" => cores::first(),

@@ -4,9 +4,9 @@
 #![no_std]
 #![no_main]
 
-use abi::{DEVICES, card, kind, right, slot};
+use abi::{DEVICES, TAGGED, card, kind, right, slot};
 use block::{BlockDevice, Error, Sector};
-use program::memory::{Allocator, Untagged};
+use program::memory::Allocator;
 use program::{
     Message, Received, call, delete, exit, label, map, receive, reply, reply_with, retype,
 };
@@ -27,7 +27,7 @@ const PAGE: usize = 4096;
 /// The names of a full volume take 1.4 MiB of it.
 #[global_allocator]
 // SAFETY: `map_heap` maps it before anything is allocated, and nothing else is there.
-static ALLOCATOR: Allocator<Untagged> = unsafe {
+static ALLOCATOR: Allocator = unsafe {
     Allocator::at(
         HEAP,
         HEAP_PARTS.end.abs_diff(HEAP_PARTS.start) * PAGES_AT_ONCE * PAGE,
@@ -113,7 +113,7 @@ fn map_heap() -> Result<(), abi::Error> {
     let addresses = (HEAP..).step_by(PAGES_AT_ONCE * PAGE);
     for (part, address) in HEAP_PARTS.zip(addresses) {
         retype(slot::FILES_MEMORY, kind::FRAME, part, PAGES_AT_ONCE)?;
-        map(part, address, right::READ | right::WRITE)?;
+        map(part, address, right::READ | right::WRITE | TAGGED)?;
     }
     Ok(())
 }
