@@ -44,6 +44,7 @@ impl fmt::Display for Problem {
                 Error::Full => "the card is full",
                 Error::TooLarge => "a file cannot be that large",
                 Error::TooManyOpen => "too many files are open",
+                Error::TooDeep => "directories cannot be that deep",
             },
         };
         to.write_str(text)

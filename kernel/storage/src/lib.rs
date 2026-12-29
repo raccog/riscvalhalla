@@ -114,6 +114,7 @@ fn error_of(error: fs::Error) -> Error {
         fs::Error::NotEmpty => Error::NotEmpty,
         fs::Error::NoSpace => Error::Full,
         fs::Error::FileTooLarge => Error::TooLarge,
+        fs::Error::TooDeep => Error::TooDeep,
         fs::Error::Busy => Error::Busy,
     }
 }

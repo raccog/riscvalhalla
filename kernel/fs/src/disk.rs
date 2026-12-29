@@ -296,4 +296,28 @@ mod tests {
             );
         }
     }
+
+    /// The filesystem does not make such a volume, so this puts one directory into another behind its
+    /// back.
+    #[test]
+    fn mounts_only_what_is_not_too_deep() {
+        const LEVELS: usize = crate::MAX_DEPTH;
+        let mut image = vec![0; 1024 * BLOCK_SIZE];
+        let mut fs = FileSystem::format(MemoryDisk::new(&mut image).unwrap()).unwrap();
+        // Inodes 1 to `LEVELS` are in each other, and the next, with a file in it, is beside them.
+        for levels in 1..=LEVELS {
+            fs.mkdir(&"/a".repeat(levels)).unwrap();
+        }
+        fs.mkdir("/b").unwrap();
+        fs.put("/b/file", b"x").unwrap();
+        drop(fs);
+        for (parent, is_good) in [(LEVELS - 1, true), (LEVELS, false)] {
+            let mut changed = image.clone();
+            let inode = &mut changed[BLOCK_SIZE + LEVELS * RECORD..][..RECORD];
+            put(inode, 0, parent as u32);
+            seal(inode);
+            let result = FileSystem::mount(MemoryDisk::new(&mut changed).unwrap());
+            assert_eq!(result.is_ok(), is_good, "in inode {parent}");
+        }
+    }
 }

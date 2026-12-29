@@ -1414,6 +1414,10 @@ defaults to bare-metal RISC-V. The libraries build for that target too, with
   `mount` checks an existing volume. Paths start at `/`, with UTF-8 components of
   1 to 56 bytes, no NUL, `.` or `..`. The root has no record. Each other inode stores
   its name and parent, so a rename across directories needs one inode change.
+  Directories are at most 32 levels deep, `MAX_DEPTH`, and `mount` refuses a volume with
+  deeper ones, as every place in it is checked up to the root. A program could otherwise
+  make 4,095 levels, and the file server then needed over a billion instructions to
+  start.
 - `fs/src/disk.rs` encodes RVHFS001 in little endian. A volume has 3 to 262,144
   whole 4 KiB blocks. Block 0 holds the header, log descriptor and redo copy in its
   first three sectors. Next comes one block of 32 inodes for every 512 blocks of
@@ -1546,7 +1550,7 @@ volume, both programs end at the start, calls to them end with `Gone`, and all e
 - After an error the server sets up the card again at the next request, so a card can be pulled out and
   put back. What was open is closed then. A shell whose name was only half sent when another's request met
   the error gets the error too, instead of having the rest taken for the name.
-- Limits: 4 MiB and 48 KiB for a file, 56 bytes for a name, 32 things open in all, one request at a time,
+- Limits: 4 MiB and 48 KiB for a file, 56 bytes for a name, 32 directories in each other, 32 things open in all, one request at a time,
   no quotas.
 - `tests/kernel.rs` has the tests of all of it in the simulator, among them a power cut at each write, and
   `stores` in `tests/soc/ssh_test.py` turns a simulated board off and on.

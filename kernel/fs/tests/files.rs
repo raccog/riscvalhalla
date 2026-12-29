@@ -1,5 +1,5 @@
 use block::{BlockDevice, MemoryDisk, Partition, SECTOR_SIZE, Sector};
-use fs::{BLOCK_SIZE, Draft, Error, FileSystem, Kind, MAX_FILE_SIZE, MAX_NAME, ROOT};
+use fs::{BLOCK_SIZE, Draft, Error, FileSystem, Kind, MAX_DEPTH, MAX_FILE_SIZE, MAX_NAME, ROOT};
 
 fn disk(bytes: &mut [u8]) -> MemoryDisk<'_> {
     MemoryDisk::new(bytes).unwrap()
@@ -72,6 +72,50 @@ fn refuses_invalid_names_and_operations() {
         Err(Error::FileTooLarge)
     );
     assert_eq!(contents(&mut fs, "/a"), b"old");
+}
+
+#[test]
+fn directories_are_only_so_deep() {
+    let mut bytes = vec![0; 1024 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut bytes)).unwrap();
+    let chain = |name: &str, levels| format!("/{name}").repeat(levels);
+    for levels in 1..=MAX_DEPTH {
+        fs.mkdir(&chain("a", levels)).unwrap();
+    }
+    let deepest = chain("a", MAX_DEPTH);
+    let free = fs.free_blocks();
+    assert_eq!(fs.mkdir(&(deepest.clone() + "/b")), Err(Error::TooDeep));
+    // A file can be in the last one, also one from elsewhere.
+    fs.put("/file", b"1").unwrap();
+    fs.rename("/file", &(deepest.clone() + "/file")).unwrap();
+    fs.put(&(deepest.clone() + "/other"), b"2").unwrap();
+
+    // What is in a directory counts too when that is moved.
+    for levels in 1..=3 {
+        fs.mkdir(&chain("b", levels)).unwrap();
+    }
+    fs.put("/b/b/b/file", b"3").unwrap();
+    for levels in 0..=MAX_DEPTH {
+        let to = chain("a", levels) + "/c";
+        if levels + 3 > MAX_DEPTH {
+            assert_eq!(fs.rename("/b", &to), Err(Error::TooDeep), "{levels}");
+            continue;
+        }
+        fs.rename("/b", &to).unwrap();
+        assert_eq!(contents(&mut fs, &(to.clone() + "/b/b/file")), b"3");
+        fs.rename(&to, "/b").unwrap();
+    }
+    fs.rename("/b", &(chain("a", MAX_DEPTH - 3) + "/c"))
+        .unwrap();
+    // It stays as deep as it is.
+    fs.rename("/a", "/d").unwrap();
+    assert_eq!(fs.rename("/d", "/d/a/a/d"), Err(Error::InvalidPath));
+    assert_eq!(fs.free_blocks(), free - 3);
+    drop(fs);
+
+    let mut fs = FileSystem::mount(disk(&mut bytes)).unwrap();
+    let deepest = "/d".to_string() + &chain("a", MAX_DEPTH - 1);
+    assert_eq!(contents(&mut fs, &(deepest + "/file")), b"1");
 }
 
 #[test]

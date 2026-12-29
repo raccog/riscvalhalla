@@ -26,6 +26,9 @@ pub const MAX_FILE_SIZE: usize = (DIRECT + BLOCK_SIZE / 4) * BLOCK_SIZE;
 pub const MAX_NAME: usize = disk::NAME;
 pub const MAX_BLOCKS: u32 = 1 << 18;
 pub const ROOT: u32 = 0;
+/// How far a directory can be below the root. The files in it are one further. Each check of a place
+/// goes up to the root, so this keeps `mount` fast, whatever has been made.
+pub const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -42,6 +45,8 @@ pub enum Error {
     NotEmpty,
     NoSpace,
     FileTooLarge,
+    /// Of directories, beyond `MAX_DEPTH`.
+    TooDeep,
     /// Something holds it.
     Busy,
 }
@@ -176,9 +181,12 @@ impl<D: BlockDevice> FileSystem<D> {
             }
         }
         let mut names = BTreeSet::new();
-        for (&id, node) in fs.nodes.range(1..) {
-            if !names.insert((node.parent, &node.name)) || fs.check_parent(id, node.parent).is_err()
-            {
+        for node in fs.nodes.values().skip(1) {
+            let has_place = match node.kind {
+                Kind::File => fs.distance(node.parent, ROOT).is_some(),
+                Kind::Directory => fs.check_depth(node.parent, 1).is_ok(),
+            };
+            if !names.insert((node.parent, &node.name)) || !has_place {
                 return Err(Error::Corrupt);
             }
         }
@@ -342,18 +350,27 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok((parent, name))
     }
 
-    fn check_parent(&self, id: u32, mut parent: u32) -> Result<()> {
-        for _ in 0..self.nodes.len() {
-            if parent == ROOT {
-                return Ok(());
+    /// How many steps up it is from one directory to another. None if it is not in that, or too far.
+    fn distance(&self, mut from: u32, to: u32) -> Option<usize> {
+        for steps in 0..=MAX_DEPTH {
+            if from == to {
+                return Some(steps);
             }
-            let node = self.nodes.get(&parent).ok_or(Error::Corrupt)?;
-            if parent == id || node.kind != Kind::Directory {
-                return Err(Error::InvalidPath);
+            let node = self.nodes.get(&from)?;
+            if from == ROOT || node.kind != Kind::Directory {
+                return None;
             }
-            parent = node.parent;
+            from = node.parent;
         }
-        Err(Error::Corrupt)
+        None
+    }
+
+    /// Whether directories can be there that are as many levels as this together.
+    fn check_depth(&self, parent: u32, levels: usize) -> Result<()> {
+        match self.distance(parent, ROOT) {
+            Some(depth) if depth + levels <= MAX_DEPTH => Ok(()),
+            _ => Err(Error::TooDeep),
+        }
     }
 
     fn vacant(&self) -> Result<u32> {
@@ -381,6 +398,7 @@ impl<D: BlockDevice> FileSystem<D> {
 
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         let (parent, name) = self.destination(path)?;
+        self.check_depth(parent, 1)?;
         self.publish(
             self.vacant()?,
             Some(Inode::new(parent, name, Kind::Directory)),
@@ -394,8 +412,15 @@ impl<D: BlockDevice> FileSystem<D> {
             return Err(Error::InvalidPath);
         }
         let (parent, name) = self.destination(to)?;
-        self.check_parent(id, parent)?;
+        if self.distance(parent, id).is_some() {
+            return Err(Error::InvalidPath);
+        }
         let mut node = self.nodes[&id].clone();
+        if node.kind == Kind::Directory {
+            // Of those in it, and of itself, which is 0.
+            let below = self.nodes.keys().filter_map(|&at| self.distance(at, id));
+            self.check_depth(parent, 1 + below.max().unwrap_or(0))?;
+        }
         node.parent = parent;
         node.name = name.into();
         self.publish(id, Some(node))

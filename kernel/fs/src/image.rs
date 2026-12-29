@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use block::{FileDisk, SECTOR_SIZE};
-use fs::{BLOCK_SIZE, Error, FileSystem, Kind, MAX_BLOCKS, MAX_FILE_SIZE};
+use fs::{BLOCK_SIZE, Error, FileSystem, Kind, MAX_BLOCKS, MAX_DEPTH, MAX_FILE_SIZE};
 
 const USAGE: &str = "\
 fs-image create IMAGE [MiB]         create a new volume (default 64 MiB)
@@ -36,6 +36,7 @@ fn describe(error: Error) -> String {
         Error::IsDirectory => "expected a file",
         Error::NotEmpty => "directory is not empty",
         Error::NoSpace => "not enough free blocks or inodes",
+        Error::TooDeep => return format!("directories are at most {MAX_DEPTH} levels deep"),
         Error::Busy => "in use",
         Error::FileTooLarge => return format!("file exceeds {MAX_FILE_SIZE} bytes"),
     }

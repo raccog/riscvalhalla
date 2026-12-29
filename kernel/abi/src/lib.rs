@@ -452,10 +452,12 @@ pub mod files {
         Full = 12,
         TooLarge = 13,
         TooManyOpen = 14,
+        /// There would be more than 32 directories in each other.
+        TooDeep = 15,
     }
 
     impl Error {
-        pub const ALL: [Self; 13] = [
+        pub const ALL: [Self; 14] = [
             Self::Closed,
             Self::Failed,
             Self::Damaged,
@@ -469,6 +471,7 @@ pub mod files {
             Self::Full,
             Self::TooLarge,
             Self::TooManyOpen,
+            Self::TooDeep,
         ];
     }
 }
