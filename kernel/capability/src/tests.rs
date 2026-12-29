@@ -167,8 +167,8 @@ impl Pair {
         let mut seen = 0;
         for (first, slot) in self.slots.iter().enumerate() {
             let Some(entry) = self.model[first] else {
-                assert!(slot.get().is_none() && slot.next.get().is_none());
-                assert!(slot.previous.get().is_none());
+                assert!(slot.get().is_none() && slot.raw().next.is_none());
+                assert!(slot.raw().previous.is_none());
                 continue;
             };
             let capability = slot.get().unwrap();
@@ -176,25 +176,25 @@ impl Pair {
                 matches!(capability.object, Object::CapTable(object) if std::ptr::eq(object, &self.objects[entry.object]))
             );
             assert_eq!(capability.rights, entry.rights);
-            assert_eq!(slot.depth.get() as usize, self.depth(first));
+            assert_eq!(slot.raw().depth as usize, self.depth(first));
             let same = |of: &&Entry| of.object == entry.object;
             assert_eq!(
                 slot.is_last(),
                 self.model.iter().flatten().filter(same).count() == 1
             );
-            if slot.previous.get().is_some() {
+            if slot.raw().previous.is_some() {
                 continue;
             }
             // Down the list, with the way from the root to the slot before.
             let mut path: Vec<usize> = Vec::new();
             let mut previous = None;
-            for slot in core::iter::successors(Some(slot), |slot| slot.next.get()) {
-                let depth = slot.depth.get() as usize;
+            for slot in core::iter::successors(Some(slot), |slot| slot.raw().next) {
+                let depth = slot.raw().depth as usize;
                 assert!(depth <= path.len());
                 path.truncate(depth);
                 let entry = self.model[number(slot)].unwrap();
                 assert_eq!(entry.parent, path.last().copied());
-                assert_eq!(slot.previous.get().map(number), previous);
+                assert_eq!(slot.raw().previous.map(number), previous);
                 path.push(number(slot));
                 previous = Some(number(slot));
                 seen += 1;

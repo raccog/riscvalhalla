@@ -254,16 +254,13 @@ impl World {
         let mut dying = scheduler.dying.get();
         while let Some(table) = dying {
             emptying.push(table);
-            dying = match table.0[0].get().map(|of| of.object) {
-                Some(Object::CapTable(next)) => Some(next),
-                _ => None,
-            };
+            dying = table.next.get();
         }
         tables.extend(&emptying);
         // All capabilities descend from these. A table that has the only one to itself cannot be
         // reached in another way, and is still there.
         for anchor in self.anchors {
-            std::iter::successors(Some(anchor), |slot| slot.next.get())
+            std::iter::successors(Some(anchor), |slot| slot.raw().next)
                 .for_each(|slot| look(slot, &mut tables));
         }
         let mut known = BTreeSet::new();
@@ -327,7 +324,7 @@ impl World {
         // The list goes only through slots that there are.
         for table in &all_tables {
             for slot in slots(table) {
-                let neighbours = [slot.previous.get(), slot.next.get()];
+                let neighbours = [slot.raw().previous, slot.raw().next];
                 neighbours.into_iter().flatten().for_each(&is_slot);
             }
         }
@@ -427,7 +424,7 @@ impl World {
                 match scheduler.retype(from, to, new, pages, || stops) {
                     Ok(true) => {
                         counts.made += 1;
-                        assert!(allowed && from.next.get().is_some_and(|of| std::ptr::eq(of, to)));
+                        assert!(allowed && from.raw().next.is_some_and(|of| std::ptr::eq(of, to)));
                         if let Some(Object::Frame(frame)) = to.get().map(|of| of.object) {
                             for page in 0..frame.pages() {
                                 let page = frame.physical() / PAGE + page;

@@ -12,6 +12,9 @@ doctest = false
 
 [dependencies]
 abi = { path = "../abi" }
+# Its cells, which are as those of `core`, and what the proofs are written with, which leaves
+# nothing behind.
+vstd = { version = "=0.0.0-2026-12-27-0304", default-features = false }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }

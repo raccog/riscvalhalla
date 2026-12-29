@@ -216,8 +216,8 @@ fn is_copy(of: &Slot<'static>, slot: &Slot<'static>) -> bool {
     let (Some(from), Some(to)) = (of.get(), slot.get()) else {
         return false;
     };
-    of.next.get().is_some_and(|next| std::ptr::eq(next, slot))
-        && slot.depth.get() == of.depth.get() + 1
+    of.raw().next.is_some_and(|next| std::ptr::eq(next, slot))
+        && slot.raw().depth == of.raw().depth + 1
         && to.object.kind() == from.object.kind()
         && to.rights == from.rights
 }

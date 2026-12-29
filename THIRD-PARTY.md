@@ -15,6 +15,15 @@ listed here, which stays under its own license.
 | `memcpy`, `memset`, `strcmp` and `strcpy` in `bench/rt/rt.c` | adapted from riscv-tests | BSD-3-Clause, [text](bench/dhrystone/LICENSE.riscv-tests) |
 | `link.ld`, `rvmodel_macros.h`, `sail.json` and the ISA's `.yaml` in `config/riscvalhalla-rv64gc/` and `config/riscvalhalla-rtl/` | adapted from [riscv-arch-test](https://github.com/riscv/riscv-arch-test) and [sail-riscv](https://github.com/riscv/sail-riscv) | BSD-3-Clause and BSD-2-Clause, [text](config/LICENSE.riscv-arch-test) |
 
+## Crates in the microkernel's capability code
+
+Each kernel has [vstd and verus_builtin](https://github.com/verus-lang/verus) in it, which are under the MIT license.
+Used to build it are, from there too, verus_builtin_macros and verus_state_machines_macros (MIT), and
+verus_prettyplease and verus_syn (MIT or Apache-2.0), [convert_case](https://github.com/rutrum/convert-case) and
+[synstructure](https://github.com/mystor/synstructure) (MIT), [equivalent](https://github.com/indexmap-rs/equivalent),
+[hashbrown](https://github.com/rust-lang/hashbrown) and [indexmap](https://github.com/indexmap-rs/indexmap)
+(MIT or Apache-2.0), and proc-macro2, quote, syn and unicode-ident, which are below.
+
 ## Crates in the microkernel's SSH server
 
 `make kernel SSH_KEYS=...` downloads these from crates.io, and `sunset` from GitHub, in the versions that `kernel/Cargo.lock`

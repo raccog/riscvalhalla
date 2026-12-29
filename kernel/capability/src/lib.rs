@@ -10,6 +10,7 @@
 
 pub mod memory;
 pub mod thread;
+mod tree;
 
 use core::cell::Cell;
 
@@ -17,6 +18,7 @@ use abi::{Error, kind, right};
 use memory::{Space, Untyped};
 use thread::signal::{Irq, Notification};
 use thread::{Endpoint, Thread};
+use vstd::prelude::{Ghost, Tracked};
 
 /// What a capability names.
 #[derive(Clone, Copy)]
@@ -129,19 +131,49 @@ impl<'a> Capability<'a> {
     }
 }
 
-/// One cache line, so that to look one up is at most one miss.
-#[repr(align(64))]
-pub struct Slot<'a> {
-    capability: Cell<Option<Capability<'a>>>,
-    depth: Cell<u32>,
-    previous: Cell<Option<&'a Slot<'a>>>,
-    next: Cell<Option<&'a Slot<'a>>>,
+/// `tree` has the list that it is in, and the proof. What is here has only the rest: what may be
+/// copied, and what endpoints and threads know of their capabilities.
+pub type Slot<'a> = tree::Slot<'a, Capability<'a>>;
+
+/// The kernel's part of `Slot::revoke`.
+struct Revoke<S, E> {
+    stop: S,
+    emptied: E,
+}
+
+impl<'a, S: Fn() -> bool, E: Fn(&'a Slot<'a>, Capability<'a>, bool)>
+    tree::Emptied<'a, Capability<'a>> for Revoke<S, E>
+{
+    fn stop(&self) -> bool {
+        (self.stop)()
+    }
+
+    fn is_same(&self, a: &Capability<'a>, b: &Capability<'a>) -> bool {
+        a.object.is_same(&b.object)
+    }
+
+    fn emptied(
+        &self,
+        slot: &'a Slot<'a>,
+        capability: Capability<'a>,
+        was_last: bool,
+        _: Ghost<vstd::cell::CellId>,
+        _: Tracked<&mut tree::Forest<'a, Capability<'a>>>,
+    ) {
+        slot.departed(capability);
+        (self.emptied)(slot, capability, was_last);
+    }
 }
 
 /// What a page has room for.
 pub const SLOTS: usize = 64;
 
-pub struct Table<'a>([Slot<'a>; SLOTS]);
+pub struct Table<'a> {
+    /// In the list of those that `clean_up` is to empty. It is where slot 0 would be, which does
+    /// not exist.
+    next: Cell<Option<&'a Table<'a>>>,
+    slots: [Slot<'a>; SLOTS - 1],
+}
 
 const _: () = assert!(size_of::<Slot>() == 64 && size_of::<Table>() == 4096);
 // Objects of later kinds need more, and there is to be room for them.
@@ -152,26 +184,15 @@ const _: () = assert!(size_of::<Option<Capability>>() <= 40);
 const REVOKED_AT_ONCE: usize = if cfg!(kani) { 1 } else { 64 };
 
 impl<'a> Slot<'a> {
-    #[allow(
-        clippy::declare_interior_mutable_const,
-        reason = "to make new ones from"
-    )]
-    pub const EMPTY: Self = Self {
-        capability: Cell::new(None),
-        depth: Cell::new(0),
-        previous: Cell::new(None),
-        next: Cell::new(None),
-    };
-
     pub fn get(&self) -> Option<Capability<'a>> {
-        self.capability.get()
+        self.capability(Tracked::assume_new())
     }
 
     /// Puts in a capability that is no copy of another. Only the kernel makes those.
     pub fn create(&'a self, capability: Capability<'a>) -> Result<(), Error> {
         self.expect_empty()?;
-        self.fill(capability);
-        self.depth.set(0);
+        self.arrived(capability);
+        self.put(capability, Tracked::assume_new());
         Ok(())
     }
 
@@ -184,19 +205,18 @@ impl<'a> Slot<'a> {
     fn set_object(&self, object: Object<'a>) {
         if let Some(mut capability) = self.get() {
             capability.object = object;
-            self.capability.set(Some(capability));
+            self.set_capability(capability, Tracked::assume_new());
         }
     }
 
     /// Whether this is the only capability to its object. Those to one object are always
     /// neighbours, as each copy goes next to its source.
-    fn is_last(&self) -> bool {
-        let Some(capability) = self.get() else {
-            return false;
+    fn is_last(&'a self) -> bool {
+        let is_same = Revoke {
+            stop: || false,
+            emptied: |_, _, _| {},
         };
-        let neighbours = [self.previous.get(), self.next.get()];
-        !(neighbours.into_iter().flatten().filter_map(Slot::get))
-            .any(|neighbour| neighbour.object.is_same(&capability.object))
+        self.get().is_some() && self.is_last_by(&is_same, Tracked::assume_new())
     }
 
     pub fn expect_empty(&self) -> Result<(), Error> {
@@ -249,31 +269,26 @@ impl<'a> Slot<'a> {
 
     /// Into an empty slot.
     fn add_child(&'a self, to: &'a Self, capability: Capability<'a>) {
-        to.fill(capability);
-        to.depth.set(self.depth.get() + 1);
-        to.link(Some(self), self.next.get());
+        to.arrived(capability);
+        self.insert_child(to, capability, Tracked::assume_new());
     }
 
     /// Moves it to an empty slot, with its place among the copies.
     pub fn move_to(&'a self, to: &'a Self) -> Result<(), Error> {
         to.expect_empty()?;
         let capability = self.get().ok_or(Error::BadSlot)?;
-        to.fill(capability);
-        to.depth.set(self.depth.get());
-        to.link(self.previous.get(), self.next.get());
-        self.clear();
+        to.arrived(capability);
+        self.move_node(to, Tracked::assume_new());
+        self.departed(capability);
         Ok(())
     }
 
     /// Empties it. Its children become those of its parent, or each the first of a tree of its
     /// own if it has none.
     pub fn delete(&'a self) -> Result<(), Error> {
-        self.get().ok_or(Error::BadSlot)?;
-        for descendant in self.descendants() {
-            // Without this it would seem to descend from what is before this slot.
-            descendant.depth.set(descendant.depth.get() - 1);
-        }
-        self.unlink();
+        let capability = self.get().ok_or(Error::BadSlot)?;
+        self.remove(Tracked::assume_new());
+        self.departed(capability);
         Ok(())
     }
 
@@ -287,91 +302,36 @@ impl<'a> Slot<'a> {
         emptied: impl Fn(&'a Self, Capability<'a>, bool),
     ) -> Result<bool, Error> {
         self.get().ok_or(Error::BadSlot)?;
-        let mut deleted = 0;
-        let mut at = self;
-        loop {
-            // Down to one that nothing descends from. So the parents of those that are left are always
-            // there, also when this stops, and nothing is walked over twice before that.
-            while let Some(child) = at.descendants().next() {
-                at = child;
-            }
-            if core::ptr::eq(at, self) {
-                return Ok(true);
-            }
-            let descendant = at;
-            if deleted == REVOKED_AT_ONCE {
-                if stop() {
-                    return Ok(false);
-                }
-                deleted = 0;
-            }
-            let (capability, was_last) = (descendant.get(), descendant.is_last());
-            let previous = descendant.previous.get();
-            descendant.unlink();
-            deleted += 1;
-            if let Some(capability) = capability {
-                emptied(descendant, capability, was_last);
-            }
-            // Which is its parent, or descends from that. What a thread that ended owed has been
-            // deleted too, and that can be this one.
-            at = previous.filter(|slot| slot.get().is_some()).unwrap_or(self);
-        }
+        let by = Revoke { stop, emptied };
+        Ok(self.revoke_by(&by, REVOKED_AT_ONCE, Tracked::assume_new()))
     }
 
-    fn descendants(&self) -> impl Iterator<Item = &'a Slot<'a>> + use<'a> {
-        let depth = self.depth.get();
-        core::iter::successors(self.next.get(), |slot| slot.next.get())
-            .take_while(move |slot| slot.depth.get() > depth)
+    fn is_copied(&self) -> bool {
+        self.has_child(Tracked::assume_new())
     }
 
-    /// Puts this between two that are neighbours, or were but for one that is to go.
-    fn link(&'a self, previous: Option<&'a Self>, next: Option<&'a Self>) {
-        self.previous.set(previous);
-        self.next.set(next);
-        if let Some(previous) = previous {
-            previous.next.set(Some(self));
-        }
-        if let Some(next) = next {
-            next.previous.set(Some(self));
-        }
-    }
-
-    fn unlink(&self) {
-        let (previous, next) = (self.previous.get(), self.next.get());
-        if let Some(previous) = previous {
-            previous.next.set(next);
-        }
-        if let Some(next) = next {
-            next.previous.set(previous);
-        }
-        self.clear();
-    }
-
-    /// It is empty. An endpoint counts by how many capabilities it can be received from, and a
+    /// It is to get this. An endpoint counts by how many capabilities it can be received from, and a
     /// thread knows where the one to answer it is.
-    fn fill(&'a self, capability: Capability<'a>) {
+    fn arrived(&'a self, capability: Capability<'a>) {
         if let Object::Reply(caller) = capability.object {
             caller.answered_by.set(Some(self));
         }
         if let Some(endpoint) = capability.receives_from() {
             endpoint.add_way_to_receive();
         }
-        self.capability.set(Some(capability));
     }
 
-    fn clear(&self) {
-        let capability = self.capability.take();
-        if let Some(endpoint) = capability.and_then(|of| of.receives_from()) {
+    /// It had this.
+    fn departed(&self, capability: Capability<'a>) {
+        if let Some(endpoint) = capability.receives_from() {
             endpoint.remove_way_to_receive();
         }
-        if let Some(Object::Reply(caller)) = capability.map(|of| of.object)
+        if let Object::Reply(caller) = capability.object
             // It may have moved.
             && (caller.answered_by.get()).is_some_and(|by| core::ptr::eq(by, self))
         {
             caller.answered_by.set(None);
         }
-        self.previous.set(None);
-        self.next.set(None);
     }
 }
 
@@ -380,19 +340,20 @@ impl<'a> Table<'a> {
         clippy::declare_interior_mutable_const,
         reason = "to make new ones from"
     )]
-    pub const EMPTY: Self = Self([const { Slot::EMPTY }; SLOTS]);
+    pub const EMPTY: Self = Self {
+        next: Cell::new(None),
+        slots: [const { Slot::EMPTY }; SLOTS - 1],
+    };
 
     /// The slot of this number, which may be empty. 0 is none, so that a zero that a program has
     /// by mistake never names anything.
     pub fn slot(&self, number: usize) -> Result<&Slot<'a>, Error> {
-        match number {
-            0 => Err(Error::BadSlot),
-            _ => self.0.get(number).ok_or(Error::BadSlot),
-        }
+        let slot = self.slots.get(number.wrapping_sub(1));
+        slot.ok_or(Error::BadSlot)
     }
 
     fn slots(&self) -> impl Iterator<Item = &Slot<'a>> {
-        self.0.iter()
+        self.slots.iter()
     }
 
     /// The capability in the slot of this number.

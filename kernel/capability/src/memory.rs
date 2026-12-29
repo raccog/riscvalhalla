@@ -156,7 +156,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             self.clean_up(&stop);
             return Ok(false);
         }
-        if from.descendants().next().is_none() && untyped.used > 0 {
+        if !from.is_copied() && untyped.used > 0 {
             (untyped.used, untyped.cleared) = (0, 0);
         }
         if pages > (untyped.pages - untyped.used) as usize {
@@ -251,7 +251,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
                         thread.table.set(None);
                     }
                 }
-                table.set_next(self.dying.replace(Some(table)));
+                table.next.set(self.dying.replace(Some(table)));
             }
             Object::AddressSpace(space) => {
                 for thread in self.threads() {
@@ -284,9 +284,9 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     /// It returns whether it has finished.
     pub fn clean_up(&self, stop: impl Fn() -> bool) -> bool {
         while let Some(table) = self.dying.get() {
-            let used = table.slots().skip(1).find(|slot| slot.get().is_some());
+            let used = table.slots().find(|slot| slot.get().is_some());
             let Some(slot) = used else {
-                self.dying.set(table.take_next());
+                self.dying.set(table.next.take());
                 continue;
             };
             let deleted = self.delete(slot);
@@ -317,23 +317,6 @@ pub(crate) fn remove<'a, T>(
             return;
         }
         at = next(this).get();
-    }
-}
-
-/// The first slot of a table is never used, so one that is to be emptied has the next there.
-impl<'a> Table<'a> {
-    fn set_next(&self, next: Option<&'a Table<'a>>) {
-        self.0[0].capability.set(next.map(|table| Capability {
-            object: Object::CapTable(table),
-            rights: 0,
-        }));
-    }
-
-    fn take_next(&self) -> Option<&'a Table<'a>> {
-        match self.0[0].capability.take()?.object {
-            Object::CapTable(table) => Some(table),
-            _ => None,
-        }
     }
 }
 

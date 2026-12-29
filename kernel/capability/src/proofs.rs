@@ -296,15 +296,14 @@ impl<const COUNT: usize> State<COUNT> {
                 _ => slots.get(of).copied(),
             };
             if entry.used {
-                slot.capability.set(Some(Capability {
+                slot.raw().capability = Some(Capability {
                     object: objects.object(entry.what),
                     rights: entry.rights,
-                }));
+                });
             }
-            slot.depth.set(entry.depth);
-            slot.previous
-                .set(find(entry.previous, number.wrapping_sub(1)));
-            slot.next.set(find(entry.next, number + 1));
+            slot.raw().depth = entry.depth;
+            slot.raw().previous = find(entry.previous, number.wrapping_sub(1));
+            slot.raw().next = find(entry.next, number + 1);
         }
         for (number, endpoint) in objects.endpoints.iter().enumerate() {
             endpoint.ways_to_receive.set(self.ways_to_receive(number));
@@ -319,9 +318,9 @@ impl<const COUNT: usize> State<COUNT> {
                 used: capability.is_some(),
                 what: capability.map_or(What::Untyped, |of| objects.what(of.object)),
                 rights: capability.map_or(0, |of| of.rights),
-                depth: slot.depth.get(),
-                previous: number_of(slots, slot.previous.get()),
-                next: number_of(slots, slot.next.get()),
+                depth: slot.raw().depth,
+                previous: number_of(slots, slot.raw().previous),
+                next: number_of(slots, slot.raw().next),
             }
         }));
         for (number, endpoint) in objects.endpoints.iter().enumerate() {
@@ -591,7 +590,7 @@ fn finds_only_slots_of_the_table() {
     let number: usize = kani::any();
     match table.slot(number) {
         Ok(slot) => {
-            assert!(number != 0 && number < SLOTS && core::ptr::eq(slot, &table.0[number]));
+            assert!(number != 0 && number < SLOTS && core::ptr::eq(slot, &table.slots[number - 1]));
         }
         Err(error) => assert!(error == Error::BadSlot && (number == 0 || number >= SLOTS)),
     }

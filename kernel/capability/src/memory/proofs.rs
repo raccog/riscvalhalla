@@ -146,9 +146,9 @@ fn retypes(new: New<'static>) {
             let end = first + pages;
             assert!(after.used == begin + pages as u32);
             assert!(end <= (before.first + before.pages) as usize);
-            assert!(from.next.get().is_some_and(|of| core::ptr::eq(of, to)));
-            assert!(to.depth.get() == 1);
-            assert!(!has_older || to.next.get().is_some_and(|of| core::ptr::eq(of, older)));
+            assert!(from.raw().next.is_some_and(|of| core::ptr::eq(of, to)));
+            assert!(to.raw().depth == 1);
+            assert!(!has_older || to.raw().next.is_some_and(|of| core::ptr::eq(of, older)));
             let has_page = (first..end).contains(&watch.page);
             if is_untyped {
                 let child = untyped_in(to);
