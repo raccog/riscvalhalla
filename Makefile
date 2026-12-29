@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -191,6 +191,10 @@ rtl-lint:
 	for harts in 1 2; do \
 		verilator --lint-only -Wall --top-module soc -GHARTS=$$harts $(SOC_SRC) || exit 1; \
 	done
+
+# Proves that the caches of two cores are coherent; see formal/caches/check.py.
+rtl-formal:
+	python3 formal/caches/check.py $(FORMAL_ARGS)
 
 # Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
 # `rtl` binary, such as --commits or --vcd <file>.

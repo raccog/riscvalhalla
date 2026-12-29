@@ -30,6 +30,7 @@ make rtl <elf>             # run an ELF on the SystemVerilog core, checked again
 make rtl-tests             # riscv-tests, the ISA=rtl arch tests (if built), random programs and cache coherence
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
+make rtl-formal            # prove that the caches of two cores are coherent (OSS CAD Suite; 15 minutes)
 make rtl-fpu-test          # the FPU alone against SoftFloat (FPU_ARGS='<cases> <seed>')
 make rtl-ethernet-test     # the Ethernet controller alone, with random traffic
 make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
@@ -472,6 +473,23 @@ COHERENCE_SEEDS=0..4000 cargo test --release --features rtl --test coherence
 ```
 
 Then break what you changed on purpose, and see that a test fails.
+
+`make rtl-formal` proves the same for two cores, whatever they do and for as long as they
+run. `formal/caches/caches_check.sv` has the rules and what the cores may do, and
+`check.py` runs the model checker. It needs the OSS CAD Suite: set `OSS_CAD_SUITE` to its folder.
+
+- The RTL is read as it is. All data memories, tags and states keep only the entry that is
+  watched (`mem_abstract.v`), and the rest reads as anything, so the model is small though
+  the caches have their full size. `l2_model.sv` takes the place of the L2 and memory: it
+  keeps the rules at the bus's ports, and may be as slow as it likes.
+- The proof is by induction over one cycle, so it needs `lemma` in `caches_check.sv`: what
+  holds in the caches between accesses. After a change to the caches a lemma can fail
+  though no rule does. Then it is the lemma that has to change. Try a new one with
+  `FORMAL_ARGS=--simulate` first, which takes a minute and prints the seed and cycle.
+- `FORMAL_ARGS='--set 0'` is one of its 64 runs, in 10 seconds, and enough while you work.
+  `FORMAL_ARGS=--bugs` breaks the caches in 11 ways, and sees that each is noticed.
+- It does not prove that every access is answered some day, nor anything about
+  `l2cache.sv`, the core, or three cores.
 
 ### Several cores
 

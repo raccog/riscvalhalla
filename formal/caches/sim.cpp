@@ -28,6 +28,9 @@ int main(int argc, char** argv) {
     };
     dut.in_watch = line() | rng() % 2;
     dut.in_watch_bit = rng() % 64;
+    // How often an access is to the doubleword watched, whatever the others are.
+    const unsigned hot = 1 + rng() % 8, atomic = 2 << rng() % 5, store = 2 << rng() % 4;
+    const uint64_t watched = 1ull << 28 | dut.in_watch;
     dut.in_exists = !one_in(8);
     dut.in_initial = rng() & 1;
     for (int cycle = 0; cycle < 6000; cycle++) {
@@ -37,13 +40,14 @@ int main(int argc, char** argv) {
       dut.in_fence_i = one_in(fences) ? rng() & 3 : 0;
       for (int h = 0; h < 2; h++) {
         dut.in_valid |= one_in(pause) << h;
-        dut.in_we |= (rng() & 1) << h;
-        dut.in_op |= (one_in(2) ? 0 : rng() & 3) << 2 * h;
+        dut.in_we |= one_in(store) << h;
+        dut.in_op |= (one_in(atomic) ? rng() & 3 : 0) << 2 * h;
         dut.in_be |= (one_in(4) ? rng() & 255 : 255) << 8 * h;
       }
       // Two addresses of 61 bits side by side.
       auto pair = [&](auto& wide) {
-        const unsigned __int128 v = (unsigned __int128)addr() << 61 | addr();
+        auto one = [&] { return one_in(hot) ? watched : addr(); };
+        const unsigned __int128 v = (unsigned __int128)one() << 61 | one();
         for (int i = 0; i < 4; i++) wide[i] = uint32_t(v >> 32 * i);
       };
       pair(dut.in_addr);

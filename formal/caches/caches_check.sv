@@ -117,7 +117,7 @@ module caches_check
         d_op[h]   = DMEM_AMO;
         d_we[h]   = 1'b1;
         d_addr[h] = {addr_q[h], 3'b0};
-        d_be[h]   = in_be[h];
+        d_be[h]   = in_be[h] == '0 ? '1 : in_be[h];  // and it does write
       end
     end
 
@@ -631,7 +631,7 @@ module caches_check
     assign locks_wrong[h] = (amo_q[h] && busy_q[h])
         || (open && (!owns[h] || amo_broken_q[h] || !ms.g_hart[h].dcache.locked_q));
     assign reserved_here = ms.g_hart[h].dcache.reserved_q
-        && ms.g_hart[h].dcache.reserved_line_q == {1'b1, watch_q[30:6]};
+        && reserved_addr_q[h][63:6] == {CACHEABLE, watch_q[30:6]};
     // Another data cache has asked for the line, and this one has answered.
     assign other_wants = bus_on_line && !for_fetch && !port[h]
         && (going_on || (bus_state == BUS_SNOOP && ms.snoop_done[h]));

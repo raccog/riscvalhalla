@@ -3,7 +3,7 @@
 // anew in each cycle, so whatever is proved holds for all that could be there: the cores can
 // do no more with real memories than with these.
 //
-// SET and WORD are defined by run.py. Memories are told apart by their size.
+// SET and WORD are defined by check.py. Memories are told apart by their size.
 module \$mem_v2 (RD_CLK, RD_EN, RD_ARST, RD_SRST, RD_ADDR, RD_DATA, WR_CLK, WR_EN, WR_ADDR, WR_DATA);
   parameter MEMID = "";
   parameter signed SIZE = 4;
@@ -41,7 +41,7 @@ module \$mem_v2 (RD_CLK, RD_EN, RD_ARST, RD_SRST, RD_ADDR, RD_DATA, WR_CLK, WR_E
 
   reg [WIDTH-1:0] kept;
   wire [WIDTH*(WR_PORTS+1)-1:0] next;
-  wire [RD_PORTS*WIDTH-1:0] anything;  // without a driver, so run.py makes it an input
+  wire [RD_PORTS*WIDTH-1:0] anything;  // without a driver, so check.py makes it an input
   genvar i;
   assign next[WIDTH-1:0] = kept;
   always @(posedge WR_CLK[0]) kept <= next[WIDTH*WR_PORTS+:WIDTH];
