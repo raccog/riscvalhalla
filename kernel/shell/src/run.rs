@@ -4,7 +4,9 @@
 use core::fmt::{Display, Write, from_fn};
 
 use abi::files::{Error as FileError, LIMITED};
-use abi::{DEVICES, Error, PROGRAMS, STACK, TAGGED, console, kind, operation, pages_for_tags, right, slot};
+use abi::{
+    DEVICES, Error, PROGRAMS, STACK, TAGGED, console, kind, operation, pages_for_tags, right, slot,
+};
 use loader::{Access, PAGE, Program, Refused};
 use program::started::{self, CALLED_BY_WATCHER, PAGES_FOR_TABLES, TIMER_NOTIFICATION};
 use program::{
@@ -120,10 +122,11 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
         let _ = writeln!(Server);
         return Ok(usize::from(!name.is_empty()));
     };
-    if let Some(port) = port {
-        // What is no number is no port either.
-        let port = core::str::from_utf8(port).ok();
-        let port = port.and_then(|port| port.parse().ok()).unwrap_or(0);
+    let has_port = port.is_some();
+    // What is no number is no port either.
+    let port = port.and_then(|port| core::str::from_utf8(port).ok());
+    let port = port.and_then(|port| port.parse().ok()).unwrap_or(0);
+    if has_port {
         if let Err(problem) = network::listen(slot::NETWORK, port, PORT) {
             let _ = writeln!(Server, "{problem}");
             return Ok(1);
@@ -136,7 +139,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
             let _ = writeln!(Server, "it gets no directory: {problem}");
         }
     }
-    let ended = match load(file, name, rest) {
+    let ended = match load(file, name, rest, port) {
         Ok(()) => serve(terminal).map(Ok),
         Err(problem) => Ok(Err(problem)),
     };
@@ -146,7 +149,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
         // With all that the program has left open.
         files::close(FILES);
     }
-    if port.is_some() {
+    if has_port {
         // And with all visitors.
         network::close(PORT);
     }
@@ -190,7 +193,7 @@ fn make_directory(name: &[u8]) -> files::Result<()> {
 }
 
 /// Makes the program, and starts it.
-fn load(file: &[u8], name: &[u8], line: &[u8]) -> Result<(), Problem> {
+fn load(file: &[u8], name: &[u8], line: &[u8], port: usize) -> Result<(), Problem> {
     let program = check(file).map_err(Problem::Refused)?;
     const TABLE_REACH: usize = 512 * PAGE;
     let tables: usize = (program.parts())
@@ -228,10 +231,11 @@ fn load(file: &[u8], name: &[u8], line: &[u8]) -> Result<(), Problem> {
         }
     }
 
-    // The line is at the top of the stack, behind its length, and then the name, behind its own.
+    // The line is at the top of the stack, behind its length, then the name, behind its own, and the
+    // number of its port.
     let line = &line[..line.len().min(LONGEST)];
     let name_length = u8::try_from(name.len()).map_err(|_| Problem::TooLarge)?;
-    let room = (size_of::<usize>() + line.len() + 1 + name.len()).next_multiple_of(16);
+    let room = (size_of::<usize>() + line.len() + 1 + name.len() + 2).next_multiple_of(16);
     let argument = STACK.end - room;
     let slot = slots.next().ok_or(Problem::TooLarge)?;
     let pages = (STACK.end - STACK.start) / PAGE;
@@ -242,7 +246,9 @@ fn load(file: &[u8], name: &[u8], line: &[u8]) -> Result<(), Problem> {
         let (there, bytes) = bytes.split_at_mut(line.len());
         there.copy_from_slice(line);
         bytes[0] = name_length;
-        bytes[1..][..name.len()].copy_from_slice(name);
+        let (there, bytes) = bytes[1..].split_at_mut(name.len());
+        there.copy_from_slice(name);
+        bytes[..2].copy_from_slice(&(port as u16).to_le_bytes());
     })?;
 
     for (to, from, rights) in [

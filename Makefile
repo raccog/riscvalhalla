@@ -268,7 +268,7 @@ std-program:
 # Those that the tests run, with the time of the kernel for these.
 .PHONY: std-tests
 std-tests:
-	STD_DIR=target/std-tests KERNEL_TIME_HZ=1200000 scripts/std-program.sh notes checks crates
+	STD_DIR=target/std-tests KERNEL_TIME_HZ=1200000 scripts/std-program.sh notes checks crates visits
 
 # Sends a program of kernel/programs/src/bin/, or of kernel/std/programs/src/bin/, to a board whose
 # kernel has the SSH server, where `run` starts it. It takes the place of one with the same name.

@@ -766,7 +766,7 @@ fn volume_with_std(name: &str) -> Volume {
     let volume = Volume::new(name);
     volume.tool("create", &["8"]);
     volume.tool("mkdir", &["/programs"]);
-    for program in ["notes", "checks", "crates"] {
+    for program in ["notes", "checks", "crates", "visits"] {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/std-tests/bin");
         let file = file.join(program);
         assert!(file.exists(), "no {program}; `make kernel-tests` builds it");
@@ -914,6 +914,73 @@ fn runs_programs_with_std() {
 #[test]
 fn runs_programs_with_std_and_tags() {
     run_programs_with_std("std-tags", true);
+}
+
+/// With the visitors of `serves_files_to_visitors`, who want the same of this program.
+#[test]
+fn std_serves_visitors() {
+    let volume = volume_with_std("std-web");
+    let file = |size| -> Vec<u8> { (0..size).map(|at| (at * 7 + (at >> 8)) as u8).collect() };
+    for directory in ["/data", "/data/visits", "/data/visits/a"] {
+        volume.tool("mkdir", &[directory]);
+    }
+    volume.put(&file(3000), "/data/visits/index.html");
+    volume.put(&file(50_000), "/data/visits/a/large");
+    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let mut session = Session::with_system(system, Some(volume.card()));
+    session.run(&format!("{}\r", password()));
+
+    let said = session.says("run visits denied");
+    assert_eq!(
+        said,
+        "a program can only listen on the port of `run --port`\n".repeat(3)
+    );
+    let caps = session.says("caps");
+    let mut all = String::new();
+    for visits in [80, 1, 2, 30] {
+        type_in(&mut session.harts.current().bus, "run --port 80 visits\r");
+        session.until("ready at 0.0.0.0:80\n");
+        for _ in 0..visits {
+            all += &session.until("\n");
+        }
+        let rest = session.run("\x03");
+        assert!(rest.ends_with("^C\n"), "{rest}");
+        all += &rest;
+    }
+    assert!(!all.contains("a visitor got"), "{all}");
+    for line in [
+        "10.0.2.2 /index.html 200 3000\n",
+        "10.0.2.2 /a/large 200 50000\n",
+        "10.0.2.2 /none 404 14\n",
+        "10.0.2.2 /../../programs/web 400 16\n",
+        "10.0.2.2 /index.html 405 23\n",
+    ] {
+        assert!(all.contains(line), "no {line:?} in {all}");
+    }
+    for _ in 0..5 {
+        // It ends right after its last write.
+        let said = session.says("run --port 80 visits once");
+        assert!(said.starts_with("10.0.2.2 "), "{said}");
+        assert!(!said.contains("a visitor got"), "{said}");
+    }
+    assert_eq!(session.says("caps"), caps);
+    // Here they get no answers, and say so in the middle of everything.
+    for i in 1..=3 {
+        type_in(
+            &mut session.harts.current().bus,
+            "run --port 80 visits checks\r",
+        );
+        let is_well = (0..MAX_STEPS / 1000).any(|_| {
+            (0..10_000).for_each(|_| session.harts.step());
+            let said = output(&session.harts.current().bus);
+            said[session.seen..]
+                .matches("all is as it should be\n")
+                .count()
+                == i
+        });
+        let said = output(&session.harts.current().bus);
+        assert!(is_well, "{}", &said[session.seen..]);
+    }
 }
 
 #[test]

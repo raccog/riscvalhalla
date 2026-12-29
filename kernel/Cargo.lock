@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "init"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abi",
  "program",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "abi",
  "loader",

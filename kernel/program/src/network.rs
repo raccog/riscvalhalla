@@ -105,13 +105,19 @@ impl Port {
     /// The thread is bound to the notification from here on. Slot 15 has to be empty, and is again after
     /// this.
     pub fn new(slot: usize, notification: usize) -> Result<Self> {
-        const SIGNAL_ONLY: usize = 15;
-        // The server gets no right to wait for it.
-        crate::copy(SIGNAL_ONLY, notification, right::SIGNAL).map_err(Problem::Kernel)?;
-        let told = ask(slot, number(TELL), slots(SIGNAL_ONLY, 0));
-        let _ = delete(SIGNAL_ONLY);
-        told?;
+        let port = Self::with_slot(slot, notification, 15)?;
         bind_thread(notification).map_err(Problem::Kernel)?;
+        Ok(port)
+    }
+
+    /// For a thread that is bound to the notification already. The slot `empty` is empty again after
+    /// this.
+    pub fn with_slot(slot: usize, notification: usize, empty: usize) -> Result<Self> {
+        // The server gets no right to wait for it.
+        crate::copy(empty, notification, right::SIGNAL).map_err(Problem::Kernel)?;
+        let told = ask(slot, number(TELL), slots(empty, 0));
+        let _ = delete(empty);
+        told?;
         Ok(Self { slot, notification })
     }
 
@@ -185,6 +191,11 @@ impl Connection {
         let answer = ask(self.slot, number(VISITOR), 0)?;
         let ([_, address, port, ..], _) = answer.unwrap_or_default();
         Ok(((address as u32).to_be_bytes(), port))
+    }
+
+    /// The same as `close`, but the slot is not empty after it.
+    pub fn finish(self) {
+        let _ = ask(self.slot, number(CLOSE), 0);
     }
 
     /// What was written is still sent.

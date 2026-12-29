@@ -391,7 +391,7 @@ def keeps_the_old(case, rng):
         want = (1, f"{len(data)} bytes came, which cannot be started: {why}\n")
         expect(what, command(case, "put new", data), want)
     expect("the last whole one", command(case, "run new"), (0, total))
-    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.4.0, new 0.1.0 ({len(file)} bytes, sent)\n"
+    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.5.0, new 0.1.0 ({len(file)} bytes, sent)\n"
     expect("the list", command(case, "run"), (0, listed))
     # The connection breaks when some of it has come.
     client = subprocess.Popen([*case.ssh, "put new"], stdin=subprocess.PIPE)
@@ -678,18 +678,13 @@ def stores(case, rng):
     expect("the file for the host", got, text)
 
 
-def start_with_std(case):
-    """With a card that has programs with Rust's standard library."""
-    args = case.args
-    volume, card = f"{case.directory}/volume", f"{case.directory}/card"
-    tool = lambda *arguments: subprocess.run([args.fs_image, *arguments], check=True, stdout=subprocess.DEVNULL)
-    tool("create", volume, "16")
-    tool("mkdir", volume, "/programs")
-    for name in ("checks", "crates"):
-        tool("put", volume, f"{args.std}/{name}", f"/programs/{name}")
-    kernel = os.path.splitext(args.card)[0] + ".bin"
-    subprocess.run([sys.executable, os.path.join(HERE, "../../tools/sdimage.py"), "--volume", volume, card,
-                    f"{kernel}@0x80000000"], check=True, stdout=subprocess.DEVNULL)
+def start_with_std(case, files=()):
+    """With a card that has programs with Rust's standard library, and these files."""
+    programs = [("/programs/", None)]
+    for name in ("checks", "crates", "visits"):
+        with open(f"{case.args.std}/{name}", "rb") as file:
+            programs.append((f"/programs/{name}", file.read()))
+    _, card = make_card(case, [*programs, *files])
     case.restart(card)
     case.host_key()
 
@@ -702,6 +697,42 @@ def standard_checks(case, rng):
     start_with_std(case)
     for what in ("time", "threads", "files"):
         expect(what, command(case, f"run checks {what}", seconds=3600), WELL)
+
+
+def standard_serves(case, rng):
+    """Visitors to a program with that library, which has a thread for each of four."""
+    files = {"index.html": b"<p>hello</p>", "a/large": rng.randbytes(50_000)}
+    paths = [(name, None) for name in ("/data/", "/data/visits/", "/data/visits/a/")]
+    start_with_std(case, paths + [(f"/data/visits/{name}", data) for name, data in files.items()])
+    expect("without a port", command(case, "run visits denied", seconds=900),
+           (0, "a program can only listen on the port of `run --port`\n" * 3))
+    case.log_in_on_line()
+
+    def start():
+        case.type_on_line(b"run --port 80 visits\r")
+        wait_for(case.board, b"ready at 0.0.0.0:80\r\n", 900)
+    start()
+
+    def get(name):
+        expect(name, curl(case, f"/{name}"), (200, files[name]))
+    began = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(get, list(files) * 6))
+    print(f"    12 pages for 8 visitors at once took {time.monotonic() - began:.0f} s", flush=True)
+    for path, options, status in (("/none", [], 404), ("/../../programs/visits", [], 400), ("/", ["-d", "a=b"], 405)):
+        expect(path, curl(case, path, *options)[0], status)
+    # These four take all threads until their time to ask is over.
+    silent = [case.connect(case.web_port) for _ in range(4)]
+    time.sleep(5)
+    get("index.html")
+    for one in silent:
+        one.close()
+    expect("SSH beside it", command(case, "echo a"), (0, "a\n"))
+    case.board.line.write(b"\x03")
+    wait_for(case.board, b"^C\r\n> ", 100)
+    # Everything is free again.
+    start()
+    get("a/large")
 
 
 def standard(case, rng):
@@ -827,9 +858,11 @@ def main():
         with open(secret, "wb") as file:
             file.write(os.urandom(32))
         has_secret = ["--secret", secret]
-        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []), (stores, []), (serves, []),
+        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []),
+                 (keeps_the_old, []), (commands, []), (stores, []), (serves, []),
                  (fills_up, []), (is_silent, has_secret),
-                 (breaks_off, has_secret), (does_not_start, STUCK), (standard, []), (standard_checks, [])]
+                 (breaks_off, has_secret), (does_not_start, STUCK),
+                 (standard, []), (standard_checks, []), (standard_serves, [])]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
 
         def attempt(numbered):

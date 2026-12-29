@@ -28,8 +28,9 @@ pub const HEAP: Range<usize> = 0x1_2000_0000..0x1_2000_0000 + (MEMORY_PAGES << 1
 pub const STACKS: Range<usize> = 0x1_3000_0000..0x1_3000_0000 + (8 << 21);
 /// Beside those for the program itself. A table is for 2 MiB. The table of these tables is one that the
 /// program's own stack needs too.
-pub const PAGES_FOR_TABLES: usize =
-    pages_for_tags(HEAP.start, HEAP.end) + ((HEAP.end - HEAP.start) >> 21) + ((STACKS.end - STACKS.start) >> 21);
+pub const PAGES_FOR_TABLES: usize = pages_for_tags(HEAP.start, HEAP.end)
+    + ((HEAP.end - HEAP.start) >> 21)
+    + ((STACKS.end - STACKS.start) >> 21);
 
 /// What was typed behind the name of the program.
 ///
@@ -52,6 +53,19 @@ pub unsafe fn name(argument: usize) -> &'static [u8] {
     unsafe {
         let length = line(argument).as_ptr_range().end;
         core::slice::from_raw_parts(length.add(1), length.read().into())
+    }
+}
+
+/// The number of the port in `PORT`, or 0 if there is none.
+///
+/// # Safety
+///
+/// As for `line`.
+pub unsafe fn port(argument: usize) -> u16 {
+    // SAFETY: it is behind the name.
+    unsafe {
+        let end = name(argument).as_ptr_range().end;
+        u16::from_le_bytes(end.cast::<[u8; 2]>().read())
     }
 }
 

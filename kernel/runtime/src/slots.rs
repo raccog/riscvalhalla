@@ -2,10 +2,10 @@
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use program::started::RANDOM;
+use program::started::PORT;
 
 /// A bit for each slot. The first ones are those of `program::started`, and slot 0.
-static USED: AtomicU64 = AtomicU64::new((2 << RANDOM) - 1);
+static USED: AtomicU64 = AtomicU64::new((2 << PORT) - 1);
 
 /// An empty slot, for whoever asks for it.
 pub fn take() -> Option<usize> {

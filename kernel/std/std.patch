@@ -791,6 +791,451 @@
          mod generic;
          pub use generic::*;
      }
+--- a/std/src/sys/net/connection/mod.rs
++++ b/std/src/sys/net/connection/mod.rs
+@@ -29,6 +29,10 @@
+         mod uefi;
+         pub use uefi::*;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+--- a/std/src/sys/net/connection/riscvalhalla.rs
++++ b/std/src/sys/net/connection/riscvalhalla.rs
+@@ -0,0 +1,429 @@
++//! Only what `run --port` gives: visitors to one port. There is no way out, and no UDP.
++
++use runtime::net::{Connection, Failed, Limit, Listener, NoListener, Problem};
++
++use super::each_addr;
++use crate::fmt;
++use crate::io::{self, BorrowedCursor, ErrorKind, IoSlice, IoSliceMut};
++use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
++use crate::sync::Arc;
++use crate::sync::atomic::{AtomicBool, Ordering::Relaxed};
++use crate::sync::nonpoison::Mutex;
++use crate::sys::unsupported;
++use crate::time::Duration;
++
++fn error(failed: Failed, closed: ErrorKind) -> io::Error {
++    match failed {
++        Failed::Time => ErrorKind::WouldBlock.into(),
++        Failed::NoRoom => ErrorKind::TooManyOpenFiles.into(),
++        Failed::Problem(Problem::Refused(_)) => closed.into(),
++        Failed::Problem(problem) => no_network(problem),
++    }
++}
++
++fn no_network(problem: Problem) -> io::Error {
++    match problem {
++        Problem::NoNetwork => io::const_error!(ErrorKind::NetworkDown, "there is no network"),
++        _ => io::const_error!(ErrorKind::Other, "the network server cannot be asked"),
++    }
++}
++
++fn limit(does_not_wait: &AtomicBool, time: Option<Duration>) -> Limit {
++    if does_not_wait.load(Relaxed) {
++        return Limit::Now;
++    }
++    time.map_or(Limit::No, |time| {
++        let time = runtime::ticks(time.as_secs(), time.subsec_nanos());
++        Limit::Until(runtime::time().saturating_add(time).saturating_add(1))
++    })
++}
++
++/// The board's own address is not known here.
++fn own_address() -> SocketAddr {
++    SocketAddr::from((Ipv4Addr::UNSPECIFIED, runtime::net::port().unwrap_or(0)))
++}
++
++struct Stream {
++    connection: Connection,
++    does_not_wait: AtomicBool,
++    no_delay: AtomicBool,
++    read_timeout: Mutex<Option<Duration>>,
++    write_timeout: Mutex<Option<Duration>>,
++}
++
++pub struct TcpStream(Arc<Stream>);
++
++fn set_timeout(to: &Mutex<Option<Duration>>, time: Option<Duration>) -> io::Result<()> {
++    if time == Some(Duration::ZERO) {
++        return Err(io::Error::ZERO_TIMEOUT);
++    }
++    *to.lock() = time;
++    Ok(())
++}
++
++impl TcpStream {
++    pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
++        unsupported()
++    }
++
++    pub fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<TcpStream> {
++        unsupported()
++    }
++
++    pub fn set_read_timeout(&self, time: Option<Duration>) -> io::Result<()> {
++        set_timeout(&self.0.read_timeout, time)
++    }
++
++    pub fn set_write_timeout(&self, time: Option<Duration>) -> io::Result<()> {
++        set_timeout(&self.0.write_timeout, time)
++    }
++
++    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(*self.0.read_timeout.lock())
++    }
++
++    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
++        Ok(*self.0.write_timeout.lock())
++    }
++
++    fn read_limit(&self) -> Limit {
++        limit(&self.0.does_not_wait, *self.0.read_timeout.lock())
++    }
++
++    pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let result = self.0.connection.peek(buf, self.read_limit());
++        result.map_err(|failed| error(failed, ErrorKind::ConnectionReset))
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let result = self.0.connection.read(buf, self.read_limit());
++        result.map_err(|failed| error(failed, ErrorKind::ConnectionReset))
++    }
++
++    pub fn read_buf(&self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        io::default_read_buf(|buf| self.read(buf), buf)
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        io::default_read_vectored(|buf| self.read(buf), bufs)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        let limit = limit(&self.0.does_not_wait, *self.0.write_timeout.lock());
++        let result = self.0.connection.write(buf, limit);
++        result.map_err(|failed| error(failed, ErrorKind::BrokenPipe))
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|buf| self.write(buf), bufs)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
++        Ok(SocketAddr::from(self.0.connection.peer()))
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        Ok(own_address())
++    }
++
++    /// The server cannot end only one direction, so to write no more is to read no more.
++    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
++        match how {
++            Shutdown::Read => Ok(self.0.connection.stop_reading()),
++            Shutdown::Write | Shutdown::Both => {
++                self.0.connection.close().map_err(|_| ErrorKind::NotConnected.into())
++            }
++        }
++    }
++
++    pub fn duplicate(&self) -> io::Result<TcpStream> {
++        Ok(TcpStream(self.0.clone()))
++    }
++
++    pub fn set_linger(&self, _: Option<Duration>) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn linger(&self) -> io::Result<Option<Duration>> {
++        Ok(None)
++    }
++
++    pub fn set_keepalive(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn keepalive(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    /// The server never holds back the end of a write, so this changes nothing.
++    pub fn set_nodelay(&self, no_delay: bool) -> io::Result<()> {
++        Ok(self.0.no_delay.store(no_delay, Relaxed))
++    }
++
++    pub fn nodelay(&self) -> io::Result<bool> {
++        Ok(self.0.no_delay.load(Relaxed))
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        unsupported()
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        Ok(None)
++    }
++
++    pub fn set_nonblocking(&self, does_not_wait: bool) -> io::Result<()> {
++        Ok(self.0.does_not_wait.store(does_not_wait, Relaxed))
++    }
++}
++
++impl fmt::Debug for TcpStream {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let peer = SocketAddr::from(self.0.connection.peer());
++        f.debug_struct("TcpStream").field("addr", &own_address()).field("peer", &peer).finish()
++    }
++}
++
++struct Shared {
++    listener: Listener,
++    does_not_wait: AtomicBool,
++}
++
++pub struct TcpListener(Arc<Shared>);
++
++impl TcpListener {
++    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
++        each_addr(addr, |addr| {
++            // The port is open to everybody, so it would be wrong to say that it is only for some.
++            if addr.ip() != Ipv4Addr::UNSPECIFIED {
++                return Err(io::const_error!(
++                    ErrorKind::AddrNotAvailable,
++                    "a program can only listen on the address 0.0.0.0",
++                ));
++            }
++            let listener = Listener::bind(addr.port()).map_err(|why| match why {
++                NoListener::NotGiven => io::const_error!(
++                    ErrorKind::PermissionDenied,
++                    "a program can only listen on the port of `run --port`",
++                ),
++                NoListener::Taken => ErrorKind::AddrInUse.into(),
++                NoListener::NoRoom => ErrorKind::OutOfMemory.into(),
++                NoListener::Problem(problem) => no_network(problem),
++            })?;
++            let shared = Shared { listener, does_not_wait: AtomicBool::new(false) };
++            Ok(TcpListener(Arc::new(shared)))
++        })
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        Ok(own_address())
++    }
++
++    pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
++        let connection = self.0.listener.accept(limit(&self.0.does_not_wait, None));
++        let connection = connection.map_err(|failed| error(failed, ErrorKind::NetworkDown))?;
++        let peer = SocketAddr::from(connection.peer());
++        let stream = Stream {
++            connection,
++            does_not_wait: AtomicBool::new(false),
++            no_delay: AtomicBool::new(false),
++            read_timeout: Mutex::new(None),
++            write_timeout: Mutex::new(None),
++        };
++        Ok((TcpStream(Arc::new(stream)), peer))
++    }
++
++    pub fn duplicate(&self) -> io::Result<TcpListener> {
++        Ok(TcpListener(self.0.clone()))
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        unsupported()
++    }
++
++    pub fn set_only_v6(&self, _: bool) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn only_v6(&self) -> io::Result<bool> {
++        Ok(false)
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        Ok(None)
++    }
++
++    pub fn set_nonblocking(&self, does_not_wait: bool) -> io::Result<()> {
++        Ok(self.0.does_not_wait.store(does_not_wait, Relaxed))
++    }
++}
++
++impl fmt::Debug for TcpListener {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("TcpListener").field("addr", &own_address()).finish()
++    }
++}
++
++pub struct UdpSocket(!);
++
++impl UdpSocket {
++    pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
++        unsupported()
++    }
++
++    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
++        self.0
++    }
++
++    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
++        self.0
++    }
++
++    pub fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        self.0
++    }
++
++    pub fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        self.0
++    }
++
++    pub fn send_to(&self, _: &[u8], _: &SocketAddr) -> io::Result<usize> {
++        self.0
++    }
++
++    pub fn duplicate(&self) -> io::Result<UdpSocket> {
++        self.0
++    }
++
++    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
++        self.0
++    }
++
++    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
++        self.0
++    }
++
++    pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn broadcast(&self) -> io::Result<bool> {
++        self.0
++    }
++
++    pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn multicast_loop_v4(&self) -> io::Result<bool> {
++        self.0
++    }
++
++    pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
++        self.0
++    }
++
++    pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn multicast_loop_v6(&self) -> io::Result<bool> {
++        self.0
++    }
++
++    pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn ttl(&self) -> io::Result<u32> {
++        self.0
++    }
++
++    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
++        self.0
++    }
++
++    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
++        self.0
++    }
++
++    pub fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
++        self.0
++    }
++
++    pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
++        self.0
++    }
++
++    pub fn send(&self, _: &[u8]) -> io::Result<usize> {
++        self.0
++    }
++
++    pub fn connect<A: ToSocketAddrs>(&self, _: A) -> io::Result<()> {
++        self.0
++    }
++}
++
++impl fmt::Debug for UdpSocket {
++    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        self.0
++    }
++}
++
++pub struct LookupHost(!);
++
++impl Iterator for LookupHost {
++    type Item = SocketAddr;
++    fn next(&mut self) -> Option<SocketAddr> {
++        self.0
++    }
++}
++
++pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
++    unsupported()
++}
 --- a/std/src/sys/pal/mod.rs
 +++ b/std/src/sys/pal/mod.rs
 @@ -20,6 +20,10 @@

@@ -8,6 +8,7 @@ pub mod files;
 pub mod futex;
 mod lock;
 pub mod memory;
+pub mod net;
 mod slots;
 pub mod threads;
 
@@ -56,15 +57,20 @@ extern "C" fn start(argument: usize, thread_locals: usize) -> ! {
     }
 }
 
+/// What the program was started with.
+fn argument() -> usize {
+    ARGUMENT.load(Relaxed)
+}
+
 /// What was typed behind the name of the program.
 pub fn line() -> &'static [u8] {
     // SAFETY: that is what the shell has put there.
-    unsafe { started::line(ARGUMENT.load(Relaxed)) }
+    unsafe { started::line(argument()) }
 }
 
 pub fn name() -> &'static [u8] {
     // SAFETY: the same.
-    unsafe { started::name(ARGUMENT.load(Relaxed)) }
+    unsafe { started::name(argument()) }
 }
 
 /// Ends the program with all its threads. The shell shows the lowest byte, if that is not 0.
