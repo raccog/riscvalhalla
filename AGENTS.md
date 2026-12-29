@@ -423,13 +423,16 @@ step but is slower.
 
 `rtl/formal/run.sh [check...]` checks one core with
 [riscv-formal](https://github.com/YosysHQ/riscv-formal): that no program, no memory timing and
-no interrupt makes an RV64I instruction go wrong within 15 cycles of reset. It needs Docker
-and the OSS CAD Suite. This is a trial, and covers no more than its files say:
+no interrupt makes an instruction of RV64I, C, Zba, Zbb or Zbs go wrong within 15 cycles of
+reset. It needs Docker and the OSS CAD Suite. All 125 checks take about an hour; `insn_cpop_ch0`
+alone takes half of one. It covers no more than its files say:
 
 - `formal_core.sv` reports each instruction the way riscv-formal wants it, by looking into the
   core. What is assumed is at its end: no paging, no pointer masking, no errors on the data bus.
-- `core.ys` cuts off the branch predictor's tables, the FPU, the multiplier, the divider and
-  `bitmanip.sv`. They give any value at any time, so their own results are not checked.
+- `core.ys` cuts off the branch predictor's tables, the FPU, the multiplier and the divider.
+  They give any value at any time, so their own results are not checked. `bitmanip.sv` is cut
+  off too, but for the checks of its instructions.
+- riscv-formal has no model of Zcb, Zicond or the compressed floating-point loads and stores.
 - `pc_bwd`, `causal` and `unique` say little of a core that finishes in order.
 
 A failure may be a state that the core cannot be in. Look at `trace.vcd` in the check's folder
