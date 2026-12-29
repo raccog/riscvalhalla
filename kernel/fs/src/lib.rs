@@ -1,6 +1,11 @@
 //! A filesystem for one server on a sector device. Mount keeps names and block
 //! numbers in memory, never file contents. Paths are absolute UTF-8. Mutations
-//! are durable on success, assuming ordered flushes and atomic sector writes.
+//! are durable on success, assuming ordered flushes. Power loss may damage the sector
+//! that is being written, but no other.
+//!
+//! What is in use for longer is held by its number: files that are read, directories
+//! that names are looked up from, and drafts. Until it is closed it cannot be removed,
+//! so that its number and its blocks never become those of something else.
 
 #![no_std]
 
@@ -8,18 +13,19 @@ extern crate alloc;
 
 mod disk;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use block::{BlockDevice, SECTOR_SIZE};
+use block::BlockDevice;
 use disk::{DIRECT, Disk, PER_SECTOR, RECORD};
 
 pub const BLOCK_SIZE: usize = 4096;
 pub const MAX_FILE_SIZE: usize = (DIRECT + BLOCK_SIZE / 4) * BLOCK_SIZE;
 pub const MAX_NAME: usize = disk::NAME;
 pub const MAX_BLOCKS: u32 = 1 << 18;
-const ROOT: u32 = 0;
+pub const ROOT: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -36,6 +42,8 @@ pub enum Error {
     NotEmpty,
     NoSpace,
     FileTooLarge,
+    /// Something holds it.
+    Busy,
 }
 
 impl From<block::Error> for Error {
@@ -101,10 +109,24 @@ fn valid_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// The next contents of a file, which nobody sees before `finish`. Until then its blocks
+/// are only taken in memory, so a restart forgets it. `finish` or `forget` has to end it.
+pub struct Draft {
+    /// Without what is only made at the end: the last block and the indirect one.
+    node: Inode,
+    tail: Vec<u8>,
+    /// The file that it extends, whose first blocks are also its own, and how many.
+    base: Option<(u32, usize)>,
+    /// After an error something is missing in it.
+    failed: Option<Error>,
+}
+
 pub struct FileSystem<D> {
     disk: Disk<D>,
     nodes: BTreeMap<u32, Inode>,
     used: Vec<bool>,
+    /// How often each is held.
+    held: BTreeMap<u32, usize>,
 }
 
 impl<D: BlockDevice> FileSystem<D> {
@@ -119,7 +141,12 @@ impl<D: BlockDevice> FileSystem<D> {
         let mut used = vec![false; disk.blocks as usize];
         used[..disk.first_data as usize].fill(true);
         let nodes = BTreeMap::from([(ROOT, Inode::new(ROOT, "/", Kind::Directory))]);
-        Self { disk, nodes, used }
+        Self {
+            disk,
+            nodes,
+            used,
+            held: BTreeMap::new(),
+        }
     }
 
     /// Replays a committed change, then checks all names and block ownership before
@@ -129,9 +156,9 @@ impl<D: BlockDevice> FileSystem<D> {
         disk.recover()?;
         let mut fs = Self::empty(disk);
         let mut id = ROOT;
-        for sector in fs.disk.table() {
-            let mut bytes = [0; SECTOR_SIZE];
-            fs.disk.device.read(sector, &mut bytes)?;
+        for block in 1..fs.disk.first_data {
+            let mut bytes = [0; BLOCK_SIZE];
+            fs.disk.read(block, &mut bytes)?;
             for record in bytes.as_chunks::<RECORD>().0 {
                 id += 1;
                 if *record == [0; RECORD] {
@@ -182,6 +209,79 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok(entries)
     }
 
+    /// The first entry with a number above this one, which begins at 0.
+    pub fn next_entry(&self, directory: u32, after: u32) -> Result<Option<(u32, Entry<'_>)>> {
+        self.check_pending()?;
+        let mut later = self.nodes.range(after.saturating_add(1)..);
+        Ok(later
+            .find(|(_, node)| node.parent == directory)
+            .map(|(&id, node)| (id, node.entry())))
+    }
+
+    /// Holds a file or directory, until `close` has been called as often as this.
+    pub fn open(&mut self, path: &str, kind: Kind) -> Result<u32> {
+        let id = match kind {
+            Kind::File => self.file(path)?,
+            Kind::Directory => self.directory(path)?,
+        };
+        self.hold(id);
+        Ok(id)
+    }
+
+    pub fn close(&mut self, id: u32) {
+        match self.held.get_mut(&id) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                self.held.remove(&id);
+            }
+        }
+    }
+
+    fn hold(&mut self, id: u32) {
+        *self.held.entry(id).or_default() += 1;
+    }
+
+    fn check_free(&self, id: u32) -> Result<()> {
+        if self.held.contains_key(&id) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Of something that is held. It can have been renamed since.
+    pub fn path(&self, mut id: u32) -> String {
+        let mut names = Vec::new();
+        while id != ROOT {
+            let node = &self.nodes[&id];
+            names.push(node.name.as_str());
+            id = node.parent;
+        }
+        names.reverse();
+        String::from("/") + &names.join("/")
+    }
+
+    /// Of a file that is held.
+    pub fn size(&self, id: u32) -> usize {
+        self.nodes[&id].size
+    }
+
+    /// One block of a file that is held. Returns how much of it belongs to the file.
+    pub fn read_block(
+        &mut self,
+        id: u32,
+        index: usize,
+        data: &mut [u8; BLOCK_SIZE],
+    ) -> Result<usize> {
+        self.check_pending()?;
+        let node = &self.nodes[&id];
+        let Some(&block) = node.blocks.get(index) else {
+            return Ok(0);
+        };
+        let size = node.size - index * BLOCK_SIZE;
+        self.disk.read(block, data)?;
+        Ok(size.min(BLOCK_SIZE))
+    }
+
     fn child(&self, parent: u32, name: &str) -> Option<u32> {
         self.nodes
             .range(1..)
@@ -189,10 +289,15 @@ impl<D: BlockDevice> FileSystem<D> {
             .map(|(&id, _)| id)
     }
 
-    fn lookup(&self, path: &str) -> Result<u32> {
+    fn check_pending(&self) -> Result<()> {
         if self.disk.pending {
             return Err(Error::NeedsRemount);
         }
+        Ok(())
+    }
+
+    fn lookup(&self, path: &str) -> Result<u32> {
+        self.check_pending()?;
         if path == "/" {
             return Ok(ROOT);
         }
@@ -305,6 +410,7 @@ impl<D: BlockDevice> FileSystem<D> {
         if self.nodes.values().any(|node| node.parent == id) {
             return Err(Error::NotEmpty);
         }
+        self.check_free(id)?;
         self.publish(id, None)
     }
 
@@ -350,6 +456,159 @@ impl<D: BlockDevice> FileSystem<D> {
         self.change(id, node.clone(), end.max(node.size), offset, bytes)
     }
 
+    /// A new, empty file, that replaces one of that name in the end.
+    pub fn create(&mut self, path: &str) -> Result<Draft> {
+        let (parent, name) = match self.file(path) {
+            Ok(id) => (self.nodes[&id].parent, self.nodes[&id].name.clone()),
+            Err(Error::NotFound) => {
+                let (parent, name) = self.destination(path)?;
+                (parent, name.into())
+            }
+            Err(error) => return Err(error),
+        };
+        self.hold(parent);
+        Ok(Draft {
+            node: Inode::new(parent, &name, Kind::File),
+            tail: Vec::new(),
+            base: None,
+            failed: None,
+        })
+    }
+
+    /// The same, but it begins as the file that is there. That one is held, as they share blocks.
+    pub fn extend(&mut self, path: &str) -> Result<Draft> {
+        let id = self.file(path)?;
+        let mut node = self.nodes[&id].clone();
+        let whole = node.size / BLOCK_SIZE;
+        let mut tail = Vec::new();
+        if let Some(&last) = node.blocks.get(whole) {
+            let mut data = [0; BLOCK_SIZE];
+            self.disk.read(last, &mut data)?;
+            tail.extend_from_slice(&data[..node.size % BLOCK_SIZE]);
+        }
+        node.blocks.truncate(whole);
+        node.indirect = None;
+        self.hold(node.parent);
+        self.hold(id);
+        Ok(Draft {
+            node,
+            tail,
+            base: Some((id, whole)),
+            failed: None,
+        })
+    }
+
+    fn take_block(&mut self, data: &[u8]) -> Result<u32> {
+        let free = self.used.iter().position(|used| !used);
+        let block = free.ok_or(Error::NoSpace)?;
+        let mut whole = [0; BLOCK_SIZE];
+        whole[..data.len()].copy_from_slice(data);
+        self.disk.write(block as u32, &whole)?;
+        self.used[block] = true;
+        Ok(block as u32)
+    }
+
+    /// After an error the draft can only be forgotten.
+    pub fn append(&mut self, draft: &mut Draft, mut bytes: &[u8]) -> Result<()> {
+        self.check_pending()?;
+        if let Some(error) = draft.failed {
+            return Err(error);
+        }
+        if bytes.len() > MAX_FILE_SIZE - draft.node.size {
+            draft.failed = Some(Error::FileTooLarge);
+            return Err(Error::FileTooLarge);
+        }
+        while !bytes.is_empty() {
+            if draft.tail.len() == BLOCK_SIZE {
+                let block = self.take_block(&draft.tail);
+                draft.failed = block.err();
+                draft.node.blocks.push(block?);
+                draft.tail.clear();
+            }
+            let (now, later) = bytes.split_at(bytes.len().min(BLOCK_SIZE - draft.tail.len()));
+            draft.tail.extend_from_slice(now);
+            draft.node.size += now.len();
+            bytes = later;
+        }
+        Ok(())
+    }
+
+    pub fn forget(&mut self, draft: Draft) {
+        let shared = draft.base.map_or(0, |(_, blocks)| blocks);
+        for &block in &draft.node.blocks[shared..] {
+            self.used[block as usize] = false;
+        }
+        self.let_go(&draft);
+    }
+
+    fn let_go(&mut self, draft: &Draft) {
+        self.close(draft.node.parent);
+        if let Some((base, _)) = draft.base {
+            self.close(base);
+        }
+    }
+
+    /// Makes it the file of its name, at once. If that fails, the draft is as before, and can be
+    /// finished later, such as when nobody holds the old file any more.
+    pub fn finish(&mut self, draft: Draft) -> core::result::Result<(), (Error, Box<Draft>)> {
+        let mut own = Vec::new();
+        match self.try_finish(&draft, &mut own) {
+            Ok(()) => {
+                self.let_go(&draft);
+                Ok(())
+            }
+            Err(error) => {
+                // If the change can have reached the disk, these can be in use there, and nothing is
+                // written any more.
+                if !self.disk.pending {
+                    for block in own {
+                        self.used[block as usize] = false;
+                    }
+                }
+                Err((error, Box::new(draft)))
+            }
+        }
+    }
+
+    fn try_finish(&mut self, draft: &Draft, own: &mut Vec<u32>) -> Result<()> {
+        self.check_pending()?;
+        if let Some(error) = draft.failed {
+            return Err(error);
+        }
+        let mut node = draft.node.clone();
+        // Not the one from the beginning: since then it can have been removed, or another one made.
+        let id = match self.child(node.parent, &node.name) {
+            Some(id) if self.nodes[&id].kind == Kind::Directory => return Err(Error::IsDirectory),
+            Some(id) => {
+                let by_itself = draft.base.is_some_and(|(base, _)| base == id);
+                if self
+                    .held
+                    .get(&id)
+                    .is_some_and(|&count| count > usize::from(by_itself))
+                {
+                    return Err(Error::Busy);
+                }
+                id
+            }
+            None => self.vacant()?,
+        };
+        if draft.base.is_some_and(|(base, _)| base != id) {
+            // It was renamed, and still has the blocks that both would then have.
+            return Err(Error::Busy);
+        }
+        if !draft.tail.is_empty() {
+            let block = self.take_block(&draft.tail)?;
+            own.push(block);
+            node.blocks.push(block);
+        }
+        if node.blocks.len() > DIRECT {
+            let block = self.take_block(&node.indirect_bytes())?;
+            own.push(block);
+            node.indirect = Some(block);
+        }
+        self.publish(id, Some(node))
+    }
+
     pub fn truncate(&mut self, path: &str, size: usize) -> Result<()> {
         let id = self.file(path)?;
         if self.nodes[&id].size == size {
@@ -371,6 +630,7 @@ impl<D: BlockDevice> FileSystem<D> {
         if size > MAX_FILE_SIZE {
             return Err(Error::FileTooLarge);
         }
+        self.check_free(id)?;
         let mut available = self
             .used
             .iter()

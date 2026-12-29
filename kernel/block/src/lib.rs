@@ -20,6 +20,22 @@ pub trait BlockDevice {
     fn read(&mut self, sector: u64, data: &mut Sector) -> Result<(), Error>;
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error>;
     fn flush(&mut self) -> Result<(), Error>;
+
+    /// Sectors that follow each other, which a card has faster with one command. After an error any of
+    /// them can have been written.
+    fn read_all(&mut self, sector: u64, data: &mut [Sector]) -> Result<(), Error> {
+        for (at, data) in (sector..).zip(data) {
+            self.read(at, data)?;
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, sector: u64, data: &[Sector]) -> Result<(), Error> {
+        for (at, data) in (sector..).zip(data) {
+            self.write(at, data)?;
+        }
+        Ok(())
+    }
 }
 
 /// Borrows its storage so a test can reopen the same bytes after a simulated reset.
@@ -79,8 +95,9 @@ impl<D: BlockDevice> Partition<D> {
         Ok(Self { disk, start, count })
     }
 
-    fn address(&self, sector: u64) -> Result<u64, Error> {
-        if sector >= self.count {
+    fn address(&self, sector: u64, count: usize) -> Result<u64, Error> {
+        let end = sector.checked_add(count as u64);
+        if end.is_none_or(|end| end > self.count) {
             return Err(Error::OutOfBounds);
         }
         Ok(self.start + sector)
@@ -93,11 +110,19 @@ impl<D: BlockDevice> BlockDevice for Partition<D> {
     }
 
     fn read(&mut self, sector: u64, data: &mut Sector) -> Result<(), Error> {
-        self.disk.read(self.address(sector)?, data)
+        self.disk.read(self.address(sector, 1)?, data)
     }
 
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
-        self.disk.write(self.address(sector)?, data)
+        self.disk.write(self.address(sector, 1)?, data)
+    }
+
+    fn read_all(&mut self, sector: u64, data: &mut [Sector]) -> Result<(), Error> {
+        self.disk.read_all(self.address(sector, data.len())?, data)
+    }
+
+    fn write_all(&mut self, sector: u64, data: &[Sector]) -> Result<(), Error> {
+        self.disk.write_all(self.address(sector, data.len())?, data)
     }
 
     fn flush(&mut self) -> Result<(), Error> {

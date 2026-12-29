@@ -29,6 +29,17 @@ fn partition_is_bounded() {
     }
     let mut volume = Partition::new(MemoryDisk::new(&mut bytes).unwrap(), 1, 3).unwrap();
     exercise(&mut volume);
+    let mut two = [[0; SECTOR_SIZE]; 2];
+    volume.read_all(1, &mut two).unwrap();
+    assert_eq!(two, [[2; SECTOR_SIZE], [3; SECTOR_SIZE]]);
+    volume.write_all(0, &two).unwrap();
+    for at in [2, 3, u64::MAX] {
+        assert_eq!(volume.read_all(at, &mut two), Err(Error::OutOfBounds));
+        assert_eq!(volume.write_all(at, &two), Err(Error::OutOfBounds));
+    }
+    let mut data = [0; SECTOR_SIZE];
+    volume.read(1, &mut data).unwrap();
+    assert_eq!(data, [3; SECTOR_SIZE]);
     assert_eq!(&bytes[..SECTOR_SIZE], &[0; SECTOR_SIZE]);
     assert_eq!(&bytes[4 * SECTOR_SIZE..], &[0; SECTOR_SIZE]);
 }

@@ -36,6 +36,7 @@ fn describe(error: Error) -> String {
         Error::IsDirectory => "expected a file",
         Error::NotEmpty => "directory is not empty",
         Error::NoSpace => "not enough free blocks or inodes",
+        Error::Busy => "in use",
         Error::FileTooLarge => return format!("file exceeds {MAX_FILE_SIZE} bytes"),
     }
     .into()

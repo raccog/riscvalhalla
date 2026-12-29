@@ -1,5 +1,5 @@
 use block::{BlockDevice, MemoryDisk, Partition, SECTOR_SIZE, Sector};
-use fs::{BLOCK_SIZE, Error, FileSystem, Kind, MAX_FILE_SIZE, MAX_NAME};
+use fs::{BLOCK_SIZE, Draft, Error, FileSystem, Kind, MAX_FILE_SIZE, MAX_NAME, ROOT};
 
 fn disk(bytes: &mut [u8]) -> MemoryDisk<'_> {
     MemoryDisk::new(bytes).unwrap()
@@ -142,7 +142,7 @@ fn damaged_metadata_and_wrong_volume_sizes_are_rejected() {
         Err(Error::InvalidSize)
     ));
     // Two metadata blocks, thirteen data blocks, then the indirect block.
-    for offset in [8, SECTOR_SIZE, BLOCK_SIZE + 10, 15 * BLOCK_SIZE] {
+    for offset in [8, BLOCK_SIZE + 10, 15 * BLOCK_SIZE] {
         bytes[offset] ^= 1;
         assert!(matches!(
             FileSystem::mount(disk(&mut bytes)),
@@ -150,6 +150,10 @@ fn damaged_metadata_and_wrong_volume_sizes_are_rejected() {
         ));
         bytes[offset] ^= 1;
     }
+    // A log is only there during a change, and a damaged one is none.
+    bytes[SECTOR_SIZE] ^= 1;
+    let mut fs = FileSystem::mount(disk(&mut bytes)).unwrap();
+    assert_eq!(contents(&mut fs, "/test"), [1; 13 * BLOCK_SIZE]);
 }
 
 #[test]
@@ -192,10 +196,27 @@ fn edits_match_a_byte_vector_across_remounts() {
     }
 }
 
+/// What the write that was cut off has done to its sector.
+#[derive(Debug, Clone, Copy)]
+enum Torn {
+    Not,
+    FirstHalf,
+    SecondHalf,
+    Destroyed,
+}
+
+const TORN: [Torn; 4] = [
+    Torn::Not,
+    Torn::FirstHalf,
+    Torn::SecondHalf,
+    Torn::Destroyed,
+];
+
 /// Interrupt any sector write or flush, with all preceding writes preserved.
 struct Cut<'a> {
     disk: MemoryDisk<'a>,
     remaining: usize,
+    torn: Torn,
 }
 
 impl Cut<'_> {
@@ -215,49 +236,246 @@ impl BlockDevice for Cut<'_> {
     }
 
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), block::Error> {
-        self.step()?;
-        self.disk.write(sector, data)
+        if self.step().is_ok() {
+            return self.disk.write(sector, data);
+        }
+        let mut old = [0; SECTOR_SIZE];
+        self.disk.read(sector, &mut old)?;
+        const HALF: usize = SECTOR_SIZE / 2;
+        // Only once: after it there is no power.
+        match std::mem::replace(&mut self.torn, Torn::Not) {
+            Torn::Not => {}
+            Torn::FirstHalf => old[..HALF].copy_from_slice(&data[..HALF]),
+            Torn::SecondHalf => old[HALF..].copy_from_slice(&data[HALF..]),
+            Torn::Destroyed => old.fill(0xff),
+        }
+        self.disk.write(sector, &old)?;
+        Err(block::Error::Io)
     }
 
     fn flush(&mut self) -> Result<(), block::Error> {
-        self.step()
+        let result = self.step();
+        if result.is_err() {
+            self.torn = Torn::Not;
+        }
+        result
     }
 }
 
-#[test]
-fn interrupt_every_write_and_flush() {
+/// Cuts the change off at each of its steps, and expects the old or the new file each time.
+fn interrupt(new: &[u8], change: impl Fn(&mut FileSystem<Cut<'_>>) -> Result<(), Error>) {
     let mut image = vec![0; 32 * BLOCK_SIZE];
     let mut fs = FileSystem::format(disk(&mut image)).unwrap();
     fs.put("/other", b"untouched").unwrap();
     fs.put("/file", b"old").unwrap();
     drop(fs);
-    let new = vec![7; 12 * BLOCK_SIZE + 1];
-    for remaining in 0..150 {
-        let mut bytes = image.clone();
-        let mut fs = FileSystem::mount(Cut {
-            disk: disk(&mut bytes),
-            remaining,
-        })
-        .unwrap();
-        let result = fs.put("/file", &new);
-        if result.is_err() {
-            assert_eq!(result, Err(Error::Device(block::Error::Io)));
-        }
-        drop(fs);
-        let mut fs = FileSystem::mount(disk(&mut bytes)).unwrap();
-        assert_eq!(contents(&mut fs, "/other"), b"untouched");
-        let data = contents(&mut fs, "/file");
-        assert!(
-            data == new || (result.is_err() && data == b"old"),
-            "cut at {remaining}"
-        );
-        fs.remove("/file").unwrap();
-        assert_eq!(fs.free_blocks(), 29);
-        if result.is_ok() {
-            return;
-        }
+    for torn in TORN {
+        let whole = (0..150).any(|remaining| {
+            let mut bytes = image.clone();
+            let mut fs = FileSystem::mount(Cut {
+                disk: disk(&mut bytes),
+                remaining,
+                torn,
+            })
+            .unwrap();
+            let result = change(&mut fs);
+            if result.is_err() {
+                assert_eq!(result, Err(Error::Device(block::Error::Io)));
+            }
+            drop(fs);
+            let fs = FileSystem::mount(disk(&mut bytes));
+            let mut fs = fs.unwrap_or_else(|error| panic!("{torn:?} at {remaining}: {error:?}"));
+            assert_eq!(contents(&mut fs, "/other"), b"untouched");
+            let data = contents(&mut fs, "/file");
+            assert!(
+                data == new || (result.is_err() && data == b"old"),
+                "{torn:?} at {remaining}"
+            );
+            // It can still be changed, too.
+            fs.remove("/file").unwrap();
+            assert_eq!(fs.free_blocks(), 29);
+            result.is_ok()
+        });
+        assert!(whole, "never finished a write");
     }
-    panic!("never finished a write");
+}
+
+#[test]
+fn interrupt_every_write_and_flush() {
+    let new = vec![7; 12 * BLOCK_SIZE + 1];
+    interrupt(&new, |fs| fs.put("/file", &new));
+    interrupt(&new, |fs| {
+        let mut draft = fs.create("/file")?;
+        for part in new.chunks(1000) {
+            fs.append(&mut draft, part)?;
+        }
+        fs.finish(draft).map_err(|(error, _)| error)
+    });
+    let new = [&b"old"[..], &[7; 2 * BLOCK_SIZE]].concat();
+    interrupt(&new, |fs| {
+        let mut draft = fs.extend("/file")?;
+        fs.append(&mut draft, &new[3..])?;
+        fs.finish(draft).map_err(|(error, _)| error)
+    });
+}
+
+fn finish<D: BlockDevice>(fs: &mut FileSystem<D>, draft: Draft) {
+    fs.finish(draft).map_err(|(error, _)| error).unwrap();
+}
+
+#[test]
+fn drafts_are_only_seen_in_the_end() {
+    let mut bytes = vec![0; 1200 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut bytes)).unwrap();
+    let free = fs.free_blocks();
+    fs.mkdir("/d").unwrap();
+    fs.put("/d/x", b"old").unwrap();
+    let mut data: Vec<_> = (0..MAX_FILE_SIZE).map(|i| (i ^ (i >> 12)) as u8).collect();
+    let mut draft = fs.create("/d/x").unwrap();
+    for part in data.chunks(1021) {
+        fs.append(&mut draft, part).unwrap();
+    }
+    assert_eq!(contents(&mut fs, "/d/x"), b"old");
+    // It is in the directory, not at a path.
+    fs.rename("/d", "/e").unwrap();
+    finish(&mut fs, draft);
+    let mut fs = FileSystem::mount(fs.into_device()).unwrap();
+    assert!(contents(&mut fs, "/e/x") == data);
+    assert_eq!(fs.free_blocks(), free - MAX_FILE_SIZE / BLOCK_SIZE - 1);
+
+    let mut draft = fs.extend("/e/x").unwrap();
+    assert_eq!(fs.append(&mut draft, b"!"), Err(Error::FileTooLarge));
+    assert_eq!(fs.append(&mut draft, b""), Err(Error::FileTooLarge));
+    let (error, draft) = fs.finish(draft).err().unwrap();
+    assert_eq!(error, Error::FileTooLarge);
+    fs.forget(*draft);
+
+    data.truncate(20 * BLOCK_SIZE + 5);
+    fs.truncate("/e/x", data.len()).unwrap();
+    let before = fs.free_blocks();
+    for more in [0, BLOCK_SIZE - 5, 0, 1, 9000] {
+        let old = fs.free_blocks();
+        let mut draft = fs.extend("/e/x").unwrap();
+        fs.append(&mut draft, &vec![3; more]).unwrap();
+        fs.forget(draft);
+        assert_eq!(fs.free_blocks(), old);
+        let mut draft = fs.extend("/e/x").unwrap();
+        fs.append(&mut draft, &vec![4; more]).unwrap();
+        assert!(contents(&mut fs, "/e/x") == data);
+        finish(&mut fs, draft);
+        data.resize(data.len() + more, 4);
+        fs = FileSystem::mount(fs.into_device()).unwrap();
+        assert!(contents(&mut fs, "/e/x") == data);
+    }
+    assert_eq!(fs.free_blocks(), before - 3);
+    fs.remove("/e/x").unwrap();
+    fs.remove("/e").unwrap();
+    assert_eq!(fs.free_blocks(), free);
+}
+
+#[test]
+fn what_is_held_stays() {
+    let mut bytes = vec![0; 32 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut bytes)).unwrap();
+    let free = fs.free_blocks();
+    fs.mkdir("/d").unwrap();
+    let old: Vec<_> = (0..BLOCK_SIZE + 10).map(|i| i as u8).collect();
+    fs.put("/d/x", &old).unwrap();
+    assert_eq!(fs.open("/d/x", Kind::Directory), Err(Error::NotDirectory));
+    assert_eq!(fs.open("/d", Kind::File), Err(Error::IsDirectory));
+    let id = fs.open("/d/x", Kind::File).unwrap();
+    assert_eq!(fs.open("/d/x", Kind::File), Ok(id));
+    let new = fs.create("/d/x").unwrap();
+    let mut new = Some(new);
+    for _ in 0..2 {
+        assert_eq!(fs.put("/d/x", b"new"), Err(Error::Busy));
+        assert_eq!(fs.write("/d/x", 0, b"new"), Err(Error::Busy));
+        assert_eq!(fs.truncate("/d/x", 1), Err(Error::Busy));
+        assert_eq!(fs.remove("/d/x"), Err(Error::Busy));
+        let (error, draft) = fs.finish(new.take().unwrap()).err().unwrap();
+        assert_eq!(error, Error::Busy);
+        new = Some(*draft);
+        let mut data = [0xaa; BLOCK_SIZE];
+        assert_eq!(fs.read_block(id, 0, &mut data), Ok(BLOCK_SIZE));
+        assert_eq!(data, old[..BLOCK_SIZE]);
+        assert_eq!(fs.read_block(id, 1, &mut data), Ok(10));
+        assert_eq!(data[..10], old[BLOCK_SIZE..]);
+        assert_eq!(fs.read_block(id, 2, &mut data), Ok(0));
+        assert_eq!(fs.size(id), old.len());
+        fs.close(id);
+    }
+    fs.rename("/d/x", "/d/y").unwrap();
+    finish(&mut fs, new.unwrap());
+    assert_eq!(contents(&mut fs, "/d/x"), b"");
+    assert_eq!(contents(&mut fs, "/d/y"), old);
+
+    // The blocks of a file belong to those who extend it, too.
+    let mut first = fs.extend("/d/y").unwrap();
+    let second = fs.extend("/d/y").unwrap();
+    fs.append(&mut first, b"more").unwrap();
+    let (error, first) = fs.finish(first).err().unwrap();
+    assert_eq!(error, Error::Busy);
+    fs.forget(second);
+    fs.rename("/d/y", "/d/z").unwrap();
+    let (error, first) = fs.finish(*first).err().unwrap();
+    assert_eq!(error, Error::Busy);
+    fs.rename("/d/z", "/d/y").unwrap();
+    finish(&mut fs, *first);
+    assert_eq!(contents(&mut fs, "/d/y"), [&old[..], b"more"].concat());
+
+    // So that nobody else gets its number.
+    let directory = fs.open("/d", Kind::Directory).unwrap();
+    let mut names = Vec::new();
+    let mut last = 0;
+    while let Some((id, entry)) = fs.next_entry(directory, last).unwrap() {
+        names.push(entry.name.to_string());
+        last = id;
+    }
+    names.sort();
+    assert_eq!(names, ["x", "y"]);
+    assert_eq!(fs.path(directory), "/d");
+    fs.rename("/d", "/e").unwrap();
+    assert_eq!(fs.path(directory), "/e");
+    assert_eq!(fs.path(ROOT), "/");
+    fs.remove("/e/x").unwrap();
+    fs.remove("/e/y").unwrap();
+    assert_eq!(fs.remove("/e"), Err(Error::Busy));
+    let draft = fs.create("/e/x").unwrap();
+    fs.close(directory);
+    assert_eq!(fs.remove("/e"), Err(Error::Busy));
+    fs.forget(draft);
+    fs.remove("/e").unwrap();
+    assert_eq!(fs.free_blocks(), free);
+}
+
+#[test]
+fn a_draft_on_a_full_disk() {
+    let mut bytes = vec![0; 6 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut bytes)).unwrap();
+    fs.put("/old", b"old").unwrap();
+    let mut draft = fs.create("/old").unwrap();
+    fs.append(&mut draft, &[1; 3 * BLOCK_SIZE + 1]).unwrap();
+    assert_eq!(fs.free_blocks(), 0);
+    // For the last byte there is no block. It can be finished once there is.
+    let (error, draft) = fs.finish(draft).err().unwrap();
+    assert_eq!(error, Error::NoSpace);
+    fs.remove("/old").unwrap();
+    finish(&mut fs, *draft);
+    assert_eq!(contents(&mut fs, "/old"), [1; 3 * BLOCK_SIZE + 1]);
+    fs.remove("/old").unwrap();
+    fs.put("/old", b"old").unwrap();
+    let mut draft = fs.create("/new").unwrap();
+    assert_eq!(
+        fs.append(&mut draft, &[1; 5 * BLOCK_SIZE]),
+        Err(Error::NoSpace)
+    );
+    // It has a hole, so it never becomes a file.
+    let (error, draft) = fs.finish(draft).err().unwrap();
+    assert_eq!(error, Error::NoSpace);
+    fs.forget(*draft);
+    assert_eq!(fs.free_blocks(), 3);
+    assert_eq!(fs.metadata("/new"), Err(Error::NotFound));
+    assert_eq!(contents(&mut fs, "/old"), b"old");
 }
 
 #[test]

@@ -113,7 +113,12 @@ impl<D: BlockDevice> Disk<D> {
         if header == [0; SECTOR_SIZE] {
             return Ok(());
         }
-        verify(&header)?;
+        // SD cards do not promise that a sector is written wholly or not at all. A log that power loss
+        // cut in half is from before the change began, or from after it was made: in between, nothing
+        // is written to it. So the volume is good without it.
+        if verify(&header).is_err() {
+            return Ok(());
+        }
         let home = u64::from(get(&header, 8));
         if &header[..8] != INTENT || !self.table().contains(&home) {
             return Err(Error::Corrupt);
@@ -162,24 +167,13 @@ impl<D: BlockDevice> Disk<D> {
     }
 
     pub fn read(&mut self, block: u32, bytes: &mut Block) -> Result<()> {
-        for (i, part) in bytes
-            .as_chunks_mut::<SECTOR_SIZE>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            self.device
-                .read(u64::from(block) * SECTORS + i as u64, part)?;
-        }
-        Ok(())
+        let sectors = bytes.as_chunks_mut().0;
+        Ok(self.device.read_all(u64::from(block) * SECTORS, sectors)?)
     }
 
     pub fn write(&mut self, block: u32, bytes: &Block) -> Result<()> {
-        for (i, part) in bytes.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
-            self.device
-                .write(u64::from(block) * SECTORS + i as u64, part)?;
-        }
-        Ok(())
+        let sectors = bytes.as_chunks().0;
+        Ok(self.device.write_all(u64::from(block) * SECTORS, sectors)?)
     }
 }
 
