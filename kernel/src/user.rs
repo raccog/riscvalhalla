@@ -99,11 +99,14 @@ const FRAMES_PAGES: usize = 16;
 /// The samples of the ring oscillators. This has no interrupt.
 const ENTROPY: Frame = Frame::new(0x100a_0000, 1);
 
+/// The SD card's controller. Its driver has no use for the interrupt.
+const CARD: Frame = Frame::new(0x1005_0000, 1);
+
 /// 32 bytes that differ from board to board, which nobody else is to know.
 pub const SECRET: Frame = Frame::new(machine::SECRET, 1);
 
 /// Where the first program has what each program is: its table, address space and thread.
-const SLOTS: [[usize; 3]; 8] = [
+const SLOTS: [[usize; 3]; 10] = [
     [slot::CAP_TABLE, slot::ADDRESS_SPACE, slot::THREAD],
     [
         slot::SECOND_CAP_TABLE,
@@ -140,6 +143,16 @@ const SLOTS: [[usize; 3]; 8] = [
         slot::EIGHTH_ADDRESS_SPACE,
         slot::EIGHTH_THREAD,
     ],
+    [
+        slot::NINTH_CAP_TABLE,
+        slot::NINTH_ADDRESS_SPACE,
+        slot::NINTH_THREAD,
+    ],
+    [
+        slot::TENTH_CAP_TABLE,
+        slot::TENTH_ADDRESS_SPACE,
+        slot::TENTH_THREAD,
+    ],
 ];
 const _: () = assert!(OTHERS.len() < SLOTS.len());
 
@@ -173,6 +186,9 @@ pub fn run() -> ! {
     };
     create_program(&first, SLOTS[0]);
     for (i, file) in OTHERS.iter().enumerate() {
+        if file.is_empty() {
+            continue;
+        }
         let program = load_program(i + 2, file);
         // Its own are copies, so that the first program can take them back.
         for (slot, to) in create_program(&program, SLOTS[i + 1]).iter().zip(SLOTS[0]) {
@@ -219,6 +235,7 @@ pub fn run() -> ! {
     create_notification(slot::SIXTH_NOTIFICATION);
     create(slot::ENTROPY, Object::Frame(ENTROPY), read_write);
     create_notification(slot::ENTROPY_NOTIFICATION);
+    create(slot::CARD, Object::Frame(CARD), read_write);
     create_notification(slot::SSH_NOTIFICATION);
     if machine::has_secret() {
         create(slot::SECRET, Object::Frame(SECRET), right::READ);

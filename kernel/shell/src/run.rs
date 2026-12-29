@@ -3,12 +3,13 @@
 
 use core::fmt::{Display, Write, from_fn};
 
+use abi::files::{Error as FileError, LIMITED};
 use abi::{DEVICES, Error, PROGRAMS, STACK, console, kind, right, slot};
 use loader::{Access, PAGE, Program, Refused};
-use program::started::{CALLED_BY_WATCHER, TIMER_NOTIFICATION};
+use program::started::{self, CALLED_BY_WATCHER, TIMER_NOTIFICATION};
 use program::{
-    Message, Server, call, copy, copy_into, delete, map, map_into, move_slot, reply, retype,
-    retype_thread, revoke, start_at, words,
+    Message, Server, call, copy, copy_into, delete, files, inspect, map, map_into, move_slot,
+    reply, retype, retype_thread, revoke, start_at, words,
 };
 
 use crate::inbox::{Event, REPLY, give_to_program, start_watcher};
@@ -31,7 +32,9 @@ const LIFE: usize = 24;
 const WATCHER_TABLE: usize = 25;
 const WATCHER: usize = 26;
 const WINDOW: usize = 27;
-const PAGES: core::ops::Range<usize> = 32..64;
+const PAGES: core::ops::Range<usize> = 32..56;
+/// The program's own directory.
+const FILES: usize = 57;
 
 /// Of `slot::MEMORY`, which has 4096. The rest is for the shell's own objects.
 const MEMORY_PAGES: usize = 4096 - 16 - sent::PAGES;
@@ -86,10 +89,11 @@ fn version(file: &[u8]) -> impl Display {
 
 /// The program that is named first in the line, with the rest of it. Without a name it says which
 /// there are. Returns what came of it, as `Next::Prompt` has it.
-pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, Ended> {
+pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usize, Ended> {
     let end = line.iter().position(|&byte| byte == b' ');
     let (name, rest) = line.split_at(end.unwrap_or(line.len()));
-    let Some(file) = in_image(name).or_else(|| sent.find(name)) else {
+    let file = in_image(name).or_else(|| sent.find(name));
+    let Some(file) = file else {
         if !name.is_empty() {
             let _ = writeln!(Server, "there is no such program");
         }
@@ -99,22 +103,30 @@ pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, E
             let _ = write!(Server, "{comma} {name}{}", version(file));
         }
         for (name, file) in sent.list() {
-            let _ = write!(
-                Server,
-                ", {name}{} ({} bytes, sent)",
-                version(file),
-                file.len()
-            );
+            let size = file.len();
+            let _ = write!(Server, ", {name}{} ({size} bytes, sent)", version(file));
         }
+        sent::list_saved();
         let _ = writeln!(Server);
         return Ok(usize::from(!name.is_empty()));
     };
+    // It can do without, so it is started all the same.
+    match make_directory(name) {
+        Ok(()) | Err(files::Problem::NoStorage) => {}
+        Err(problem) => {
+            let _ = writeln!(Server, "it gets no directory: {problem}");
+        }
+    }
     let ended = match load(file, rest.trim_ascii()) {
         Ok(()) => serve(terminal).map(Ok),
         Err(problem) => Ok(Err(problem)),
     };
     // This stops it if it still runs, wherever it is, and with it the watcher.
     let stopped = revoke(MEMORY);
+    if inspect(FILES).is_ok() {
+        // With all that the program has left open.
+        files::close(FILES);
+    }
     let ended = ended?;
     let status = match ended {
         Ok(End::Result(result)) if stopped.is_ok() => result,
@@ -131,6 +143,20 @@ pub fn run(terminal: &mut Terminal, sent: &Sent, line: &[u8]) -> Result<usize, E
         Err(Problem::Kernel(why)) => writeln!(Server, "the kernel does not start it: {why:?}"),
     };
     Ok(status)
+}
+
+/// Opens the directory that is only for this program, into the slot `FILES`.
+fn make_directory(name: &[u8]) -> files::Result<()> {
+    let root = files::Directory(slot::FILES);
+    let open = || root.open_directory(&[b"data/", name], LIMITED, FILES);
+    match open() {
+        Err(files::Problem::Refused(FileError::NotFound)) => {
+            sent::make_directory(b"data")?;
+            root.make_directory(&[b"data/", name])?;
+            open().map(|_| ())
+        }
+        opened => opened.map(|_| ()),
+    }
 }
 
 /// Makes the program, and starts it.
@@ -189,6 +215,9 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
         copy_into(TABLE, to, from, rights)?;
     }
     give_to_program(TABLE, slot::ENDPOINT)?;
+    if inspect(FILES).is_ok() {
+        copy_into(TABLE, started::FILES, FILES, right::SEND)?;
+    }
 
     retype(MEMORY, kind::CAP_TABLE, WATCHER_TABLE, 1)?;
     retype_thread(MEMORY, WATCHER, WATCHER_TABLE, slot::ADDRESS_SPACE)?;

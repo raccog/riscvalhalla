@@ -1,0 +1,19 @@
+# The driver of the SD card: it reads and writes sectors for the file server.
+[package]
+name = "card"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+build = "../program/link.rs"
+
+[[bin]]
+name = "card"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+block = { path = "../block" }
+program = { path = "../program" }
+sd = { path = "../sd" }

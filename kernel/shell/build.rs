@@ -44,7 +44,9 @@ fn main() {
 fn versions() -> String {
     println!("cargo:rerun-if-env-changed=SSH_KEYS");
     let has_ssh = std::env::var("SSH_KEYS").is_ok_and(|keys| !keys.is_empty());
-    let programs = ["init", "console", "ethernet", "network", "shell", "entropy"];
+    let programs = [
+        "init", "console", "ethernet", "network", "shell", "entropy", "card", "files",
+    ];
     let ssh = has_ssh.then_some("ssh-server");
     let directories = programs.into_iter().chain(ssh).map(|name| (name, name));
     let lines = [("kernel", ".")].into_iter().chain(directories);

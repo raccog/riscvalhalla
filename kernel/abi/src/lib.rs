@@ -214,6 +214,24 @@ pub mod slot {
     pub const SSH_ENDPOINT: usize = 14;
     pub const SSH_NOTIFICATION: usize = 15;
     pub const SECRET: usize = 62;
+    /// What the driver of the SD card is, and the card's controller.
+    pub const NINTH_CAP_TABLE: usize = 19;
+    pub const NINTH_ADDRESS_SPACE: usize = 25;
+    pub const NINTH_THREAD: usize = 26;
+    pub const CARD: usize = 27;
+    /// What the file server is.
+    pub const TENTH_CAP_TABLE: usize = 28;
+    pub const TENTH_ADDRESS_SPACE: usize = 29;
+    pub const TENTH_THREAD: usize = 30;
+    /// The first program makes these itself, when it does not need the slots any more: where the driver
+    /// receives requests, a notification for its timer, the memory by which sectors go between the two,
+    /// and where the file server receives.
+    pub const CARD_ENDPOINT: usize = 31;
+    pub const CARD_NOTIFICATION: usize = 20;
+    pub const SECTORS: usize = 21;
+    pub const FILES_ENDPOINT: usize = 22;
+    /// In the file server's own table: the memory for what it knows of the volume.
+    pub const FILES_MEMORY: usize = 4;
     /// In the SSH server's own table: its TCP port.
     pub const SSH_PORT: usize = 4;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
@@ -222,6 +240,8 @@ pub mod slot {
     pub const STATUS: usize = 6;
     /// Of a shell: the memory for the programs that it starts.
     pub const MEMORY: usize = 7;
+    /// The root of the volume, by the file server.
+    pub const FILES: usize = 56;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
@@ -321,6 +341,122 @@ pub mod entropy {
     /// Answers with 32, and that many random bytes in a2 to a5, or with 0 if too few of the ring
     /// oscillators are good. In the first 0.2 s or so after its start this waits.
     pub const RANDOM: usize = 7;
+}
+
+/// What the driver of the SD card is asked, in a1. It answers anything else with 0, and what it could do
+/// with 1. Sectors have 512 bytes, and go by the memory `slot::SECTORS`, from its start.
+pub mod card {
+    /// Sets up the card that is in the slot, if there was an error since the last time. Answers in a2
+    /// with how many sectors it has. After an error nothing else works before this.
+    pub const START: usize = 1;
+    /// a2 has the first sector, and a3 how many, up to `MOST`.
+    pub const READ: usize = 2;
+    pub const WRITE: usize = 3;
+    /// Returns once all that was written is there for good.
+    pub const FLUSH: usize = 4;
+    pub const MOST: usize = 8;
+}
+
+/// What the file server is asked. It sees by the label of the capability which directory or file it is
+/// about, and gives another one with some answers.
+///
+/// a1 has the request, 256 times how many bytes are in a2 to a5, up to `MOST`, and 65536 times what
+/// applies of `READ_ONLY` and `LIMITED`. The answer has `DONE` in a1, or an `Error`, or 0 if that
+/// was no request, and 256 times how many bytes are in a2 to a5.
+///
+/// Bytes with a request to a directory are a name in it, or the end of one. It can have several parts
+/// with `/` between them, but no `..`. So nothing that is not in the directory has a name.
+pub mod files {
+    pub const MOST: usize = 32;
+    pub const LONGEST_NAME: usize = 255;
+
+    /// Brings the next bytes of a name that is too long to come with the request itself.
+    pub const NAME: usize = 1;
+    /// These give a capability, and answer with the size of the file, in a2.
+    ///
+    /// To a file, to read it. Nobody can replace or remove it until it is closed.
+    pub const OPEN: usize = 2;
+    /// To a directory. Without a name it is another capability to the same.
+    pub const OPEN_DIRECTORY: usize = 3;
+    /// To a new, empty file, to write it. Nobody sees it until `COMMIT`.
+    pub const CREATE: usize = 4;
+    /// The same, but it begins as the file that is there.
+    pub const EXTEND: usize = 5;
+    pub const REMOVE: usize = 6;
+    /// The name is two, with a 0 between them.
+    pub const RENAME: usize = 7;
+    pub const MAKE_DIRECTORY: usize = 8;
+    /// Of a directory. a2 has the number of an entry, or 0. Answers with that of the next one, or with 0
+    /// if there is none, with its kind and size in a3 and a4, and how long its name is in a5.
+    pub const LIST: usize = 9;
+    pub const FILE: usize = 1;
+    pub const DIRECTORY: usize = 2;
+    /// Answers with bytes of the name of the entry whose number is in a2, from the place in a3.
+    pub const ENTRY_NAME: usize = 10;
+
+    /// Answers with bytes of a file from the offset in a2, as many as there are.
+    pub const READ: usize = 16;
+    /// Adds bytes to the end of a new file.
+    pub const WRITE: usize = 17;
+    /// Makes that visible under its name, in place of an old one, and closes it. After an error it is
+    /// still open.
+    pub const COMMIT: usize = 18;
+    /// Of anything that was opened, with all that was opened through it. A new file is then forgotten.
+    pub const CLOSE: usize = 19;
+
+    /// With `OPEN_DIRECTORY`: nothing can be changed by way of it.
+    pub const READ_ONLY: usize = 1 << 0;
+    /// The same: only `MOST_OPEN` things can be open through it.
+    pub const LIMITED: usize = 1 << 1;
+    pub const MOST_OPEN: usize = 8;
+
+    /// The labels up to this stand for the root of the volume. Each shell has another, as names are
+    /// gathered for each.
+    pub const LAST_ROOT: usize = 8;
+
+    pub const DONE: usize = 1;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    pub enum Error {
+        /// It was closed, or what it was opened through.
+        Closed = 2,
+        /// The card cannot be read or written, or is not there any more. All that was open is closed.
+        Failed = 3,
+        /// What is on the card is not as it should be.
+        Damaged = 4,
+        NotFound = 5,
+        BadName = 6,
+        /// Of files and directories, or of those to read and those to write.
+        WrongKind = 7,
+        ReadOnly = 8,
+        /// Something else has it open.
+        Busy = 9,
+        AlreadyExists = 10,
+        NotEmpty = 11,
+        /// There is no room on the card.
+        Full = 12,
+        TooLarge = 13,
+        TooManyOpen = 14,
+    }
+
+    impl Error {
+        pub const ALL: [Self; 13] = [
+            Self::Closed,
+            Self::Failed,
+            Self::Damaged,
+            Self::NotFound,
+            Self::BadName,
+            Self::WrongKind,
+            Self::ReadOnly,
+            Self::Busy,
+            Self::AlreadyExists,
+            Self::NotEmpty,
+            Self::Full,
+            Self::TooLarge,
+            Self::TooManyOpen,
+        ];
+    }
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.

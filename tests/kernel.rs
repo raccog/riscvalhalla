@@ -8,9 +8,9 @@ use riscvalhalla::csr::{MSCRATCH, Privilege, SATP, SENVCFG};
 use riscvalhalla::elf::PT_LOAD;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::isa::IsaSubset;
-use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE, DRAM_SIZE, setup_linux_platform};
+use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE, SPI_BASE, insert_card, setup_linux_platform};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Bus, Elf, Hart};
+use riscvalhalla::{Access, Bus, BusError, Device, Elf, Hart, SdCard, Spi};
 
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
@@ -19,10 +19,12 @@ program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008
 program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
 there is no network
 hello from user mode, by way of the console server
+program 9 exited with 0
+there is no SD card
 > ";
 /// The end of that, which is the shell's prompt. The entropy server and the Ethernet driver end at the
 /// first use of their device, as the simulator has none, and `without_pc` leaves out where that is.
-const READY: &str = "by way of the console server\n> ";
+const READY: &str = "there is no SD card\n> ";
 /// What is typed there, and what comes back.
 const TYPED: &str = "echo abc\r";
 const ANSWERED: &str = "echo abc\nabc\n> ";
@@ -30,9 +32,11 @@ const ANSWERED: &str = "echo abc\nabc\n> ";
 const AFTER: &str = "no program can go on\n";
 /// Where programs can have device pages.
 const DEVICES: u64 = 0x1_8000_0000;
+/// Less than the kernel believes in, as that takes long to fill, but more than it uses here.
+const RAM_SIZE: u64 = 32 << 20;
 const MAX_STEPS: u64 = 10_000_000;
 /// Whatever is to come has come long before.
-const MAX_CYCLES: u64 = 2_500_000;
+const MAX_CYCLES: u64 = 4_500_000;
 
 fn load(name: &str) -> Elf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -50,8 +54,8 @@ fn kernel() -> Elf {
 fn system(elf: &Elf) -> Hart {
     let mut system = Hart::new();
     let bus = &mut system.bus;
-    bus.init_dram(DRAM_BASE, DRAM_SIZE);
-    bus.load_bytes_into_dram(DRAM_BASE, &vec![0xa5; DRAM_SIZE as usize])
+    bus.init_dram(DRAM_BASE, RAM_SIZE);
+    bus.load_bytes_into_dram(DRAM_BASE, &vec![0xa5; RAM_SIZE as usize])
         .unwrap();
     for segment in &elf.segments {
         if segment.header.kind == PT_LOAD {
@@ -224,7 +228,7 @@ fn has_a_simulated_network() {
     const NET: &str = "net\naddress 10.0.2.15\n\
         4 frames received, 4 sent, 0 damaged, and some lost 0 times\n> ";
     let start = "program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008\n\
-        there are no random numbers\nthe network server is ready\nhello from user mode, by way of the console server\n> ";
+        there are no random numbers\nthe network server is ready\nhello from user mode, by way of the console server\nprogram 9 exited with 0\nthere is no SD card\n> ";
     let elf = load("kernel-simulated.elf");
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
@@ -284,10 +288,39 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
-        let harts = Harts::new(system(&load("kernel-login.elf")), 2);
+        Self::with_card(None)
+    }
+
+    fn with_card(card: Option<SdCard>) -> Self {
+        let mut system = system(&load("kernel-login.elf"));
+        insert_card(&mut system, card);
+        let harts = Harts::new(system, 2);
         let mut session = Self { harts, seen: 0 };
         session.until("\npassword: ");
         session
+    }
+
+    fn log_in(card: Option<SdCard>) -> Self {
+        let mut session = Self::with_card(card);
+        session.run(&format!("{}\r", password()));
+        session
+    }
+
+    fn slot(&mut self) -> &mut Spi {
+        let bus = &mut self.harts.current().bus;
+        bus.device_mut::<Spi>(SPI_BASE).unwrap()
+    }
+
+    /// As after the power has gone, with what is on the card by now.
+    fn restart(mut self) -> Self {
+        let bytes = self.slot().take_card().unwrap().into_bytes().unwrap();
+        Self::log_in(Some(SdCard::in_memory(bytes)))
+    }
+
+    /// Of a command, without the line itself.
+    fn says(&mut self, command: &str) -> String {
+        let said = self.run(&format!("{command}\r"));
+        said.strip_prefix(&format!("{command}\n")).unwrap().into()
     }
 
     fn until(&mut self, end: &str) -> String {
@@ -295,7 +328,14 @@ impl Session {
         // The hash takes a while.
         for _ in 0..20 * MAX_STEPS / 1000 {
             (0..1000).for_each(|_| self.harts.step());
-            let output = output(&self.harts.current().bus);
+            // All of the output would take long to look at each time.
+            let bus = &self.harts.current().bus;
+            let said = bus.uart().unwrap().tx_bytes();
+            let last = String::from_utf8_lossy(&said[said.len().saturating_sub(200)..]);
+            if !last.replace("\r\n", "\n").ends_with(end) {
+                continue;
+            }
+            let output = output(bus);
             if output.len() > seen && output[seen..].ends_with(end) {
                 self.seen = output.len();
                 return output[seen..].into();
@@ -386,6 +426,7 @@ fn runs_commands() {
 10  table         read write
 11  thread        control
 17  answer        send
+56  endpoint      send
 ";
     assert_eq!(session.run("caps\r"), caps);
     let uptime = session.run("uptime\r");
@@ -397,7 +438,9 @@ fn runs_commands() {
     let mut lines = said.lines().skip(1);
     let kernel = lines.next().unwrap().strip_prefix("kernel ").unwrap();
     assert_eq!(kernel.split('.').count(), 3, "{said}");
-    let programs = ["init", "console", "ethernet", "network", "shell", "entropy"];
+    let programs = [
+        "init", "console", "ethernet", "network", "shell", "entropy", "card", "files",
+    ];
     let found = programs.map(|name| format!("{name} {}", version(&format!("{name}.elf"))));
     assert_eq!(lines.collect::<Vec<_>>(), found);
     let unknown = "there is no such command; try help\n";
@@ -426,7 +469,7 @@ fn runs_programs() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let caps = session.run("caps\r");
-    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.1.0\n";
+    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.2.0\n";
     assert_eq!(session.run("run\r"), format!("run\n{list}"));
     assert_eq!(
         session.run("run x a\r"),
@@ -509,6 +552,340 @@ fn runs_programs() {
     let said = session.run(&format!("{}\r", password()));
     assert_eq!(said, "\nhelp has the commands\n");
     check(&mut session);
+}
+
+const VOLUME_AT: usize = (2048 + (32 << 11)) * 512;
+
+/// A volume in a file, for the tool of `make fs-image`.
+struct Volume(std::path::PathBuf);
+
+impl Volume {
+    fn new(name: &str) -> Self {
+        let name = format!("rvh-{name}-{}", std::process::id());
+        let volume = Self(std::env::temp_dir().join(name));
+        let _ = std::fs::remove_file(&volume.0);
+        volume
+    }
+
+    /// What it prints, if it says that all went well.
+    fn tool(&self, command: &str, arguments: &[&str]) -> Vec<u8> {
+        let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/fs-image");
+        let mut tool = std::process::Command::new(tool);
+        let output = tool.arg(command).arg(&self.0).args(arguments).output();
+        let output = output.expect("`make fs-image` builds it");
+        assert!(
+            output.status.success(),
+            "{command} {arguments:?}: {output:?}"
+        );
+        output.stdout
+    }
+
+    fn write(&self, card: &[u8]) {
+        std::fs::write(&self.0, &card[VOLUME_AT..]).unwrap();
+    }
+
+    /// As tools/sdimage.py makes it, but smaller.
+    fn card(&self) -> SdCard {
+        let mut card = vec![0; VOLUME_AT];
+        let volume = std::fs::read(&self.0).unwrap();
+        card[446 + 16 + 4] = 0x7e;
+        for (at, sectors) in [(8, VOLUME_AT / 512), (12, volume.len() / 512)] {
+            card[446 + 16 + at..][..4].copy_from_slice(&(sectors as u32).to_le_bytes());
+        }
+        card[510..512].copy_from_slice(&[0x55, 0xaa]);
+        card.extend(volume);
+        SdCard::in_memory(card)
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// With a program in it that the kernel does not have, and a file that is not text.
+fn volume(name: &str) -> (Volume, Vec<u8>) {
+    let volume = Volume::new(name);
+    volume.tool("create", &["4"]);
+    volume.tool("mkdir", &["/programs"]);
+    let program = "kernel/target/riscv64imac-unknown-none-elf/release/sendable";
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join(program);
+    volume.tool("put", &[program.to_str().unwrap(), "/programs/other"]);
+    let notes = b"one\r\ntwo\r\n".repeat(1000);
+    let file = volume.0.with_extension("notes");
+    std::fs::write(&file, &notes).unwrap();
+    volume.tool("put", &[file.to_str().unwrap(), "/notes"]);
+    std::fs::remove_file(file).unwrap();
+    (volume, notes)
+}
+
+#[test]
+fn has_files_on_a_card() {
+    let (volume, notes) = volume("files");
+    let mut session = Session::log_in(Some(volume.card()));
+    assert_eq!(
+        session.says("ls"),
+        "           programs/\n    10000  notes\n"
+    );
+    let said = session.says("ls /programs/");
+    assert!(
+        said.ends_with("  other\n") && said.lines().count() == 1,
+        "{said}"
+    );
+    let printed = String::from_utf8(notes).unwrap().replace("\r\n", "\n");
+    // The terminal adds a carriage return, and `output` leaves out one of the two.
+    assert_eq!(session.says("cat notes").replace('\r', ""), printed);
+    assert!(
+        session.says("run").contains(", other ("),
+        "it is among the programs"
+    );
+    let said = session.run("run other\rabc\x03");
+    assert!(!said.contains("no such"), "{said}");
+
+    let files = "its files are as they should be\n";
+    assert_eq!(session.says("run trial files"), files);
+    assert_eq!(session.says("run trial check"), "all is as it should be\n");
+    // Ctrl-C closes all that it has open, and forgets the new file.
+    type_in(&mut session.harts.current().bus, "run trial hold\r");
+    session.until("it has files open\n");
+    assert_eq!(session.run("\x03"), "^C\n");
+    assert_eq!(session.says("ls data/trial"), "     5000  file\n");
+    assert_eq!(session.says("mv data/trial/file /data/trial/a"), "");
+    assert_eq!(session.says("rm data/trial/a"), "");
+    assert_eq!(session.says("rm data/trial"), "");
+    for (command, problem) in [
+        ("cat x", "there is no such file or directory"),
+        ("cat programs", "that is not a file, or not a directory"),
+        ("ls notes", "that is not a file, or not a directory"),
+        ("rm programs", "the directory is not empty"),
+        ("rm ..", "that cannot be a name"),
+        ("rm /", "that cannot be a name"),
+        ("mkdir notes", "there is something with that name"),
+        ("mv notes programs", "there is something with that name"),
+        ("mv notes", "that cannot be a name"),
+    ] {
+        assert_eq!(session.says(command), format!("{problem}\n"), "{command}");
+    }
+
+    session.says("mkdir a");
+    let mut session = session.restart();
+    assert_eq!(session.says("run trial files"), files);
+    let said = session.says("ls");
+    assert!(
+        said.contains("  a/\n") && said.contains("  notes\n"),
+        "{said}"
+    );
+    assert_eq!(session.says("drop other"), "");
+    assert!(
+        session
+            .says("run other")
+            .starts_with("there is no such program\n")
+    );
+    volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
+    volume.tool("check", &[]);
+}
+
+/// At each write of a program that replaces a file, the power goes.
+#[test]
+fn a_file_is_old_or_new() {
+    let (volume, _) = volume("power");
+    let mut session = Session::log_in(Some(volume.card()));
+    assert_eq!(session.says("run trial write 20000"), "");
+    type_in(&mut session.harts.current().bus, "run trial write 60000\r");
+    let mut written = session.slot().card().unwrap().sectors_written;
+    let mut states = Vec::new();
+    let seen = session.seen;
+    for step in 1_u64.. {
+        session.harts.step();
+        let now = session.slot().card().unwrap().sectors_written;
+        if now != written {
+            written = now;
+            states.push(session.slot().card().unwrap().clone().into_bytes().unwrap());
+        }
+        let is_over = |bus: &Bus| output(bus)[seen..].ends_with("\n> ");
+        if step % 10_000 == 0 && is_over(&session.harts.current().bus) {
+            break;
+        }
+        assert!(step < 20 * MAX_STEPS);
+    }
+    assert!(states.len() > 120, "{}", states.len());
+    let mut seen = [0; 2];
+    for state in &states {
+        volume.write(state);
+        volume.tool("check", &[]);
+        let file = volume.tool("cat", &["/data/trial/file"]);
+        let is_new = file.len() == 60_000;
+        seen[usize::from(is_new)] += 1;
+        assert!(file == vec![[20_000_u32, 60_000][usize::from(is_new)] as u8; file.len()]);
+        assert!(is_new || file.len() == 20_000);
+    }
+    assert!(seen[0] > 100 && seen[1] > 0, "{seen:?}");
+    // The board gets on with these too, and not only the tool.
+    for state in [
+        &states[0],
+        &states[states.len() - 3],
+        states.last().unwrap(),
+    ] {
+        let mut session = Session::log_in(Some(SdCard::in_memory(state.clone())));
+        let said = session.says("ls data/trial");
+        assert!(
+            ["    20000  file\n", "    60000  file\n"].contains(&said.as_str()),
+            "{said}"
+        );
+        assert_eq!(session.says("rm data/trial/file"), "");
+        assert_eq!(
+            session.says("run trial files"),
+            "its files are as they should be\n"
+        );
+    }
+}
+
+#[test]
+fn a_card_that_is_pulled_out() {
+    let (volume, _) = volume("pulled");
+    let mut session = Session::log_in(Some(volume.card()));
+    type_in(&mut session.harts.current().bus, "cat notes\r");
+    session.until("two\r\n");
+    let card = session.slot().take_card();
+    let start = session.time();
+    let said = session.until("\n> ");
+    assert!(
+        said.ends_with("the card cannot be read or written\n> "),
+        "{said}"
+    );
+    // Nearly all of that is to print what had been read by then: the board has more than 10,000,000
+    // instructions in a second.
+    let time = session.time() - start;
+    assert!(time < 10_000_000, "{time}");
+    let start = session.time();
+    assert_eq!(session.says("ls"), "the card cannot be read or written\n");
+    let time = session.time() - start;
+    assert!(time < 1_200_000 / 4, "{time}");
+    let said = session.says("run hello");
+    assert!(
+        said.ends_with("cannot be read or written\nhello\n"),
+        "{said}"
+    );
+    // It works again with the card.
+    let bytes = card.unwrap().into_bytes().unwrap();
+    insert_card(session.harts.current(), Some(SdCard::in_memory(bytes)));
+    assert!(session.says("ls").contains("  notes\n"));
+    assert_eq!(
+        session.says("run trial files"),
+        "its files are as they should be\n"
+    );
+}
+
+#[test]
+fn a_full_card() {
+    let (volume, _) = volume("full");
+    let large = volume.0.with_extension("large");
+    std::fs::write(&large, vec![1; 3_900_000]).unwrap();
+    volume.tool("put", &[large.to_str().unwrap(), "/large"]);
+    std::fs::remove_file(large).unwrap();
+    let mut session = Session::log_in(Some(volume.card()));
+    assert_eq!(session.says("run trial write 20000"), "");
+    let said = session.says("run trial write 400000");
+    assert!(said.contains("Refused(Full)"), "{said}");
+    assert_eq!(session.says("ls data/trial"), "    20000  file\n");
+    assert_eq!(session.says("run trial write 30000"), "");
+    volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
+    volume.tool("check", &[]);
+}
+
+/// Neither a card nor a driver or a file server that crashes keeps the rest from its work.
+#[test]
+fn goes_on_without_storage() {
+    let none = "there is no storage\n";
+    let works = |session: &mut Session| {
+        for command in ["ls", "cat a", "rm a", "mkdir a", "mv a b"] {
+            assert_eq!(session.says(command), none);
+        }
+        assert_eq!(session.says("run hello"), "hello\n");
+        assert_eq!(session.says("run trial check"), "all is as it should be\n");
+    };
+    works(&mut Session::log_in(None));
+    // Without a partition for files.
+    works(&mut Session::log_in(Some(SdCard::in_memory(vec![
+        0;
+        1 << 20
+    ]))));
+
+    struct Broken;
+    impl Device for Broken {
+        fn read(&mut self, _: u64, _: u64) -> Result<u64, BusError> {
+            Err(BusError)
+        }
+        fn write(&mut self, _: u64, _: u64, _: u64) -> Result<(), BusError> {
+            Err(BusError)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+    let (volume, _) = volume("crash");
+    let mut session = Session::log_in(Some(volume.card()));
+    let bus = &mut session.harts.current().bus;
+    bus.attach(SPI_BASE, 0x1000, Box::new(Broken));
+    let said = session.says("cat notes");
+    assert!(
+        said.contains("program 9 was stopped: store access fault"),
+        "{said}"
+    );
+    assert!(said.contains("there is no storage"), "{said}");
+    works(&mut session);
+
+    // The file server, with nothing left of its code.
+    let mut session = Session::log_in(Some(volume.card()));
+    let server = load("files.elf");
+    let code = &server.segments[0].data;
+    let bus = &mut session.harts.current().bus;
+    let mut found = 0;
+    for page in (DRAM_BASE..DRAM_BASE + RAM_SIZE).step_by(4096) {
+        let start = bus.read(page, 8, Access::Load).unwrap().to_le_bytes();
+        if code
+            .chunks(4096)
+            .any(|part| part.starts_with(&start) && start != [0; 8])
+        {
+            bus.load_bytes_into_dram(page, &[0; 4096]).unwrap();
+            found += 1;
+        }
+    }
+    assert!(found >= code.len() / 4096, "{found}");
+    let said = session.says("ls");
+    assert!(
+        said.contains("program 10 was stopped: illegal instruction"),
+        "{said}"
+    );
+    assert!(said.contains("there is no storage"), "{said}");
+    works(&mut session);
+}
+
+/// Nothing of the kernel's, of the server's memory or of the volume is used up.
+#[test]
+fn runs_programs_with_files_often() {
+    let (volume, _) = volume("often");
+    let mut session = Session::log_in(Some(volume.card()));
+    let files = "its files are as they should be\n";
+    assert_eq!(session.says("run trial files"), files);
+    let copy = |session: &mut Session| {
+        let bytes = session.slot().card().unwrap().clone().into_bytes().unwrap();
+        volume.write(&bytes);
+        String::from_utf8(volume.tool("check", &[])).unwrap()
+    };
+    let before = copy(&mut session);
+    for _ in 0..1000 {
+        assert_eq!(session.says("run trial end"), "");
+        assert_eq!(session.says("rm data/trial/file"), "");
+        assert_eq!(session.says("run trial write 5000"), "");
+    }
+    assert_eq!(session.says("rm data/trial/file"), "");
+    assert_eq!(session.says("run trial files"), files);
+    assert_eq!(copy(&mut session), before);
 }
 
 /// A program starts, runs and is stopped in the same way on the cores.

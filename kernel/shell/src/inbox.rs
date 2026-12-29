@@ -7,10 +7,10 @@
 
 use core::arch::naked_asm;
 
-use abi::{Error, console, kind, operation, right, slot};
+use abi::{Error, TIME_HZ, console, kind, operation, right, slot};
 use program::{
     Message, Received, bytes, copy_into, delete, exit, label, move_slot, receive, reply, retype,
-    retype_thread, start_at,
+    retype_thread, set_timer, start_at, time,
 };
 
 /// Slots of the shell, beside those in `abi`.
@@ -87,24 +87,37 @@ impl Inbox {
 
     pub fn next(&mut self) -> Event {
         loop {
-            match receive(INBOX, REPLY) {
-                Ok(Received::Message([count, words @ ..], TYPED)) => {
-                    if move_slot(READER, REPLY).is_err() {
-                        exit(3)
-                    }
-                    self.reader = Reader::Waits;
-                    if count == console::INPUT_OVER {
-                        return Event::InputOver;
-                    }
-                    return Event::Typed(bytes(words), count.min(console::MOST));
-                }
-                Ok(Received::Message(_, ENDED)) => return Event::Ended,
-                Ok(Received::Message(message, _)) => return Event::Asked(message),
-                // The timer, which nothing waits for any more.
-                Ok(Received::Signals(_)) => {}
-                // What it needs was taken away.
-                Err(_) => exit(1),
+            if let Some(event) = self.next_or_signal() {
+                return event;
             }
+        }
+    }
+
+    /// None if nothing has come yet.
+    pub fn next_now(&mut self) -> Option<Event> {
+        // The kernel has no receive that does not wait, so this waits for a moment.
+        let _ = set_timer(slot::SHELL_NOTIFICATION, time() + TIME_HZ / 50_000);
+        self.next_or_signal()
+    }
+
+    /// None if the timer ended it.
+    fn next_or_signal(&mut self) -> Option<Event> {
+        match receive(INBOX, REPLY) {
+            Ok(Received::Message([count, words @ ..], TYPED)) => {
+                if move_slot(READER, REPLY).is_err() {
+                    exit(3)
+                }
+                self.reader = Reader::Waits;
+                if count == console::INPUT_OVER {
+                    return Some(Event::InputOver);
+                }
+                Some(Event::Typed(bytes(words), count.min(console::MOST)))
+            }
+            Ok(Received::Message(_, ENDED)) => Some(Event::Ended),
+            Ok(Received::Message(message, _)) => Some(Event::Asked(message)),
+            Ok(Received::Signals(_)) => None,
+            // What it needs was taken away.
+            Err(_) => exit(1),
         }
     }
 

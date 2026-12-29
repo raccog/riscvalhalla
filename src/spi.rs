@@ -503,7 +503,8 @@ impl SdCard {
 
     fn take_command(&mut self, byte: u8) {
         if self.input.is_empty() {
-            if byte == 0xff {
+            // The end of data that it refused to take is nothing to it.
+            if byte == 0xff || byte == 0xfd {
                 return;
             }
             if byte & 0xc0 != 0x40 {

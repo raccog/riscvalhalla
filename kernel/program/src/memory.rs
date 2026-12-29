@@ -30,7 +30,7 @@ impl<const SIZE: usize> Memory<SIZE> {
     }
 }
 
-struct Core;
+pub struct Core;
 
 // SAFETY: these instructions change only tags.
 unsafe impl Tags for Core {
@@ -44,10 +44,34 @@ unsafe impl Tags for Core {
     }
 }
 
-pub struct Allocator(RefCell<Heap<Core>>);
+/// For memory that the program maps itself, which the kernel gives no tags.
+pub struct Untagged;
+
+// SAFETY: it changes nothing.
+unsafe impl Tags for Untagged {
+    fn random(&self) -> usize {
+        0
+    }
+
+    unsafe fn set(&self, _: *mut u8, _: usize) {}
+}
+
+pub struct Allocator<T = Core>(RefCell<Heap<T>>);
 
 // SAFETY: a program has one thread.
-unsafe impl Sync for Allocator {}
+unsafe impl<T> Sync for Allocator<T> {}
+
+impl Allocator<Untagged> {
+    /// # Safety
+    ///
+    /// By the first use there are so many bytes of memory at this address, for no other allocator. Both are
+    /// multiples of 16.
+    pub const unsafe fn at(address: usize, size: usize) -> Self {
+        let start = core::ptr::without_provenance_mut(address);
+        // SAFETY: the caller says so.
+        Self(RefCell::new(unsafe { Heap::new(start, size, Untagged) }))
+    }
+}
 
 impl Allocator {
     /// # Safety
@@ -62,7 +86,7 @@ impl Allocator {
 }
 
 // SAFETY: the heap gives out memory of its own, each piece only once until it is freed.
-unsafe impl GlobalAlloc for Allocator {
+unsafe impl<T: Tags> GlobalAlloc for Allocator<T> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.0.borrow_mut().allocate(layout)
     }

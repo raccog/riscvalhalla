@@ -10,6 +10,7 @@ than on the FPGA, by the kernel's TIME_HZ, so that the 30 that a visitor has pas
 import argparse
 import concurrent.futures
 import os
+import pathlib
 import random
 import re
 import select
@@ -95,8 +96,18 @@ class Case:
                     "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=3000",
                     "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
                     "anyone@127.0.0.1"]
-        # The simulation could write to the card, but this kernel does not.
-        self.line = SimLine([args.sim, "--sd", args.card, "--net", net, *options])
+        self.start_board = lambda card: SimLine([args.sim, "--sd", card, "--net", net, *options])
+        # All cases have this one, but there is no volume on it, so the kernel does not write to it.
+        self.line = self.start_board(args.card)
+        self.board = Board(self.line, 60)
+
+    def restart(self, card):
+        """Turns the power off, and on again with this card in the slot."""
+        self.line.process.kill()
+        self.line.close()
+        # Its socket stays when it is killed.
+        pathlib.Path(f"{self.directory}/net.board").unlink(missing_ok=True)
+        self.line = self.start_board(card)
         self.board = Board(self.line, 60)
 
     def start_network(self, net):
@@ -126,6 +137,8 @@ class Case:
     def host_key(self):
         """From the serial line: the fingerprint, and where it is from."""
         said = wait_for(self.board, b"the SSH host key is ", 400)
+        # The file server, as there is no volume.
+        said = said.replace(b"program 10 exited with 0", b"")
         for bad in (b"no random numbers", b"was stopped", b"exited"):
             if bad in said:
                 raise Error(f"the board said {said!r}")
@@ -322,7 +335,7 @@ def commands(case, rng):
     if said[0] != 0 or not re.fullmatch(r"\d+:\d\d:\d\d, in hours, minutes and seconds\n", said[1]):
         raise Error(f"uptime: {said}")
     said = command(case, "version")
-    if not re.fullmatch(r"kernel \d+\.\d+\.\d+\n([a-z-]+ \d+\.\d+\.\d+\n){6}ssh-server \d+\.\d+\.\d+\n", said[1]):
+    if not re.fullmatch(r"kernel \d+\.\d+\.\d+\n([a-z-]+ \d+\.\d+\.\d+\n){8}ssh-server \d+\.\d+\.\d+\n", said[1]):
         raise Error(f"version: {said}")
     expect("nonsense", command(case, "nonsense"), (1, "there is no such command; try help\n"))
     expect("no input", command(case, "run primes 12"), (0, "2\n3\n5\n7\n11\n"))
@@ -370,7 +383,7 @@ def keeps_the_old(case, rng):
         want = (1, f"{len(data)} bytes came, which cannot be started: {why}\n")
         expect(what, command(case, "put new", data), want)
     expect("the last whole one", command(case, "run new"), (0, total))
-    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.1.0, new 0.1.0 ({len(file)} bytes, sent)\n"
+    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.2.0, new 0.1.0 ({len(file)} bytes, sent)\n"
     expect("the list", command(case, "run"), (0, listed))
     # The connection breaks when some of it has come.
     client = subprocess.Popen([*case.ssh, "put new"], stdin=subprocess.PIPE)
@@ -411,6 +424,48 @@ def fills_up(case, rng):
            (1, "the kernel has a program with that name\n"))
     expect("the new one", command(case, "run p.8_"), (8, "it ended with 8\n"))
     return key
+
+
+def stores(case, rng):
+    """What was sent is still there after a restart."""
+    args = case.args
+    volume, card, notes = (f"{case.directory}/{name}" for name in ("volume", "card", "notes"))
+    subprocess.run([args.fs_image, "create", volume, "16"], check=True, stdout=subprocess.DEVNULL)
+    kernel = os.path.splitext(args.card)[0] + ".bin"
+    subprocess.run([sys.executable, os.path.join(HERE, "../../tools/sdimage.py"), "--volume", volume, card,
+                    f"{kernel}@0x80000000"], check=True, stdout=subprocess.DEVNULL)
+    case.restart(card)
+    case.host_key()
+    files = Files(args, rng)
+    file, total = files.new()
+    said = f"{len(file)} bytes, for run\n"
+    expect("put", command(case, "put new", file), (0, said))
+    expect("run", command(case, "run new", b"a\nbc"), (4, f"{total}a\nbcit ended with 4\n"))
+    text = bytes(range(256)) * 12 + b"the end"
+    expect("put a file", command(case, "put /notes", text), (0, f"{len(text)} bytes\n"))
+    expect("a directory that is not there", command(case, "put /x/y", text),
+           (1, "there is no such file or directory\n"))
+    expect("its own files", command(case, "run trial files"), (0, "its files are as they should be\n"))
+
+    case.restart(card)
+    case.host_key()
+    expect("run after a restart", command(case, "run new"), (0, total))
+    done = subprocess.run([*case.ssh, "cat /notes"], timeout=300, capture_output=True)
+    expect("cat after a restart", (done.returncode, done.stdout), (0, text))
+    status, said = command(case, "ls")
+    names = {line.split()[-1] for line in said.splitlines()}
+    expect("ls", (status, names), (0, {"programs/", "notes", "data/"}))
+    expect("ls", command(case, "ls data/trial"), (0, "     5000  file\n"))
+    expect("drop", command(case, "drop new"), (0, ""))
+    expect("what is no more", command(case, "run new")[0], 1)
+
+    # As the host sees it.
+    with open(card, "rb") as whole, open(volume, "wb") as part:
+        whole.seek((2048 + (32 << 11)) * 512)
+        part.write(whole.read())
+    subprocess.run([args.fs_image, "check", volume], check=True, stdout=subprocess.DEVNULL)
+    got = subprocess.run([args.fs_image, "cat", volume, "/notes"], check=True, stdout=subprocess.PIPE).stdout
+    expect("the file for the host", got, text)
 
 
 def much(case, rng):
@@ -498,6 +553,8 @@ def main():
     parser.add_argument("key", help="the private key that it lets in")
     parser.add_argument("--program", metavar="ELF", help="`sendable`, to send it", default=os.path.join(
         HERE, "../../kernel/target/ssh/riscv64imac-unknown-none-elf/release/sendable"))
+    parser.add_argument("--fs-image", help="the host's tool for volumes",
+                        default=os.path.join(HERE, "../../target/fs-image"))
     parser.add_argument("--only", nargs="+", metavar="CASE", help="such as is_silent")
     args = parser.parse_args()
     # A key that others can read is refused by `ssh`.
@@ -508,7 +565,7 @@ def main():
         with open(secret, "wb") as file:
             file.write(os.urandom(32))
         has_secret = ["--secret", secret]
-        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []),
+        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []), (stores, []),
                  (fills_up, []), (is_silent, has_secret),
                  (breaks_off, has_secret), (does_not_start, STUCK)]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
@@ -529,7 +586,7 @@ def main():
             print(f"PASS {action.__name__} ({time.monotonic() - began:.0f} s)", flush=True)
             return True, result
 
-        with concurrent.futures.ThreadPoolExecutor(min(10, os.cpu_count() or 1)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(min(12, os.cpu_count() or 1)) as pool:
             results = list(pool.map(attempt, enumerate(cases)))
     if not all(passed for passed, _ in results):
         sys.exit(1)

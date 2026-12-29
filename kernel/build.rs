@@ -6,28 +6,34 @@ fn main() {
 
     // The programs go into the kernel's image. `make kernel` builds them first, and
     // `KERNEL_PROGRAMS` can name others, with colons between them. Repeated paths share one
-    // embedded copy of the ELF bytes.
+    // embedded copy of the ELF bytes. `none` leaves out one whose place the first program knows.
     let variable = |name: &str| std::env::var(name);
     let [here, target, out] =
         ["CARGO_MANIFEST_DIR", "TARGET", "OUT_DIR"].map(|name| variable(name).unwrap());
     println!("cargo:rerun-if-env-changed=KERNEL_PROGRAMS");
     println!("cargo:rerun-if-env-changed=SSH_KEYS");
-    let ssh_server = (!variable("SSH_KEYS").unwrap_or_default().is_empty()).then_some("ssh-server");
+    let ssh_server = match variable("SSH_KEYS").unwrap_or_default().is_empty() {
+        true => "none",
+        false => "ssh-server",
+    };
     let default = [
-        "init", "console", "ethernet", "network", "shell", "shell", "entropy",
+        "init", "console", "ethernet", "network", "shell", "shell", "entropy", ssh_server, "card",
+        "files",
     ]
-    .into_iter()
-    .chain(ssh_server)
-    .map(|name| format!("{here}/target/{target}/release/{name}"))
-    .collect::<Vec<_>>();
+    .map(|name| format!("{here}/target/{target}/release/{name}"));
     let files = variable("KERNEL_PROGRAMS").unwrap_or(default.join(":"));
 
     let mut statics = String::new();
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut names = Vec::new();
-    for (i, file) in files.split(':').enumerate() {
+    for (i, path) in files.split(':').enumerate() {
+        let file = path;
         if let Some(existing) = seen.get(file) {
             names.push(existing.clone());
+            continue;
+        }
+        if file.ends_with("/none") {
+            names.push("&[]".into());
             continue;
         }
         println!("cargo:rerun-if-changed={file}");
@@ -35,6 +41,9 @@ fn main() {
             std::path::Path::new(file).exists(),
             "no {file}; use `make kernel`"
         );
+        let bytes = without_symbols(std::fs::read(file).unwrap());
+        let file = &format!("{out}/program{i}.elf");
+        std::fs::write(file, bytes).unwrap();
         let (name, reference) = if i == 0 {
             statics.push_str(&format!(
                 "#[unsafe(no_mangle)]\nstatic INIT: [u8; include_bytes!({file:?}).len()] = *include_bytes!({file:?});\n"
@@ -48,7 +57,7 @@ fn main() {
             (name.clone(), name)
         };
         let _ = name;
-        seen.insert(file.into(), reference.clone());
+        seen.insert(path.into(), reference.clone());
         names.push(reference);
     }
 
@@ -58,4 +67,24 @@ fn main() {
         others.join(", ")
     );
     std::fs::write(format!("{out}/programs.rs"), source).unwrap();
+}
+
+/// The ELF file up to the end of its last segment. Behind that are the symbols, which are most of
+/// it. The kernel needs none of them, and its image has little room.
+fn without_symbols(mut file: Vec<u8>) -> Vec<u8> {
+    let number = |at: usize, size: usize| {
+        let bytes = file[at..at + size].iter().rev();
+        bytes.fold(0, |number, &byte| number << 8 | usize::from(byte))
+    };
+    // e_phoff, e_phentsize and e_phnum, then p_offset and p_filesz.
+    let (first, size, count) = (number(0x20, 8), number(0x36, 2), number(0x38, 2));
+    let headers = (0..count).map(|i| first + i * size);
+    let end = headers
+        .map(|at| number(at + 8, 8) + number(at + 32, 8))
+        .max();
+    file.truncate(end.unwrap().max(first + count * size));
+    // e_shoff, e_shnum and e_shstrndx: there are no sections any more.
+    file[0x28..0x30].fill(0);
+    file[0x3c..0x40].fill(0);
+    file
 }

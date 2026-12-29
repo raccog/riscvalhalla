@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod files;
 pub mod memory;
 pub mod started;
 pub mod tags;
@@ -335,6 +336,58 @@ pub fn start_network_server() -> Result<bool, Error> {
     start(slot::FOURTH_THREAD).map(|_| true)
 }
 
+/// Makes what the driver of the SD card and the file server need beside what the kernel has made, gives
+/// it to the ninth program and the tenth, and starts them. The driver ends if there is no card. Then
+/// the file server is not started, and all calls to it end with `Gone`. Returns whether it is there.
+pub fn start_file_server() -> Result<bool, Error> {
+    // What the file server knows of the volume, and some for the kernel's tables.
+    const MEMORY_PAGES: usize = (2 << 20) >> 12;
+    const MEMORY: usize = 16;
+    use abi::kind;
+    for (slot, kind) in [
+        (slot::CARD_ENDPOINT, kind::ENDPOINT),
+        (slot::CARD_NOTIFICATION, kind::NOTIFICATION),
+        (slot::SECTORS, kind::FRAME),
+        (slot::FILES_ENDPOINT, kind::ENDPOINT),
+    ] {
+        retype(slot::UNTYPED, kind, slot, 1)?;
+    }
+    give_console(slot::NINTH_CAP_TABLE, 9)?;
+    for (slot, rights) in [
+        (slot::CARD_ENDPOINT, right::RECEIVE),
+        (slot::CARD, right::READ | right::WRITE),
+        (slot::CARD_NOTIFICATION, right::WAIT),
+        (slot::SECTORS, right::READ | right::WRITE),
+    ] {
+        copy_into(slot::NINTH_CAP_TABLE, slot, slot, rights)?;
+    }
+    only_call(slot::CARD_ENDPOINT)?;
+    start(slot::NINTH_THREAD)?;
+    match call(slot::CARD_ENDPOINT, [abi::card::START, 0, 0, 0, 0]) {
+        Ok(_) => {}
+        Err(Error::Gone) => {
+            only_call(slot::FILES_ENDPOINT)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+
+    give_console(slot::TENTH_CAP_TABLE, 10)?;
+    for (slot, rights) in [
+        (slot::CARD_ENDPOINT, right::SEND),
+        (slot::SECTORS, right::READ | right::WRITE),
+        // It makes the capabilities to files of this.
+        (slot::FILES_ENDPOINT, right::SEND | right::RECEIVE),
+    ] {
+        copy_into(slot::TENTH_CAP_TABLE, slot, slot, rights)?;
+    }
+    retype(slot::UNTYPED, kind::UNTYPED, MEMORY, MEMORY_PAGES)?;
+    let memory = [slot::FILES_MEMORY, MEMORY, 0, 0];
+    table(operation::CAP_TABLE_MOVE, slot::TENTH_CAP_TABLE, memory)?;
+    only_call(slot::FILES_ENDPOINT)?;
+    start(slot::TENTH_THREAD).map(|_| true)
+}
+
 /// Gives the eighth program what the SSH server needs, among it the page with the board's secret, which
 /// this program does not have any more then, and starts it. The entropy server and the network server
 /// have to be started before.
@@ -375,7 +428,7 @@ pub fn start_ssh_server() -> Result<(), Error> {
 
 /// Lets a program print, with this label.
 fn give_console(table: usize, number: usize) -> Result<(), Error> {
-    const LABELLED: usize = 16;
+    const LABELLED: usize = 17;
     label(LABELLED, slot::ENDPOINT, right::SEND, number)?;
     copy_into(table, slot::ENDPOINT, LABELLED, right::SEND)?;
     delete(LABELLED).map(|_| ())
@@ -389,6 +442,7 @@ pub fn start_shell() -> Result<(), Error> {
         slot::FIFTH_NOTIFICATION,
         slot::ENDPOINT,
         4,
+        1,
     )
 }
 
@@ -400,6 +454,7 @@ pub fn start_ssh_shell() -> Result<(), Error> {
         slot::SIXTH_NOTIFICATION,
         slot::SSH_ENDPOINT,
         5,
+        2,
     )
 }
 
@@ -411,6 +466,7 @@ pub fn start_network_shell() -> Result<(), Error> {
         slot::SIXTH_NOTIFICATION,
         slot::NETWORK_ENDPOINT,
         network::SHELL_PORT,
+        2,
     )
 }
 
@@ -420,6 +476,7 @@ fn start_shell_instance(
     notification: usize,
     terminal_endpoint: usize,
     terminal_label: usize,
+    files_label: usize,
 ) -> Result<(), Error> {
     const LABELLED: usize = 16;
     // Enough for a program of some megabytes, and one shell cannot take it from the other.
@@ -430,6 +487,7 @@ fn start_shell_instance(
     for (to, from, number) in [
         (slot::ENDPOINT, terminal_endpoint, terminal_label),
         (slot::STATUS, slot::NETWORK_ENDPOINT, network::NO_PORT),
+        (slot::FILES, slot::FILES_ENDPOINT, files_label),
     ] {
         label(LABELLED, from, right::SEND, number)?;
         copy_into(table, to, LABELLED, right::SEND)?;

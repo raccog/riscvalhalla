@@ -161,6 +161,8 @@ fn destroy() {
 }
 
 pub fn first() -> ! {
+    // It is in the way, and nothing here needs it.
+    assert_eq!(delete(slot::CARD), Ok(0));
     assert_eq!(retype(slot::UNTYPED, kind::UNTYPED, MEMORY, ENOUGH), Ok(()));
     let [code, constants, _] = parts();
     for (slot, (start, pages)) in IMAGE.into_iter().zip([code, constants]) {

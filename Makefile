@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send card-tests bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -94,7 +94,7 @@ run-kernel: ELF := target/kernel-simulated.elf
 run-kernel: kernel-simulated
 run run-kernel:
 	@cargo build --quiet --release $(if $(filter --rtl,$(RUN_ARGS)),--features rtl) --bin run
-	./$(RUN_BIN) --isa $(ISA) --harts $(HARTS) $(RUN_ARGS) $(ELF)
+	./$(RUN_BIN) --isa $(ISA) --harts $(HARTS) $(if $(CARD),--card $(CARD)) $(RUN_ARGS) $(ELF)
 
 # Runs the same ELFs through sail_riscv_sim (the golden reference) instead of
 # our own simulator, e.g. make sail riscv-tests/isa/rv64ui-p-add
@@ -243,7 +243,7 @@ kernel:
 	cd kernel && export PASSWORD_FILE='$(password)' SSH_KEYS='$(ssh_keys)' && \
 		cargo build --release -p programs && \
 		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
-		-p shell -p entropy $(if $(ssh_keys),-p ssh-server) $(network_features) && \
+		-p shell -p entropy -p card -p files $(if $(ssh_keys),-p ssh-server) $(network_features) && \
 		cargo build --release
 	@mkdir -p target
 	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
@@ -254,6 +254,8 @@ kernel:
 	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
 	cp kernel/target/$(KERNEL_TARGET)/release/entropy target/entropy.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/card target/card.elf
+	cp kernel/target/$(KERNEL_TARGET)/release/files target/files.elf
 	$(if $(ssh_keys),cp kernel/target/$(KERNEL_TARGET)/release/ssh-server target/ssh-server.elf)
 
 # Sends a program of kernel/programs/src/bin/ to a board whose kernel has the SSH server, where `run`
@@ -268,9 +270,9 @@ send:
 # The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
 # place of the driver.
 KERNEL_SIMULATED = init console simulated-ethernet network shell shell entropy \
-	$(if $(ssh_keys),ssh-server)
+	$(if $(ssh_keys),ssh-server,none) card files
 kernel-simulated: kernel
-	cd kernel && KERNEL_PROGRAMS=$(call colons,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf)) \
+	cd kernel && KERNEL_PROGRAMS=$(call colons,$(subst /none.elf,/none,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf))) \
 		cargo build --release --target-dir target/simulated
 	cp kernel/target/simulated/$(KERNEL_TARGET)/release/kernel target/kernel-simulated.elf
 
@@ -291,14 +293,12 @@ KERNEL_OTHERS := tester
 KERNEL_ENTROPY := target/kernel-entropy.elf
 $(KERNEL_ENTROPY): KERNEL_TESTERS_HZ := 12000000
 $(KERNEL_ENTROPY): KERNEL_OTHERS := entropy
-# Most of a program's file is symbols, and the simulation takes long to load them.
-$(KERNEL_ENTROPY): STRIP_PROGRAMS = $(RISCV_PREFIX)strip $$programs/tester $$programs/console $$programs/entropy &&
 .PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY)
 $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
 		cargo build --release --target-dir target/$* -p tester -p console -p ethernet -p network \
 		-p entropy --features network/echo
-	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && $(STRIP_PROGRAMS) \
+	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
 		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,tester console $(KERNEL_OTHERS))) \
 		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
 	@mkdir -p target
@@ -306,8 +306,7 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 
 # The kernel as it is used, but with the tests' password. The first has time that goes ten times as
 # fast. The second is to log in over the network. The third sends back test frames, and has no
-# password. The fourth has the SSH server, for a key that is made for the tests, and without the
-# programs' symbols, as the simulation takes long to load them.
+# password. The fourth has the SSH server, for a key that is made for the tests.
 KERNEL_SSH := target/kernel-ssh.elf
 KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH)
 target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
@@ -316,8 +315,6 @@ $(KERNEL_SSH): KERNEL_TESTERS_HZ := 1200000
 SSH_TEST_KEY := target/ssh-test/id_ed25519
 $(KERNEL_SSH): LOGIN_KEYS := $(CURDIR)/$(SSH_TEST_KEY).pub
 $(KERNEL_SSH): $(SSH_TEST_KEY).pub
-$(KERNEL_SSH): STRIP_LOGIN = $(RISCV_PREFIX)strip $$programs/init $$programs/console \
-	$$programs/ethernet $$programs/network $$programs/shell $$programs/entropy &&
 $(SSH_TEST_KEY).pub:
 	@mkdir -p $(@D)
 	rm -f $(SSH_TEST_KEY)
@@ -332,13 +329,25 @@ $(KERNEL_LOGINS): target/kernel-%.elf:
 		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
 		SHELL_PROGRAMS=$$programs/hello:$$programs/primes:$$programs/trial \
 		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
-		-p shell -p entropy $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
-		$(STRIP_LOGIN) \
+		-p shell -p entropy -p card -p files $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
 		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell \
-			entropy $(if $(LOGIN_KEYS),ssh-server))) \
+			entropy $(if $(LOGIN_KEYS),ssh-server,none) card files)) \
 		cargo build --release --target-dir target/$*
 	@mkdir -p target
 	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
+
+# An SD card for the microkernel's files, as the file CARD, for `make run-kernel CARD=...` or to be written
+# to a card. With BOOT=target/kernel.elf the board starts that kernel from it, and else over the network.
+card-image: CARD ?= target/card.img
+card-image: BOOT ?=
+card-image: fs-image
+	$(if $(wildcard $(CARD)),$(error $(CARD) is there already, and may have files that are nowhere else))
+	@mkdir -p $(dir $(CARD))
+	rm -f $(CARD).volume
+	target/fs-image create $(CARD).volume 256
+	$(if $(BOOT),$(RISCV_PREFIX)objcopy -O binary $(BOOT) $(CARD).kernel)
+	tools/sdimage.py --volume $(CARD).volume $(CARD) $(if $(BOOT),$(CARD).kernel@0x80000000)
+	rm -f $(CARD).volume $(CARD).kernel
 
 # The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
 viewer-kernel: kernel-simulated
@@ -349,7 +358,7 @@ viewer-kernel: kernel-simulated
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
-kernel-tests: fs-tests kernel-simulated kernel-testers target/kernel-login.elf
+kernel-tests: fs-tests fs-image kernel-simulated kernel-testers target/kernel-login.elf
 	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
@@ -361,7 +370,7 @@ ip-tests:
 # The block devices, filesystem and image tool run on the host, without the simulator.
 HOST_TARGET = $(shell rustc --print host-tuple)
 fs-tests:
-	cd kernel && cargo test -p block -p fs --features fs/host --target $(HOST_TARGET)
+	cd kernel && cargo test -p block -p fs -p sd -p storage --features fs/host --target $(HOST_TARGET)
 
 fs-image:
 	cd kernel && cargo build --release -p fs --bin fs-image --features host --target $(HOST_TARGET)
@@ -386,7 +395,7 @@ kernel-entropy-tests: $(SOC_SMP_SIM) $(KERNEL_ENTROPY)
 	tests/soc/entropy_test.py $(SOC_SMP_SIM) target/kernel-entropy.img
 
 # The SSH server, there too, with the clients of OpenSSH and QEMU's network.
-kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH)
+kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image
 	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
 	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
 	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)

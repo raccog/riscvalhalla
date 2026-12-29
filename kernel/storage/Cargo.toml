@@ -1,0 +1,11 @@
+# What the file server does, without the kernel's part of it.
+[package]
+name = "storage"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+abi = { path = "../abi" }
+block = { path = "../block" }
+fs = { path = "../fs" }

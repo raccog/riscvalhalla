@@ -24,6 +24,8 @@ make linux ISA=rtl         # same, with the images and the simulator cut to what
 make linux-rtl             # boot those images on the SystemVerilog core (a few minutes)
 make run ELF=<elf>         # run a program with its serial line on this terminal, on two harts
 make run-kernel            # the microkernel that way, with a simulated network, built first; RUN_ARGS=--rtl for the RTL core
+make card-image            # an SD card for the microkernel's files, target/card.img; then make run-kernel CARD=target/card.img
+make card-tests            # the board's own test of its SD card, tests/soc/sdcard.c, in the simulator
 make lockstep <elf>        # run an ELF with each step checked against Spike
 make lockstep-tests        # both ISA suites with each step checked against Spike
 make rtl <elf>             # run an ELF on the SystemVerilog core, checked against the simulator
@@ -232,6 +234,8 @@ below.
   that boots OpenSBI (`fw_jump.bin`/`.elf`) and a Linux `Image` (at
   `DRAM_BASE + 2 MiB`) with 256 MiB default DRAM, auto-generated (or custom
   `--dtb`) FDT, optional `--initrd` and VirtIO-blk `--disk`.
+- `src/spi.rs` — the board's SPI controller with an SD card in its slot, `--card FILE` for `run`. It
+  panics on what the protocol does not allow. Without a card the slot is empty.
 - `tests/disk.rs` — the virtio disk from a guest's side: `tests/support/disk.S` is a
   driver that copies half of the disk to the other, inverted, with an interrupt for
   each request. After a change to it, run `make tests/support/disk.bin`.
@@ -1120,12 +1124,13 @@ of how random the real ones are.
 
 `kernel/` is a microkernel in Rust, for the RTL core first. All of the system is to be this
 project's code, so there is no OpenSBI below it: it starts in M-mode at `0x80000000`, on every
-core at once, and goes on in S-mode with paging. Two cores run up to eight programs in user mode. The first starts the others, and then only waits. The second
+core at once, and goes on in S-mode with paging. Two cores run up to ten programs in user mode. The first starts the others, and then only waits. The second
 drives the UART, and prints and reads for the others. The third drives the Ethernet controller, or
 simulates one. The fourth is the network server, which has the IP stack. The fifth is a login shell on
 the serial line, and the sixth the same over SSH, or on TCP port 23. The seventh is the entropy
 server, which has random numbers; see "Random numbers" above. The eighth is the SSH server, if the
-kernel is built with keys that may log in; see "SSH" below. The design, with the steps still to come, is in a document
+kernel is built with keys that may log in; see "SSH" below. The ninth drives the SD card, and the
+tenth is the file server; see "Files" below. The design, with the steps still to come, is in a document
 of its own:
 https://claude.ai/artifact/VM3Yhm6iBdCkUdQWg5nKbg
 
@@ -1350,7 +1355,7 @@ make viewer-kernel                               # build it and step through it
 `make fs-tests` and `make fs-image` select the host target explicitly, as `kernel/`
 defaults to bare-metal RISC-V. The libraries build for that target too, with
 `cd kernel && cargo build --release -p block -p fs --lib`. Both are `no_std` and
-`fs` needs an allocator. There is no file server or device driver in the kernel yet.
+`fs` needs an allocator. "Files" below has the driver and the server that use them.
 
 - `block/` has `BlockDevice`, addressed in 512-byte sectors, a borrowed `MemoryDisk`
   and a bounded `Partition`. The `host` feature adds `FileDisk`, which locks a regular
@@ -1413,7 +1418,8 @@ ssh <address>                                 # as any user
   is nothing to fall back to: without them SSH does not start, and says so, and if they fail later the
   connection is closed. So there is no SSH in the simulator, but only on the board and in the simulation of
   the whole design, with `--secret FILE` for a secret and `--ring` for bad oscillators.
-- The kernel's image has to end within 2 MiB (`kernel.ld`), so the server's ELF file has no symbols.
+- The kernel's image has to end within 2 MiB (`kernel.ld`), so `kernel/build.rs` leaves the symbols of all
+  programs out of it, which are most of their files.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
   `make kernel-ssh-tests` boots eleven simulated boards for OpenSSH's client.
@@ -1449,7 +1455,8 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   `end(0)`. Any other number is shown, and one that ends otherwise "crashed". The kernel says why on
   the serial line only.
 - It prints and reads by the shell, with the requests of `abi::console`, and has a timer in
-  `TIMER_NOTIFICATION`. It has nothing else: no memory to make things of, no other server, no floating
+  `TIMER_NOTIFICATION`. With an SD card it also has a directory of its
+  own, in `started::FILES`. It has nothing else: no memory to make things of, no other server, no floating
   point and no tagged memory.
 - `loader/` checks the ELF file, and is tested on the host with damaged ones. `shell/src/run.rs` makes
   the program out of the shell's own memory, 16 MiB that `init` gives each shell, and revokes that at
@@ -1463,6 +1470,36 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   program never asks. Ctrl-C drops what came before it.
 - A program that prints to a visitor whose computer takes nothing any more waits, and the shell with it,
   also for Ctrl-C, until the connection ends.
+
+### Files
+
+```sh
+make card-image CARD=card.img                  # 256 MiB for files; BOOT=target/kernel.elf also starts the board from it
+make run-kernel CARD=card.img                  # the simulator reads and writes that file
+ssh <address> put /notes < notes.txt           # any file; ls, cat, rm, mkdir and mv are the other commands
+```
+
+The second partition of the card, of type `0x7e`, is a volume of `fs/`. An empty boot partition leaves the
+board to start over the network, as without a card. Nothing on the board ever makes a volume, so a card
+without one is left as it is. **To write the image to a card erases that card.** Without a card, or without a
+volume, both programs end at the start, calls to them end with `Gone`, and all else works as before.
+
+- `sd/` is the driver without the kernel, tested against the simulator's card (`src/spi.rs`), which stops at
+  any breach of the protocol. `card/` is the program around it. It tries three times, checks every CRC, and
+  no wait is without an end. It polls and sleeps, and has no interrupt. Only SDHC and SDXC cards work.
+- `storage/` is the server without the kernel, and `files/` the program. A directory or an open file is a
+  label of the server's endpoint. No label is ever used again, so a capability to something closed
+  stays closed. Names go down from the directory only, so a program cannot name anything outside of its own.
+- `program/src/files.rs` is how programs use it. A new file is seen by nobody until `commit`, and then in place of the old
+  one at once. So at a power cut there is the old one or the new one. What is open cannot be removed or replaced.
+- `run` gives a program `/data/<its name>`, through which 8 things can be open at once, and closes all of them at the end, however
+  it ended. Two shells that run the same program share that directory.
+- After an error the server sets up the card again at the next request, so a card can be pulled out and
+  put back. What was open is closed then.
+- Limits: 4 MiB and 48 KiB for a file, 56 bytes for a name, 32 things open in all, one request at a time,
+  no quotas.
+- `tests/kernel.rs` has the tests of all of it in the simulator, among them a power cut at each write, and
+  `stores` in `tests/soc/ssh_test.py` turns a simulated board off and on.
 
 ### Versions
 
@@ -1488,8 +1525,9 @@ ssh <address> run primes2 1000                 # or at the prompt; ssh -t for Ct
 ssh <address> drop primes2
 ```
 
-This needs no new kernel. `shell/src/sent.rs` keeps up to 7 programs of up to 512 KiB in the memory of the
-SSH shell, 4 MiB that `run` leaves of its 16, until the kernel starts again. The serial shell has none of them. Nothing in the
+This needs no new kernel. With an SD card they are files in `/programs`, for both shells, and still there
+after a restart. Without one, `shell/src/sent.rs` keeps up to 7 programs of up to 512 KiB in the memory of the
+SSH shell, 4 MiB that `run` leaves of its 16, until the kernel starts again. The serial shell has none of those. Nothing in the
 kernel's image has to know their names, and they can do what other programs of `run` can.
 
 - `ssh board COMMAND` works with all commands of the shell. Its status is 0, or what a program ended with, at

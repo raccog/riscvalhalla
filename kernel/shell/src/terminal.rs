@@ -159,6 +159,22 @@ impl Terminal {
         Ok(byte[0])
     }
 
+    /// Whether Ctrl-C has come, or the visitor has gone, while something is printed for long.
+    pub fn is_stopped(&mut self) -> Result<bool, Ended> {
+        self.inbox.read_on();
+        while let Some(event) = self.inbox.next_now() {
+            match event {
+                Event::Typed(_, 0) => return Err(Ended),
+                Event::Typed(bytes, count) => self.typed.add(&bytes[..count]),
+                Event::InputOver => self.input_over = true,
+                // There is no program.
+                _ => {}
+            }
+            self.inbox.read_on();
+        }
+        Ok(self.typed.has_interrupt())
+    }
+
     /// Without its end, which is a carriage return, a line feed or both.
     pub fn line(&mut self, line: &mut [u8; LONGEST], typing: Typing) -> Result<Line, Ended> {
         let show = |bytes: &[u8]| {

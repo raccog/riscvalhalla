@@ -1,12 +1,14 @@
 //! What can be typed at the prompt.
 
-use core::fmt::{self, Write};
+use core::fmt::{self, Write, from_fn};
 
+use abi::files::{MOST, READ_ONLY};
 use abi::{Error, TIME_HZ, kind, network, right, slot};
+use program::files::{self, Problem};
 use program::{Lines, Server, call, inspect, print, time};
 
 use crate::run;
-use crate::sent::Sent;
+use crate::sent::{self, ROOT, Sent};
 use crate::terminal::{Ended, Terminal};
 
 pub enum Next {
@@ -22,8 +24,14 @@ const HELP: &str = "\
 help    this
 echo    prints the rest of the line
 run     starts a program, such as run primes 100; Ctrl-C stops it
-put     takes a program over SSH: ssh ADDRESS put NAME < FILE
-drop    removes one of those
+put     takes a program over SSH: ssh ADDRESS put NAME < FILE; or with a
+        path from /, any file for the SD card
+drop    removes a program that was sent
+ls      what is in a directory on the card, such as ls /programs
+cat     prints a file
+rm      removes a file, or a directory with nothing in it
+mkdir   makes a directory
+mv      gives a file or directory another name: mv OLD NEW
 uptime  how long the board has been running
 version what the kernel and its own programs have for versions
 caps    what this shell has capabilities for
@@ -52,10 +60,27 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next
             let is_there = sent.put(terminal, rest)?;
             return Ok(Next::Prompt(usize::from(!is_there)));
         }
-        b"drop" if sent.drop(rest) => Ok(()),
-        b"drop" => {
-            let _ = writeln!(Server, "nothing with that name was sent");
-            return Ok(Next::Prompt(1));
+        b"drop" => match sent.drop(rest) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let _ = writeln!(Server, "nothing with that name was sent");
+                return Ok(Next::Prompt(1));
+            }
+            Err(problem) => return Ok(refused(problem)),
+        },
+        b"ls" | b"cat" | b"rm" | b"mkdir" | b"mv" => {
+            let done = match command {
+                b"ls" => list(terminal, in_root(rest))?,
+                b"cat" => cat(terminal, in_root(rest))?,
+                b"rm" => ROOT.remove(&[in_root(rest)]),
+                b"mkdir" => ROOT.make_directory(&[in_root(rest)]),
+                _ => {
+                    let space = rest.iter().position(|&byte| byte == b' ');
+                    let (from, to) = rest.split_at(space.unwrap_or(rest.len()));
+                    ROOT.rename(in_root(from), in_root(to.trim_ascii()))
+                }
+            };
+            return Ok(done.map_or_else(refused, |()| Next::Prompt(0)));
         }
         b"exit" => return Ok(Next::Exit),
         _ => {
@@ -64,6 +89,103 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next
         }
     };
     Ok(Next::Prompt(usize::from(printed.is_err())))
+}
+
+fn refused(problem: Problem) -> Next {
+    let _ = writeln!(Server, "{problem}");
+    Next::Prompt(1)
+}
+
+/// All paths are from the root, so a slash at the start says nothing more.
+fn in_root(path: &[u8]) -> &[u8] {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    path.strip_suffix(b"/").unwrap_or(path)
+}
+
+/// In the order in which the filesystem has them.
+fn list(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended> {
+    const DIRECTORY: usize = 59;
+    let directory = match ROOT.open_directory(&[path], READ_ONLY, DIRECTORY) {
+        Ok(directory) => directory,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let mut lines = Lines::default();
+    let mut number = 0;
+    let result = loop {
+        let entry = match directory.next(number) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break Ok(Ok(())),
+            Err(problem) => break Ok(Err(problem)),
+        };
+        number = entry.number;
+        // A name can have anything in it, also what a terminal takes for commands.
+        let name = core::str::from_utf8(entry.name()).unwrap_or("?");
+        let name = from_fn(|to| {
+            name.chars()
+                .try_for_each(|letter| match letter.is_control() {
+                    true => write!(to, "{}", letter.escape_default()),
+                    false => to.write_char(letter),
+                })
+        });
+        let _ = match entry.is_directory {
+            true => writeln!(lines, "           {name}/"),
+            false => writeln!(lines, "{:9}  {name}", entry.size),
+        };
+        match terminal.is_stopped() {
+            Ok(false) => {}
+            Ok(true) => break Ok(Ok(())),
+            Err(ended) => break Err(ended),
+        }
+    };
+    files::close(DIRECTORY);
+    result
+}
+
+/// As it is to who came with only this command, and may keep it in a file. A terminal needs a
+/// carriage return at the end of each line.
+fn cat(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended> {
+    let file = match ROOT.open(&[path], sent::FILE) {
+        Ok((file, _)) => file,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let mut at = 0;
+    let result = loop {
+        let mut bytes = [0; MOST];
+        let bytes = match file.read(at, &mut bytes) {
+            Ok(0) => break Ok(Ok(())),
+            Ok(count) => &bytes[..count],
+            Err(problem) => break Ok(Err(problem)),
+        };
+        let printed = match terminal.is_commanded {
+            true => print_all(bytes),
+            false => bytes.split_inclusive(|&byte| byte == b'\n').all(|line| {
+                match line.strip_suffix(b"\n") {
+                    Some(line) => print_all(line) && print_all(b"\r\n"),
+                    None => print_all(line),
+                }
+            }),
+        };
+        if !printed {
+            break Err(Ended);
+        }
+        at += bytes.len();
+        if at.is_multiple_of(1024) {
+            match terminal.is_stopped() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let _ = writeln!(Server, "^C");
+                    break Ok(Ok(()));
+                }
+                Err(ended) => break Err(ended),
+            }
+        }
+    };
+    file.close();
+    result
+}
+
+fn print_all(bytes: &[u8]) -> bool {
+    bytes.is_empty() || print(bytes) == Ok(bytes.len())
 }
 
 /// These may not be text.

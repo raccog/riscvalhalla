@@ -1,7 +1,7 @@
 //! The first program that the kernel runs, in user mode. It says hello, and checks that all of
 //! it was loaded, and that its capabilities allow what they should and nothing else. Then it
 //! starts the others: the console server, by which it prints, the entropy server, the Ethernet driver,
-//! the network server, the shells and the SSH server.
+//! the network server, the driver of the SD card, the file server, the shells and the SSH server.
 
 #![no_std]
 #![no_main]
@@ -12,8 +12,9 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use abi::{Error, console, kind, network, operation, right, slot};
 use program::{
     Server, call, copy, delete, inspect, label, move_slot, receive, revoke, set_timer, start,
-    start_console_server, start_entropy_server, start_ethernet_driver, start_network_server,
-    start_network_shell, start_shell, start_ssh_server, start_ssh_shell, table,
+    start_console_server, start_entropy_server, start_ethernet_driver, start_file_server,
+    start_network_server, start_network_shell, start_shell, start_ssh_server, start_ssh_shell,
+    table,
 };
 
 /// Whether the kernel has the SSH server, with keys of those who may log in.
@@ -57,6 +58,13 @@ extern "C" fn _start() -> ! {
     let printed = writeln!(Server, "hello from user mode, by way of the console server");
     assert!(printed.is_ok());
     check_labels();
+    // The checks have left something in some of the slots, all copies of what is still there.
+    for slot in [17, 18, 20, 21, 22, 23] {
+        let _ = delete(slot);
+    }
+    if !start_file_server().unwrap() {
+        let _ = writeln!(Server, "there is no SD card");
+    }
     assert_eq!(start_shell(), Ok(()));
     if has_network && HAS_SSH {
         assert_eq!(start_ssh_server(), Ok(()));
@@ -92,7 +100,7 @@ fn check_capabilities() {
             | slot::NETWORK_ENDPOINT
             | slot::SSH_ENDPOINT
             | slot::ENTROPY_ENDPOINT => has(kind::ENDPOINT, right::SEND | right::RECEIVE),
-            slot::UART | slot::ETHERNET | slot::ENTROPY | slot::FRAMES => {
+            slot::UART | slot::ETHERNET | slot::ENTROPY | slot::CARD | slot::FRAMES => {
                 has(kind::FRAME, READ_WRITE)
             }
             slot::UART_IRQ | slot::ETHERNET_IRQ => has(kind::IRQ, right::CONTROL),
@@ -108,19 +116,25 @@ fn check_capabilities() {
             | slot::FOURTH_CAP_TABLE
             | slot::FIFTH_CAP_TABLE
             | slot::SIXTH_CAP_TABLE
-            | slot::SEVENTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
+            | slot::SEVENTH_CAP_TABLE
+            | slot::NINTH_CAP_TABLE
+            | slot::TENTH_CAP_TABLE => has(kind::CAP_TABLE, READ_WRITE),
             slot::SECOND_ADDRESS_SPACE
             | slot::THIRD_ADDRESS_SPACE
             | slot::FOURTH_ADDRESS_SPACE
             | slot::FIFTH_ADDRESS_SPACE
             | slot::SIXTH_ADDRESS_SPACE
-            | slot::SEVENTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
+            | slot::SEVENTH_ADDRESS_SPACE
+            | slot::NINTH_ADDRESS_SPACE
+            | slot::TENTH_ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::SECOND_THREAD
             | slot::THIRD_THREAD
             | slot::FOURTH_THREAD
             | slot::FIFTH_THREAD
             | slot::SIXTH_THREAD
-            | slot::SEVENTH_THREAD => has(kind::THREAD, right::CONTROL),
+            | slot::SEVENTH_THREAD
+            | slot::NINTH_THREAD
+            | slot::TENTH_THREAD => has(kind::THREAD, right::CONTROL),
             // Not every board has that page.
             slot::SECRET if inspect(slot).is_ok() => has(kind::FRAME, right::READ),
             slot::EIGHTH_CAP_TABLE if HAS_SSH => has(kind::CAP_TABLE, READ_WRITE),

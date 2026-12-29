@@ -6,15 +6,17 @@
 use core::fmt::Write;
 use core::hint::spin_loop;
 
+use abi::files::{Error as FileError, LIMITED, MOST_OPEN, READ_ONLY};
 use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot};
-use program::started::{CALLED_BY_WATCHER, TIMER_NOTIFICATION, end, line};
+use program::files::{Directory, Problem};
+use program::started::{CALLED_BY_WATCHER, FILES, TIMER_NOTIFICATION, end, line};
 use program::{Server, bind_thread, call, copy, exit, inspect, print, read, set_timer, time, wait};
 
 /// In .data and .bss, the latter longer than a page.
 static mut GIVEN: usize = 0x0123_4567_89ab_cdef;
 static mut ZEROED: [usize; 1000] = [0; 1000];
 
-program::version!("0.1.0");
+program::version!("0.2.0");
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
@@ -42,11 +44,108 @@ extern "C" fn _start(argument: usize) -> ! {
                 break 0;
             }
         },
+        b"files" => files(),
+        b"hold" => hold(),
+        // Replaces a file by one of so many bytes.
+        b"write" => write(rest.trim_ascii()),
         // SAFETY: only this thread has that.
         b"deep" => unsafe { deeper(1_000_000) },
         _ => exit(5),
     };
     end(0)
+}
+
+const OWN: Directory = Directory(FILES);
+
+fn byte(at: usize) -> u8 {
+    (at * 7 + (at >> 8)) as u8
+}
+
+/// That it can do in its directory what it should, and nothing elsewhere.
+fn files() -> usize {
+    let refused = |error| Some(Problem::Refused(error));
+    let file = OWN.create(&[b"file"], 20).unwrap();
+    for at in (0..5000).step_by(8) {
+        let part: [u8; 8] = core::array::from_fn(|i| byte(at + i));
+        file.write(&part).unwrap();
+    }
+    assert_eq!(OWN.open(&[b"file"], 21).err(), refused(FileError::NotFound));
+    file.commit().unwrap();
+    let (file, size) = OWN.open(&[b"file"], 21).unwrap();
+    assert_eq!(size, 5000);
+    let mut at = 0;
+    loop {
+        let mut bytes = [0; 32];
+        let count = file.read(at, &mut bytes).unwrap();
+        if count == 0 {
+            break;
+        }
+        let right = (at..).map(byte).zip(bytes).take(count).all(|(a, b)| a == b);
+        assert!(right, "at {at}");
+        at += count;
+    }
+    assert_eq!(at, size);
+
+    // Closed by another capability to the same, and opened again.
+    assert_eq!(copy(22, 21, !0), Ok(0));
+    file.close();
+    let (again, _) = OWN.open(&[b"file"], 21).unwrap();
+    let old = program::files::Reader(22);
+    assert_eq!(old.read(0, &mut [0; 1]).err(), refused(FileError::Closed));
+    assert_eq!(again.read(1, &mut [0; 1]), Ok(1));
+    again.close();
+
+    for name in ["/programs/hello", "../x", "..", "/", "../../programs"] {
+        let name = [name.as_bytes()];
+        assert_eq!(OWN.open(&name, 23).err(), refused(FileError::BadName));
+        assert_eq!(OWN.create(&name, 23).err(), refused(FileError::BadName));
+        assert_eq!(OWN.remove(&name).err(), refused(FileError::BadName));
+    }
+    let name = [b"programs/hello".as_slice()];
+    assert_eq!(OWN.open(&name, 23).err(), refused(FileError::NotFound));
+
+    let only_read = OWN.open_directory(&[], READ_ONLY, 24).unwrap();
+    assert_eq!(
+        only_read.create(&[b"a"], 25).err(),
+        refused(FileError::ReadOnly)
+    );
+    assert_eq!(
+        only_read.remove(&[b"file"]).err(),
+        refused(FileError::ReadOnly)
+    );
+    assert_eq!(only_read.next(0).unwrap().unwrap().name(), b"file");
+    let more = OWN.open_directory(&[], LIMITED, 26).unwrap();
+    for slot in 32..32 + MOST_OPEN - 2 {
+        more.open(&[b"file"], slot).unwrap();
+    }
+    assert_eq!(
+        more.open(&[b"file"], 25).err(),
+        refused(FileError::TooManyOpen)
+    );
+    let _ = writeln!(Server, "its files are as they should be");
+    0
+}
+
+/// Until it is stopped.
+fn hold() -> ! {
+    OWN.open(&[b"file"], 20).unwrap();
+    let file = OWN.create(&[b"never"], 21).unwrap();
+    file.write(&[1; 9000]).unwrap();
+    let _ = writeln!(Server, "it has files open");
+    loop {
+        spin_loop();
+    }
+}
+
+fn write(size: &[u8]) -> usize {
+    let digits = size.iter().map(|digit| usize::from(digit - b'0'));
+    let size = digits.fold(0, |size, digit| 10 * size + digit);
+    let file = OWN.create(&[b"file"], 20).unwrap();
+    for _ in 0..size / 32 {
+        file.write(&[size as u8; 32]).unwrap();
+    }
+    file.commit().unwrap();
+    0
 }
 
 /// Until the stack is full.
@@ -79,6 +178,8 @@ fn check() -> ! {
             TIMER_NOTIFICATION => has(kind::NOTIFICATION, right::SIGNAL | right::WAIT),
             slot::ENDPOINT => has(kind::ENDPOINT, right::SEND),
             CALLED_BY_WATCHER => has(kind::ENDPOINT, right::RECEIVE),
+            // Only with an SD card.
+            FILES if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

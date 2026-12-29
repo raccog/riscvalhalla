@@ -1,0 +1,13 @@
+# How to talk to an SD card by the board's SPI controller.
+[package]
+name = "sd"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+block = { path = "../block" }
+
+# Its tests use the controller and the card of the simulator.
+[dev-dependencies]
+riscvalhalla = { path = "../.." }

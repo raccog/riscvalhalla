@@ -8,6 +8,9 @@ use crate::{call, exit};
 pub const TIMER_NOTIFICATION: usize = 4;
 /// Nobody is to receive from this. By a call to it the shell finds out that the program has ended.
 pub const CALLED_BY_WATCHER: usize = 6;
+/// A directory of its own, for `files::Directory`. It is empty if there is no storage. No name leads
+/// out of it.
+pub const FILES: usize = 7;
 
 /// What was typed behind the name of the program.
 ///
