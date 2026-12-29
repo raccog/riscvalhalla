@@ -10,7 +10,7 @@
 int main(int argc, char** argv) {
   const long runs = argc > 1 ? atol(argv[1]) : 100;
   const long first = argc > 2 ? atol(argv[2]) : 0;
-  long bad[10] = {}, reached[8] = {}, lemma[24] = {};
+  long bad[10] = {}, reached[8] = {}, lemma[32] = {};
   for (long seed = first; seed < first + runs; seed++) {
     std::mt19937_64 rng(seed);
     VerilatedContext context;
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
       dut.eval();
       for (int i = 0; i < 10; i++)
         if (dut.bad >> i & 1 && !bad[i]++) printf("rule %d broken: seed %ld, cycle %d\n", i, seed, cycle);
-      for (int i = 0; i < 24; i++)
+      for (int i = 0; i < 32; i++)
         if (!(dut.lemma >> i & 1) && !lemma[i]++) printf("lemma %d wrong: seed %ld, cycle %d\n", i, seed, cycle);
       for (int i = 0; i < 8; i++) reached[i] += dut.reached >> i & 1;
       dut.clk = 1;

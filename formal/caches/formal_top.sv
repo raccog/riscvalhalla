@@ -9,11 +9,11 @@ module formal_top
     parameter int BIT = 0,
     parameter int TAG_BITS = 19,  // how many of a tag's bits may be 1; 19 is all
     parameter logic [9:0] RULES = '1,
-    parameter logic [23:0] LEMMAS = '0,  // or one of these steps of the proof is wrong
+    parameter logic [31:0] LEMMAS = '0,  // or one of these steps of the proof is wrong
     parameter logic [7:0] REACH = '0,   // or one of these is reached
     // What has been proved already, and may be used.
     parameter logic [9:0] KNOWN_RULES = '0,
-    parameter logic [23:0] KNOWN_LEMMAS = '0,
+    parameter logic [31:0] KNOWN_LEMMAS = '0,
     parameter bit CONSISTENT = 1'b0,  // lemma 15, for all sets
     // Instead of reset, start in any state from which the KNOWN ones hold for this many
     // cycles, and fail only in the one after. If that cannot be, they always hold, if they
@@ -59,7 +59,7 @@ module formal_top
   assign starts   = INDUCTION != 0 && !may_fail;
 
   logic [9:0] bad;
-  logic [23:0] lemma;
+  logic [31:0] lemma;
   logic [7:0] reached;
   logic       consistent;
   // Bits 63:32 only tell devices from memory, so fewer tags means none of these either.
