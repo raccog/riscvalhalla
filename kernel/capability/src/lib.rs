@@ -148,7 +148,8 @@ const _: () = assert!(size_of::<Slot>() == 64 && size_of::<Table>() == 4096);
 const _: () = assert!(size_of::<Option<Capability>>() <= 40);
 
 /// How many slots `revoke` deletes before it asks whether to go on.
-const REVOKED_AT_ONCE: usize = 64;
+/// The proofs have few slots, and are to see it stop.
+const REVOKED_AT_ONCE: usize = if cfg!(kani) { 1 } else { 64 };
 
 impl<'a> Slot<'a> {
     #[allow(
@@ -388,5 +389,7 @@ impl<'a> Table<'a> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;

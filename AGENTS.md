@@ -58,6 +58,7 @@ make ip-tests              # test the IP stack in kernel/ip on this machine
 make fs-tests              # block devices, filesystem and image tool on this machine
 make fs-image              # build target/fs-image for the host
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
+make kernel-proofs         # prove parts of the capability code with Kani
 make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
 make kernel-ssh-tests      # its SSH server, on the simulated board, with OpenSSH (needs QEMU)
 make soc-cycles            # a simulated board that says where the core's cycles go
@@ -1349,6 +1350,30 @@ make viewer-kernel                               # build it and step through it
   same places in the cache.
 - To run it on the simulated board, make an SD card of it, as `soc-sd-tests` does for `hello.elf`.
   Over the serial line it takes minutes to load. `make board-console` is the terminal to type in.
+
+### Proofs
+
+`make kernel-proofs` checks `capability/` with the model checker Kani: `cargo install --locked
+kani-verifier && cargo kani setup`, once. The proofs are in the three files `proofs.rs` there. Each begins
+with any state in which some rule holds, does one operation with any arguments, and shows that it did
+what it should and that the rule still holds. So they are of any number of operations, but of few slots.
+
+- Of the slots (`src/proofs.rs`): to create, copy, label, move, delete and revoke change what they should
+  and nothing else, no copy has more rights than its source, and `is_last` is right. This is of any 3
+  slots, and of 4 whose lists are in the order of their numbers, which is all of them as long as
+  nothing depends on where a slot is. The objects are endpoints, notifications, frames and memory.
+- Of memory (`src/memory/proofs.rs`): `retype` gives out pages of an `Untyped` of any size once, and only
+  cleared. That is of all kinds but threads.
+- Of who waits (`src/thread/proofs.rs`): with 3 slots to one endpoint and 2 threads, whoever waits by a slot
+  that is deleted or moved from gets `Gone`, as does each caller once nobody can receive, and all others wait
+  on. A `revoke` does the same for each slot, but a proof of a whole one with threads takes too long.
+- Not proved: what `destroy` and `clean_up` do for threads, tables and address spaces, messages, turns,
+  two cores at once, `syscall.rs`, paging, and that the compiler and the core are right.
+- Known mistake: a `revoke` that stops for an interrupt leaves gaps in the depths. If somebody copies from
+  the same slot before it goes on, those that are left seem to descend from that copy, so whoever has
+  the copy can delete them. They were to be deleted anyway, so it matters only if the revoke never goes on. The
+  ignored test `a_copy_made_while_a_revoke_has_stopped_has_no_children` shows it.
+- After a change to a proof, break the code on purpose and see that it fails.
 
 ### Block devices and filesystem
 

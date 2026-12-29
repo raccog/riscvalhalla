@@ -243,7 +243,7 @@ pub struct Endpoint<'a> {
     receivers: Queue<'a>,
     /// How many capabilities allow to receive. Once there is none, there never is again, as only
     /// those can be copied.
-    ways_to_receive: Cell<usize>,
+    pub(crate) ways_to_receive: Cell<usize>,
 }
 
 impl Endpoint<'_> {
@@ -827,5 +827,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;

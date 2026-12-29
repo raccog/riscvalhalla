@@ -264,3 +264,20 @@ fn has_no_slot_0() {
     assert!(table.slot(1).is_ok() && table.slot(SLOTS - 1).is_ok());
     assert!(matches!(table.get(1), Err(Error::BadSlot)));
 }
+
+/// Found by the proofs. A revoke that stops leaves slots whose depths have a gap, and what is then
+/// copied from the same slot gets between them and it.
+#[test]
+#[ignore = "a known mistake, which matters only until the revoke goes on"]
+fn a_copy_made_while_a_revoke_has_stopped_has_no_children() {
+    let mut pair = Pair::new();
+    pair.create(0, 0);
+    (0..REVOKED_AT_ONCE + 1).for_each(|slot| pair.copy(slot, slot + 1, 0xff));
+    let left = &pair.slots[REVOKED_AT_ONCE + 1];
+    assert_eq!(pair.slots[0].revoke(|| true, |_, _, _| {}), Ok(false));
+    assert!(left.get().is_some());
+    let copy = &pair.slots[COUNT - 1];
+    pair.slots[0].copy_to(copy, 0xff).unwrap();
+    assert_eq!(copy.revoke(|| true, |_, _, _| {}), Ok(true));
+    assert!(left.get().is_some(), "it was no copy of that one");
+}

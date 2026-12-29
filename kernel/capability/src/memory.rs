@@ -337,5 +337,7 @@ impl<'a> Table<'a> {
     }
 }
 
+#[cfg(kani)]
+pub(crate) mod proofs;
 #[cfg(test)]
 mod tests;
