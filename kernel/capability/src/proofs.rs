@@ -11,6 +11,8 @@ extern crate std;
 use std::boxed::Box;
 
 use super::*;
+use crate::memory::Untyped;
+use crate::thread::signal::Notification;
 
 /// Instead of the number of a slot.
 pub(crate) const NONE: usize = usize::MAX;

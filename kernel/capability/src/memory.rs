@@ -6,24 +6,13 @@ use core::cell::Cell;
 
 use abi::{Error, right};
 
+use vstd::prelude::Tracked;
+
+use crate::objects::Maker;
+pub use crate::objects::Untyped;
 use crate::thread::signal::Notification;
 use crate::thread::{Context, Endpoint, Hardware, Scheduler, Thread};
 use crate::{Capability, Frame, Object, Slot, Table};
-
-/// Memory that objects can be made of, in pages. It is in the slot itself, which is the only one
-/// that has it.
-// Or a capability would not be made of whole words, and each copy of one would take a call of memcpy.
-#[repr(align(8))]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Untyped {
-    /// The number of its first page.
-    first: u32,
-    pages: u32,
-    /// How many from the start on have been given to objects.
-    used: u32,
-    /// How many from the start on nobody has to clear any more.
-    cleared: u32,
-}
 
 impl Untyped {
     pub const fn new(first: usize, pages: usize) -> Self {
@@ -109,6 +98,37 @@ impl New<'_> {
     }
 }
 
+/// The scheduler's part of `Slot::hand_out`.
+struct Make<'s, 'a, H, S> {
+    scheduler: &'s Scheduler<'a, H>,
+    stop: S,
+}
+
+impl<'a, H: Hardware, S: Fn() -> bool> Maker<'a, New<'a>> for Make<'_, 'a, H, S> {
+    fn to_clear(&self, new: &New<'a>, pages: u32) -> u32 {
+        match new {
+            // It clears its own.
+            New::Untyped => 0,
+            // The kernel clears those for tables when it takes them.
+            New::AddressSpace => 2,
+            _ => pages,
+        }
+    }
+
+    fn clear(&self, page: usize) {
+        self.scheduler.hardware.clear(page);
+    }
+
+    fn stop(&self) -> bool {
+        (self.stop)()
+    }
+
+    fn make(&self, new: New<'a>, first: usize, pages: usize) -> Capability<'a> {
+        let (object, rights) = self.scheduler.make(new, first, pages);
+        Capability { object, rights }
+    }
+}
+
 impl<'a, H: Hardware> Scheduler<'a, H> {
     /// To be called once for each address space.
     pub fn add_space(&self, space: &'a Space<'a>) {
@@ -143,7 +163,7 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
         pages: usize,
         stop: impl Fn() -> bool,
     ) -> Result<bool, Error> {
-        let Some(Object::Untyped(mut untyped)) = from.get().map(|of| of.object) else {
+        let Some(Object::Untyped(_)) = from.get().map(|of| of.object) else {
             return Err(Error::WrongKind);
         };
         if !new.allows(pages) {
@@ -156,36 +176,11 @@ impl<'a, H: Hardware> Scheduler<'a, H> {
             self.clean_up(&stop);
             return Ok(false);
         }
-        if !from.is_copied() && untyped.used > 0 {
-            (untyped.used, untyped.cleared) = (0, 0);
-        }
-        if pages > (untyped.pages - untyped.used) as usize {
-            return Err(Error::NoMemory);
-        }
-        let first = (untyped.first + untyped.used) as usize;
-        let used = untyped.used + pages as u32;
-        let to_clear = match new {
-            // It clears its own.
-            New::Untyped => untyped.used,
-            // The kernel clears those for tables when it takes them.
-            New::AddressSpace => untyped.used + 2,
-            _ => used,
+        let by = Make {
+            scheduler: self,
+            stop,
         };
-        while untyped.cleared < to_clear {
-            self.hardware
-                .clear((untyped.first + untyped.cleared) as usize);
-            untyped.cleared += 1;
-            from.set_object(Object::Untyped(untyped));
-            if untyped.cleared < to_clear && stop() {
-                return Ok(false);
-            }
-        }
-        untyped.used = used;
-        untyped.cleared = untyped.cleared.max(used);
-        from.set_object(Object::Untyped(untyped));
-        let (object, rights) = self.make(new, first, pages);
-        from.add_child(to, Capability { object, rights });
-        Ok(true)
+        from.hand_out(to, new, pages, &by, Tracked::assume_new())
     }
 
     /// Of these pages, with all rights that there are to it.

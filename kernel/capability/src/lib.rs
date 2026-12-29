@@ -9,42 +9,16 @@
 #![no_std]
 
 pub mod memory;
+mod objects;
 pub mod thread;
 mod tree;
 
 use core::cell::Cell;
 
 use abi::{Error, kind, right};
-use memory::{Space, Untyped};
-use thread::signal::{Irq, Notification};
-use thread::{Endpoint, Thread};
-use vstd::prelude::{Ghost, Tracked};
-
-/// What a capability names.
-#[derive(Clone, Copy)]
-pub enum Object<'a> {
-    CapTable(&'a Table<'a>),
-    Thread(&'a Thread<'a>),
-    AddressSpace(&'a Space<'a>),
-    /// With a label, or 0. It tells who receives a message which capability it came through.
-    Endpoint(&'a Endpoint<'a>, usize),
-    /// The answer that this thread waits for. There is never a second one for the same.
-    Reply(&'a Thread<'a>),
-    Frame(Frame),
-    Notification(&'a Notification<'a>),
-    Irq(&'a Irq<'a>),
-    Untyped(Untyped),
-}
-
-/// Pages of memory or of a device, and where this capability has them mapped.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Frame {
-    /// The physical address, and in its low bits how many pages. A slot has no room for more.
-    pages: usize,
-    /// The number of the address space, or 0 if it is not mapped. That may exist no more.
-    space: usize,
-    address: usize,
-}
+pub use objects::{Capability, Frame, Object};
+use thread::Endpoint;
+use vstd::prelude::*;
 
 impl Frame {
     const PAGE: usize = 4096;
@@ -53,19 +27,7 @@ impl Frame {
 
     pub const fn new(physical: usize, pages: usize) -> Self {
         assert!(physical.is_multiple_of(Self::PAGE) && pages >= 1 && pages <= Self::MOST_PAGES);
-        Self {
-            pages: physical | pages,
-            space: 0,
-            address: 0,
-        }
-    }
-
-    pub fn physical(&self) -> usize {
-        self.pages & !(Self::PAGE - 1)
-    }
-
-    pub fn pages(&self) -> usize {
-        self.pages % Self::PAGE
+        Self::of(physical / Self::PAGE, pages)
     }
 
     /// The number of the address space, and the address there.
@@ -115,13 +77,6 @@ impl Object<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Capability<'a> {
-    pub object: Object<'a>,
-    /// Bits of `abi::right`.
-    pub rights: u8,
-}
-
 impl<'a> Capability<'a> {
     pub fn receives_from(&self) -> Option<&'a Endpoint<'a>> {
         match self.object {
@@ -135,35 +90,51 @@ impl<'a> Capability<'a> {
 /// copied, and what endpoints and threads know of their capabilities.
 pub type Slot<'a> = tree::Slot<'a, Capability<'a>>;
 
+verus! {
+
 /// The kernel's part of `Slot::revoke`.
+#[verifier::external_body]
+#[verifier::reject_recursive_types(S)]
+#[verifier::reject_recursive_types(E)]
 struct Revoke<S, E> {
     stop: S,
     emptied: E,
 }
 
-impl<'a, S: Fn() -> bool, E: Fn(&'a Slot<'a>, Capability<'a>, bool)>
-    tree::Emptied<'a, Capability<'a>> for Revoke<S, E>
-{
+impl<'a, S: Fn() -> bool, E: Fn(&'a Slot<'a>, Capability<'a>, bool)> tree::Emptied<'a, Capability<'a>> for Revoke<S, E> {
+    /// What a thread that ends has had: the answers that it owed, and what it could receive.
+    /// `Scheduler::stop` deletes those and no others.
+    closed spec fn deletes(&self, capability: Capability<'a>) -> bool {
+        capability.object is Reply || capability.object is Endpoint && capability.rights & 2 != 0
+    }
+
+    #[verifier::external_body]
     fn stop(&self) -> bool {
         (self.stop)()
     }
 
+    #[verifier::external_body]
     fn is_same(&self, a: &Capability<'a>, b: &Capability<'a>) -> bool {
         a.object.is_same(&b.object)
     }
 
+    #[verifier::external_body]
     fn emptied(
         &self,
         slot: &'a Slot<'a>,
         capability: Capability<'a>,
         was_last: bool,
-        _: Ghost<vstd::cell::CellId>,
-        _: Tracked<&mut tree::Forest<'a, Capability<'a>>>,
+        _root: Ghost<vstd::cell::CellId>,
+        _forest: Tracked<&mut tree::Forest<'a, Capability<'a>>>,
     ) {
         slot.departed(capability);
         (self.emptied)(slot, capability, was_last);
     }
 }
+
+} // verus!
+
+const _: () = assert!(right::RECEIVE == 2, "as `Revoke::deletes` has it");
 
 /// What a page has room for.
 pub const SLOTS: usize = 64;
@@ -198,15 +169,7 @@ impl<'a> Slot<'a> {
 
     /// Notes where a frame is mapped now.
     pub fn set_frame(&self, frame: Frame) {
-        self.set_object(Object::Frame(frame));
-    }
-
-    /// Of the same kind, for those that a capability has by itself.
-    fn set_object(&self, object: Object<'a>) {
-        if let Some(mut capability) = self.get() {
-            capability.object = object;
-            self.set_capability(capability, Tracked::assume_new());
-        }
+        self.set_mapping(frame, Tracked::assume_new());
     }
 
     /// Whether this is the only capability to its object. Those to one object are always
@@ -239,38 +202,12 @@ impl<'a> Slot<'a> {
 
     /// Copies it to an empty slot. The copy has no right that this has not.
     pub fn copy_to(&'a self, to: &'a Self, rights: u8) -> Result<(), Error> {
-        to.expect_empty()?;
-        self.derive(to, self.to_copy()?, rights);
-        Ok(())
+        self.copy_as(to, rights, None, Tracked::assume_new())
     }
 
     /// As `copy_to`, of an endpoint that has no label, which the copy gets.
     pub fn label_to(&'a self, to: &'a Self, rights: u8, label: usize) -> Result<(), Error> {
-        to.expect_empty()?;
-        let mut capability = self.get().ok_or(Error::BadSlot)?;
-        let Object::Endpoint(endpoint, 0) = capability.object else {
-            return Err(Error::BadArgument);
-        };
-        if label == 0 {
-            return Err(Error::BadArgument);
-        }
-        capability.object = Object::Endpoint(endpoint, label);
-        self.derive(to, capability, rights);
-        Ok(())
-    }
-
-    fn derive(&'a self, to: &'a Self, mut capability: Capability<'a>, rights: u8) {
-        capability.rights &= rights;
-        if let Object::Frame(frame) = capability.object {
-            capability.object = Object::Frame(frame.unmapped());
-        }
-        self.add_child(to, capability);
-    }
-
-    /// Into an empty slot.
-    fn add_child(&'a self, to: &'a Self, capability: Capability<'a>) {
-        to.arrived(capability);
-        self.insert_child(to, capability, Tracked::assume_new());
+        self.copy_as(to, rights, Some(label), Tracked::assume_new())
     }
 
     /// Moves it to an empty slot, with its place among the copies.
@@ -304,10 +241,6 @@ impl<'a> Slot<'a> {
         self.get().ok_or(Error::BadSlot)?;
         let by = Revoke { stop, emptied };
         Ok(self.revoke_by(&by, REVOKED_AT_ONCE, Tracked::assume_new()))
-    }
-
-    fn is_copied(&self) -> bool {
-        self.has_child(Tracked::assume_new())
     }
 
     /// It is to get this. An endpoint counts by how many capabilities it can be received from, and a

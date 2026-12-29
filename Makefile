@@ -370,11 +370,12 @@ kernel-proofs:
 	cd kernel && cargo kani -Z stubbing -p capability --target-dir target/kani \
 		-j $(PROOFS_AT_ONCE) --output-format terse
 
-# The proof of the slots' list for any number of them. VERUS is the program of that name of a
-# release of https://github.com/verus-lang/verus, of the same date as the kernel's `vstd`.
-VERUS ?= verus
+# Proofs of the capability code for any number of slots, with Verus. VERUS is the directory of a release of
+# https://github.com/verus-lang/verus of the same date as the kernel's `vstd`.
+kernel-verus: export CARGO_BUILD_TARGET := $(shell rustc --print host-tuple)
+kernel-verus: export PATH := $(VERUS):$(PATH)
 kernel-verus:
-	$(VERUS) --crate-type=lib --triggers-mode silent kernel/capability/src/tree.rs
+	cd kernel && cargo verus focus -p capability --target-dir target/verus -- --triggers-mode silent
 
 # The IP stack on this machine, with a network that is not real.
 ip-tests:

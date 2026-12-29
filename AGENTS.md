@@ -59,7 +59,7 @@ make fs-tests              # block devices, filesystem and image tool on this ma
 make fs-image              # build target/fs-image for the host
 make kernel-tests          # boot it on two harts of the simulator, and of the RTL core
 make kernel-proofs         # prove parts of the capability code with Kani
-make kernel-verus          # prove the list of the slots for any number of them, with Verus
+make kernel-verus          # prove copies, `revoke`, rights and memory for any number of slots, with Verus
 make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
 make kernel-ssh-tests      # its SSH server, on the simulated board, with OpenSSH (needs QEMU)
 make soc-cycles            # a simulated board that says where the core's cycles go
@@ -1372,19 +1372,24 @@ what it should and that the rule still holds. So they are of any number of opera
   two cores at once, `syscall.rs`, paging, and that the compiler and the core are right.
 - `revoke` deletes the deepest first, so that a parent never goes before its children. It once deleted from the
   front, and after a stop what was left seemed to descend from what was then copied from the same slot.
-  Each deleted slot takes 420 cycles, 370 before that (two-core RTL, warm caches, 2026-12-29). It does not ask
+  Each deleted slot takes 260 cycles, 370 before all that (two-core RTL, warm caches, 2026-12-29). It does not ask
   whether to stop on the way down to the deepest.
-- `make kernel-verus VERUS=<path>` checks `src/tree.rs` with [Verus](https://github.com/verus-lang/verus):
-  the list that the slots are in, for any number of them. Its release has to be of the date of the kernel's
-  `vstd` (0.2026.12.27), and says which Rust toolchain it needs. A copy descends from its source, and nothing
-  from it. After a deletion or a `revoke`, also one that stopped, who descends from whom is the same among
-  all that are left. A `revoke` deletes only what descends from its slot or what `emptied` may delete, and if
-  it says that it has finished, nothing descends from the slot any more.
-- That takes as given what the trait `Emptied` says: what the kernel does for each emptied slot may
-  delete others, but not the slot that is revoked, and puts nothing into any. So a table that is destroyed
-  is in a list by `Table::next`, not by a slot. Verus does not check the callers in `lib.rs`, which
-  have `Tracked::assume_new()` where it would have to know that. Rights, kinds, `is_last` and who
-  waits are not in this proof.
+- `make kernel-verus VERUS=<directory>` checks two files with [Verus](https://github.com/verus-lang/verus),
+  for any number of slots. Its release has to be of the date of the kernel's `vstd` (0.2026.12.27), and says which
+  Rust toolchain it needs.
+  - `src/tree.rs`, the list that the slots are in. A copy descends from its source, and nothing from it.
+    After a deletion or a `revoke`, also one that stopped, who descends from whom is the same among all that are
+    left. A `revoke` deletes only what descends from its slot or what `emptied` may delete, and if it says that it
+    has finished, nothing descends from the slot any more.
+  - `src/objects.rs`, what is in them. What descends from a capability other than `Untyped` is to the same object,
+    with no right that it has not. Two capabilities have no memory in common, but if they are to the same object or
+    one is `Untyped` and the other descends from it. `keeps_apart` says both in short.
+- That takes as given, and Verus does not check: that what the kernel creates as it starts has no memory in common;
+  that `Scheduler::make` puts an object into the pages that it is told; and what `Revoke::deletes` and the trait
+  `Emptied` say of ending a thread, which deletes what that thread owed or could receive from, but never the slot
+  that is revoked, and puts nothing into any. So a table that is destroyed is in a list by `Table::next`, not
+  by a slot. The callers in `lib.rs` and `memory.rs` have `Tracked::assume_new()` where they rely on this.
+- Only Kani has `is_last`, that pages are cleared, and who waits, for few slots.
 - After a change to a proof, break the code on purpose and see that it fails.
 
 ### Block devices and filesystem

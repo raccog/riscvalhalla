@@ -51,24 +51,47 @@ pub proof fn copies_one<C>(v: Seq<Entry<C>>, i: int, new: Entry<C>)
     }),
 {
     let w = v.insert(i + 1, new);
-    assert forall|k: int| 0 <= k < v.len() implies (#[trigger] v[k]).id != new.id by { assert(at(v, k, v[k].id)); }
-    assert forall|k: int, l: int| 0 <= k && l == k + 1 && l < w.len() implies (#[trigger] w[l]).depth <= (#[trigger] w[k]).depth + 1 by {
-        if k < i { assert(v[l].depth <= v[k].depth + 1); }
-        if k == i + 1 { assert(v[i + 1].depth <= v[i].depth + 1); }
-        if k > i + 1 { assert(v[k].depth <= v[k - 1].depth + 1); }
+    assert(valid(w) && without(w, i + 1) == v) by { copy_undone(v, i, new); }
+    assert(below(w, i, i + 1));
+    assert forall|b: CellId| !descends(w, new.id, b) by {
+        placed(w, i + 1);
+        if descends(w, new.id, b) { nothing_below(v, i, new, place(w, b)); }
     }
-    assert(valid(w));
-    assert forall|j: int| !#[trigger] below(w, i + 1, j) by {
-        if below(w, i + 1, j) {
-            assert(w[i + 2].depth > w[i + 1].depth);
-            assert(v[i + 1].depth <= v[i].depth + 1);
-        }
-    }
-    assert(without(w, i + 1) =~= v);
-    deletes_one(w, i + 1);
     placed(w, i);
     placed(w, i + 1);
-    assert(below(w, i, i + 1));
+    deletes_one(w, i + 1);
+}
+
+proof fn nothing_below<C>(v: Seq<Entry<C>>, i: int, new: Entry<C>, j: int)
+    requires no_gaps(v), 0 <= i < v.len(), new.depth == v[i].depth + 1,
+    ensures !below(v.insert(i + 1, new), i + 1, j),
+{
+    let w = v.insert(i + 1, new);
+    if below(w, i + 1, j) {
+        assert(w[i + 2].depth > w[i + 1].depth);
+        assert(w[i + 2] == v[i + 1]);
+        assert(v[i + 1].depth <= v[i].depth + 1);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn copy_undone<C>(v: Seq<Entry<C>>, i: int, new: Entry<C>)
+    requires valid(v), 0 <= i < v.len(), new.depth == v[i].depth + 1, !listed(v, new.id),
+    ensures valid(v.insert(i + 1, new)), without(v.insert(i + 1, new), i + 1) == v,
+{
+    let w = v.insert(i + 1, new);
+    assert(distinct(w)) by {
+        assert forall|k: int| 0 <= k < v.len() implies (#[trigger] v[k]).id != new.id by { assert(at(v, k, v[k].id)); }
+    }
+    assert(no_gaps(w)) by {
+        assert forall|k: int, l: int| 0 <= k && l == k + 1 && l < w.len() implies (#[trigger] w[l]).depth <= (#[trigger] w[k]).depth + 1 by {
+            if k < i { assert(v[l].depth <= v[k].depth + 1); }
+            if k == i + 1 { assert(v[i + 1].depth <= v[i].depth + 1); }
+            if k > i + 1 { assert(v[k].depth <= v[k - 1].depth + 1); }
+        }
+    }
+    assert forall|j: int| !#[trigger] below(w, i + 1, j) by { nothing_below(v, i, new, j); }
+    assert(without(w, i + 1) =~= v);
 }
 
 /// Who may read and write the slots. It is there for the proofs only.
@@ -76,6 +99,15 @@ pub tracked struct Forest<'a, C> {
     tracked nodes: Map<CellId, PointsTo<Node<'a, C>>>,
     /// Those in use: the lists, one after another.
     ghost order: Seq<CellId>,
+}
+
+/// What the proofs keep true of what is in the slots.
+pub trait Authority: Copy {
+    /// Of each by itself.
+    spec fn good(self) -> bool;
+
+    /// Of each and any that is behind it in the list, with whether that descends from it.
+    spec fn fits(self, behind: Self, descends: bool) -> bool;
 }
 
 // ---- What a list of entries means
@@ -99,6 +131,28 @@ pub open spec fn below<C>(v: Seq<Entry<C>>, i: int, j: int) -> bool {
     0 <= i < j < v.len() && forall|k: int| i < k <= j ==> (#[trigger] v[k]).depth > v[i].depth
 }
 
+/// It is opaque, as Verus would otherwise look at all pairs in each proof.
+#[verifier::opaque]
+pub open spec fn all_fit<C: Authority>(v: Seq<Entry<C>>) -> bool {
+    &&& forall|i: int| 0 <= i < v.len() ==> (#[trigger] v[i]).capability.good()
+    &&& forall|i: int, j: int| 0 <= i < j < v.len() ==> (#[trigger] v[i]).capability.fits((#[trigger] v[j]).capability, below(v, i, j))
+}
+
+/// What `all_fit` says of two.
+pub proof fn two_fit<C: Authority>(v: Seq<Entry<C>>, i: int, j: int)
+    requires all_fit(v), 0 <= i < j < v.len(),
+    ensures v[i].capability.good(), v[j].capability.good(), v[i].capability.fits(v[j].capability, below(v, i, j)),
+{
+    reveal(all_fit);
+}
+
+pub proof fn one_fits<C: Authority>(v: Seq<Entry<C>>, i: int)
+    requires all_fit(v), 0 <= i < v.len(),
+    ensures v[i].capability.good(),
+{
+    reveal(all_fit);
+}
+
 pub open spec fn at<C>(v: Seq<Entry<C>>, i: int, id: CellId) -> bool {
     0 <= i < v.len() && v[i].id == id
 }
@@ -114,6 +168,18 @@ pub open spec fn place<C>(v: Seq<Entry<C>>, id: CellId) -> int {
 /// `b` was copied from `a`, or from such a copy.
 pub open spec fn descends<C>(v: Seq<Entry<C>>, a: CellId, b: CellId) -> bool {
     listed(v, a) && listed(v, b) && below(v, place(v, a), place(v, b))
+}
+
+pub proof fn same_depths<C>(v: Seq<Entry<C>>, w: Seq<Entry<C>>, i: int, j: int)
+    requires v.len() == w.len(), forall|k: int| 0 <= k < v.len() ==> (#[trigger] v[k]).depth == (#[trigger] w[k]).depth,
+    ensures below(v, i, j) <==> below(w, i, j),
+{
+    if below(v, i, j) {
+        assert forall|k: int| i < k <= j implies (#[trigger] w[k]).depth > w[i].depth by { assert(v[k].depth > v[i].depth); }
+    }
+    if below(w, i, j) {
+        assert forall|k: int| i < k <= j implies (#[trigger] v[k]).depth > v[i].depth by { assert(w[k].depth > w[i].depth); }
+    }
 }
 
 /// Without the one at `i`, whose children become those of its parent.
@@ -150,6 +216,8 @@ pub proof fn fewer_twice<C>(u: Seq<Entry<C>>, v: Seq<Entry<C>>, w: Seq<Entry<C>>
 }
 
 /// A deletion leaves all others as they were.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 pub proof fn deletes_one<C>(v: Seq<Entry<C>>, i: int)
     requires valid(v), 0 <= i < v.len(),
     ensures
@@ -202,6 +270,130 @@ pub proof fn deletes_one<C>(v: Seq<Entry<C>>, i: int)
     }
 }
 
+proof fn deletes_fit<C: Authority>(v: Seq<Entry<C>>, i: int)
+    requires valid(v), all_fit(v), 0 <= i < v.len(),
+    ensures all_fit(without(v, i)),
+{
+    reveal(all_fit);
+    let w = without(v, i);
+    let up = |k: int| if k < i { k } else { k + 1 };
+    assert forall|k: int| 0 <= k < w.len() implies (#[trigger] w[k]).capability.good() by {
+        assert(v[up(k)].capability.good());
+    }
+    assert forall|k: int, l: int| 0 <= k < l < w.len() implies (#[trigger] w[k]).capability.fits((#[trigger] w[l]).capability, below(w, k, l)) by {
+        same_below(v, i, k, l);
+        assert(v[up(k)].capability.fits(v[up(l)].capability, below(v, up(k), up(l))));
+    }
+}
+
+/// Whether a capability that is made of the one at `i` fits.
+pub open spec fn child_fits<C: Authority>(v: Seq<Entry<C>>, i: int, new: C) -> bool {
+    &&& new.good()
+    &&& forall|k: int| 0 <= k <= i ==> (#[trigger] v[k]).capability.fits(new, k == i || below(v, k, i))
+    &&& forall|k: int| i < k < v.len() ==> new.fits((#[trigger] v[k]).capability, false)
+}
+
+proof fn copies_fit<C: Authority>(v: Seq<Entry<C>>, i: int, new: Entry<C>)
+    requires valid(v), all_fit(v), 0 <= i < v.len(), new.depth == v[i].depth + 1, !listed(v, new.id), child_fits(v, i, new.capability),
+    ensures all_fit(v.insert(i + 1, new)),
+{
+    let w = v.insert(i + 1, new);
+    assert forall|k: int, l: int| 0 <= k < l < w.len() implies (#[trigger] w[k]).capability.fits((#[trigger] w[l]).capability, below(w, k, l)) by {
+        copy_fits(v, i, new, k, l);
+    }
+    assert forall|k: int| 0 <= k < w.len() implies (#[trigger] w[k]).capability.good() by {
+        reveal(all_fit);
+        if k <= i { assert(w[k] == v[k]); } else if k > i + 1 { assert(w[k] == v[k - 1]); }
+    }
+    reveal(all_fit);
+}
+
+#[verifier::spinoff_prover]
+proof fn copy_fits<C: Authority>(v: Seq<Entry<C>>, i: int, new: Entry<C>, k: int, l: int)
+    requires
+        valid(v), all_fit(v), 0 <= i < v.len(), new.depth == v[i].depth + 1, !listed(v, new.id), child_fits(v, i, new.capability),
+        0 <= k < l <= v.len(),
+    ensures ({
+        let w = v.insert(i + 1, new);
+        w[k].capability.fits(w[l].capability, below(w, k, l))
+    }),
+{
+    let w = v.insert(i + 1, new);
+    let down = |k: int| if k <= i { k } else { k - 1 };
+    if k == i + 1 {
+        assert(w[l] == v[l - 1]);
+        if below(w, k, l) {
+            assert(w[i + 2].depth > w[i + 1].depth);
+            assert(w[i + 2] == v[i + 1]);
+            assert(v[i + 1].depth <= v[i].depth + 1);
+        }
+    } else if l == i + 1 {
+        assert(w[k] == v[k]);
+        if below(w, k, l) && k < i {
+            assert forall|m: int| k < m <= i implies (#[trigger] v[m]).depth > v[k].depth by { assert(w[m] == v[m]); }
+        }
+        if below(v, k, i) || k == i {
+            assert forall|m: int| k < m <= l implies (#[trigger] w[m]).depth > w[k].depth by {
+                if m <= i { assert(w[m] == v[m]); } else if k < i { assert(v[i].depth > v[k].depth); }
+            }
+        }
+        assert(v[k].capability.fits(new.capability, k == i || below(v, k, i)));
+    } else {
+        assert(valid(w) && without(w, i + 1) == v) by { copy_undone(v, i, new); }
+        same_below(w, i + 1, down(k), down(l));
+        assert(v[down(k)].capability.fits(v[down(l)].capability, below(v, down(k), down(l)))) by { reveal(all_fit); }
+        assert(w[k] == v[down(k)] && w[l] == v[down(l)]);
+    }
+}
+
+/// Whether something else fits in the place of the one at `i`.
+pub open spec fn still_fits<C: Authority>(v: Seq<Entry<C>>, i: int, new: C) -> bool {
+    &&& new.good()
+    &&& forall|k: int| 0 <= k < i ==> (#[trigger] v[k]).capability.fits(new, below(v, k, i))
+    &&& forall|k: int| i < k < v.len() ==> new.fits((#[trigger] v[k]).capability, below(v, i, k))
+}
+
+/// One has got something else, which fits.
+proof fn updates_fit<C: Authority>(v: Seq<Entry<C>>, w: Seq<Entry<C>>, i: int)
+    requires
+        all_fit(v), 0 <= i < v.len(), w.len() == v.len(), w[i].depth == v[i].depth,
+        forall|k: int| 0 <= k < v.len() && k != i ==> #[trigger] w[k] == v[k],
+        w[i].capability == v[i].capability || still_fits(v, i, w[i].capability),
+    ensures all_fit(w),
+{
+    reveal(all_fit);
+    assert forall|k: int, l: int| 0 <= k < l < w.len() implies (#[trigger] w[k]).capability.fits((#[trigger] w[l]).capability, below(w, k, l)) by {
+        assert forall|m: int| 0 <= m < v.len() implies (#[trigger] v[m]).depth == (#[trigger] w[m]).depth by {}
+        same_depths(v, w, k, l);
+        assert(v[k].capability.fits(v[l].capability, below(v, k, l)));
+    }
+    assert forall|k: int| 0 <= k < w.len() implies (#[trigger] w[k]).capability.good() by { assert(v[k].capability.good()); }
+}
+
+/// One that is no copy has come, which fits.
+proof fn pushes_fit<C: Authority>(v: Seq<Entry<C>>, new: Entry<C>)
+    requires
+        valid(v), all_fit(v), new.depth == 0, new.capability.good(),
+        forall|k: int| 0 <= k < v.len() ==> (#[trigger] v[k]).capability.fits(new.capability, false),
+    ensures all_fit(v.push(new)),
+{
+    reveal(all_fit);
+    let w = v.push(new);
+    let n = v.len() as int;
+    assert forall|k: int, l: int| 0 <= k < l < w.len() implies (#[trigger] w[k]).capability.fits((#[trigger] w[l]).capability, below(w, k, l)) by {
+        assert(w[k] == v[k]);
+        if l == n {
+            assert(v[k].depth >= 0);
+            assert(!(w[n].depth > w[k].depth));
+        } else {
+            assert(v[k].capability.fits(v[l].capability, below(v, k, l)));
+            if below(v, k, l) { assert forall|m: int| k < m <= l implies (#[trigger] w[m]).depth > w[k].depth by { assert(w[m] == v[m]); } }
+            if below(w, k, l) { assert forall|m: int| k < m <= l implies (#[trigger] v[m]).depth > v[k].depth by { assert(w[m] == v[m]); } }
+        }
+    }
+    assert forall|k: int| 0 <= k < w.len() implies (#[trigger] w[k]).capability.good() by { if k < n { assert(v[k].capability.good()); } }
+}
+
 proof fn same_below<C>(v: Seq<Entry<C>>, i: int, k: int, l: int)
     requires valid(v), 0 <= i < v.len(), 0 <= k < l < v.len() - 1,
     ensures below(without(v, i), k, l) <==> below(v, if k < i { k } else { k + 1 }, if l < i { l } else { l + 1 }),
@@ -246,7 +438,7 @@ proof fn same_below<C>(v: Seq<Entry<C>>, i: int, k: int, l: int)
 
 // ---- That the slots are such a list
 
-impl<'a, C> Forest<'a, C> {
+impl<'a, C: Authority> Forest<'a, C> {
     spec fn node(&self, i: int) -> Node<'a, C> {
         *self.nodes[self.order[i]].value()
     }
@@ -288,6 +480,13 @@ impl<'a, C> Forest<'a, C> {
         }
         &&& forall|i: int| 0 <= i < self.order.len() ==> #[trigger] self.linked(i)
         &&& valid(self@)
+        &&& all_fit(self@)
+    }
+
+    pub proof fn is_fit(&self)
+        requires self.holds(),
+        ensures valid(self@), all_fit(self@),
+    {
     }
 
     proof fn found(&self, id: CellId) -> (i: int)
@@ -333,7 +532,7 @@ impl<'a, C> Forest<'a, C> {
 }
 
 /// What the kernel does as `revoke` empties slots.
-pub trait Emptied<'a, C: Copy>: Sized {
+pub trait Emptied<'a, C: Authority>: Sized {
     /// Whether `emptied` may delete further capabilities like this one.
     spec fn deletes(&self, capability: C) -> bool;
 
@@ -369,7 +568,7 @@ fn same<'a, C>(a: &Slot<'a, C>, b: &Slot<'a, C>) -> (r: bool)
     core::ptr::eq(a, b)
 }
 
-impl<'a, C: Copy> Slot<'a, C> {
+impl<'a, C: Authority> Slot<'a, C> {
 
     #[inline(always)]
     fn read<'b>(&'b self, Tracked(forest): Tracked<&'b Forest<'a, C>>) -> (node: &'b Node<'a, C>)
@@ -393,7 +592,7 @@ impl<'a, C: Copy> Slot<'a, C> {
     }
 
     #[inline(always)]
-    fn is_used(&self, Tracked(forest): Tracked<&Forest<'a, C>>) -> (used: bool)
+    pub fn is_used(&self, Tracked(forest): Tracked<&Forest<'a, C>>) -> (used: bool)
         requires forest.holds(), forest.knows(self.id()),
         ensures used == listed(forest@, self.id()),
     {
@@ -406,7 +605,9 @@ impl<'a, C: Copy> Slot<'a, C> {
 
     /// For what a capability has by itself.
     pub fn set_capability(&self, capability: C, Tracked(forest): Tracked<&mut Forest<'a, C>>)
-        requires old(forest).holds(), old(forest).knows(self.id()), listed(old(forest)@, self.id()),
+        requires
+            old(forest).holds(), old(forest).knows(self.id()), listed(old(forest)@, self.id()),
+            still_fits(old(forest)@, place(old(forest)@, self.id()), capability),
         ensures
             final(forest).holds(),
             forall|id: CellId| old(forest).knows(id) == #[trigger] final(forest).knows(id),
@@ -425,6 +626,10 @@ impl<'a, C: Copy> Slot<'a, C> {
                 assert(old(forest)@[k].id != old(forest)@[i].id);
             }
             assert(forest@ =~= old(forest)@.update(i, Entry { capability, ..old(forest)@[i] }));
+            let (v, w) = (old(forest)@, forest@);
+            assert(w[i].capability == capability);
+            assert(i == place(v, self.id()));
+            updates_fit(v, w, i);
             assert forall|k: int| 0 <= k < forest.order.len() implies #[trigger] forest.linked(k) by {
                 assert(old(forest).linked(k));
             }
@@ -433,7 +638,10 @@ impl<'a, C: Copy> Slot<'a, C> {
 
     /// The slot is empty. The capability is no copy of another.
     pub fn put(&'a self, capability: C, Tracked(forest): Tracked<&mut Forest<'a, C>>)
-        requires old(forest).holds(), old(forest).knows(self.id()), !listed(old(forest)@, self.id()),
+        requires
+            old(forest).holds(), old(forest).knows(self.id()), !listed(old(forest)@, self.id()),
+            capability.good(),
+            forall|k: int| 0 <= k < old(forest)@.len() ==> (#[trigger] old(forest)@[k]).capability.fits(capability, false),
         ensures
             final(forest).holds(),
             forall|id: CellId| old(forest).knows(id) == #[trigger] final(forest).knows(id),
@@ -451,6 +659,7 @@ impl<'a, C: Copy> Slot<'a, C> {
             forest.order = forest.order.push(self.id());
             assert(forest.nodes.dom() =~= old(forest).nodes.dom());
             assert(forest@ =~= old(forest)@.push(Entry { id: self.id(), capability, depth: 0 }));
+            pushes_fit(old(forest)@, Entry { id: self.id(), capability, depth: 0 });
             assert forall|k: int| 0 <= k < n implies forest.node(k) == old(forest).node(k) && forest.order[k] != self.id() by {
                 assert(old(forest).order.contains(old(forest).order[k]));
             }
@@ -474,6 +683,7 @@ impl<'a, C: Copy> Slot<'a, C> {
         requires
             old(forest).holds(), old(forest).knows(self.id()), old(forest).knows(to.id()),
             listed(old(forest)@, self.id()), !listed(old(forest)@, to.id()),
+            child_fits(old(forest)@, place(old(forest)@, self.id()), capability),
         ensures
             final(forest).holds(),
             forall|id: CellId| old(forest).knows(id) == #[trigger] final(forest).knows(id),
@@ -515,6 +725,7 @@ impl<'a, C: Copy> Slot<'a, C> {
             assert forall|k: int| 0 <= k < n implies o.order[k] != to.id() by { assert(o.order.contains(o.order[k])); }
             assert(forest@ =~= o@.insert(i + 1, Entry { id: to.id(), capability, depth: o@[i].depth + 1 }));
             copies_one(o@, i, Entry { id: to.id(), capability, depth: o@[i].depth + 1 });
+            copies_fit(o@, i, Entry { id: to.id(), capability, depth: o@[i].depth + 1 });
             assert forall|k: int| 0 <= k < forest.order.len() implies #[trigger] forest.linked(k) by {
                 if k <= i { assert(o.linked(k)); if k > 0 { assert(o.linked(k - 1)); } }
                 if k > i + 1 { assert(o.linked(k - 1)); if k < n { assert(o.linked(k)); } }
@@ -574,6 +785,7 @@ impl<'a, C: Copy> Slot<'a, C> {
             assert(forest.nodes.dom() =~= o.nodes.dom());
             assert forall|k: int| 0 <= k < o.order.len() implies o.order[k] != to.id() by { assert(o.order.contains(o.order[k])); }
             assert(forest@ =~= o@.update(i, Entry { id: to.id(), ..o@[i] }));
+            updates_fit(o@, forest@, i);
             assert forall|k: int| 0 <= k < forest.order.len() implies #[trigger] forest.linked(k) by {
                 assert(o.linked(k));
                 if k > 0 { assert(o.linked(k - 1)); }
@@ -755,6 +967,7 @@ impl<'a, C: Copy> Slot<'a, C> {
             let n = o.order.len() as int;
             let w = without(o@, i);
             deletes_one(o@, i);
+            deletes_fit(o@, i);
             forest.order = o.order.remove(i);
             assert(forest.nodes.dom() =~= o.nodes.dom());
             assert forall|k: int, l: int| 0 <= k < n && 0 <= l < n && k != l implies o.order[k] != o.order[l] by {
@@ -946,7 +1159,7 @@ impl<'a, C: Copy> Slot<'a, C> {
 
 } // verus!
 
-impl<'a, C: Copy> Slot<'a, C> {
+impl<'a, C: Authority> Slot<'a, C> {
     /// The proofs take it to be in their `Forest`.
     pub const EMPTY: Self = Self {
         node: PCell::new(Node {

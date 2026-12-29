@@ -111,7 +111,7 @@ fn retypes(new: New<'static>) {
     let has_older = kani::any();
     if has_older {
         let object = Object::Untyped(Untyped::new(0, 1));
-        from.add_child(older, Capability { object, rights });
+        from.insert_child(older, Capability { object, rights }, Tracked::assume_new());
     }
     let begin = if has_older { before.used } else { 0 };
     let cleared = if has_older || before.used == 0 {
