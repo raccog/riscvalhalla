@@ -54,6 +54,7 @@ make viewer-linux          # Linux in it, from the shell's prompt on
 make viewer-kernel         # the microkernel in it, built first
 make viewer-tests          # what it shows, against the core
 make kernel                # build the microkernel into target/kernel.elf
+make std-program PROGRAM=notes   # build a program with Rust's standard library, for the microkernel's `run`
 make ip-tests              # test the IP stack in kernel/ip on this machine
 make fs-tests              # block devices, filesystem and image tool on this machine
 make fs-image              # build target/fs-image for the host
@@ -1419,14 +1420,15 @@ defaults to bare-metal RISC-V. The libraries build for that target too, with
 - `fs/src/lib.rs` has `FileSystem<D>`. `format` discards the old directory and
   `mount` checks an existing volume. Paths start at `/`, with UTF-8 components of
   1 to 56 bytes, no NUL, `.` or `..`. The root has no record. Each other inode stores
-  its name and parent, so a rename across directories needs one inode change.
+  its name and parent, so a rename across directories needs one inode change. One that takes
+  the place of a file needs two, which are in one log entry, so it happens at once too.
   Directories are at most 32 levels deep, `MAX_DEPTH`, and `mount` refuses a volume with
   deeper ones, as every place in it is checked up to the root. A program could otherwise
   make 4,095 levels, and the file server then needed over a billion instructions to
   start.
 - `fs/src/disk.rs` encodes RVHFS001 in little endian. A volume has 3 to 262,144
-  whole 4 KiB blocks. Block 0 holds the header, log descriptor and redo copy in its
-  first three sectors. Next comes one block of 32 inodes for every 512 blocks of
+  whole 4 KiB blocks. Block 0 holds the header, log descriptor and two redo copies in its
+  first four sectors. Volumes from when there was one copy are still good. Next comes one block of 32 inodes for every 512 blocks of
   volume size, rounded up. The rest holds data and indirect blocks. Twelve direct
   pointers and one block of 1,024 pointers allow 4 MiB plus 48 KiB per file.
 - Mount rebuilds block ownership in RAM, checks names and ancestry, and rejects
@@ -1515,9 +1517,10 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   the serial line only.
 - It prints and reads by the shell, with the requests of `abi::console`, and has a timer in
   `TIMER_NOTIFICATION`. With an SD card it also has a directory of its own, in `started::FILES`, and
-  with `run --port` a TCP port in `started::PORT`. It has nothing else: no memory to make things of,
-  no other server and no floating point. It can have tagged memory, in the section `.tagged`, and so
-  the allocator.
+  with `run --port` a TCP port in `started::PORT`. For threads and more memory there are 8 MiB in
+  `MEMORY`, its address space and, in `RANDOM`, the entropy server. `started::name` is the name that it
+  was started by. It has nothing else. Programs of this kind are built without floating point. It can
+  have tagged memory, in the section `.tagged`, and so the allocator.
 - `loader/` checks the ELF file, and is tested on the host with damaged ones. `shell/src/run.rs` makes
   the program out of the shell's own memory, 16 MiB that `init` gives each shell, and revokes that at
   the end. So nothing is used up, and the kernel knows nothing of `run`.
@@ -1526,6 +1529,8 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   the shell waits until the first has come back, so nothing typed gets into the next one. So **a server
   for the shell has to answer a waiting `READ` with 0 at `CLOSE`**, and has to take a `READ` and another
   request at once.
+- What is typed at the prompt for a program is not shown, and Enter is a line feed for it. The input of `ssh
+  <address> COMMAND` comes as it is, so with `ssh -t` Enter stays a carriage return.
 - What is typed while a program does not read is kept, up to 256 bytes, and goes to the prompt if the
   program never asks. Ctrl-C drops what came before it.
 - A program that prints to a visitor whose computer takes nothing any more waits, and the shell with it,
@@ -1598,6 +1603,41 @@ in `/data/web`. It is tested in simulation only: not yet on the board, and not w
   `tests/soc/ssh_test.py` has `curl`, silent visitors, lost connections, and SSH beside all that.
   `STARTS=1000` has the first of these start the server 1000 times.
 
+### Programs with the standard library
+
+```sh
+make std-program PROGRAM=notes                 # builds kernel/std/programs/src/bin/notes.rs, into target/std/bin/
+make send PROGRAM=notes BOARD=<address>        # the same, and sends it
+```
+
+These are ordinary Rust programs, with `main`, `println!`, threads, files and crates from crates.io, and
+`f64`. The network is still missing, and gives `Unsupported`. `notes` is the example, `crates` uses `serde_json` and
+`rayon`, and `checks` is for the tests.
+
+- It needs Rust 1.100.1 with `rust-src`, and the script says how to get it if another one is there.
+  `scripts/std-program.sh` copies the library's sources to `target/std/library`, adds `std/std.patch` and builds
+  them with the program. It begins anew if the patch, `runtime/`, `program/`, `heap/` or `abi/` has changed.
+- `std/std.patch` has little more than which function of `runtime/` is for what. To change it, edit the files in
+  `target/std/library`, and make a diff to a clean copy of the sources **before** the next `make std-program`, which would
+  throw them away after a change of the patch or of `runtime/`. For a newer Rust, try the patch on its sources, mend it, and
+  change `VERSION` in the script.
+- `runtime/` has what the kernel has no idea of: a futex, threads that are used again, the heap that grows, and
+  files with the errors that `std` wants. The kernel has nothing for any of it.
+- **Threads:** 8 with the first, and the next `spawn` is an error. A stack has 64 KiB, or up to 1 MiB with `Builder`. A
+  thread of the kernel that is done waits for the next `spawn`, since the shell takes the end of any for a crash.
+- **Memory:** 8 MiB for the heap, stacks and page tables. With tagging, use after `drop` and writes past the end of an allocation end the
+  program.
+- **Files:** `/` is the program's own directory, and nothing leads out of it. A new file is seen by nobody until it
+  is dropped or `sync_all`, and not at all if the program crashes or panics before. So use `sync_all` to see errors: a drop
+  hides them. `fs::write` and `fs::copy` do that by themselves. A file is open to read, or to write from its start, or to append, and anything else is `Unsupported`.
+  `rename` takes the place of a file at once.
+- **Ends:** a panic in any thread prints where, and ends the program with 101. `process::exit` works everywhere.
+  A fault or `abort` in any thread is "it crashed".
+- There are no processes, no clock that knows the date (`SystemTime` begins at 1970 with the kernel), no `Backtrace`
+  and no environment but what the program sets.
+- `getrandom` has the entropy server through a function in `runtime/`, by the `--cfg` in `std/programs/.cargo/`. Where there is no
+  generator, as in the fast simulator, it gives an error, and `HashMap` has keys from the time.
+
 ### Versions
 
 `version` in the shell lists the kernel and its own programs, and `run` without a name has those of the
@@ -1606,7 +1646,7 @@ programs that it can start, also of those that were sent.
 - The number of the kernel, `init`, the servers, the drivers and the shell is `version` in their
   `Cargo.toml`. The programs in `kernel/programs/` are one package, so each has its own in its file, such as
   `program::version!("0.1.0")`. **Raise it in the change that changes what the program does:** the last
-  number for a correction, the middle one for something new.
+  number for a correction, the middle one for something new. Those in `kernel/std/programs/` have it too.
 - `version!` puts it into the program's ELF file, as a note, which `riscv64-unknown-elf-readelf -n` finds.
   `loader/` reads it there for `run`. A program without one is only shown without it.
 - The list of `version` is made when the shell is built, in its `build.rs`. `make kernel` builds the rest

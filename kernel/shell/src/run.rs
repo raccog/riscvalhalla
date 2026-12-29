@@ -1,15 +1,15 @@
 //! Starts a program, and serves it until it is over. It has a small part of what the shell has: it
-//! prints and reads by the shell, and has a timer.
+//! prints and reads by the shell, has a timer, and some memory that it can make objects of.
 
 use core::fmt::{Display, Write, from_fn};
 
 use abi::files::{Error as FileError, LIMITED};
-use abi::{DEVICES, Error, PROGRAMS, STACK, TAGGED, console, kind, pages_for_tags, right, slot};
+use abi::{DEVICES, Error, PROGRAMS, STACK, TAGGED, console, kind, operation, pages_for_tags, right, slot};
 use loader::{Access, PAGE, Program, Refused};
-use program::started::{self, CALLED_BY_WATCHER, TIMER_NOTIFICATION};
+use program::started::{self, CALLED_BY_WATCHER, PAGES_FOR_TABLES, TIMER_NOTIFICATION};
 use program::{
     Message, Server, call, copy, copy_into, delete, files, inspect, map, map_into, move_slot,
-    network, reply, retype, retype_thread, revoke, start_at, words,
+    network, reply, retype, retype_thread, revoke, start_at, table, words,
 };
 
 use crate::inbox::{Event, REPLY, give_to_program, start_watcher};
@@ -36,6 +36,8 @@ const PAGES: core::ops::Range<usize> = 32..56;
 /// The program's own directory, and its TCP port.
 const FILES: usize = 57;
 const PORT: usize = 62;
+/// The memory for the program's own objects, until it has that.
+const GIVEN: usize = 61;
 
 /// Of `slot::MEMORY`, which has 4096. The rest is for the shell's own objects.
 const MEMORY_PAGES: usize = 4096 - 16 - sent::PAGES;
@@ -134,7 +136,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
             let _ = writeln!(Server, "it gets no directory: {problem}");
         }
     }
-    let ended = match load(file, rest) {
+    let ended = match load(file, name, rest) {
         Ok(()) => serve(terminal).map(Ok),
         Err(problem) => Ok(Err(problem)),
     };
@@ -188,7 +190,7 @@ fn make_directory(name: &[u8]) -> files::Result<()> {
 }
 
 /// Makes the program, and starts it.
-fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
+fn load(file: &[u8], name: &[u8], line: &[u8]) -> Result<(), Problem> {
     let program = check(file).map_err(Problem::Refused)?;
     const TABLE_REACH: usize = 512 * PAGE;
     let tables: usize = (program.parts())
@@ -200,7 +202,7 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
         .map(|part| pages_for_tags(part.address, part.end()))
         .sum();
     // Two for itself, one for the tables' table, and one for the stack's.
-    let pages = tables + tags + 4;
+    let pages = tables + tags + 4 + PAGES_FOR_TABLES;
     retype(MEMORY, kind::ADDRESS_SPACE, SPACE, pages)?;
     retype_thread(MEMORY, THREAD, TABLE, SPACE)?;
     retype(MEMORY, kind::NOTIFICATION, TIMER, 1)?;
@@ -226,9 +228,10 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
         }
     }
 
-    // The line is at the top of the stack, behind its length.
+    // The line is at the top of the stack, behind its length, and then the name, behind its own.
     let line = &line[..line.len().min(LONGEST)];
-    let room = (size_of::<usize>() + line.len()).next_multiple_of(16);
+    let name_length = u8::try_from(name.len()).map_err(|_| Problem::TooLarge)?;
+    let room = (size_of::<usize>() + line.len() + 1 + name.len()).next_multiple_of(16);
     let argument = STACK.end - room;
     let slot = slots.next().ok_or(Problem::TooLarge)?;
     let pages = (STACK.end - STACK.start) / PAGE;
@@ -236,17 +239,29 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
     load_pages(slot, STACK.start, pages, rights, |there| {
         let (length, bytes) = there[argument - STACK.start..].split_at_mut(size_of::<usize>());
         length.copy_from_slice(&line.len().to_le_bytes());
-        bytes[..line.len()].copy_from_slice(line);
+        let (there, bytes) = bytes.split_at_mut(line.len());
+        there.copy_from_slice(line);
+        bytes[0] = name_length;
+        bytes[1..][..name.len()].copy_from_slice(name);
     })?;
 
     for (to, from, rights) in [
         (slot::CAP_TABLE, TABLE, right::READ | right::WRITE),
+        (slot::ADDRESS_SPACE, SPACE, right::MAP),
         (slot::THREAD, THREAD, right::CONTROL),
         (TIMER_NOTIFICATION, TIMER, right::SIGNAL | right::WAIT),
         (CALLED_BY_WATCHER, LIFE, right::RECEIVE),
     ] {
         copy_into(TABLE, to, from, rights)?;
     }
+    // Memory cannot be copied, as only one can have it.
+    retype(MEMORY, kind::UNTYPED, GIVEN, started::MEMORY_PAGES)?;
+    table(
+        operation::CAP_TABLE_MOVE,
+        TABLE,
+        [started::MEMORY, GIVEN, 0, 0],
+    )?;
+    copy_into(TABLE, started::RANDOM, slot::RANDOM, right::SEND)?;
     give_to_program(TABLE, slot::ENDPOINT)?;
     if inspect(FILES).is_ok() {
         copy_into(TABLE, started::FILES, FILES, right::SEND)?;
@@ -297,6 +312,13 @@ fn serve(terminal: &mut Terminal) -> Result<End, Ended> {
             let count = terminal.typed.take(&mut bytes);
             if count > 0 || terminal.input_over {
                 is_reading = false;
+                // The Enter key sends a carriage return, and programs look for the end of a line. The
+                // input of a command can be a file, which stays as it is.
+                if !terminal.is_commanded {
+                    for byte in bytes.iter_mut().filter(|byte| **byte == b'\r') {
+                        *byte = b'\n';
+                    }
+                }
                 let [a, b, c, d] = words(&bytes);
                 let _ = reply(READING, [count, a, b, c, d]);
             }

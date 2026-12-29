@@ -1,0 +1,25 @@
+# Programs with Rust's standard library, one for each file in src/bin/. `make std-program` builds one.
+[workspace]
+
+[package]
+name = "std-programs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+program = { path = "../../program", default-features = false }
+# Only `crates` and `checks` use these, and what a program does not use is not in its file.
+getrandom = "0.4"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+# Only the message of a panic says where that was.
+strip = true

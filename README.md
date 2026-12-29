@@ -155,6 +155,10 @@ The shell on the serial line asks for a password if the kernel is built with
 That one is unencrypted, so use it only on a network that you trust. The same goes for network
 boot, which has no authentication.
 
+`make std-program PROGRAM=notes` builds an ordinary Rust program with the standard library, with
+threads, files and crates from crates.io, for the shell's `run`. See
+[AGENTS.md](AGENTS.md#programs-with-the-standard-library).
+
 The shell's `run` starts programs built into the image. The filesystem library runs on the host,
 and there is no way yet to send a program to the running system.
 

@@ -1,7 +1,7 @@
 # The file server: it has the files on the SD card, and capabilities for them.
 [package]
 name = "files"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 build = "../program/link.rs"

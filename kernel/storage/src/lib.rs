@@ -119,6 +119,13 @@ fn error_of(error: fs::Error) -> Error {
     }
 }
 
+fn kind_of(kind: Kind) -> usize {
+    match kind {
+        Kind::File => files::FILE,
+        Kind::Directory => files::DIRECTORY,
+    }
+}
+
 fn find_volume<D: BlockDevice>(mut disk: D) -> Result<Partition<D>, Problem> {
     let mut table = [0; 512];
     disk.read(0, &mut table).map_err(|_| Problem::Failed)?;
@@ -213,14 +220,14 @@ impl<S: Source> Storage<S> {
             return Ok(Answer::done());
         }
         let (directory, start) = match (&mut opened.thing, request) {
-            (Thing::Directory(id, name), files::NAME..=files::ENTRY_NAME) => (*id, name),
+            (Thing::Directory(id, name), files::NAME..=files::ABOUT) => (*id, name),
             (Thing::Reading(reading), files::READ) => return reading.read(volume, a2),
             (Thing::Writing(draft), files::WRITE) => {
                 volume.append(draft, bytes).map_err(error_of)?;
                 return Ok(Answer::done());
             }
             (Thing::Writing(_), files::COMMIT) => return self.commit(label),
-            (_, files::NAME..=files::ENTRY_NAME | files::READ..=files::COMMIT) => {
+            (_, files::NAME..=files::ABOUT | files::READ..=files::COMMIT) => {
                 return Err(Error::WrongKind);
             }
             _ => return Ok(Answer::new([0; 5])),
@@ -233,10 +240,7 @@ impl<S: Source> Storage<S> {
                 return Ok(Answer::new(match entry {
                     None => [DONE, 0, 0, 0, 0],
                     Some((number, entry)) => {
-                        let kind = match entry.kind {
-                            Kind::File => files::FILE,
-                            Kind::Directory => files::DIRECTORY,
-                        };
+                        let kind = kind_of(entry.kind);
                         [DONE, number as usize, kind, entry.size, entry.name.len()]
                     }
                 }));
@@ -273,6 +277,12 @@ impl<S: Source> Storage<S> {
             _ => Ok([parent.as_str(), "/", name].concat()),
         };
 
+        if request == files::ABOUT {
+            let path = path(name)?;
+            let entry = volume.metadata(&path).map_err(error_of)?;
+            let message = [DONE, 0, kind_of(entry.kind), entry.size, 0];
+            return Ok(Answer::new(message));
+        }
         let changes = !matches!(request, files::OPEN | files::OPEN_DIRECTORY);
         if changes && opened.read_only {
             return Err(Error::ReadOnly);

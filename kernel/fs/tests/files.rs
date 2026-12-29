@@ -63,7 +63,12 @@ fn refuses_invalid_names_and_operations() {
     assert_eq!(fs.put("/b", b""), Err(Error::IsDirectory));
     assert_eq!(fs.put("/a/x", b""), Err(Error::NotDirectory));
     assert_eq!(fs.put("/c/x", b""), Err(Error::NotFound));
-    assert_eq!(fs.rename("/a", "/b"), Err(Error::AlreadyExists));
+    assert_eq!(fs.rename("/a", "/b"), Err(Error::IsDirectory));
+    assert_eq!(fs.rename("/b", "/a"), Err(Error::NotDirectory));
+    fs.mkdir("/c").unwrap();
+    assert_eq!(fs.rename("/b", "/c"), Err(Error::AlreadyExists));
+    fs.remove("/c").unwrap();
+    assert_eq!(fs.rename("/a", "/a"), Ok(()));
     assert_eq!(fs.list("/a"), Err(Error::NotDirectory));
     assert_eq!(fs.read("/a", usize::MAX, &mut [0; 1]), Ok(0));
     assert_eq!(fs.write("/a", usize::MAX, &[0]), Err(Error::FileTooLarge));
@@ -361,6 +366,88 @@ fn interrupt_every_write_and_flush() {
         fs.append(&mut draft, &new[3..])?;
         fs.finish(draft).map_err(|(error, _)| error)
     });
+}
+
+/// Whatever cuts it off, there is the old file with the new one beside it, or only the new one in its
+/// place. That takes one sector of the table or two.
+#[test]
+fn interrupt_a_rename_that_replaces() {
+    let new = vec![7; 13 * BLOCK_SIZE];
+    for between in [0, 4] {
+        let mut image = vec![0; 32 * BLOCK_SIZE];
+        let mut fs = FileSystem::format(disk(&mut image)).unwrap();
+        fs.put("/file", b"old").unwrap();
+        for i in 0..between {
+            fs.mkdir(&format!("/{i}")).unwrap();
+        }
+        fs.put("/new", &new).unwrap();
+        drop(fs);
+        for torn in TORN {
+            let mut whole = None;
+            let mut old_ones = 0;
+            for remaining in 0..30 {
+                let mut bytes = image.clone();
+                let mut fs = FileSystem::mount(Cut {
+                    disk: disk(&mut bytes),
+                    remaining,
+                    torn,
+                })
+                .unwrap();
+                let result = fs.rename("/new", "/file");
+                drop(fs);
+                let mut fs = FileSystem::mount(disk(&mut bytes))
+                    .unwrap_or_else(|error| panic!("{torn:?} at {remaining}: {error:?}"));
+                let count = fs.list("/").unwrap().len() - between;
+                if contents(&mut fs, "/file") == new {
+                    assert_eq!((count, fs.free_blocks()), (1, 30 - 14));
+                } else {
+                    assert_eq!(result, Err(Error::Device(block::Error::Io)));
+                    assert_eq!((count, fs.free_blocks()), (2, 30 - 15));
+                    assert_eq!(contents(&mut fs, "/file"), b"old");
+                    assert_eq!(contents(&mut fs, "/new"), new);
+                    old_ones += 1;
+                }
+                if result.is_ok() {
+                    whole = Some(remaining);
+                    break;
+                }
+            }
+            // The copies, a flush, the log and a flush, then the table, a flush, the log and a flush.
+            let sectors = if between == 0 { 1 } else { 2 };
+            assert_eq!(whole, Some(2 * sectors + 6), "{torn:?}");
+            assert!(old_ones > sectors);
+        }
+    }
+}
+
+#[test]
+fn a_rename_replaces_only_what_nobody_holds() {
+    let mut bytes = vec![0; 32 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut bytes)).unwrap();
+    let free = fs.free_blocks();
+    fs.put("/a", b"new").unwrap();
+    fs.put("/b", b"old").unwrap();
+    let held = fs.open("/b", Kind::File).unwrap();
+    assert_eq!(fs.rename("/a", "/b"), Err(Error::Busy));
+    fs.close(held);
+    // Who reads the one that moves goes on with it.
+    let held = fs.open("/a", Kind::File).unwrap();
+    fs.rename("/a", "/b").unwrap();
+    assert_eq!(fs.path(held), "/b");
+    let mut data = [0; BLOCK_SIZE];
+    assert_eq!(fs.read_block(held, 0, &mut data), Ok(3));
+    assert_eq!(&data[..3], b"new");
+    fs.close(held);
+    assert_eq!(fs.free_blocks(), free - 1);
+    // One that is still written takes the place of whatever is there in the end.
+    let mut draft = fs.create("/b").unwrap();
+    fs.append(&mut draft, b"newer").unwrap();
+    fs.put("/c", b"other").unwrap();
+    fs.rename("/c", "/b").unwrap();
+    finish(&mut fs, draft);
+    assert_eq!(contents(&mut fs, "/b"), b"newer");
+    fs.remove("/b").unwrap();
+    assert_eq!(fs.free_blocks(), free);
 }
 
 fn finish<D: BlockDevice>(fs: &mut FileSystem<D>, draft: Draft) {

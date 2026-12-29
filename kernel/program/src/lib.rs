@@ -11,7 +11,6 @@ pub mod version;
 
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::panic::PanicInfo;
 
 use abi::{Error, console, ethernet, operation, right, slot};
 
@@ -486,6 +485,7 @@ fn start_shell_instance(
     retype(slot::UNTYPED, abi::kind::UNTYPED, LABELLED, PAGES)?;
     let memory = [slot::MEMORY, LABELLED, 0, 0];
     self::table(operation::CAP_TABLE_MOVE, table, memory)?;
+    copy_into(table, slot::RANDOM, slot::ENTROPY_ENDPOINT, right::SEND)?;
     for (to, from, number) in [
         (slot::ENDPOINT, terminal_endpoint, terminal_label),
         (slot::NETWORK, slot::NETWORK_ENDPOINT, abi::network::OPENER),
@@ -602,8 +602,9 @@ pub fn bytes(words: [usize; 4]) -> [u8; console::MOST] {
     bytes
 }
 
+#[cfg(feature = "panic-handler")]
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
     // The console server itself cannot, and only ends.
     let _ = writeln!(Server, "{info}");
     exit(101)

@@ -258,6 +258,8 @@ pub mod slot {
     pub const MEMORY: usize = 7;
     /// The root of the volume, by the file server.
     pub const FILES: usize = 56;
+    /// Of a shell, for the programs that it starts: the entropy server.
+    pub const RANDOM: usize = 60;
 }
 
 /// What the console server is asked, in a1. It answers anything else with 0.
@@ -458,7 +460,7 @@ pub mod files {
     /// The same, but it begins as the file that is there.
     pub const EXTEND: usize = 5;
     pub const REMOVE: usize = 6;
-    /// The name is two, with a 0 between them.
+    /// The name is two, with a 0 between them. A file takes the place of another at once.
     pub const RENAME: usize = 7;
     pub const MAKE_DIRECTORY: usize = 8;
     /// Of a directory. a2 has the number of an entry, or 0. Answers with that of the next one, or with 0
@@ -468,6 +470,9 @@ pub mod files {
     pub const DIRECTORY: usize = 2;
     /// Answers with bytes of the name of the entry whose number is in a2, from the place in a3.
     pub const ENTRY_NAME: usize = 10;
+    /// Answers with the kind and size of what has this name, in a3 and a4, as `LIST` does. Without a name
+    /// that is the directory itself.
+    pub const ABOUT: usize = 11;
 
     /// Answers with bytes of a file from the offset in a2, as many as there are.
     pub const READ: usize = 16;

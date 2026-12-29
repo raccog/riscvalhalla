@@ -52,6 +52,11 @@ struct Test<'a> {
 }
 
 fn with_heap(seed: u64, has_tagging: bool, run: impl FnOnce(Test)) {
+    with_heap_of(SIZE, seed, has_tagging, run)
+}
+
+/// It can grow up to `SIZE`.
+fn with_heap_of(size: usize, seed: u64, has_tagging: bool, run: impl FnOnce(Test)) {
     // Not zeroed, as the heap does not depend on that.
     let mut memory = Box::new(Memory([0xa5; SIZE]));
     let start = memory.0.as_mut_ptr();
@@ -63,7 +68,7 @@ fn with_heap(seed: u64, has_tagging: bool, run: impl FnOnce(Test)) {
         has_tagging,
     };
     // SAFETY: nothing else uses it until `memory` goes.
-    let heap = unsafe { Heap::new(start, SIZE, fake) };
+    let heap = unsafe { Heap::new(start, size, fake) };
     run(Test { heap, tags: &tags });
 }
 
@@ -127,7 +132,7 @@ impl Test<'_> {
         let (mut at, mut before, mut in_use) = (0, 0, 0);
         let mut free = Vec::new();
         let mut last_was_free = false;
-        while at < SIZE {
+        while at < self.heap.size {
             let block = self.heap.block(at);
             assert_eq!(block.before, before);
             assert!(block.size >= SMALLEST);
@@ -140,7 +145,8 @@ impl Test<'_> {
             }
             (at, before) = (block.end(), block.size);
         }
-        assert_eq!((at, in_use), (SIZE, pieces));
+        assert_eq!((at, in_use), (self.heap.size, pieces));
+        assert_eq!(self.heap.last, at - before);
         let mut listed = Vec::new();
         let (mut at, mut previous) = (self.heap.first, NONE);
         while at != NONE {
@@ -199,6 +205,46 @@ fn does_random_things() {
     assert!(refused > 100 && aligned > 1000, "{refused} {aligned}");
 }
 
+#[test]
+fn grows() {
+    for seed in 1..=300 {
+        let has_tagging = seed % 4 != 0;
+        let sizes = [0, 16, 32, 512];
+        with_heap_of(sizes[seed as usize % 4], seed, has_tagging, |mut test| {
+            let random = Cell::new(seed.wrapping_mul(0xd129_1c4e_9b2f_6a35) | 1);
+            let below = |limit| next(&random) % limit;
+            let mut pieces: Vec<Piece> = Vec::new();
+            while test.heap.size < SIZE {
+                match below(4) {
+                    0 | 1 => pieces.extend(test.allocate(1 + below(400), 8, below(256) as u8)),
+                    2 if !pieces.is_empty() => {
+                        let piece = pieces.swap_remove(below(pieces.len()));
+                        test.free(&piece);
+                    }
+                    _ => {
+                        let more = (1 + below(40)) * GRANULE;
+                        // SAFETY: all of `SIZE` is there for the heap.
+                        unsafe { test.heap.grow(more.min(SIZE - test.heap.size)) };
+                        if SIZE - test.heap.size < SMALLEST {
+                            break;
+                        }
+                    }
+                }
+                if test.heap.first != NONE || !pieces.is_empty() {
+                    test.check(&pieces, has_tagging);
+                }
+            }
+            for piece in pieces.drain(..) {
+                test.free(&piece);
+            }
+            // All is one piece again.
+            pieces.extend(test.allocate(test.heap.size - HEADER, 1, 0));
+            assert_eq!(pieces.len(), 1);
+            test.check(&pieces, has_tagging);
+        });
+    }
+}
+
 /// A pointer from before is wrong for whoever has the memory next.
 #[test]
 fn changes_the_tag_of_used_memory() {
@@ -221,7 +267,7 @@ fn refuses_what_it_cannot_free() {
         // SAFETY: it does not get to the memory.
         let result = catch_unwind(AssertUnwindSafe(|| unsafe { test.heap.free(memory) }));
         let panic = result.unwrap_err();
-        assert_eq!(*panic.downcast::<&str>().unwrap(), expected);
+        assert_eq!(*panic.downcast::<String>().unwrap(), expected);
     }
     const NOT_IN_USE: &str = "freed what is not in use";
     const NOT_FROM_IT: &str = "freed what is not from the heap";

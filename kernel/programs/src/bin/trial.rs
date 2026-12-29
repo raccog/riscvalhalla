@@ -15,7 +15,9 @@ use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot, slots};
 use program::files::{Directory, Problem};
 use program::memory::{Allocator, Memory};
 use program::network::{self, Port};
-use program::started::{CALLED_BY_WATCHER, FILES, PORT, TIMER_NOTIFICATION, end, line};
+use program::started::{
+    CALLED_BY_WATCHER, FILES, MEMORY, PORT, RANDOM, TIMER_NOTIFICATION, end, line, name,
+};
 use program::{
     Server, bind_thread, call, call_with, copy, exit, inspect, print, read, set_timer, time, wait,
 };
@@ -26,18 +28,20 @@ static mut ZEROED: [usize; 1000] = [0; 1000];
 
 /// So that the shell has to load memory with tags.
 #[unsafe(link_section = ".tagged")]
-static MEMORY: Memory<{ 300 << 10 }> = Memory::new();
+static TAGGED: Memory<{ 300 << 10 }> = Memory::new();
 #[global_allocator]
 // SAFETY: it is in that section, and nothing else uses it.
-static ALLOCATOR: Allocator = unsafe { Allocator::new(&MEMORY) };
+static ALLOCATOR: Allocator = unsafe { Allocator::new(&TAGGED) };
 
-program::version!("0.4.0");
+program::version!("0.5.0");
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
     // SAFETY: that is what the shell has put there.
     let line = unsafe { line(argument) };
     let (what, rest) = line.split_at(line.iter().position(|&b| b == b' ').unwrap_or(line.len()));
+    // SAFETY: the same.
+    assert_eq!(unsafe { name(argument) }, b"trial");
     match what {
         b"check" => check(),
         b"end" => end(rest.len()),
@@ -269,7 +273,10 @@ fn check() -> ! {
     for slot in 0..70 {
         let expected = match slot {
             slot::CAP_TABLE => has(kind::CAP_TABLE, right::READ | right::WRITE),
+            slot::ADDRESS_SPACE => has(kind::ADDRESS_SPACE, right::MAP),
             slot::THREAD => has(kind::THREAD, right::CONTROL),
+            MEMORY => has(kind::UNTYPED, right::RETYPE),
+            RANDOM => has(kind::ENDPOINT, right::SEND),
             TIMER_NOTIFICATION => has(kind::NOTIFICATION, right::SIGNAL | right::WAIT),
             slot::ENDPOINT => has(kind::ENDPOINT, right::SEND),
             CALLED_BY_WATCHER => has(kind::ENDPOINT, right::RECEIVE),

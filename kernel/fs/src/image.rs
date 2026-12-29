@@ -16,7 +16,7 @@ fs-image mkdir IMAGE PATH           make a directory
 fs-image put IMAGE HOST_FILE PATH   copy into the image, replacing a file
 fs-image get IMAGE PATH HOST_FILE   copy out to a new host file
 fs-image cat IMAGE PATH             write file contents to stdout
-fs-image mv IMAGE FROM TO           move without replacing
+fs-image mv IMAGE FROM TO           move, replacing a file
 fs-image truncate IMAGE PATH SIZE   resize in bytes, zero-fill if growing
 fs-image rm IMAGE PATH              remove a file or an empty directory
 

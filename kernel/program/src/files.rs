@@ -113,6 +113,17 @@ impl Entry {
 impl Directory {
     /// The name is all these together. What is given goes into the slot `accept`, which has to be empty.
     fn ask(self, request: usize, flags: usize, name: &[&[u8]], accept: usize) -> Result<usize> {
+        self.ask_all(request, flags, name, accept)
+            .map(|answer| answer[1])
+    }
+
+    fn ask_all(
+        self,
+        request: usize,
+        flags: usize,
+        name: &[&[u8]],
+        accept: usize,
+    ) -> Result<Message> {
         let mut part = [0; MOST];
         let mut count = 0;
         for &byte in name.iter().copied().flatten() {
@@ -125,7 +136,13 @@ impl Directory {
         }
         let mut message = with_bytes(request, &part[..count]);
         message[0] += flags << 16;
-        ask(self.0, message, accept).map(|(answer, _)| answer[1])
+        ask(self.0, message, accept).map(|(answer, _)| answer)
+    }
+
+    /// Whether what has this name is a directory, and the size of a file.
+    pub fn about(self, name: &[&[u8]]) -> Result<(bool, usize)> {
+        let [_, _, kind, size, _] = self.ask_all(ABOUT, 0, name, 0)?;
+        Ok((kind == DIRECTORY, size))
     }
 
     /// Returns a file to read, and its size.

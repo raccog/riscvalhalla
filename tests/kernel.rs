@@ -435,6 +435,7 @@ fn runs_commands() {
 11  thread        control
 17  answer        send
 56  endpoint      send
+60  endpoint      send
 ";
     assert_eq!(session.run("caps\r"), caps);
     let uptime = session.run("uptime\r");
@@ -477,7 +478,7 @@ fn runs_programs() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let caps = session.run("caps\r");
-    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.4.0\n";
+    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.5.0\n";
     assert_eq!(session.run("run\r"), format!("run\n{list}"));
     assert_eq!(
         session.run("run x a\r"),
@@ -732,7 +733,11 @@ fn has_files_on_a_card() {
         ("rm ..", "that cannot be a name"),
         ("rm /", "that cannot be a name"),
         ("mkdir notes", "there is something with that name"),
-        ("mv notes programs", "there is something with that name"),
+        (
+            "mv notes programs",
+            "that is not a file, or not a directory",
+        ),
+        ("mv programs a/b", "there is no such file or directory"),
         ("mv notes", "that cannot be a name"),
     ] {
         assert_eq!(session.says(command), format!("{problem}\n"), "{command}");
@@ -754,6 +759,192 @@ fn has_files_on_a_card() {
     );
     volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
     volume.tool("check", &[]);
+}
+
+/// Programs with Rust's standard library, on a card. `make kernel-tests` builds them.
+fn volume_with_std(name: &str) -> Volume {
+    let volume = Volume::new(name);
+    volume.tool("create", &["8"]);
+    volume.tool("mkdir", &["/programs"]);
+    for program in ["notes", "checks", "crates"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/std-tests/bin");
+        let file = file.join(program);
+        assert!(file.exists(), "no {program}; `make kernel-tests` builds it");
+        volume.tool(
+            "put",
+            &[file.to_str().unwrap(), &format!("/programs/{program}")],
+        );
+    }
+    volume
+}
+
+/// Runs these, where each is to say that all is well and nothing else, and none is to use anything up.
+fn checks(name: &str, arguments: &[&str]) {
+    for tagging in [false, true] {
+        let volume = volume_with_std(name);
+        let start = if tagging { system_with_tags } else { system };
+        let system = start(&load("kernel-login.elf"));
+        let mut session = Session::with_system(system, Some(volume.card()));
+        session.run(&format!("{}\r", password()));
+        // The shell keeps the memory that it reads programs into.
+        session.says("run notes");
+        let caps = session.says("caps");
+        for argument in arguments {
+            let said = session.says(&format!("run checks {argument}"));
+            assert_eq!(said, "all is as it should be\n", "{argument}, {tagging}");
+        }
+        assert_eq!(session.says("caps"), caps);
+        volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
+        volume.tool("check", &[]);
+    }
+}
+
+#[test]
+fn std_has_files() {
+    // The second time there is what the first left.
+    checks("std-files", &["files", "files"]);
+}
+
+#[test]
+fn std_has_threads() {
+    checks("std-threads", &["threads", "time", "threads"]);
+}
+
+#[test]
+fn std_has_memory_for_long() {
+    checks("std-memory", &["memory", "many 3000"]);
+}
+
+/// What programs say with it, and each way to end.
+fn run_programs_with_std(name: &str, tagging: bool) {
+    const WELL: &str = "all is as it should be\n";
+    let volume = volume_with_std(name);
+    let start = if tagging { system_with_tags } else { system };
+    let system = start(&load("kernel-login.elf"));
+    let mut session = Session::with_system(system, Some(volume.card()));
+    session.run(&format!("{}\r", password()));
+    assert!(session.says("run").contains(", notes"));
+    assert_eq!(session.says("run notes"), "5050\n\n");
+    // The shell keeps the memory that it reads programs into.
+    let caps = session.says("caps");
+    assert_eq!(session.says("cat /data/notes/total.txt"), "5050\n");
+    let said = session.says("run crates");
+    assert!(
+        said.starts_with("{\"name\":\"Nexys A7\",\"cores\":2,"),
+        "{said}"
+    );
+    assert!(said.ends_with("\n2 threads, 399999\n"), "{said}");
+    let said = session.says("run checks basics a  bc");
+    let lines = ["x".repeat(40), "y".repeat(31)].join("\n");
+    let expected = format!("[\"a\", \"bc\"]\n{lines}\nthis goes to the same place\n{WELL}");
+    assert_eq!(said, expected);
+    let ninth = "the ninth: too many threads, too little memory, or too large a stack\n";
+    assert_eq!(
+        session.says("run checks nine"),
+        format!("{ninth}{ninth}{WELL}")
+    );
+    // The simulator has no generator.
+    let said = session.says("run checks random");
+    assert!(said.starts_with("no random numbers: "), "{said}");
+    type_in(&mut session.harts.current().bus, "run checks read\rab c\r");
+    assert!(session.until("\n> ").contains("got \"ab c\"\n"));
+
+    assert_eq!(session.says("run checks code"), "it ended with 7\n");
+    assert_eq!(session.says("run checks exit 200"), "it ended with 200\n");
+    for place in ["", " thread"] {
+        let said = session.says(&format!("run checks panic{place}"));
+        assert!(said.contains(" panicked at src/bin/checks.rs:"), "{said}");
+        assert!(
+            said.ends_with("\nas it was told\nit ended with 101\n"),
+            "{said}"
+        );
+        for (what, why) in [
+            ("abort", "illegal instruction"),
+            ("crash", "load page fault"),
+            ("deep", "store page fault"),
+        ] {
+            let said = session.says(&format!("run checks {what}{place}"));
+            assert!(said.contains(&format!("was stopped: {why}")), "{said}");
+            assert!(said.ends_with("\nit crashed\n"), "{said}");
+        }
+        let said = session.says(&format!("run checks freed{place}"));
+        if tagging {
+            assert!(said.contains("was stopped: wrong memory tag"), "{said}");
+            assert!(said.ends_with("\nit crashed\n"), "{said}");
+        } else {
+            assert!(said.starts_with("nobody noticed"), "{said}");
+        }
+        let said = session.says(&format!("run checks leave{place}"));
+        assert!(said.ends_with("it ended with 101\n"), "{said}");
+        assert_eq!(session.says("cat /data/checks/kept"), "old\n");
+    }
+    let said = session.says("run checks huge");
+    assert!(
+        said.starts_with("memory allocation of 104857600 bytes failed\n"),
+        "{said}"
+    );
+
+    // Ctrl-C, whatever all its threads do and hold.
+    for (what, says) in [("busy", "all are busy\n"), ("all", " KiB\n")] {
+        for _ in 0..3 {
+            type_in(
+                &mut session.harts.current().bus,
+                &format!("run checks {what}\r"),
+            );
+            session.until(says);
+            let start = session.time();
+            assert_eq!(session.run("\x03"), "^C\n");
+            let time = session.time() - start;
+            // The board has more than 10,000,000 instructions in a second.
+            assert!(time < 1_000_000, "{time}");
+        }
+    }
+    assert_eq!(
+        session.says("run checks basics").lines().last(),
+        Some(WELL.trim_end())
+    );
+    assert_eq!(session.says("caps"), caps);
+}
+
+#[test]
+fn runs_programs_with_std() {
+    run_programs_with_std("std", false);
+}
+
+#[test]
+fn runs_programs_with_std_and_tags() {
+    run_programs_with_std("std-tags", true);
+}
+
+#[test]
+fn std_goes_on_without_files() {
+    let volume = volume_with_std("std-none");
+    let mut session = Session::log_in(Some(volume.card()));
+    // It is started from the card, and then there is none.
+    type_in(&mut session.harts.current().bus, "run checks no-card\r");
+    session.until("without the card\n");
+    session.slot().take_card();
+    let said = session.run("\r");
+    let error = "the card cannot be read or written\n";
+    assert_eq!(said, format!("{error}all is as it should be\n"));
+}
+
+/// Nothing of the kernel's, of the servers' memory or of the volume is used up.
+#[test]
+fn runs_programs_with_std_often() {
+    let volume = volume_with_std("std-often");
+    let mut session = Session::log_in(Some(volume.card()));
+    let copy = |session: &mut Session| {
+        let bytes = session.slot().card().unwrap().clone().into_bytes().unwrap();
+        volume.write(&bytes);
+        String::from_utf8(volume.tool("check", &[])).unwrap()
+    };
+    assert_eq!(session.says("run notes"), "5050\n\n");
+    let before = copy(&mut session);
+    for _ in 0..300 {
+        assert_eq!(session.says("run notes"), "5050\n\n");
+    }
+    assert_eq!(copy(&mut session), before);
 }
 
 /// At each write of a program that replaces a file, the power goes.

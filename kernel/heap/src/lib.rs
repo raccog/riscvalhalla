@@ -111,6 +111,8 @@ pub struct Heap<T> {
     size: usize,
     /// Free, or `NONE`.
     first: usize,
+    /// The block at the end, if there are any.
+    last: usize,
     /// Whether there are blocks yet. A static cannot make them.
     is_ready: bool,
     tags: T,
@@ -126,6 +128,7 @@ impl<T: Tags> Heap<T> {
             start,
             size,
             first: NONE,
+            last: 0,
             is_ready: false,
             tags,
         }
@@ -155,6 +158,59 @@ impl<T: Tags> Heap<T> {
             at = self.links(at).next;
         }
         best.map_or(ptr::null_mut(), |(block, gap)| self.take(block, gap, size))
+    }
+
+    /// The heap goes on for so many bytes more.
+    ///
+    /// # Safety
+    ///
+    /// As for `new`, of the memory right behind the heap.
+    pub unsafe fn grow(&mut self, bytes: usize) {
+        assert!(bytes.is_multiple_of(GRANULE));
+        let end = self.size;
+        self.size += bytes;
+        if !self.is_ready || bytes == 0 {
+            return;
+        }
+        if end < SMALLEST {
+            self.make_first_block();
+            return;
+        }
+        let last = self.block(self.last);
+        if last.used && bytes < SMALLEST {
+            // Too little for a block, so nobody gets it.
+            self.size = end;
+            return;
+        }
+        let block = if last.used {
+            Block {
+                at: end,
+                size: bytes,
+                used: false,
+                before: last.size,
+                tag: 0,
+            }
+        } else {
+            self.unlink(last.at);
+            Block {
+                size: last.size + bytes,
+                ..last
+            }
+        };
+        self.add_free(block);
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// How much is free right at the end, where what `grow` adds comes behind it.
+    pub fn free_at_end(&self) -> usize {
+        if !self.is_ready || self.size < SMALLEST {
+            return self.size;
+        }
+        let last = self.block(self.last);
+        if last.used { 0 } else { last.size }
     }
 
     fn make_first_block(&mut self) {
@@ -224,15 +280,28 @@ impl<T: Tags> Heap<T> {
     ///
     /// Nothing uses the memory any more.
     pub unsafe fn free(&mut self, memory: *mut u8) {
+        // SAFETY: the caller says so.
+        if let Err(problem) = unsafe { self.try_free(memory) } {
+            panic!("{problem}")
+        }
+    }
+
+    /// The same, but it says what is wrong instead of panicking.
+    ///
+    /// # Safety
+    ///
+    /// The same.
+    pub unsafe fn try_free(&mut self, memory: *mut u8) -> Result<(), &'static str> {
         let place = with_tag(memory, 0).addr().wrapping_sub(self.start.addr());
         let is_place =
             self.is_ready && (HEADER..self.size).contains(&place) && place.is_multiple_of(GRANULE);
-        assert!(is_place, "freed what is not from the heap");
+        if !is_place {
+            return Err("freed what is not from the heap");
+        }
         let mut block = self.block(place - HEADER);
-        assert!(
-            block.used && block.tag == tag_of(memory),
-            "freed what is not in use"
-        );
+        if !block.used || block.tag != tag_of(memory) {
+            return Err("freed what is not in use");
+        }
         if block.tag != 0 {
             // SAFETY: all of the block but its header.
             unsafe {
@@ -260,6 +329,7 @@ impl<T: Tags> Heap<T> {
             }
         }
         self.add_free(block);
+        Ok(())
     }
 
     fn pointer(&self, at: usize) -> *mut u8 {
@@ -295,6 +365,8 @@ impl<T: Tags> Heap<T> {
                 let tag = (*next).before.other();
                 (*next).before = Packed::new(block.size, tag);
             }
+        } else {
+            self.last = block.at;
         }
     }
 

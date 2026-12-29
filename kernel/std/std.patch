@@ -1,0 +1,1244 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3,6 +3,13 @@
+ version = 4
+ 
+ [[package]]
++name = "abi"
++version = "0.1.0"
++dependencies = [
++ "rustc-std-workspace-core",
++]
++
++[[package]]
+ name = "addr2line"
+ version = "0.27.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -142,6 +149,13 @@
+ ]
+ 
+ [[package]]
++name = "heap"
++version = "0.1.0"
++dependencies = [
++ "rustc-std-workspace-core",
++]
++
++[[package]]
+ name = "hermit-abi"
+ version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -237,6 +251,15 @@
+ ]
+ 
+ [[package]]
++name = "program"
++version = "0.1.0"
++dependencies = [
++ "abi",
++ "heap",
++ "rustc-std-workspace-core",
++]
++
++[[package]]
+ name = "r-efi"
+ version = "5.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -280,6 +303,16 @@
+ ]
+ 
+ [[package]]
++name = "runtime"
++version = "0.1.0"
++dependencies = [
++ "abi",
++ "heap",
++ "program",
++ "rustc-std-workspace-core",
++]
++
++[[package]]
+ name = "rustc-demangle"
+ version = "0.1.28"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -347,6 +380,7 @@
+  "r-efi-alloc",
+  "rand",
+  "rand_xorshift",
++ "runtime",
+  "rustc-demangle",
+  "std_detect",
+  "unwind",
+--- a/std/Cargo.toml
++++ b/std/Cargo.toml
+@@ -73,6 +73,9 @@
+ [target.'cfg(target_os = "motor")'.dependencies]
+ moto-rt = { version = "0.17", features = ['rustc-dep-of-std'], public = true }
+ 
++[target.'cfg(target_os = "riscvalhalla")'.dependencies]
++runtime = { path = "../../../../kernel/runtime", features = ["rustc-dep-of-std"], public = true }
++
+ [target.'cfg(target_os = "hermit")'.dependencies]
+ hermit-abi = { version = "0.5.3", features = [
+     'rustc-dep-of-std',
+--- a/std/build.rs
++++ b/std/build.rs
+@@ -34,6 +34,7 @@
+         || target_os == "fuchsia"
+         || (target_vendor == "fortanix" && target_env == "sgx")
+         || target_os == "motor"
++        || target_os == "riscvalhalla"
+         || target_os == "hermit"
+         || target_os == "trusty"
+         || target_os == "l4re"
+--- a/std/src/fs.rs
++++ b/std/src/fs.rs
+@@ -426,7 +426,10 @@
+ #[cfg_attr(not(test), rustc_diagnostic_item = "fs_write")]
+ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
+     fn inner(path: &Path, contents: &[u8]) -> io::Result<()> {
+-        File::create(path)?.write_all(contents)
++        let mut file = File::create(path)?;
++        file.write_all(contents)?;
++        // The file takes its name only at the end, where a drop could not say what went wrong.
++        if cfg!(target_os = "riscvalhalla") { file.sync_all() } else { Ok(()) }
+     }
+     inner(path.as_ref(), contents.as_ref())
+ }
+--- a/std/src/rt.rs
++++ b/std/src/rt.rs
+@@ -30,6 +30,11 @@
+ #[cfg(not(test))]
+ #[rustc_std_internal_symbol]
+ fn __rust_abort() {
++    // The message is shown by now. The shell is to say that the program ended with this, as other
++    // programs do, and not that it crashed.
++    #[cfg(target_os = "riscvalhalla")]
++    crate::sys::exit::exit(101);
++    #[cfg(not(target_os = "riscvalhalla"))]
+     crate::process::abort();
+ }
+ 
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -76,6 +76,10 @@
+         mod hermit;
+         use hermit as imp;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        use riscvalhalla as imp;
++    }
+     target_os = "motor" => {
+         mod motor;
+         use motor as imp;
+--- a/std/src/sys/alloc/riscvalhalla.rs
++++ b/std/src/sys/alloc/riscvalhalla.rs
+@@ -0,0 +1,27 @@
++use super::realloc_fallback;
++use crate::alloc::Layout;
++
++pub unsafe fn alloc(layout: Layout) -> *mut u8 {
++    runtime::memory::allocate(layout)
++}
++
++pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
++    // SAFETY: the caller says that the layout is good.
++    unsafe {
++        let memory = alloc(layout);
++        if !memory.is_null() {
++            memory.write_bytes(0, layout.size());
++        }
++        memory
++    }
++}
++
++pub unsafe fn dealloc(memory: *mut u8, _layout: Layout) {
++    // SAFETY: the caller says that nothing uses it any more.
++    unsafe { runtime::memory::free(memory) }
++}
++
++pub unsafe fn realloc(memory: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++    // SAFETY: the caller says the same.
++    unsafe { realloc_fallback(memory, layout, size) }
++}
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -7,6 +7,7 @@
+     target_family = "windows",
+     target_os = "hermit",
+     target_os = "motor",
++    target_os = "riscvalhalla",
+     target_os = "uefi",
+     target_os = "wasi",
+     target_os = "xous",
+@@ -35,6 +36,10 @@
+     all(target_vendor = "fortanix", target_env = "sgx") => {
+         mod sgx;
+         pub use sgx::*;
++    }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
+     }
+     target_os = "motor" => {
+         mod motor;
+--- a/std/src/sys/args/riscvalhalla.rs
++++ b/std/src/sys/args/riscvalhalla.rs
+@@ -0,0 +1,10 @@
++pub use super::common::Args;
++use crate::ffi::OsString;
++
++/// The program's name, and the words of the line. There are no quotes.
++pub fn args() -> Args {
++    let words = runtime::line().split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
++    // SAFETY: any bytes are an `OsString` here.
++    let own = |word: &[u8]| unsafe { OsString::from_encoded_bytes_unchecked(word.to_vec()) };
++    Args::new([runtime::name()].into_iter().chain(words).map(own).collect())
++}
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -6,6 +6,7 @@
+     target_family = "unix",
+     target_os = "hermit",
+     target_os = "motor",
++    target_os = "riscvalhalla",
+     all(target_vendor = "fortanix", target_env = "sgx"),
+     target_os = "solid_asp3",
+     target_os = "uefi",
+@@ -26,6 +27,12 @@
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::*;
++    }
++    target_os = "riscvalhalla" => {
++        // A map in memory, which is empty at the start.
++        #[path = "sgx.rs"]
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
+     }
+     target_os = "motor" => {
+         mod motor;
+--- a/std/src/sys/exit.rs
++++ b/std/src/sys/exit.rs
+@@ -99,6 +99,7 @@
+             libc::exit(code)
+         },
+         target_os = "motor" => moto_rt::process::exit(code),
++        target_os = "riscvalhalla" => runtime::exit(code),
+         all(target_vendor = "fortanix", target_env = "sgx") => {
+             crate::sys::pal::abi::exit_with_code(code as _)
+         }
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -31,6 +31,10 @@
+         mod hermit;
+         use hermit as imp;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        use riscvalhalla as imp;
++    }
+     target_os = "motor" => {
+         mod motor;
+         use motor as imp;
+--- a/std/src/sys/fs/riscvalhalla.rs
++++ b/std/src/sys/fs/riscvalhalla.rs
+@@ -0,0 +1,529 @@
++use runtime::files::{About, Name, Problem, Reading, Writing, about};
++
++use crate::ffi::OsString;
++use crate::fmt;
++use crate::fs::TryLockError;
++use crate::io::{self, BorrowedCursor, ErrorKind, IoSlice, IoSliceMut, SeekFrom};
++use crate::path::{Component, Path, PathBuf};
++pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
++use crate::sys::time::SystemTime;
++use crate::sys::unsupported;
++
++fn name(path: &Path) -> io::Result<Name> {
++    Name::new(path.as_os_str().as_encoded_bytes()).map_err(error)
++}
++
++/// For what `error_of` finds out more about.
++fn error(problem: Problem) -> io::Error {
++    use runtime::files::Refused::*;
++    let error = match problem {
++        Problem::NoStorage => {
++            return io::const_error!(ErrorKind::Unsupported, "there is no storage");
++        }
++        Problem::Kernel(_) => {
++            return io::const_error!(ErrorKind::Other, "the file server cannot be asked");
++        }
++        Problem::Refused(error) => error,
++    };
++    match error {
++        Closed => io::const_error!(ErrorKind::Other, "the file is closed, as there was an error"),
++        Failed => io::const_error!(ErrorKind::Other, "the card cannot be read or written"),
++        Damaged => io::const_error!(ErrorKind::Other, "the card has no good volume"),
++        WrongKind => io::const_error!(ErrorKind::NotADirectory, "a part of the name is a file"),
++        NotFound => ErrorKind::NotFound.into(),
++        BadName => ErrorKind::InvalidFilename.into(),
++        ReadOnly => ErrorKind::ReadOnlyFilesystem.into(),
++        Busy => ErrorKind::ResourceBusy.into(),
++        AlreadyExists => ErrorKind::AlreadyExists.into(),
++        NotEmpty => ErrorKind::DirectoryNotEmpty.into(),
++        Full => ErrorKind::StorageFull.into(),
++        TooLarge => ErrorKind::FileTooLarge.into(),
++        TooManyOpen => ErrorKind::TooManyOpenFiles.into(),
++        TooDeep => io::const_error!(ErrorKind::InvalidFilename, "directories cannot be that deep"),
++    }
++}
++
++/// For something that is only for files.
++fn error_of(name: &Name, problem: Problem) -> io::Error {
++    if problem == Problem::Refused(runtime::files::Refused::WrongKind)
++        && about(name).is_ok_and(|about| about.is_directory)
++    {
++        return ErrorKind::IsADirectory.into();
++    }
++    error(problem)
++}
++
++const NOT_AT_THE_END: io::Error =
++    io::const_error!(ErrorKind::Unsupported, "a file can only be written at its end");
++
++pub struct File(Opened);
++
++enum Opened {
++    Reading(Reading),
++    Writing(Writing),
++    /// It can do nothing, but some programs open one for `sync_all`.
++    Directory,
++}
++
++#[derive(Copy, Clone, Debug)]
++pub struct FileAttr(About);
++
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
++pub struct FileType {
++    is_directory: bool,
++}
++
++/// There are none.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub struct FilePermissions {
++    readonly: bool,
++}
++
++/// They are not kept.
++#[derive(Copy, Clone, Debug, Default)]
++pub struct FileTimes {}
++
++#[derive(Clone, Debug)]
++pub struct OpenOptions {
++    read: bool,
++    write: bool,
++    append: bool,
++    truncate: bool,
++    create: bool,
++    create_new: bool,
++}
++
++#[derive(Debug)]
++pub struct DirBuilder {}
++
++pub struct ReadDir {
++    path: PathBuf,
++    entries: crate::vec::IntoIter<(OsString, About)>,
++}
++
++pub struct DirEntry {
++    parent: PathBuf,
++    name: OsString,
++    about: About,
++}
++
++impl FileAttr {
++    pub fn size(&self) -> u64 {
++        self.0.size as u64
++    }
++
++    pub fn perm(&self) -> FilePermissions {
++        FilePermissions { readonly: false }
++    }
++
++    pub fn file_type(&self) -> FileType {
++        FileType { is_directory: self.0.is_directory }
++    }
++
++    pub fn modified(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++
++    pub fn accessed(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++
++    pub fn created(&self) -> io::Result<SystemTime> {
++        unsupported()
++    }
++}
++
++impl FilePermissions {
++    pub fn readonly(&self) -> bool {
++        self.readonly
++    }
++
++    pub fn set_readonly(&mut self, readonly: bool) {
++        self.readonly = readonly;
++    }
++}
++
++impl FileTimes {
++    pub fn set_accessed(&mut self, _t: SystemTime) {}
++    pub fn set_modified(&mut self, _t: SystemTime) {}
++}
++
++impl FileType {
++    pub fn is_dir(&self) -> bool {
++        self.is_directory
++    }
++
++    pub fn is_file(&self) -> bool {
++        !self.is_directory
++    }
++
++    pub fn is_symlink(&self) -> bool {
++        false
++    }
++}
++
++impl fmt::Debug for ReadDir {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Debug::fmt(&self.path, f)
++    }
++}
++
++impl Iterator for ReadDir {
++    type Item = io::Result<DirEntry>;
++
++    fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        let (name, about) = self.entries.next()?;
++        Some(Ok(DirEntry { parent: self.path.clone(), name, about }))
++    }
++}
++
++impl DirEntry {
++    pub fn path(&self) -> PathBuf {
++        self.parent.join(&self.name)
++    }
++
++    pub fn file_name(&self) -> OsString {
++        self.name.clone()
++    }
++
++    pub fn metadata(&self) -> io::Result<FileAttr> {
++        Ok(FileAttr(self.about))
++    }
++
++    pub fn file_type(&self) -> io::Result<FileType> {
++        Ok(FileAttr(self.about).file_type())
++    }
++}
++
++impl OpenOptions {
++    pub fn new() -> OpenOptions {
++        OpenOptions {
++            read: false,
++            write: false,
++            append: false,
++            truncate: false,
++            create: false,
++            create_new: false,
++        }
++    }
++
++    pub fn read(&mut self, read: bool) {
++        self.read = read;
++    }
++    pub fn write(&mut self, write: bool) {
++        self.write = write;
++    }
++    pub fn append(&mut self, append: bool) {
++        self.append = append;
++    }
++    pub fn truncate(&mut self, truncate: bool) {
++        self.truncate = truncate;
++    }
++    pub fn create(&mut self, create: bool) {
++        self.create = create;
++    }
++    pub fn create_new(&mut self, create_new: bool) {
++        self.create_new = create_new;
++    }
++}
++
++impl File {
++    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        let name = name(path)?;
++        let writes = opts.write || opts.append;
++        let is_valid = if writes {
++            !(opts.append && opts.truncate && !opts.create_new)
++        } else {
++            opts.read && !(opts.truncate || opts.create || opts.create_new)
++        };
++        if !is_valid {
++            return Err(io::const_error!(
++                ErrorKind::InvalidInput,
++                "these options do not go together",
++            ));
++        }
++        if !writes {
++            return match Reading::open(&name) {
++                Ok(file) => Ok(File(Opened::Reading(file))),
++                Err(problem) => match error_of(&name, problem) {
++                    error if error.kind() == ErrorKind::IsADirectory => Ok(File(Opened::Directory)),
++                    error => Err(error),
++                },
++            };
++        }
++        // `File::create_new` asks for both, and most who use that only write.
++        if opts.read && !opts.create_new {
++            return Err(io::const_error!(
++                ErrorKind::Unsupported,
++                "a file cannot be read and written at once",
++            ));
++        }
++
++        // Of the file that is there, unless that does not matter.
++        let size = if opts.create && opts.truncate && !opts.create_new {
++            None
++        } else {
++            match about(&name) {
++                Ok(_) if opts.create_new => return Err(ErrorKind::AlreadyExists.into()),
++                Ok(About { is_directory: true, .. }) => return Err(ErrorKind::IsADirectory.into()),
++                Ok(About { size, .. }) => Some(size),
++                Err(problem) => match error(problem) {
++                    error if error.kind() != ErrorKind::NotFound => return Err(error),
++                    _ if opts.create || opts.create_new => None,
++                    error => return Err(error),
++                },
++            }
++        };
++        let file = match size {
++            Some(size) if opts.append => Writing::extend(&name, size),
++            Some(1..) if !opts.truncate => return Err(NOT_AT_THE_END),
++            _ => Writing::create(&name),
++        };
++        file.map(|file| File(Opened::Writing(file))).map_err(|problem| error_of(&name, problem))
++    }
++
++    pub fn file_attr(&self) -> io::Result<FileAttr> {
++        let (is_directory, size) = match &self.0 {
++            Opened::Reading(file) => (false, file.size()),
++            Opened::Writing(file) => (false, file.size()),
++            Opened::Directory => (true, 0),
++        };
++        Ok(FileAttr(About { is_directory, size }))
++    }
++
++    /// Others can see the file from now on.
++    pub fn fsync(&self) -> io::Result<()> {
++        match &self.0 {
++            Opened::Writing(file) => file.commit().map_err(error),
++            Opened::Reading(_) | Opened::Directory => Ok(()),
++        }
++    }
++
++    pub fn datasync(&self) -> io::Result<()> {
++        self.fsync()
++    }
++
++    pub fn lock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn lock_shared(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn try_lock(&self) -> Result<(), TryLockError> {
++        unsupported().map_err(TryLockError::Error)
++    }
++
++    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
++        unsupported().map_err(TryLockError::Error)
++    }
++
++    pub fn unlock(&self) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn truncate(&self, size: u64) -> io::Result<()> {
++        match &self.0 {
++            Opened::Writing(file) if file.size() as u64 == size => Ok(()),
++            Opened::Writing(_) => Err(NOT_AT_THE_END),
++            _ => Err(ErrorKind::InvalidInput.into()),
++        }
++    }
++
++    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        match &self.0 {
++            Opened::Reading(file) => file.read(buf).map_err(error),
++            Opened::Writing(_) => {
++                Err(io::const_error!(ErrorKind::Unsupported, "the file is open to be written"))
++            }
++            Opened::Directory => Err(ErrorKind::IsADirectory.into()),
++        }
++    }
++
++    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        io::default_read_vectored(|buf| self.read(buf), bufs)
++    }
++
++    pub fn is_read_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        io::default_read_buf(|buf| self.read(buf), cursor)
++    }
++
++    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
++        match &self.0 {
++            Opened::Writing(file) => file.write(buf).map(|()| buf.len()).map_err(error),
++            _ => Err(io::const_error!(ErrorKind::Unsupported, "the file is open to be read")),
++        }
++    }
++
++    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        io::default_write_vectored(|buf| self.write(buf), bufs)
++    }
++
++    pub fn is_write_vectored(&self) -> bool {
++        false
++    }
++
++    pub fn flush(&self) -> io::Result<()> {
++        Ok(())
++    }
++
++    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
++        let (at, size) = match &self.0 {
++            Opened::Reading(file) => (file.position(), file.size()),
++            Opened::Writing(file) => (file.size(), file.size()),
++            Opened::Directory => return Err(ErrorKind::IsADirectory.into()),
++        };
++        let to = match pos {
++            SeekFrom::Start(to) => Some(to),
++            SeekFrom::End(by) => (size as u64).checked_add_signed(by),
++            SeekFrom::Current(by) => (at as u64).checked_add_signed(by),
++        };
++        let Some(to) = to.filter(|&to| to <= i64::MAX as u64) else {
++            return Err(io::const_error!(ErrorKind::InvalidInput, "that is before the file"));
++        };
++        match &self.0 {
++            Opened::Reading(file) => file.seek(to as usize),
++            _ if to != at as u64 => return Err(NOT_AT_THE_END),
++            _ => {}
++        }
++        Ok(to)
++    }
++
++    pub fn size(&self) -> Option<io::Result<u64>> {
++        Some(self.file_attr().map(|about| about.size()))
++    }
++
++    pub fn tell(&self) -> io::Result<u64> {
++        self.seek(SeekFrom::Current(0))
++    }
++
++    pub fn duplicate(&self) -> io::Result<File> {
++        unsupported()
++    }
++
++    pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {
++        unsupported()
++    }
++
++    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
++        unsupported()
++    }
++}
++
++impl DirBuilder {
++    pub fn new() -> DirBuilder {
++        DirBuilder {}
++    }
++
++    pub fn mkdir(&self, path: &Path) -> io::Result<()> {
++        runtime::files::make_directory(&name(path)?).map_err(error)
++    }
++}
++
++impl fmt::Debug for File {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let what = match self.0 {
++            Opened::Reading(_) => "reading",
++            Opened::Writing(_) => "writing",
++            Opened::Directory => "directory",
++        };
++        f.debug_tuple("File").field(&what).finish()
++    }
++}
++
++pub fn readdir(path: &Path) -> io::Result<ReadDir> {
++    let mut entries = Vec::new();
++    runtime::files::list(&name(path)?, |entry| {
++        // SAFETY: any bytes are an `OsString` here.
++        let name = unsafe { OsString::from_encoded_bytes_unchecked(entry.name().to_vec()) };
++        entries.push((name, About { is_directory: entry.is_directory, size: entry.size }));
++    })
++    .map_err(error)?;
++    Ok(ReadDir { path: path.into(), entries: entries.into_iter() })
++}
++
++/// The file server has one request for both kinds.
++fn remove(path: &Path, is_directory: bool) -> io::Result<()> {
++    let name = name(path)?;
++    if about(&name).map_err(error)?.is_directory != is_directory {
++        return Err(if is_directory {
++            ErrorKind::NotADirectory.into()
++        } else {
++            ErrorKind::IsADirectory.into()
++        });
++    }
++    runtime::files::remove(&name).map_err(error)
++}
++
++pub fn unlink(path: &Path) -> io::Result<()> {
++    remove(path, false)
++}
++
++pub fn rmdir(path: &Path) -> io::Result<()> {
++    remove(path, true)
++}
++
++pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
++    let to = name(new)?;
++    runtime::files::rename(&name(old)?, &to).map_err(|problem| error_of(&to, problem))
++}
++
++pub fn set_perm(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_perm_nofollow(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn readlink(path: &Path) -> io::Result<PathBuf> {
++    stat(path)?;
++    Err(io::const_error!(ErrorKind::InvalidInput, "there are no links here"))
++}
++
++pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
++    unsupported()
++}
++
++pub fn stat(path: &Path) -> io::Result<FileAttr> {
++    about(&name(path)?).map(FileAttr).map_err(error)
++}
++
++pub fn lstat(path: &Path) -> io::Result<FileAttr> {
++    stat(path)
++}
++
++pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
++    stat(path)?;
++    let parts = path.components().filter(|part| matches!(part, Component::Normal(_)));
++    Ok([Component::RootDir].into_iter().chain(parts).collect())
++}
++
++/// Unlike `common::copy`, as there are no permissions to copy. It says if the new file could not be made.
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    let mut reader = crate::fs::File::open(from)?;
++    if reader.metadata()?.is_dir() {
++        return Err(super::common::NOT_FILE_ERROR);
++    }
++    let mut writer = crate::fs::File::create(to)?;
++    let size = io::copy(&mut reader, &mut writer)?;
++    writer.sync_all()?;
++    Ok(size)
++}
+--- a/std/src/sys/io/error/mod.rs
++++ b/std/src/sys/io/error/mod.rs
+@@ -31,7 +31,13 @@
+         mod xous;
+         pub use xous::*;
+     }
+-    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
++    any(
++        target_os = "vexos",
++        target_family = "wasm",
++        target_os = "zkvm",
++        target_os = "trusty",
++        target_os = "riscvalhalla",
++    ) => {
+         mod generic;
+         pub use generic::*;
+     }
+--- a/std/src/sys/pal/mod.rs
++++ b/std/src/sys/pal/mod.rs
+@@ -20,6 +20,10 @@
+         mod hermit;
+         pub use self::hermit::*;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use self::motor::*;
+--- a/std/src/sys/pal/riscvalhalla/mod.rs
++++ b/std/src/sys/pal/riscvalhalla/mod.rs
+@@ -0,0 +1,23 @@
++//! The microkernel of riscvalhalla. What it does is in the crate `runtime`.
++
++use crate::io;
++
++// SAFETY: must be called only once during runtime initialization.
++// NOTE: this is not guaranteed to run, for example when Rust code is called externally.
++pub unsafe fn init(_argc: isize, _argv: *const *const u8, _sigpipe: u8) {}
++
++// SAFETY: must be called only once during runtime cleanup.
++// NOTE: this is not guaranteed to run, for example when the program aborts.
++pub unsafe fn cleanup() {}
++
++pub fn unsupported<T>() -> io::Result<T> {
++    Err(unsupported_err())
++}
++
++pub fn unsupported_err() -> io::Error {
++    io::Error::UNSUPPORTED_PLATFORM
++}
++
++pub fn abort_internal() -> ! {
++    runtime::abort()
++}
+--- a/std/src/sys/path/unix.rs
++++ b/std/src/sys/path/unix.rs
+@@ -58,7 +58,13 @@
+ }
+ 
+ pub(crate) fn is_absolute(path: &Path) -> bool {
+-    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor")) {
++    if cfg!(any(
++        unix,
++        target_os = "hermit",
++        target_os = "wasi",
++        target_os = "motor",
++        target_os = "riscvalhalla",
++    )) {
+         path.has_root()
+     } else {
+         path.has_root() && path.prefix().is_some()
+--- a/std/src/sys/paths/mod.rs
++++ b/std/src/sys/paths/mod.rs
+@@ -10,6 +10,17 @@
+             };
+         }
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        #[expect(dead_code)]
++        mod unsupported;
++        mod imp {
++            pub use super::riscvalhalla::{chdir, getcwd, temp_dir};
++            pub use super::unsupported::{
++                JoinPathsError, SplitPaths, current_exe, home_dir, join_paths, split_paths,
++            };
++        }
++    }
+     target_os = "motor" => {
+         mod motor;
+         #[expect(dead_code)]
+--- a/std/src/sys/paths/riscvalhalla.rs
++++ b/std/src/sys/paths/riscvalhalla.rs
+@@ -0,0 +1,19 @@
++use crate::io;
++use crate::path::{Component, Path, PathBuf};
++
++/// The program's own directory. Relative names always begin there.
++pub fn getcwd() -> io::Result<PathBuf> {
++    Ok(PathBuf::from("/"))
++}
++
++pub fn chdir(path: &Path) -> io::Result<()> {
++    if path.components().all(|part| matches!(part, Component::RootDir | Component::CurDir)) {
++        return Ok(());
++    }
++    super::unsupported::chdir(path)
++}
++
++/// There is none of its own for this.
++pub fn temp_dir() -> PathBuf {
++    PathBuf::from("/")
++}
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -57,6 +57,10 @@
+         mod redox;
+         pub use redox::fill_bytes;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::{fill_bytes, hashmap_random_keys};
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::fill_bytes;
+@@ -119,6 +123,7 @@
+     target_os = "xous",
+     target_os = "vexos",
+     target_os = "l4re",
++    target_os = "riscvalhalla",
+ )))]
+ pub fn hashmap_random_keys() -> (u64, u64) {
+     let mut buf = [0; 16];
+--- a/std/src/sys/random/riscvalhalla.rs
++++ b/std/src/sys/random/riscvalhalla.rs
+@@ -0,0 +1,15 @@
++pub fn fill_bytes(bytes: &mut [u8]) {
++    if runtime::random(bytes).is_err() {
++        panic!("this board has no good random numbers")
++    }
++}
++
++/// These are only against bad luck and bad intentions, so without random numbers a map still works.
++pub fn hashmap_random_keys() -> (u64, u64) {
++    let mut keys = [0; 16];
++    if runtime::random(&mut keys).is_err() {
++        return (runtime::time() as u64, 0);
++    }
++    let [first, second] = [0, 8].map(|at| u64::from_ne_bytes(*keys[at..].first_chunk().unwrap()));
++    (first, second)
++}
+--- a/std/src/sys/stdio/mod.rs
++++ b/std/src/sys/stdio/mod.rs
+@@ -13,6 +13,10 @@
+         mod sgx;
+         pub use sgx::*;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::*;
+--- a/std/src/sys/stdio/riscvalhalla.rs
++++ b/std/src/sys/stdio/riscvalhalla.rs
+@@ -0,0 +1,45 @@
++use crate::io;
++
++pub struct Stdin;
++pub struct Stdout;
++pub type Stderr = Stdout;
++
++impl Stdin {
++    pub const fn new() -> Stdin {
++        Stdin
++    }
++}
++
++impl io::Read for Stdin {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        Ok(runtime::read(buf))
++    }
++}
++
++impl Stdout {
++    pub const fn new() -> Stdout {
++        Stdout
++    }
++}
++
++impl io::Write for Stdout {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        runtime::write(buf).map_err(|runtime::Closed| {
++            io::const_error!(io::ErrorKind::BrokenPipe, "the visitor is there no more")
++        })
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++pub const STDIN_BUF_SIZE: usize = 256;
++
++pub fn is_ebadf(_err: &io::Error) -> bool {
++    false
++}
++
++pub fn panic_output() -> Option<impl io::Write> {
++    Some(Stderr::new())
++}
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -7,6 +7,7 @@
+         target_os = "openbsd",
+         target_os = "dragonfly",
+         target_os = "motor",
++        target_os = "riscvalhalla",
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+--- a/std/src/sys/sync/futex/mod.rs
++++ b/std/src/sys/sync/futex/mod.rs
+@@ -32,6 +32,10 @@
+         mod wasm;
+         pub use wasm::*;
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
++    }
+     target_os = "motor" => {
+         pub use moto_rt::futex::*;
+     }
+--- a/std/src/sys/sync/futex/riscvalhalla.rs
++++ b/std/src/sys/sync/futex/riscvalhalla.rs
+@@ -0,0 +1,29 @@
++use crate::sync::atomic::Atomic;
++use crate::time::Duration;
++
++/// An atomic for use as a futex that is at least 32-bits but may be larger
++pub type Futex = Atomic<Primitive>;
++/// Must be the underlying type of Futex
++pub type Primitive = u32;
++
++/// An atomic for use as a futex that is at least 8-bits but may be larger.
++pub type SmallFutex = Atomic<SmallPrimitive>;
++/// Must be the underlying type of SmallFutex
++pub type SmallPrimitive = u32;
++
++pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
++    let until = timeout.map(|time| {
++        runtime::time().saturating_add(runtime::ticks(time.as_secs(), time.subsec_nanos()))
++    });
++    runtime::futex::wait(futex, expected, until)
++}
++
++#[inline]
++pub fn futex_wake(futex: *const Atomic<u32>) -> bool {
++    runtime::futex::wake(futex, 1) > 0
++}
++
++#[inline]
++pub fn futex_wake_all(futex: *const Atomic<u32>) {
++    runtime::futex::wake(futex, usize::MAX);
++}
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -6,6 +6,7 @@
+         target_os = "freebsd",
+         target_os = "openbsd",
+         target_os = "motor",
++        target_os = "riscvalhalla",
+         target_os = "dragonfly",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -15,6 +15,7 @@
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "freebsd",
+         target_os = "motor",
++        target_os = "riscvalhalla",
+         target_os = "openbsd",
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -10,6 +10,7 @@
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+         target_os = "motor",
++        target_os = "riscvalhalla",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         target_os = "motor",
++        target_os = "riscvalhalla",
+         target_os = "hermit",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/thread/mod.rs
++++ b/std/src/sys/thread/mod.rs
+@@ -6,6 +6,10 @@
+         mod unsupported;
+         pub use unsupported::{current_os_id, set_name};
+     }
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        pub use riscvalhalla::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::*;
+--- a/std/src/sys/thread/riscvalhalla.rs
++++ b/std/src/sys/thread/riscvalhalla.rs
+@@ -0,0 +1,65 @@
++use crate::ffi::CStr;
++use crate::io;
++use crate::num::NonZero;
++use crate::thread::ThreadInit;
++use crate::time::Duration;
++
++pub const DEFAULT_MIN_STACK_SIZE: usize = runtime::threads::DEFAULT_STACK;
++
++pub struct Thread(runtime::threads::Thread);
++
++impl Thread {
++    // unsafe: see thread::Builder::spawn_unchecked for safety requirements
++    pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        extern "C" fn run(data: usize) {
++            // SAFETY: it comes from below, and once.
++            let init = unsafe {
++                Box::from_raw(crate::ptr::with_exposed_provenance_mut::<ThreadInit>(data))
++            };
++            let start = init.init();
++            start();
++            // The thread goes on with the next, for which all of this is to be new.
++            // SAFETY: nothing uses the thread-locals after this.
++            unsafe { crate::sys::thread_local::destructors::run() };
++            crate::rt::thread_cleanup();
++        }
++
++        let data = Box::into_raw(init);
++        match runtime::threads::spawn(stack, run, data.expose_provenance()) {
++            Ok(thread) => Ok(Thread(thread)),
++            Err(_) => {
++                // SAFETY: it is from right above, and `run` is never called.
++                drop(unsafe { Box::from_raw(data) });
++                Err(io::const_error!(
++                    io::ErrorKind::OutOfMemory,
++                    "too many threads, too little memory, or too large a stack",
++                ))
++            }
++        }
++    }
++
++    pub fn join(self) {
++        self.0.join()
++    }
++}
++
++pub fn available_parallelism() -> io::Result<NonZero<usize>> {
++    // The board's cores.
++    Ok(const { NonZero::new(2).unwrap() })
++}
++
++pub fn current_os_id() -> Option<u64> {
++    None
++}
++
++pub fn set_name(_name: &CStr) {}
++
++pub fn yield_now() {
++    runtime::threads::yield_turn()
++}
++
++pub fn sleep(time: Duration) {
++    let time = runtime::ticks(time.as_secs(), time.subsec_nanos());
++    // One more, as this one is not all there any more.
++    runtime::futex::sleep_until(runtime::time().saturating_add(time).saturating_add(1))
++}
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -126,7 +126,7 @@
+                 use crate::rt::thread_cleanup;
+             }
+         }
+-        any(target_os = "hermit", target_os = "xous") => {
++        any(target_os = "hermit", target_os = "xous", target_os = "riscvalhalla") => {
+             // `std` is the only runtime, so it just calls the destructor functions
+             // itself when the time comes.
+             pub(crate) fn enable() {}
+--- a/std/src/sys/time/mod.rs
++++ b/std/src/sys/time/mod.rs
+@@ -1,4 +1,8 @@
+ cfg_select! {
++    target_os = "riscvalhalla" => {
++        mod riscvalhalla;
++        use riscvalhalla as imp;
++    }
+     target_os = "motor" => {
+         use moto_rt::time as imp;
+     }
+--- a/std/src/sys/time/riscvalhalla.rs
++++ b/std/src/sys/time/riscvalhalla.rs
+@@ -0,0 +1,52 @@
++use crate::time::Duration;
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct Instant(Duration);
++
++#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
++pub struct SystemTime(Duration);
++
++/// The board has no clock, so this is when it was turned on.
++pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
++
++impl Instant {
++    pub fn now() -> Instant {
++        let (seconds, nanoseconds) = runtime::uptime();
++        Instant(Duration::new(seconds, nanoseconds))
++    }
++
++    pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
++        self.0.checked_sub(other.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<Instant> {
++        Some(Instant(self.0.checked_sub(*other)?))
++    }
++}
++
++impl SystemTime {
++    pub const MAX: SystemTime = SystemTime(Duration::MAX);
++
++    pub const MIN: SystemTime = SystemTime(Duration::ZERO);
++
++    pub fn now() -> SystemTime {
++        let (seconds, nanoseconds) = runtime::uptime();
++        SystemTime(Duration::new(seconds, nanoseconds))
++    }
++
++    pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
++        self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
++    }
++
++    pub fn checked_add_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_add(*other)?))
++    }
++
++    pub fn checked_sub_duration(&self, other: &Duration) -> Option<SystemTime> {
++        Some(SystemTime(self.0.checked_sub(*other)?))
++    }
++}

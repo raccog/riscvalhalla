@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send std-program card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -258,14 +258,29 @@ kernel:
 	cp kernel/target/$(KERNEL_TARGET)/release/files target/files.elf
 	$(if $(ssh_keys),cp kernel/target/$(KERNEL_TARGET)/release/ssh-server target/ssh-server.elf)
 
-# Sends a program of kernel/programs/src/bin/ to a board whose kernel has the SSH server, where `run`
-# starts it. It takes the place of one with the same name.
+# Builds a program with Rust's standard library, kernel/std/programs/src/bin/$(PROGRAM).rs, into
+# target/std/bin/. It takes several at once too.
+#   make std-program PROGRAM=notes
+std-program:
+	$(if $(filter file undefined,$(origin PROGRAM)),$(error PROGRAM has to name one, such as PROGRAM=notes))
+	scripts/std-program.sh $(PROGRAM)
+
+# Those that the tests run, with the time of the kernel for these.
+.PHONY: std-tests
+std-tests:
+	STD_DIR=target/std-tests KERNEL_TIME_HZ=1200000 scripts/std-program.sh notes checks crates
+
+# Sends a program of kernel/programs/src/bin/, or of kernel/std/programs/src/bin/, to a board whose
+# kernel has the SSH server, where `run` starts it. It takes the place of one with the same name.
 #   make send PROGRAM=primes2 BOARD=192.168.1.50
 send:
 	$(if $(filter file,$(origin PROGRAM)),$(error PROGRAM has to name one, such as PROGRAM=primes2))
 	$(if $(BOARD),,$(error BOARD has to be the board's address))
-	cd kernel && cargo build --release -p programs --bin $(PROGRAM)
-	ssh $(BOARD) put $(PROGRAM) < kernel/target/$(KERNEL_TARGET)/release/$(PROGRAM)
+	$(if $(is_std),scripts/std-program.sh $(PROGRAM),cd kernel && cargo build --release -p programs \
+		--bin $(PROGRAM))
+	ssh $(BOARD) put $(PROGRAM) < $(if \
+		$(is_std),target/std/bin/$(PROGRAM),kernel/target/$(KERNEL_TARGET)/release/$(PROGRAM))
+is_std = $(wildcard kernel/std/programs/src/bin/$(PROGRAM).rs)
 
 # The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
 # place of the driver.
@@ -364,7 +379,7 @@ kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
 kernel-tests: fs-tests fs-image kernel-simulated kernel-testers target/kernel-login.elf \
-		target/kernel-visitors.elf
+		target/kernel-visitors.elf std-tests
 	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel
@@ -415,7 +430,7 @@ kernel-entropy-tests: $(SOC_SMP_SIM) $(KERNEL_ENTROPY)
 	tests/soc/entropy_test.py $(SOC_SMP_SIM) target/kernel-entropy.img
 
 # The SSH server, there too, with the clients of OpenSSH and QEMU's network.
-kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image
+kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image std-tests
 	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
 	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
 	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)

@@ -242,10 +242,29 @@ fn files_and_directories() {
     assert_eq!(server.cat(SHELL, "notes"), Ok(b"abcdef".into()));
     assert_eq!(server.end(more, COMMIT), Err(Error::Closed));
 
-    assert_eq!(
-        server.change(SHELL, RENAME, &format!("notes\0{long}")),
-        Err(Error::AlreadyExists)
-    );
+    let about = |server: &mut Server, name: &str| {
+        let (answer, gives) = server.named(SHELL, ABOUT, name)?;
+        assert_eq!((answer[1], gives), (0, None));
+        Ok((answer[2], answer[3]))
+    };
+    assert_eq!(about(&mut server, "notes"), Ok((FILE, 6)));
+    assert_eq!(about(&mut server, &long), Ok((FILE, 70_000)));
+    assert_eq!(about(&mut server, "programs"), Ok((DIRECTORY, 0)));
+    assert_eq!(about(&mut server, ""), Ok((DIRECTORY, 0)));
+    assert_eq!(about(&mut server, "none"), Err(Error::NotFound));
+    assert_eq!(about(&mut server, "notes/x"), Err(Error::WrongKind));
+
+    let to_directory = server.change(SHELL, RENAME, "notes\0programs");
+    assert_eq!(to_directory, Err(Error::WrongKind));
+    // A file takes the place of another, unless somebody reads that.
+    server.put(SHELL, "new", b"new").unwrap();
+    let reads = server.open(SHELL, OPEN, "notes").unwrap();
+    let replaces = |server: &mut Server| server.change(SHELL, RENAME, "new\0notes");
+    assert_eq!(replaces(&mut server), Err(Error::Busy));
+    server.end(reads, CLOSE).unwrap();
+    assert_eq!(replaces(&mut server), Ok(()));
+    assert_eq!(server.cat(SHELL, "notes"), Ok(b"new".into()));
+    assert_eq!(server.cat(SHELL, "new"), Err(Error::NotFound));
     let other = format!("programs/{}", "m".repeat(56));
     assert_eq!(
         server.change(SHELL, RENAME, &format!("{long}\0{other}")),
@@ -284,7 +303,15 @@ fn nothing_above_a_directory_has_a_name() {
         "\0",
         "secret\0b",
     ] {
-        for request in [OPEN, OPEN_DIRECTORY, CREATE, EXTEND, REMOVE, MAKE_DIRECTORY] {
+        for request in [
+            OPEN,
+            OPEN_DIRECTORY,
+            CREATE,
+            EXTEND,
+            REMOVE,
+            MAKE_DIRECTORY,
+            ABOUT,
+        ] {
             let answer = server.named(own, request, name).err();
             assert!(
                 matches!(answer, Some(Error::BadName | Error::NotFound)),
@@ -409,7 +436,7 @@ fn each_capability_is_for_one_kind() {
     // These are none, or say that more bytes come than can.
     for message in [
         [0; 5],
-        [11, 0, 0, 0, 0],
+        [12, 0, 0, 0, 0],
         [99, 0, 0, 0, 0],
         [OPEN + 256 * 33, 0, 0, 0, 0],
     ] {

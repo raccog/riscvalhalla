@@ -1,6 +1,8 @@
 //! For programs that the shell's `run` starts. They print and read as others do, by the shell.
 
-use abi::{console, slot};
+use core::ops::Range;
+
+use abi::{console, pages_for_tags, slot};
 
 use crate::{call, exit};
 
@@ -11,8 +13,23 @@ pub const CALLED_BY_WATCHER: usize = 6;
 /// A directory of its own, for `files::Directory`. It is empty if there is no storage. No name leads
 /// out of it.
 pub const FILES: usize = 7;
+/// Memory of its own, to make objects of. With `slot::ADDRESS_SPACE` it can map what it makes.
+pub const MEMORY: usize = 8;
+pub const MEMORY_PAGES: usize = (8 << 20) >> 12;
+/// Where it can ask for random numbers, see `abi::entropy`.
+pub const RANDOM: usize = 9;
+
 /// A TCP port, for `network::Port`, if it was started with `run --port`.
 pub const PORT: usize = 10;
+
+/// Its address space has pages enough for the tables and tags of what it maps here. The heap is
+/// mapped with `abi::TAGGED`, and the stacks of further threads are not.
+pub const HEAP: Range<usize> = 0x1_2000_0000..0x1_2000_0000 + (MEMORY_PAGES << 12);
+pub const STACKS: Range<usize> = 0x1_3000_0000..0x1_3000_0000 + (8 << 21);
+/// Beside those for the program itself. A table is for 2 MiB. The table of these tables is one that the
+/// program's own stack needs too.
+pub const PAGES_FOR_TABLES: usize =
+    pages_for_tags(HEAP.start, HEAP.end) + ((HEAP.end - HEAP.start) >> 21) + ((STACKS.end - STACKS.start) >> 21);
 
 /// What was typed behind the name of the program.
 ///
@@ -23,6 +40,19 @@ pub unsafe fn line(argument: usize) -> &'static [u8] {
     let length = argument as *const usize;
     // SAFETY: there is the length, and then so many bytes, which nothing changes.
     unsafe { core::slice::from_raw_parts(length.add(1).cast(), length.read()) }
+}
+
+/// The name that the program was started by.
+///
+/// # Safety
+///
+/// As for `line`.
+pub unsafe fn name(argument: usize) -> &'static [u8] {
+    // SAFETY: it is behind the line, and has its length before it too, which is one byte.
+    unsafe {
+        let length = line(argument).as_ptr_range().end;
+        core::slice::from_raw_parts(length.add(1), length.read().into())
+    }
 }
 
 /// Tells the shell what came of it. 0 is that all went well.

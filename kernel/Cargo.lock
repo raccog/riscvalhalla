@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "abi"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "aes"
@@ -285,7 +288,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "files"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "block",
@@ -344,6 +347,9 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "heap"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "heapless"
@@ -549,6 +555,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "heap",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -590,6 +597,22 @@ dependencies = [
 [[package]]
 name = "riscvalhalla"
 version = "0.1.0"
+
+[[package]]
+name = "runtime"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "heap",
+ "program",
+ "rustc-std-workspace-core",
+]
+
+[[package]]
+name = "rustc-std-workspace-core"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa9c45b374136f52f2d6311062c7146bff20fec063c3f5d46a410bd937746955"
 
 [[package]]
 name = "rustc_version"

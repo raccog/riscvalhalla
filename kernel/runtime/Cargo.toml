@@ -1,0 +1,20 @@
+# What Rust's standard library does by the kernel and its servers. std/std.patch has it call this.
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+abi = { path = "../abi" }
+heap = { path = "../heap" }
+program = { path = "../program", default-features = false }
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core", "abi/rustc-dep-of-std", "heap/rustc-dep-of-std", "program/rustc-dep-of-std"]

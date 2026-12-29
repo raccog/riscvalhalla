@@ -678,6 +678,56 @@ def stores(case, rng):
     expect("the file for the host", got, text)
 
 
+def start_with_std(case):
+    """With a card that has programs with Rust's standard library."""
+    args = case.args
+    volume, card = f"{case.directory}/volume", f"{case.directory}/card"
+    tool = lambda *arguments: subprocess.run([args.fs_image, *arguments], check=True, stdout=subprocess.DEVNULL)
+    tool("create", volume, "16")
+    tool("mkdir", volume, "/programs")
+    for name in ("checks", "crates"):
+        tool("put", volume, f"{args.std}/{name}", f"/programs/{name}")
+    kernel = os.path.splitext(args.card)[0] + ".bin"
+    subprocess.run([sys.executable, os.path.join(HERE, "../../tools/sdimage.py"), "--volume", volume, card,
+                    f"{kernel}@0x80000000"], check=True, stdout=subprocess.DEVNULL)
+    case.restart(card)
+    case.host_key()
+
+
+WELL = (0, "all is as it should be\n")
+
+
+def standard_checks(case, rng):
+    """The threads and files of that library, on both cores."""
+    start_with_std(case)
+    for what in ("time", "threads", "files"):
+        expect(what, command(case, f"run checks {what}", seconds=3600), WELL)
+
+
+def standard(case, rng):
+    """One that is sent, random numbers, crates from elsewhere, and what is typed."""
+    start_with_std(case)
+    with open(f"{case.args.std}/notes", "rb") as file:
+        notes = file.read()
+    expect("put", command(case, "put notes", notes, seconds=1800), (0, f"{len(notes)} bytes, for run\n"))
+    expect("notes", command(case, "run notes"), (0, "5050\n\n"))
+    expect("random numbers", command(case, "run checks random"), WELL)
+    status, said = command(case, "run crates", seconds=900)
+    expect("crates", (status, said.splitlines()[-1]), (0, "2 threads, 399999"))
+    expect("a line", command(case, "run checks read", b"a\r\nb"), (0, f'got "a"\n{WELL[1]}'))
+    expect("an end", command(case, "run checks exit 7"), (7, "it ended with 7\n"))
+    client = case.log_in()
+    client.process.stdin.write(b"run checks busy\r")
+    client.wait_for(b"all are busy", 900)
+    client.process.stdin.write(b"\x03")
+    client.wait_for(b"^C")
+    client.wait_for(b"\n> ")
+    client.process.stdin.write(b"run checks read\r")
+    client.wait_for(b"\n")
+    client.process.stdin.write(b"by hand\r")
+    client.wait_for(b'got "by hand"', 900)
+
+
 def much(case, rng):
     """With new keys for the encryption again and again, and the other algorithms."""
     key, _ = case.host_key()
@@ -765,6 +815,8 @@ def main():
         HERE, "../../kernel/target/ssh/riscv64imac-unknown-none-elf/release/sendable"))
     parser.add_argument("--fs-image", help="the host's tool for volumes",
                         default=os.path.join(HERE, "../../target/fs-image"))
+    parser.add_argument("--std", metavar="DIRECTORY", help="with the programs of `make std-tests`",
+                        default=os.path.join(HERE, "../../target/std-tests/bin"))
     parser.add_argument("--only", nargs="+", metavar="CASE", help="such as is_silent")
     args = parser.parse_args()
     # A key that others can read is refused by `ssh`.
@@ -777,7 +829,7 @@ def main():
         has_secret = ["--secret", secret]
         cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []), (stores, []), (serves, []),
                  (fills_up, []), (is_silent, has_secret),
-                 (breaks_off, has_secret), (does_not_start, STUCK)]
+                 (breaks_off, has_secret), (does_not_start, STUCK), (standard, []), (standard_checks, [])]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
 
         def attempt(numbered):

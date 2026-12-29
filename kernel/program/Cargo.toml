@@ -13,3 +13,11 @@ doctest = false
 [dependencies]
 abi = { path = "../abi" }
 heap = { path = "../heap" }
+# What the standard library uses has no `core` but by this. See runtime/.
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+default = ["panic-handler"]
+# A program with the standard library has another.
+panic-handler = []
+rustc-dep-of-std = ["core", "abi/rustc-dep-of-std", "heap/rustc-dep-of-std"]

@@ -3,7 +3,7 @@
 [workspace]
 members = [
     "abi", "block", "capability", "card", "console", "entropy", "ethernet", "files", "frames", "fs", "heap", "init", "ip", "loader", "network",
-    "password", "program", "programs", "random", "sd", "shell", "simulated-ethernet",
+    "password", "program", "programs", "random", "runtime", "sd", "shell", "simulated-ethernet",
     "simulated-network", "ssh", "ssh-server", "storage", "tester",
 ]
 

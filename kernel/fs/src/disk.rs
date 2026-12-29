@@ -1,7 +1,7 @@
-//! The on-disk format. Block zero holds the volume header and a one-sector redo log.
+//! The on-disk format. Block zero holds the volume header and a redo log for up to two sectors.
 //! Each group of 512 blocks buys one block of 32 inodes, up to 16,384 on a GiB.
 //! The root is implicit. Each other name belongs to exactly one inode, so even a move
-//! across directories changes just one sector. Free space is reconstructed on mount.
+//! across directories changes just one sector, or two if it replaces a file. Free space is reconstructed on mount.
 
 use alloc::{string::String, vec::Vec};
 use block::{BlockDevice, SECTOR_SIZE, Sector};
@@ -16,7 +16,8 @@ pub(super) const NAME: usize = 56;
 const MAGIC: &[u8; 8] = b"RVHFS001";
 const INTENT: &[u8; 8] = b"RVHREDO1";
 const LOG: u64 = 1;
-const COPY: u64 = 2;
+/// One for each sector that a change can have.
+const COPIES: core::ops::Range<u64> = 2..4;
 
 pub(super) type Block = [u8; BLOCK_SIZE];
 
@@ -119,47 +120,70 @@ impl<D: BlockDevice> Disk<D> {
         if verify(&header).is_err() {
             return Ok(());
         }
-        let home = u64::from(get(&header, 8));
-        if &header[..8] != INTENT || !self.table().contains(&home) {
+        if &header[..8] != INTENT {
             return Err(Error::Corrupt);
         }
-        let mut data = [0; SECTOR_SIZE];
-        self.device.read(COPY, &mut data)?;
-        if checksum(&data) != get(&header, 12) {
-            return Err(Error::Corrupt);
+        let mut sectors = Vec::new();
+        for (at, copy) in (8..).step_by(8).zip(COPIES) {
+            let home = u64::from(get(&header, at));
+            // Older logs have only one, with zeroes behind it.
+            if home == 0 && !sectors.is_empty() {
+                break;
+            }
+            let mut data = [0; SECTOR_SIZE];
+            self.device.read(copy, &mut data)?;
+            if !self.table().contains(&home) || checksum(&data) != get(&header, at + 4) {
+                return Err(Error::Corrupt);
+            }
+            sectors.push((home, data));
         }
-        self.apply(home, &data)
+        self.apply(&sectors)
     }
 
-    /// Publish a single change. All new data and the complete replacement sector must
-    /// reach the disk before the intent. A reset after that may replay it any number of times.
-    pub fn commit(&mut self, id: u32, inode: Option<&Inode>) -> Result<()> {
-        let home = SECTORS + u64::from((id - 1) / PER_SECTOR);
-        let offset = ((id - 1) % PER_SECTOR) as usize * RECORD;
-        let mut data = [0; SECTOR_SIZE];
-        self.device.read(home, &mut data)?;
-        let record = &mut data[offset..offset + RECORD];
-        record.fill(0);
-        if let Some(node) = inode {
-            node.encode(record);
+    /// Publish a single change, of one inode or two. All new data and the complete replacement
+    /// sectors must reach the disk before the intent. A reset after that may replay it any number
+    /// of times.
+    pub fn commit(&mut self, changes: &[(u32, Option<&Inode>)]) -> Result<()> {
+        let mut sectors: Vec<(u64, Sector)> = Vec::new();
+        for &(id, inode) in changes {
+            let home = SECTORS + u64::from((id - 1) / PER_SECTOR);
+            let offset = ((id - 1) % PER_SECTOR) as usize * RECORD;
+            let at = match sectors.iter().position(|&(other, _)| other == home) {
+                Some(at) => at,
+                None => {
+                    let mut data = [0; SECTOR_SIZE];
+                    self.device.read(home, &mut data)?;
+                    sectors.push((home, data));
+                    sectors.len() - 1
+                }
+            };
+            let record = &mut sectors[at].1[offset..offset + RECORD];
+            record.fill(0);
+            if let Some(node) = inode {
+                node.encode(record);
+            }
         }
-        self.device.write(COPY, &data)?;
-        self.device.flush()?;
         let mut intent = [0; SECTOR_SIZE];
         intent[..8].copy_from_slice(INTENT);
-        put(&mut intent, 8, home as u32);
-        put(&mut intent, 12, checksum(&data));
+        for (i, (home, data)) in sectors.iter().enumerate() {
+            self.device.write(COPIES.start + i as u64, data)?;
+            put(&mut intent, 8 + 8 * i, *home as u32);
+            put(&mut intent, 12 + 8 * i, checksum(data));
+        }
+        self.device.flush()?;
         seal(&mut intent);
         self.pending = true;
         self.device.write(LOG, &intent)?;
         self.device.flush()?;
-        self.apply(home, &data)?;
+        self.apply(&sectors)?;
         self.pending = false;
         Ok(())
     }
 
-    fn apply(&mut self, home: u64, data: &Sector) -> Result<()> {
-        self.device.write(home, data)?;
+    fn apply(&mut self, sectors: &[(u64, Sector)]) -> Result<()> {
+        for (home, data) in sectors {
+            self.device.write(*home, data)?;
+        }
         self.device.flush()?;
         self.device.write(LOG, &[0; SECTOR_SIZE])?;
         self.device.flush()?;

@@ -9,3 +9,10 @@ license = "Apache-2.0"
 [lib]
 bench = false
 doctest = false
+
+# What the standard library uses has no `core` but by this. See runtime/.
+[dependencies]
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core"]

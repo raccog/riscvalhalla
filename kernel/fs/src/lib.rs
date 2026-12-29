@@ -338,12 +338,19 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok(id)
     }
 
-    fn destination<'a>(&self, path: &'a str) -> Result<(u32, &'a str)> {
+    /// The directory where that is to be, and its name there.
+    fn place<'a>(&self, path: &'a str) -> Result<(u32, &'a str)> {
         let (parent, name) = path.rsplit_once('/').ok_or(Error::InvalidPath)?;
         if !path.starts_with('/') || !valid_name(name) || parent.ends_with('/') {
             return Err(Error::InvalidPath);
         }
         let parent = self.directory(if parent.is_empty() { "/" } else { parent })?;
+        Ok((parent, name))
+    }
+
+    /// The same, but nothing can be there yet.
+    fn destination<'a>(&self, path: &'a str) -> Result<(u32, &'a str)> {
+        let (parent, name) = self.place(path)?;
         if self.child(parent, name).is_some() {
             return Err(Error::AlreadyExists);
         }
@@ -381,7 +388,13 @@ impl<D: BlockDevice> FileSystem<D> {
     }
 
     fn publish(&mut self, id: u32, node: Option<Inode>) -> Result<()> {
-        self.disk.commit(id, node.as_ref())?;
+        self.disk.commit(&[(id, node.as_ref())])?;
+        self.accept(id, node);
+        Ok(())
+    }
+
+    /// What is on the disk by now.
+    fn accept(&mut self, id: u32, node: Option<Inode>) {
         if let Some(old) = self.nodes.remove(&id) {
             for block in old.allocated() {
                 self.used[block as usize] = false;
@@ -393,7 +406,6 @@ impl<D: BlockDevice> FileSystem<D> {
             }
             self.nodes.insert(id, node);
         }
-        Ok(())
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
@@ -405,15 +417,28 @@ impl<D: BlockDevice> FileSystem<D> {
         )
     }
 
-    /// Move a file or a whole subtree. The destination must be absent.
+    /// Move a file or a whole subtree. A file replaces another one at once, unless that is held. Else
+    /// the destination must be absent.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let id = self.lookup(from)?;
         if id == ROOT {
             return Err(Error::InvalidPath);
         }
-        let (parent, name) = self.destination(to)?;
+        let (parent, name) = self.place(to)?;
         if self.distance(parent, id).is_some() {
             return Err(Error::InvalidPath);
+        }
+        let old = self.child(parent, name);
+        if old == Some(id) {
+            return Ok(());
+        }
+        if let Some(old) = old {
+            match (self.nodes[&id].kind, self.nodes[&old].kind) {
+                (Kind::File, Kind::File) => self.check_free(old)?,
+                (Kind::File, Kind::Directory) => return Err(Error::IsDirectory),
+                (Kind::Directory, Kind::File) => return Err(Error::NotDirectory),
+                (Kind::Directory, Kind::Directory) => return Err(Error::AlreadyExists),
+            }
         }
         let mut node = self.nodes[&id].clone();
         if node.kind == Kind::Directory {
@@ -423,7 +448,15 @@ impl<D: BlockDevice> FileSystem<D> {
         }
         node.parent = parent;
         node.name = name.into();
-        self.publish(id, Some(node))
+        // Who has the moved one open still has it, as its number stays.
+        let mut changes = vec![(id, Some(&node))];
+        changes.extend(old.map(|old| (old, None)));
+        self.disk.commit(&changes)?;
+        if let Some(old) = old {
+            self.accept(old, None);
+        }
+        self.accept(id, Some(node));
+        Ok(())
     }
 
     /// Removes a file or an empty directory.
