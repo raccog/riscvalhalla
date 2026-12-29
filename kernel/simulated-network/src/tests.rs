@@ -130,3 +130,54 @@ fn visitors_look_at_what_they_get() {
     assert!(visitors.right > 500, "{}", visitors.right);
     assert_eq!(visitors.wrong.unwrap().1, "a wrong byte");
 }
+
+/// Whatever is lost, no visitor has to wait for long until the server takes it again.
+#[test]
+fn visitors_come_back_after_frames_are_lost() {
+    struct Lossy(Wire, u32);
+    impl Lossy {
+        fn loses(&mut self) -> bool {
+            self.1 = self.1.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // The network gives its address only once.
+            self.0.network.board.is_some() && self.1 >> 16 & 15 == 0
+        }
+    }
+    impl Link for Lossy {
+        fn receive(&mut self, frame: &mut [u8; FRAME]) -> Option<usize> {
+            loop {
+                let length = self.0.receive(frame)?;
+                if !self.loses() {
+                    return Some(length);
+                }
+            }
+        }
+        fn send(&mut self, frame: &[u8]) -> bool {
+            self.loses() || self.0.send(frame)
+        }
+    }
+    let network = Network::new();
+    let to_board = VecDeque::new();
+    let mut wire = Lossy(Wire { network, to_board }, 1);
+    wire.0.network.visitors = Some(Visitors::new());
+    let mut stack = Stack::new([2, 1, 1, 1, 1, 1], [1; 32]);
+    assert!(stack.listen_for_program(80));
+    let mut last = [None; 3];
+    // Five minutes.
+    for now in 0..15_000_u64 {
+        let Wire { network, to_board } = &mut wire.0;
+        network.tick(&mut |frame| to_board.push_back(frame.into()));
+        stack.poll(&mut wire, now * 20_000);
+        while let Some(visitor) = stack.accept(80) {
+            let (_, port) = stack.peer(visitor).unwrap();
+            last[usize::from(port - 50_000)] = Some(now);
+            // It has not looked at what was asked, so the visitors complain, but come again.
+            stack.write(visitor, b"HTTP/1.1 200 x\r\nContent-Length: 0\r\n\r\n");
+            stack.close(visitor);
+        }
+        stack.poll(&mut wire, now * 20_000);
+        for last in last.iter().flatten() {
+            assert!(now - last < 15 * 50, "a visitor has waited for 15 s");
+        }
+    }
+    assert!(last.iter().all(Option::is_some));
+}

@@ -134,7 +134,7 @@ impl Visitors {
         let at = segment.dst_port.checked_sub(FIRST_PORT)?;
         let visitor = self.all.get_mut(usize::from(at))?;
         let port = segment.dst_port;
-        if segment.src_port != PORT || visitor.state == State::Away {
+        if segment.src_port != PORT {
             return None;
         }
         if segment.flags & FLAG_RST != 0 {
@@ -142,13 +142,22 @@ impl Visitors {
             visitor.state = State::Away;
             return None;
         }
-        if visitor.state == State::Comes {
+        if visitor.state != State::Listens {
             let sequence = visitor.sequence.wrapping_add(1);
-            if segment.flags & FLAG_SYN != 0 && segment.ack == sequence {
+            let is_answer = segment.flags & FLAG_SYN != 0 && segment.ack == sequence;
+            if visitor.state == State::Comes && is_answer {
                 visitor.sequence = sequence;
                 visitor.expects = segment.seq.wrapping_add(1);
                 visitor.state = State::Listens;
                 visitor.ask(port, from, frame, send);
+            } else {
+                // The board still has the last visit, as the end of that was lost. Without a reset, as from
+                // any other client, it would go on with that for most of a minute.
+                let old = Visitor {
+                    sequence: segment.ack,
+                    ..*visitor
+                };
+                old.send(port, from, FLAG_RST, &[], frame, send);
             }
             return Some(());
         }
