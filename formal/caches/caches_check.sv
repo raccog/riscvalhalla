@@ -8,7 +8,13 @@ module caches_check
   import riscv_pkg::*;
 #(
     parameter int HARTS = 2,
-    parameter int WAYS = 4
+    parameter int WAYS = 4,
+    // Watches the bit BIT of the doubleword WORD in the set SET, instead of one that the
+    // inputs name. The line's tag is still an input.
+    parameter bit FIXED = 1'b0,
+    parameter int SET = 0,
+    parameter int WORD = 0,
+    parameter int BIT = 0
 ) (
     input logic clk,
     input logic rst,
@@ -39,21 +45,34 @@ module caches_check
     input logic [63:0] in_io_data,
 
     output logic [9:0] bad,
+    output logic [23:0] lemma,  // 0 if one of the facts below that help the proof is wrong
+    output logic       consistent,  // see `evicts_own` below
     output logic [7:0] reached  // what must be possible, or the rules would say nothing
 );
   // ---------------------------------------------------------- what is watched
 
-  logic [30:3] watch_q;
+  logic [30:3] watch_q, watch_new;
   logic [5:0]  watch_bit_q;
   logic        exists_q;
   logic        latest_q;  // the bit as the last write by any core left it
 
+  assign watch_new = FIXED ? {in_watch[30:12], 6'(SET), 3'(WORD)} : in_watch;
+
+  logic [30:12] watch_tag_q;
   always_ff @(posedge clk)
     if (rst) begin
-      watch_q     <= in_watch;
-      watch_bit_q <= in_watch_bit;
+      watch_tag_q <= in_watch[30:12];
       exists_q    <= in_exists;
     end
+
+  if (FIXED) begin : g_fixed
+    assign watch_q     = {watch_tag_q, 6'(SET), 3'(WORD)};
+    assign watch_bit_q = 6'(BIT);
+  end else begin : g_any
+    logic [11:3] low_q;
+    always_ff @(posedge clk) if (rst) {low_q, watch_bit_q} <= {in_watch[11:3], in_watch_bit};
+    assign watch_q = {watch_tag_q, low_q};
+  end
 
   // --------------------------------------------------------------- the cores
 
@@ -254,21 +273,26 @@ module caches_check
   assign ms.l2.free_wready   = in_mem_wready;
   assign ms.l2.free_rerr     = in_mem_rerr;
   assign ms.l2.free_data     = in_mem_data;
-  assign ms.l2.watch         = rst ? in_watch : watch_q;
+  assign ms.l2.watch         = rst ? watch_new : watch_q;
   assign ms.l2.watch_bit     = watch_bit_q;
   assign ms.l2.watch_exists  = exists_q;
   assign ms.l2.watch_initial = in_initial;
 
   // ------------------------------------------- the states of the line watched
 
-  logic [HARTS-1:0][WAYS-1:0] held, owned;
+  logic [HARTS-1:0][WAYS-1:0] held, owned, dirty, uncleared, in_use;
   logic [HARTS-1:0]           holds, owns, twice;
   for (genvar h = 0; h < HARTS; h++) begin : g_states
     for (genvar w = 0; w < WAYS; w++) begin : g_way
       line_state_t state;
       assign state = ms.g_hart[h].dcache.g_way[w].line_q[watch_q[11:6]];
+      assign in_use[h][w] = state != LINE_INVALID;
       assign held[h][w] = !ms.g_hart[h].dcache.init_q && state != LINE_INVALID
           && ms.g_hart[h].dcache.g_way[w].tag_q[watch_q[11:6]] == watch_q[30:12];
+      // The set watched has been cleared if its turn is over.
+      assign uncleared[h][w] = ms.g_hart[h].dcache.init_q && state != LINE_INVALID
+          && ms.g_hart[h].dcache.init_set_q > watch_q[11:6];
+      assign dirty[h][w] = held[h][w] && state == LINE_MODIFIED;
       assign owned[h][w] = held[h][w] && state inside {LINE_EXCLUSIVE, LINE_MODIFIED};
     end
     assign holds[h] = held[h] != '0;
@@ -312,6 +336,344 @@ module caches_check
       bad[7] = wrong_err != '0;       // an access fault where there is memory, or none where not
       bad[8] = wrong_fetch != '0;     // a fetch gives what FENCE.I should have done away with
       bad[9] = no_req != '0;          // an answer that nobody waits for
+    end
+  end
+
+  // ------------------------------------------------------- steps of the proof
+
+  // None of this is a rule of its own. It says how the caches come to keep the rules, and is
+  // proved as they are, after which the model checker may start from it.
+  // The states of coherent_bus.sv and dcache.sv, by their numbers: the reader of
+  // SystemVerilog cannot take the names from there.
+  localparam logic [2:0] BUS_IDLE = 3'd0, BUS_SNOOP = 3'd1, BUS_MEM_READ = 3'd2,
+      BUS_DATA = 3'd3, BUS_IO_WAIT = 3'd5, BUS_MEM_WRITE = 3'd6, BUS_WRITE_DATA = 3'd7;
+  localparam logic [1:0] CACHE_WAIT = 2'd2;
+
+  logic [HARTS-1:0] ram_bits_wrong, waits_wrong, fill_wrong, in_modified;
+  logic [HARTS-1:0] evict_wrong, supply_wrong, order_wrong, starts_wrong, fills_wrong, output_wrong;
+  logic             bus_busy, bus_done, bus_on_line, memory_old, evicting, for_fetch;
+  logic             read_wrong, memory_steps_wrong, copies_wrong;
+  logic [2:0]       bus_state;
+  logic [2*HARTS-1:0] port;
+
+  assign port        = ms.coherent_bus.port_q;
+  assign bus_busy    = ms.coherent_bus.state_q != BUS_IDLE;
+  assign bus_state   = ms.coherent_bus.state_q;
+  assign evicting    = bus_busy && ms.coherent_bus.evict_q
+      && ms.coherent_bus.req_q.victim == watch_q[30:6];
+  // An instruction cache's copy may get old while it comes: its owner can go on writing.
+  assign for_fetch   = ms.coherent_bus.req_q.op == BUS_FETCH;
+  assign bus_done    = ms.done != '0;
+  assign bus_on_line = ms.coherent_bus.req_q.op != BUS_IO
+      && ms.coherent_bus.req_q.addr[30:6] == watch_q[30:6];
+
+  for (genvar h = 0; h < HARTS; h++) begin : g_lemma
+    logic [WAYS-1:0] ram_bit;
+    logic            waits, under_way;
+    for (genvar w = 0; w < WAYS; w++) begin : g_way
+      assign ram_bit[w] = ms.g_hart[h].dcache.g_data[w].ram.mem_q[watch_q[11:3]][watch_bit_q];
+    end
+    // What is in a cache is the last write.
+    assign ram_bits_wrong[h] = (held[h] & (ram_bit ^ {WAYS{latest_q}})) != '0;
+    assign in_modified[h]    = dirty[h] != '0;
+
+    // A cache waits exactly as long as the bus works for it.
+    assign waits     = ms.g_hart[h].dcache.state_q == CACHE_WAIT;
+    assign under_way = ms.done[h] || (port[h] && ms.coherent_bus.state_q inside {[BUS_SNOOP:BUS_IO_WAIT]});
+    assign waits_wrong[h] = waits != under_way;
+    // Both mean the same line, or neither means one.
+    assign fill_wrong[h]  = waits
+        && (ms.g_hart[h].dcache.fill_io_q != (ms.coherent_bus.req_q.op == BUS_IO)
+            || ms.g_hart[h].dcache.fill_line_q != ms.coherent_bus.req_q.addr[30:6]
+            || !port[h]);
+
+    // A line on its way out: words leave the RAM in turn (`out_word_q`), spend a cycle in its
+    // output, and are then with the bus. Wherever the word watched is, it is the last write.
+    logic [2:0] out_word, out_count, since;
+    logic       out_active, out_valid, to_read, in_output, out_bit, kept_bit;
+    logic       supplies;
+    assign out_word   = ms.g_hart[h].dcache.out_word_q;
+    assign out_count  = ms.g_hart[h].dcache.out_count_q;
+    assign out_active = ms.g_hart[h].dcache.out_active_q;
+    assign out_valid  = ms.out_valid[h];
+    assign out_bit    = ms.out_data[h][watch_bit_q];
+    assign kept_bit   = (ram_bit & ms.g_hart[h].dcache.out_way_q) != '0;
+    assign since      = watch_q[5:3] - out_word;
+    assign to_read    = out_active && {1'b0, since} + {1'b0, out_count} < 4'd8;
+    assign in_output  = out_valid && watch_q[5:3] == out_word - 3'd1;
+
+    assign evict_wrong[h] = evicting && port[h]
+        && (to_read ? kept_bit != latest_q : in_output ? out_bit != latest_q
+            : ms.coherent_bus.evict_data[watch_q[5:3]][watch_bit_q] != latest_q);
+
+    // The same for a line that was modified here and that another cache has asked for.
+    assign supplies = bus_on_line && !port[h] && ms.snoop_dirty[h]
+        && (bus_state == BUS_SNOOP ? ms.snoop_done[h]
+            : bus_state == BUS_DATA && ms.coherent_bus.from_cache_q);
+    assign supply_wrong[h] = supplies
+        && (ms.g_hart[h].dcache.out_way_q == '0
+            || (ms.g_hart[h].dcache.out_way_q & (ms.g_hart[h].dcache.out_way_q - 1'b1)) != '0
+            // It keeps the line if it may, and else its way stays empty meanwhile.
+            || (ms.coherent_bus.req_q.op == BUS_READ && held[h] != ms.g_hart[h].dcache.out_way_q)
+            || (ms.coherent_bus.req_q.op == BUS_WRITE
+                && (in_use[h] & ms.g_hart[h].dcache.out_way_q) != '0)
+            || (for_fetch && (dirty[h] == '0 || dirty[h] != ms.g_hart[h].dcache.out_way_q))  // it keeps what an instruction cache reads
+            || (to_read || !(out_active || out_valid) || ms.g_hart[h].dcache.send_q
+            ? (ms.g_hart[h].dcache.send_q || out_active || ms.snoop_done[h]) && kept_bit != latest_q
+            : in_output && !for_fetch && out_bit != latest_q));
+
+    // It begins once all have been snooped, and nothing else is sent till then.
+    assign starts_wrong[h] = (bus_state == BUS_DATA && ms.coherent_bus.from_cache_q
+            && !port[h] && ms.snoop_dirty[h]
+            && (ms.snoop_dirty & ~port[HARTS-1:0] & ~(HARTS'(1) << h)) != '0)
+        || (ms.g_hart[h].dcache.send_q
+            && (out_active || out_valid || port[h] || out_count != '0
+                || out_word != ms.coherent_bus.req_q.addr[5:3]
+                || ms.g_hart[h].dcache.out_set_q != ms.coherent_bus.req_q.addr[11:6] || !ms.snoop_dirty[h] || !ms.snoop_done[h]
+                || !(bus_state == BUS_SNOOP || (bus_state == BUS_DATA
+                     && ms.coherent_bus.from_cache_q && ms.coherent_bus.words_q == '0))))
+        || (bus_state == BUS_SNOOP && !port[h] && ms.snoop_done[h]
+            && ms.snoop_dirty[h] && !ms.snoop_shared[h])
+        || (past_snoop && bus_on_line && ms.coherent_bus.from_cache_q && !ms.coherent_bus.shared_q)
+        || (bus_state == BUS_SNOOP && !port[h] && ms.snoop_done[h]
+            && ms.snoop_dirty[h] != ms.g_hart[h].dcache.send_q)
+        || (bus_state == BUS_DATA && ms.coherent_bus.from_cache_q && !port[h]
+            && ms.snoop_dirty[h] != (ms.g_hart[h].dcache.send_q || out_active || out_valid));
+
+    // Words are counted alike on both sides, and what comes in stays behind what leaves.
+    assign order_wrong[h] = (!out_active && out_count != '0
+            && !(ms.g_hart[h].dcache.init_q && ms.g_hart[h].dcache.init_set_q == '0))
+        || (out_active && out_valid != (out_count != '0))
+        || ((out_active || out_valid) && port[h]
+            && (!bus_busy || !ms.coherent_bus.evict_q
+                || ms.coherent_bus.evict_word_q != out_word - 3'(out_valid)
+                || ms.g_hart[h].dcache.out_way_q != ms.g_hart[h].dcache.fill_way_q
+                || ms.g_hart[h].dcache.out_set_q != ms.coherent_bus.req_q.victim[11:6]
+                || (out_active && out_word != ms.coherent_bus.req_q.addr[5:3] + out_count)
+                || (out_active && bus_state inside {BUS_MEM_READ, BUS_DATA}
+                    && {1'b0, ms.coherent_bus.words_q} + 4'd2 > {1'b0, out_count})
+                || (out_active && bus_state == BUS_SNOOP && out_count == '0
+                    && (ms.snoop_done & ~port[HARTS-1:0]) != '0)
+                || !(bus_state inside {BUS_SNOOP, BUS_MEM_READ, BUS_DATA})))
+        || ((out_active || out_valid) && !port[h]
+            && (bus_state != BUS_DATA || !ms.coherent_bus.from_cache_q
+                || ms.g_hart[h].dcache.out_set_q != ms.coherent_bus.req_q.addr[11:6]
+                || ms.coherent_bus.word_q != out_word - 3'(out_valid)
+                || ms.coherent_bus.words_q != out_count - 3'(out_valid)
+                || (out_active && out_word != ms.coherent_bus.req_q.addr[5:3] + out_count)));
+
+    // A line on its way in.
+    logic fills, came, has_passed;
+    logic [2:0] position;
+    assign came  = ms.g_hart[h].dcache.came_q[watch_q[5:3]];
+    assign fills = waits && bus_on_line && ms.coherent_bus.req_q.op != BUS_UPGRADE;
+    assign position = watch_q[5:3] - ms.coherent_bus.req_q.addr[5:3];
+    assign has_passed = ms.done[h] || {1'b0, position} < {1'b0, ms.coherent_bus.words_q};
+    assign fills_wrong[h] = fills
+        && (came != (has_passed && !(ms.fill_valid[h] && ms.fill_word == watch_q[5:3]))
+            || (exists_q && came && ((ram_bit & ms.g_hart[h].dcache.fill_way_q) != '0) != latest_q)
+            || (exists_q && ms.fill_valid[h] && ms.fill_word == watch_q[5:3]
+                && ms.fill_data[watch_bit_q] != latest_q)
+            || holds[h]);
+
+    // What the RAMs have read for a load is the last write, if the load may use it.
+    logic [WAYS-1:0] output_bit;
+    for (genvar w = 0; w < WAYS; w++) begin : g_output
+      assign output_bit[w] = ms.g_hart[h].dcache.way_rdata[w][watch_bit_q];
+    end
+    assign output_wrong[h] = busy_q[h] && !we_q[h]
+        && addr_q[h] == {CACHEABLE, watch_q} && ms.g_hart[h].dcache.data_ok
+        && ((held[h] & (output_bit ^ {WAYS{latest_q}})) != '0
+            || (exists_q && fills && ((output_bit & ms.g_hart[h].dcache.fill_way_q) != '0) != latest_q));
+  end
+  // A cache evicts nothing for a line that it has. No cache finds a line modified that
+  // another has shared and asks to write to, nor do two find it modified. This is proved for
+  // the set and the line watched, and so holds for all of them; formal_top.sv then uses it
+  // for those of which mem_abstract.v remembers nothing.
+  logic [HARTS-1:0] evicts_own, in_set, finds_modified;
+  logic             finds_wrong;
+  for (genvar h = 0; h < HARTS; h++) begin : g_evicts
+    assign evicts_own[h]     = ms.bus_valid[h] && ms.bus_req[h].evict && ms.bus_req[h].op == BUS_UPGRADE;
+    assign in_set[h]         = ms.bus_req[h].addr[11:6] == watch_q[11:6];
+    assign finds_modified[h] = ms.snoop_valid[h]
+        && (ms.g_hart[h].dcache.snoop_now ? ms.g_hart[h].dcache.snoop_modified != '0
+            : ms.snoop_done[h] && ms.snoop_dirty[h]);
+  end
+  assign finds_wrong = (finds_modified != '0 && ms.snoop_op == BUS_UPGRADE)
+      || (finds_modified & (finds_modified - 1'b1)) != '0;
+  assign consistent = rst || (evicts_own == '0 && !finds_wrong);
+
+  // How a transaction goes. `past_snoop`: the others have answered.
+  logic             past_snoop, pulses_wrong;
+  logic [HARTS-1:0] mirror_wrong, state_wrong, grants_wrong, snoops_wrong, reserves_wrong;
+  assign past_snoop   = bus_done || (bus_busy && bus_state != BUS_SNOOP);
+  assign pulses_wrong =
+      (ms.done != '0 && (ms.done != port || !(bus_state inside {BUS_IDLE, BUS_MEM_WRITE})))
+      // It may be anything in the cycle after reset, while nothing takes it.
+      || (ms.fill_valid != '0 && !(ms.g_hart[0].dcache.init_q && ms.g_hart[0].dcache.init_set_q == '0) && (ms.fill_valid != port
+          || ms.coherent_bus.req_q.op inside {BUS_UPGRADE, BUS_IO}
+          || ms.fill_word != ms.coherent_bus.word_q - 3'd1
+          || !(bus_state == BUS_DATA ? ms.coherent_bus.words_q != '0
+              : bus_state inside {BUS_IDLE, BUS_MEM_WRITE} && ms.done != '0
+                && ms.coherent_bus.words_q == '0)))
+      || (bus_state inside {BUS_SNOOP, BUS_MEM_READ} && ms.coherent_bus.words_q != '0)
+      || (bus_state == BUS_MEM_READ && ms.coherent_bus.from_cache_q)
+      || (bus_state == BUS_IDLE && ms.done != '0
+          && (ms.coherent_bus.evict_q || ms.coherent_bus.copy_q))
+      || (ms.done != '0 && (port & (port - 1'b1)) != '0)
+      || ((bus_state == BUS_DATA
+           || (bus_state inside {BUS_MEM_WRITE, BUS_WRITE_DATA} && ms.coherent_bus.evict_q) || (ms.done != '0 && ms.coherent_bus.req_q.op == BUS_READ))
+          && ms.coherent_bus.copy_q
+              != (ms.coherent_bus.from_cache_q && ms.coherent_bus.req_q.op == BUS_READ))
+      // Who asked for a line to write to it has it modified before that is over.
+      || (bus_state inside {BUS_MEM_WRITE, BUS_WRITE_DATA} && ms.done == '0 && bus_on_line
+          && exists_q && ms.coherent_bus.req_q.op == BUS_WRITE && in_modified == '0)
+      || (bus_state == BUS_DATA && ms.coherent_bus.req_q.op == BUS_UPGRADE)
+      || (bus_state == BUS_MEM_READ && ms.coherent_bus.req_q.op == BUS_UPGRADE)
+      || (bus_state inside {BUS_MEM_WRITE, BUS_WRITE_DATA} && !ms.coherent_bus.evict_q
+          && !ms.coherent_bus.copy_q)
+      || (bus_state == BUS_MEM_WRITE && ms.coherent_bus.write_word_q != '0)
+      || (bus_state inside {[BUS_SNOOP:BUS_IO_WAIT]} && ms.coherent_bus.write_word_q != '0)
+      || (bus_state inside {[BUS_MEM_READ:BUS_WRITE_DATA]} && ms.coherent_bus.copy_q
+          && (ms.coherent_bus.req_q.op != BUS_READ || !ms.coherent_bus.from_cache_q))
+      || (bus_busy && (ms.coherent_bus.req_q.op == BUS_IO) != (bus_state inside {3'd4, 3'd5}))
+      || (bus_busy && ms.coherent_bus.evict_q
+          && (ms.coherent_bus.req_q.victim[11:6] != ms.coherent_bus.req_q.addr[11:6]
+              || ms.coherent_bus.req_q.op inside {BUS_UPGRADE, BUS_IO, BUS_FETCH}))
+      || (evicting && bus_on_line)
+      || ((bus_busy || bus_done) && ms.coherent_bus.req_q.op > BUS_IO)
+      || (bus_state inside {BUS_MEM_WRITE, BUS_WRITE_DATA} && ms.coherent_bus.words_q != '0)
+      || (ms.done != '0 && ms.coherent_bus.req_q.op != BUS_IO && ms.coherent_bus.words_q != '0)
+      || (bus_state inside {[BUS_SNOOP:BUS_DATA]}
+          && ms.coherent_bus.word_q != ms.coherent_bus.req_q.addr[5:3] + ms.coherent_bus.words_q)
+      || ((bus_busy || bus_done) && ms.coherent_bus.req_q.op != BUS_IO
+          && for_fetch != (port[HARTS-1:0] == '0));
+
+  // Where there is no memory, that is known from the first word on.
+  logic errors_wrong;
+  assign errors_wrong = bus_on_line
+      && ((bus_state == BUS_DATA
+           && (ms.coherent_bus.from_cache_q ? !exists_q || ms.done_err
+               : ms.done_err != (!exists_q && ms.coherent_bus.words_q != '0)))
+          || (bus_state inside {BUS_SNOOP, BUS_MEM_READ} && ms.done_err)
+          || (bus_state == BUS_SNOOP && (ms.snoop_done & ms.snoop_dirty) != '0 && !exists_q)
+          || (ms.done != '0 && ms.done_err != !exists_q));
+
+  for (genvar h = 0; h < HARTS; h++) begin : g_steps
+    logic [1:0] state;
+    logic       other_owns, other_holds, other_done, other_shared, missed, wants_line;
+    assign state = ms.g_hart[h].dcache.state_q;
+    assign missed = ms.g_hart[h].dcache.missed_q;
+    // What the cache has to do is what the core asked for.
+    assign mirror_wrong[h] = ms.g_hart[h].dcache.valid_q != busy_q[h]
+        || (busy_q[h] && (ms.g_hart[h].dcache.addr_q != addr_q[h] || ms.g_hart[h].dcache.we_q != we_q[h]
+            || ms.g_hart[h].dcache.op_q != op_q[h] || ms.g_hart[h].dcache.be_q != be_q[h]
+            || ms.g_hart[h].dcache.wdata_q[watch_bit_q] != wbit_q[h]))
+        || (ms.g_hart[h].dcache.init_q
+            && (busy_q[h] || state != 2'd0 || ms.g_hart[h].dcache.send_q || ms.snoop_done[h]
+                || ms.g_hart[h].dcache.out_active_q || ms.out_valid[h]
+                || ((bus_busy || bus_done) && port[h])))
+        || ms.g_hart[h].dcache.init_q != ms.g_hart[0].dcache.init_q
+        || ms.g_hart[h].dcache.init_set_q != ms.g_hart[0].dcache.init_set_q;
+    assign state_wrong[h] = state == 2'd3 || (state == 2'd1 && !busy_q[h])
+        || (state == 2'd1 && addr_q[h][63:6] == {CACHEABLE, watch_q[30:6]}
+            && (ms.g_hart[h].dcache.owns ? owns[h] : holds[h]))
+        // A load is answered with the first word to come.
+        || (missed && exists_q && op_q[h] == DMEM_PLAIN && !we_q[h]
+            && addr_q[h] == {CACHEABLE, watch_q} && ms.g_hart[h].dcache.came_q[watch_q[5:3]])
+        || (missed && (state != CACHE_WAIT || !busy_q[h]
+            || (!ms.g_hart[h].dcache.fill_io_q
+                && (addr_q[h][30:6] != ms.g_hart[h].dcache.fill_line_q || !ms.g_hart[h].dcache.cacheable))
+            || (ms.g_hart[h].dcache.fill_io_q && ms.g_hart[h].dcache.cacheable)));
+
+    // The cache has a reservation only if the core has, and that is what an SC is for.
+    assign reserves_wrong[h] = (ms.g_hart[h].dcache.reserved_q
+            && (!reserved_q[h] || ms.g_hart[h].dcache.reserved_line_q != reserved_addr_q[h][31:6]))
+        || (busy_q[h] && op_q[h] == DMEM_SC
+            && (!we_q[h] || (be_q[h] != '0 && (!reserved_q[h] || addr_q[h] != reserved_addr_q[h]))))
+        || (busy_q[h] && op_q[h] == DMEM_LR && we_q[h]);
+
+    // The way that a line comes to is kept free for it, or has it, if it is shared.
+    assign wants_line = state == CACHE_WAIT && bus_on_line;
+    assign grants_wrong[h] = wants_line
+        && (ms.g_hart[h].dcache.fill_way_q == '0
+            || (ms.g_hart[h].dcache.fill_way_q & (ms.g_hart[h].dcache.fill_way_q - 1'b1)) != '0
+            || (ms.coherent_bus.req_q.op == BUS_UPGRADE ? held[h] != ms.g_hart[h].dcache.fill_way_q || owns[h]
+                : held[h] != '0))
+        || (state == CACHE_WAIT && ms.coherent_bus.req_q.op != BUS_IO && !bus_on_line
+            && ms.coherent_bus.req_q.addr[11:6] == watch_q[11:6]
+            && (held[h] & ms.g_hart[h].dcache.fill_way_q) != '0);
+
+    // Once snooped, the others have given up what the request needs.
+    assign other_owns   = (owns & ~(HARTS'(1) << h)) != '0;
+    assign other_holds  = (holds & ~(HARTS'(1) << h)) != '0;
+    assign other_done   = (ms.snoop_done | (HARTS'(1) << h)) == '1;
+    assign other_shared = past_snoop ? ms.coherent_bus.shared_q
+        : (ms.snoop_shared & ~(HARTS'(1) << h)) != '0;
+    assign snoops_wrong[h] = wants_line && (past_snoop || (bus_state == BUS_SNOOP && other_done))
+        && (ms.coherent_bus.req_q.op == BUS_READ ? other_owns || (other_holds && !other_shared)
+            : other_holds);
+  end
+
+  // Memory has the last write, but for a line that is modified or on its way there.
+  assign memory_old = in_modified == '0 && !((bus_busy || bus_done) && bus_on_line && !for_fetch)
+      && !evicting && exists_q && ms.l2.bit_q != latest_q;
+  // Memory is read only if it has the last write, and is told of words in the order in which
+  // the bus counts them.
+  assign read_wrong = exists_q && bus_on_line && !for_fetch && ms.l2.bit_q != latest_q
+      && ((past_snoop && !ms.coherent_bus.from_cache_q && in_modified == '0)
+          || (bus_state == BUS_SNOOP && in_modified == '0
+              && (ms.snoop_done & ms.snoop_dirty & ~port[HARTS-1:0]) == '0));
+  assign memory_steps_wrong =
+      ms.l2.reading_q != (bus_state == BUS_DATA && !ms.coherent_bus.from_cache_q)
+      || ms.l2.writing_q != (bus_state == BUS_WRITE_DATA)
+      || (ms.l2.reading_q && ms.l2.addr_q != {ms.coherent_bus.req_q.addr[30:6], ms.coherent_bus.word_q})
+      || (ms.l2.reading_q && ms.l2.count_q != ms.coherent_bus.words_q)
+      || (ms.l2.writing_q && ms.l2.addr_q != {ms.coherent_bus.evict_q ? ms.coherent_bus.req_q.victim
+              : ms.coherent_bus.req_q.addr[30:6], ms.coherent_bus.write_word_q})
+      || (ms.l2.writing_q && ms.l2.count_q != ms.coherent_bus.write_word_q)
+      || (bus_state == BUS_DATA
+          && ms.coherent_bus.word_q != ms.coherent_bus.req_q.addr[5:3] + ms.coherent_bus.words_q);
+  // A line that memory is still to get is the last write, and nobody can change it.
+  assign copies_wrong = (evicting && holds != '0)
+      || (bus_busy && bus_state inside {[BUS_DATA:BUS_WRITE_DATA]} && ms.coherent_bus.copy_q && bus_on_line
+          && ((holds & owns) != '0
+              || ((bus_state inside {BUS_MEM_WRITE, BUS_WRITE_DATA}
+                   || (3'(watch_q[5:3] - ms.coherent_bus.req_q.addr[5:3]) < ms.coherent_bus.words_q))
+                  && ms.coherent_bus.copy_data[watch_q[5:3]][watch_bit_q] != latest_q)));
+  // While a line is written, memory has the words before `write_word_q`.
+  logic written_wrong;
+  assign written_wrong = exists_q && ms.l2.writing_q && ms.l2.addr_q[30:6] == watch_q[30:6]
+      && ms.coherent_bus.write_word_q > watch_q[5:3] && ms.l2.bit_q != latest_q;
+
+  always_comb begin
+    lemma = '1;
+    if (!rst) begin
+      lemma[0] = ram_bits_wrong == '0;
+      lemma[1] = !memory_old;
+      lemma[2] = !bus_busy || (port != '0 && (port & (port - 1'b1)) == '0);
+      lemma[3] = waits_wrong == '0;
+      lemma[4] = fill_wrong == '0;
+      lemma[5] = exists_q || holds == '0;
+      lemma[6] = evict_wrong == '0;
+      lemma[7] = supply_wrong == '0;
+      lemma[8] = order_wrong == '0 && starts_wrong == '0;
+      lemma[9] = fills_wrong == '0;
+      lemma[10] = output_wrong == '0;
+      lemma[11] = !read_wrong;
+      lemma[12] = !memory_steps_wrong;
+      lemma[13] = !copies_wrong;
+      lemma[14] = !written_wrong;
+      lemma[16] = uncleared == '0;
+      lemma[17] = !pulses_wrong;
+      lemma[18] = mirror_wrong == '0;
+      lemma[19] = state_wrong == '0;
+      lemma[20] = grants_wrong == '0;
+      lemma[21] = snoops_wrong == '0;
+      lemma[22] = !errors_wrong;
+      lemma[23] = reserves_wrong == '0;
+      lemma[15] = (evicts_own & in_set) == '0
+          && !(finds_wrong && ms.snoop_addr[30:6] == watch_q[30:6]);
     end
   end
 
