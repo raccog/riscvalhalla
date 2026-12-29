@@ -18,6 +18,13 @@ path = "src/bin/primes.rs"
 test = false
 bench = false
 
+# To be sent to the board, for `run --port 80 web`, with files on an SD card.
+[[bin]]
+name = "web"
+path = "src/bin/web.rs"
+test = false
+bench = false
+
 # Only for the kernels that test.
 [[bin]]
 name = "trial"

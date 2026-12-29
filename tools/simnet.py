@@ -32,9 +32,11 @@ class Files(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def start(net, forwards):
-    """QEMU, for a board with `--net net`. The forwards are as on the command line. It is ready, or has
-    ended, as it does if something else has one of the ports."""
+def start(net, forwards, record=None):
+    """QEMU, for a board with `--net net`. The forwards are as on the command line. All frames go into the
+    file `record` too, in the format of tcpdump. It is ready, or has ended, as it does if something else
+    has one of the ports."""
+    recorder = ["-object", f"filter-dump,id=record,netdev=user,file={record}"] if record else []
     forwards = "".join(",hostfwd=tcp:127.0.0.1:{}-:{}".format(*f.split(":")) for f in forwards)
     qemu = subprocess.Popen([
         "qemu-system-riscv64", "-machine", "none", "-display", "none", "-monitor", "none", "-qmp", "stdio",
@@ -42,7 +44,7 @@ def start(net, forwards):
         "-netdev", f"dgram,id=board,local.type=unix,local.path={net}.host,"
                    f"remote.type=unix,remote.path={net}.board",
         "-netdev", "hubport,id=port0,hubid=0,netdev=user",
-        "-netdev", "hubport,id=port1,hubid=0,netdev=board"],
+        "-netdev", "hubport,id=port1,hubid=0,netdev=board", *recorder],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     # It answers a command only once all of the above is there.
     try:

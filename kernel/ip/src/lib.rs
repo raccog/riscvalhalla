@@ -3,6 +3,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+use core::mem::MaybeUninit;
+
 pub mod arp;
 pub mod checksum;
 pub mod dhcp;
@@ -45,26 +47,52 @@ pub struct Stack {
     tx_len: usize,
 }
 
-// Keep `Stack` comfortably below half of the network server's 64 KiB user stack.
-const _: () = assert!(size_of::<Stack>() <= 28 * 1024);
+// Most of it is the buffers of TCP. The network server has it in its .bss.
+const _: () = assert!(size_of::<Stack>() <= 80 * 1024);
 
 impl Stack {
+    /// Fills `place`, as it is larger than the stack of a program. Any function that returned it would have
+    /// it there, and copies too.
+    ///
     /// Others must not guess `random`. They may work out its first 8 bytes, from the IDs in what is
     /// sent, so the rest is for the numbers that TCP starts from.
-    pub fn new(mac: [u8; 6], random: [u8; 32]) -> Self {
+    pub fn new_in(place: &mut MaybeUninit<Self>, mac: [u8; 6], random: [u8; 32]) -> &mut Self {
         let (ids, secret) = random.split_first_chunk().unwrap();
         let ids = u64::from_le_bytes(*ids);
-        Self {
-            mac,
-            address: FIXED_ADDRESS,
-            ip_id: ids as u16,
-            arp: arp::Arp::new(),
-            dhcp: dhcp::Dhcp::new(mac, ids, FIXED_ADDRESS.is_none()),
-            tcp: tcp::Tcp::new(secret.try_into().unwrap()),
-            frame: Buffer([0; FRAME]),
-            tx: Buffer([0; FRAME]),
-            tx_len: 0,
+        let this = place.as_mut_ptr();
+        // Whoever adds a field has to add it below too.
+        let _ = |Self {
+                     mac: _,
+                     address: _,
+                     ip_id: _,
+                     arp: _,
+                     dhcp: _,
+                     tcp: _,
+                     frame: _,
+                     tx: _,
+                     tx_len: _,
+                 }: Self| ();
+        // SAFETY: there is room for it, and this fills all fields.
+        unsafe {
+            (&raw mut (*this).mac).write(mac);
+            (&raw mut (*this).address).write(FIXED_ADDRESS);
+            (&raw mut (*this).ip_id).write(ids as u16);
+            (&raw mut (*this).arp).write(arp::Arp::new());
+            (&raw mut (*this).dhcp).write(dhcp::Dhcp::new(mac, ids, FIXED_ADDRESS.is_none()));
+            tcp::Tcp::write_to(&raw mut (*this).tcp, secret.try_into().unwrap());
+            (&raw mut (*this).frame).write(Buffer([0; FRAME]));
+            (&raw mut (*this).tx).write(Buffer([0; FRAME]));
+            (&raw mut (*this).tx_len).write(0);
+            place.assume_init_mut()
         }
+    }
+
+    /// The same where there is a large stack, for tests on the host.
+    pub fn new(mac: [u8; 6], random: [u8; 32]) -> Self {
+        let mut place = MaybeUninit::uninit();
+        Self::new_in(&mut place, mac, random);
+        // SAFETY: that has filled it.
+        unsafe { place.assume_init() }
     }
 
     /// Creates a stack with a fixed IPv4 address (DHCP disabled).
@@ -155,6 +183,26 @@ impl Stack {
         self.tcp.listen(port)
     }
 
+    /// The same for a program: its visitors cannot take all connections. Returns false also if something
+    /// listens there already.
+    pub fn listen_for_program(&mut self, port: u16) -> bool {
+        self.tcp.listen_for_program(port)
+    }
+
+    pub fn is_listening(&self, port: u16) -> bool {
+        self.tcp.is_listening(port)
+    }
+
+    /// Takes no more connections to this port, and aborts those that are open.
+    pub fn unlisten(&mut self, port: u16) {
+        self.tcp.unlisten(port);
+    }
+
+    /// The ports that something listens on.
+    pub fn ports(&self) -> impl Iterator<Item = u16> {
+        self.tcp.ports()
+    }
+
     /// An open connection to this port that was not returned before.
     pub fn accept(&mut self, port: u16) -> Option<Connection> {
         self.tcp.accept(port)
@@ -194,6 +242,16 @@ impl Stack {
     /// Sends what was written before, and then closes.
     pub fn close(&mut self, connection: Connection) {
         self.tcp.close(connection);
+    }
+
+    /// Ends it at once. The other end sees that something is missing.
+    pub fn abort(&mut self, connection: Connection) {
+        self.tcp.abort(connection);
+    }
+
+    /// The address and port of the other end.
+    pub fn peer(&self, of: Connection) -> Option<([u8; 4], u16)> {
+        self.tcp.peer(of)
     }
 
     fn apply_address(&mut self, address: Option<[u8; 4]>) {

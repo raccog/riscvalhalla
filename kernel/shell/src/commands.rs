@@ -23,7 +23,8 @@ const VERSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/versions.txt"));
 const HELP: &str = "\
 help    this
 echo    prints the rest of the line
-run     starts a program, such as run primes 100; Ctrl-C stops it
+run     starts a program, such as run primes 100; Ctrl-C stops it.
+        With run --port 80 NAME it can answer visitors on that TCP port
 put     takes a program over SSH: ssh ADDRESS put NAME < FILE; or with a
         path from /, any file for the SD card
 drop    removes a program that was sent
@@ -35,7 +36,7 @@ mv      gives a file or directory another name: mv OLD NEW
 uptime  how long the board has been running
 version what the kernel and its own programs have for versions
 caps    what this shell has capabilities for
-net     the IP address, and how many frames have come and gone
+net     the IP address, the open ports, and how many frames have come and gone
 exit    ends the session
 ";
 
@@ -241,7 +242,7 @@ fn caps() -> fmt::Result {
 }
 
 fn net() -> fmt::Result {
-    let ask = |request| call(slot::STATUS, [request, 0, 0, 0, 0]);
+    let ask = |request| call(slot::NETWORK, [request, 0, 0, 0, 0]);
     let answers = ask(network::ADDRESS).and_then(|address| Ok((address, ask(network::COUNTERS)?)));
     let (address, [received, sent, damaged, overruns, _]) = match answers {
         Ok(answers) => answers,
@@ -254,6 +255,16 @@ fn net() -> fmt::Result {
             let [a, b, c, d] = address.to_be_bytes();
             writeln!(Server, "address {a}.{b}.{c}.{d}")?;
         }
+    }
+    if let Ok((ports, count)) = program::network::ports(slot::NETWORK)
+        && count > 0
+    {
+        let mut line = Lines::default();
+        line.write_str("open ports")?;
+        for port in &ports[..count] {
+            write!(line, " {port}")?;
+        }
+        writeln!(line)?;
     }
     writeln!(
         Server,

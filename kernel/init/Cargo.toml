@@ -1,7 +1,7 @@
 # The first program that the kernel runs.
 [package]
 name = "init"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 build = "../program/link.rs"

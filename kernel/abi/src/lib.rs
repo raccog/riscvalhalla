@@ -251,9 +251,9 @@ pub mod slot {
     /// In the SSH server's own table: its TCP port.
     pub const SSH_PORT: usize = 4;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
-    /// can ask how the network is, but not use it. Its terminal is `ENDPOINT`.
+    /// can ask how the network is, and open ports for programs. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
-    pub const STATUS: usize = 6;
+    pub const NETWORK: usize = 6;
     /// Of a shell: the memory for the programs that it starts.
     pub const MEMORY: usize = 7;
     /// The root of the volume, by the file server.
@@ -341,15 +341,74 @@ pub mod network {
     pub const FAULT: usize = 65;
     /// The signal of its notification by which the driver says that there is something new.
     pub const NEWS: usize = 1 << 0;
-    /// Label for the network server's endpoint that names no TCP port, allowing only status
-    /// requests.
-    pub const NO_PORT: usize = 1 << 16;
+    /// The label of the network server's endpoint by which ports can be opened for programs. Those below
+    /// are the TCP ports of the SSH server and the shell, with the console server's requests. Those
+    /// above stand for what was opened, and each is used once.
+    pub const OPENER: usize = 1 << 16;
     /// TCP port for the network login shell.
     pub const SHELL_PORT: usize = 23;
     /// TCP port of the SSH server, and the signal of its notification by which the network server says
     /// that something it could not do before may work now.
     pub const SSH_PORT: usize = 22;
     pub const SSH_NEWS: usize = 1 << 0;
+
+    /// From here to `PORTS`: what programs do with ports and connections. These never wait. a1 of an
+    /// answer has `DONE`, `NOT_NOW`, or an `Error`, and 256 times how many bytes or ports are in a2
+    /// to a5. After `NOT_NOW`, and after a write that took less than all, the port's notification
+    /// gets the signal `PORT_NEWS` once it is worth asking again.
+    ///
+    /// By `OPENER`: opens the TCP port in a2, and gives a capability to it.
+    pub const LISTEN: usize = 66;
+    /// To a port. Brings the notification that is to be signalled.
+    pub const TELL: usize = 67;
+    /// To a port. Gives a capability to a connection that has come.
+    pub const ACCEPT: usize = 68;
+    /// To a connection. Answers with up to `MOST` bytes. None are that no more will come.
+    pub const READ: usize = 69;
+    /// To a connection. Added to this are 256 times how many bytes, 1 to `MOST`, which are in a2 to a5.
+    /// Answers with how many of them there was room for.
+    pub const WRITE: usize = 70;
+    /// The same, but the next request comes at once, so there is no need to send this before that.
+    pub const WRITE_PART: usize = 71;
+    /// To a connection. Answers with the other end's address in a2, the first of its four numbers
+    /// highest, and its port in a3.
+    pub const VISITOR: usize = 72;
+    /// To a connection: what was written is still sent. Or to a port: all its connections are aborted.
+    pub const CLOSE: usize = 73;
+    /// To a connection. It ends at once, so the other end sees that something is missing.
+    pub const ABORT: usize = 74;
+    /// By `OPENER`: answers with the ports that something listens on, of programs or not.
+    pub const PORTS: usize = 75;
+
+    pub const MOST: usize = 32;
+    pub const PORT_NEWS: usize = 1 << 0;
+    pub const DONE: usize = 1;
+    pub const NOT_NOW: usize = 2;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    pub enum Error {
+        /// By either end, or with its port.
+        Closed = 3,
+        /// Something has this port.
+        Busy = 4,
+        /// Ports are open.
+        TooMany = 5,
+        /// There is no port with this number.
+        BadPort = 6,
+        /// The capability is to something else.
+        WrongKind = 7,
+    }
+
+    impl Error {
+        pub const ALL: [Self; 5] = [
+            Self::Closed,
+            Self::Busy,
+            Self::TooMany,
+            Self::BadPort,
+            Self::WrongKind,
+        ];
+    }
 }
 
 /// What the entropy server is asked, in a1. It answers anything else with 0.

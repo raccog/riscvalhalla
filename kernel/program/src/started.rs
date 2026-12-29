@@ -11,6 +11,8 @@ pub const CALLED_BY_WATCHER: usize = 6;
 /// A directory of its own, for `files::Directory`. It is empty if there is no storage. No name leads
 /// out of it.
 pub const FILES: usize = 7;
+/// A TCP port, for `network::Port`, if it was started with `run --port`.
+pub const PORT: usize = 10;
 
 /// What was typed behind the name of the program.
 ///

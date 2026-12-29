@@ -9,7 +9,7 @@ use loader::{Access, PAGE, Program, Refused};
 use program::started::{self, CALLED_BY_WATCHER, TIMER_NOTIFICATION};
 use program::{
     Message, Server, call, copy, copy_into, delete, files, inspect, map, map_into, move_slot,
-    reply, retype, retype_thread, revoke, start_at, words,
+    network, reply, retype, retype_thread, revoke, start_at, words,
 };
 
 use crate::inbox::{Event, REPLY, give_to_program, start_watcher};
@@ -33,8 +33,9 @@ const WATCHER_TABLE: usize = 25;
 const WATCHER: usize = 26;
 const WINDOW: usize = 27;
 const PAGES: core::ops::Range<usize> = 32..56;
-/// The program's own directory.
+/// The program's own directory, and its TCP port.
 const FILES: usize = 57;
+const PORT: usize = 62;
 
 /// Of `slot::MEMORY`, which has 4096. The rest is for the shell's own objects.
 const MEMORY_PAGES: usize = 4096 - 16 - sent::PAGES;
@@ -87,11 +88,18 @@ fn version(file: &[u8]) -> impl Display {
     from_fn(move |to| version.map_or(Ok(()), |version| write!(to, " {version}")))
 }
 
-/// The program that is named first in the line, with the rest of it. Without a name it says which
-/// there are. Returns what came of it, as `Next::Prompt` has it.
+/// The program that is named first in the line, with the rest of it, and before that maybe `--port` and
+/// a number. Without a name it says which there are. Returns what came of it, as `Next::Prompt` has it.
 pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usize, Ended> {
-    let end = line.iter().position(|&byte| byte == b' ');
-    let (name, rest) = line.split_at(end.unwrap_or(line.len()));
+    let (word, rest) = split_word(line);
+    let (port, line) = match word {
+        b"--port" => {
+            let (port, line) = split_word(rest);
+            (Some(port), line)
+        }
+        _ => (None, line),
+    };
+    let (name, rest) = split_word(line);
     let file = in_image(name).or_else(|| sent.find(name));
     let Some(file) = file else {
         if !name.is_empty() {
@@ -110,6 +118,15 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
         let _ = writeln!(Server);
         return Ok(usize::from(!name.is_empty()));
     };
+    if let Some(port) = port {
+        // What is no number is no port either.
+        let port = core::str::from_utf8(port).ok();
+        let port = port.and_then(|port| port.parse().ok()).unwrap_or(0);
+        if let Err(problem) = network::listen(slot::NETWORK, port, PORT) {
+            let _ = writeln!(Server, "{problem}");
+            return Ok(1);
+        }
+    }
     // It can do without, so it is started all the same.
     match make_directory(name) {
         Ok(()) | Err(files::Problem::NoStorage) => {}
@@ -117,7 +134,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
             let _ = writeln!(Server, "it gets no directory: {problem}");
         }
     }
-    let ended = match load(file, rest.trim_ascii()) {
+    let ended = match load(file, rest) {
         Ok(()) => serve(terminal).map(Ok),
         Err(problem) => Ok(Err(problem)),
     };
@@ -126,6 +143,10 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
     if inspect(FILES).is_ok() {
         // With all that the program has left open.
         files::close(FILES);
+    }
+    if port.is_some() {
+        // And with all visitors.
+        network::close(PORT);
     }
     let ended = ended?;
     let status = match ended {
@@ -143,6 +164,13 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
         Err(Problem::Kernel(why)) => writeln!(Server, "the kernel does not start it: {why:?}"),
     };
     Ok(status)
+}
+
+/// The first word, and what is behind it.
+fn split_word(line: &[u8]) -> (&[u8], &[u8]) {
+    let end = line.iter().position(|&byte| byte == b' ');
+    let (word, rest) = line.split_at(end.unwrap_or(line.len()));
+    (word, rest.trim_ascii())
 }
 
 /// Opens the directory that is only for this program, into the slot `FILES`.
@@ -222,6 +250,9 @@ fn load(file: &[u8], line: &[u8]) -> Result<(), Problem> {
     give_to_program(TABLE, slot::ENDPOINT)?;
     if inspect(FILES).is_ok() {
         copy_into(TABLE, started::FILES, FILES, right::SEND)?;
+    }
+    if inspect(PORT).is_ok() {
+        copy_into(TABLE, started::PORT, PORT, right::SEND)?;
     }
 
     retype(MEMORY, kind::CAP_TABLE, WATCHER_TABLE, 1)?;

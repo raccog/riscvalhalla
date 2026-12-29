@@ -5,11 +5,15 @@
 #![no_std]
 #![no_main]
 
-use abi::{DEVICES, ethernet, network, right, slot};
+use core::fmt::Write;
+
+use abi::{DEVICES, TIME_HZ, TIMER, ethernet, network, right, slot};
 use frames::{Consumer, Producer, Shared};
 use ip::{Buffer, FRAME};
-use program::{Message, Received, bind_thread, exit, map, receive, reply, signal};
-use simulated_network::Network;
+use program::{
+    Message, Received, Server, bind_thread, exit, map, receive, reply, set_timer, signal, time,
+};
+use simulated_network::{Network, visitors::Visitors};
 
 /// Where the capability to answer comes.
 const REPLY: usize = 16;
@@ -22,6 +26,21 @@ struct Counters {
     received: usize,
     sent: usize,
     lost: usize,
+}
+
+impl Counters {
+    /// As a controller without a buffer, this loses what there is no room for.
+    fn count(&mut self, was_received: bool) {
+        match was_received {
+            true => self.received += 1,
+            false => self.lost += 1,
+        }
+    }
+}
+
+/// When visitors come, or knock again.
+fn tick_later() {
+    let _ = set_timer(slot::ETHERNET_NOTIFICATION, time() + TIME_HZ / 50);
 }
 
 program::version!();
@@ -44,16 +63,21 @@ fn serve(shared: &'static Shared) -> ! {
     let mut frame = Buffer([0; FRAME]);
     let mut counters = Counters::default();
     let mut is_on = false;
+    if cfg!(feature = "visitors") {
+        network.visitors = Some(Visitors::new());
+        tick_later();
+    }
     loop {
         while is_on && let Some(length) = to_send.receive(&mut frame.0) {
             counters.sent += 1;
             network.take(&frame.0[..length], &mut |answer| {
-                // As a controller without a buffer, it loses what there is no room for.
-                match received.send(answer) {
-                    true => counters.received += 1,
-                    false => counters.lost += 1,
-                }
+                counters.count(received.send(answer));
             });
+        }
+        if let Some(visitors) = &mut network.visitors
+            && let Some((request, what)) = visitors.wrong.take()
+        {
+            let _ = writeln!(Server, "a visitor got {what}, for request {request}");
         }
         // Both, as each forgets it then.
         if received.take_news() | to_send.take_news() {
@@ -64,7 +88,12 @@ fn serve(shared: &'static Shared) -> ! {
                 is_on |= request == ethernet::START;
                 let _ = reply(REPLY, answer(&counters, request));
             }
-            Ok(Received::Signals(_)) => {}
+            Ok(Received::Signals(signals)) => {
+                if signals & TIMER != 0 {
+                    network.tick(&mut |frame| counters.count(received.send(frame)));
+                    tick_later();
+                }
+            }
             // What it needs was taken away.
             Err(_) => exit(1),
         }

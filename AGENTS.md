@@ -1236,13 +1236,18 @@ make viewer-kernel                               # build it and step through it
 - `ip/` is the IP stack: do not add protocols to it unasked. It has the trait `Link`, by which a
   stack gets and sends frames, and `Stack`, with ARP, IPv4 without fragments, answers to pings, a
   DHCP client and TCP. It allocates nothing and never waits: `poll` handles all that has come, and
-  says when it has to be called again. TCP only takes connections, on up to 4 ports, and has 4 at
-  once, each with 3 KiB to receive and 2 KiB to send. `IP_ADDRESS=10.1.2.77` at build time sets a
-  fixed address, without DHCP. `make ip-tests` runs its tests on the host, with the network in
-  `fake.rs`. The network server uses it unless `STACK=echo` is given.
+  says when it has to be called again. TCP only takes connections, on up to 4 ports, and has 8 at
+  once, each with 3 KiB to receive and 5,840 bytes to send, which is four full packets. At most 4 of
+  them are for one port of a program, and 6 for all of these, so whoever visits a program, 2 are
+  left for SSH. A connection that was closed here has a minute to send the rest. The stack takes
+  some 75 KiB, more than a program's stack has, so `Stack::new_in` fills a `static` in place.
+  `IP_ADDRESS=10.1.2.77` at build time sets a fixed address, without DHCP. `make ip-tests` runs its
+  tests on the host, with the network in `fake.rs`. The network server uses it unless `STACK=echo`
+  is given.
 - For connections the network server takes the requests of `abi::console`. The label of the
-  capability is the TCP port, and `NO_PORT` allows only to ask for the status. It closes a
-  connection from which nothing has come for 10 minutes.
+  capability is the TCP port. It closes a connection from which nothing has come for 10 minutes.
+  With the label `OPENER`, which the shells have, it tells the status, and opens ports for programs.
+  See "Network access for programs".
 - The driver and the network server must not print while the controller is on. They would wait for the console server,
   which other programs can keep from running for longer than the 17 buffers last, some 2 ms. The driver
   counts instead, and the server passes that on for the request `network::COUNTERS`. The controller does not say how many
@@ -1476,7 +1481,7 @@ ssh <address>                                 # as any user
   programs out of it, which are most of their files.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
-  `make kernel-ssh-tests` boots eleven simulated boards for OpenSSH's client.
+  `make kernel-ssh-tests` boots thirteen simulated boards for OpenSSH's client.
 - `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
   same session on this machine, to try other clients with.
 
@@ -1509,9 +1514,10 @@ or the visitor goes. They are in `kernel/programs/`: `hello` prints its argument
   `end(0)`. Any other number is shown, and one that ends otherwise "crashed". The kernel says why on
   the serial line only.
 - It prints and reads by the shell, with the requests of `abi::console`, and has a timer in
-  `TIMER_NOTIFICATION`. With an SD card it also has a directory of its
-  own, in `started::FILES`. It has nothing else: no memory to make things of, no other server and no
-  floating point. It can have tagged memory, in the section `.tagged`, and so the allocator.
+  `TIMER_NOTIFICATION`. With an SD card it also has a directory of its own, in `started::FILES`, and
+  with `run --port` a TCP port in `started::PORT`. It has nothing else: no memory to make things of,
+  no other server and no floating point. It can have tagged memory, in the section `.tagged`, and so
+  the allocator.
 - `loader/` checks the ELF file, and is tested on the host with damaged ones. `shell/src/run.rs` makes
   the program out of the shell's own memory, 16 MiB that `init` gives each shell, and revokes that at
   the end. So nothing is used up, and the kernel knows nothing of `run`.
@@ -1555,6 +1561,42 @@ volume, both programs end at the start, calls to them end with `Gone`, and all e
   no quotas.
 - `tests/kernel.rs` has the tests of all of it in the simulator, among them a power cut at each write, and
   `stores` in `tests/soc/ssh_test.py` turns a simulated board off and on.
+
+### Network access for programs
+
+```sh
+make send PROGRAM=web BOARD=<address>          # the web server is not in the kernel's image, so it can change at any time
+ssh <address> mkdir data/web                   # after `mkdir data`; or `run web` once, which makes both
+ssh <address> put /data/web/index.html < index.html
+run --port 80 web                              # on the serial line, as it keeps the shell busy until Ctrl-C
+```
+
+`run --port N NAME` opens a TCP port, gives the program a capability to it, and closes it at the
+end, however the program ended. Without that a program has no network. It can only answer visitors
+on that port, not call others. There is no encryption, and everybody in the network can read what is
+in `/data/web`. It is tested in simulation only: not yet on the board, and not with a real card
+(2026-12-29).
+
+- `network/src/ports.rs` is the server's part, and `abi::network` has the requests. A port or a
+  connection is a label of the server's endpoint, as a file is one of the file server's, and is used
+  once. What was closed stays closed for whoever still has a capability to it.
+- **None of these requests waits.** After `NOT_NOW` the server signals the port's notification once
+  it is worth asking again. A program brings that notification with `TELL`. So nothing that a
+  program does holds up the server.
+- `program/src/network.rs` is how programs use it. A program for one visitor at a time needs only
+  `Port::accept`, `Connection::read`, `write` and `close`. For several at once there are those with
+  `now` in the name, and `programs/src/bin/web.rs` is the example.
+- Writing with `more` is much faster, as the server then waits for the next request before it sends
+  a packet. The last write has to be without it.
+- `close` still sends what was written. `abort`, and closing the port, resets the connection, so
+  that a visitor does not take a part of a file for all of it.
+- The web server answers one request for each connection, and serves four visitors at once. It cuts
+  off who has not asked after 10 s, or takes nothing for 30 s. It opens its directory again to read
+  only, and deletes the other capability.
+- `kernel-visitors.elf`, for `make kernel-tests`, has three simulated visitors behind the simulated
+  controller (`simulated-network/src/visitors.rs`), who check what they get. `serves` in
+  `tests/soc/ssh_test.py` has `curl`, silent visitors, lost connections, and SSH beside all that.
+  `STARTS=1000` has the first of these start the server 1000 times.
 
 ### Versions
 

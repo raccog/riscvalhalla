@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,8 +114,10 @@ class Case:
     def start_network(self, net):
         """Something else can take a port before QEMU does, which then ends at once."""
         for _ in range(5):
-            self.port, self.plain_port = free_ports(2)
-            self.qemu = simnet.start(net, [f"{self.port}:22", f"{self.plain_port}:23"])
+            self.port, self.plain_port, self.web_port = free_ports(3)
+            self.qemu = simnet.start(
+                net, [f"{self.port}:22", f"{self.plain_port}:23", f"{self.web_port}:80"],
+                f"{self.directory}/frames")
             if self.qemu.poll() is None:
                 return
         raise Error(f"QEMU ended with status {self.qemu.returncode}, five times")
@@ -144,6 +147,17 @@ class Case:
                 raise Error(f"the board said {said!r}")
         said = wait_for(self.board, b"\r\n", 60).decode()
         return re.fullmatch(r"(SHA256:\S{43}), (.*)\r\n", said).groups()
+
+    def type_on_line(self, text):
+        """The simulated line is so fast that the board loses what comes in one piece."""
+        for at in range(0, len(text), 4):
+            self.board.line.write(text[at:at + 4])
+            time.sleep(0.6)
+
+    def log_in_on_line(self):
+        with open(os.path.join(HERE, "../support/shell-password.txt"), "rb") as file:
+            self.type_on_line(file.read().strip() + b"\r")
+        wait_for(self.board, b"help has the commands\r\n> ", 300)
 
     def log_in(self, *options, seconds=100):
         client = Client(self, *options)
@@ -253,14 +267,8 @@ def runs(case, rng):
         expect(f"after {what}", client.ask(b"echo a"), "echo a\na\n> ")
 
     # Both shells at once.
-    with open(os.path.join(HERE, "../support/shell-password.txt"), "rb") as file:
-        password = file.read().strip()
+    case.log_in_on_line()
     line = case.board.line
-    # The simulated line is so fast that the board loses what comes in one piece.
-    for at in range(0, len(password) + 1, 4):
-        line.write((password + b"\r")[at:at + 4])
-        time.sleep(0.6)
-    wait_for(case.board, b"help has the commands\r\n> ", 300)
     line.write(b"run primes\r")
     wait_for(case.board, b"\n11\r\n", 100)
     client.process.stdin.write(b"run primes\r")
@@ -318,7 +326,7 @@ def tiny(result):
     return header + part + code
 
 
-def command(case, line, data=b"", seconds=300):
+def command(case, line, data=b"", seconds=1000):
     """As `ssh board LINE < FILE`. Returns the status and what came."""
     began = time.monotonic()
     done = subprocess.run([*case.ssh, line], input=data, timeout=seconds, capture_output=True)
@@ -383,7 +391,7 @@ def keeps_the_old(case, rng):
         want = (1, f"{len(data)} bytes came, which cannot be started: {why}\n")
         expect(what, command(case, "put new", data), want)
     expect("the last whole one", command(case, "run new"), (0, total))
-    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.2.0, new 0.1.0 ({len(file)} bytes, sent)\n"
+    listed = f"the programs are: hello 0.1.0, primes 0.1.0, trial 0.4.0, new 0.1.0 ({len(file)} bytes, sent)\n"
     expect("the list", command(case, "run"), (0, listed))
     # The connection breaks when some of it has come.
     client = subprocess.Popen([*case.ssh, "put new"], stdin=subprocess.PIPE)
@@ -426,14 +434,210 @@ def fills_up(case, rng):
     return key
 
 
-def stores(case, rng):
-    """What was sent is still there after a restart."""
+def make_card(case, files=()):
+    """With the kernel, and a volume with these files, each a path and its bytes. A path that ends with a
+    slash is a directory."""
     args = case.args
-    volume, card, notes = (f"{case.directory}/{name}" for name in ("volume", "card", "notes"))
-    subprocess.run([args.fs_image, "create", volume, "16"], check=True, stdout=subprocess.DEVNULL)
+    volume, card, content = (f"{case.directory}/{name}" for name in ("volume", "card", "content"))
+
+    def tool(*arguments):
+        subprocess.run([args.fs_image, *arguments], check=True, stdout=subprocess.DEVNULL)
+
+    tool("create", volume, "16")
+    for path, data in files:
+        if path.endswith("/"):
+            tool("mkdir", volume, path.rstrip("/"))
+            continue
+        with open(content, "wb") as file:
+            file.write(data)
+        tool("put", volume, content, path)
     kernel = os.path.splitext(args.card)[0] + ".bin"
     subprocess.run([sys.executable, os.path.join(HERE, "../../tools/sdimage.py"), "--volume", volume, card,
                     f"{kernel}@0x80000000"], check=True, stdout=subprocess.DEVNULL)
+    return volume, card
+
+
+def curl(case, path, *options):
+    """Returns the status and what came."""
+    end = time.monotonic() + 3000
+    while True:
+        done = subprocess.run(["curl", "-sS", "--path-as-is", "--max-time", "3000", "-w", "%{stderr}%{http_code}",
+                               *options, f"http://127.0.0.1:{case.web_port}{path}"], capture_output=True)
+        # QEMU gives up if the board does not take a connection within 75 s, which are few for the
+        # simulated board, and then drops some new ones too. `resets` tells if it was the board.
+        gave_up = done.returncode in (7, 56) and done.stderr.endswith(b"\n000")
+        if not gave_up or time.monotonic() > end:
+            break
+        time.sleep(1)
+    if done.returncode:
+        raise Error(f"{path}: curl ended with {done.returncode}: {done.stderr!r}")
+    return int(done.stderr), done.stdout
+
+
+def resets(case, port):
+    """How many connections to this port the board has reset."""
+    with open(f"{case.directory}/frames", "rb") as file:
+        data = file.read()
+    count, at = 0, 24
+    while at + 16 <= len(data):
+        size = struct.unpack_from("<I", data, at + 8)[0]
+        frame, at = data[at + 16:at + 16 + size], at + 16 + size
+        if frame[12:14] != b"\x08\0" or len(frame) < 54 or frame[23] != 6:
+            continue
+        tcp = frame[14 + 4 * (frame[14] & 15):]
+        count += int.from_bytes(tcp[:2]) == port and bool(tcp[13] & 4)
+    return count
+
+
+def serves(case, rng):
+    """Files to visitors, by `run --port 80 web`, and SSH whatever these do."""
+    key, _ = case.host_key()
+    with open(os.path.join(os.path.dirname(case.args.program), "web"), "rb") as file:
+        web = file.read()
+    put = (0, f"{len(web)} bytes, for run\n")
+    expect("put", command(case, "put web", web), put)
+    expect("without a port", command(case, "run web"),
+           (1, "it has no network; start it with run --port 80 web\nit ended with 1\n"))
+    expect("without a card", command(case, "run --port 80 web"),
+           (1, "there is no storage, so there is nothing to show\nit ended with 1\n"))
+
+    page = b'<link rel="stylesheet" href="style.css"><img src="a/picture.png"><img src="a/other.jpg">'
+    files = {"index.html": page, "style.css": b"body { color: red }\n" * 50,
+             "a/picture.png": rng.randbytes(20_000), "a/other.jpg": rng.randbytes(5_841)}
+    large = rng.randbytes(200_000)
+    paths = [(name, None) for name in ("/data/", "/data/web/", "/data/web/a/")]
+    paths += [(f"/data/web/{name}", data) for name, data in files.items()]
+    _, card = make_card(case, [*paths, ("/data/web/large", large)])
+    case.restart(card)
+    case.host_key()
+    expect("put", command(case, "put web", web), put)
+    case.log_in_on_line()
+    case.type_on_line(b"run --port 22 web\r")
+    wait_for(case.board, b"that port is in use\r\n> ", 100)
+
+    def start():
+        case.type_on_line(b"run --port 80 web\r")
+        wait_for(case.board, b"the web server is ready\r\n", 200)
+    start()
+
+    def get(name):
+        status, data = curl(case, "/" + ("" if name == "index.html" else name))
+        expect(f"the status of {name}", status, 200)
+        if data != files[name]:
+            raise Error(f"{name}: {len(data)} bytes, which are wrong")
+    for name in files:
+        get(name)
+    began = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        list(pool.map(get, list(files) * 5))
+    print(f"    20 visitors at once took {time.monotonic() - began:.0f} s", flush=True)
+    for path, options, status in (("/none", [], 404), ("/a", [], 404), ("/../../programs/web", [], 400),
+                                  ("/%2e%2e/%2e%2e/programs/web", [], 400), ("/", ["-d", "a=b"], 405),
+                                  ("/", ["-H", "X: " + 3000 * "x"], 431)):
+        got, data = curl(case, path, *options)
+        expect(path, (got, data.split()[0]), (status, str(status).encode()))
+    status, head = curl(case, "/a/picture.png", "-I")
+    if status != 200 or b"Content-Length: 20000\r\n" not in head or b"Content-Type: image/png\r\n" not in head:
+        raise Error(f"HEAD: {head!r}")
+    said = command(case, "net")[1]
+    if "open ports 22 80\n" not in said:
+        raise Error(f"net: {said!r}")
+
+    expect("connections that the board has reset", resets(case, 80), 0)
+
+    # Visitors who say nothing. There are always some more, and SSH works all the same.
+    stop = threading.Event()
+
+    def be_silent():
+        while not stop.is_set():
+            with case.connect(case.web_port) as silent:
+                silent.settimeout(1)
+                while not stop.is_set():
+                    try:
+                        if not silent.recv(100):
+                            break
+                    except TimeoutError:
+                        pass
+                    except ConnectionResetError:
+                        break
+    silent = [threading.Thread(target=be_silent, daemon=True) for _ in range(6)]
+    for one in silent:
+        one.start()
+    try:
+        time.sleep(20)
+        expect("SSH beside silent visitors", command(case, "echo a"), (0, "a\n"))
+    finally:
+        stop.set()
+    for one in silent:
+        one.join()
+    # These stay for as long as they may, once the others have left.
+    time.sleep(100)
+    silent = [case.connect(case.web_port) for _ in range(4)]
+    time.sleep(10)
+    began = time.monotonic()
+    get("index.html")
+    took = time.monotonic() - began
+    print(f"    a page after four silent visitors took {took:.0f} s", flush=True)
+    # That is 10 s on the board, and the simulated one is more than ten times slower.
+    if took < 60:
+        raise Error("the four silent visitors were not in the way")
+    for one in silent:
+        one.close()
+
+    # A file cannot be replaced while somebody gets it.
+    def download():
+        client = subprocess.Popen(["curl", "-sS", f"http://127.0.0.1:{case.web_port}/large", "-o",
+                                   f"{case.directory}/large"], stderr=subprocess.PIPE)
+        case.clients.append(client)
+        return client
+    print("    " + command(case, "uptime")[1].strip(), flush=True)
+    client = download()
+    wait_for(case.board, b"/large 200 200000\r\n", 300)
+    began = time.monotonic()
+    expect("a file in use", command(case, "put /data/web/large", b"new"), (1, "that is in use\n"))
+    expect("the download", (client.wait(3000), client.stderr.read()), (0, b""))
+    print(f"    200 KB took {time.monotonic() - began:.0f} s", flush=True)
+    print("    " + command(case, "uptime")[1].strip(), flush=True)
+    with open(f"{case.directory}/large", "rb") as file:
+        expect("what was downloaded", file.read() == large, True)
+    expect("put a page", command(case, "put /data/web/index.html", b"new"), (0, "3 bytes\n"))
+    files["index.html"] = b"new"
+    get("index.html")
+
+    # The visitor sees that something is missing, and the port is free at once.
+    client = download()
+    wait_for(case.board, b"/large 200 200000\r\n", 300)
+    case.board.line.write(b"\x03")
+    wait_for(case.board, b"^C\r\n> ", 100)
+    # Reset by the peer, or fewer bytes than there should be.
+    if client.wait(300) not in (18, 56):
+        raise Error(f"after Ctrl-C curl ended with {client.returncode}")
+    if resets(case, 80) == 0:
+        raise Error("after Ctrl-C there was no reset")
+    start()
+    get("style.css")
+    case.board.line.write(b"\x03")
+    wait_for(case.board, b"^C\r\n> ", 100)
+
+    # So it is if the connection that started the program is lost.
+    client = Client(case, command=["run --port 80 web"])
+    client.wait_for(b"the web server is ready\r\n", 300)
+    get("style.css")
+    client.process.kill()
+    for _ in range(60):
+        if "open ports 22\n" in (said := command(case, "net")[1]):
+            break
+    else:
+        raise Error(f"after the connection was lost: {said!r}")
+    start()
+    get("style.css")
+    return key
+
+
+def stores(case, rng):
+    """What was sent is still there after a restart."""
+    args = case.args
+    volume, card = make_card(case)
     case.restart(card)
     case.host_key()
     files = Files(args, rng)
@@ -450,7 +654,7 @@ def stores(case, rng):
     case.restart(card)
     case.host_key()
     expect("run after a restart", command(case, "run new"), (0, total))
-    done = subprocess.run([*case.ssh, "cat /notes"], timeout=300, capture_output=True)
+    done = subprocess.run([*case.ssh, "cat /notes"], timeout=1000, capture_output=True)
     expect("cat after a restart", (done.returncode, done.stdout), (0, text))
     status, said = command(case, "ls")
     names = {line.split()[-1] for line in said.splitlines()}
@@ -565,7 +769,7 @@ def main():
         with open(secret, "wb") as file:
             file.write(os.urandom(32))
         has_secret = ["--secret", secret]
-        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []), (stores, []),
+        cases = [(works, []), (refuses, []), (runs, []), (much, []), (sends, []), (keeps_the_old, []), (commands, []), (stores, []), (serves, []),
                  (fills_up, []), (is_silent, has_secret),
                  (breaks_off, has_secret), (does_not_start, STUCK)]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
@@ -586,7 +790,7 @@ def main():
             print(f"PASS {action.__name__} ({time.monotonic() - began:.0f} s)", flush=True)
             return True, result
 
-        with concurrent.futures.ThreadPoolExecutor(min(12, os.cpu_count() or 1)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(min(13, os.cpu_count() or 1)) as pool:
             results = list(pool.map(attempt, enumerate(cases)))
     if not all(passed for passed, _ in results):
         sys.exit(1)

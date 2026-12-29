@@ -4,6 +4,7 @@
 
 pub mod files;
 pub mod memory;
+pub mod network;
 pub mod started;
 pub mod tags;
 pub mod version;
@@ -12,7 +13,7 @@ use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
-use abi::{Error, console, ethernet, network, operation, right, slot};
+use abi::{Error, console, ethernet, operation, right, slot};
 
 /// a1 to a6, and a1 to a5 of a message.
 type Registers = [usize; 6];
@@ -323,7 +324,8 @@ pub fn start_network_server() -> Result<bool, Error> {
     }
     give_console(slot::FOURTH_CAP_TABLE, slot::FOURTH_THREAD)?;
     for (slot, rights) in [
-        (slot::NETWORK_ENDPOINT, right::RECEIVE),
+        // It makes the capabilities to ports and connections of this.
+        (slot::NETWORK_ENDPOINT, right::SEND | right::RECEIVE),
         (slot::NETWORK_NOTIFICATION, right::SIGNAL | right::WAIT),
         (slot::FRAMES, right::READ | right::WRITE),
         (slot::ETHERNET_ENDPOINT, right::SEND),
@@ -399,7 +401,7 @@ pub fn start_ssh_server() -> Result<(), Error> {
         LABELLED,
         slot::NETWORK_ENDPOINT,
         right::SEND,
-        network::SSH_PORT,
+        abi::network::SSH_PORT,
     )?;
     copy_into(TABLE, slot::SSH_PORT, LABELLED, right::SEND)?;
     delete(LABELLED)?;
@@ -465,7 +467,7 @@ pub fn start_network_shell() -> Result<(), Error> {
         slot::SIXTH_THREAD,
         slot::SIXTH_NOTIFICATION,
         slot::NETWORK_ENDPOINT,
-        network::SHELL_PORT,
+        abi::network::SHELL_PORT,
         2,
     )
 }
@@ -486,7 +488,7 @@ fn start_shell_instance(
     self::table(operation::CAP_TABLE_MOVE, table, memory)?;
     for (to, from, number) in [
         (slot::ENDPOINT, terminal_endpoint, terminal_label),
-        (slot::STATUS, slot::NETWORK_ENDPOINT, network::NO_PORT),
+        (slot::NETWORK, slot::NETWORK_ENDPOINT, abi::network::OPENER),
         (slot::FILES, slot::FILES_ENDPOINT, files_label),
     ] {
         label(LABELLED, from, right::SEND, number)?;

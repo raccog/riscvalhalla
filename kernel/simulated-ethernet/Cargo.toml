@@ -12,6 +12,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Visitors for port 80 of the board, for the tests of `run --port 80 web`.
+visitors = []
+
 [dependencies]
 abi = { path = "../abi" }
 frames = { path = "../frames" }

@@ -10,8 +10,9 @@ use crate::fake::FakeLink;
 use crate::icmp;
 use crate::ipv4;
 use crate::tcp::{
-    self, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, INITIAL_RTO, MAX_CONNECTIONS,
-    MAX_LISTENERS, MAX_RETRIES, MSS, RX_BUF_SIZE, TIME_WAIT_DURATION, TX_BUF_SIZE,
+    self, CLOSE_TIMEOUT, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, INITIAL_RTO,
+    MAX_CONNECTIONS, MAX_LISTENERS, MAX_RETRIES, MOST_FOR_PORT, MOST_FOR_PROGRAMS, MSS,
+    RX_BUF_SIZE, TIME_WAIT_DURATION, TX_BUF_SIZE,
 };
 use crate::udp;
 use crate::{Connection, FRAME, Link, Stack, parse_ipv4};
@@ -1667,6 +1668,7 @@ fn build_tcp_frame(
 }
 
 struct OwnedTcp {
+    dst_port: u16,
     seq: u32,
     ack: u32,
     flags: u8,
@@ -1684,6 +1686,7 @@ fn parse_tcp_frame(frame_bytes: &[u8]) -> ((), OwnedTcp) {
     (
         (),
         OwnedTcp {
+            dst_port: seg.dst_port,
             seq: seg.seq,
             ack: seg.ack,
             flags: seg.flags,
@@ -1975,7 +1978,7 @@ fn tcp_listen_limits_and_multiple_connections() {
     // Open MAX_CONNECTIONS concurrent connections.
     let mut conns = Vec::new();
     for i in 0..MAX_CONNECTIONS {
-        let port = 1001 + (i as u16);
+        let port = 1001 + (i % MAX_LISTENERS) as u16;
         let (conn, c_seq, s_seq) =
             tcp_connect(&mut stack, &mut link, 30_000 + i as u16, port, 100 * i as u32, 4096, 0);
         conns.push((conn, port, 30_000 + i as u16, c_seq, s_seq));
@@ -2730,4 +2733,223 @@ fn tcp_says_what_would_work() {
     assert!(stack.can_read(conn) && !stack.has_room(conn) && !stack.can_write(conn));
     stack.close(conn);
     assert!(stack.can_read(conn) && !stack.has_room(conn));
+}
+
+/// Whether there is an answer to a SYN from this port.
+fn tcp_is_let_in(stack: &mut Stack, link: &mut FakeLink, from: u16, port: u16, now: u64) -> bool {
+    link.sent.clear();
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        from,
+        port,
+        99,
+        0,
+        FLAG_SYN,
+        4096,
+        None,
+        &[],
+    ));
+    stack.poll(link, now);
+    let sent = core::mem::take(&mut link.sent);
+    sent.iter().any(|frame| {
+        let (_, segment) = parse_tcp_frame(frame);
+        segment.dst_port == from && segment.flags == FLAG_SYN | FLAG_ACK
+    })
+}
+
+#[test]
+fn tcp_visitors_of_programs_leave_room_for_others() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(7), IP);
+    assert!(stack.listen(22));
+    assert!(!stack.listen_for_program(22) && !stack.listen_for_program(0));
+    assert!(stack.listen_for_program(80) && stack.listen_for_program(81));
+    assert!(!stack.listen_for_program(80));
+    assert_eq!(stack.ports().collect::<Vec<_>>(), [22, 80, 81]);
+
+    // Whether or not a connection was accepted.
+    for from in 1..=MOST_FOR_PORT as u16 {
+        tcp_connect(&mut stack, &mut link, from, 80, 5, 4096, 0);
+    }
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 100, 80, 0));
+    for from in 1..=(MOST_FOR_PROGRAMS - MOST_FOR_PORT) as u16 {
+        assert!(tcp_is_let_in(&mut stack, &mut link, 200 + from, 81, 0));
+    }
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 300, 81, 0));
+    for from in 1..=(MAX_CONNECTIONS - MOST_FOR_PROGRAMS) as u16 {
+        assert!(tcp_is_let_in(&mut stack, &mut link, 400 + from, 22, 0));
+    }
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 500, 22, 0));
+}
+
+/// One who never closes keeps no place after the board has closed, if another wants it.
+#[test]
+fn tcp_a_closed_connection_makes_room() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(7), IP);
+    assert!(stack.listen(22) && stack.listen_for_program(80));
+    let connections: Vec<_> = (1..=MOST_FOR_PORT as u16)
+        .map(|from| {
+            (
+                from,
+                tcp_connect(&mut stack, &mut link, from, 80, 5, 4096, 0),
+            )
+        })
+        .collect();
+    let (from, (conn, c_seq, s_seq)) = connections[1];
+    stack.close(conn);
+    stack.poll(&mut link, 1);
+    // Not until it is known that all has arrived.
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 100, 80, 2));
+    let acknowledged = s_seq.wrapping_add(1);
+    link.put(&build_tcp_frame(
+        PEER_MAC,
+        MAC,
+        PEER_IP,
+        IP,
+        from,
+        80,
+        c_seq,
+        acknowledged,
+        FLAG_ACK,
+        4096,
+        None,
+        &[],
+    ));
+    stack.poll(&mut link, 3);
+    assert!(tcp_is_let_in(&mut stack, &mut link, 100, 80, 4));
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 101, 80, 5));
+    // The others are as they were.
+    for (_, (conn, ..)) in connections.iter().filter(|(of, _)| *of != from) {
+        assert!(stack.can_write(*conn));
+    }
+}
+
+/// Its peer would else repeat that it has closed too, and get a reset.
+#[test]
+fn tcp_acknowledges_before_the_place_is_for_another() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(7), IP);
+    assert!(stack.listen_for_program(80));
+    let mut connections = (1..=MOST_FOR_PORT as u16)
+        .map(|from| tcp_connect(&mut stack, &mut link, from, 80, 5, 4096, 0));
+    let (conn, c_seq, s_seq) = connections.next().unwrap();
+    assert_eq!(connections.count(), MOST_FOR_PORT - 1);
+    stack.close(conn);
+    stack.poll(&mut link, 1);
+    link.sent.clear();
+    // Both come at once.
+    let acknowledged = s_seq.wrapping_add(1);
+    let fin = FLAG_FIN | FLAG_ACK;
+    for (from, seq, ack, flags) in [(1, c_seq, acknowledged, fin), (100, 5, 0, FLAG_SYN)] {
+        link.put(&build_tcp_frame(
+            PEER_MAC, MAC, PEER_IP, IP, from, 80, seq, ack, flags, 4096, None, &[],
+        ));
+    }
+    stack.poll(&mut link, 2);
+    let sent = core::mem::take(&mut link.sent);
+    let sent: Vec<_> = sent.iter().map(|frame| parse_tcp_frame(frame).1).collect();
+    let [last, first] = &sent[..] else {
+        panic!("{} segments", sent.len());
+    };
+    assert_eq!((last.dst_port, last.flags), (1, FLAG_ACK));
+    assert_eq!((last.seq, last.ack), (acknowledged, c_seq.wrapping_add(1)));
+    assert_eq!((first.dst_port, first.flags), (100, FLAG_SYN | FLAG_ACK));
+}
+
+#[test]
+fn tcp_unlisten_aborts_and_the_port_is_free() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(7), IP);
+    assert!(stack.listen(22) && stack.listen_for_program(80));
+    let (ssh, ..) = tcp_connect(&mut stack, &mut link, 1, 22, 5, 4096, 0);
+    let (closed, ..) = tcp_connect(&mut stack, &mut link, 2, 80, 5, 4096, 0);
+    let (open, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, 3, 80, 5, 4096, 0);
+    assert_eq!(stack.peer(open), Some((PEER_IP, 3)));
+    // One that nobody has accepted.
+    assert!(tcp_is_let_in(&mut stack, &mut link, 4, 80, 0));
+    assert_eq!(stack.write(closed, b"all"), 3);
+    stack.close(closed);
+    assert_eq!(stack.write(open, b"some"), 4);
+    stack.poll(&mut link, 1);
+    link.sent.clear();
+
+    stack.unlisten(80);
+    stack.poll(&mut link, 2);
+    let sent = core::mem::take(&mut link.sent);
+    let resets: Vec<_> = sent.iter().map(|frame| parse_tcp_frame(frame).1).collect();
+    assert_eq!(
+        resets.iter().map(|rst| rst.dst_port).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(resets.iter().all(|rst| rst.flags == FLAG_RST | FLAG_ACK));
+    // Where the peer accepts it.
+    assert_eq!(
+        (resets[0].seq, resets[0].ack),
+        (s_seq.wrapping_add(4), c_seq)
+    );
+    assert_eq!(stack.read(open, &mut [0; 8]), Some(0));
+    assert!(!stack.can_write(open) && stack.can_write(ssh));
+    assert!(!tcp_is_let_in(&mut stack, &mut link, 5, 80, 3));
+
+    // What was closed before is sent again, as nothing has acknowledged it.
+    stack.poll(&mut link, 1 + INITIAL_RTO);
+    let sent = link.sent.iter().map(|frame| parse_tcp_frame(frame).1);
+    assert!(sent.into_iter().any(|segment| segment.payload == b"all"));
+
+    link.sent.clear();
+    // The next has the port at once, and the old handle is for nothing there.
+    assert!(stack.listen_for_program(80));
+    let (new, ..) = tcp_connect(&mut stack, &mut link, 3, 80, 500, 4096, 2 + INITIAL_RTO);
+    stack.abort(open);
+    stack.close(open);
+    assert!(stack.can_write(new) && stack.peer(open).is_none());
+    stack.abort(new);
+    assert!(!stack.can_write(new));
+}
+
+/// A peer that takes a byte now and then.
+#[test]
+fn tcp_close_takes_no_longer_than_a_minute() {
+    let mut link = FakeLink::new();
+    let mut stack = Stack::with_address(MAC, random(7), IP);
+    assert!(stack.listen_for_program(80));
+    let mut peers = Vec::new();
+    for from in 1..=MOST_FOR_PORT as u16 {
+        let (conn, c_seq, s_seq) = tcp_connect(&mut stack, &mut link, from, 80, 5, 1, 0);
+        peers.push((conn, from, c_seq, s_seq));
+    }
+    for (conn, ..) in &peers {
+        assert_eq!(stack.write(*conn, &[1; 1000]), 1000);
+        stack.close(*conn);
+    }
+    stack.poll(&mut link, 0);
+    let mut now = 1;
+    while now < CLOSE_TIMEOUT {
+        for (_, from, seq, ack) in &mut peers {
+            *ack = ack.wrapping_add(1);
+            link.put(&build_tcp_frame(
+                PEER_MAC,
+                MAC,
+                PEER_IP,
+                IP,
+                *from,
+                80,
+                *seq,
+                *ack,
+                FLAG_ACK,
+                1,
+                None,
+                &[],
+            ));
+        }
+        stack.poll(&mut link, now);
+        assert!(!tcp_is_let_in(&mut stack, &mut link, 100, 80, now));
+        now += 200_000;
+    }
+    stack.poll(&mut link, now + 1);
+    assert!(tcp_is_let_in(&mut stack, &mut link, 100, 80, now + 2));
 }

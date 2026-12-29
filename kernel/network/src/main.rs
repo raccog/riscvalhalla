@@ -8,10 +8,12 @@
 #![no_std]
 #![no_main]
 
+mod ports;
 #[cfg(feature = "echo")]
 mod stand_in;
 
 use core::fmt::Write;
+use core::mem::MaybeUninit;
 
 #[cfg(not(feature = "echo"))]
 use abi::entropy;
@@ -20,15 +22,19 @@ use frames::Shared;
 #[cfg(not(feature = "echo"))]
 use ip::Stack;
 use ip::{Connection, FRAME, Link};
+use ports::Ports;
 use program::{
-    Message, Received, Server, bind_thread, bytes, call, exit, map, move_slot, receive, reply,
-    signal, time, words,
+    Message, Received, Server, bind_thread, bytes, call, delete, exit, label, map, move_slot,
+    receive_with, reply, reply_with, signal, time, words,
 };
 #[cfg(feature = "echo")]
 use stand_in::Stack;
 
-/// Where the capability to answer comes, and from which slot on parked replies live.
+/// Where the capability to answer comes, one that comes with a request, one to give with an answer, and
+/// from which slot on parked replies live.
 const REPLY: usize = 16;
+const GIVEN: usize = 17;
+const NEW: usize = 18;
 const WAITING: usize = 24;
 /// How many answers can wait at once (slots 24..32).
 const MOST_WAITING: usize = 8;
@@ -114,6 +120,7 @@ struct Refused {
 
 struct NetServer {
     link: Frames,
+    ports: Ports,
     sessions: [Option<Session>; MAX_SESSIONS],
     refused: Refused,
     /// Oldest waiting requests first, each paired with its parked reply slot.
@@ -172,11 +179,14 @@ fn random() -> [u8; 32] {
 }
 
 fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
-    // Keep `stack` out of the `NetServer` struct literal so it is initialized in place on the
-    // stack without a second temporary copy.
-    let mut stack = Stack::new(mac, random);
+    // It is larger than the stack of this program.
+    static mut STACK: MaybeUninit<Stack> = MaybeUninit::uninit();
+    let place = &raw mut STACK;
+    // SAFETY: this runs once, in the only thread.
+    let stack = Stack::new_in(unsafe { &mut *place }, mac, random);
     let mut server = NetServer {
         link,
+        ports: Ports::new(),
         sessions: [None; MAX_SESSIONS],
         refused: Refused::default(),
         waiting: [None; MOST_WAITING],
@@ -190,10 +200,13 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
         if !core::mem::take(&mut server.more_follows) {
             // A frame that comes after the last poll comes with a signal, which ends the wait below.
             let now = microseconds();
+            // That is for what is written or closed after this.
+            server.dirty = false;
             let mut next = stack.poll(&mut server.link, now);
-            server.expire_idle(&mut stack, now);
-            server.serve_waiting(&mut stack, now);
-            server.tell_ssh_server(&stack);
+            server.expire_idle(stack, now);
+            server.serve_waiting(stack, now);
+            server.tell_ssh_server(stack);
+            server.ports.tell(stack);
             if server.dirty {
                 server.dirty = false;
                 next = stack.poll(&mut server.link, microseconds());
@@ -206,11 +219,15 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
             }
             server.link.tell_driver();
         }
-        match receive(slot::NETWORK_ENDPOINT, REPLY) {
+        match receive_with(slot::NETWORK_ENDPOINT, REPLY, GIVEN) {
             Ok(Received::Message(message, label)) => {
-                if let Some(answer) = server.request(&mut stack, message, label, microseconds()) {
+                if ports::is_request(message) {
+                    server.answer_program(stack, message, label);
+                } else if let Some(answer) = server.request(stack, message, label, microseconds()) {
                     let _ = reply(REPLY, answer);
                 }
+                // Whatever it was, and from whomever, so that the slot is empty for the next.
+                let _ = delete(GIVEN);
             }
             Ok(Received::Signals(signals)) => {
                 if signals & TIMER != 0 {
@@ -288,6 +305,24 @@ impl NetServer {
             .iter()
             .flatten()
             .any(|(req, _)| req.port() == port && req.kind_index() == kind_index)
+    }
+
+    /// Of the requests that programs have for ports and connections.
+    fn answer_program(&mut self, stack: &mut Stack, message: Message, by: usize) {
+        let answer = self.ports.answer(stack, message, by, GIVEN);
+        self.more_follows = answer.more_follows;
+        let Some(new) = answer.gives else {
+            let _ = reply(REPLY, answer.message);
+            return;
+        };
+        let given = label(NEW, slot::NETWORK_ENDPOINT, right::SEND, new)
+            .and_then(|_| reply_with(REPLY, answer.message, NEW));
+        if given.is_err() {
+            // Who asked has ended meanwhile.
+            let _ = self.ports.close(stack, new, true);
+        }
+        // The one that was given stays.
+        let _ = delete(NEW);
     }
 
     /// Handles an incoming message. Returns `Some(answer)` to reply immediately, or `None` if the

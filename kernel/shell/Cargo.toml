@@ -1,7 +1,7 @@
 # The login shell, which is the fourth program.
 [package]
 name = "shell"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 build = "build.rs"

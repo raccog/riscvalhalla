@@ -27,13 +27,19 @@ pub const FLAG_ACK: u8 = 0x10;
 pub const MAX_LISTENERS: usize = 4;
 
 /// Maximum concurrent TCP connections.
-pub const MAX_CONNECTIONS: usize = 4;
+pub const MAX_CONNECTIONS: usize = 8;
 
-/// Per-connection receive buffer size (4 * 3 KiB = 12 KiB total <= 64 KiB design limit).
+/// How many of them can be for one port of a program, and for all such ports together. So whoever visits
+/// a program, the ports of the system have the rest, or silent visitors of a web server would lock
+/// everybody out of SSH.
+pub const MOST_FOR_PORT: usize = 4;
+pub const MOST_FOR_PROGRAMS: usize = 6;
+
+/// Per-connection receive buffer size.
 pub const RX_BUF_SIZE: usize = 3072;
 
-/// Per-connection send buffer size.
-pub const TX_BUF_SIZE: usize = 2048;
+/// Per-connection send buffer size: four full segments.
+pub const TX_BUF_SIZE: usize = 4 * MSS as usize;
 
 /// Initial retransmission timeout in microseconds (250 ms).
 pub const INITIAL_RTO: u64 = 250_000;
@@ -50,8 +56,13 @@ pub const TIME_WAIT_DURATION: u64 = 2_000_000;
 /// Idle timeout in FIN_WAIT_2 in microseconds (30 s).
 pub const FIN_WAIT_2_TIMEOUT: u64 = 30_000_000;
 
+/// How long a connection that was closed here can take to send what is left, in microseconds (60 s). A
+/// peer that takes nothing, but still answers, would else keep its place for good.
+pub const CLOSE_TIMEOUT: u64 = 60_000_000;
+
 const MAX_OOO: usize = 4;
-const MAX_PENDING_RSTS: usize = 4;
+/// Enough for all connections of a port at once.
+const MAX_PENDING_RSTS: usize = 8;
 const OPT_END: u8 = 0;
 const OPT_NOP: u8 = 1;
 const OPT_MSS: u8 = 2;
@@ -233,6 +244,7 @@ struct PendingRst {
 struct TcpConn {
     generation: usize,
     local_port: u16,
+    for_program: bool,
     remote_ip: [u8; 4],
     remote_port: u16,
     peer_mac: [u8; 6],
@@ -269,12 +281,18 @@ struct TcpConn {
     rto_at: Option<u64>,
     retries: u8,
     state_timer: Option<u64>,
+    /// When it is given up, after `close`.
+    close_by: Option<u64>,
 }
 
 impl TcpConn {
+    #[allow(clippy::too_many_arguments)]
     fn new_syn_received(
         generation: usize,
-        local_port: u16,
+        Listener {
+            port: local_port,
+            for_program,
+        }: Listener,
         remote_ip: [u8; 4],
         remote_port: u16,
         peer_mac: [u8; 6],
@@ -285,6 +303,7 @@ impl TcpConn {
         Self {
             generation,
             local_port,
+            for_program,
             remote_ip,
             remote_port,
             peer_mac,
@@ -315,6 +334,7 @@ impl TcpConn {
             rto_at: None,
             retries: 0,
             state_timer: None,
+            close_by: None,
         }
     }
 
@@ -335,6 +355,20 @@ impl TcpConn {
     /// Whether this slot can be reclaimed and reused for a new connection.
     fn can_free(&self) -> bool {
         self.state == ConnState::Closed && (self.app_closed || !self.accepted)
+    }
+
+    /// Whether it was closed here, and still has to get that and what was written before to the peer.
+    fn is_closing(&self) -> bool {
+        matches!(
+            self.state,
+            ConnState::FinWait1 | ConnState::Closing | ConnState::LastAck
+        )
+    }
+
+    /// When it would end by itself, if the peer has all that was sent and nothing is lost with it.
+    fn finished(&self) -> Option<u64> {
+        matches!(self.state, ConnState::TimeWait | ConnState::FinWait2)
+            .then(|| self.state_timer.unwrap_or(0))
     }
 
     fn start_or_refresh_rto(&mut self, now: u64) {
@@ -599,6 +633,16 @@ impl TcpConn {
     }
 
     fn advance_time(&mut self, now: u64) {
+        if self.is_closing() {
+            let by = self
+                .close_by
+                .get_or_insert(now.saturating_add(CLOSE_TIMEOUT));
+            if now >= *by {
+                self.enter_closed();
+                return;
+            }
+        }
+
         if let Some(deadline) = self.state_timer
             && now >= deadline
         {
@@ -644,20 +688,28 @@ impl TcpConn {
     }
 
     fn next_timer(&self, now: u64) -> Option<u64> {
-        let a = self.rto_at.filter(|&t| t > now);
-        let b = self.state_timer.filter(|&t| t > now);
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let close_by = self.close_by.filter(|_| self.is_closing());
+        [self.rto_at, self.state_timer, close_by]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min()
     }
+}
+
+/// A port that takes connections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Listener {
+    port: u16,
+    /// Whether `MOST_FOR_PORT` and `MOST_FOR_PROGRAMS` are for it.
+    for_program: bool,
 }
 
 /// TCP protocol state: listening ports, active connections, and pending RSTs.
 pub struct Tcp {
     secret: [u8; 24],
     next_generation: usize,
-    listeners: [u16; MAX_LISTENERS],
+    listeners: [Option<Listener>; MAX_LISTENERS],
     connections: [Option<TcpConn>; MAX_CONNECTIONS],
     rsts: [Option<PendingRst>; MAX_PENDING_RSTS],
     rst_head: usize,
@@ -665,20 +717,35 @@ pub struct Tcp {
 }
 
 impl Tcp {
-    /// `secret` is for the initial sequence numbers.
+    /// Fills `place`. `secret` is for the initial sequence numbers.
     ///
-    /// Within `Stack::new` the compiler would have a second copy of all buffers on the stack at once,
-    /// for which the network server's 64 KiB are too few.
-    #[inline(never)]
-    pub fn new(secret: [u8; 24]) -> Self {
-        Self {
-            secret,
-            next_generation: 1,
-            listeners: [0; MAX_LISTENERS],
-            connections: [const { None }; MAX_CONNECTIONS],
-            rsts: [None; MAX_PENDING_RSTS],
-            rst_head: 0,
-            rst_len: 0,
+    /// # Safety
+    ///
+    /// `place` has to be valid for writes.
+    pub(crate) unsafe fn write_to(place: *mut Self, secret: [u8; 24]) {
+        // Whoever adds a field has to add it below too.
+        let _ = |Self {
+                     secret: _,
+                     next_generation: _,
+                     listeners: _,
+                     connections: _,
+                     rsts: _,
+                     rst_head: _,
+                     rst_len: _,
+                 }: Self| ();
+        // SAFETY: these are the parts of what the caller has said is valid.
+        unsafe {
+            (&raw mut (*place).secret).write(secret);
+            (&raw mut (*place).next_generation).write(1);
+            (&raw mut (*place).listeners).write([None; MAX_LISTENERS]);
+            // One by one, and each is only its tag.
+            let connections = (&raw mut (*place).connections).cast::<Option<TcpConn>>();
+            for i in 0..MAX_CONNECTIONS {
+                connections.add(i).write(None);
+            }
+            (&raw mut (*place).rsts).write([None; MAX_PENDING_RSTS]);
+            (&raw mut (*place).rst_head).write(0);
+            (&raw mut (*place).rst_len).write(0);
         }
     }
 
@@ -699,18 +766,46 @@ impl Tcp {
 
     /// Starts listening on `port`. Returns `false` if `port == 0` or no listener slot is free.
     pub fn listen(&mut self, port: u16) -> bool {
-        if port == 0 {
-            return false;
+        self.is_listening(port) || self.add_listener(port, false)
+    }
+
+    /// The same for a program, whose visitors cannot take all connections. Returns `false` also if
+    /// something listens there already.
+    pub fn listen_for_program(&mut self, port: u16) -> bool {
+        !self.is_listening(port) && self.add_listener(port, true)
+    }
+
+    fn add_listener(&mut self, port: u16, for_program: bool) -> bool {
+        let free = self.listeners.iter_mut().find(|slot| slot.is_none());
+        match free {
+            Some(slot) if port != 0 => {
+                *slot = Some(Listener { port, for_program });
+                true
+            }
+            _ => false,
         }
-        if self.listeners.contains(&port) {
-            return true;
+    }
+
+    /// Ends that, and aborts all connections to the port. Those that were closed already still send what
+    /// they have.
+    pub fn unlisten(&mut self, port: u16) {
+        for slot in &mut self.listeners {
+            slot.take_if(|listener| listener.port == port);
         }
-        if let Some(slot) = self.listeners.iter_mut().find(|&&mut p| p == 0) {
-            *slot = port;
-            true
-        } else {
-            false
+        for idx in 0..MAX_CONNECTIONS {
+            let conn = self.connections[idx].as_ref();
+            if let Some(conn) = conn.filter(|conn| conn.local_port == port && !conn.app_closed) {
+                self.abort(encode_handle(idx, conn.generation));
+            }
         }
+    }
+
+    /// The ports that something listens on.
+    pub fn ports(&self) -> impl Iterator<Item = u16> {
+        self.listeners
+            .iter()
+            .flatten()
+            .map(|listener| listener.port)
     }
 
     /// Returns an established (or peer-closed with buffered data) connection to `port` that has
@@ -860,6 +955,34 @@ impl Tcp {
         }
     }
 
+    /// Ends a connection at once, so that the peer sees that something is missing.
+    pub fn abort(&mut self, connection: Connection) {
+        let Some(conn) = self.conn(connection) else {
+            return;
+        };
+        let rst = (conn.state != ConnState::Closed).then_some(PendingRst {
+            dst_mac: conn.peer_mac,
+            dst_ip: conn.remote_ip,
+            src_port: conn.local_port,
+            dst_port: conn.remote_port,
+            seq: conn.snd_nxt,
+            ack: conn.rcv_nxt,
+            flags: FLAG_RST | FLAG_ACK,
+        });
+        // If there is no room for it, the next segment from the peer gets one.
+        if let Some(rst) = rst {
+            self.enqueue_rst(rst);
+        }
+        if let Some((idx, _)) = decode_handle(connection) {
+            self.connections[idx] = None;
+        }
+    }
+
+    /// The address and port of the peer.
+    pub fn peer(&self, of: Connection) -> Option<([u8; 4], u16)> {
+        self.conn(of).map(|conn| (conn.remote_ip, conn.remote_port))
+    }
+
     /// Handles an incoming validated IPv4 TCP segment addressed to our local IP.
     pub fn receive(
         &mut self,
@@ -888,10 +1011,10 @@ impl Tcp {
             if self.connections[idx].as_ref().unwrap().state == ConnState::TimeWait
                 && seg.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN
                 && seq_gt(seg.seq, self.connections[idx].as_ref().unwrap().rcv_nxt)
-                && self.is_listening(seg.dst_port)
+                && let Some(listener) = self.listener(seg.dst_port)
             {
                 self.connections[idx] = None;
-                self.open_passive(idx, src_mac, src_ip, dst_ip, &seg, now);
+                self.open_passive(idx, listener, src_mac, src_ip, dst_ip, &seg, now);
                 return;
             }
 
@@ -921,9 +1044,13 @@ impl Tcp {
             });
             return;
         }
-        if seg.flags & FLAG_SYN != 0 && self.is_listening(seg.dst_port) {
-            if let Some(idx) = self.alloc_slot() {
-                self.open_passive(idx, src_mac, src_ip, dst_ip, &seg, now);
+        if seg.flags & FLAG_SYN != 0
+            && let Some(listener) = self.listener(seg.dst_port)
+        {
+            // Without a place for it, the peer tries again by itself.
+            if let Some(idx) = self.alloc_slot(listener) {
+                self.acknowledge_last(idx);
+                self.open_passive(idx, listener, src_mac, src_ip, dst_ip, &seg, now);
             }
             return;
         }
@@ -1017,29 +1144,78 @@ impl Tcp {
             .min()
     }
 
-    fn is_listening(&self, port: u16) -> bool {
-        port != 0 && self.listeners.contains(&port)
+    pub fn is_listening(&self, port: u16) -> bool {
+        self.listener(port).is_some()
     }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(idx) = self.connections.iter().position(|slot| slot.is_none()) {
-            return Some(idx);
+    fn listener(&self, port: u16) -> Option<Listener> {
+        let mut all = self.listeners.iter().flatten();
+        all.find(|listener| listener.port == port).copied()
+    }
+
+    /// A place for a connection to this port. If its limit is reached, or all are taken, that is one of
+    /// those that count and have finished.
+    fn alloc_slot(&self, to: Listener) -> Option<usize> {
+        let count = |is_one: &dyn Fn(&TcpConn) -> bool| {
+            self.connections
+                .iter()
+                .flatten()
+                .filter(|conn| is_one(conn))
+                .count()
+        };
+        if to.for_program {
+            let same_port = |conn: &TcpConn| conn.local_port == to.port;
+            let same_kind = |conn: &TcpConn| conn.for_program;
+            if count(&same_port) >= MOST_FOR_PORT {
+                return self.oldest_finished(same_port);
+            }
+            if count(&same_kind) >= MOST_FOR_PROGRAMS {
+                return self.oldest_finished(same_kind);
+            }
         }
-        // Reclaim the oldest TIME_WAIT connection if all slots are occupied.
-        self.connections
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                let conn = slot.as_ref()?;
-                (conn.state == ConnState::TimeWait).then_some((idx, conn.state_timer.unwrap_or(0)))
-            })
-            .min_by_key(|&(_, deadline)| deadline)
-            .map(|(idx, _)| idx)
+        let free = self.connections.iter().position(Option::is_none);
+        free.or_else(|| self.oldest_finished(|_| true))
     }
 
+    /// Before the place is given to another. Else a peer that has just closed would send that again, and
+    /// get a reset.
+    fn acknowledge_last(&mut self, idx: usize) {
+        let conn = self.connections[idx].as_ref();
+        let ack = conn
+            .filter(|conn| conn.ack_needed)
+            .map(|conn| PendingRst {
+                dst_mac: conn.peer_mac,
+                dst_ip: conn.remote_ip,
+                src_port: conn.local_port,
+                dst_port: conn.remote_port,
+                seq: conn.snd_nxt,
+                ack: conn.rcv_nxt,
+                flags: FLAG_ACK,
+            });
+        if let Some(ack) = ack {
+            self.enqueue_rst(ack);
+        }
+    }
+
+    fn oldest_finished(&self, is_one: impl Fn(&TcpConn) -> bool) -> Option<usize> {
+        let connections = self.connections.iter().enumerate();
+        connections
+            .filter_map(|(idx, slot)| {
+                let conn = slot.as_ref().filter(|conn| is_one(conn))?;
+                // First those where the peer has closed too.
+                Some((conn.state != ConnState::TimeWait, conn.finished()?, idx))
+            })
+            .min()
+            .map(|(_, _, idx)| idx)
+    }
+
+    /// Not a part of its callers, as the connection is on the stack before it is in its place.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn open_passive(
         &mut self,
         idx: usize,
+        listener: Listener,
         src_mac: [u8; 6],
         src_ip: [u8; 4],
         dst_ip: [u8; 4],
@@ -1052,7 +1228,7 @@ impl Tcp {
         let peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS);
         let mut conn = TcpConn::new_syn_received(
             generation,
-            seg.dst_port,
+            listener,
             src_ip,
             seg.src_port,
             src_mac,

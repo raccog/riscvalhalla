@@ -10,11 +10,15 @@ use core::fmt::Write;
 use core::hint::{black_box, spin_loop};
 
 use abi::files::{Error as FileError, LIMITED, MOST_OPEN, READ_ONLY};
-use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot};
+use abi::network::Error as NetworkError;
+use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot, slots};
 use program::files::{Directory, Problem};
 use program::memory::{Allocator, Memory};
-use program::started::{CALLED_BY_WATCHER, FILES, TIMER_NOTIFICATION, end, line};
-use program::{Server, bind_thread, call, copy, exit, inspect, print, read, set_timer, time, wait};
+use program::network::{self, Port};
+use program::started::{CALLED_BY_WATCHER, FILES, PORT, TIMER_NOTIFICATION, end, line};
+use program::{
+    Server, bind_thread, call, call_with, copy, exit, inspect, print, read, set_timer, time, wait,
+};
 
 /// In .data and .bss, the latter longer than a page.
 static mut GIVEN: usize = 0x0123_4567_89ab_cdef;
@@ -27,7 +31,7 @@ static MEMORY: Memory<{ 300 << 10 }> = Memory::new();
 // SAFETY: it is in that section, and nothing else uses it.
 static ALLOCATOR: Allocator = unsafe { Allocator::new(&MEMORY) };
 
-program::version!("0.3.0");
+program::version!("0.4.0");
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(argument: usize) -> ! {
@@ -57,6 +61,7 @@ extern "C" fn _start(argument: usize) -> ! {
         },
         b"files" => files(),
         b"hold" => hold(),
+        b"visits" => visits(),
         b"heap" => heap(),
         b"overrun" => overrun(),
         // Replaces a file by one of so many bytes.
@@ -139,6 +144,59 @@ fn files() -> usize {
     0
 }
 
+/// With `--port 80`: that a capability is good only for its own port or connection, until that is closed.
+/// Somebody has to come twice.
+fn visits() -> usize {
+    let refused = |error| Err(network::Problem::Refused(error));
+    let port = Port::new(PORT, TIMER_NOTIFICATION).unwrap();
+    assert_eq!(
+        network::listen(PORT, 81, 30),
+        refused(NetworkError::WrongKind)
+    );
+    assert_eq!(inspect(30), Err(Error::BadSlot));
+    assert_eq!(
+        network::ports(PORT),
+        Err(network::Problem::Refused(NetworkError::WrongKind))
+    );
+    let ask = |slot, request| call(slot, [request, 0, 0, 0, 0]).unwrap()[0];
+    const WRONG: usize = NetworkError::WrongKind as usize;
+    assert_eq!(ask(PORT, abi::network::READ), WRONG);
+    // Without a notification, and with something else.
+    assert_eq!(ask(PORT, abi::network::TELL), WRONG);
+    let tell = [abi::network::TELL, 0, 0, 0, 0];
+    let told = call_with(PORT, tell, slots(slot::ENDPOINT, 0));
+    assert_eq!(told.unwrap()[0], WRONG);
+    // Nor is it for what the console server and the SSH server are asked.
+    for request in [console::ACCEPT, console::READ_NOW, console::CLOSE, 77] {
+        assert_eq!(ask(PORT, request), 0, "{request}");
+    }
+
+    let first = port.accept(20).unwrap();
+    assert_eq!(first.visitor().unwrap().0, [10, 0, 2, 2]);
+    assert_eq!(
+        network::listen(20, 81, 30),
+        refused(NetworkError::WrongKind)
+    );
+    assert_eq!(ask(20, abi::network::ACCEPT), WRONG);
+    assert!(first.read(&mut [0; 32]).unwrap() > 0);
+    assert_eq!(copy(21, 20, !0), Ok(0));
+    first.abort();
+    for _ in 0..4 {
+        let next = port.accept(20).unwrap();
+        for request in [
+            abi::network::READ,
+            abi::network::VISITOR,
+            abi::network::CLOSE,
+        ] {
+            assert_eq!(ask(21, request), NetworkError::Closed as usize);
+        }
+        assert!(next.read(&mut [0; 32]).unwrap() > 0);
+        next.abort();
+    }
+    let _ = writeln!(Server, "its visitors are as they should be");
+    0
+}
+
 /// Most of its memory, more than once.
 fn heap() -> usize {
     for round in 0..3 {
@@ -217,6 +275,8 @@ fn check() -> ! {
             CALLED_BY_WATCHER => has(kind::ENDPOINT, right::RECEIVE),
             // Only with an SD card.
             FILES if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
+            // Only with `--port`.
+            PORT if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

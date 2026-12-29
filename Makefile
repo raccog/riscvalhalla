@@ -306,9 +306,11 @@ $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
 
 # The kernel as it is used, but with the tests' password. The first has time that goes ten times as
 # fast. The second is to log in over the network. The third sends back test frames, and has no
-# password. The fourth has the SSH server, for a key that is made for the tests.
+# password. The fourth has the SSH server, for a key that is made for the tests. The last has a network
+# that is simulated, with visitors for port 80.
 KERNEL_SSH := target/kernel-ssh.elf
-KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH)
+KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH) \
+	target/kernel-visitors.elf
 target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
 # A second of the kernel's is so short that the tests can wait for the 30 that a visitor has.
 $(KERNEL_SSH): KERNEL_TESTERS_HZ := 1200000
@@ -321,6 +323,9 @@ $(SSH_TEST_KEY).pub:
 	ssh-keygen -q -t ed25519 -N '' -C test -f $(SSH_TEST_KEY)
 target/kernel-echo.elf: LOGIN_FEATURES := --features network/echo
 target/kernel-echo.elf: TEST_PASSWORD :=
+LOGIN_ETHERNET := ethernet
+target/kernel-visitors.elf: LOGIN_ETHERNET := simulated-ethernet
+target/kernel-visitors.elf: LOGIN_FEATURES := --features simulated-ethernet/visitors
 .PHONY: $(KERNEL_LOGINS)
 $(KERNEL_LOGINS): target/kernel-%.elf:
 	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' SSH_KEYS='$(LOGIN_KEYS)' \
@@ -328,9 +333,9 @@ $(KERNEL_LOGINS): target/kernel-%.elf:
 		cargo build --release --target-dir target/$* -p programs && \
 		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
 		SHELL_PROGRAMS=$$programs/hello:$$programs/primes:$$programs/trial \
-		cargo build --release --target-dir target/$* -p init -p console -p ethernet -p network \
+		cargo build --release --target-dir target/$* -p init -p console -p $(LOGIN_ETHERNET) -p network \
 		-p shell -p entropy -p card -p files $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
-		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console ethernet network shell shell \
+		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console $(LOGIN_ETHERNET) network shell shell \
 			entropy $(if $(LOGIN_KEYS),ssh-server,none) card files)) \
 		cargo build --release --target-dir target/$*
 	@mkdir -p target
@@ -358,7 +363,8 @@ viewer-kernel: kernel-simulated
 kernel-tests kernel-net-tests: override PASSWORD_FILE :=
 kernel-tests kernel-net-tests: override SSH_KEYS :=
 kernel-tests kernel-net-tests: override STACK := ip
-kernel-tests: fs-tests fs-image kernel-simulated kernel-testers target/kernel-login.elf
+kernel-tests: fs-tests fs-image kernel-simulated kernel-testers target/kernel-login.elf \
+		target/kernel-visitors.elf
 	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
 		--target $$(rustc --print host-tuple)
 	cargo test --release --features rtl --test kernel

@@ -3,9 +3,12 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod visitors;
+
 use ip::arp::{self, Operation};
 use ip::dhcp::{CLIENT_PORT, SERVER_PORT};
 use ip::{FRAME, ethernet, icmp, ipv4, udp};
+use visitors::Visitors;
 
 pub const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
 /// These are as in QEMU's network.
@@ -34,6 +37,10 @@ const ACK: u8 = 5;
 pub struct Network {
     /// How many pings have been answered.
     pub answered: usize,
+    /// Only where they are wanted. They come with `tick`.
+    pub visitors: Option<Visitors>,
+    /// The board's MAC address, once it has an IP address.
+    board: Option<[u8; 6]>,
     /// The next frame.
     frame: [u8; FRAME],
 }
@@ -48,6 +55,8 @@ impl Network {
     pub const fn new() -> Self {
         Self {
             answered: 0,
+            visitors: None,
+            board: None,
             frame: [0; FRAME],
         }
     }
@@ -56,6 +65,13 @@ impl Network {
     pub fn take(&mut self, frame: &[u8], send: &mut impl FnMut(&[u8])) {
         // What is not understood is ignored, as anywhere.
         let _ = self.answer(frame, send);
+    }
+
+    /// Now and then, for the visitors.
+    pub fn tick(&mut self, send: &mut impl FnMut(&[u8])) {
+        if let (Some(visitors), Some(board)) = (&mut self.visitors, self.board) {
+            visitors.tick(board, &mut self.frame, send);
+        }
     }
 
     fn answer(&mut self, frame: &[u8], send: &mut impl FnMut(&[u8])) -> Option<()> {
@@ -85,6 +101,10 @@ impl Network {
                 let (id, seq) = (1, 1);
                 self.answered += usize::from(reply == icmp::Packet::EchoReply { id, seq, data });
             }
+            ipv4::PROTO_TCP if packet.dst == GATEWAY => {
+                let visitors = self.visitors.as_mut()?;
+                visitors.take(frame.src, &packet, &mut self.frame, send)?;
+            }
             _ => {}
         }
         Some(())
@@ -99,7 +119,10 @@ impl Network {
                 self.send_arp(Operation::Reply, packet.sender_mac, packet.sender_ip, send)
             }
             // It has asked for the board only to do this.
-            Operation::Reply => self.send_ping(packet.sender_mac, send),
+            Operation::Reply => {
+                self.board = Some(packet.sender_mac);
+                self.send_ping(packet.sender_mac, send)
+            }
         }
     }
 

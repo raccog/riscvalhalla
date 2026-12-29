@@ -477,7 +477,7 @@ fn runs_programs() {
     let mut session = Session::new();
     session.run(&format!("{}\r", password()));
     let caps = session.run("caps\r");
-    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.3.0\n";
+    let list = "the programs are: hello 0.1.0, primes 0.1.0, trial 0.4.0\n";
     assert_eq!(session.run("run\r"), format!("run\n{list}"));
     assert_eq!(
         session.run("run x a\r"),
@@ -646,6 +646,13 @@ impl Volume {
         output.stdout
     }
 
+    fn put(&self, bytes: &[u8], to: &str) {
+        let file = self.0.with_extension("file");
+        std::fs::write(&file, bytes).unwrap();
+        self.tool("put", &[file.to_str().unwrap(), to]);
+        std::fs::remove_file(file).unwrap();
+    }
+
     fn write(&self, card: &[u8]) {
         std::fs::write(&self.0, &card[VOLUME_AT..]).unwrap();
     }
@@ -679,10 +686,7 @@ fn volume(name: &str) -> (Volume, Vec<u8>) {
     let program = Path::new(env!("CARGO_MANIFEST_DIR")).join(program);
     volume.tool("put", &[program.to_str().unwrap(), "/programs/other"]);
     let notes = b"one\r\ntwo\r\n".repeat(1000);
-    let file = volume.0.with_extension("notes");
-    std::fs::write(&file, &notes).unwrap();
-    volume.tool("put", &[file.to_str().unwrap(), "/notes"]);
-    std::fs::remove_file(file).unwrap();
+    volume.put(&notes, "/notes");
     (volume, notes)
 }
 
@@ -952,6 +956,101 @@ fn runs_programs_with_files_often() {
     assert_eq!(session.says("rm data/trial/file"), "");
     assert_eq!(session.says("run trial files"), files);
     assert_eq!(copy(&mut session), before);
+}
+
+/// With a kernel in which three visitors come to port 80 again and again, whether or not something is
+/// there. What they ask for, and that they get the right answers, is in `kernel/simulated-network`.
+#[test]
+fn serves_files_to_visitors() {
+    let volume = Volume::new("web");
+    volume.tool("create", &["4"]);
+    for directory in ["/programs", "/data", "/data/web", "/data/web/a"] {
+        volume.tool("mkdir", &[directory]);
+    }
+    let program = "kernel/target/visitors/riscv64imac-unknown-none-elf/release/web";
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join(program);
+    volume.tool("put", &[program.to_str().unwrap(), "/programs/web"]);
+    let file = |size| -> Vec<u8> { (0..size).map(|at| (at * 7 + (at >> 8)) as u8).collect() };
+    volume.put(&file(3000), "/data/web/index.html");
+    volume.put(&file(50_000), "/data/web/a/large");
+
+    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let mut session = Session::with_system(system, Some(volume.card()));
+    session.run(&format!("{}\r", password()));
+    let ports = |session: &mut Session| {
+        let said = session.says("net");
+        let line = said.lines().find(|line| line.starts_with("open ports"));
+        line.map(String::from)
+    };
+    assert_eq!(ports(&mut session).unwrap(), "open ports 23");
+
+    let number = "a port is a number from 1 to 65535\n";
+    for (command, answer) in [
+        (
+            "run web",
+            "it has no network; start it with run --port 80 web\nit ended with 1\n",
+        ),
+        ("run --port 22 web", "that port is in use\n"),
+        ("run --port 23 web", "that port is in use\n"),
+        ("run --port 0 web", number),
+        ("run --port 65536 web", number),
+        ("run --port web 80", number),
+        (
+            "run --port 80 trial visits",
+            "its visitors are as they should be\n",
+        ),
+        ("run --port 80 trial check", "all is as it should be\n"),
+        ("run --port 80 trial end", ""),
+        ("run --port 80 hello a  b", "hello a b\n"),
+    ] {
+        let said = session.says(command);
+        // There is no such program.
+        if command != "run --port web 80" {
+            assert_eq!(said, answer, "{command}");
+        }
+    }
+    assert!(
+        session
+            .says("run --port 80 trial crash")
+            .ends_with("it crashed\n")
+    );
+    assert_eq!(ports(&mut session).unwrap(), "open ports 23");
+
+    let serve = |session: &mut Session, visits: usize| -> Vec<String> {
+        type_in(&mut session.harts.current().bus, "run --port 80 web\r");
+        session.until("the web server is ready\n");
+        let mut lines: Vec<_> = (0..visits).map(|_| session.until("\n")).collect();
+        let rest = session.run("\x03");
+        // A line can be cut off too.
+        assert!(rest.ends_with("^C\n"), "{rest}");
+        lines.extend(rest.lines().map(String::from));
+        for line in &lines {
+            assert!(!line.contains("a visitor got"), "{line}");
+        }
+        lines
+    };
+    let lines = serve(&mut session, 200).concat();
+    for line in [
+        "10.0.2.2 /index.html 200 3000\n",
+        "10.0.2.2 /a/large 200 50000\n",
+        "10.0.2.2 /none 404 14\n",
+        "10.0.2.2 /a 404 14\n",
+        "10.0.2.2 /../../programs/web 400 16\n",
+        "10.0.2.2 /index.html 405 23\n",
+        "10.0.2.2 / 400 16\n",
+    ] {
+        assert!(lines.contains(line), "no {line:?} in {lines}");
+    }
+    let caps = session.says("caps");
+    // No place, label or memory is lost, whatever it does when it is stopped. Each start takes a
+    // second, and 1000 passed too (2026-12-29).
+    let starts = std::env::var("STARTS").map_or(50, |starts| starts.parse().unwrap());
+    for i in 0..starts {
+        serve(&mut session, 1 + i % 4);
+    }
+    serve(&mut session, 50);
+    assert_eq!(ports(&mut session).unwrap(), "open ports 23");
+    assert_eq!(session.says("caps"), caps);
 }
 
 /// A program starts, runs and is stopped in the same way on the cores.
