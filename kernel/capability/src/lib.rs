@@ -288,8 +288,17 @@ impl<'a> Slot<'a> {
     ) -> Result<bool, Error> {
         self.get().ok_or(Error::BadSlot)?;
         let mut deleted = 0;
-        // Not `delete`, as the descendants of that slot are next.
-        while let Some(descendant) = self.descendants().next() {
+        let mut at = self;
+        loop {
+            // Down to one that nothing descends from. So the parents of those that are left are always
+            // there, also when this stops, and nothing is walked over twice before that.
+            while let Some(child) = at.descendants().next() {
+                at = child;
+            }
+            if core::ptr::eq(at, self) {
+                return Ok(true);
+            }
+            let descendant = at;
             if deleted == REVOKED_AT_ONCE {
                 if stop() {
                     return Ok(false);
@@ -297,13 +306,16 @@ impl<'a> Slot<'a> {
                 deleted = 0;
             }
             let (capability, was_last) = (descendant.get(), descendant.is_last());
+            let previous = descendant.previous.get();
             descendant.unlink();
             deleted += 1;
             if let Some(capability) = capability {
                 emptied(descendant, capability, was_last);
             }
+            // Which is its parent, or descends from that. What a thread that ended owed has been
+            // deleted too, and that can be this one.
+            at = previous.filter(|slot| slot.get().is_some()).unwrap_or(self);
         }
-        Ok(true)
     }
 
     fn descendants(&self) -> impl Iterator<Item = &'a Slot<'a>> + use<'a> {

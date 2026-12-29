@@ -1369,10 +1369,10 @@ what it should and that the rule still holds. So they are of any number of opera
   on. A `revoke` does the same for each slot, but a proof of a whole one with threads takes too long.
 - Not proved: what `destroy` and `clean_up` do for threads, tables and address spaces, messages, turns,
   two cores at once, `syscall.rs`, paging, and that the compiler and the core are right.
-- Known mistake: a `revoke` that stops for an interrupt leaves gaps in the depths. If somebody copies from
-  the same slot before it goes on, those that are left seem to descend from that copy, so whoever has
-  the copy can delete them. They were to be deleted anyway, so it matters only if the revoke never goes on. The
-  ignored test `a_copy_made_while_a_revoke_has_stopped_has_no_children` shows it.
+- `revoke` deletes the deepest first, so that a parent never goes before its children. It once deleted from the
+  front, and after a stop what was left seemed to descend from what was then copied from the same slot.
+  Each deleted slot takes 500 cycles, 370 before (two-core RTL, warm caches, 2026-12-29). It does not ask
+  whether to stop on the way down to the deepest.
 - After a change to a proof, break the code on purpose and see that it fails.
 
 ### Block devices and filesystem

@@ -147,21 +147,11 @@ impl<'a> Objects<'a> {
 impl<const COUNT: usize> State<COUNT> {
     /// What is always true of the slots.
     pub(crate) fn holds(&self) -> bool {
-        self.is_sound(COUNT as u32, false)
-    }
-
-    /// The same without what is not true after a `revoke` that has stopped, and with a limit for the
-    /// depth instead. An operation adds at most one, so nobody gets to the end of a `u32`.
-    pub(crate) fn holds_loosely(&self, deepest: u32) -> bool {
-        self.is_sound(deepest, true)
-    }
-
-    fn is_sound(&self, deepest: u32, stopped: bool) -> bool {
         let all = &self.0;
         let is_number = |number| number < COUNT || number == NONE;
         let mut good = true;
         for slot in all {
-            good &= slot.what.is_valid() && slot.depth <= deepest;
+            good &= slot.what.is_valid() && slot.depth <= COUNT as u32;
             good &= is_number(slot.previous) && is_number(slot.next);
         }
         if !good {
@@ -178,11 +168,11 @@ impl<const COUNT: usize> State<COUNT> {
                 good &= all[slot.next].used && all[slot.next].previous == number;
             }
             if slot.previous == NONE {
-                good &= stopped || slot.depth == 0;
+                good &= slot.depth == 0;
             } else {
                 let previous = &all[slot.previous];
                 good &= previous.used && previous.next == number;
-                good &= stopped || slot.depth <= previous.depth + 1;
+                good &= slot.depth <= previous.depth + 1;
             }
             // There is no ring.
             let mut at = number;
@@ -197,7 +187,7 @@ impl<const COUNT: usize> State<COUNT> {
             }
             // A child is a copy with no more rights, or was made of memory.
             let parent = self.parent(number);
-            if !stopped && parent != NONE && all[parent].what != What::Untyped {
+            if parent != NONE && all[parent].what != What::Untyped {
                 good &= slot.what.can_be_of(&all[parent].what);
                 good &= slot.rights & !all[parent].rights == 0;
             }
@@ -542,12 +532,8 @@ fn revokes<const COUNT: usize, const IN_ORDER: bool>() {
         return;
     }
     let finished = result.unwrap();
-    // One that has stopped leaves gaps in the depths; see `goes_on_after_a_stop`.
-    assert!(if finished {
-        after.holds()
-    } else {
-        after.holds_loosely(COUNT as u32)
-    });
+    // Also if it has stopped.
+    assert!(after.holds());
     for number in 0..COUNT {
         let descends = before.0[number].used && before.descends(number, slot);
         if descends && !after.0[number].used {
@@ -556,7 +542,7 @@ fn revokes<const COUNT: usize, const IN_ORDER: bool>() {
             // Nothing else has changed, and if it has finished no descendant is left.
             assert!(!(descends && finished) && emptied[number].get() == 0);
             assert!(after.has_same(&before, number));
-            if before.0[number].used && !descends {
+            if before.0[number].used {
                 assert!(after.parent(number) == before.parent(number));
             }
         }
@@ -586,50 +572,6 @@ fn creates<const COUNT: usize, const IN_ORDER: bool>() {
     for number in 0..COUNT {
         assert!(number == slot || after.has_same(&before, number));
     }
-}
-
-/// A revoke that has stopped leaves slots whose parents are gone, so that `parent` is no longer right.
-/// This is what holds even then, whatever is done next: the list has no ring and leads only to slots
-/// in use, no slot has more rights than its source, `is_last` is right, and to call it again
-/// finishes the revoke.
-fn goes_on_after_a_stop<const COUNT: usize, const IN_ORDER: bool>() {
-    const DEEPEST: u32 = u32::MAX / 2;
-    let (from, to) = (any_slot::<COUNT>(), any_slot::<COUNT>());
-    let objects = Objects::new();
-    let slots: Slots<COUNT> = leak(|| Slot::EMPTY);
-    let before = State::<COUNT>::any(IN_ORDER, |state| state.holds_loosely(DEEPEST));
-    before.write(IN_ORDER, &slots, &objects);
-    let slot = slots[from];
-    match kani::any() {
-        0_u8 => drop(slot.copy_to(slots[to], kani::any())),
-        1 => drop(slot.label_to(slots[to], kani::any(), kani::any())),
-        2 => drop(slot.move_to(slots[to])),
-        3 => {
-            let was_last = slot.is_last();
-            if slot.delete().is_ok() {
-                let what = before.0[from].what;
-                let same = |slot: &&Slot| {
-                    (slot.get()).is_some_and(|of| objects.what(of.object).is_same(&what))
-                };
-                if matches!(what, What::Endpoint { .. } | What::Notification { .. }) {
-                    assert!(was_last == !slots.iter().any(same));
-                }
-            }
-        }
-        _ => {
-            if slot.revoke(kani::any::<bool>, |_, _, _| {}) == Ok(true) {
-                assert!(slot.descendants().next().is_none());
-                for number in 0..COUNT {
-                    if before.0[number].used && before.descends(number, from) {
-                        assert!(slots[number].get().is_none());
-                    } else {
-                        assert!(slots[number].get().is_some() == before.0[number].used);
-                    }
-                }
-            }
-        }
-    }
-    assert!(State::read(&slots, &objects).holds_loosely(DEEPEST + 1));
 }
 
 /// So the proofs above are not of nothing: such states exist, and the first is one.
@@ -669,6 +611,9 @@ macro_rules! prove {
     };
 }
 
-// The number after `true` or `false` is how often a loop may go around, which is checked too.
-prove!(any_order, 3, false, 5: creates copies labels moves deletes revokes goes_on_after_a_stop);
-prove!(in_order, 4, true, 6: creates copies labels moves deletes revokes goes_on_after_a_stop);
+// The number after `true` or `false` is how often a loop may go around, which is checked too. In
+// `revoke` that is for the ways down and the deletions together.
+prove!(any_order, 3, false, 5: creates copies labels moves deletes);
+prove!(in_order, 4, true, 6: creates copies labels moves deletes);
+prove!(any_order_revoked, 3, false, 7: revokes);
+prove!(in_order_revoked, 4, true, 9: revokes);
