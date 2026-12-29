@@ -137,17 +137,24 @@ impl<T: Tags> Heap<T> {
             self.make_first_block();
         }
         let size = layout.size().max(1).next_multiple_of(GRANULE);
+        // The smallest that is large enough. With the first one, small pieces that stay would break up
+        // the large blocks, until there is none for a large piece though half of the memory is free.
+        let mut best: Option<(Block, usize)> = None;
         let mut at = self.first;
         while at != NONE {
             let block = self.block(at);
             // How much of its start is left over, for the alignment.
             let gap = self.gap(at, layout.align());
-            if gap + HEADER + size <= block.size {
-                return self.take(block, gap, size);
+            let needed = gap + HEADER + size;
+            if needed <= block.size && best.is_none_or(|(best, _)| block.size < best.size) {
+                best = Some((block, gap));
+                if block.size == needed {
+                    break;
+                }
             }
             at = self.links(at).next;
         }
-        ptr::null_mut()
+        best.map_or(ptr::null_mut(), |(block, gap)| self.take(block, gap, size))
     }
 
     fn make_first_block(&mut self) {

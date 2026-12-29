@@ -745,6 +745,7 @@ dependencies = [
  "abi",
  "block",
  "fs",
+ "heap",
 ]
 
 [[package]]

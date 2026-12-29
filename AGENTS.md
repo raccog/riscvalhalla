@@ -1290,6 +1290,8 @@ make viewer-kernel                               # build it and step through it
   - Each piece gets a random tag. The header before each piece and all free memory have tag 0,
     which no piece has. So whoever runs past the end of a piece, or uses a freed one before its
     memory is given out again, always gets to a wrong tag.
+  - It gives out the smallest free block that is large enough. With the first one that is, the file
+    server had no 4 KiB in one piece any more after 3,361 files (`storage/tests/heap.rs`).
   - Not noticed: up to 15 bytes past the end, to the next multiple of 16; a jump from one piece
     into another that happens to have the same tag; and an old pointer once the memory is in use
     again, if the tag is the same by chance, 1 in 15. The last cannot be for a piece at the same

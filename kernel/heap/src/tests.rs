@@ -253,6 +253,26 @@ fn refuses_what_it_cannot_free() {
     }
 }
 
+/// Whichever was freed first.
+#[test]
+fn takes_the_smallest_block_that_fits() {
+    for order in [[0, 2, 4], [4, 2, 0], [2, 4, 0], [2, 0, 4]] {
+        with_heap(1, true, |mut test| {
+            let pieces: Vec<Piece> = [2000, 16, 200, 16, 1000, 16]
+                .map(|size| test.allocate(size, 8, 1).unwrap())
+                .into();
+            for i in order {
+                test.free(&pieces[i]);
+            }
+            for (size, expected) in [(100, 2), (900, 4), (1500, 0)] {
+                let piece = test.allocate(size, 8, 2).unwrap();
+                let [new, old] = [&piece, &pieces[expected]].map(|piece| with_tag(piece.memory, 0));
+                assert_eq!(new, old, "{size} bytes, freed as {order:?}");
+            }
+        });
+    }
+}
+
 #[test]
 fn has_no_memory() {
     with_heap(1, true, |mut test| {
