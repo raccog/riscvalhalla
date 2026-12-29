@@ -112,8 +112,10 @@ pub const TAGGED: u8 = 1 << 7;
 pub const fn pages_for_tags(start: usize, end: usize) -> usize {
     const PAGE: usize = 4096;
     let (first, last) = ((start - PAGE) / 32 / PAGE, end / 32 / PAGE);
-    let tables = last / 512 - first / 512 + 1;
-    last - first + 1 + tables + 1
+    // One of the lower tables is for 64 MiB, and one of the upper for 32 GiB.
+    let lower = last / 512 - first / 512 + 1;
+    let upper = last / 512 / 512 - first / 512 / 512 + 1;
+    last - first + 1 + lower + upper
 }
 
 /// The ELF note with a program's version.

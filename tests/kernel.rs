@@ -1056,6 +1056,8 @@ fn leaves(bus: &mut Bus, table: u64, base: u64, level: u32, all: &mut Vec<Leaf>)
         let (to, flags) = (entry << 10 >> 20 << 12, entry & (MTAG | 0x3ff));
         match flags {
             0 => assert_eq!(entry, 0),
+            // Says that there are tags, where nothing can be mapped.
+            0x100 => assert_eq!((level, i, entry), (2, 3, 0x100)),
             0x01 => leaves(bus, to, base + i * size, level - 1, all),
             _ => all.push((base + i * size, size, to, flags)),
         }
@@ -1770,6 +1772,10 @@ fn runs_the_testers() {
             "there is no memory tagging\nprogram 1 exited with 0\n".into(),
         ),
         (
+            "high",
+            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+        ),
+        (
             "hand",
             format!(
                 "the capabilities are right\n{}the first program has its pages still\n{}",
@@ -1801,11 +1807,16 @@ program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 the tags of mapped memory are right
 program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 ";
+    let high_with_tags = "\
+high memory has tags
+program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+";
     // The other programs do not notice that the cores have tagging.
     let expected = |scenario: &str, expected: &String, tagging| match scenario {
         "tags" if tagging => with_tags.into(),
         "heap" if tagging => heap_with_tags.into(),
         "mapping" if tagging => mapping_with_tags.into(),
+        "high" if tagging => high_with_tags.into(),
         _ => expected.clone(),
     };
     let runs = [false, true].into_iter().flat_map(|tagging| {

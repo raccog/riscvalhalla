@@ -53,7 +53,7 @@ const fn size(level: usize) -> usize {
 const BIG_PAGE: usize = size(1);
 
 /// Where a program's tags are: 4 bits for each 16 bytes below 256 GiB, themselves included. There
-/// is a root entry for them only if the program has tagged pages. The program cannot load or store
+/// are root entries for them only if the program has tagged pages, and then `has_tags` is set. The program cannot load or store
 /// here while tagging is on, though the pages have to be user pages.
 pub const TAGS: Range<usize> = 248 << 30..256 << 30;
 /// How many bytes one has a tag for.
@@ -168,8 +168,19 @@ pub fn map_user_page(space: &Space, address: usize, page: usize, permissions: Pe
     }
 }
 
+/// Not 0 if the address space with this root has tags. It is the root's entry for the GiB before
+/// `PROGRAMS`, where nothing is ever mapped, and the core ignores what is in one without `VALID`. The
+/// tags themselves can begin in any of eight entries, which would take too long to look at for `switch`.
+fn has_tags(root: usize) -> *mut usize {
+    entry(root, PROGRAMS.start - PAGE, 2)
+}
+
 /// Makes the tags of these pages 0. Those of others stay as they are.
 fn clear_tags(space: &Space, pages: Range<usize>) -> Result<(), Error> {
+    const TAGS_HERE: usize = 1 << 8;
+    const _: () = assert!(TAGS_HERE & VALID == 0);
+    // SAFETY: as in `table_for`.
+    unsafe { *has_tags(root(space.satp)) = TAGS_HERE };
     let tags = |address| TAGS.start + address / BYTES_FOR_ONE_OF_TAGS;
     // An access that is partly in a page beside these has its tags checked there too.
     let first = tags(pages.start - PAGE) & !(PAGE - 1);
@@ -197,7 +208,7 @@ fn clear_tags(space: &Space, pages: Range<usize>) -> Result<(), Error> {
 /// Has this core use the address space that has this `satp`, and check tags if it has any.
 pub fn switch(satp: usize) {
     // SAFETY: whoever switches knows that the address space exists.
-    tagging::turn(unsafe { *entry(root(satp), TAGS.start, 2) != 0 });
+    tagging::turn(unsafe { *has_tags(root(satp)) != 0 });
     // SAFETY: the kernel is in all of them, at the addresses that it has with paging off.
     unsafe { csr::write!("satp", satp) };
 }

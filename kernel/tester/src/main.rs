@@ -11,6 +11,7 @@ mod cores;
 mod entropy;
 mod hand;
 mod heap;
+mod high;
 mod mapping;
 mod messages;
 mod network;
@@ -50,6 +51,7 @@ extern "C" fn _start() -> ! {
                 "network" | "loopback" => network::first(),
                 "heap" => heap::first(),
                 "mapping" => mapping::first(),
+                "high" => high::first(),
                 "hand" => hand::first(),
                 "build" => build::first(),
                 "cores" => cores::first(),

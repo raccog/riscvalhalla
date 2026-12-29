@@ -1275,7 +1275,8 @@ make viewer-kernel                               # build it and step through it
   program asks for it by its ELF file: what is in the section `.tagged` gets a segment with the
   flag `TAGGED_SEGMENT` of `abi/`, and only its pages are checked. Or it maps a frame with
   `TAGGED` beside the rights. The tags are all 0 then, also where something else was mapped before.
-  They are at the same addresses in every address space, the last 8 GiB below 256 GiB. `switch` turns the checks on for a program that has these and off for others. A
+  They are at the same addresses in every address space, the last 8 GiB below 256 GiB. `switch` turns the checks on for a program that has any of these, wherever its
+  tagged memory is, and off for others. It sees that in a root entry that is for nothing else (`has_tags`). A
   wrong tag ends the program, as other faults do. `tags.rs` in `program/` has the instructions.
 - The pages of the tags come out of the address space's own pages for tables, never out of the kernel's.
   Whoever makes an address space for tagged memory adds `pages_for_tags`, as the shell does for `run`.
@@ -1346,7 +1347,7 @@ make viewer-kernel                               # build it and step through it
   program's, checks what is said of them, and goes through the page tables.
 - `make kernel-tests` also builds kernels that have `tester/` as the first and the third program,
   with the console server as the second, one for each of `KERNEL_SCENARIOS`. They check messages,
-  signals, device pages, input, tags, the allocator, mapping memory with tags, capabilities in messages and programs that build
+  signals, device pages, input, tags, the allocator, mapping memory with tags, also above 32 GiB, capabilities in messages and programs that build
   others by themselves,
   and also run on the board: `make netboot ELF=target/kernel-signals.elf`. Their turns are
   shorter, for the RTL's sake.
