@@ -95,6 +95,8 @@ impl Network {
                     self.answer_dhcp(frame.src, datagram.payload, send)?;
                 } else if packet.dst == GATEWAY && datagram.dst_port == DNS_PORT {
                     self.answer_dns(frame.src, packet.src, datagram.src_port, datagram.payload, send)?;
+                } else if packet.dst == GATEWAY && datagram.dst_port == 123 {
+                    self.answer_ntp(frame.src, packet.src, datagram.src_port, datagram.payload, send)?;
                 } else if packet.dst == GATEWAY && datagram.dst_port == 7 {
                     self.echo_udp(frame.src, packet.src, datagram.src_port, datagram.payload, send)?;
                 }
@@ -114,6 +116,9 @@ impl Network {
                     }
                     if seg.dst_port == 9 {
                         return self.refuse_tcp(frame.src, packet.src, &seg, send);
+                    }
+                    if seg.dst_port == 80 {
+                        return self.answer_http(frame.src, packet.src, &seg, send);
                     }
                 }
                 let visitors = self.visitors.as_mut()?;
@@ -287,6 +292,32 @@ impl Network {
         self.send_udp(to_mac, to_ip, 7, to_port, payload, send)
     }
 
+    /// Minimal SNTPv4 server on port 123: returns 2026-12-30 12:00:00.500 UTC (stratum 1).
+    fn answer_ntp(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        to_port: u16,
+        payload: &[u8],
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        if payload.len() < 48 {
+            return None;
+        }
+        // Unix 2026-12-30 12:00:00 UTC = 1_798_632_000; + 2_208_988_800 = 4_007_620_800.
+        const NTP_SECS: u32 = 4_007_620_800;
+        const NTP_FRAC: u32 = 0x8000_0000; // .500s
+        let mut resp = [0u8; 48];
+        resp[0] = 0x24; // LI=0, VN=4, Mode=4 (server)
+        resp[1] = 1; // Stratum 1
+        resp[24..32].copy_from_slice(&payload[40..48]); // Originate timestamp
+        resp[32..36].copy_from_slice(&NTP_SECS.to_be_bytes());
+        resp[36..40].copy_from_slice(&NTP_FRAC.to_be_bytes());
+        resp[40..44].copy_from_slice(&NTP_SECS.to_be_bytes());
+        resp[44..48].copy_from_slice(&NTP_FRAC.to_be_bytes());
+        self.send_udp(to_mac, to_ip, 123, to_port, &resp, send)
+    }
+
     fn send_udp(
         &mut self,
         to_mac: [u8; 6],
@@ -396,6 +427,74 @@ impl Network {
             0,
             None,
             &[],
+        )?;
+        send(&self.frame[..len]);
+        Some(())
+    }
+
+    /// Minimal HTTP/1.1 responder on port 80 for testing `fetch` (plain, chunked, redirect, 404).
+    fn answer_http(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        seg: &Segment<'_>,
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        if seg.flags & FLAG_RST != 0 {
+            return Some(());
+        }
+        let (seq, ack, flags, mss, data): (u32, u32, u8, Option<u16>, &[u8]) =
+            if seg.flags & FLAG_SYN != 0 {
+                (
+                    2000,
+                    seg.seq.wrapping_add(1),
+                    FLAG_SYN | FLAG_ACK,
+                    Some(MSS),
+                    &[],
+                )
+            } else if !seg.payload.is_empty() {
+                let response: &[u8] = if seg.payload.starts_with(b"GET /hello.txt ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nhello from gateway!\n"
+                } else if seg.payload.starts_with(b"GET /chunked ") {
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nchunk1\r\n8\r\n-chunk2\n\r\n0\r\n\r\n"
+                } else if seg.payload.starts_with(b"GET /redirect ") {
+                    b"HTTP/1.1 302 Found\r\nLocation: /hello.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                };
+                (
+                    seg.ack,
+                    seg.seq.wrapping_add(seg.payload.len() as u32),
+                    FLAG_ACK | FLAG_PSH | FLAG_FIN,
+                    None,
+                    response,
+                )
+            } else if seg.flags & FLAG_FIN != 0 {
+                (
+                    seg.ack,
+                    seg.seq.wrapping_add(seg.seg_len()),
+                    FLAG_ACK,
+                    None,
+                    &[],
+                )
+            } else {
+                return Some(());
+            };
+        let len = write_segment(
+            &mut self.frame,
+            to_mac,
+            MAC,
+            GATEWAY,
+            to_ip,
+            0,
+            seg.dst_port,
+            seg.src_port,
+            seq,
+            ack,
+            flags,
+            4096,
+            mss,
+            data,
         )?;
         send(&self.frame[..len]);
         Some(())

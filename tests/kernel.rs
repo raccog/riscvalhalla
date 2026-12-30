@@ -964,7 +964,7 @@ fn volume_with_std(name: &str) -> Volume {
     let volume = Volume::new(name);
     volume.tool("create", &["8"]);
     volume.tool("mkdir", &["/programs"]);
-    for program in ["notes", "checks", "crates", "visits"] {
+    for program in ["notes", "checks", "crates", "visits", "fetch", "ntp"] {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/std-tests/bin");
         let file = file.join(program);
         assert!(file.exists(), "no {program}; `make kernel-tests` builds it");
@@ -1578,6 +1578,53 @@ fn std_client_networking() {
         "all is as it should be\n"
     );
     assert_eq!(session.says("caps"), caps);
+}
+
+/// End-to-end tests of the `fetch` (HTTP/1.1) and `ntp` (SNTPv4) client utilities.
+#[test]
+fn std_client_utilities() {
+    let volume = volume_with_std("std-client-utils");
+    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let mut session = Session::with_system(system, Some(volume.card()));
+    session.run(&format!("{}\r", password()));
+    assert!(session.says("net").contains("address 10.0.2.15\n"));
+
+    // 1. HTTP fetch: stdout, redirect, chunked encoding, save to file on SD card, and errors.
+    assert_eq!(
+        session.says("run --net fetch http://gateway.lan/hello.txt"),
+        "hello from gateway!\n"
+    );
+    assert_eq!(
+        session.says("run --net fetch http://gateway.lan/redirect"),
+        "hello from gateway!\n"
+    );
+    assert_eq!(
+        session.says("run --net fetch http://gateway.lan/chunked"),
+        "chunk1-chunk2\n"
+    );
+    assert_eq!(
+        session.says("run --net fetch http://gateway.lan/hello.txt saved.txt"),
+        "saved 20 bytes to saved.txt\n"
+    );
+    assert_eq!(
+        session.says("cat /data/fetch/saved.txt"),
+        "hello from gateway!\n"
+    );
+    let not_found = session.says("run --net fetch http://gateway.lan/nope");
+    assert!(
+        not_found.contains("404 Not Found") && not_found.ends_with("it ended with 1\n"),
+        "{not_found}"
+    );
+    let denied = session.says("run fetch http://gateway.lan/hello.txt");
+    assert!(denied.ends_with("it ended with 1\n"), "{denied}");
+
+    // 2. SNTP ntp: resolves gateway.lan via DNS, queries UDP port 123, formats UTC date.
+    let ntp_out = session.says("run --net ntp gateway.lan");
+    assert!(
+        ntp_out.starts_with("2026-12-30 12:00:00.500 UTC (unix 1798632000, stratum 1, rtt ")
+            && ntp_out.ends_with(", from 10.0.2.2:123)\n"),
+        "{ntp_out}"
+    );
 }
 
 /// A program starts, runs and is stopped in the same way on the cores.

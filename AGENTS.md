@@ -1666,9 +1666,10 @@ make std-program PROGRAM=notes                 # builds kernel/std/programs/src/
 make send PROGRAM=notes BOARD=<address>        # the same, and sends it
 ```
 
-These are ordinary Rust programs, with `main`, `println!`, threads, files, visitors from the network, crates
+These are ordinary Rust programs, with `main`, `println!`, threads, files, visitors from the network, outbound TCP/UDP/DNS, crates
 from crates.io, and `f64`. `notes` is the example, `visits` is a web server with threads for `run --port 80 visits`,
-`crates` uses `serde_json` and `rayon`, and `checks` is for the tests.
+`fetch` is an HTTP/1.1 client for `run --net fetch http://host/path [out]`, `ntp` is an SNTPv4 clock client for
+`run --net ntp [server[:port]]`, `crates` uses `serde_json` and `rayon`, and `checks` is for the tests.
 
 - It needs Rust 1.100.1 with `rust-src`, and the script says how to get it if another one is there.
   `scripts/std-program.sh` copies the library's sources to `target/std/library`, adds `std/std.patch` and builds
