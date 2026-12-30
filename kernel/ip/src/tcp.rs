@@ -1207,10 +1207,13 @@ fn flush_conn(
     ip_id: &mut u16,
     now: u64,
 ) -> bool {
-    // 1. SYN-ACK (initial or retransmit).
-    if conn.state == ConnState::SynReceived && conn.syn_ack_needed {
+    enum SendError {
+        Encode,
+        Full,
+    }
+    let mut send = |conn: &mut TcpConn, seq, flags, mss, data: &[u8]| {
         let wnd = conn.rcv_wnd();
-        let Some(len) = write_segment(
+        let len = write_segment(
             tx_buf,
             conn.peer_mac,
             own_mac,
@@ -1219,21 +1222,30 @@ fn flush_conn(
             *ip_id,
             conn.local_port,
             conn.remote_port,
-            conn.snd_una,
+            seq,
             conn.rcv_nxt,
-            FLAG_SYN | FLAG_ACK,
+            flags,
             wnd,
-            Some(MSS),
-            &[],
-        ) else {
-            return true;
-        };
+            mss,
+            data,
+        )
+        .ok_or(SendError::Encode)?;
         if !link.send(&tx_buf[..len]) {
-            return false;
+            return Err(SendError::Full);
         }
         *ip_id = ip_id.wrapping_add(1);
-        conn.syn_ack_needed = false;
         conn.last_adv_wnd = wnd;
+        Ok(())
+    };
+    // 1. SYN-ACK (initial or retransmit).
+    if conn.state == ConnState::SynReceived && conn.syn_ack_needed {
+        match send(conn, conn.snd_una, FLAG_SYN | FLAG_ACK, Some(MSS), &[]) {
+            Ok(()) => {}
+            Err(SendError::Full) => return false,
+            Err(SendError::Encode) => return true,
+        }
+        conn.syn_ack_needed = false;
+
         conn.snd_nxt = conn.snd_una.wrapping_add(1);
         if conn.rto_at.is_none() {
             conn.start_or_refresh_rto(now);
@@ -1248,9 +1260,8 @@ fn flush_conn(
             .tx_len
             .min(in_flight_seq)
             .min(usize::from(conn.peer_mss));
-        let send_fin = conn.fin_queued
-            && data_len == conn.tx_len
-            && seq_gt(conn.snd_nxt, conn.fin_seq());
+        let send_fin =
+            conn.fin_queued && data_len == conn.tx_len && seq_gt(conn.snd_nxt, conn.fin_seq());
         let mut flags = FLAG_ACK;
         if data_len > 0 && data_len == conn.tx_len {
             flags |= FLAG_PSH;
@@ -1259,63 +1270,26 @@ fn flush_conn(
             flags |= FLAG_FIN;
         }
         conn.copy_tx_slice(0, &mut scratch[..data_len]);
-        let wnd = conn.rcv_wnd();
-        let Some(len) = write_segment(
-            tx_buf,
-            conn.peer_mac,
-            own_mac,
-            our_ip,
-            conn.remote_ip,
-            *ip_id,
-            conn.local_port,
-            conn.remote_port,
-            conn.snd_una,
-            conn.rcv_nxt,
-            flags,
-            wnd,
-            None,
-            &scratch[..data_len],
-        ) else {
-            return true;
-        };
-        if !link.send(&tx_buf[..len]) {
-            return false;
+        match send(conn, conn.snd_una, flags, None, &scratch[..data_len]) {
+            Ok(()) => {}
+            Err(SendError::Full) => return false,
+            Err(SendError::Encode) => return true,
         }
-        *ip_id = ip_id.wrapping_add(1);
         conn.retransmit_needed = false;
         conn.ack_needed = false;
-        conn.last_adv_wnd = wnd;
     }
 
     // 3. Zero-window probe (1 byte of unsent data when peer window is 0).
     if conn.probe_needed && !conn.has_in_flight() && conn.snd_wnd == 0 && conn.tx_len > 0 {
         conn.copy_tx_slice(0, &mut scratch[..1]);
-        let wnd = conn.rcv_wnd();
-        let Some(len) = write_segment(
-            tx_buf,
-            conn.peer_mac,
-            own_mac,
-            our_ip,
-            conn.remote_ip,
-            *ip_id,
-            conn.local_port,
-            conn.remote_port,
-            conn.snd_una,
-            conn.rcv_nxt,
-            FLAG_ACK,
-            wnd,
-            None,
-            &scratch[..1],
-        ) else {
-            return true;
-        };
-        if !link.send(&tx_buf[..len]) {
-            return false;
+        match send(conn, conn.snd_una, FLAG_ACK, None, &scratch[..1]) {
+            Ok(()) => {}
+            Err(SendError::Full) => return false,
+            Err(SendError::Encode) => return true,
         }
-        *ip_id = ip_id.wrapping_add(1);
         conn.probe_needed = false;
         conn.ack_needed = false;
-        conn.last_adv_wnd = wnd;
+
         // Advance snd_nxt by 1 so an ACK for the probed byte is accepted properly.
         conn.snd_nxt = conn.snd_una.wrapping_add(1);
     }
@@ -1358,34 +1332,16 @@ fn flush_conn(
                 flags |= FLAG_FIN;
             }
             conn.copy_tx_slice(data_in_flight, &mut scratch[..data_len]);
-            let wnd = conn.rcv_wnd();
-            let Some(len) = write_segment(
-                tx_buf,
-                conn.peer_mac,
-                own_mac,
-                our_ip,
-                conn.remote_ip,
-                *ip_id,
-                conn.local_port,
-                conn.remote_port,
-                conn.snd_nxt,
-                conn.rcv_nxt,
-                flags,
-                wnd,
-                None,
-                &scratch[..data_len],
-            ) else {
-                break;
-            };
-            if !link.send(&tx_buf[..len]) {
-                return false;
+            match send(conn, conn.snd_nxt, flags, None, &scratch[..data_len]) {
+                Ok(()) => {}
+                Err(SendError::Full) => return false,
+                Err(SendError::Encode) => break,
             }
-            *ip_id = ip_id.wrapping_add(1);
             conn.snd_nxt = conn
                 .snd_nxt
                 .wrapping_add(data_len as u32 + u32::from(send_fin));
             conn.ack_needed = false;
-            conn.last_adv_wnd = wnd;
+
             if conn.rto_at.is_none() {
                 conn.start_or_refresh_rto(now);
             }
@@ -1394,31 +1350,12 @@ fn flush_conn(
 
     // 5. Pure ACK if nothing above already carried one.
     if conn.ack_needed {
-        let wnd = conn.rcv_wnd();
-        let Some(len) = write_segment(
-            tx_buf,
-            conn.peer_mac,
-            own_mac,
-            our_ip,
-            conn.remote_ip,
-            *ip_id,
-            conn.local_port,
-            conn.remote_port,
-            conn.snd_nxt,
-            conn.rcv_nxt,
-            FLAG_ACK,
-            wnd,
-            None,
-            &[],
-        ) else {
-            return true;
-        };
-        if !link.send(&tx_buf[..len]) {
-            return false;
+        match send(conn, conn.snd_nxt, FLAG_ACK, None, &[]) {
+            Ok(()) => {}
+            Err(SendError::Full) => return false,
+            Err(SendError::Encode) => return true,
         }
-        *ip_id = ip_id.wrapping_add(1);
         conn.ack_needed = false;
-        conn.last_adv_wnd = wnd;
     }
 
     true
