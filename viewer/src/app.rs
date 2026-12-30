@@ -20,7 +20,7 @@ use crate::memory::{self, Selected, View};
 use crate::program::{Place, Program, Skip, Source};
 use crate::ram::{Format, Memory};
 use crate::sim::{Back, Config, Ended, Goal, Search, Sim, Watch};
-use crate::source::SourceView;
+use crate::source::{Command, SourceView, Step};
 use crate::traps::Traps;
 use crate::words::{self, Status};
 
@@ -63,6 +63,7 @@ pub struct App {
     pub skip: Option<Skip>,
     error: Option<String>,
     goal: Option<Goal>,
+    step: Option<Step>,
     search: Option<Search>,
     trace: Option<trace::Pane>,
     report: Option<watch::Report>,
@@ -147,6 +148,7 @@ impl App {
             skip: None,
             error: None,
             goal: None,
+            step: None,
             search: None,
             trace: None,
             report: None,
@@ -182,6 +184,7 @@ impl App {
     /// on.
     pub fn open(&mut self, source: Source, place: Option<Place>) {
         self.goal = None;
+        self.step = None;
         self.search = None;
         self.trace = None;
         self.report = None;
@@ -269,7 +272,22 @@ impl App {
         self.sim.as_ref().is_some_and(|sim| sim.ended.is_some())
     }
 
+    fn start_step(&mut self, command: Command) {
+        if self.goal.is_some() || self.skip.is_some() || self.searching() || self.has_ended() {
+            return;
+        }
+        let Some(sim) = &self.sim else { return };
+        match Step::new(sim, self.hart, command) {
+            Ok(step) => {
+                self.start(Goal::Forever);
+                self.step = Some(step);
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
     fn start(&mut self, goal: Goal) {
+        self.step = None;
         if let Some(sim) = &mut self.sim
             && sim.ended.is_none()
             && self.skip.is_none()
@@ -285,6 +303,7 @@ impl App {
     }
 
     fn start_back(&mut self, back: Back) {
+        self.step = None;
         if let Some(sim) = &mut self.sim
             && sim.can_go_back()
             && self.skip.is_none()
@@ -359,11 +378,16 @@ impl App {
             return;
         };
         let mut hit = None;
+        let speed = if self.step.is_some() {
+            None
+        } else {
+            self.speed
+        };
         let mut stop = |sim: &Sim| {
             hit = self.code.breaks.hit(sim);
-            hit.is_some()
+            hit.is_some() || self.step.as_mut().is_some_and(|step| step.stop(sim))
         };
-        self.goal = match (goal, self.speed) {
+        self.goal = match (goal, speed) {
             (Goal::Forever, Some(speed)) => {
                 self.owed += ui.input(|i| i.stable_dt).min(0.5) * speed as f32;
                 let cycles = self.owed as u64;
@@ -381,6 +405,14 @@ impl App {
             _ if goal.is_back() => sim.run(goal, FRAME_BACK),
             _ => sim.run(goal, FRAME),
         };
+        if self.goal.is_none()
+            && let Some(step) = self.step.take()
+        {
+            hit.get_or_insert(step.hart);
+            if step.timed_out {
+                self.error = Some("Source step paused after one million cycles.".into());
+            }
+        }
         if let Some(hart) = hit {
             self.goal = None;
             self.hart = hart;
@@ -406,7 +438,15 @@ impl App {
             self.toggle();
         }
         if self.goal.is_none() {
-            if pressed(Key::ArrowRight) {
+            if self.view == View::Source && pressed(Key::F10) {
+                self.start_step(Command::Over);
+            } else if self.view == View::Source && pressed(Key::F11) {
+                self.start_step(if ui.input(|i| i.modifiers.shift) {
+                    Command::Out
+                } else {
+                    Command::Into
+                });
+            } else if pressed(Key::ArrowRight) {
                 self.start(Goal::Cycles(self.count));
             } else if pressed(Key::ArrowDown) {
                 self.start(Goal::instructions(self.hart, self.count));
@@ -428,7 +468,10 @@ impl App {
 
     fn toggle(&mut self) {
         match self.goal {
-            Some(_) => self.goal = None,
+            Some(_) => {
+                self.goal = None;
+                self.step = None;
+            }
             None => self.start(Goal::Forever),
         }
     }
@@ -1155,6 +1198,8 @@ impl eframe::App for App {
         });
         let mut watch = None;
         let mut go = None;
+        let mut command = None;
+        let busy = self.is_running() || self.skip.is_some();
         let expanded = self.view == View::Source && self.code.expanded && self.trace.is_none();
         if self.sim.is_some() && !expanded {
             if self.trace.is_some() {
@@ -1162,7 +1207,7 @@ impl eframe::App for App {
                     .default_size(390.0)
                     .size_range(270.0..=640.0)
                     .show(ui, |ui| self.trace_panel(ui));
-            } else {
+            } else if self.view != View::Source || self.code.hide_debugger {
                 let registers = Panel::right("registers")
                     .default_size(270.0)
                     .size_range(230.0..=420.0);
@@ -1209,7 +1254,7 @@ impl eframe::App for App {
                     View::Cycles => diagram(ui, sim, self.hart),
                     View::Source => {
                         let writer = self.writer();
-                        self.code.show(ui, sim, &mut self.hart, writer);
+                        command = self.code.show(ui, sim, &mut self.hart, writer, busy);
                     }
                     View::Traps => {
                         if let Some((addr, space)) = self.traps.show(ui, sim, self.hart) {
@@ -1257,6 +1302,10 @@ impl eframe::App for App {
                 });
             }
         });
+        if let Some(command) = command {
+            self.start_step(command);
+            ui.ctx().request_repaint();
+        }
         match watch {
             Some(Action::Find(watch)) => self.start_search(ui, watch, false),
             Some(Action::Trace(watch)) => self.start_trace(ui, watch),

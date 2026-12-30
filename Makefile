@@ -400,11 +400,13 @@ viewer-os-tests: kernel-simulated target/kernel-heap.elf
 	cd viewer && cargo test --release --test ui inspects_the_microkernel -- --ignored
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
-# against binutils. The debug target has line numbers for the source view.
+# against binutils. The assembly and C targets exercise source steps and locals.
 DEBUG_TARGET := target/debug-target.elf
-viewer-tests: riscv-tests $(DEBUG_TARGET)
+LOCALS_TARGET := target/debug-locals.elf
+viewer-tests: riscv-tests $(DEBUG_TARGET) $(LOCALS_TARGET)
 	cargo test --release --features probe --test probe
-	cd viewer && VIEWER_DEBUG_ELF=$(CURDIR)/$(DEBUG_TARGET) OBJDUMP=$(RISCV_PREFIX)objdump \
+	cd viewer && VIEWER_DEBUG_ELF=$(CURDIR)/$(DEBUG_TARGET) VIEWER_LOCALS_ELF=$(CURDIR)/$(LOCALS_TARGET) \
+		OBJDUMP=$(RISCV_PREFIX)objdump \
 		DISASM_ELFS="$(addprefix $(CURDIR)/,$(filter-out %.dump,\
 		$(wildcard $(foreach suite,$(DISASM_SUITES),riscv-tests/isa/$(suite)-p-*))))" cargo test --release
 DISASM_SUITES := $(addprefix rv64,ui um ua uc uf ud uzba uzbb uzbs uzicond uzfa mi si mzicbo ssvnapot)
@@ -551,7 +553,9 @@ tests/support/zkt.bin tests/support/tlb.bin tests/support/disk.bin: tests/suppor
 	$(RISCV_PREFIX)objcopy -O binary target/$*.elf $@
 
 # The debug module and the cores' debug mode, over the simulated JTAG port.
+$(LOCALS_TARGET): tests/debug/locals.c
 $(DEBUG_TARGET): tests/debug/target.S
+$(DEBUG_TARGET) $(LOCALS_TARGET):
 	@mkdir -p $(@D)
 	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -g -nostdlib -static \
 		-Wl,--no-warn-rwx-segments -Wl,--no-relax -Wl,-n -Wl,-Ttext=0x80000000 -o $@ $<

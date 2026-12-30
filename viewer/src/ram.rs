@@ -363,7 +363,7 @@ pub(crate) fn through_table(sim: &Sim, va: u64) -> Option<u64> {
 
 /// Reads memory now, or as it was at the last mark, by the addresses that a core uses, or
 /// used then.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     sim: &'a Sim,
     table: Result<Table, &'static str>,
     before: bool,
@@ -372,7 +372,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(sim: &'a Sim, registers: &Registers, space: Space, before: bool) -> Self {
+    pub(crate) fn new(sim: &'a Sim, registers: &Registers, space: Space, before: bool) -> Self {
         Self {
             sim,
             table: Table::of(registers, space),
@@ -406,6 +406,20 @@ impl<'a> Reader<'a> {
         };
         let found = *self.pages.borrow_mut().entry(page).or_insert_with(find);
         Some(found? + va % PAGE_SIZE)
+    }
+
+    /// Debug information can describe unaligned values spanning two virtual pages.
+    pub(crate) fn word(&self, va: u64, size: u64) -> Option<u64> {
+        if !(1..=8).contains(&size) {
+            return None;
+        }
+        let first = size.min(PAGE_SIZE - va % PAGE_SIZE);
+        let low = self.read(self.physical(va)?, first)?;
+        if first == size {
+            return Some(low);
+        }
+        let high = self.read(self.physical(va.checked_add(first)?)?, size - first)?;
+        Some(low | (high << (8 * first)))
     }
 
     /// Or why there is none to show.

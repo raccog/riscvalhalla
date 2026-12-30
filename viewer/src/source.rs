@@ -17,21 +17,29 @@ use crate::app::{Palette, instruction, mono};
 use crate::program::{Program, Source};
 use crate::sim::Sim;
 
+mod breakpoints;
+mod debugger;
 mod explorer;
 mod highlight;
-use explorer::Explorer;
+mod stack;
+mod step;
+mod variables;
 
-mod breakpoints;
 use breakpoints::{Breakpoints, Point};
+use explorer::Explorer;
+pub(crate) use step::{Command, Step};
 
 /// One per ELF, including the symbol files for Linux. addr2line reads the line tables
 /// of individual compilation units on demand.
 pub(crate) struct Lines {
-    context: Context<EndianRcSlice<LittleEndian>>,
+    context: Context<DebugReader>,
+    unwind: stack::Unwind,
     directory: PathBuf,
 }
 
-#[derive(PartialEq)]
+type DebugReader = EndianRcSlice<LittleEndian>;
+
+#[derive(Clone, PartialEq)]
 struct Location {
     file: PathBuf,
     line: usize,
@@ -47,6 +55,7 @@ impl Lines {
         .ok()?;
         Some(Self {
             context: Context::from_dwarf(dwarf).ok()?,
+            unwind: stack::Unwind::new(elf),
             directory: std::path::absolute(path).ok()?.parent()?.to_owned(),
         })
     }
@@ -107,6 +116,8 @@ fn current(timeline: &Timeline) -> Option<(&Traced, Option<Stage>)> {
 pub(crate) struct SourceView {
     pub breaks: Breakpoints,
     pub expanded: bool,
+    pub hide_debugger: bool,
+    debugger: debugger::Debugger,
     hidden: bool,
     single: bool,
     explorer: Option<Explorer>,
@@ -121,6 +132,7 @@ struct Pane {
     // None is the live, PC-following tab.
     active: Option<PathBuf>,
     jump: Option<usize>,
+    cursor: Option<(PathBuf, usize)>,
     reveal: bool,
     find: String,
     found: Option<usize>,
@@ -156,6 +168,10 @@ impl SourceView {
 
     pub fn reload(&mut self, program: &Program, source: &Source) {
         self.breaks.reload(program, source);
+        if self.panes.is_empty() {
+            self.hide_debugger = program.lines.is_empty();
+        }
+        self.debugger = debugger::Debugger::default();
         self.files.clear();
         self.explorer = None;
         self.center = None;
@@ -176,10 +192,40 @@ impl SourceView {
         sim: &Sim,
         selected: &mut usize,
         writer: Option<(usize, Stage)>,
-    ) {
+        running: bool,
+    ) -> Option<Command> {
+        let mut command = None;
         let count = sim.config.harts;
         self.panes.resize_with(count, Pane::default);
         ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running && sim.ended.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    for (label, action, hint) in [
+                        (
+                            "Step into",
+                            Command::Into,
+                            "Next source line, entering calls (F11)",
+                        ),
+                        (
+                            "Step over",
+                            Command::Over,
+                            "Next source line in this frame (F10)",
+                        ),
+                        ("Step out", Command::Out, "Return to the caller (Shift+F11)"),
+                    ] {
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            command = Some(action);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if ui
+                .selectable_label(!self.hide_debugger, "Debugger")
+                .clicked()
+            {
+                self.hide_debugger = !self.hide_debugger;
+            }
             if ui.selectable_label(!self.hidden, "Explorer").clicked() {
                 self.hidden = !self.hidden;
             }
@@ -201,6 +247,18 @@ impl SourceView {
                 self.panes[*selected].open(path, Some(line));
             }
         });
+        if !self.hide_debugger {
+            Panel::right("source debugger")
+                .default_size(305.0)
+                .size_range(210.0..=520.0)
+                .show(ui, |ui| {
+                    if let Some(at) = self.debugger.show(ui, sim, *selected, running) {
+                        let pane = &mut self.panes[*selected];
+                        pane.open(at.file, Some(at.line));
+                        pane.found = Some(at.line);
+                    }
+                });
+        }
         if !self.hidden {
             Panel::left("source explorer")
                 .default_size(215.0)
@@ -230,9 +288,14 @@ impl SourceView {
                     ui.set_width(ui.available_width());
                     let stage = writer.filter(|(h, _)| *h == hart).map(|(_, stage)| stage);
                     ui.push_id(hart, |ui| self.pane(ui, sim, hart, selected, stage));
+                    if let Some((path, line)) = self.panes[hart].cursor.take() {
+                        *selected = hart;
+                        command = Some(Command::Cursor(path, line));
+                    }
                 });
             }
         });
+        command
     }
 
     fn pane(
@@ -532,7 +595,7 @@ impl Pane {
         let shown = scroll.show_rows(ui, ROW, lines.len(), |ui, rows| {
             for i in rows {
                 let found = !live && self.found == Some(i + 1);
-                if row(
+                let response = row(
                     ui,
                     i + 1 == at.line || found,
                     if found {
@@ -543,7 +606,17 @@ impl Pane {
                     format!("{:>4}", i + 1),
                     &lines[i],
                     breaks.marked(&at.file, i + 1),
-                ) {
+                );
+                response
+                    .clone()
+                    .on_hover_text("Right-click to run to this line.");
+                response.context_menu(|ui| {
+                    if ui.button("Run to cursor").clicked() {
+                        self.cursor = Some((at.file.clone(), i + 1));
+                        ui.close();
+                    }
+                });
+                if response.clicked() {
                     clicked = Some(Point::Line(at.file.clone(), i + 1));
                 }
             }
@@ -593,7 +666,9 @@ fn assembly(
                 format!("{:x}", t.pc),
                 &op,
                 breaks.address(t.pc),
-            ) {
+            )
+            .clicked()
+            {
                 clicked = Some(Point::Address(t.pc));
             }
         }
@@ -608,7 +683,7 @@ fn row(
     number: String,
     text: &str,
     marked: bool,
-) -> bool {
+) -> eframe::egui::Response {
     if active {
         let y = ui.next_widget_position().y;
         let rect = Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=y + ROW);
@@ -644,11 +719,9 @@ fn row(
     } else if response.hovered() {
         ui.painter().circle_stroke(dot, 4.5, (1.5, red));
     }
-    response
-        .on_hover_text(if marked {
-            "Remove breakpoint"
-        } else {
-            "Break here on any core"
-        })
-        .clicked()
+    response.on_hover_text(if marked {
+        "Remove breakpoint"
+    } else {
+        "Break here on any core"
+    })
 }

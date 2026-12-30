@@ -206,6 +206,12 @@ In **Source**, choose a core and open files from the explorer. Each core has its
 **Live** follows execution. The other tabs keep their place while you step. Use **Expand source**
 for more room, and enter text or a line number such as `:120` in a file's search box.
 
+Use **Step into** (F11), **Step over** (F10), or **Step out** (Shift+F11) to follow the selected
+core. Right-click a line for **Run to cursor**. A breakpoint on either core can interrupt a step.
+The **Debugger** sidebar shows the call stack, including inlined functions. Select a frame to
+open its source and inspect its arguments and locals. Expand a pointer or struct to inspect
+its contents. Optimized builds can leave some variables unavailable.
+
 Click an executable line to set or remove a breakpoint for all cores. **Breakpoints** lists
 the active stops and takes you to their source. The viewer saves lines by full file path in
 `$XDG_STATE_HOME/riscvalhalla/breakpoints.json` (by default

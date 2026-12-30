@@ -47,6 +47,18 @@ impl Saved {
     }
 }
 
+pub(super) fn line_ranges(program: &Program, path: &Path, line: usize) -> Vec<Range<u64>> {
+    let mut ranges = Vec::new();
+    for lines in &program.lines {
+        lines.visit(|file, n, range| {
+            if n == line && file == path {
+                ranges.push(range);
+            }
+        });
+    }
+    ranges
+}
+
 struct Stop {
     point: Point,
     ranges: Vec<Range<u64>>,
@@ -181,13 +193,7 @@ impl Breakpoints {
             let mut ranges = Vec::new();
             match &point {
                 Point::Line(path, n) => {
-                    for lines in &program.lines {
-                        lines.visit(|file, line, range| {
-                            if line == *n && file == path {
-                                ranges.push(range);
-                            }
-                        });
-                    }
+                    ranges = line_ranges(program, path, *n);
                     if ranges.is_empty() {
                         self.message = Some(format!("No instruction at {}", point.name()));
                         return;
