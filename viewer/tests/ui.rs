@@ -342,7 +342,7 @@ fn skip_to(harness: &mut Harness<'_, App>, text: &str) {
     harness.get_by_label("Skip to").click();
     harness.step();
     let start = std::time::Instant::now();
-    while harness.state().skip.is_some() {
+    while harness.state().skip().is_some() {
         harness.step();
         assert!(start.elapsed().as_secs() < 600, "{text}");
     }
@@ -485,7 +485,7 @@ fn cancels_a_skip() {
     for _ in 0..10 {
         harness.step();
     }
-    assert!(harness.state().skip.as_ref().unwrap().steps > 0);
+    assert!(harness.state().skip().unwrap().steps > 0);
     // Neither the buttons nor the keys do anything to what waits.
     harness.key_press(Key::ArrowRight);
     harness.key_press(Key::Space);
@@ -493,7 +493,7 @@ fn cancels_a_skip() {
     harness.get_by_label("Cancel").click();
     harness.step();
     harness.run();
-    assert!(harness.state().skip.is_none());
+    assert!(harness.state().skip().is_none());
     assert!(look(sim(&harness)) == there);
     harness.key_press(Key::ArrowDown);
     harness.run();
@@ -1413,7 +1413,7 @@ fn pictures() {
             _ => None,
         };
         let mut app = App::new(config, Some(source), place);
-        if let Some(mut skip) = app.skip.take() {
+        if let Some(mut skip) = app.take_skip() {
             while !skip.run(Duration::from_secs(1)).unwrap() {}
             app.sim = Some(Sim::after(skip).unwrap());
         }
@@ -2437,7 +2437,7 @@ fn inspects_the_microkernel() {
     let source = Source::Elf("../target/kernel-simulated.elf".into());
     let place = Place::Text("by way of the console server".into());
     let mut app = App::new(config, Some(source), Some(place));
-    let mut skip = app.skip.take().unwrap();
+    let mut skip = app.take_skip().unwrap();
     assert!(skip.run(Duration::from_secs(10)).unwrap());
     let mut sim = Sim::after(skip).unwrap();
     sim.run(Goal::Cycles(20_000), Duration::MAX);
@@ -2659,7 +2659,7 @@ fn debugger_inspects_the_microkernel() {
     let source = Source::Elf("../target/kernel-simulated.elf".into());
     let place = Place::Text("by way of the console server".into());
     let mut app = App::new(config, Some(source), Some(place));
-    let mut skip = app.skip.take().unwrap();
+    let mut skip = app.take_skip().unwrap();
     assert!(skip.run(Duration::from_secs(10)).unwrap());
     let mut machine = Sim::after(skip).unwrap();
     let addr = machine

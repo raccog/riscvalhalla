@@ -19,7 +19,7 @@ pub(super) struct Pane {
 impl App {
     pub(super) fn start_trace(&mut self, ui: &Ui, watch: Watch) {
         let Some(sim) = &self.sim else { return };
-        self.goal = None;
+        self.execution = super::Execution::Idle;
         self.code.breaks.resume();
         self.report = None;
         self.error = None;

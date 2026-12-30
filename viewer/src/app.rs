@@ -24,6 +24,8 @@ use crate::source::{Command, SourceView, Step};
 use crate::traps::Traps;
 use crate::words::{self, Status};
 
+mod execution;
+use execution::Execution;
 mod trace;
 mod watch;
 pub(crate) use watch::{Action, watch_menu};
@@ -59,12 +61,8 @@ pub struct App {
     source: Option<Source>,
     place: Option<Place>,
     pub sim: Option<Sim>,
-    /// While it is on its way there. If it goes on from `sim`, that waits.
-    pub skip: Option<Skip>,
     error: Option<String>,
-    goal: Option<Goal>,
-    step: Option<Step>,
-    search: Option<Search>,
+    execution: Execution,
     trace: Option<trace::Pane>,
     report: Option<watch::Report>,
     speed: Option<u32>,
@@ -145,11 +143,8 @@ impl App {
             source: None,
             place: None,
             sim: None,
-            skip: None,
+            execution: Execution::Idle,
             error: None,
-            goal: None,
-            step: None,
-            search: None,
             trace: None,
             report: None,
             speed: None,
@@ -183,9 +178,8 @@ impl App {
     /// Loads a program and begins at its first instruction, or at a place that is some way
     /// on.
     pub fn open(&mut self, source: Source, place: Option<Place>) {
-        self.goal = None;
-        self.step = None;
-        self.search = None;
+        self.execution = Execution::Idle;
+
         self.trace = None;
         self.report = None;
         self.target_error = None;
@@ -207,12 +201,13 @@ impl App {
         self.code.reload(&program, source);
         match place {
             Some(place) => {
-                self.skip = Some(Skip::new(program, &self.config, &place)?);
+                self.execution =
+                    Execution::Skipping(Box::new(Skip::new(program, &self.config, &place)?));
                 self.sim = None;
             }
             None => {
                 self.sim = Some(Sim::new(program, &self.config)?);
-                self.skip = None;
+                self.execution = Execution::Idle;
             }
         }
         Ok(())
@@ -220,14 +215,16 @@ impl App {
 
     /// Goes on in the simulator for the part of a frame, until it is there.
     fn advance_skip(&mut self, ui: &Ui) {
-        let Some(skip) = &mut self.skip else { return };
+        let Execution::Skipping(skip) = &mut self.execution else {
+            return;
+        };
         match skip.run(FRAME_SKIP) {
             Ok(false) => ui.ctx().request_repaint(),
             Ok(true) => self.begin(),
             Err(message) => {
                 self.error = Some(message);
                 let program = skip.program.clone();
-                self.skip = None;
+                self.execution = Execution::Idle;
                 if self.sim.is_none() {
                     self.place = None;
                     self.sim = Sim::new(program, &self.config).ok();
@@ -238,7 +235,7 @@ impl App {
 
     /// The RTL cores go on where the simulator is.
     fn begin(&mut self) {
-        let Some(mut skip) = self.skip.take() else {
+        let Some(mut skip) = self.take_skip() else {
             return;
         };
         let hart = skip.harts.current().id;
@@ -260,175 +257,6 @@ impl App {
         self.hart
     }
 
-    pub fn is_running(&self) -> bool {
-        self.goal.is_some() || self.searching()
-    }
-
-    fn searching(&self) -> bool {
-        self.search.is_some() || self.trace.as_ref().is_some_and(|p| !p.trace.ready())
-    }
-
-    fn has_ended(&self) -> bool {
-        self.sim.as_ref().is_some_and(|sim| sim.ended.is_some())
-    }
-
-    fn start_step(&mut self, command: Command) {
-        if self.goal.is_some() || self.skip.is_some() || self.searching() || self.has_ended() {
-            return;
-        }
-        let Some(sim) = &self.sim else { return };
-        match Step::new(sim, self.hart, command) {
-            Ok(step) => {
-                self.start(Goal::Forever);
-                self.step = Some(step);
-            }
-            Err(message) => self.error = Some(message),
-        }
-    }
-
-    fn start(&mut self, goal: Goal) {
-        self.step = None;
-        if let Some(sim) = &mut self.sim
-            && sim.ended.is_none()
-            && self.skip.is_none()
-        {
-            self.error = None;
-            self.code.breaks.resume();
-            self.report = None;
-            self.trace = None;
-            sim.mark();
-            self.goal = Some(goal);
-            self.owed = 0.0;
-        }
-    }
-
-    fn start_back(&mut self, back: Back) {
-        self.step = None;
-        if let Some(sim) = &mut self.sim
-            && sim.can_go_back()
-            && self.skip.is_none()
-        {
-            self.error = None;
-            self.code.breaks.resume();
-            self.report = None;
-            self.trace = None;
-            match sim.go_back(back) {
-                Ok(goal) => self.goal = Some(goal),
-                Err(message) => self.error = Some(message),
-            }
-        }
-    }
-
-    fn run_to_target(&mut self) {
-        let Some(sim) = &self.sim else { return };
-        match sim.program.symbols.find(&self.target) {
-            Ok(addr) => {
-                self.target_error = None;
-                self.start(Goal::Address {
-                    hart: self.hart,
-                    addr,
-                });
-            }
-            Err(message) => self.target_error = Some(message),
-        }
-    }
-
-    fn run_to_trap(&mut self) {
-        if self.traps.can_run() {
-            self.start(Goal::Trap {
-                hart: self.hart,
-                kinds: self.traps.kinds,
-            });
-        }
-    }
-
-    /// Takes the simulator on to the target.
-    fn skip_to_target(&mut self) {
-        let Some(sim) = &mut self.sim else { return };
-        self.error = None;
-        self.code.breaks.resume();
-        self.report = None;
-        self.trace = None;
-        match Skip::onward(sim, &Place::Code(self.target.clone())) {
-            Ok(skip) => self.skip = Some(skip),
-            Err(message) => self.target_error = Some(message),
-        }
-    }
-
-    /// Starts the program again, and takes the simulator to the target.
-    fn skip_from_start(&mut self) {
-        let place = Place::Code(self.target.clone());
-        let Some(sim) = &self.sim else { return };
-        match (sim.program.symbols.find(&self.target), self.source.clone()) {
-            (Ok(_), Some(source)) => self.open(source, Some(place)),
-            (Err(message), _) => self.target_error = Some(message),
-            _ => {}
-        }
-    }
-
-    fn restart(&mut self) {
-        if let Some(source) = self.source.clone() {
-            self.open(source, self.place.clone());
-        }
-    }
-
-    /// Simulates for a part of the time until the next frame.
-    fn advance(&mut self, ui: &Ui) {
-        let (Some(goal), Some(sim)) = (self.goal, &mut self.sim) else {
-            return;
-        };
-        let mut hit = None;
-        let speed = if self.step.is_some() {
-            None
-        } else {
-            self.speed
-        };
-        let mut stop = |sim: &Sim| {
-            hit = self.code.breaks.hit(sim);
-            hit.is_some() || self.step.as_mut().is_some_and(|step| step.stop(sim))
-        };
-        self.goal = match (goal, speed) {
-            (Goal::Forever, Some(speed)) => {
-                self.owed += ui.input(|i| i.stable_dt).min(0.5) * speed as f32;
-                let cycles = self.owed as u64;
-                if cycles > 0 {
-                    self.owed -= cycles as f32;
-                    // As if each were a step of its own.
-                    sim.mark();
-                    sim.run_until(Goal::Cycles(cycles), FRAME, &mut stop);
-                }
-                sim.ended.is_none().then_some(goal)
-            }
-            (Goal::Forever | Goal::Address { .. } | Goal::Trap { .. } | Goal::Line(_), _) => {
-                sim.run_until(goal, FRAME, &mut stop)
-            }
-            _ if goal.is_back() => sim.run(goal, FRAME_BACK),
-            _ => sim.run(goal, FRAME),
-        };
-        if self.goal.is_none()
-            && let Some(step) = self.step.take()
-        {
-            hit.get_or_insert(step.hart);
-            if step.timed_out {
-                self.error = Some("Source step paused after one million cycles.".into());
-            }
-        }
-        if let Some(hart) = hit {
-            self.goal = None;
-            self.hart = hart;
-            self.view = View::Source;
-            self.code.center(hart);
-            return;
-        }
-        let has_trapped = matches!(goal, Goal::Trap { .. }) && sim.ended.is_none();
-        if self.goal.is_some() {
-            ui.ctx().request_repaint();
-        } else if has_trapped {
-            self.traps.show_last();
-            self.view = View::Traps;
-        }
-    }
-
     fn keys(&mut self, ui: &Ui) {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
@@ -437,7 +265,7 @@ impl App {
         if pressed(Key::Space) {
             self.toggle();
         }
-        if self.goal.is_none() {
+        if self.execution.goal().is_none() {
             if self.view == View::Source && pressed(Key::F10) {
                 self.start_step(Command::Over);
             } else if self.view == View::Source && pressed(Key::F11) {
@@ -467,10 +295,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
-        match self.goal {
+        match self.execution.goal() {
             Some(_) => {
-                self.goal = None;
-                self.step = None;
+                self.execution = Execution::Idle;
             }
             None => self.start(Goal::Forever),
         }
@@ -485,9 +312,9 @@ impl App {
             {
                 self.open(Source::Elf(path), None);
             }
-            let loaded = self.sim.is_some() && self.skip.is_none();
+            let loaded = self.sim.is_some() && self.skip().is_none();
             let can_go = loaded && !self.has_ended();
-            let running = self.goal.is_some();
+            let running = self.execution.goal().is_some();
             let restart = ui.add_enabled(self.source.is_some(), Button::new("Restart"));
             let from = match self.place {
                 Some(_) => "From where the RTL core began (R)",
@@ -606,7 +433,7 @@ impl App {
         if let Some(error) = &self.target_error {
             ui.colored_label(palette.status(Status::Dropped), error);
         }
-        if let Some(skip) = &self.skip {
+        if let Some(skip) = self.skip() {
             let (mut stop, mut cancel) = (false, false);
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&skip.program.name);
@@ -627,7 +454,7 @@ impl App {
             if stop {
                 self.begin();
             } else if cancel {
-                self.skip = None;
+                self.execution = Execution::Idle;
             }
             return;
         }
@@ -662,21 +489,21 @@ impl App {
                 "{} mode",
                 words::mode(sim.probe(self.hart).privilege)
             ));
-            if let Some(Goal::Address { addr, .. }) = self.goal {
+            if let Some(Goal::Address { addr, .. }) = self.execution.goal() {
                 ui.separator();
                 let name = sim.program.symbols.at(addr).unwrap_or(format!("{addr:x}"));
                 ui.colored_label(palette.status(Status::Waits), format!("Running to {name}"));
             }
-            if let Some(Goal::Trap { .. }) = self.goal {
+            if let Some(Goal::Trap { .. }) = self.execution.goal() {
                 ui.separator();
                 ui.colored_label(palette.status(Status::Waits), "Running to the next trap");
             }
-            if let Some(Goal::Line(line)) = self.goal {
+            if let Some(Goal::Line(line)) = self.execution.goal() {
                 ui.separator();
                 let text = format!("Running to the next change of the line at {line:x}");
                 ui.colored_label(palette.status(Status::Waits), text);
             }
-            if self.goal.is_some_and(|goal| goal.is_back()) {
+            if self.execution.goal().is_some_and(|goal| goal.is_back()) {
                 ui.separator();
                 ui.colored_label(palette.status(Status::Waits), "Going back");
             }
@@ -699,7 +526,7 @@ impl App {
 
     /// While the simulator goes on, what is shown is where it began.
     fn fade(&self, ui: &mut Ui) {
-        if self.skip.is_some() || self.searching() {
+        if self.skip().is_some() || self.searching() {
             ui.disable();
         }
     }
@@ -845,7 +672,7 @@ impl App {
     }
 
     fn console(&mut self, ui: &mut Ui) {
-        let enabled = self.skip.is_none() && !self.searching();
+        let enabled = self.skip().is_none() && !self.searching();
         let Some(sim) = &mut self.sim else { return };
         ui.horizontal(|ui| {
             ui.strong("Console");
@@ -866,10 +693,10 @@ impl App {
         let scroll = ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink(false);
-        let console = self
-            .skip
-            .as_ref()
-            .map_or(&sim.console, |skip| &skip.console);
+        let console = match &self.execution {
+            Execution::Skipping(skip) => &skip.console,
+            _ => &sim.console,
+        };
         scroll.show(ui, |ui| written(ui, console));
     }
 }
@@ -1190,7 +1017,10 @@ impl eframe::App for App {
                 self.toolbar(ui);
             }
             // The step that a button has asked for is made before anything is shown.
-            self.advance(ui);
+            self.advance(ui.input(|i| i.stable_dt));
+            if self.execution.goal().is_some() {
+                ui.ctx().request_repaint();
+            }
             self.state_line(ui);
             self.watch_controls(ui);
             self.trace_progress(ui);
@@ -1199,7 +1029,7 @@ impl eframe::App for App {
         let mut watch = None;
         let mut go = None;
         let mut command = None;
-        let busy = self.is_running() || self.skip.is_some();
+        let busy = self.is_running() || self.skip().is_some();
         let expanded = self.view == View::Source && self.code.expanded && self.trace.is_none();
         if self.sim.is_some() && !expanded {
             if self.trace.is_some() {
@@ -1223,7 +1053,7 @@ impl eframe::App for App {
                 self.console(ui);
             });
         }
-        CentralPanel::default().show(ui, |ui| match (&self.sim, &self.skip) {
+        CentralPanel::default().show(ui, |ui| match (&self.sim, self.skip()) {
             (None, Some(skip)) => {
                 let scroll = ScrollArea::vertical()
                     .stick_to_bottom(true)
@@ -1315,7 +1145,7 @@ impl eframe::App for App {
             }
             None => {}
         }
-        match go.filter(|_| self.goal.is_none()) {
+        match go.filter(|_| self.execution.goal().is_none()) {
             Some(Go::Next(line)) => self.start(Goal::Line(line)),
             Some(Go::To(cycle)) => {
                 let now = self.sim.as_ref().map_or(cycle, Sim::cycles);
