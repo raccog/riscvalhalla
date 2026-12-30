@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::hint::{black_box, spin_loop};
 use std::io::{self, BufRead, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -52,6 +53,8 @@ fn main() -> ExitCode {
         ["huge"] => _ = black_box(vec![1u8; 100 << 20]),
         ["busy"] => busy(),
         ["all"] => take_all(),
+        ["net"] => net(),
+        ["net-denied"] => net_denied(),
         _ => return ExitCode::from(2),
     }
     println!("all is as it should be");
@@ -570,5 +573,96 @@ fn take_all() {
     println!("{threads} threads, and {} KiB", 16 * pieces.len());
     loop {
         spin_loop()
+    }
+}
+
+fn net_denied() {
+    assert_eq!(kind(TcpStream::connect("10.0.2.2:7")), ErrorKind::PermissionDenied);
+    assert_eq!(kind(UdpSocket::bind("0.0.0.0:0")), ErrorKind::PermissionDenied);
+    assert_eq!(kind(("gateway.lan", 7).to_socket_addrs()), ErrorKind::PermissionDenied);
+}
+
+fn net() {
+    // 1. DNS via ToSocketAddrs.
+    let addrs: Vec<SocketAddr> = ("gateway.lan", 7).to_socket_addrs().unwrap().collect();
+    assert_eq!(addrs, vec!["10.0.2.2:7".parse().unwrap()]);
+    assert!(("missing.lan", 7).to_socket_addrs().is_err());
+
+    // 2. Outbound TCP via hostname (DNS + connect), peek, read/write, clone across threads, and RST.
+    let mut stream = TcpStream::connect("gateway.lan:7").unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), "10.0.2.2:7".parse().unwrap());
+    assert!(stream.local_addr().unwrap().port() >= 49152);
+    let msg = b"hello std tcp client!";
+    stream.write_all(msg).unwrap();
+    let mut peeked = [0u8; 5];
+    assert_eq!(stream.peek(&mut peeked).unwrap(), 5);
+    assert_eq!(&peeked, b"hello");
+    let mut got = vec![0u8; msg.len()];
+    stream.read_exact(&mut got).unwrap();
+    assert_eq!(got, msg);
+
+    let mut cloned = stream.try_clone().unwrap();
+    let handle = thread::spawn(move || {
+        cloned.write_all(b"from thread").unwrap();
+        let mut buf = [0u8; 11];
+        cloned.read_exact(&mut buf).unwrap();
+        buf
+    });
+    assert_eq!(&handle.join().unwrap(), b"from thread");
+    drop(stream);
+
+    assert_eq!(kind(TcpStream::connect("10.0.2.2:9")), ErrorKind::ConnectionRefused);
+    let gw: SocketAddr = "10.0.2.2:7".parse().unwrap();
+    assert_eq!(kind(TcpStream::connect_timeout(&gw, Duration::ZERO)), ErrorKind::InvalidInput);
+    let mut timed = TcpStream::connect_timeout(&gw, Duration::from_secs(5)).unwrap();
+    timed.write_all(b"ok").unwrap();
+    let mut two = [0u8; 2];
+    timed.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"ok");
+    drop(timed);
+
+    // 3. UDP: bind, broadcast gating, >32B send_to/peek_from/recv_from, nonblocking/timeout, connect.
+    assert_eq!(kind(UdpSocket::bind("10.0.2.15:0")), ErrorKind::AddrNotAvailable);
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    assert!(sock.local_addr().unwrap().port() >= 49152);
+    assert_eq!(kind(sock.send_to(b"bc", "255.255.255.255:9")), ErrorKind::PermissionDenied);
+
+    let ntp_like: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(13) ^ 0x23).collect();
+    assert_eq!(sock.send_to(&ntp_like, gw).unwrap(), 48);
+    let mut p = [0u8; 8];
+    let (pn, pfrom) = sock.peek_from(&mut p).unwrap();
+    assert_eq!((pn, pfrom), (8, gw));
+    assert_eq!(&p, &ntp_like[..8]);
+    let mut buf = [0u8; 64];
+    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    assert_eq!((n, from), (48, gw));
+    assert_eq!(&buf[..48], &ntp_like[..]);
+
+    sock.set_nonblocking(true).unwrap();
+    assert_eq!(kind(sock.recv_from(&mut buf)), ErrorKind::WouldBlock);
+    sock.set_nonblocking(false).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    assert_eq!(kind(sock.recv_from(&mut buf)), ErrorKind::WouldBlock);
+    sock.set_read_timeout(None).unwrap();
+
+    sock.connect("gateway.lan:7").unwrap();
+    assert_eq!(sock.peer_addr().unwrap(), gw);
+    let sock2 = sock.try_clone().unwrap();
+    assert_eq!(sock2.send(b"connected udp!").unwrap(), 14);
+    let mut cp = [0u8; 9];
+    assert_eq!(sock.peek(&mut cp).unwrap(), 9);
+    assert_eq!(&cp, b"connected");
+    let cn = sock.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..cn], b"connected udp!");
+    drop(sock2);
+    drop(sock);
+
+    // 4. Verify no slot leaks across repeated client operations.
+    for _ in 0..10 {
+        let a: Vec<_> = ("gateway.lan", 7).to_socket_addrs().unwrap().collect();
+        assert_eq!(a, vec![gw]);
+        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+        assert_eq!(s.send_to(b"ping", gw).unwrap(), 4);
+        assert_eq!(s.recv_from(&mut buf).unwrap().0, 4);
     }
 }

@@ -806,8 +806,9 @@
          pub use unsupported::*;
 --- a/std/src/sys/net/connection/riscvalhalla.rs
 +++ b/std/src/sys/net/connection/riscvalhalla.rs
-@@ -0,0 +1,429 @@
-+//! Only what `run --port` gives: visitors to one port. There is no way out, and no UDP.
+@@ -0,0 +1,577 @@
++//! Networking for programs: visitors via `run --port`, and outbound TCP, UDP, and DNS via
++//! `run --net`.
 +
 +use runtime::net::{Connection, Failed, Limit, Listener, NoListener, Problem};
 +
@@ -822,10 +823,32 @@
 +use crate::time::Duration;
 +
 +fn error(failed: Failed, closed: ErrorKind) -> io::Error {
++    use runtime::net::Refused as NetError;
 +    match failed {
++        Failed::NotGiven => io::const_error!(
++            ErrorKind::PermissionDenied,
++            "a program needs `run --net` for outbound networking",
++        ),
 +        Failed::Time => ErrorKind::WouldBlock.into(),
 +        Failed::NoRoom => ErrorKind::TooManyOpenFiles.into(),
-+        Failed::Problem(Problem::Refused(_)) => closed.into(),
++        Failed::Problem(Problem::Refused(err)) => match err {
++            NetError::Closed => closed.into(),
++            NetError::Busy => ErrorKind::AddrInUse.into(),
++            NetError::TooMany => ErrorKind::TooManyOpenFiles.into(),
++            NetError::BadPort | NetError::BadAddress | NetError::BadName | NetError::TooLarge => {
++                ErrorKind::InvalidInput.into()
++            }
++            NetError::NoAddress => io::const_error!(
++                ErrorKind::NetworkUnreachable,
++                "the board has no network address yet",
++            ),
++            NetError::NotFound => {
++                io::const_error!(ErrorKind::Other, "failed to lookup address information")
++            }
++            NetError::Timeout => ErrorKind::TimedOut.into(),
++            NetError::Failed => io::const_error!(ErrorKind::Other, "the network request failed"),
++            NetError::WrongKind => ErrorKind::PermissionDenied.into(),
++        },
 +        Failed::Problem(problem) => no_network(problem),
 +    }
 +}
@@ -847,9 +870,19 @@
 +    })
 +}
 +
-+/// The board's own address is not known here.
-+fn own_address() -> SocketAddr {
-+    SocketAddr::from((Ipv4Addr::UNSPECIFIED, runtime::net::port().unwrap_or(0)))
++/// The board's own IPv4 address is not known here; only the local port is reported.
++fn own_address(port: u16) -> SocketAddr {
++    SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
++}
++
++fn v4_addr(addr: &SocketAddr) -> io::Result<([u8; 4], u16)> {
++    match addr {
++        SocketAddr::V4(v4) => Ok((v4.ip().octets(), v4.port())),
++        SocketAddr::V6(_) => Err(io::const_error!(
++            ErrorKind::AddrNotAvailable,
++            "IPv6 addresses are not supported",
++        )),
++    }
 +}
 +
 +struct Stream {
@@ -871,12 +904,36 @@
 +}
 +
 +impl TcpStream {
-+    pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
-+        unsupported()
++    fn from_connection(connection: Connection) -> TcpStream {
++        TcpStream(Arc::new(Stream {
++            connection,
++            does_not_wait: AtomicBool::new(false),
++            no_delay: AtomicBool::new(false),
++            read_timeout: Mutex::new(None),
++            write_timeout: Mutex::new(None),
++        }))
 +    }
 +
-+    pub fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<TcpStream> {
-+        unsupported()
++    fn connect_with_limit(addr: &SocketAddr, limit: Limit) -> io::Result<TcpStream> {
++        let (ip, port) = v4_addr(addr)?;
++        let connection = Connection::connect(ip, port, limit).map_err(|failed| match failed {
++            Failed::Time => ErrorKind::TimedOut.into(),
++            other => error(other, ErrorKind::ConnectionRefused),
++        })?;
++        Ok(Self::from_connection(connection))
++    }
++
++    pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
++        each_addr(addr, |addr| Self::connect_with_limit(addr, Limit::No))
++    }
++
++    pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
++        if timeout == Duration::ZERO {
++            return Err(io::Error::ZERO_TIMEOUT);
++        }
++        let ticks = runtime::ticks(timeout.as_secs(), timeout.subsec_nanos());
++        let deadline = runtime::time().saturating_add(ticks).saturating_add(1);
++        Self::connect_with_limit(addr, Limit::Until(deadline))
 +    }
 +
 +    pub fn set_read_timeout(&self, time: Option<Duration>) -> io::Result<()> {
@@ -940,7 +997,7 @@
 +    }
 +
 +    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-+        Ok(own_address())
++        Ok(own_address(self.0.connection.local_port()))
 +    }
 +
 +    /// The server cannot end only one direction, so to write no more is to read no more.
@@ -1001,8 +1058,9 @@
 +
 +impl fmt::Debug for TcpStream {
 +    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let local = own_address(self.0.connection.local_port());
 +        let peer = SocketAddr::from(self.0.connection.peer());
-+        f.debug_struct("TcpStream").field("addr", &own_address()).field("peer", &peer).finish()
++        f.debug_struct("TcpStream").field("addr", &local).field("peer", &peer).finish()
 +    }
 +}
 +
@@ -1038,21 +1096,14 @@
 +    }
 +
 +    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-+        Ok(own_address())
++        Ok(own_address(runtime::net::port().unwrap_or(0)))
 +    }
 +
 +    pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
 +        let connection = self.0.listener.accept(limit(&self.0.does_not_wait, None));
 +        let connection = connection.map_err(|failed| error(failed, ErrorKind::NetworkDown))?;
 +        let peer = SocketAddr::from(connection.peer());
-+        let stream = Stream {
-+            connection,
-+            does_not_wait: AtomicBool::new(false),
-+            no_delay: AtomicBool::new(false),
-+            read_timeout: Mutex::new(None),
-+            write_timeout: Mutex::new(None),
-+        };
-+        Ok((TcpStream(Arc::new(stream)), peer))
++        Ok((TcpStream::from_connection(connection), peer))
 +    }
 +
 +    pub fn duplicate(&self) -> io::Result<TcpListener> {
@@ -1086,155 +1137,252 @@
 +
 +impl fmt::Debug for TcpListener {
 +    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-+        f.debug_struct("TcpListener").field("addr", &own_address()).finish()
++        let local = own_address(runtime::net::port().unwrap_or(0));
++        f.debug_struct("TcpListener").field("addr", &local).finish()
 +    }
 +}
 +
-+pub struct UdpSocket(!);
++struct UdpShared {
++    socket: runtime::net::UdpSocket,
++    does_not_wait: AtomicBool,
++    broadcast: AtomicBool,
++    read_timeout: Mutex<Option<Duration>>,
++    write_timeout: Mutex<Option<Duration>>,
++    peer: Mutex<Option<SocketAddr>>,
++    peeked: Mutex<Option<(crate::vec::Vec<u8>, SocketAddr)>>,
++}
++
++pub struct UdpSocket(Arc<UdpShared>);
 +
 +impl UdpSocket {
-+    pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
-+        unsupported()
++    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
++        each_addr(addr, |addr| {
++            let (ip, port) = v4_addr(addr)?;
++            if ip != [0, 0, 0, 0] {
++                return Err(io::const_error!(
++                    ErrorKind::AddrNotAvailable,
++                    "a UDP socket can only bind to 0.0.0.0",
++                ));
++            }
++            let socket = runtime::net::UdpSocket::bind(port)
++                .map_err(|failed| error(failed, ErrorKind::NetworkDown))?;
++            Ok(UdpSocket(Arc::new(UdpShared {
++                socket,
++                does_not_wait: AtomicBool::new(false),
++                broadcast: AtomicBool::new(false),
++                read_timeout: Mutex::new(None),
++                write_timeout: Mutex::new(None),
++                peer: Mutex::new(None),
++                peeked: Mutex::new(None),
++            })))
++        })
++    }
++
++    fn read_limit(&self) -> Limit {
++        limit(&self.0.does_not_wait, *self.0.read_timeout.lock())
++    }
++
++    fn write_limit(&self) -> Limit {
++        limit(&self.0.does_not_wait, *self.0.write_timeout.lock())
 +    }
 +
 +    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-+        self.0
++        self.0.peer.lock().ok_or_else(|| ErrorKind::NotConnected.into())
 +    }
 +
 +    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-+        self.0
++        Ok(own_address(self.0.socket.local_port()))
 +    }
 +
-+    pub fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-+        self.0
++    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        if let Some((data, addr)) = self.0.peeked.lock().take() {
++            let n = data.len().min(buf.len());
++            buf[..n].copy_from_slice(&data[..n]);
++            return Ok((n, addr));
++        }
++        let (ip, port, len) = self
++            .0
++            .socket
++            .recv_from(buf, self.read_limit())
++            .map_err(|failed| error(failed, ErrorKind::ConnectionReset))?;
++        Ok((len, SocketAddr::from((Ipv4Addr::from(ip), port))))
 +    }
 +
-+    pub fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-+        self.0
++    pub fn peek_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
++        let mut peeked = self.0.peeked.lock();
++        if peeked.is_none() {
++            let mut temp = crate::vec![0u8; 1472];
++            let (ip, port, len) = self
++                .0
++                .socket
++                .recv_from(&mut temp, self.read_limit())
++                .map_err(|failed| error(failed, ErrorKind::ConnectionReset))?;
++            temp.truncate(len);
++            *peeked = Some((temp, SocketAddr::from((Ipv4Addr::from(ip), port))));
++        }
++        let (data, addr) = peeked.as_ref().unwrap();
++        let n = data.len().min(buf.len());
++        buf[..n].copy_from_slice(&data[..n]);
++        Ok((n, *addr))
 +    }
 +
-+    pub fn send_to(&self, _: &[u8], _: &SocketAddr) -> io::Result<usize> {
++    pub fn send_to(&self, buf: &[u8], dst: &SocketAddr) -> io::Result<usize> {
++        let (ip, port) = v4_addr(dst)?;
++        if ip == [255, 255, 255, 255] && !self.0.broadcast.load(Relaxed) {
++            return Err(ErrorKind::PermissionDenied.into());
++        }
 +        self.0
++            .socket
++            .send_to(ip, port, buf, self.write_limit())
++            .map_err(|failed| error(failed, ErrorKind::NetworkDown))
 +    }
 +
 +    pub fn duplicate(&self) -> io::Result<UdpSocket> {
-+        self.0
++        Ok(UdpSocket(self.0.clone()))
 +    }
 +
-+    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-+        self.0
++    pub fn set_read_timeout(&self, time: Option<Duration>) -> io::Result<()> {
++        set_timeout(&self.0.read_timeout, time)
 +    }
 +
-+    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-+        self.0
++    pub fn set_write_timeout(&self, time: Option<Duration>) -> io::Result<()> {
++        set_timeout(&self.0.write_timeout, time)
 +    }
 +
 +    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
-+        self.0
++        Ok(*self.0.read_timeout.lock())
 +    }
 +
 +    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
-+        self.0
++        Ok(*self.0.write_timeout.lock())
 +    }
 +
-+    pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
-+        self.0
++    pub fn set_broadcast(&self, broadcast: bool) -> io::Result<()> {
++        Ok(self.0.broadcast.store(broadcast, Relaxed))
 +    }
 +
 +    pub fn broadcast(&self) -> io::Result<bool> {
-+        self.0
++        Ok(self.0.broadcast.load(Relaxed))
 +    }
 +
 +    pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn multicast_loop_v4(&self) -> io::Result<bool> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn multicast_loop_v6(&self) -> io::Result<bool> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn ttl(&self) -> io::Result<u32> {
-+        self.0
++        unsupported()
 +    }
 +
 +    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-+        self.0
++        Ok(None)
 +    }
 +
-+    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
-+        self.0
++    pub fn set_nonblocking(&self, does_not_wait: bool) -> io::Result<()> {
++        Ok(self.0.does_not_wait.store(does_not_wait, Relaxed))
 +    }
 +
-+    pub fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
-+        self.0
++    pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let peer = self.peer_addr()?;
++        loop {
++            let (n, src) = self.recv_from(buf)?;
++            if src == peer {
++                return Ok(n);
++            }
++        }
 +    }
 +
-+    pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
-+        self.0
++    pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
++        let peer = self.peer_addr()?;
++        loop {
++            let (n, src) = self.peek_from(buf)?;
++            if src == peer {
++                return Ok(n);
++            }
++            self.0.peeked.lock().take();
++        }
 +    }
 +
-+    pub fn send(&self, _: &[u8]) -> io::Result<usize> {
-+        self.0
++    pub fn send(&self, buf: &[u8]) -> io::Result<usize> {
++        let peer = self.peer_addr()?;
++        self.send_to(buf, &peer)
 +    }
 +
-+    pub fn connect<A: ToSocketAddrs>(&self, _: A) -> io::Result<()> {
-+        self.0
++    pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
++        each_addr(addr, |addr| {
++            let (_, port) = v4_addr(addr)?;
++            if port == 0 {
++                return Err(ErrorKind::InvalidInput.into());
++            }
++            *self.0.peer.lock() = Some(*addr);
++            Ok(())
++        })
 +    }
 +}
 +
 +impl fmt::Debug for UdpSocket {
-+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-+        self.0
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let mut s = f.debug_struct("UdpSocket");
++        s.field("addr", &own_address(self.0.socket.local_port()));
++        if let Some(peer) = *self.0.peer.lock() {
++            s.field("peer", &peer);
++        }
++        s.finish()
 +    }
 +}
 +
-+pub struct LookupHost(!);
++pub struct LookupHost(crate::option::IntoIter<SocketAddr>);
 +
 +impl Iterator for LookupHost {
 +    type Item = SocketAddr;
 +    fn next(&mut self) -> Option<SocketAddr> {
-+        self.0
++        self.0.next()
 +    }
 +}
 +
-+pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
-+    unsupported()
++pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
++    let ip = runtime::net::resolve(host).map_err(|failed| error(failed, ErrorKind::Other))?;
++    let addr = SocketAddr::from((Ipv4Addr::from(ip), port));
++    Ok(LookupHost(Some(addr).into_iter()))
 +}
 --- a/std/src/sys/pal/mod.rs
 +++ b/std/src/sys/pal/mod.rs

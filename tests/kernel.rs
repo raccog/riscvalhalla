@@ -1557,6 +1557,29 @@ fn client_network_for_programs() {
     assert_eq!(session.says("caps"), caps);
 }
 
+/// Rust standard library outbound TCP (`TcpStream::connect`), `UdpSocket`, and `ToSocketAddrs`
+/// DNS resolution via `run --net`.
+#[test]
+fn std_client_networking() {
+    let volume = volume_with_std("std-client-net");
+    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let mut session = Session::with_system(system, Some(volume.card()));
+    session.run(&format!("{}\r", password()));
+    assert!(session.says("net").contains("address 10.0.2.15\n"));
+
+    assert_eq!(
+        session.says("run checks net-denied"),
+        "all is as it should be\n"
+    );
+    // Capture caps after the first program load from the card (which lazily maps its frame slot).
+    let caps = session.says("caps");
+    assert_eq!(
+        session.says("run --net checks net"),
+        "all is as it should be\n"
+    );
+    assert_eq!(session.says("caps"), caps);
+}
+
 /// A program starts, runs and is stopped in the same way on the cores.
 #[test]
 fn runs_programs_on_two_cores() {

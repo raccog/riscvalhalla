@@ -1688,11 +1688,13 @@ from crates.io, and `f64`. `notes` is the example, `visits` is a web server with
   hides them. `fs::write` and `fs::copy` do that by themselves. A file is open to read, or to write from its start, or to append, and anything else is `Unsupported`.
   `rename` takes the place of a file at once.
 - **Network:** `TcpListener::bind` works for `0.0.0.0` and the port of `run --port`, or port 0, which is that one.
-  Another port, or no `--port`, is `PermissionDenied`, and another address `AddrNotAvailable`. The first `bind` starts a thread
-  in `runtime/src/net.rs` which waits for the network server's signal and wakes the others, so 6 are left for the
-  program. There are up to 4 visitors at once. The server cannot close one direction only, so
-  `shutdown(Write)` ends reading too. `connect`, UDP and names are `Unsupported`, as the network server has none of them
-  for programs. `local_addr` has the port, but 0.0.0.0 for the address.
+  Another port, or no `--port`, is `PermissionDenied`, and another address `AddrNotAvailable`. With `run --net`,
+  `TcpStream::connect` (and `connect_timeout`), `UdpSocket` (IPv4 `0.0.0.0` bind, `send_to`/`recv_from`/`peek_from`,
+  `connect`/`send`/`recv`/`peek`, timeouts, nonblocking, broadcast gating), and `ToSocketAddrs` DNS resolution work;
+  without `--net`, they return `PermissionDenied`. The first network call starts one shared thread in `runtime/src/net.rs`
+  which waits for the network server's signal and wakes the others, so 6 are left for the program. There are up to 4
+  visitors on a port and 6 program TCP connections in all. The server cannot close one direction only, so
+  `shutdown(Write)` ends reading too. `local_addr` has the port, but 0.0.0.0 for the address.
 - **Ends:** a panic in any thread prints where, and ends the program with 101. `process::exit` works everywhere.
   A fault or `abort` in any thread is "it crashed".
 - There are no processes, no clock that knows the date (`SystemTime` begins at 1970 with the kernel), no `Backtrace`

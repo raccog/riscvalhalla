@@ -91,8 +91,8 @@ fn checks() -> io::Result<()> {
     assert_eq!(kind(TcpListener::bind("0.0.0.0:81")), ErrorKind::PermissionDenied);
     assert_eq!(kind(TcpListener::bind("127.0.0.1:80")), ErrorKind::AddrNotAvailable);
     assert_eq!(kind(TcpListener::bind("[::]:80")), ErrorKind::AddrNotAvailable);
-    assert_eq!(kind(TcpStream::connect("10.0.2.2:80")), ErrorKind::Unsupported);
-    assert_eq!(kind(std::net::UdpSocket::bind("0.0.0.0:80")), ErrorKind::Unsupported);
+    assert_eq!(kind(TcpStream::connect("10.0.2.2:80")), ErrorKind::PermissionDenied);
+    assert_eq!(kind(std::net::UdpSocket::bind("0.0.0.0:80")), ErrorKind::PermissionDenied);
     assert!(TcpListener::bind("localhost:80").is_err());
 
     let listener = TcpListener::bind("0.0.0.0:80")?;
