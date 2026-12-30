@@ -50,6 +50,9 @@ pub trait Device {
     }
 
     fn tick(&mut self) {}
+    fn needs_tick(&self) -> bool {
+        false
+    }
     fn reset(&mut self) {}
 
     fn irq_pending(&self) -> bool {
@@ -299,6 +302,7 @@ pub struct Bus {
     virtio: Option<MappedSlot<VirtioBlk>>,
     devices: BTreeMap<u64, MappedDevice>,
     extra_irq_devices: Vec<(u64, u32)>,
+    extra_tick_devices: Vec<u64>,
     /// Filled only while a `Recorder` watches a step. RAM accesses never look
     /// at it.
     pub(crate) device_log: Option<Box<DeviceLog>>,
@@ -337,6 +341,7 @@ impl Bus {
             virtio,
             devices,
             extra_irq_devices,
+            extra_tick_devices,
             device_log: _,
         } = self;
         if virtio.is_some() {
@@ -356,6 +361,7 @@ impl Bus {
             virtio: None,
             devices: devices.collect::<Option<_>>()?,
             extra_irq_devices: extra_irq_devices.clone(),
+            extra_tick_devices: extra_tick_devices.clone(),
             device_log: None,
         })
     }

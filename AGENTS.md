@@ -63,7 +63,8 @@ make kernel-tests          # boot it on two harts of the simulator, and of the R
 make kernel-proofs         # prove parts of the capability code with Kani
 make kernel-verus          # prove copies, `revoke`, rights and memory for any number of slots, with Verus
 make kernel-entropy-tests  # the random numbers, with ring oscillators that fail in simulation
-make kernel-ssh-tests      # its SSH server, on the simulated board, with OpenSSH (needs QEMU)
+make kernel-ssh-tests      # its SSH server, in the Rust simulator with OpenSSH (needs QEMU; ~2 min)
+make kernel-ssh-rtl-tests  # the same, on the Verilated RTL board (needs QEMU; minutes)
 make soc-cycles            # a simulated board that says where the core's cycles go
 make fpga HARTS=1          # with one core, not two; the other targets with cores take HARTS too
 make clean                 # cargo clean
@@ -204,6 +205,11 @@ below.
 - `src/plic.rs` — RISC-V PLIC with 64 sources, M-mode (context 0 → `MEIP`)
   and S-mode (context 1 → `SEIP`) targets, priority/threshold arbitration,
   and gateway claim/complete state machine.
+- `src/entropy.rs` — ring-oscillator entropy sampler (`0x100a_0000`, matching `rtl/soc/entropy.sv`
+  and `rtl/tb/ring_model.h`) and read-only 32-byte board secret (`0x100b_0000`), attached by `run`
+  when `--net`, `--seed`, `--ring`, or `--secret` is passed.
+- `src/ethernet.rs` — OpenCores Ethernet MAC (`0x1009_0000`, PLIC IRQ 7, matching `rtl/soc/ethernet.sv`)
+  connected to Unix datagram sockets `<name>.{board,host}` for `tools/simnet.py` and `tests/soc/ssh_test.py`.
 - `src/virtio.rs` — minimal VirtIO 1.1+ MMIO block device (`virtio-blk`)
   with a single virtqueue, DMA reads/writes against guest RAM, capacity config
   space, and interrupt status/ack.
@@ -1516,13 +1522,14 @@ ssh <address>                                 # as any user
   can read it too, and so can root in Linux on that board.
 - Random numbers come only from the entropy server, by the crate `getrandom`'s custom backend. There
   is nothing to fall back to: without them SSH does not start, and says so, and if they fail later the
-  connection is closed. So there is no SSH in the simulator, but only on the board and in the simulation of
-  the whole design, with `--secret FILE` for a secret and `--ring` for bad oscillators.
+  connection is closed. Both the Rust simulator (`run --net NAME [--seed N] [--ring ...] [--secret FILE]`)
+  and `Vsoc` implement the Ethernet, entropy, and secret devices.
 - The kernel's image has to end within 2 MiB (`kernel.ld`), so `kernel/build.rs` leaves the symbols of all
   programs out of it, which are most of their files.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
-  `make kernel-ssh-tests` boots thirteen simulated boards for OpenSSH's client.
+  `make kernel-ssh-tests` runs all sixteen OpenSSH integration cases in the Rust simulator,
+  and `make kernel-ssh-rtl-tests` runs the same suite on the Verilated RTL SoC (`Vsoc`).
 - `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
   same session on this machine, to try other clients with.
 

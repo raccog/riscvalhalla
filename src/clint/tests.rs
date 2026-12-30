@@ -113,3 +113,28 @@ fn each_hart_has_its_own_registers() {
     clint.write(4, 4, 1).unwrap();
     assert!(clint.msip(1));
 }
+
+#[test]
+fn mtime_divider_scales_ticks_and_survives_reset() {
+    let mut clint = Clint::with_harts(2);
+    clint.set_divider(4);
+    for _ in 0..3 {
+        clint.tick();
+        assert_eq!(clint.mtime(), 0);
+    }
+    clint.tick();
+    assert_eq!(clint.mtime(), 1);
+    for _ in 0..4 {
+        clint.tick();
+    }
+    assert_eq!(clint.mtime(), 2);
+
+    clint.reset();
+    assert_eq!(clint.mtime(), 0);
+    for _ in 0..3 {
+        clint.tick();
+        assert_eq!(clint.mtime(), 0);
+    }
+    clint.tick();
+    assert_eq!(clint.mtime(), 1);
+}

@@ -147,8 +147,8 @@ the shell are all programs in user mode, and each can run on either core.
 
 On the board it gets an address by DHCP, and says on the serial line which host key it has. Then
 `ssh <address>` opens the shell. SSH takes only Ed25519 keys, and uses the
-[sunset](https://github.com/mkj/sunset) crate. It needs the board's random numbers, so it does not
-run in the simulator.
+[sunset](https://github.com/mkj/sunset) crate. It also runs in the Rust simulator when started with
+`--net` (used by `make kernel-ssh-tests` with QEMU's user network).
 
 The shell on the serial line asks for a password if the kernel is built with
 `PASSWORD_FILE=<file>`. With a password and no `SSH_KEYS`, there is also a shell on TCP port 23.

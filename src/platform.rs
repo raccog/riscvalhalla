@@ -40,6 +40,16 @@ pub const VIRTIO0_BASE: u64 = 0x1000_1000;
 pub const VIRTIO0_SIZE: u64 = 0x0000_1000;
 pub const VIRTIO0_IRQ: u32 = 1;
 
+pub const ETHERNET_BASE: u64 = 0x1009_0000;
+pub const ETHERNET_SIZE: u64 = 0x0001_0000;
+pub const ETHERNET_IRQ: u32 = 7;
+
+pub const ENTROPY_BASE: u64 = 0x100A_0000;
+pub const ENTROPY_SIZE: u64 = 0x0000_1000;
+
+pub const SECRET_BASE: u64 = 0x100B_0000;
+pub const SECRET_SIZE: u64 = 0x0000_1000;
+
 // Backs the RAM window above the ELF's loaded segments so env/v's kernel stack
 // and page pool are mapped without shadowing the ELF's own regions.
 pub fn add_dram(hart: &mut SingleHart) {

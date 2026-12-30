@@ -49,6 +49,7 @@ impl Bus {
         }
         self.devices.remove(&base);
         self.extra_irq_devices.retain(|&(b, _)| b != base);
+        self.extra_tick_devices.retain(|&b| b != base);
     }
 
     pub(super) fn demote_slot<T: Device + 'static>(&mut self, slot: MappedSlot<T>) {
@@ -111,6 +112,9 @@ impl Bus {
 
         if let Some(id) = irq {
             self.extra_irq_devices.push((base, id));
+        }
+        if device.needs_tick() {
+            self.extra_tick_devices.push(base);
         }
         let is_ram = device.is_ram();
         self.devices.insert(

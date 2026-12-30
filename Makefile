@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send std-program card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-os-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send std-program card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-os-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests kernel-ssh-rtl-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -240,11 +240,18 @@ kernel-entropy-tests: $(SOC_SMP_SIM) $(KERNEL_ENTROPY)
 	tools/sdimage.py --mib 64 target/kernel-entropy.img target/kernel-entropy.bin@0x80000000
 	tests/soc/entropy_test.py $(SOC_SMP_SIM) target/kernel-entropy.img
 
-# The SSH server, there too, with the clients of OpenSSH and QEMU's network.
-kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image std-tests
+# The SSH server, with the clients of OpenSSH and QEMU's network: in the Rust simulator by
+# default (fast), or on the RTL SoC with `kernel-ssh-rtl-tests` (minutes).
+kernel-ssh-tests: $(KERNEL_SSH) fs-image std-tests
+	cargo build --release --bin run
 	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
 	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
-	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)
+	tests/soc/ssh_test.py target/release/run target/kernel-ssh.img $(SSH_TEST_KEY) --elf $(KERNEL_SSH) $(SSH_TEST_ARGS)
+
+kernel-ssh-rtl-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image std-tests
+	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
+	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
+	tests/soc/ssh_test.py $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY) $(SSH_TEST_ARGS)
 
 viewer-os-tests: kernel-simulated target/kernel-heap.elf
 	cd viewer && cargo test --release --lib os::tests -- --ignored

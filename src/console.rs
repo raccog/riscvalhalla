@@ -12,19 +12,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::decode::Instr;
 use crate::harts::Harts;
 use crate::isa::IsaSubset;
 use crate::lockstep::Lockstep;
-use crate::platform::{LINUX_DRAM_SIZE, MAX_HARTS, SYSCON_BASE, insert_card};
+use crate::platform::{
+    ENTROPY_BASE, ENTROPY_SIZE, ETHERNET_BASE, ETHERNET_IRQ, ETHERNET_SIZE, LINUX_DRAM_SIZE,
+    MAX_HARTS, SECRET_BASE, SECRET_SIZE, SYSCON_BASE, insert_card,
+};
 use crate::regs::{NUM_REGS, REG_NAMES};
 #[cfg(feature = "rtl")]
 use crate::rtl::{RtlCore, RtlOptions, add_boot_rom};
 use crate::spi::SdCard;
-use crate::{SingleHart, Syscon, SysconAction, Uart16550};
+use crate::{
+    BoardSecret, Clint, Entropy, Ethernet, RingModel, SingleHart, Syscon, SysconAction, Uart16550,
+};
 
 const INPUT_POLL_INTERVAL: u64 = 4096;
+const NET_POLL_INTERVAL: u64 = 512;
+/// Board `mtime` frequency when pacing idle WFI loops with an external network attached (12 MHz).
+const IDLE_TICKS_PER_US: u64 = 12;
 
 /// What `Options::parse` takes.
 pub const OPTIONS_HELP: &str = "\
@@ -49,6 +58,10 @@ pub const OPTIONS_HELP: &str = "\
                             (needs --features rtl; `self` is then the simulator)
   --no-caches               Run it without its caches, which a --disk needs
   --latency <cycles>        How long its memory takes to answer (default: 1)
+  --net <name>              Attach Ethernet (and entropy/secret) on Unix sockets <name>.{board,host}
+  --seed <N>                Seed for the simulated ring oscillators (attaches entropy device)
+  --ring <spec>             Ring pattern RING=PATTERN[@MS] (repeatable; attaches entropy device)
+  --secret <path>           32-byte board secret file at 0x100b0000
   -h, --help                Show this help message
 
 Interactive controls (when stdin is a TTY):
@@ -73,6 +86,10 @@ pub struct Options {
     pub rtl: bool,
     pub no_caches: bool,
     pub latency: u64,
+    pub net: Option<String>,
+    pub seed: Option<u64>,
+    pub rings: Vec<String>,
+    pub secret: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -94,6 +111,10 @@ impl Default for Options {
             rtl: false,
             no_caches: false,
             latency: 1,
+            net: None,
+            seed: None,
+            rings: Vec::new(),
+            secret: None,
         }
     }
 }
@@ -147,6 +168,10 @@ impl Options {
             }
             "--no-caches" => self.no_caches = true,
             "--latency" => self.latency = number(value()?)?,
+            "--net" => self.net = Some(value()?),
+            "--seed" => self.seed = Some(number(value()?)?),
+            "--ring" => self.rings.push(value()?),
+            "--secret" => self.secret = Some(value()?.into()),
             _ => return Ok(false),
         }
         Ok(true)
@@ -300,6 +325,52 @@ pub fn read_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("failed to read {label} {}: {e}", path.display()))
 }
 
+fn attach_board_devices(hart: &mut SingleHart, options: &Options) -> Result<(), String> {
+    let want_board = options.net.is_some()
+        || options.seed.is_some()
+        || !options.rings.is_empty()
+        || options.secret.is_some();
+    if !want_board {
+        return Ok(());
+    }
+    if options.rtl {
+        return Err("--net/--seed/--ring/--secret are for the simulator (use Vsoc for RTL)".into());
+    }
+    let mut rings = RingModel::new(options.seed.unwrap_or(0));
+    for spec in &options.rings {
+        rings.set_pattern(spec)?;
+    }
+    hart.bus
+        .attach(ENTROPY_BASE, ENTROPY_SIZE, Box::new(Entropy::new(rings)));
+
+    let mut secret_bytes = [0u8; 32];
+    if let Some(ref path) = options.secret {
+        let raw = read_file(path, "board secret")?;
+        if raw.len() < 32 {
+            return Err(format!("{} has fewer than 32 bytes", path.display()));
+        }
+        secret_bytes.copy_from_slice(&raw[..32]);
+    }
+    hart.bus.attach(
+        SECRET_BASE,
+        SECRET_SIZE,
+        Box::new(BoardSecret::new(secret_bytes)),
+    );
+
+    if let Some(ref net_name) = options.net {
+        let eth = Ethernet::connect(net_name)?;
+        hart.bus
+            .attach_with_irq(ETHERNET_BASE, ETHERNET_SIZE, ETHERNET_IRQ, Box::new(eth));
+    }
+    if let Some(clint) = hart.bus.clint_mut() {
+        // Match the RTL SoC's effective ~2 instructions per `mtime` tick per core
+        // (48 MHz cores / 12 MHz `mtime` at ~2 CPI).
+        clint.set_divider(2 * options.harts as u64);
+    }
+    hart.sync_bus_state();
+    Ok(())
+}
+
 /// Runs what `load` puts into a hart, given the disk, until it powers off or the user ends it. A
 /// reboot loads it again.
 pub fn run(
@@ -316,6 +387,7 @@ pub fn run(
         if options.zimt {
             hart.csrs.enable_zimt();
         }
+        attach_board_devices(&mut hart, options)?;
         Machine::new(hart, options)
     };
     let disk = options.disk.as_deref();
@@ -340,6 +412,8 @@ pub fn run(
     let mut stdout = io::stdout();
     let mut captured = String::new();
     let mut step = 0u64;
+    let has_net = options.net.is_some();
+    let mut wfi_anchor: Option<(Instant, u64)> = None;
 
     let exit_code = loop {
         if let Some(limit) = options.max_steps
@@ -408,6 +482,17 @@ pub fn run(
             }
         }
 
+        if has_net && (step.is_multiple_of(NET_POLL_INTERVAL) || !awake) {
+            let eth_active = bus
+                .device_mut::<Ethernet>(ETHERNET_BASE)
+                .is_some_and(Ethernet::poll);
+            if awake || eth_active {
+                wfi_anchor = None;
+            }
+        } else if awake {
+            wfi_anchor = None;
+        }
+
         if step.is_multiple_of(INPUT_POLL_INTERVAL) || !awake {
             let mut should_exit = false;
             if let Some(ref rx) = stdin_rx {
@@ -437,6 +522,7 @@ pub fn run(
                 break ExitCode::SUCCESS;
             }
 
+            let mut pushed_uart = false;
             if !pending_input.is_empty()
                 && let Some(uart) = bus.uart_mut()
                 && uart.rx_enabled()
@@ -444,6 +530,23 @@ pub fn run(
                 && let Some(byte) = pending_input.pop_front()
             {
                 uart.push_rx(byte);
+                pushed_uart = true;
+            }
+
+            if has_net
+                && !awake
+                && !pushed_uart
+                && let Some(mtime) = bus.clint().map(Clint::mtime)
+            {
+                let (start, start_mtime) = *wfi_anchor.get_or_insert((Instant::now(), mtime));
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                let target_us = mtime.saturating_sub(start_mtime) / IDLE_TICKS_PER_US;
+                if target_us > elapsed_us {
+                    let sleep_us = (target_us - elapsed_us).min(500);
+                    if sleep_us >= 100 {
+                        thread::sleep(Duration::from_micros(sleep_us));
+                    }
+                }
             }
         }
     };

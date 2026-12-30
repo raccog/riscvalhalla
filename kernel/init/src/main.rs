@@ -64,15 +64,23 @@ extern "C" fn _start() -> ! {
     }
     if !start_file_server().unwrap() {
         let _ = writeln!(Server, "there is no SD card");
+    } else {
+        // Wait until the file server has probed the card (or exited without a volume) so any exit
+        // message never interleaves with the SSH server printing its host key.
+        let _ = call(slot::FILES_ENDPOINT, [0; 5]);
     }
-    assert_eq!(start_shell(), Ok(()));
     if has_network && HAS_SSH {
         assert_eq!(start_ssh_server(), Ok(()));
-        assert_eq!(start_ssh_shell(), Ok(()));
+        // Wait until the SSH server has printed its host key (or exited without random numbers)
+        // before starting the serial shell so its banner never interleaves with the prompt.
+        if call(slot::SSH_ENDPOINT, [console::LABEL, 0, 0, 0, 0]).is_ok() {
+            assert_eq!(start_ssh_shell(), Ok(()));
+        }
     } else if has_network && HAS_PASSWORD {
         // Which has the password come over the network as it is, so not where there is a better way.
         assert_eq!(start_network_shell(), Ok(()));
     }
+    assert_eq!(start_shell(), Ok(()));
     // Only the SSH server is to have the secret, and else nobody.
     let _ = delete(slot::SECRET);
     assert_eq!(inspect(slot::SECRET), Err(Error::BadSlot));

@@ -109,7 +109,7 @@ impl Machine {
                     }
                     print_trace_line(harts.hart(id), *steps, pc, raw, &regs);
                 }
-                Ok(true)
+                Ok(!harts.all_waiting())
             }
             #[cfg(feature = "rtl")]
             Self::Rtl { core, trace } => {

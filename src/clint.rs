@@ -39,6 +39,9 @@ pub struct Clint {
     msip: [bool; MAX_HARTS],
     mtimecmp: [u64; MAX_HARTS],
     mtime: u64,
+    /// Bus ticks per `mtime` increment (default 1; `4 * harts` matches the SoC's 48 MHz / 12 MHz).
+    divider: u64,
+    subticks: u64,
 }
 
 impl Default for Clint {
@@ -60,7 +63,16 @@ impl Clint {
             // Start with comparators at max so MTIP is deasserted at reset.
             mtimecmp: [u64::MAX; MAX_HARTS],
             mtime: 0,
+            divider: 1,
+            subticks: 0,
         }
+    }
+
+    /// Sets how many bus ticks elapse per `mtime` increment (must be at least 1).
+    pub fn set_divider(&mut self, divider: u64) {
+        assert!(divider >= 1);
+        self.divider = divider;
+        self.subticks = 0;
     }
 
     /// The line of a hart; one that the CLINT does not have is never raised.
@@ -141,11 +153,21 @@ impl Device for Clint {
 
     #[inline]
     fn tick(&mut self) {
-        self.mtime = self.mtime.wrapping_add(1);
+        if self.divider == 1 {
+            self.mtime = self.mtime.wrapping_add(1);
+            return;
+        }
+        self.subticks += 1;
+        if self.subticks >= self.divider {
+            self.subticks = 0;
+            self.mtime = self.mtime.wrapping_add(1);
+        }
     }
 
     fn reset(&mut self) {
+        let divider = self.divider;
         *self = Self::with_harts(self.harts);
+        self.divider = divider;
     }
 
     fn as_any(&self) -> &dyn Any {

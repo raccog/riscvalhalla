@@ -187,6 +187,11 @@ impl Harts {
         &self.harts[id]
     }
 
+    /// Whether every hart is currently asleep in WFI.
+    pub fn all_waiting(&self) -> bool {
+        self.harts.iter().all(Hart::is_waiting)
+    }
+
     /// Transfer the machine bus to the RTL model.
     pub fn take_bus(&mut self) -> Bus {
         std::mem::take(&mut self.bus)

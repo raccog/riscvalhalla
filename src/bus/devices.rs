@@ -93,6 +93,13 @@ impl Bus {
                 }
             }
         }
+        if !self.extra_tick_devices.is_empty() {
+            for &base in &self.extra_tick_devices {
+                if let Some(m) = self.devices.get_mut(&base) {
+                    m.device.tick();
+                }
+            }
+        }
     }
 
     #[cfg(feature = "probe")]

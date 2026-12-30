@@ -97,7 +97,14 @@ class Case:
                     "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=3000",
                     "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
                     "anyone@127.0.0.1"]
-        self.start_board = lambda card: SimLine([args.sim, "--sd", card, "--net", net, *options])
+        self.fast = bool(args.elf)
+        if self.fast:
+            self.start_board = lambda card: SimLine([
+                args.sim, "--harts", "2", "--dram-mb", "128", "--zimt",
+                "--card", card, "--net", net, *options, args.elf,
+            ])
+        else:
+            self.start_board = lambda card: SimLine([args.sim, "--sd", card, "--net", net, *options])
         # All cases have this one, but there is no volume on it, so the kernel does not write to it.
         self.line = self.start_board(args.card)
         self.board = Board(self.line, 60)
@@ -152,7 +159,7 @@ class Case:
         """The simulated line is so fast that the board loses what comes in one piece."""
         for at in range(0, len(text), 4):
             self.board.line.write(text[at:at + 4])
-            time.sleep(0.6)
+            time.sleep(0.02 if self.fast else 0.6)
 
     def log_in_on_line(self):
         with open(os.path.join(HERE, "../support/shell-password.txt"), "rb") as file:
@@ -398,7 +405,7 @@ def keeps_the_old(case, rng):
     case.clients.append(client)
     client.stdin.write(other[:len(other) // 2])
     client.stdin.flush()
-    time.sleep(100)
+    time.sleep(2 if case.fast else 100)
     expect("half of a file", client.poll(), None)
     client.kill()
     expect("still the last whole one", command(case, "run new"), (0, total))
@@ -564,22 +571,22 @@ def serves(case, rng):
     for one in silent:
         one.start()
     try:
-        time.sleep(20)
+        time.sleep(2 if case.fast else 20)
         expect("SSH beside silent visitors", command(case, "echo a"), (0, "a\n"))
     finally:
         stop.set()
     for one in silent:
         one.join()
     # These stay for as long as they may, once the others have left.
-    time.sleep(100)
+    time.sleep(3 if case.fast else 100)
     silent = [case.connect(case.web_port) for _ in range(4)]
-    time.sleep(10)
+    time.sleep(0.2 if case.fast else 10)
     began = time.monotonic()
     get("index.html")
     took = time.monotonic() - began
-    print(f"    a page after four silent visitors took {took:.0f} s", flush=True)
-    # That is 10 s on the board, and the simulated one is more than ten times slower.
-    if took < 60:
+    print(f"    a page after four silent visitors took {took:.1f} s", flush=True)
+    # That is 10 s on the board (~1 s at 12 MHz in the Rust simulator, >60 s on Vsoc).
+    if took < (0.5 if case.fast else 60):
         raise Error("the four silent visitors were not in the way")
     for one in silent:
         one.close()
@@ -612,7 +619,7 @@ def serves(case, rng):
     for _ in range(600):
         if part.exists() and part.stat().st_size:
             break
-        time.sleep(0.5)
+        time.sleep(0.05 if case.fast else 0.5)
     case.board.line.write(b"\x03")
     wait_for(case.board, b"^C\r\n> ", 100)
     # Reset by the peer, or fewer bytes than there should be.
@@ -723,7 +730,7 @@ def standard_serves(case, rng):
         expect(path, curl(case, path, *options)[0], status)
     # These four take all threads until their time to ask is over.
     silent = [case.connect(case.web_port) for _ in range(4)]
-    time.sleep(5)
+    time.sleep(0.2 if case.fast else 5)
     get("index.html")
     for one in silent:
         one.close()
@@ -848,6 +855,8 @@ def main():
                         default=os.path.join(HERE, "../../target/fs-image"))
     parser.add_argument("--std", metavar="DIRECTORY", help="with the programs of `make std-tests`",
                         default=os.path.join(HERE, "../../target/std-tests/bin"))
+    parser.add_argument("--elf", metavar="ELF",
+                        help="boot this kernel ELF in the Rust simulator instead of Vsoc")
     parser.add_argument("--only", nargs="+", metavar="CASE", help="such as is_silent")
     args = parser.parse_args()
     # A key that others can read is refused by `ssh`.
