@@ -2457,3 +2457,129 @@ fn inspects_the_microkernel() {
         harness.get_by_label_contains(heading);
     }
 }
+
+#[test]
+#[ignore = "make kernel-simulated first"]
+fn source_explorer_inspects_the_microkernel() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("source-breaks-{}.json", std::process::id()));
+    let open = || {
+        let mut app = App::new(Config::default(), None, None);
+        app.breakpoint_file(path.clone());
+        app.open(Source::Elf("../target/kernel-simulated.elf".into()), None);
+        let mut harness = window(app);
+        harness.run();
+        harness.get_by_label("Source").click();
+        harness.run();
+        harness.get_by_label("Expand source").click();
+        harness.run();
+        harness
+    };
+    let mut harness = open();
+    for (file, line) in [
+        ("syscall.rs", "thread.context.pc.set(pc + 4)"),
+        ("trap.rs", "let external = usize::from"),
+    ] {
+        harness.get_by_label_contains(file).click();
+        harness.run();
+        harness.get_by_label_contains(line).click();
+        harness.run();
+    }
+    harness.get_by_label("Breakpoints (2)");
+    // The file appears both in the explorer and as a tab.
+    let tabs: Vec<_> = harness.get_all_by_label_contains("syscall.rs").collect();
+    assert_eq!(tabs.len(), 2);
+    tabs.last().unwrap().click();
+    harness.run();
+    harness.get_by_label_contains("thread.context.pc.set(pc + 4)");
+    harness.get_all_by_label("×").next().unwrap().click();
+    harness.run();
+    harness.get_by_label_contains("let external = usize::from");
+    harness.get_by_label("Breakpoints (2)");
+    drop(harness);
+
+    let mut harness = open();
+    harness.get_by_label("Breakpoints (2)").click();
+    harness.run();
+    harness.get_by_label_contains("syscall.rs:").click();
+    harness.run();
+    harness
+        .get_by_label_contains("thread.context.pc.set(pc + 4)")
+        .click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    drop(harness);
+
+    let mut harness = open();
+    harness.get_by_label("Breakpoints (1)").click();
+    harness.run();
+    harness.get_by_label_contains("trap.rs:");
+    harness.get_by_label("Clear all").click();
+    harness.run();
+    drop(harness);
+    assert!(!says(&open(), "Breakpoints ("));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn source_tabs_and_saved_breakpoints_follow_the_program() {
+    let Ok(elf) = std::env::var("VIEWER_DEBUG_ELF") else {
+        return;
+    };
+    let debug = Source::Elf(elf.into());
+    let raw = Source::Elf(write_elf("raw-stops.elf", &SUM));
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("program-breaks-{}.json", std::process::id()));
+    let open = |source| {
+        let mut app = App::new(Config::default(), None, None);
+        app.breakpoint_file(path.clone());
+        app.open(source, None);
+        let mut harness = window(app);
+        harness.run();
+        harness.get_by_label("Source").click();
+        harness.run();
+        harness
+    };
+    let mut harness = open(debug.clone());
+    harness.get_by_label("Expand source").click();
+    harness.run();
+    harness.get_by_label_contains("target.S:").click();
+    harness.run();
+    harness.get_by_label_contains("la    sp, stacks").click();
+    harness.run();
+    let search = harness
+        .get_all_by_role(Role::TextInput)
+        .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap();
+    search.focus();
+    harness.run();
+    harness.event(Event::Text(":37".into()));
+    harness.run();
+    harness.get_by_label("Next").click();
+    harness.run();
+    assert!(says(&harness, "Line 37 /"));
+    assert!(says(&harness, "slli  a0, a0, 1"));
+    harness.get_by_label("Restart").click();
+    harness.run();
+    harness.get_by_label("×");
+    harness.get_by_label("Breakpoints (1)");
+    harness.state_mut().open(raw.clone(), None);
+    harness.run();
+    assert!(!says(&harness, "Breakpoints ("));
+    harness.get_all_by_label("80000000").last().unwrap().click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    drop(harness);
+
+    let mut harness = open(debug);
+    harness.get_by_label("Breakpoints (1)");
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert!(says(&harness, "Breakpoint · Core 0 · target.S:"));
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, BASE + 4);
+    let mut harness = open(raw);
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert!(says(&harness, "Breakpoint · Core 0 · 80000000"));
+    std::fs::remove_file(path).unwrap();
+}

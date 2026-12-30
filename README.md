@@ -192,7 +192,7 @@ The viewer runs the SystemVerilog, and steps through it by cycle or by instructi
 back. It shows:
 
 - the pipeline of each core, with the reason for every stall
-- the source line that each core is at; click a line to set a breakpoint
+- the source files and the line each core is executing
 - registers, CSRs, memory and page tables, and why each trap came
 - what the caches, TLBs and branch predictor hold, and how a line moves between the cores
 - where the cycles went
@@ -202,7 +202,16 @@ on in the processor from there. Right-click a register or a value in memory for 
 change**, which goes back to the instruction that changed it, or **Trace value**, which shows how
 it was computed.
 
-Source lines need an ELF file built with `-g`. Without that, the viewer shows instructions.
+In **Source**, choose a core and open files from the explorer. Each core has its own tabs.
+**Live** follows execution. The other tabs keep their place while you step. Use **Expand source**
+for more room, and enter text or a line number such as `:120` in a file's search box.
+
+Click an executable line to set or remove a breakpoint for all cores. **Breakpoints** lists
+the active stops and takes you to their source. The viewer saves lines by full file path in
+`$XDG_STATE_HOME/riscvalhalla/breakpoints.json` (by default
+`~/.local/state/riscvalhalla/breakpoints.json`). It resolves them again on restart.
+Source tracking needs an ELF built with `-g`. Without it, **Live** shows instructions and
+the viewer saves address breakpoints separately for each program.
 
 With `make viewer-kernel`, open **OS inspection** to see both cores, the shared run queues,
 blocked threads, IPC waiters, capability trees and the physical pages mapped by each address

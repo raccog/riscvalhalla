@@ -173,6 +173,11 @@ impl App {
         app
     }
 
+    /// Set up persistent breakpoints before opening the first program.
+    pub fn breakpoint_file(&mut self, path: PathBuf) {
+        self.code.breaks.restore(path);
+    }
+
     /// Loads a program and begins at its first instruction, or at a place that is some way
     /// on.
     pub fn open(&mut self, source: Source, place: Option<Place>) {
@@ -184,7 +189,7 @@ impl App {
         self.error = None;
         // Whatever it was, it may be right after a restart.
         if self.source.as_ref() != Some(&source) {
-            self.code = SourceView::default();
+            self.code.close_tabs();
             self.line = LineView::default();
         }
         self.source = Some(source.clone());
@@ -196,10 +201,7 @@ impl App {
 
     fn load(&mut self, source: &Source, place: Option<Place>) -> Result<(), String> {
         let program = Rc::new(Program::load(source)?);
-        let mut breaks = std::mem::take(&mut self.code.breaks);
-        breaks.reload(&program);
-        self.code = SourceView::default();
-        self.code.breaks = breaks;
+        self.code.reload(&program, source);
         match place {
             Some(place) => {
                 self.skip = Some(Skip::new(program, &self.config, &place)?);
@@ -1153,7 +1155,8 @@ impl eframe::App for App {
         });
         let mut watch = None;
         let mut go = None;
-        if self.sim.is_some() {
+        let expanded = self.view == View::Source && self.code.expanded && self.trace.is_none();
+        if self.sim.is_some() && !expanded {
             if self.trace.is_some() {
                 Panel::right("trace")
                     .default_size(390.0)
@@ -1184,8 +1187,10 @@ impl eframe::App for App {
             }
             (Some(sim), _) => {
                 self.fade(ui);
-                self.stages(ui, sim);
-                ui.add_space(6.0);
+                if !expanded {
+                    self.stages(ui, sim);
+                    ui.add_space(6.0);
+                }
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
                 ui.horizontal_wrapped(|ui| {
                     for (view, name) in View::ALL {

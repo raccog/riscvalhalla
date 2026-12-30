@@ -102,7 +102,17 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 860.0]),
         ..Default::default()
     };
-    let app = App::new(args.config, args.source, args.place);
+    let mut app = App::new(args.config, None, None);
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")));
+    if let Some(dir) = state {
+        app.breakpoint_file(dir.join("riscvalhalla/breakpoints.json"));
+    }
+    if let Some(source) = args.source {
+        app.open(source, args.place);
+    }
     match eframe::run_native("Riscvalhalla", options, Box::new(|_| Ok(Box::new(app)))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
