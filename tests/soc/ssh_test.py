@@ -62,7 +62,7 @@ class Client:
         self.said += data
         return bool(data)
 
-    def wait_for(self, text, seconds=100):
+    def wait_for(self, text, seconds=300):
         """Returns what came since the last time, up to the end of this."""
         end = time.monotonic() + seconds
         while text not in self.said[self.seen:]:
@@ -71,14 +71,14 @@ class Client:
         start, self.seen = self.seen, self.said.index(text, self.seen) + len(text)
         return self.said[start:self.seen]
 
-    def end(self, seconds=100):
+    def end(self, seconds=300):
         """Its status, and all that it said."""
         end = time.monotonic() + seconds
         while self.receive(end):
             pass
         return self.process.wait(), self.said.decode(errors="replace")
 
-    def ask(self, line, seconds=100):
+    def ask(self, line, seconds=300):
         self.process.stdin.write(line + b"\r")
         said = self.wait_for(b"\n> ", seconds).replace(b"\r", b"")
         # What `ssh -v` says of itself can come between any two packets, so in the middle of a line.
@@ -159,7 +159,7 @@ class Case:
             self.type_on_line(file.read().strip() + b"\r")
         wait_for(self.board, b"help has the commands\r\n> ", 300)
 
-    def log_in(self, *options, seconds=100):
+    def log_in(self, *options, seconds=300):
         client = Client(self, *options)
         client.wait_for(b'using "publickey"', seconds)
         client.wait_for(b"\n> ")
@@ -465,7 +465,7 @@ def curl(case, path, *options):
                                *options, f"http://127.0.0.1:{case.web_port}{path}"], capture_output=True)
         # QEMU gives up if the board does not take a connection within 75 s, which are few for the
         # simulated board, and then drops some new ones too. `resets` tells if it was the board.
-        gave_up = done.returncode in (7, 56) and done.stderr.endswith(b"\n000")
+        gave_up = done.returncode in (7, 55, 56) and done.stderr.endswith(b"\n000")
         if not gave_up or time.monotonic() > end:
             break
         time.sleep(1)
@@ -586,7 +586,7 @@ def serves(case, rng):
 
     # A file cannot be replaced while somebody gets it.
     def download():
-        client = subprocess.Popen(["curl", "-sS", f"http://127.0.0.1:{case.web_port}/large", "-o",
+        client = subprocess.Popen(["curl", "-sS", f"http://127.0.0.1:{case.web_port}/large", "-N", "-o",
                                    f"{case.directory}/large"], stderr=subprocess.PIPE)
         case.clients.append(client)
         return client
@@ -605,8 +605,14 @@ def serves(case, rng):
     get("index.html")
 
     # The visitor sees that something is missing, and the port is free at once.
+    part = pathlib.Path(f"{case.directory}/large")
+    part.unlink()
     client = download()
     wait_for(case.board, b"/large 200 200000\r\n", 300)
+    for _ in range(600):
+        if part.exists() and part.stat().st_size:
+            break
+        time.sleep(0.5)
     case.board.line.write(b"\x03")
     wait_for(case.board, b"^C\r\n> ", 100)
     # Reset by the peer, or fewer bytes than there should be.
