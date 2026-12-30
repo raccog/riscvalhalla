@@ -40,8 +40,9 @@ It boots on two simulated cores, with a simulated network, to a shell. `Ctrl-A x
 | --- | --- |
 | `src/` | the simulator, and the code that checks the processor against it |
 | `rtl/` | the processor: cores and caches, devices (`soc/`), board (`fpga/`) and test benches (`tb/`) |
-| `kernel/` | the microkernel, its drivers, IP stack, SSH server, shell and programs |
+| `kernel/` | the microkernel, its drivers, IP stack, file server, entropy server, SSH server, shell, standard library and programs |
 | `viewer/` | the viewer |
+| `formal/` | formal proofs of cache coherence |
 | `tests/` | tests for the simulator, the processor and the microkernel |
 | `tools/`, `scripts/` | loading programs onto the board, network boot, building Linux, profiling |
 | `config/` | descriptions of the processor for the test generator, and Linux's configuration |
@@ -66,11 +67,15 @@ What else you need depends on what you build:
 | Linux images | `riscv64-linux-gnu-gcc` on Linux, or Docker elsewhere |
 | the board | Vivado, Python with pyserial, and `dtc` for Linux |
 | debugging with GDB | OpenOCD 0.12 or newer, and a GDB that knows RISC-V |
+| SSH tests and simulated networking | `qemu-system-riscv64` (used only for QEMU's user-mode network backend) |
 
 ## The simulator
 
 It interprets RV64GC and the rest of RVA22, with M, S and U modes and Sv39 paging. It has the
-devices that Linux needs: a CLINT, a PLIC, a 16550 UART and a virtio disk.
+devices that Linux needs — a CLINT, a PLIC, a 16550 UART and a virtio disk — plus optional board
+devices (`--card`, `--net`, `--seed`, `--ring`, `--secret`) for an SPI SD card, OpenCores Ethernet,
+ring-oscillator entropy and the board secret so the microkernel's file and SSH servers can run
+directly in the simulator.
 
     cargo run --bin simulate -- --trace <elf>    # one test program, with each instruction
     make run ELF=<elf>                           # any program, with its serial line in this terminal
@@ -138,8 +143,9 @@ For GDB, start `openocd -f tools/openocd/nexys_a7.cfg` and connect with
 
 The kernel starts in machine mode, with no OpenSBI, and does only what it has to: address spaces,
 threads, messages and capabilities. A program can use only what it has a capability for, and that
-goes for memory, devices and other programs alike. The drivers, the IP stack, the SSH server and
-the shell are all programs in user mode, and each can run on either core.
+goes for memory, devices and other programs alike. The drivers, the IP stack, the entropy server,
+the file server, the SSH server and the shell are all programs in user mode, and each can run on
+either core.
 
     make kernel SSH_KEYS=~/.ssh/id_ed25519.pub    # target/kernel.elf, with an SSH server for that key
     make netboot ELF=target/kernel.elf            # serve it to the board
@@ -159,8 +165,15 @@ boot, which has no authentication.
 threads, files, a TCP port and crates from crates.io, for the shell's `run`. See
 [AGENTS.md](AGENTS.md#programs-with-the-standard-library).
 
-The shell's `run` starts programs built into the image. The filesystem library runs on the host,
-and there is no way yet to send a program to the running system.
+The shell's `run` starts built-in programs or programs uploaded over SSH (`run --port 80 NAME`
+grants a TCP port). With an SD card (`make card-image`, passed via `make run-kernel CARD=...` or
+inserted in the board), the file server persists uploaded programs and files across restarts, and
+the shell also has `ls`, `cat`, `rm`, `mkdir` and `mv`:
+
+    make send PROGRAM=notes BOARD=<address>        # build and upload a program
+    ssh <address> put NAME < program.elf           # upload a program for `run`
+    ssh <address> put /notes < file                # upload a file to the SD card
+    ssh <address> drop NAME                        # remove an uploaded program
 
 ### Filesystem images on the host
 
@@ -181,10 +194,9 @@ Each command opens the image afresh. `create` takes a size in MiB and `get` need
 destination. Both refuse to overwrite host files. `put` replaces an existing file inside
 the image. See `target/fs-image --help` for `cat`, `mv`, `truncate` and `rm`.
 
-The image holds a single RVHFS001 volume. Use the tool to access it. The boot ROM's SD
-card images have a partition table and a different layout. The microkernel has no driver
-or file server for this volume yet. Keep images you want to save outside `target/`,
-which `make clean` removes.
+The image holds a single RVHFS001 volume. Use the tool to access it. For the microkernel's file
+server, `make card-image` builds a partitioned SD card image with a volume in its second partition.
+Keep images you want to save outside `target/`, which `make clean` removes.
 
 ## The viewer
 
@@ -244,8 +256,12 @@ from reset, since the simulator cannot hand off the tagging state.
     cargo test --lib           # the simulator's unit tests, which need nothing else
     make tests                 # those, riscv-tests and riscv-arch-test on the simulator
     make rtl-tests             # the processor: the ISA tests, random programs and cache coherence
+    make rtl-formal            # formal proof of dual-core cache coherence (OSS CAD Suite)
     make soc-smp-tests         # two cores with all devices, as on the board
+    make fs-tests              # host tests for block devices, SD card and RVHFS001 filesystem
     make kernel-tests          # the microkernel, in the simulator and on the processor
+    make kernel-ssh-tests      # OpenSSH integration tests in the Rust simulator
+    make kernel-ssh-rtl-tests  # the same SSH suite on the Verilated RTL SoC
     make viewer-tests          # what the viewer shows, against the processor
     make viewer-os-tests       # OS inspection with the microkernel and its tagged heap test
     make fpga-tests            # on the board itself
