@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, c_char, c_int, c_uint};
 
-use crate::Hart;
+use crate::SingleHart;
 use crate::commit::{CBO_MASK, CBO_ZERO, Commit, IRQ_LINES, Store, reported_csrs};
 use crate::csr::*;
 use crate::decode::{FUNCT12_WRS_NTO, OPCODE_AMO, OPCODE_SYSTEM};
@@ -101,7 +101,7 @@ impl Drop for SpikeReference {
 // are passed with their own lengths.
 impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
-    pub fn new(hart: &Hart) -> Result<Self, String> {
+    pub fn new(hart: &SingleHart) -> Result<Self, String> {
         if hart.csrs.zimt {
             return Err("Spike does not have Zimt".to_string());
         }
@@ -115,7 +115,7 @@ impl SpikeReference {
     /// Spike with fewer extensions or modes, for an RTL core that does not have
     /// them all yet: for example `rv64i_zicsr_zifencei` and `M`. CSRs that this
     /// Spike lacks are not compared.
-    pub fn with_isa(hart: &Hart, isa: &str, privileges: &str) -> Result<Self, String> {
+    pub fn with_isa(hart: &SingleHart, isa: &str, privileges: &str) -> Result<Self, String> {
         let c_string = |s: &str| CString::new(s).map_err(|e| e.to_string());
         let (isa, privileges) = (c_string(isa)?, c_string(privileges)?);
         let spike = unsafe {
@@ -145,7 +145,7 @@ impl SpikeReference {
         Ok(this)
     }
 
-    fn copy_csrs(&mut self, hart: &Hart) {
+    fn copy_csrs(&mut self, hart: &SingleHart) {
         // Spike has debug and trigger CSRs that the hart lacks. Without them it
         // traps where the hart does.
         let mut present = vec![0u16; CSR_REGS];

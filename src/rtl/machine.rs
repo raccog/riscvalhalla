@@ -24,7 +24,7 @@ use crate::bus::SavedDevices;
 use crate::commit::{DeviceAccess, DmaWrite};
 use crate::csr::*;
 use crate::platform::MAX_HARTS;
-use crate::{Access, Hart};
+use crate::{Access, SingleHart};
 
 /// Clock cycles per device tick. The simulator ticks once a step. This is between
 /// the core's cycles per instruction with memory that answers at once and with
@@ -155,8 +155,8 @@ pub struct MachineOptions<'a> {
 
 pub struct Machine {
     pub model: Model,
-    /// Only its bus is used: RAM and devices.
-    pub system: Hart,
+    /// The bus serves every core. The initial hart supplies the reference and handover CSRs.
+    pub system: SingleHart,
     mode: Mode,
     stall_state: Option<u64>,
     latency: u64,
@@ -199,7 +199,7 @@ pub struct SavedMachine {
 
 impl Machine {
     /// Uses the RAM and devices of `system`, and starts the cores at its `pc`.
-    pub fn new(mut system: Hart, options: &MachineOptions) -> Result<Self, String> {
+    pub fn new(mut system: SingleHart, options: &MachineOptions) -> Result<Self, String> {
         assert!(options.harts <= MAX_HARTS);
         let cached = options.mode != Mode::Bare;
         if cached && system.bus.virtio().is_some() {

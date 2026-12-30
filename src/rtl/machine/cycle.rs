@@ -1,10 +1,9 @@
 use super::*;
 
 /// Makes an access on the bus. Returns what a load reads, or None if it fails.
-fn access(system: &mut Hart, request: &DataRequest) -> Option<u64> {
+fn access(bus: &mut crate::Bus, request: &DataRequest) -> Option<u64> {
     let first = request.bytes.trailing_zeros() as u64;
     let len = request.bytes.count_ones() as u64;
-    let bus = &mut system.bus;
     // No bytes means only to ask whether the address can be written.
     if len == 0 {
         return bus.contains(request.addr, 1).then_some(0);
@@ -39,8 +38,8 @@ fn access(system: &mut Hart, request: &DataRequest) -> Option<u64> {
 }
 
 /// Reads a doubleword of code, or None where there is none.
-fn fetch(system: &Hart, addr: u64) -> Option<u64> {
-    let (low, high) = (system.bus.fetch(addr), system.bus.fetch(addr + 4));
+fn fetch(bus: &crate::Bus, addr: u64) -> Option<u64> {
+    let (low, high) = (bus.fetch(addr), bus.fetch(addr + 4));
     if low.is_err() && high.is_err() {
         return None;
     }
@@ -61,7 +60,7 @@ impl Machine {
         if self.check_code && request.write && request.bytes != 0 {
             let line = request.addr & !63;
             if self.harts.iter().any(|h| h.history.lines.contains(&line))
-                && let Some(old) = fetch(&self.system, request.addr)
+                && let Some(old) = fetch(&self.system.bus, request.addr)
             {
                 for hart in &mut self.harts {
                     if hart.history.lines.contains(&line) {
@@ -73,7 +72,7 @@ impl Machine {
                 }
             }
         }
-        access(&mut self.system, request)
+        access(&mut self.system.bus, request)
     }
 
     /// Answers a core that has no caches.
@@ -91,7 +90,7 @@ impl Machine {
             .is_some_and(|r| old_enough(r.at));
         let imem_answers = fetch_due && !self.stalls();
         if imem_answers {
-            let data = fetch(&self.system, self.harts[hart].fetches[0].addr);
+            let data = fetch(&self.system.bus, self.harts[hart].fetches[0].addr);
             let inputs = &mut self.model.harts_in[hart];
             inputs.imem_resp_err = data.is_none();
             inputs.imem_resp_rdata = data.unwrap_or(0);
@@ -126,12 +125,12 @@ impl Machine {
         if answers {
             let (request, is_fetch) = self.io_request.take().unwrap();
             let data = if is_fetch {
-                fetch(&self.system, request.addr)
+                fetch(&self.system.bus, request.addr)
             } else {
                 self.io_accesses += 1;
                 #[cfg(feature = "probe")]
                 self.keep_old(&request);
-                let data = access(&mut self.system, &request);
+                let data = access(&mut self.system.bus, &request);
                 self.log_device_accesses();
                 data
             };
@@ -322,7 +321,7 @@ impl Machine {
             let addr = fetch_.addr;
             let data = bus.imem_resp_rdata;
             if self.check_code && is_cacheable(addr) && !fetch_.abandoned {
-                let now = fetch(&self.system, addr);
+                let now = fetch(&self.system.bus, addr);
                 let was = state.history.old.get(&addr);
                 if now.is_none() != bus.imem_resp_err {
                     return Err(format!("wrong error answer to a fetch from {addr:#x}"));

@@ -5,7 +5,7 @@ use crate::lockstep::Lockstep;
 const ENTRY: u64 = 0x8000_0000;
 
 fn run(program: &[u32], isa: &str, privileges: &str) -> Result<(), String> {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(ENTRY, 0x1000);
     for (i, &word) in program.iter().enumerate() {
         let paddr = ENTRY + 4 * i as u64;
@@ -45,7 +45,7 @@ fn a_narrower_spike_checks_a_partial_core() {
 
 #[test]
 fn every_csr_of_the_hart_exists_in_spike() {
-    let hart = Hart::new();
+    let hart = SingleHart::new();
     let spike = SpikeReference::new(&hart).unwrap();
     let missing: Vec<u16> = reported_csrs(&hart.csrs)
         .filter(|&addr| spike.csr(addr).is_none())

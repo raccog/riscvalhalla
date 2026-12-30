@@ -31,7 +31,7 @@ use crate::hart::Pinned;
 use crate::regs::NUM_REGS;
 use crate::tlb::LEAF_IO;
 use crate::trap::{Exception, Trap};
-use crate::{Access, Hart};
+use crate::{Access, SingleHart};
 
 /// How many steps to show before a divergence.
 const HISTORY: usize = 12;
@@ -63,7 +63,7 @@ impl Default for ArchState {
 }
 
 impl ArchState {
-    pub fn of(hart: &Hart) -> Self {
+    pub fn of(hart: &crate::Hart) -> Self {
         Self {
             pc: hart.pc,
             privilege: hart.csrs.privilege as u8,
@@ -215,13 +215,13 @@ pub struct Lockstep {
 impl Lockstep {
     /// Starts a lockstep run with the reference called `name`, if any: the
     /// value of a `--lockstep` option.
-    pub fn from_option(name: Option<&str>, hart: &Hart) -> Result<Option<Self>, String> {
+    pub fn from_option(name: Option<&str>, hart: &SingleHart) -> Result<Option<Self>, String> {
         name.map(|name| Ok(Self::new(hart, reference_by_name(name, hart)?)))
             .transpose()
     }
 
     /// `reference` must have been made from `hart` as it is now.
-    pub fn new(hart: &Hart, reference: Box<dyn Reference>) -> Self {
+    pub fn new(hart: &SingleHart, reference: Box<dyn Reference>) -> Self {
         let csrs = reported_csrs(&hart.csrs).map(|a| (a, reported_value(&hart.csrs, a)));
         Self {
             recorder: Recorder::new(hart),
@@ -231,8 +231,16 @@ impl Lockstep {
 
     /// Runs and checks one `Hart::step()`. Returns `None` while the hart waits
     /// in WFI or WRS.
-    pub fn step(&mut self, hart: &mut Hart) -> Result<Option<&Commit>, Box<Divergence>> {
-        let Some(commit) = self.recorder.step(hart) else {
+    pub fn step(&mut self, hart: &mut SingleHart) -> Result<Option<&Commit>, Box<Divergence>> {
+        self.step_on(&mut hart.hart, &mut hart.bus)
+    }
+
+    pub(crate) fn step_on(
+        &mut self,
+        hart: &mut crate::Hart,
+        bus: &mut crate::Bus,
+    ) -> Result<Option<&Commit>, Box<Divergence>> {
+        let Some(commit) = self.recorder.step_on(hart, bus) else {
             return Ok(None);
         };
         self.checker.check(commit)?;
@@ -246,7 +254,7 @@ impl Lockstep {
 
 /// Makes the reference called `name` (`spike` or `self`), starting from the
 /// state `hart` is in.
-pub fn reference_by_name(name: &str, hart: &Hart) -> Result<Box<dyn Reference>, String> {
+pub fn reference_by_name(name: &str, hart: &SingleHart) -> Result<Box<dyn Reference>, String> {
     match name {
         "self" => Ok(Box::new(HartReference::new(hart))),
         #[cfg(feature = "spike")]
@@ -260,7 +268,7 @@ pub fn reference_by_name(name: &str, hart: &Hart) -> Result<Box<dyn Reference>, 
 }
 
 /// Visits a hart's RAM a page at a time, skipping pages that are all zero.
-pub(crate) fn for_each_used_page(hart: &Hart, mut visit: impl FnMut(u64, &[u8])) {
+pub(crate) fn for_each_used_page(hart: &SingleHart, mut visit: impl FnMut(u64, &[u8])) {
     let mut page = [0u8; PAGE_SIZE as usize];
     for (base, size) in hart.bus.ram_ranges() {
         let mut offset = 0;

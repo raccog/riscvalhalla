@@ -13,7 +13,7 @@ use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::lines::Lines;
 use riscvalhalla::rtl::probe::{Probe, Reason, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Bus, Hart};
+use riscvalhalla::{Bus, SingleHart};
 
 use crate::costs::{Costs, Part, Record};
 use crate::program::{Program, Skip, look_outside};
@@ -290,7 +290,7 @@ impl Sim {
         }
         self.look_inside();
         let mut harts = hand_back(&mut self.core)?;
-        if let Some(uart) = harts.current().bus.uart_mut() {
+        if let Some(uart) = harts.bus.uart_mut() {
             let left = self.typed[self.typed_given..].iter();
             left.for_each(|(_, text)| text.bytes().for_each(|byte| uart.push_rx(byte)));
         }
@@ -298,7 +298,7 @@ impl Sim {
     }
 
     fn start(
-        system: Hart,
+        system: SingleHart,
         program: Rc<Program>,
         config: &Config,
         console: String,

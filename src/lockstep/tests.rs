@@ -50,8 +50,8 @@ const PROGRAM: [u32; 16] = [
     0x0000_006f, // j     .
 ];
 
-fn hart() -> Hart {
-    let mut hart = Hart::new();
+fn hart() -> SingleHart {
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(ENTRY, 0x1000);
     for (i, &word) in PROGRAM.iter().enumerate() {
         let paddr = ENTRY + 4 * i as u64;
@@ -66,7 +66,7 @@ fn hart() -> Hart {
     hart
 }
 
-fn checker(hart: &Hart) -> Checker {
+fn checker(hart: &SingleHart) -> Checker {
     Lockstep::new(hart, Box::new(HartReference::new(hart))).checker
 }
 

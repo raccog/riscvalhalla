@@ -30,7 +30,7 @@ use crate::hart::CACHE_BLOCK_SIZE;
 use crate::isa::IsaSubset;
 use crate::lockstep::{ArchState, Checker, HartReference, Outcome, Reference, Translation};
 use crate::platform::{DRAM_BASE, DRAM_SIZE, TOHOST_PASS, setup_arch_platform};
-use crate::{Access, Elf, Hart};
+use crate::{Access, Elf, SingleHart};
 
 pub use machine::{
     DMEM_AMO, DMEM_LR, DMEM_PLAIN, DMEM_SC, DataRequest, DataResponse, Fetched, Machine,
@@ -72,7 +72,7 @@ const BOOT_ROM_SIZE: u64 = 0x1000;
 /// Firmware wants the hart ID in a0 and the address of the device tree in a1,
 /// which the core cannot be reset with. This moves `system.pc` to a small ROM
 /// that sets a1 to its present value and jumps to the present `pc`.
-pub fn add_boot_rom(system: &mut Hart) {
+pub fn add_boot_rom(system: &mut SingleHart) {
     const CODE: [u32; 6] = [
         0x0000_0297, // auipc t0, 0
         0xf140_2573, // csrr  a0, mhartid
@@ -92,12 +92,12 @@ pub fn add_boot_rom(system: &mut Hart) {
 }
 
 #[cfg(feature = "spike")]
-fn spike_reference(system: &Hart) -> Result<Box<dyn Reference>, String> {
+fn spike_reference(system: &SingleHart) -> Result<Box<dyn Reference>, String> {
     Ok(Box::new(crate::spike::SpikeReference::new(system)?))
 }
 
 #[cfg(not(feature = "spike"))]
-fn spike_reference(_: &Hart) -> Result<Box<dyn Reference>, String> {
+fn spike_reference(_: &SingleHart) -> Result<Box<dyn Reference>, String> {
     Err("built without Spike: add --features spike".into())
 }
 
@@ -192,7 +192,7 @@ fn page(addr: u64) -> u64 {
 impl RtlCore {
     /// Loads the cores with the RAM and devices of `system`, and starts them at
     /// that hart's `pc`. Its registers do not carry over; see `add_boot_rom`.
-    pub fn new(system: Hart, options: &RtlOptions) -> Result<Self, String> {
+    pub fn new(system: SingleHart, options: &RtlOptions) -> Result<Self, String> {
         let harts = options.harts.max(1);
         if harts > 1 && options.no_caches {
             return Err("without caches there is nothing to settle LR/SC between cores".into());
@@ -395,7 +395,7 @@ pub fn run_elf(
         .ok_or("ELF has no .tohost section")?
         .header
         .addr;
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     // One piece of RAM, of whole lines.
     let is_arch_test = elf.section(".text.rvmodel").is_some();
     let segments = elf.segments.iter().filter(|s| s.header.kind == PT_LOAD);

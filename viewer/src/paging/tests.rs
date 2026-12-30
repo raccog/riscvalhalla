@@ -1,4 +1,4 @@
-use riscvalhalla::Hart;
+use riscvalhalla::SingleHart;
 use riscvalhalla::isa::IsaSubset;
 use std::collections::BTreeMap;
 
@@ -52,7 +52,7 @@ fn goes_where_the_simulator_goes() {
     let (mut found, mut sizes, mut wrong) = (0, BTreeMap::new(), BTreeMap::new());
     let mut refused = BTreeMap::new();
     for _ in 0..400 {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.csrs.narrow(IsaSubset::RTL);
         hart.bus.init_dram(RAM, 4 << 20);
         for at in (0..TABLES * PAGE_SIZE).step_by(8) {

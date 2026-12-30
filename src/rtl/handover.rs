@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::RtlCore;
-use crate::Hart;
+use crate::SingleHart;
 use crate::csr::*;
 use crate::harts::Harts;
 use crate::platform::{DRAM_BASE, MAX_HARTS};
@@ -92,14 +92,14 @@ fn jump(from: u64, to: u64) -> Option<u32> {
 ///
 /// Elsewhere the program may be about to use them. There it takes a jump, and one that needs
 /// no register does not go far.
-pub fn ends_with_mret(hart: &Hart) -> bool {
+pub fn ends_with_mret(hart: &crate::Hart) -> bool {
     let csr = |addr: u16| hart.csrs.regs[addr as usize];
     let interrupts = csr(MSTATUS) & MSTATUS_MIE != 0 && csr(MIE) != 0;
     hart.csrs.privilege != Privilege::Machine || interrupts
 }
 
 /// The code and values of a hart, or None if it cannot be handed over where it is.
-fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
+fn part(hart: &crate::Hart, at: u64) -> Option<Vec<u8>> {
     let by_mret = ends_with_mret(hart);
     // The last loads would use the program's addresses.
     let translates = hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV != 0;
@@ -177,7 +177,7 @@ fn part(hart: &Hart, at: u64) -> Option<Vec<u8>> {
 
 /// Makes a system for `RtlCore::new` whose cores go on where these harts are, or a few steps
 /// further on, and takes their bus. They must have been narrowed to what the core has.
-pub fn hand_over(harts: &mut Harts) -> Result<Hart, String> {
+pub fn hand_over(harts: &mut Harts) -> Result<SingleHart, String> {
     if harts.hart(0).csrs.zimt {
         return Err("the state of memory tagging cannot be handed over".into());
     }
@@ -214,8 +214,10 @@ pub fn hand_over(harts: &mut Harts) -> Result<Hart, String> {
     rom.extend(parts.concat());
     rom.resize((ROM.end - ROM.start) as usize, 0);
 
-    let mut system = Hart::new();
-    system.bus = harts.take_bus();
+    let mut system = SingleHart {
+        hart: crate::Hart::new(),
+        bus: harts.take_bus(),
+    };
     // It is there already if these harts have come from the RTL core.
     system.bus.insert_ram(ROM.start, vec![0; rom.len()]);
     let written = system.bus.dma_write_bytes(ROM.start, &rom);
@@ -240,7 +242,7 @@ pub fn hand_back(core: &mut RtlCore) -> Result<Harts, String> {
     let bus = bus.ok_or("The simulator cannot have a copy of a device.")?;
     let mut harts = Vec::new();
     for (id, core) in core.cores.iter().enumerate() {
-        let mut hart = Hart::new();
+        let mut hart = crate::Hart::new();
         hart.id = id;
         hart.pc = core.state.pc;
         for i in 0..32 {
@@ -271,6 +273,5 @@ pub fn hand_back(core: &mut RtlCore) -> Result<Harts, String> {
         csrs.privilege = privilege.expect("a mode of the core");
         harts.push(hart);
     }
-    harts[0].bus = bus;
-    Ok(Harts::of(harts))
+    Ok(Harts::of(harts, bus))
 }

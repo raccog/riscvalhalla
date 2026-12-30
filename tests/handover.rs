@@ -19,11 +19,11 @@ use riscvalhalla::platform::{
 };
 use riscvalhalla::rtl::handover::{ROM, can_hand_back, ends_with_mret, hand_back, hand_over};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Bus, Clint, Hart, Plic, Uart16550};
+use riscvalhalla::{Access, Bus, Clint, Plic, SingleHart, Uart16550};
 
 /// Devices are where the random programs look for them.
 fn load_random(rng: &mut Rng, count: usize) -> Harts {
-    let mut first = Hart::new();
+    let mut first = SingleHart::new();
     let bus = &mut first.bus;
     bus.attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::with_harts(count)));
     bus.attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::with_harts(count)));
@@ -31,7 +31,7 @@ fn load_random(rng: &mut Rng, count: usize) -> Harts {
     load(first, &random_program(rng, true, count as u64), count)
 }
 
-fn load(mut first: Hart, pieces: &[(u64, Vec<u8>)], count: usize) -> Harts {
+fn load(mut first: SingleHart, pieces: &[(u64, Vec<u8>)], count: usize) -> Harts {
     first.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     for (addr, bytes) in pieces {
         first.bus.load_bytes_into_dram(*addr, bytes).unwrap();
@@ -153,13 +153,13 @@ fn go_back(core: &mut RtlCore, mut states: Vec<ArchState>, count: u64) -> Option
         }
     }
     let time = |bus: &Bus| bus.clint().unwrap().mtime();
-    assert_eq!(time(&core.machine.system.bus), time(&harts.hart(0).bus));
+    assert_eq!(time(&core.machine.system.bus), time(&harts.bus));
     let mut now = [0; 4096];
     let mut then = [0; 4096];
     for page in (DRAM_BASE..DRAM_BASE + (4 << 20)).step_by(4096) {
         let ours = &core.machine.system.bus;
         ours.dma_read_bytes(page, &mut now).unwrap();
-        harts.hart(0).bus.dma_read_bytes(page, &mut then).unwrap();
+        harts.bus.dma_read_bytes(page, &mut then).unwrap();
         assert!(now == then, "memory at {page:x}");
     }
     Some(harts)
@@ -255,7 +255,7 @@ fn two_harts_go_on() {
     const RESULT: u64 = DRAM_BASE + 8;
     let run = |seed: u64| {
         let mut rng = Rng::new(seed);
-        let mut first = Hart::new();
+        let mut first = SingleHart::new();
         setup_linux_platform(&mut first, 2, None);
         let mut harts = load(first, &[(DRAM_BASE, PROGRAM.to_vec())], 2);
         let mut turns = 0;
@@ -264,7 +264,7 @@ fn two_harts_go_on() {
             for _ in 0..rng.next() % 20_000 {
                 harts.step();
             }
-            let bus = &mut harts.current().bus;
+            let bus = &mut harts.bus;
             result = bus.read(RESULT, 8, Access::Load).unwrap();
             if result != 0 {
                 break;
@@ -275,7 +275,7 @@ fn two_harts_go_on() {
             turns += 1;
             assert!(turns < 1000, "{seed}: this does not end");
         }
-        let output = harts.current().bus.uart().unwrap().tx_string();
+        let output = harts.bus.uart().unwrap().tx_string();
         println!("{seed}: {turns} turns, {output}");
         assert!(turns > 10);
         let failed = output.lines().filter_map(|l| l.strip_prefix("FAIL line "));

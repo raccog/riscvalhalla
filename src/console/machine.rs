@@ -13,7 +13,7 @@ pub(super) enum Machine {
 }
 
 impl Machine {
-    pub(super) fn new(hart: Hart, options: &Options) -> Result<Self, String> {
+    pub(super) fn new(hart: SingleHart, options: &Options) -> Result<Self, String> {
         if options.rtl {
             return Self::new_rtl(hart, options);
         }
@@ -29,12 +29,12 @@ impl Machine {
     }
 
     #[cfg(not(feature = "rtl"))]
-    fn new_rtl(_: Hart, _: &Options) -> Result<Self, String> {
+    fn new_rtl(_: SingleHart, _: &Options) -> Result<Self, String> {
         Err("built without the RTL core: add --features rtl".into())
     }
 
     #[cfg(feature = "rtl")]
-    fn new_rtl(mut hart: Hart, options: &Options) -> Result<Self, String> {
+    fn new_rtl(mut hart: SingleHart, options: &Options) -> Result<Self, String> {
         let spike = match options.lockstep.as_deref() {
             None | Some("self") => false,
             Some("spike") => true,
@@ -56,12 +56,12 @@ impl Machine {
         })
     }
 
-    /// The hart that has the bus, or for the RTL core one that has only its memory and devices.
-    pub(super) fn system(&mut self) -> &mut Hart {
+    /// Memory and devices are shared by every core.
+    pub(super) fn bus(&mut self) -> &mut crate::Bus {
         match self {
-            Self::Simulator { harts, .. } => harts.current(),
+            Self::Simulator { harts, .. } => &mut harts.bus,
             #[cfg(feature = "rtl")]
-            Self::Rtl { core, .. } => &mut core.machine.system,
+            Self::Rtl { core, .. } => &mut core.machine.system.bus,
         }
     }
 
@@ -92,12 +92,13 @@ impl Machine {
             } => {
                 *steps += 1;
                 let before = trace.then(|| {
-                    let hart = harts.current();
-                    let raw = hart.fetch_instr(hart.pc).unwrap_or(0);
+                    let (hart, bus) = harts.current_with_bus();
+                    let raw = hart.fetch_instr(bus, hart.pc).unwrap_or(0);
                     (hart.id, hart.pc, raw, hart.regs.snapshot())
                 });
                 if let Some(lockstep) = lockstep {
-                    let step = lockstep.step(harts.current());
+                    let (hart, bus) = harts.current_with_bus();
+                    let step = lockstep.step_on(hart, bus);
                     step.map_err(|d| d.to_string())?;
                 } else {
                     harts.step();

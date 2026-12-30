@@ -138,7 +138,7 @@ An RV64 interpreting simulator in Rust (2024 edition, zero external crate
 dependencies), and a smaller SystemVerilog core, checked against it; see "RTL"
 below.
 
-- `src/hart.rs` — the hart (`Hart`). `Hart::step()` is the single entry point:
+- `src/hart.rs` — the hart (`Hart`). `Hart::step(&mut bus)` is the single entry point:
   it takes a pending interrupt if there is one, otherwise calls `execute()`
   (which dispatches to the instruction families in `src/hart/`, returning `Result<u64, Trap>` with
   the next PC) and turns any `Err(trap)` into `trap_entry(trap)`. Faults
@@ -533,7 +533,7 @@ is one hart, and `Harts` has several take turns; `Bus::hart_lines` is for the RT
   same code, data and page tables. After a change to the core or caches, run more with
   `RTL_SEEDS`. It meets the two differences above, 8 times in 3,500.
 
-In lockstep every core has a reference `Hart` with RAM of its own. An access takes
+In lockstep every core has a reference `SingleHart` with RAM of its own. An access takes
 effect in the cycle in which it is answered, and in that cycle `RtlCore::share_stores`
 makes it in the other references and clears their reservations; the instruction then
 retires and is checked against its own. What is checked is as with one hart: the pc,
@@ -896,7 +896,9 @@ something on the console. `make viewer-linux` boots Linux in this way, to the sh
   cancelled or does not get there. Afterwards it is kept, for "Back" to undo the skip where the
   RTL core began. That goes for the last four skips, as each keeps two copies of the memory
   that the program uses.
-- `src/harts.rs` has several harts of the simulator on one bus, which take turns of 500 steps.
+- In `src/harts.rs`, `SingleHart` owns one hart and its bus. `Harts` owns a single bus for
+  all its harts. Each hart borrows the bus for a step. Turns last up to 500 steps, and
+  switching clears the incoming hart’s reservation. Only handover transfers the bus to RTL.
 - `tests/handover.rs` hands random programs over at random places and back, compares all
   registers, and goes on in lockstep. A program that measures time sees that the cores take
   about 500 ticks to load their registers.
@@ -1571,7 +1573,7 @@ Ssnpm, Supm, and Sstc.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus
 `MXL=64`.
 
-Zkt is claimed on guest-visible time only. Every `Hart::step()`
+Zkt is claimed on guest-visible time only. Every `Hart::step(&mut bus)`
 advances `mcycle` and `time` by one tick whatever the operands hold, and the
 HPM events count only cycles and retired instructions, so a guest cannot see
 operand values in any counter. The host time an instruction takes is not

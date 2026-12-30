@@ -52,7 +52,7 @@ impl Device for ReplayDevice {
 
 /// This simulator as the reference, for checking an RTL core.
 pub struct HartReference {
-    hart: Hart,
+    hart: SingleHart,
     recorder: Recorder,
     replay: Rc<RefCell<Replay>>,
     csr_writes: Vec<u16>,
@@ -63,8 +63,8 @@ impl HartReference {
     /// Copies the state and RAM of `hart`, with its devices replaced by replays
     /// of what the commits say. For an RTL core, load the program into a `Hart`
     /// whose bus has the core's memory map and pass that.
-    pub fn new(hart: &Hart) -> Self {
-        let mut copy = Hart::new();
+    pub fn new(hart: &SingleHart) -> Self {
+        let mut copy = SingleHart::new();
         for (base, size) in hart.bus.ram_ranges() {
             copy.bus.add_ram(base, size);
         }
@@ -191,7 +191,7 @@ impl Reference for HartReference {
             self.hart.reservation = None;
         }
 
-        let pbmte = |hart: &Hart| hart.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE;
+        let pbmte = |hart: &SingleHart| hart.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE;
         let old_pbmte = pbmte(&self.hart);
         let own = self.recorder.step_without_waiting(&mut self.hart);
         // Software must fence after this. The RTL core does not need it to.

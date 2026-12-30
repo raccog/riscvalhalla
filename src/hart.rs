@@ -10,7 +10,6 @@ use crate::bus::{Access, Bus};
 use crate::commit::Store;
 use crate::csr::*;
 use crate::decode::*;
-use crate::elf::Elf;
 use crate::float::*;
 use crate::regs::{FloatRegisters, Registers};
 use crate::tagging::TAG_RANDOM_SEED;
@@ -71,7 +70,6 @@ impl Reservation {
 }
 
 pub struct Hart {
-    pub bus: Bus,
     /// Whose interrupt lines of the CLINT and PLIC it looks at.
     pub id: usize,
     pub pc: u64,
@@ -119,7 +117,6 @@ impl Hart {
 
     pub fn new() -> Self {
         Self {
-            bus: Bus::new(),
             id: 0,
             pc: 0,
             regs: Registers::default(),
@@ -136,25 +133,6 @@ impl Hart {
             store_log: None,
             wait: None,
         }
-    }
-
-    pub fn load_elf(&mut self, elf: &Elf) -> Result<(), &'static str> {
-        self.bus.load_elf(elf)?;
-        self.tlb.flush_all();
-        self.pc = elf.header.entry;
-        Ok(())
-    }
-
-    pub fn load_elf_into_ram(
-        &mut self,
-        elf: &Elf,
-        dram_base: u64,
-        dram_size: u64,
-    ) -> Result<(), &'static str> {
-        self.bus.load_elf_into_ram(elf, dram_base, dram_size)?;
-        self.tlb.flush_all();
-        self.pc = elf.header.entry;
-        Ok(())
     }
 
     pub fn is_wfi(&self) -> bool {
@@ -186,35 +164,33 @@ impl Hart {
         self.fregs.clear();
         self.csrs.reset();
         self.tlb.reset();
-        self.bus.reset_devices();
         self.halted = false;
         self.reservation = None;
         self.trapped = false;
         self.last_trap = None;
         self.tag_random = TAG_RANDOM_SEED;
         self.wait = None;
-        self.sync_bus_state();
     }
 
     #[inline]
-    pub fn sync_bus_state(&mut self) {
-        let state = self.bus.poll_irqs();
+    pub fn sync_bus_state(&mut self, bus: &mut Bus) {
+        let state = bus.poll_irqs();
         self.csrs.set_hw_mip(match self.id {
             0 => state.mip,
-            id => self.bus.hart_lines(id),
+            id => bus.hart_lines(id),
         });
         if let Some(mtime) = state.mtime {
             self.csrs.regs[TIME as usize] = mtime;
         }
     }
 
-    fn tick_counters(&mut self, instruction_retired: bool) {
-        self.bus.tick();
+    fn tick_counters(&mut self, bus: &mut Bus, instruction_retired: bool) {
+        bus.tick();
         // When a CLINT is attached it owns mtime (synced to TIME below);
         // otherwise Csrs advances TIME itself.
-        let has_clint = self.bus.clint().is_some();
+        let has_clint = bus.clint().is_some();
         self.csrs.tick_counters(instruction_retired, !has_clint);
-        self.sync_bus_state();
+        self.sync_bus_state(bus);
     }
 
     /// Accrues FP exception flags into `fcsr`, marking `mstatus.FS` Dirty only
@@ -227,12 +203,12 @@ impl Hart {
         }
     }
 
-    pub fn decode(&mut self) -> Result<Instr, Trap> {
-        Ok(Instr(self.fetch_instr(self.pc)?))
+    pub fn decode(&mut self, bus: &mut Bus) -> Result<Instr, Trap> {
+        Ok(Instr(self.fetch_instr(bus, self.pc)?))
     }
 
-    pub fn execute(&mut self) -> Result<u64, Trap> {
-        let instr = self.decode()?;
+    pub fn execute(&mut self, bus: &mut Bus) -> Result<u64, Trap> {
+        let instr = self.decode(bus)?;
         if let Some(isa) = self.csrs.isa
             && !isa.permits(instr)
         {
@@ -246,14 +222,14 @@ impl Hart {
         self.last_insn = instr.0;
 
         if instr.is_compressed() {
-            return self.exec_compressed(instr);
+            return self.exec_compressed(bus, instr);
         }
         match instr.opcode() {
-            OPCODE_AMO => self.exec_atomic(instr),
-            OPCODE_SYSTEM | OPCODE_MISC_MEM => self.exec_system(instr),
+            OPCODE_AMO => self.exec_atomic(bus, instr),
+            OPCODE_SYSTEM | OPCODE_MISC_MEM => self.exec_system(bus, instr),
             OPCODE_LOAD_FP | OPCODE_STORE_FP | OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB
-            | OPCODE_NMADD | OPCODE_OP_FP => self.exec_floating(instr),
-            _ => self.exec_integer(instr),
+            | OPCODE_NMADD | OPCODE_OP_FP => self.exec_floating(bus, instr),
+            _ => self.exec_integer(bus, instr),
         }
     }
 
@@ -402,10 +378,10 @@ impl Hart {
         self.pc = self.csrs.regs[MEPC as usize];
     }
 
-    pub fn step(&mut self) {
+    pub fn step(&mut self, bus: &mut Bus) {
         self.trapped = false;
         self.last_trap = None;
-        self.sync_bus_state();
+        self.sync_bus_state(bus);
 
         self.csrs.begin_step();
         if let Some(wait) = self.wait {
@@ -418,13 +394,13 @@ impl Hart {
             if woke || wait.waited >= max_wait {
                 self.wait = None;
                 self.pc = self.pc.wrapping_add(4);
-                self.tick_counters(true);
+                self.tick_counters(bus, true);
             } else {
                 self.wait = Some(WaitState {
                     kind: wait.kind,
                     waited: wait.waited + 1,
                 });
-                self.tick_counters(false);
+                self.tick_counters(bus, false);
             }
             return;
         }
@@ -434,26 +410,26 @@ impl Hart {
             self.trapped = true;
             self.last_trap = Some(trap);
             self.trap_entry(trap);
-            self.tick_counters(false);
+            self.tick_counters(bus, false);
             return;
         }
 
-        match self.execute() {
+        match self.execute(bus) {
             Ok(next_pc) => {
                 if self.wait.is_some() {
-                    self.tick_counters(false);
+                    self.tick_counters(bus, false);
                 } else {
                     if !self.halted {
                         self.pc = next_pc;
                     }
-                    self.tick_counters(true);
+                    self.tick_counters(bus, true);
                 }
             }
             Err(trap) => {
                 self.trapped = true;
                 self.last_trap = Some(trap);
                 self.trap_entry(trap);
-                self.tick_counters(false);
+                self.tick_counters(bus, false);
             }
         }
     }

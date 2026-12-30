@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use riscvalhalla::Hart;
+use riscvalhalla::SingleHart;
 use riscvalhalla::csr::*;
 use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::rtl::contents::{Count, LineState};
@@ -1539,7 +1539,7 @@ fn describes_the_bits_that_csrs_have() {
             assert_eq!(described & field.mask(), 0, "{name}.{}", field.name);
             described |= field.mask();
         }
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.csrs.narrow(IsaSubset::RTL);
         // Without floating point there is no fcsr.
         hart.csrs.write(MSTATUS, MSTATUS_FS_INITIAL).unwrap();

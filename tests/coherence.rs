@@ -2,7 +2,7 @@
 //! against the last write to that address by any hart, in the cycle it is given,
 //! so these tests have only to make the caches busy with each other.
 
-use riscvalhalla::Hart;
+use riscvalhalla::SingleHart;
 use riscvalhalla::platform::{DRAM_BASE, DRAM_SIZE};
 use riscvalhalla::rtl::{
     DMEM_AMO, DMEM_LR, DMEM_PLAIN, DMEM_SC, Machine, MachineOptions, Mode, is_cacheable,
@@ -21,7 +21,7 @@ const WAY: u64 = 4096;
 /// can be there first once, and memory stalls at random.
 const MAX_WAIT: u64 = 1000;
 
-fn machine(system: Hart, mode: Mode, stall_seed: Option<u64>, latency: u64) -> Machine {
+fn machine(system: SingleHart, mode: Mode, stall_seed: Option<u64>, latency: u64) -> Machine {
     let options = MachineOptions {
         harts: HARTS,
         mode,
@@ -174,7 +174,7 @@ fn random_access(rng: &mut Rng, hart: usize, driver: &Driver, hot: bool, slow_sc
 
 fn traffic(seed: u64, cycles: u64) -> Counts {
     let mut rng = Rng::new(seed);
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system.bus.insert_ram(IO_BASE, vec![0; 0x1000]);
     for set in SETS {
@@ -477,7 +477,7 @@ const SHARED: u64 = DRAM_BASE + 0x1_0000;
 /// Loads RAM and runs three cores from its start until each has added 1 to the
 /// word at `finished`.
 fn run_cores(seed: u64, name: &str, memory: &[(u64, Vec<u8>)], finished: u64) -> Machine {
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     for (addr, bytes) in memory {
         system.bus.load_bytes_into_dram(*addr, bytes).unwrap();

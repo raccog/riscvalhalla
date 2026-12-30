@@ -1,7 +1,7 @@
 use super::*;
 
 impl Hart {
-    pub(super) fn exec_system(&mut self, instr: Instr) -> Result<u64, Trap> {
+    pub(super) fn exec_system(&mut self, bus: &mut Bus, instr: Instr) -> Result<u64, Trap> {
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
         let with_tval = |mut t: Trap| {
@@ -215,7 +215,7 @@ impl Hart {
                         return illegal_instr;
                     }
                     let value = if self.csrs.zimt && is_mop_rr {
-                        self.exec_tag_instruction(instr, rs1)?
+                        self.exec_tag_instruction(bus, instr, rs1)?
                     } else {
                         0
                     };
@@ -234,19 +234,19 @@ impl Hart {
                             if !self.cbo_permitted(ENVCFG_CBIE_MASK) {
                                 return illegal_instr;
                             }
-                            self.exec_cbo_manage(rs1)?;
+                            self.exec_cbo_manage(bus, rs1)?;
                         }
                         FUNCT12_CBO_CLEAN | FUNCT12_CBO_FLUSH => {
                             if !self.cbo_permitted(ENVCFG_CBCFE) {
                                 return illegal_instr;
                             }
-                            self.exec_cbo_manage(rs1)?;
+                            self.exec_cbo_manage(bus, rs1)?;
                         }
                         FUNCT12_CBO_ZERO => {
                             if !self.cbo_permitted(ENVCFG_CBZE) {
                                 return illegal_instr;
                             }
-                            self.exec_cbo_zero(rs1)?;
+                            self.exec_cbo_zero(bus, rs1)?;
                         }
                         _ => return illegal_instr,
                     }

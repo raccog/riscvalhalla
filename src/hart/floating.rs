@@ -1,7 +1,7 @@
 use super::*;
 
 impl Hart {
-    pub(super) fn exec_floating(&mut self, instr: Instr) -> Result<u64, Trap> {
+    pub(super) fn exec_floating(&mut self, bus: &mut Bus, instr: Instr) -> Result<u64, Trap> {
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
         let rs1 = self.regs.get(instr.rs1());
@@ -12,9 +12,9 @@ impl Hart {
                 }
                 let addr = rs1.wrapping_add(instr.imm_i() as u64);
                 let val = match instr.funct3() {
-                    FUNCT3_FLH => nan_box_f16(self.load(addr, 2, Access::Load)? as u16),
-                    FUNCT3_FLW => nan_box_f32(self.load(addr, 4, Access::Load)? as u32),
-                    FUNCT3_FLD => self.load(addr, 8, Access::Load)?,
+                    FUNCT3_FLH => nan_box_f16(self.load(bus, addr, 2, Access::Load)? as u16),
+                    FUNCT3_FLW => nan_box_f32(self.load(bus, addr, 4, Access::Load)? as u32),
+                    FUNCT3_FLD => self.load(bus, addr, 8, Access::Load)?,
                     _ => return illegal_instr,
                 };
                 self.fregs.set(instr.rd(), val);
@@ -31,7 +31,7 @@ impl Hart {
                     FUNCT3_FSD => 8,
                     _ => return illegal_instr,
                 };
-                self.store(addr, len, self.fregs.get(instr.rs2()))?;
+                self.store(bus, addr, len, self.fregs.get(instr.rs2()))?;
             }
             OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => {
                 if !self.csrs.fp_enabled() {

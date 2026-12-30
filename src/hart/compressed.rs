@@ -1,7 +1,7 @@
 use super::*;
 
 impl Hart {
-    pub(super) fn exec_compressed(&mut self, instr: Instr) -> Result<u64, Trap> {
+    pub(super) fn exec_compressed(&mut self, bus: &mut Bus, instr: Instr) -> Result<u64, Trap> {
         let rd = self.regs.get(instr.rd());
         let illegal_instr = Err(Trap::exception(
             Exception::IllegalInstr,
@@ -22,13 +22,17 @@ impl Hart {
                     if !self.csrs.fp_enabled() {
                         return illegal_instr;
                     }
-                    let val = self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
+                    let val = self.load(bus, rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
                     self.fregs.set(instr.rd_c(), val);
                     self.csrs.mark_fp_dirty();
                 }
                 FUNCT3C_LW => {
-                    let val =
-                        sext32(self.load(rs1.wrapping_add(instr.imm_w_c()), 4, Access::Load)?);
+                    let val = sext32(self.load(
+                        bus,
+                        rs1.wrapping_add(instr.imm_w_c()),
+                        4,
+                        Access::Load,
+                    )?);
                     self.regs.set(instr.rd_c(), val);
                 }
                 FUNCT3C_FSD => {
@@ -36,26 +40,27 @@ impl Hart {
                         return illegal_instr;
                     }
                     self.store(
+                        bus,
                         rs1.wrapping_add(instr.imm_d_c()),
                         8,
                         self.fregs.get(instr.rs2_c()),
                     )?;
                 }
-                FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
+                FUNCT3C_SW => self.store(bus, rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
                 FUNCT3C_LD => {
-                    let val = self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
+                    let val = self.load(bus, rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
                     self.regs.set(instr.rd_c(), val);
                 }
-                FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
+                FUNCT3C_SD => self.store(bus, rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
                 FUNCT3C_ZCB => match instr.funct6_c() {
                     FUNCT6C_LBU => {
                         let val =
-                            self.load(rs1.wrapping_add(instr.imm_byte_c()), 1, Access::Load)?;
+                            self.load(bus, rs1.wrapping_add(instr.imm_byte_c()), 1, Access::Load)?;
                         self.regs.set(instr.rd_c(), val);
                     }
                     FUNCT6C_LH => {
                         let raw =
-                            self.load(rs1.wrapping_add(instr.imm_half_c()), 2, Access::Load)?;
+                            self.load(bus, rs1.wrapping_add(instr.imm_half_c()), 2, Access::Load)?;
                         let val = if ((instr.0 >> 6) & 1) == 1 {
                             sext(raw, 16) as u64
                         } else {
@@ -63,12 +68,12 @@ impl Hart {
                         };
                         self.regs.set(instr.rd_c(), val);
                     }
-                    FUNCT6C_SB => self.store(rs1.wrapping_add(instr.imm_byte_c()), 1, rs2)?,
+                    FUNCT6C_SB => self.store(bus, rs1.wrapping_add(instr.imm_byte_c()), 1, rs2)?,
                     FUNCT6C_SH => {
                         if ((instr.0 >> 6) & 1) == 1 {
                             return illegal_instr;
                         }
-                        self.store(rs1.wrapping_add(instr.imm_half_c()), 2, rs2)?;
+                        self.store(bus, rs1.wrapping_add(instr.imm_half_c()), 2, rs2)?;
                     }
                     _ => return illegal_instr,
                 },
@@ -173,6 +178,7 @@ impl Hart {
                             return illegal_instr;
                         }
                         let val = self.load(
+                            bus,
                             self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
                             8,
                             Access::Load,
@@ -185,6 +191,7 @@ impl Hart {
                             return illegal_instr;
                         }
                         let val = sext32(self.load(
+                            bus,
                             self.regs.get(2).wrapping_add(instr.imm_lwsp_c()),
                             4,
                             Access::Load,
@@ -196,6 +203,7 @@ impl Hart {
                             return illegal_instr;
                         }
                         let val = self.load(
+                            bus,
                             self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
                             8,
                             Access::Load,
@@ -207,17 +215,24 @@ impl Hart {
                             return illegal_instr;
                         }
                         self.store(
+                            bus,
                             self.regs.get(2).wrapping_add(instr.imm_sdsp_c()),
                             8,
                             self.fregs.get(instr.rs2_cr()),
                         )?;
                     }
-                    FUNCT3C_SWSP => {
-                        self.store(self.regs.get(2).wrapping_add(instr.imm_swsp_c()), 4, rs2)?
-                    }
-                    FUNCT3C_SDSP => {
-                        self.store(self.regs.get(2).wrapping_add(instr.imm_sdsp_c()), 8, rs2)?
-                    }
+                    FUNCT3C_SWSP => self.store(
+                        bus,
+                        self.regs.get(2).wrapping_add(instr.imm_swsp_c()),
+                        4,
+                        rs2,
+                    )?,
+                    FUNCT3C_SDSP => self.store(
+                        bus,
+                        self.regs.get(2).wrapping_add(instr.imm_sdsp_c()),
+                        8,
+                        rs2,
+                    )?,
                     FUNCT3C_CR => {
                         if ((instr.0 >> 12) & 1) == 0 {
                             if instr.rs2_cr() != 0 {

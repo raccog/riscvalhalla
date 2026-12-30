@@ -19,7 +19,7 @@ use random_program::{
 use riscvalhalla::commit::Commit;
 use riscvalhalla::platform::{self, CLINT_SIZE, DRAM_BASE, DRAM_SIZE, PLIC_SIZE, UART_SIZE};
 use riscvalhalla::rtl::{RtlCore, RtlOptions, add_boot_rom, run_elf};
-use riscvalhalla::{Access, Clint, Elf, Hart, Plic, Uart16550};
+use riscvalhalla::{Access, Clint, Elf, Plic, SingleHart, Uart16550};
 
 const MAX_STEPS: u64 = 500_000;
 
@@ -83,7 +83,7 @@ mod arch_tests {
 fn boot_rom_enters_firmware_with_its_arguments() {
     const FIRMWARE: u64 = DRAM_BASE + 0x100;
     const DEVICE_TREE: u64 = DRAM_BASE + 0x20_0000;
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system.pc = FIRMWARE;
     system.regs.set(11, DEVICE_TREE);
@@ -113,7 +113,7 @@ fn run_program(code: &[u32], memory: &[(u64, u64)], steps: u64) -> [u64; 32] {
     for seed in 0..128 {
         let no_caches = seed % 2 == 1;
         let stall_seed = (seed > 1).then_some(seed | 1);
-        let mut system = Hart::new();
+        let mut system = SingleHart::new();
         system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
         let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         system.bus.load_bytes_into_dram(DRAM_BASE, &code).unwrap();
@@ -283,7 +283,7 @@ fn hpmcounters_count_and_overflow() {
 /// The time that `support/zkt.S` takes must not depend on its operands.
 #[test]
 fn zkt_instructions_take_the_same_time_for_any_operands() {
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     let program = include_bytes!("support/zkt.bin");
     system.bus.load_bytes_into_dram(DRAM_BASE, program).unwrap();
@@ -306,7 +306,7 @@ fn zkt_instructions_take_the_same_time_for_any_operands() {
 #[test]
 fn fences_reach_the_second_level_tlb() {
     for seed in 0..8 {
-        let mut system = Hart::new();
+        let mut system = SingleHart::new();
         system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
         let program = include_bytes!("support/tlb.bin");
         system.bus.load_bytes_into_dram(DRAM_BASE, program).unwrap();
@@ -378,7 +378,7 @@ fn run_pieces(
     mut watch: impl FnMut(&RtlCore, &Commit),
 ) {
     let harts = options.harts;
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     system.bus.init_dram(DRAM_BASE, DRAM_SIZE);
     system
         .bus
@@ -652,7 +652,7 @@ fn two_harts() {
     /// Where start.S leaves 1 more than the number of failures.
     const RESULT: u64 = DRAM_BASE + 8;
     let run = |seed: u64| {
-        let mut system = Hart::new();
+        let mut system = SingleHart::new();
         let bus = &mut system.bus;
         bus.init_dram(DRAM_BASE, DRAM_SIZE);
         let clint = Box::new(Clint::with_harts(2));

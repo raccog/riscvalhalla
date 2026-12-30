@@ -9,7 +9,7 @@ use elf_discovery::{
 };
 use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::platform::{TOHOST_PASS, setup_arch_platform};
-use riscvalhalla::{Access, Elf, Hart};
+use riscvalhalla::{Access, Elf, SingleHart};
 
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
@@ -47,7 +47,7 @@ fn run(tests_dir: &str, rel_path: &str, isa: Option<IsaSubset>) {
         .header
         .addr;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.load_elf(&elf)
         .unwrap_or_else(|e| panic!("{rel_path}: failed to map ELF: {e}"));
     setup_arch_platform(&mut hart);

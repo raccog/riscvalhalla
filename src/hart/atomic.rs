@@ -1,7 +1,7 @@
 use super::*;
 
 impl Hart {
-    pub(super) fn exec_atomic(&mut self, instr: Instr) -> Result<u64, Trap> {
+    pub(super) fn exec_atomic(&mut self, bus: &mut Bus, instr: Instr) -> Result<u64, Trap> {
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
         let rs1 = self.regs.get(instr.rs1());
@@ -28,8 +28,8 @@ impl Hart {
                 if !rs1.is_multiple_of(size) {
                     return misaligned(Exception::LoadMisalign);
                 }
-                let val = self.load(rs1, size, Access::Load)?;
-                let paddr = self.translate(rs1, Access::Load)?;
+                let val = self.load(bus, rs1, size, Access::Load)?;
+                let paddr = self.translate(bus, rs1, Access::Load)?;
                 self.regs
                     .set(instr.rd(), if size == 4 { sext32(val) } else { val });
                 self.reservation = Some(Reservation {
@@ -45,13 +45,13 @@ impl Hart {
                 // Check translation and physical mapping before testing
                 // the reservation so a failing SC still reports page
                 // and access faults.
-                let paddr = self.check_store(rs1, size)?;
+                let paddr = self.check_store(bus, rs1, size)?;
                 if self
                     .reservation
                     .take()
                     .is_some_and(|r| r.matches(paddr, size))
                 {
-                    self.store(rs1, size, rs2)?;
+                    self.store(bus, rs1, size, rs2)?;
                     self.regs.set(instr.rd(), 0);
                 } else {
                     self.regs.set(instr.rd(), 1);
@@ -79,7 +79,7 @@ impl Hart {
 
                 // Validate the encoding before the read, which may have device side effects.
                 // Both halves report store faults. Only a successful store writes rd.
-                let old = self.load(rs1, size, Access::Store)?;
+                let old = self.load(bus, rs1, size, Access::Store)?;
                 let value = match funct5 {
                     FUNCT5_AMO_ADD => old.wrapping_add(rs2),
                     FUNCT5_AMO_SWAP => rs2,
@@ -97,6 +97,7 @@ impl Hart {
                     _ => unreachable!(),
                 };
                 self.store(
+                    bus,
                     rs1,
                     size,
                     if size == 4 {

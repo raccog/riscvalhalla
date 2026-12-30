@@ -10,7 +10,7 @@ use riscvalhalla::harts::Harts;
 use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE, DRAM_SIZE, setup_linux_platform};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Bus, Elf, Hart};
+use riscvalhalla::{Access, Bus, Elf, Hart, SingleHart};
 
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
@@ -47,8 +47,8 @@ fn kernel() -> Elf {
 
 /// At the kernel's entry point, as after a reset. RAM has junk in it then, so whatever counts on
 /// zeroes that the kernel did not write goes wrong here.
-fn system(elf: &Elf) -> Hart {
-    let mut system = Hart::new();
+fn system(elf: &Elf) -> SingleHart {
+    let mut system = SingleHart::new();
     let bus = &mut system.bus;
     bus.init_dram(DRAM_BASE, DRAM_SIZE);
     bus.load_bytes_into_dram(DRAM_BASE, &vec![0xa5; DRAM_SIZE as usize])
@@ -70,7 +70,7 @@ fn system(elf: &Elf) -> Hart {
 
 /// The same with memory tagging in the harts. The kernel has to do without it too, so most tests
 /// have none.
-fn system_with_tags(elf: &Elf) -> Hart {
+fn system_with_tags(elf: &Elf) -> SingleHart {
     let mut system = system(elf);
     system.csrs.enable_zimt();
     system
@@ -128,7 +128,7 @@ fn type_in(bus: &mut Bus, text: &str) {
 }
 
 /// Puts another instruction where a symbol is.
-fn patch(system: &mut Hart, elf: &Elf, symbol: &str, instruction: u32) -> u64 {
+fn patch(system: &mut SingleHart, elf: &Elf, symbol: &str, instruction: u32) -> u64 {
     let at = address(elf, symbol);
     let bytes = instruction.to_le_bytes();
     system.bus.load_bytes_into_dram(at, &bytes).unwrap();
@@ -136,7 +136,7 @@ fn patch(system: &mut Hart, elf: &Elf, symbol: &str, instruction: u32) -> u64 {
 }
 
 /// Puts instructions at the start of the program, in the ELF file that the kernel has of it.
-fn patch_program(system: &mut Hart, elf: &Elf, instructions: &[u32]) {
+fn patch_program(system: &mut SingleHart, elf: &Elf, instructions: &[u32]) {
     let program = load("init.elf");
     let start = address(&program, "_start");
     let segment = (program.segments.iter().map(|segment| &segment.header))
@@ -149,30 +149,31 @@ fn patch_program(system: &mut Hart, elf: &Elf, instructions: &[u32]) {
     system.bus.load_bytes_into_dram(at, &bytes).unwrap();
 }
 
-/// Runs two harts of the simulator until this is so of the one that has the bus.
-fn run_until(harts: &mut Harts, what: &str, mut so: impl FnMut(&mut Hart) -> bool) {
+/// Runs two harts of the simulator until this is so of the next hart.
+fn run_until(harts: &mut Harts, what: &str, mut so: impl FnMut(&Hart, &mut Bus) -> bool) {
     for _ in 0..MAX_STEPS {
         harts.step();
-        if so(harts.current()) {
+        let (hart, bus) = harts.current_with_bus();
+        if so(hart, bus) {
             return;
         }
     }
-    panic!("not {what}: {}", output(&harts.current().bus));
+    panic!("not {what}: {}", output(&harts.bus));
 }
 
-fn has_said(end: &str) -> impl FnMut(&mut Hart) -> bool + use<'_> {
+fn has_said(end: &str) -> impl FnMut(&Hart, &mut Bus) -> bool + use<'_> {
     // To look at the output is slow.
     let mut steps = 0;
-    move |hart| {
+    move |_, bus| {
         steps += 1;
-        steps % 1000 == 0 && output(&hart.bus).ends_with(end)
+        steps % 1000 == 0 && output(bus).ends_with(end)
     }
 }
 
 /// Long enough to see that nothing comes any more.
 fn run_on(harts: &mut Harts) -> String {
     (0..MAX_STEPS / 10).for_each(|_| harts.step());
-    output(&harts.current().bus)
+    output(&harts.bus)
 }
 
 #[test]
@@ -181,11 +182,11 @@ fn clears_bss() {
     let main = address(&elf, "kernel_main");
     let bss = &elf.section(".bss").expect("no .bss").header;
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "in kernel_main", |hart| hart.pc == main);
+    run_until(&mut harts, "in kernel_main", |hart, _| hart.pc == main);
     // But for what entry.S puts into the `Core` of hart 0.
     let mut not_zero = 0;
     for addr in (bss.addr..bss.addr + bss.size).step_by(8) {
-        let value = harts.current().bus.read(addr, 8, Access::Load).unwrap();
+        let value = harts.bus.read(addr, 8, Access::Load).unwrap();
         assert_ne!(value, 0xa5a5_a5a5_a5a5_a5a5, "in .bss, at {addr:#x}");
         not_zero += u32::from(value != 0);
     }
@@ -197,7 +198,7 @@ fn boots_in_the_simulator() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
-    type_in(&mut harts.current().bus, TYPED);
+    type_in(&mut harts.bus, TYPED);
     let said = without_pc(&run_on(&mut harts));
     assert_eq!(said, format!("{BEFORE}{PROGRAM}{ANSWERED}"));
     // The harts must not share a stack. Hart 1 has hardly used its own.
@@ -229,7 +230,7 @@ fn has_a_simulated_network() {
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
     run_on(&mut harts);
-    type_in(&mut harts.current().bus, "net\r");
+    type_in(&mut harts.bus, "net\r");
     let said = without_pc(&run_on(&mut harts));
     assert_eq!(said, format!("{BEFORE}{start}{NET}"));
 
@@ -295,25 +296,25 @@ impl Session {
         // The hash takes a while.
         for _ in 0..20 * MAX_STEPS / 1000 {
             (0..1000).for_each(|_| self.harts.step());
-            let output = output(&self.harts.current().bus);
+            let output = output(&self.harts.bus);
             if output.len() > seen && output[seen..].ends_with(end) {
                 self.seen = output.len();
                 return output[seen..].into();
             }
         }
-        let output = output(&self.harts.current().bus);
+        let output = output(&self.harts.bus);
         panic!("no {end:?}: {:?}", &output[seen..])
     }
 
     /// What comes back up to the prompt, which is left out.
     fn run(&mut self, typed: &str) -> String {
-        type_in(&mut self.harts.current().bus, typed);
+        type_in(&mut self.harts.bus, typed);
         let said = self.until("\n> ");
         said.strip_suffix("> ").unwrap().into()
     }
 
     fn time(&mut self) -> u64 {
-        let bus = &mut self.harts.current().bus;
+        let bus = &mut self.harts.bus;
         bus.read(CLINT_BASE + 0xbff8, 8, Access::Load).unwrap()
     }
 }
@@ -333,7 +334,7 @@ fn asks_for_the_password() {
     let start = session.time();
     // After three wrong ones it starts again, which only looks the same.
     for wrong in ["", beginning, &format!("{password}x"), "help"] {
-        type_in(&mut session.harts.current().bus, &format!("{wrong}\r"));
+        type_in(&mut session.harts.bus, &format!("{wrong}\r"));
         let said = session.until("password: ");
         assert_eq!(said, "\nthat is not it\npassword: ", "{wrong:?}");
     }
@@ -348,9 +349,9 @@ fn asks_for_the_password() {
     let least = 4 * (right + TIME_HZ / 10 * 9);
     assert!(wrong >= least, "a second for each: {wrong}, {right}");
     assert_eq!(session.run("echo a\r"), "echo a\na\n");
-    type_in(&mut session.harts.current().bus, "exit\r");
+    type_in(&mut session.harts.bus, "exit\r");
     assert_eq!(session.until("password: "), "exit\npassword: ");
-    type_in(&mut session.harts.current().bus, "echo a\r");
+    type_in(&mut session.harts.bus, "echo a\r");
     let said = session.until("password: ");
     assert_eq!(said, "\nthat is not it\npassword: ", "it has ended");
 
@@ -470,10 +471,7 @@ fn runs_programs() {
 
     // Ctrl-C, whatever it does. What came before that is lost, and what comes after it is not.
     for what in ["compute", "print", "read"] {
-        type_in(
-            &mut session.harts.current().bus,
-            &format!("run trial {what}\r"),
-        );
+        type_in(&mut session.harts.bus, &format!("run trial {what}\r"));
         (0..MAX_STEPS / 5).for_each(|_| session.harts.step());
         let said = session.run("abc\x03");
         assert!(said.ends_with("^C\n"), "{said}");
@@ -486,7 +484,7 @@ fn runs_programs() {
     assert_eq!(session.run("echo a\x03"), "echo a^C\n");
 
     // It gets what is typed for it, also before it has started, and the prompt what is left.
-    type_in(&mut session.harts.current().bus, "run trial read\rab\x1bq");
+    type_in(&mut session.harts.bus, "run trial read\rab\x1bq");
     let said = session.until("\n> ");
     assert_eq!(said, "run trial read\ngot ab\\x1bq\n> ");
     session.run("run hello\recho b\r");
@@ -500,10 +498,7 @@ fn runs_programs() {
     assert_eq!(session.run("caps\r"), caps);
 
     // The next session begins as the first did, and gets nothing that was typed before.
-    type_in(
-        &mut session.harts.current().bus,
-        "run hello\rexit\recho x\r",
-    );
+    type_in(&mut session.harts.bus, "run hello\rexit\recho x\r");
     let said = session.until("password: ");
     assert!(said.ends_with("> exit\npassword: "), "{said}");
     let said = session.run(&format!("{}\r", password()));
@@ -554,10 +549,7 @@ fn edits_a_line() {
     let mut said = String::new();
     // Slower than it could be, as the server has room for so many keys only.
     for part in line.as_bytes().chunks(100) {
-        type_in(
-            &mut session.harts.current().bus,
-            str::from_utf8(part).unwrap(),
-        );
+        type_in(&mut session.harts.bus, str::from_utf8(part).unwrap());
         (0..MAX_STEPS / 10).for_each(|_| session.harts.step());
     }
     said += &session.run("\r");
@@ -568,8 +560,8 @@ fn edits_a_line() {
 }
 
 /// What another core does to interrupt hart 0.
-fn interrupt(hart: &mut Hart) {
-    hart.bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();
+fn interrupt(bus: &mut Bus) {
+    bus.write(CLINT_BASE, 4, 1, Access::Store).unwrap();
 }
 
 /// A program that uses no system call loses nothing to an interrupt from another core, which comes
@@ -581,7 +573,7 @@ fn interrupts_a_program() {
     let mut system = system(&elf);
     patch_program(&mut system, &elf, &[LOOP]);
     let mut harts = Harts::new(system, 2);
-    let in_user_mode = |hart: &mut Hart| hart.csrs.privilege == Privilege::User;
+    let in_user_mode = |hart: &Hart, _: &mut Bus| hart.csrs.privilege == Privilege::User;
     run_until(&mut harts, "in user mode", in_user_mode);
     let hart = harts.current();
     for x in 1..32 {
@@ -589,8 +581,8 @@ fn interrupts_a_program() {
     }
     let (pc, before) = (hart.pc, hart.regs.snapshot());
     assert_eq!(hart.id, 0);
-    interrupt(hart);
-    run_until(&mut harts, "interrupted", |hart| {
+    interrupt(&mut harts.bus);
+    run_until(&mut harts, "interrupted", |hart, _| {
         hart.id == 0 && hart.csrs.privilege == Privilege::Machine
     });
     run_until(&mut harts, "in user mode", in_user_mode);
@@ -637,14 +629,14 @@ fn maps_no_more_than_it_should() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
-    run_until(&mut harts, "in the server", |hart| {
-        type_in(&mut hart.bus, "a");
+    run_until(&mut harts, "in the server", |hart, bus| {
+        type_in(bus, "a");
         in_program(hart, 2)
     });
     let hart = harts.current();
     let mut all = Vec::new();
     let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
-    leaves(&mut hart.bus, root, 0, 2, &mut all);
+    leaves(&mut harts.bus, root, 0, 2, &mut all);
     all.retain(|&(at, _, _, _)| at >= 0x1_4000_0000);
     assert_eq!(all, [(DEVICES, 4096, 0x1000_0000, 0xd7)]);
 }
@@ -661,11 +653,13 @@ fn check_pages(kernel: &str, number: u64, program: &Elf) {
     const DATA: u64 = 0xe7;
     let elf = load(kernel);
     let mut harts = Harts::new(system(&elf), 2);
-    run_until(&mut harts, "in user mode", |hart| in_program(hart, number));
+    run_until(&mut harts, "in user mode", |hart, _| {
+        in_program(hart, number)
+    });
     let hart = harts.current();
     let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
     let mut all = Vec::new();
-    leaves(&mut hart.bus, root, 0, 2, &mut all);
+    leaves(&mut harts.bus, root, 0, 2, &mut all);
     let (user, kernel): (Vec<Leaf>, Vec<Leaf>) =
         (all.into_iter()).partition(|&(_, _, _, flags)| flags & 0x10 != 0);
 
@@ -728,7 +722,8 @@ fn check_pages(kernel: &str, number: u64, program: &Elf) {
         .map(|(at, size, to, flags)| {
             assert_eq!(size, 4096);
             assert!(to >= kernel_end && pages.insert(to), "{to:#x}");
-            let bytes = (to..to + size).map(|at| hart.bus.read(at, 1, Access::Load).unwrap() as u8);
+            let bytes =
+                (to..to + size).map(|at| harts.bus.read(at, 1, Access::Load).unwrap() as u8);
             (at, (flags, bytes.collect::<Vec<u8>>()))
         })
         .collect();
@@ -739,7 +734,7 @@ fn check_pages(kernel: &str, number: u64, program: &Elf) {
     }
 }
 
-fn two_cores(system: Hart, latency: u64) -> RtlCore {
+fn two_cores(system: SingleHart, latency: u64) -> RtlCore {
     let options = RtlOptions {
         harts: 2,
         latency,
@@ -957,7 +952,7 @@ fn stops_a_program() {
                 patch_program(&mut system, elf, attempt.1);
                 let mut harts = Harts::new(system, 2);
                 run_until(&mut harts, "done", has_said(AFTER));
-                let said = output(&harts.current().bus);
+                let said = output(&harts.bus);
                 assert_eq!(said, format!("{}{AFTER}", expect(attempt)));
             });
             scope.spawn(move || {
@@ -1011,7 +1006,7 @@ fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32) -> u64 {
     patch_program(&mut system, elf, &program);
     let mut harts = Harts::new(system, 2);
     run_until(&mut harts, "done", has_said(AFTER));
-    let said = output(&harts.current().bus);
+    let said = output(&harts.bus);
     let code = said.strip_prefix(&format!("{BEFORE}program 1 exited with "));
     let code = code.and_then(|rest| rest.strip_suffix(&format!("\n{AFTER}")));
     code.unwrap_or_else(|| panic!("{said}")).parse().unwrap()
@@ -1187,7 +1182,7 @@ fn keeps_registers_in_a_system_call() {
     let mut system = system(&elf);
     patch_program(&mut system, &elf, &[ECALL]);
     let mut harts = Harts::new(system, 2);
-    let in_user_mode = |hart: &mut Hart| hart.csrs.privilege == Privilege::User;
+    let in_user_mode = |hart: &Hart, _: &mut Bus| hart.csrs.privilege == Privilege::User;
     run_until(&mut harts, "in user mode", in_user_mode);
     let hart = harts.current();
     let start = hart.pc;
@@ -1200,7 +1195,7 @@ fn keeps_registers_in_a_system_call() {
     }
     let mut expected = hart.regs.snapshot();
     (expected[10], expected[11]) = (0, 0x307);
-    run_until(&mut harts, "back", |hart| {
+    run_until(&mut harts, "back", |hart, _| {
         hart.csrs.privilege == Privilege::User && hart.pc == start + 4
     });
     assert_eq!(harts.current().regs.snapshot(), expected);
@@ -1245,13 +1240,13 @@ fn stops_what_runs_on_the_other_core() {
             // It takes many more steps than others.
             for _ in 0..50 * MAX_STEPS / 100_000 {
                 (0..100_000).for_each(|_| harts.step());
-                let said = output(&harts.current().bus);
+                let said = output(&harts.bus);
                 if said.ends_with(last) || said.contains("panicked") {
                     break;
                 }
             }
             let all = "all programs were stopped on the other core\n";
-            let said = output(&harts.current().bus);
+            let said = output(&harts.bus);
             assert_eq!(parts(&said).2, format!("{expected}{all}{last}"));
         });
         scope.spawn(|| {
@@ -1412,11 +1407,11 @@ fn maps_tags() {
     for tagging in [false, true] {
         let start = if tagging { system_with_tags } else { system };
         let mut harts = Harts::new(start(&elf), 2);
-        run_until(&mut harts, "in user mode", |hart| in_program(hart, 1));
-        let hart = harts.current();
+        run_until(&mut harts, "in user mode", |hart, _| in_program(hart, 1));
+        let (hart, bus) = harts.current_with_bus();
         let root = hart.csrs.regs[SATP as usize] << 20 >> 8;
         let mut all = Vec::new();
-        leaves(&mut hart.bus, root, 0, 2, &mut all);
+        leaves(bus, root, 0, 2, &mut all);
         let tagged: Vec<u64> = (all.iter().filter(|leaf| leaf.3 & MTAG != 0))
             .map(|leaf| leaf.0)
             .collect();
@@ -1440,9 +1435,9 @@ fn maps_tags() {
         const MT_MODE: u64 = 0b10 << 34;
         let on = |hart: &Hart| hart.csrs.regs[SENVCFG as usize] & MT_MODE != 0;
         assert!(on(hart));
-        run_until(&mut harts, "in the server", |hart| in_program(hart, 2));
+        run_until(&mut harts, "in the server", |hart, _| in_program(hart, 2));
         assert!(!on(harts.current()));
-        run_until(&mut harts, "back", |hart| in_program(hart, 1));
+        run_until(&mut harts, "back", |hart, _| in_program(hart, 1));
         assert!(on(harts.current()));
     }
 }
@@ -1466,7 +1461,7 @@ fn reads_what_is_typed() {
             let mut harts = Harts::new(start(), 2);
             run_until(&mut harts, "printing", has_said(text));
             for key in KEYS.split_inclusive(|_| true) {
-                type_in(&mut harts.current().bus, key);
+                type_in(&mut harts.bus, key);
                 // Of each hart.
                 (0..2 * 2 * TURN).for_each(|_| harts.step());
             }
@@ -1543,7 +1538,7 @@ fn reports_a_full_stack() {
     let elf = kernel();
     let mut harts = Harts::new(system(&elf), 2);
     let trap = address(&elf, "user_trap");
-    run_until(&mut harts, "in a system call", |hart| hart.pc == trap);
+    run_until(&mut harts, "in a system call", |hart, _| hart.pc == trap);
     let bottom = address(&elf, "__kernel_stacks") + 4096;
     harts.current().regs.set(2, bottom + 32);
     run_until(&mut harts, "stopped", has_said(LAST_REGISTER));
@@ -1614,7 +1609,7 @@ fn reports_what_goes_wrong() {
         let at = patch(&mut system, &elf, symbol, instruction);
         let mut harts = Harts::new(system, 2);
         run_until(&mut harts, "stopped", has_said(LAST_REGISTER));
-        let said = output(&harts.current().bus);
+        let said = output(&harts.bus);
         let (first, registers) = said.split_once("\ncause ").unwrap_or((&said, ""));
         assert_eq!(first, format!("core 0: trap in {mode} mode: {name}"));
         let hart = harts.hart(0);

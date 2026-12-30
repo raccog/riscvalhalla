@@ -1,11 +1,12 @@
 use super::*;
+use crate::SingleHart;
 
 fn encode_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
     (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
 }
 
 fn exec_r_op32(funct3: u32, rs1_val: u64, rs2_val: u64) -> u64 {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     let insn = encode_r(FUNCT7_MULDIV, 2, 1, funct3, 3, OPCODE_OP_32);
     hart.bus
@@ -50,7 +51,7 @@ fn muldiv_w_edge_cases() {
 
 #[test]
 fn sv39_pte_and_translated_access_faults_report_vaddr() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // Root page table at an unmapped physical page (0x9000_0000).
     hart.csrs.privilege = Privilege::Supervisor;
     hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000 >> 12);
@@ -84,7 +85,7 @@ fn sv39_pte_and_translated_access_faults_report_vaddr() {
 
 #[test]
 fn cross_page_store_fault_on_second_page_is_atomic() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // Map only one page; second page at 0x8000_1000 is unmapped.
     hart.bus.add_ram(0x8000_0000, PAGE_SIZE);
     hart.bus
@@ -104,7 +105,7 @@ fn cross_page_store_fault_on_second_page_is_atomic() {
 
 #[test]
 fn sc_faults_on_unmapped_address_even_without_reservation() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     // sc.w x3, x2, (x1)
     let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
@@ -124,7 +125,7 @@ fn sc_faults_on_unmapped_address_even_without_reservation() {
 #[test]
 fn svinval_privileges_tvm_and_encoding_checks() {
     let exec_raw = |priv_mode: Privilege, tvm: bool, insn: u32| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -220,7 +221,7 @@ fn fp_csr_instructions_gate_on_fs_and_dirty_only_on_write() {
     };
 
     let exec = |fs: u64, insn: u32, rs1_idx: usize, rs1_val: u64, init_fcsr: u64| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -286,7 +287,7 @@ fn fp_csr_instructions_gate_on_fs_and_dirty_only_on_write() {
 #[test]
 fn fadd_s_execution_fs_gating_rounding_and_flag_accrual() {
     let exec = |fs: u64, rm: u32, init_fcsr: u64, rd: u32, a: u32, b: u32| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         let insn = encode_r(FUNCT7_FADDS, 2, 1, rm, rd, OPCODE_OP_FP);
         hart.bus
@@ -390,7 +391,7 @@ fn fadd_s_execution_fs_gating_rounding_and_flag_accrual() {
 #[test]
 fn f_extension_fs_dirty_policy_and_illegal_encodings() {
     let exec = |fs: u64, init_fcsr: u64, insn: u32, f1: u32, f2: u32| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -570,7 +571,7 @@ fn f_extension_fs_dirty_policy_and_illegal_encodings() {
 
 #[test]
 fn d_extension_nan_boxing_and_zcd_fs_gating() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
 
@@ -625,11 +626,11 @@ fn d_extension_nan_boxing_and_zcd_fs_gating() {
 
 #[test]
 fn zfhmin_loads_stores_moves_converts_and_gating() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
 
-    let run = |hart: &mut Hart, insn: u32| {
+    let run = |hart: &mut SingleHart, insn: u32| {
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
             .unwrap();
@@ -789,11 +790,11 @@ fn zfhmin_loads_stores_moves_converts_and_gating() {
 
 #[test]
 fn zfa_instructions_gating_and_illegal_encodings() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
 
-    let run = |hart: &mut Hart, insn: u32| {
+    let run = |hart: &mut SingleHart, insn: u32| {
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
             .unwrap();
@@ -941,7 +942,7 @@ fn clint_uart_plic_and_wfi_end_to_end() {
     let nop: u32 = 0x0000_0013; // addi x0, x0, 0
     let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.bus
         .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -1041,7 +1042,7 @@ fn clint_uart_plic_and_wfi_end_to_end() {
 
 #[test]
 fn tlb_caches_sv39_walks_and_invalidates_on_sfence_and_sinval() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // Lay out:
     //   0x8000_0000: code page (M-mode / identity)
     //   0x8000_1000: level-2 root page table
@@ -1173,7 +1174,7 @@ fn make_sv39_pte(pa: u64, flags: u64) -> u64 {
 
 #[test]
 fn ssnpm_bare_uses_effective_privilege_and_zero_extends() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // Bits 56 and 47 are both set, distinguishing zero from sign extension.
     let addr = 0xff11_8000_0000_1000;
     for (pmm, masked) in [
@@ -1207,7 +1208,7 @@ fn ssnpm_bare_uses_effective_privilege_and_zero_extends() {
 
 #[test]
 fn ssnpm_sv39_masks_before_canonicality_and_tlb_lookup() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // Both physical addresses would lose a bit if masking reached the
     // implicit PTE read or was applied again after translation.
     let root = 1 << 49;
@@ -1270,7 +1271,7 @@ fn ssnpm_sv39_masks_before_canonicality_and_tlb_lookup() {
 
 #[test]
 fn ssnpm_split_access_masks_each_half() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     let end = 1 << 48;
     let addr = 0xabcd_ffff_ffff_fffc;
     let value = 0x1122_3344_5566_7788;
@@ -1295,13 +1296,13 @@ fn ssnpm_split_access_masks_each_half() {
 
 #[test]
 fn ssnpm_atomics_and_cache_blocks_use_masked_addresses() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0, PAGE_SIZE);
     let cbo = ENVCFG_CBZE | ENVCFG_CBCFE;
     hart.csrs.write(MENVCFG, cbo).unwrap();
     hart.csrs.write(SENVCFG, SENVCFG_PMM_16 | cbo).unwrap();
     hart.csrs.privilege = Privilege::User;
-    let run = |hart: &mut Hart, insn: u32| {
+    let run = |hart: &mut SingleHart, insn: u32| {
         hart.pc = 0;
         hart.bus.write(0, 4, insn as u64, Access::Store).unwrap();
         hart.execute()
@@ -1350,7 +1351,7 @@ fn ssnpm_atomics_and_cache_blocks_use_masked_addresses() {
 #[test]
 fn ssnpm_trap_reports_transformed_address_after_offset() {
     for (deleg, tval) in [(0, MTVAL), (1 << Exception::LoadAccess as u64, STVAL)] {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0, PAGE_SIZE);
         hart.csrs.write(MEDELEG, deleg).unwrap();
         hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
@@ -1371,7 +1372,7 @@ fn ssnpm_trap_reports_transformed_address_after_offset() {
 
 #[test]
 fn fetch_cross_page_compressed_and_32bit_edge_cases() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // 0x8000_0000: root PT, 0x8000_1000: L1 PT, 0x8000_2000: L0 PT
     // 0x8000_3000: page 0 (mapped at VA 0x1000), 0x8000_4000: page 1 (mapped at VA 0x2000)
     hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
@@ -1432,7 +1433,7 @@ fn fetch_cross_page_compressed_and_32bit_edge_cases() {
     assert_eq!(hart.regs.get(2), 7);
 
     // 32-bit instruction at the last 2 bytes of a small RAM region faults with InstrAccess at pc + 2.
-    let mut bare = Hart::new();
+    let mut bare = SingleHart::new();
     bare.bus.add_ram(0x8000_0000, 16);
     bare.bus
         .write(0x8000_000e, 2, (addi & 0xffff) as u64, Access::Store)
@@ -1446,7 +1447,7 @@ fn fetch_cross_page_compressed_and_32bit_edge_cases() {
 
 #[test]
 fn sv39_walk_fault_modes_superpages_and_mprv() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
     let (root_pt, l1_pt, l0_pt, data_page) = (
         0x8000_0000u64,
@@ -1580,7 +1581,7 @@ fn cross_page_load_store_translated_and_mmio_atomicity() {
     use crate::Uart16550;
     use crate::platform::{UART_BASE, UART_SIZE};
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
     let (root_pt, l1_pt, l0_pt, page_a, page_b) = (
         0x8000_0000u64,
@@ -1618,7 +1619,7 @@ fn cross_page_load_store_translated_and_mmio_atomicity() {
 
     // Cross-page load whose first half is UART and second half is unmapped must fault
     // without popping the UART RX FIFO.
-    let mut mmio_hart = Hart::new();
+    let mut mmio_hart = SingleHart::new();
     let mut uart = Uart16550::new();
     uart.push_rx(b'K');
     mmio_hart.bus.attach(UART_BASE, UART_SIZE, Box::new(uart));
@@ -1642,7 +1643,7 @@ fn privilege_traps_mret_sret_vectored_and_irq_priority() {
     let sret: u32 = (FUNCT12_SRET << 20) | OPCODE_SYSTEM;
     let nop: u32 = 0x0000_0013;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.bus
         .write(0x8000_0000, 4, mret as u64, Access::Store)
@@ -1763,7 +1764,7 @@ fn privilege_traps_mret_sret_vectored_and_irq_priority() {
 #[test]
 fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
     let exec32 = |insn: u32, rs1_val: u64, init_rd: u64| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -1775,7 +1776,7 @@ fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
         (res, hart.regs.get(3))
     };
     let exec16 = |insn: u16, init_regs: &[(usize, u64)]| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 2, insn as u64, Access::Store)
@@ -1887,7 +1888,7 @@ fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
         Err(Trap::exception(Exception::IllegalInstr, bad_jalr as u64))
     );
     let jalr_alias = encode_i(3, 1, 0, 1, OPCODE_JALR); // target = (rs1 + 3) & !1
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.bus
         .write(0x8000_0000, 4, jalr_alias as u64, Access::Store)
@@ -1937,7 +1938,7 @@ fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
 
 #[test]
 fn atomic_lr_sc_and_amo_edge_cases() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
     let lr_w = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
     let lr_bad_rs2 = encode_r(FUNCT5_LR << 2, 1, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
@@ -1945,7 +1946,7 @@ fn atomic_lr_sc_and_amo_edge_cases() {
     let sc_d = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_64, 3, OPCODE_AMO);
     let amoadd_w = encode_r(FUNCT5_AMO_ADD << 2, 2, 1, FUNCT3_AMO_32, 1, OPCODE_AMO); // rd == rs1
 
-    let run_one = |hart: &mut Hart, insn: u32| {
+    let run_one = |hart: &mut SingleHart, insn: u32| {
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
             .unwrap();
@@ -2058,7 +2059,7 @@ fn atomic_lr_sc_and_amo_edge_cases() {
 #[test]
 fn bitmanip_zicond_muldiv64_wfi_and_counter_edge_cases() {
     let exec = |insn: u32, r1: u64, r2: u64| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -2119,7 +2120,7 @@ fn bitmanip_zicond_muldiv64_wfi_and_counter_edge_cases() {
         ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
     let nop: u32 = 0x0000_0013;
     let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.bus
         .write(0x8000_0000, 4, csrw_minstret as u64, Access::Store)
@@ -2177,7 +2178,7 @@ fn zicbom_zicboz_encoding_and_xenvcfg_privilege_gating() {
     let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
 
     let exec_cbo = |priv_mode: Privilege, menvcfg: u64, senvcfg: u64, insn: u32, addr: u64| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .write(0x8000_0000, 4, insn as u64, Access::Store)
@@ -2305,7 +2306,7 @@ fn zicbom_zicboz_encoding_and_xenvcfg_privilege_gating() {
 
 #[test]
 fn zicboz_zeroes_aligned_block_and_rejects_mmio_or_unmapped() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.insert_ram(0x8000_0000, vec![0x5a; 0x1000]);
     hart.bus
         .attach(0x1000_0000, 0x1000, Box::new(crate::Uart16550::new()));
@@ -2368,7 +2369,7 @@ fn zicboz_zeroes_aligned_block_and_rejects_mmio_or_unmapped() {
 
 #[test]
 fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     let code_pa = 0x8000_0000u64;
     let pt_pa = 0x8000_1000u64;
     let data_pa = 0x8000_2000u64;
@@ -2414,7 +2415,7 @@ fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
 
     // VA inside VPN[2]=0 mapping to data_pa (0x8000_2000 -> offset 0x2000 from 0x8000_0000).
     let target_va = 0x2019u64;
-    let set_data_pte = |hart: &mut Hart, flags: u64| {
+    let set_data_pte = |hart: &mut SingleHart, flags: u64| {
         let pte = ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V | flags;
         hart.bus.write(pt_pa, 8, pte, Access::Store).unwrap();
         hart.tlb.flush_all();
@@ -2548,7 +2549,7 @@ fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
 fn zic64b_cbo_zero_targets_naturally_aligned_64_byte_blocks() {
     assert_eq!(CACHE_BLOCK_SIZE, 64);
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
     hart.bus
@@ -2622,7 +2623,7 @@ fn zkt_data_independent_cycle_latency() {
         (c_mul, true),
     ] {
         for &(a, b) in samples {
-            let mut hart = Hart::new();
+            let mut hart = SingleHart::new();
             hart.bus.add_ram(0x8000_0000, 0x1000);
             let width = if is_compressed { 2 } else { 4 };
             hart.bus
@@ -2647,7 +2648,7 @@ fn zkt_data_independent_cycle_latency() {
 
 #[test]
 fn sscofpmf_delegated_overflow_vectors_to_supervisor() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0, 0x1000);
     hart.pc = 0;
     hart.store(0, 4, 0x13).unwrap(); // nop
@@ -2673,7 +2674,7 @@ fn sscofpmf_delegated_overflow_vectors_to_supervisor() {
 
 #[test]
 fn sscofpmf_counts_in_the_mode_that_started_the_step() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0, 0x1000);
     hart.pc = 0;
     let mret = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
@@ -2697,7 +2698,7 @@ fn sscofpmf_counts_in_the_mode_that_started_the_step() {
 
 #[test]
 fn sscofpmf_counter_write_cannot_generate_overflow() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0, 0x1000);
     hart.pc = 0;
     let csrw = ((MHPMCOUNTER3 as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
@@ -2731,7 +2732,7 @@ fn sstc_timer_interrupt_delegation_gating_and_wfi() {
     let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
     let nop: u32 = 0x0000_0013;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.bus.add_ram(0x8000_0000, 0x1000);
     hart.bus
         .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -2840,7 +2841,7 @@ fn zawrs_encoding_reservation_tw_and_wakeup_semantics() {
     assert_eq!(wrs_sto, 0x01d0_0073);
 
     let setup = |insn: u32, priv_mode: Privilege, tw: bool, reserved: bool| {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
@@ -2992,8 +2993,8 @@ fn zawrs_encoding_reservation_tw_and_wakeup_semantics() {
     }
 }
 
-fn svnapot_hart() -> (Hart, u64, u64) {
-    let mut hart = Hart::new();
+fn svnapot_hart() -> (SingleHart, u64, u64) {
+    let mut hart = SingleHart::new();
     let (root, l1, l0) = (0x8000_0000, 0x8000_1000, 0x8000_2000);
     hart.bus.add_ram(root, 3 * PAGE_SIZE);
     for (addr, next) in [(root, l1), (l1, l0)] {
@@ -3094,7 +3095,7 @@ fn svnapot_reserved_encodings_fault() {
 
 #[test]
 fn sv39_svpbmt_leaf_nonleaf_and_pbmte_control() {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     // 4 MiB RAM at 0x8000_0000 so L2 (1 GiB aligned at 0x8000_0000),
     // L1 (2 MiB aligned at 0x8020_0000), and L0 (4 KiB at 0x8000_3000) are all mapped.
     hart.bus.add_ram(0x8000_0000, 0x40_0000);

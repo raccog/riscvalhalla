@@ -21,7 +21,6 @@
 //! - `mstatus.MXR` turns pointer masking off, and so the checks on loads and stores too.
 //! - CBO.ZERO is a store. The other CBOs change no data, and their tags are not checked.
 
-use crate::Hart;
 use crate::bus::Access;
 use crate::csr::*;
 use crate::decode::*;
@@ -29,6 +28,7 @@ use crate::hart::CACHE_BLOCK_SIZE;
 use crate::platform::DRAM_BASE;
 use crate::tlb::{LEAF_IO, LEAF_MTAG};
 use crate::trap::{Exception, Trap};
+use crate::{Bus, Hart};
 
 const CHUNK: u64 = 16;
 /// Address bits for each byte of the table, which has the tags of two chunks.
@@ -84,10 +84,10 @@ impl Hart {
     }
 
     /// Where the tag at `vaddr` is, for a U-mode access that MXR does not help.
-    fn find_tag(&mut self, vaddr: u64, access: Access) -> Result<u64, Trap> {
+    fn find_tag(&mut self, bus: &mut Bus, vaddr: u64, access: Access) -> Result<u64, Trap> {
         let mstatus = self.csrs.regs[MSTATUS as usize] & !MSTATUS_MXR;
-        let (paddr, flags) = self.translate_as(vaddr, access, Privilege::User, mstatus)?;
-        let is_main_memory = paddr >> 31 == DRAM_BASE >> 31 && self.bus.is_ram_range(paddr, 1);
+        let (paddr, flags) = self.translate_as(bus, vaddr, access, Privilege::User, mstatus)?;
+        let is_main_memory = paddr >> 31 == DRAM_BASE >> 31 && bus.is_ram_range(paddr, 1);
         if !is_main_memory || flags & LEAF_IO != 0 {
             return Err(Self::access_fault(access, vaddr));
         }
@@ -113,7 +113,13 @@ impl Hart {
     /// to make, or a fault that translating it gives. The access may be of a whole cache
     /// block, with `addr` anywhere in it.
     #[cold]
-    pub(crate) fn check_tags(&mut self, addr: u64, len: u64, access: Access) -> Result<(), Trap> {
+    pub(crate) fn check_tags(
+        &mut self,
+        bus: &mut Bus,
+        addr: u64,
+        len: u64,
+        access: Access,
+    ) -> Result<(), Trap> {
         if !self.is_user_access() {
             return Ok(());
         }
@@ -129,10 +135,10 @@ impl Hart {
         let mstatus = self.csrs.regs[MSTATUS as usize];
         for page in pages(vaddr, first, len) {
             self.check_outside_table(page, access)?;
-            let (_, flags) = self.translate_as(page, access, Privilege::User, mstatus)?;
+            let (_, flags) = self.translate_as(bus, page, access, Privilege::User, mstatus)?;
             tagged |= flags & LEAF_MTAG != 0 && flags as u64 & PTE_X == 0;
         }
-        if !tagged || self.base_is_sp() || self.is_exempt()? {
+        if !tagged || self.base_is_sp() || self.is_exempt(bus)? {
             return Ok(());
         }
         // Of two pages both are in the same half, or translating them has failed.
@@ -141,7 +147,7 @@ impl Hart {
         }
 
         let chunks = (first % CHUNK + len).div_ceil(CHUNK);
-        self.compare_tags(addr, first & !(CHUNK - 1), chunks)
+        self.compare_tags(bus, addr, first & !(CHUNK - 1), chunks)
     }
 
     /// Accesses relative to sp are taken to be to the frame of the function that makes them,
@@ -159,7 +165,7 @@ impl Hart {
     }
 
     /// Whether the present instruction is from a page whose accesses are not checked.
-    fn is_exempt(&mut self) -> Result<bool, Trap> {
+    fn is_exempt(&mut self, bus: &mut Bus) -> Result<bool, Trap> {
         let mstatus = self.csrs.regs[MSTATUS as usize];
         if self.csrs.privilege != Privilege::User {
             // It is MPRV that makes this U-mode's access.
@@ -169,7 +175,8 @@ impl Hart {
         let last_half = pc.wrapping_add(Instr(self.last_insn).byte_len() - 2);
         // An instruction on two pages is exempt only if both are.
         for part in [pc, last_half] {
-            let (_, flags) = self.translate_as(part, Access::Fetch, Privilege::User, mstatus)?;
+            let (_, flags) =
+                self.translate_as(bus, part, Access::Fetch, Privilege::User, mstatus)?;
             if flags & LEAF_MTAG == 0 {
                 return Ok(false);
             }
@@ -177,12 +184,18 @@ impl Hart {
         Ok(true)
     }
 
-    fn compare_tags(&mut self, pointer: u64, first: u64, chunks: u64) -> Result<(), Trap> {
+    fn compare_tags(
+        &mut self,
+        bus: &mut Bus,
+        pointer: u64,
+        first: u64,
+        chunks: u64,
+    ) -> Result<(), Trap> {
         for i in 0..chunks {
             let chunk = first.wrapping_add(i * CHUNK);
             let vaddr = self.tag_address(chunk);
-            let paddr = self.find_tag(vaddr, Access::Load)?;
-            let tags = self.bus.read(paddr, 1, Access::Load)?;
+            let paddr = self.find_tag(bus, vaddr, Access::Load)?;
+            let tags = bus.read(paddr, 1, Access::Load)?;
             if tags >> tag_shift(chunk) & 0xf != pointer >> POINTER_TAG_SHIFT {
                 return Err(Trap::exception(Exception::SoftwareCheck, TAG_MISMATCH));
             }
@@ -191,7 +204,12 @@ impl Hart {
     }
 
     /// A MOP.RR, with what it writes to rd. The ones that Zimt has not taken write 0.
-    pub(crate) fn exec_tag_instruction(&mut self, instr: Instr, rs1: u64) -> Result<u64, Trap> {
+    pub(crate) fn exec_tag_instruction(
+        &mut self,
+        bus: &mut Bus,
+        instr: Instr,
+        rs1: u64,
+    ) -> Result<u64, Trap> {
         const SETTAG: u32 = 0b100_0001;
         const OTHERS: u32 = 0b100_0011;
         if instr.rs2() >= 16 {
@@ -199,8 +217,10 @@ impl Hart {
         }
         let immediate = instr.rs2() as u64;
         match (instr.funct7(), instr.rd(), instr.rs1(), immediate) {
-            (SETTAG, 0, ..) if self.has_tags() => self.set_tags(rs1, immediate + 1).map(|()| 0),
-            (OTHERS, 0, ..) if self.has_tags() => self.check_tag_range(rs1, immediate + 1),
+            (SETTAG, 0, ..) if self.has_tags() => {
+                self.set_tags(bus, rs1, immediate + 1).map(|()| 0)
+            }
+            (OTHERS, 0, ..) if self.has_tags() => self.check_tag_range(bus, rs1, immediate + 1),
             (OTHERS, 1.., 0, 0) if self.has_tags() => Ok(self.generate_tag()),
             // ADDTAG keeps the pointer even where there are no tags.
             (OTHERS, 1.., _, 1..) => {
@@ -212,7 +232,7 @@ impl Hart {
     }
 
     /// CHECKTAG, whatever the pages of the code and data say.
-    fn check_tag_range(&mut self, pointer: u64, chunks: u64) -> Result<u64, Trap> {
+    fn check_tag_range(&mut self, bus: &mut Bus, pointer: u64, chunks: u64) -> Result<u64, Trap> {
         let vaddr = self.mask_user_address(pointer);
         let first = vaddr & !(CHUNK - 1);
         for page in pages(vaddr, first, chunks * CHUNK) {
@@ -220,11 +240,11 @@ impl Hart {
                 return Err(self.page_fault(page, Access::Load));
             }
         }
-        self.compare_tags(pointer, first, chunks).map(|()| 0)
+        self.compare_tags(bus, pointer, first, chunks).map(|()| 0)
     }
 
     /// SETTAG. Writes nothing if any of it faults.
-    fn set_tags(&mut self, pointer: u64, chunks: u64) -> Result<(), Trap> {
+    fn set_tags(&mut self, bus: &mut Bus, pointer: u64, chunks: u64) -> Result<(), Trap> {
         let vaddr = self.mask_user_address(pointer);
         let first = vaddr & !(CHUNK - 1);
         for page in pages(vaddr, first, chunks * CHUNK) {
@@ -244,7 +264,7 @@ impl Hart {
             if count == 0 || bytes[count - 1].vaddr != vaddr {
                 bytes[count] = TagByte {
                     vaddr,
-                    paddr: self.find_tag(vaddr, Access::Store)?,
+                    paddr: self.find_tag(bus, vaddr, Access::Store)?,
                     ..TagByte::default()
                 };
                 count += 1;
@@ -255,9 +275,9 @@ impl Hart {
         }
 
         for byte in &bytes[..count] {
-            let old = self.bus.read(byte.paddr, 1, Access::Store)?;
+            let old = bus.read(byte.paddr, 1, Access::Store)?;
             let new = old & !byte.mask as u64 | byte.tags as u64;
-            self.bus.write(byte.paddr, 1, new, Access::Store)?;
+            bus.write(byte.paddr, 1, new, Access::Store)?;
             self.log_store(byte.vaddr, 1, new);
         }
         Ok(())

@@ -21,7 +21,7 @@ use crate::platform::{LINUX_DRAM_SIZE, SYSCON_BASE};
 use crate::regs::{NUM_REGS, REG_NAMES};
 #[cfg(feature = "rtl")]
 use crate::rtl::{RtlCore, RtlOptions, add_boot_rom};
-use crate::{Hart, Syscon, SysconAction, Uart16550};
+use crate::{SingleHart, Syscon, SysconAction, Uart16550};
 
 const INPUT_POLL_INTERVAL: u64 = 4096;
 
@@ -239,7 +239,7 @@ fn spawn_stdin_reader() -> Receiver<u8> {
     rx
 }
 
-fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
+fn print_trace_line(hart: &crate::Hart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
     let mut effect = String::new();
     for i in 1..NUM_REGS {
         let after = hart.regs.get(i);
@@ -277,11 +277,11 @@ fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NU
     }
 }
 
-fn persist_disk(hart: &Hart, disk_path: Option<&Path>) -> Result<(), String> {
+fn persist_disk(bus: &crate::Bus, disk_path: Option<&Path>) -> Result<(), String> {
     let Some(path) = disk_path else {
         return Ok(());
     };
-    let Some(virtio) = hart.bus.virtio() else {
+    let Some(virtio) = bus.virtio() else {
         return Ok(());
     };
     fs::write(path, virtio.disk())
@@ -296,7 +296,7 @@ pub fn read_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
 /// reboot loads it again.
 pub fn run(
     options: &Options,
-    load: impl Fn(Option<Vec<u8>>) -> Result<Hart, String>,
+    load: impl Fn(Option<Vec<u8>>) -> Result<SingleHart, String>,
 ) -> Result<ExitCode, String> {
     let build = |disk| {
         let mut hart = load(disk)?;
@@ -350,10 +350,10 @@ pub fn run(
                 break ExitCode::FAILURE;
             }
         };
-        let hart = machine.system();
+        let bus = machine.bus();
 
-        if hart.bus.uart().is_some_and(Uart16550::has_tx)
-            && let Some(uart) = hart.bus.uart_mut()
+        if bus.uart().is_some_and(Uart16550::has_tx)
+            && let Some(uart) = bus.uart_mut()
         {
             let bytes = uart.drain_tx();
             let _ = stdout.write_all(&bytes);
@@ -366,8 +366,7 @@ pub fn run(
             }
         }
 
-        if let Some(action) = hart
-            .bus
+        if let Some(action) = bus
             .device_mut::<Syscon>(SYSCON_BASE)
             .and_then(Syscon::take_action)
         {
@@ -381,7 +380,7 @@ pub fn run(
                     if options.no_reboot {
                         break ExitCode::SUCCESS;
                     }
-                    let current_disk = hart.bus.virtio().map(|v| v.disk().to_vec());
+                    let current_disk = bus.virtio().map(|v| v.disk().to_vec());
                     match build(current_disk) {
                         Ok(new_machine) => {
                             machine = new_machine;
@@ -426,7 +425,7 @@ pub fn run(
             }
 
             if !pending_input.is_empty()
-                && let Some(uart) = hart.bus.uart_mut()
+                && let Some(uart) = bus.uart_mut()
                 && uart.rx_enabled()
                 && uart.rx_len() == 0
                 && let Some(byte) = pending_input.pop_front()
@@ -439,7 +438,7 @@ pub fn run(
     drop(raw_guard);
     machine.print_summary();
     if options.persist {
-        persist_disk(machine.system(), disk)?;
+        persist_disk(machine.bus(), disk)?;
     }
     Ok(exit_code)
 }

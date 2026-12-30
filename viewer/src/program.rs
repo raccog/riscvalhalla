@@ -11,7 +11,7 @@ use riscvalhalla::platform::{
     DRAM_BASE, LINUX_DEFAULT_CMDLINE, LinuxLoadConfig, SYSCON_BASE, TOHOST_PASS, load_linux,
     setup_linux_platform,
 };
-use riscvalhalla::{Access, Bus, Elf, Hart, Syscon, SysconAction};
+use riscvalhalla::{Access, Bus, Elf, SingleHart, Syscon, SysconAction};
 
 use crate::sim::{Config, Ended, Sim};
 use crate::source::Lines;
@@ -114,10 +114,10 @@ impl Program {
     }
 
     /// A hart at the start of the program.
-    pub fn system(&self, harts: usize) -> Result<Hart, String> {
+    pub fn system(&self, harts: usize) -> Result<SingleHart, String> {
         match &self.image {
             Image::Elf(elf) => {
-                let mut system = Hart::new();
+                let mut system = SingleHart::new();
                 system.load_elf_into_ram(elf, DRAM_BASE, DRAM_SIZE)?;
                 setup_linux_platform(&mut system, harts, None);
                 Ok(system)
@@ -309,7 +309,7 @@ impl Skip {
                 self.steps += 1;
             }
             let old = self.console.len();
-            let bus = &mut self.harts.current().bus;
+            let bus = &mut self.harts.bus;
             let ended = look_outside(bus, self.program.tohost, &mut self.console);
             if let Until::Text(text) = &self.until {
                 let mut from = old.saturating_sub(text.len());

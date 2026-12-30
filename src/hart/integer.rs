@@ -4,7 +4,7 @@ impl Hart {
     // Keep the integer opcode match in the dispatcher. A separate call costs
     // about 4% on qsort and CoreMark on Apple Silicon.
     #[inline(always)]
-    pub(super) fn exec_integer(&mut self, instr: Instr) -> Result<u64, Trap> {
+    pub(super) fn exec_integer(&mut self, bus: &mut Bus, instr: Instr) -> Result<u64, Trap> {
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
         let rs1 = self.regs.get(instr.rs1());
@@ -102,22 +102,30 @@ impl Hart {
             OPCODE_LOAD => {
                 let addr = (rs1 as i64).wrapping_add(instr.imm_i()) as u64;
                 let val = match instr.funct3() {
-                    FUNCT3_LB => sext(self.load(addr, 1, Access::Load)?, 8) as u64,
-                    FUNCT3_LH => sext(self.load(addr, 2, Access::Load)?, 16) as u64,
-                    FUNCT3_LW => sext(self.load(addr, 4, Access::Load)?, 32) as u64,
-                    FUNCT3_LD => self.load(addr, 8, Access::Load)?,
-                    FUNCT3_LBU => self.load(addr, 1, Access::Load)?,
-                    FUNCT3_LHU => self.load(addr, 2, Access::Load)?,
-                    FUNCT3_LWU => self.load(addr, 4, Access::Load)?,
+                    FUNCT3_LB => sext(self.load(bus, addr, 1, Access::Load)?, 8) as u64,
+                    FUNCT3_LH => sext(self.load(bus, addr, 2, Access::Load)?, 16) as u64,
+                    FUNCT3_LW => sext(self.load(bus, addr, 4, Access::Load)?, 32) as u64,
+                    FUNCT3_LD => self.load(bus, addr, 8, Access::Load)?,
+                    FUNCT3_LBU => self.load(bus, addr, 1, Access::Load)?,
+                    FUNCT3_LHU => self.load(bus, addr, 2, Access::Load)?,
+                    FUNCT3_LWU => self.load(bus, addr, 4, Access::Load)?,
                     _ => return illegal_instr,
                 };
                 self.regs.set(instr.rd(), val);
             }
             OPCODE_STORE => match instr.funct3() {
-                FUNCT3_SB => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 1, rs2)?,
-                FUNCT3_SH => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 2, rs2)?,
-                FUNCT3_SW => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 4, rs2)?,
-                FUNCT3_SD => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 8, rs2)?,
+                FUNCT3_SB => {
+                    self.store(bus, (rs1 as i64).wrapping_add(instr.imm_s()) as u64, 1, rs2)?
+                }
+                FUNCT3_SH => {
+                    self.store(bus, (rs1 as i64).wrapping_add(instr.imm_s()) as u64, 2, rs2)?
+                }
+                FUNCT3_SW => {
+                    self.store(bus, (rs1 as i64).wrapping_add(instr.imm_s()) as u64, 4, rs2)?
+                }
+                FUNCT3_SD => {
+                    self.store(bus, (rs1 as i64).wrapping_add(instr.imm_s()) as u64, 8, rs2)?
+                }
                 _ => return illegal_instr,
             },
             OPCODE_OP_IMM => match instr.funct3() {
