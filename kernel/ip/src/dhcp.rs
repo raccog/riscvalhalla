@@ -4,6 +4,12 @@
 //! backoff when answers are lost, ignores repeated or mismatched answers, and handles T1 renewal,
 //! T2 rebinding, NAKs, and lease expiration.
 
+mod lease;
+mod wire;
+
+use lease::*;
+pub use wire::*;
+
 use crate::ethernet::BROADCAST as ETH_BROADCAST;
 use crate::{ipv4, udp};
 
@@ -26,234 +32,6 @@ pub const MAX_REQUEST_ATTEMPTS: u8 = 4;
 
 /// Default lease duration if the server omits Option 51 (1 hour).
 pub const DEFAULT_LEASE_SECS: u32 = 3600;
-
-const OP_REQUEST: u8 = 1;
-const OP_REPLY: u8 = 2;
-const HTYPE_ETHERNET: u8 = 1;
-const HLEN_MAC: u8 = 6;
-const FLAG_BROADCAST: u16 = 0x8000;
-const MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
-const OPTIONS_OFFSET: usize = 240;
-
-const OPT_PAD: u8 = 0;
-const OPT_SUBNET_MASK: u8 = 1;
-const OPT_ROUTER: u8 = 3;
-const OPT_REQUESTED_IP: u8 = 50;
-const OPT_LEASE_TIME: u8 = 51;
-const OPT_MSG_TYPE: u8 = 53;
-const OPT_SERVER_ID: u8 = 54;
-const OPT_PARAM_LIST: u8 = 55;
-const OPT_RENEWAL_TIME: u8 = 58;
-const OPT_REBINDING_TIME: u8 = 59;
-const OPT_END: u8 = 255;
-
-const MSG_DISCOVER: u8 = 1;
-const MSG_OFFER: u8 = 2;
-const MSG_REQUEST: u8 = 3;
-const MSG_ACK: u8 = 5;
-const MSG_NAK: u8 = 6;
-
-const IP_UNSPECIFIED: [u8; 4] = [0, 0, 0, 0];
-const IP_BROADCAST: [u8; 4] = [255, 255, 255, 255];
-
-/// An active DHCP lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Lease {
-    pub ip: [u8; 4],
-    pub subnet_mask: Option<[u8; 4]>,
-    pub router: Option<[u8; 4]>,
-    pub server_id: [u8; 4],
-    pub server_mac: [u8; 6],
-    pub renew_at: u64,
-    pub rebind_at: u64,
-    pub expires_at: u64,
-}
-
-/// Addressing and payload details for an outgoing DHCP message.
-#[derive(Clone, Copy, Debug)]
-pub struct Outgoing {
-    pub dst_mac: [u8; 6],
-    pub src_ip: [u8; 4],
-    pub dst_ip: [u8; 4],
-    kind: OutgoingKind,
-    xid: u32,
-    secs: u16,
-    flags: u16,
-    ciaddr: [u8; 4],
-}
-
-#[derive(Clone, Copy, Debug)]
-enum OutgoingKind {
-    Discover,
-    RequestSelecting {
-        requested_ip: [u8; 4],
-        server_id: [u8; 4],
-    },
-    RequestRenewOrRebind,
-}
-
-impl Outgoing {
-    /// Writes the complete Ethernet + IPv4 + UDP + DHCP frame into `buf` and returns its byte
-    /// length.
-    pub fn write_frame(&self, buf: &mut [u8], own_mac: [u8; 6], ip_id: u16) -> Option<usize> {
-        let udp_len = udp::HEADER_LEN + MESSAGE_LEN;
-        let ip_payload = ipv4::write_frame(
-            buf,
-            self.dst_mac,
-            own_mac,
-            self.src_ip,
-            self.dst_ip,
-            ipv4::PROTO_UDP,
-            ip_id,
-            udp_len,
-        )?;
-        let dhcp_buf = &mut ip_payload[udp::HEADER_LEN..udp_len];
-        dhcp_buf.fill(0);
-        dhcp_buf[0] = OP_REQUEST;
-        dhcp_buf[1] = HTYPE_ETHERNET;
-        dhcp_buf[2] = HLEN_MAC;
-        dhcp_buf[3] = 0;
-        dhcp_buf[4..8].copy_from_slice(&self.xid.to_be_bytes());
-        dhcp_buf[8..10].copy_from_slice(&self.secs.to_be_bytes());
-        dhcp_buf[10..12].copy_from_slice(&self.flags.to_be_bytes());
-        dhcp_buf[12..16].copy_from_slice(&self.ciaddr);
-        dhcp_buf[28..34].copy_from_slice(&own_mac);
-        dhcp_buf[236..240].copy_from_slice(&MAGIC_COOKIE);
-
-        let mut at = OPTIONS_OFFSET;
-        let mut push = |bytes: &[u8]| {
-            dhcp_buf[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        };
-        match self.kind {
-            OutgoingKind::Discover => {
-                push(&[OPT_MSG_TYPE, 1, MSG_DISCOVER]);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
-            }
-            OutgoingKind::RequestSelecting {
-                requested_ip,
-                server_id,
-            } => {
-                push(&[OPT_MSG_TYPE, 1, MSG_REQUEST]);
-                push(&[OPT_REQUESTED_IP, 4]);
-                push(&requested_ip);
-                push(&[OPT_SERVER_ID, 4]);
-                push(&server_id);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
-            }
-            OutgoingKind::RequestRenewOrRebind => {
-                push(&[OPT_MSG_TYPE, 1, MSG_REQUEST]);
-                push(&[OPT_PARAM_LIST, 3, OPT_SUBNET_MASK, OPT_ROUTER, OPT_LEASE_TIME]);
-            }
-        }
-        dhcp_buf[at] = OPT_END;
-
-        udp::finish(
-            ip_payload,
-            self.src_ip,
-            self.dst_ip,
-            CLIENT_PORT,
-            SERVER_PORT,
-            MESSAGE_LEN,
-        )?;
-        Some(crate::ethernet::HEADER_LEN + ipv4::HEADER_LEN + udp_len)
-    }
-}
-
-/// Parsed fields of an incoming DHCP server reply.
-#[derive(Clone, Copy, Debug)]
-struct Reply {
-    xid: u32,
-    yiaddr: [u8; 4],
-    chaddr: [u8; 6],
-    msg_type: u8,
-    server_id: Option<[u8; 4]>,
-    subnet_mask: Option<[u8; 4]>,
-    router: Option<[u8; 4]>,
-    lease_secs: Option<u32>,
-    t1_secs: Option<u32>,
-    t2_secs: Option<u32>,
-}
-
-impl Reply {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < OPTIONS_OFFSET {
-            return None;
-        }
-        if bytes[0] != OP_REPLY
-            || bytes[1] != HTYPE_ETHERNET
-            || bytes[2] != HLEN_MAC
-            || bytes[236..240] != MAGIC_COOKIE
-        {
-            return None;
-        }
-        let xid = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let yiaddr = bytes[16..20].try_into().ok()?;
-        let chaddr = bytes[28..34].try_into().ok()?;
-
-        let mut msg_type = None;
-        let mut server_id = None;
-        let mut subnet_mask = None;
-        let mut router = None;
-        let mut lease_secs = None;
-        let mut t1_secs = None;
-        let mut t2_secs = None;
-
-        let mut at = OPTIONS_OFFSET;
-        while at < bytes.len() {
-            let code = bytes[at];
-            if code == OPT_PAD {
-                at += 1;
-                continue;
-            }
-            if code == OPT_END {
-                break;
-            }
-            if at + 2 > bytes.len() {
-                return None;
-            }
-            let len = usize::from(bytes[at + 1]);
-            let start = at + 2;
-            let end = start + len;
-            if end > bytes.len() {
-                return None;
-            }
-            let data = &bytes[start..end];
-            match code {
-                OPT_MSG_TYPE if len == 1 => msg_type = Some(data[0]),
-                OPT_SERVER_ID if len == 4 => server_id = data.try_into().ok(),
-                OPT_SUBNET_MASK if len == 4 => subnet_mask = data.try_into().ok(),
-                OPT_ROUTER if len >= 4 && len.is_multiple_of(4) => {
-                    router = data[..4].try_into().ok();
-                }
-                OPT_LEASE_TIME if len == 4 => {
-                    lease_secs = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
-                }
-                OPT_RENEWAL_TIME if len == 4 => {
-                    t1_secs = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
-                }
-                OPT_REBINDING_TIME if len == 4 => {
-                    t2_secs = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
-                }
-                _ => {}
-            }
-            at = end;
-        }
-
-        Some(Self {
-            xid,
-            yiaddr,
-            chaddr,
-            msg_type: msg_type?,
-            server_id,
-            subnet_mask,
-            router,
-            lease_secs,
-            t1_secs,
-            t2_secs,
-        })
-    }
-}
 
 enum State {
     Idle,
@@ -358,9 +136,10 @@ impl Dhcp {
                 if !ipv4::is_unicast(reply.yiaddr) {
                     return None;
                 }
-                let server_id = reply.server_id.filter(|&ip| ipv4::is_unicast(ip)).or_else(
-                    || ipv4::is_unicast(src_ip).then_some(src_ip),
-                )?;
+                let server_id = reply
+                    .server_id
+                    .filter(|&ip| ipv4::is_unicast(ip))
+                    .or_else(|| ipv4::is_unicast(src_ip).then_some(src_ip))?;
                 self.state = State::Requesting {
                     xid,
                     offered_ip: reply.yiaddr,
@@ -384,7 +163,8 @@ impl Dhcp {
                 }
                 match reply.msg_type {
                     MSG_ACK => {
-                        let lease = build_lease(&reply, server_id, src_ip, server_mac, src_mac, now)?;
+                        let lease =
+                            build_lease(&reply, server_id, src_ip, server_mac, src_mac, now)?;
                         let ip = lease.ip;
                         self.state = State::Bound(lease);
                         Some(Some(ip))
@@ -661,65 +441,5 @@ impl Dhcp {
         z ^= z >> 31;
         let xid = (z as u32) ^ ((z >> 32) as u32);
         if xid == 0 { 1 } else { xid }
-    }
-}
-
-fn build_lease(
-    reply: &Reply,
-    fallback_server_id: [u8; 4],
-    src_ip: [u8; 4],
-    fallback_mac: [u8; 6],
-    src_mac: [u8; 6],
-    now: u64,
-) -> Option<Lease> {
-    if !ipv4::is_unicast(reply.yiaddr) {
-        return None;
-    }
-    let server_id = reply
-        .server_id
-        .filter(|&ip| ipv4::is_unicast(ip))
-        .or_else(|| ipv4::is_unicast(src_ip).then_some(src_ip))
-        .unwrap_or(fallback_server_id);
-    let server_mac = if crate::ethernet::is_unicast(src_mac) {
-        src_mac
-    } else {
-        fallback_mac
-    };
-    let lease_secs = match reply.lease_secs {
-        Some(0) | None => DEFAULT_LEASE_SECS,
-        Some(secs) => secs,
-    };
-    let t1_secs = reply
-        .t1_secs
-        .filter(|&s| s > 0 && s <= lease_secs)
-        .unwrap_or((lease_secs / 2).max(1));
-    let t2_secs = reply
-        .t2_secs
-        .filter(|&s| s >= t1_secs && s <= lease_secs)
-        .unwrap_or((u64::from(lease_secs) * 7 / 8).max(u64::from(t1_secs)) as u32);
-
-    let to_us = |secs: u32| u64::from(secs).saturating_mul(1_000_000);
-    Some(Lease {
-        ip: reply.yiaddr,
-        subnet_mask: reply.subnet_mask,
-        router: reply.router,
-        server_id,
-        server_mac,
-        renew_at: now.saturating_add(to_us(t1_secs)),
-        rebind_at: now.saturating_add(to_us(t2_secs)),
-        expires_at: now.saturating_add(to_us(lease_secs)),
-    })
-}
-
-fn elapsed_secs(started_at: u64, now: u64) -> u16 {
-    (now.saturating_sub(started_at) / 1_000_000).min(u64::from(u16::MAX)) as u16
-}
-
-fn earliest_future(now: u64, a: u64, b: u64) -> Option<u64> {
-    match (a > now, b > now) {
-        (true, true) => Some(a.min(b)),
-        (true, false) => Some(a),
-        (false, true) => Some(b),
-        (false, false) => None,
     }
 }

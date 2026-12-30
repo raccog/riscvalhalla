@@ -1532,3 +1532,90 @@ fn finds_a_core_for_an_urgent_one() {
         assert_eq!(running(), Some(0));
     }
 }
+/// For the tests of `memory`.
+#[cfg(test)]
+impl<'a> Thread<'a> {
+    pub(crate) fn does(&self) -> &'static str {
+        match self.state.get() {
+            State::Stopped => "Stopped",
+            State::Ready => "Ready",
+            State::Running => "Running",
+            State::Calling => "Calling",
+            State::Receiving => "Receiving",
+            State::AwaitingReply => "AwaitingReply",
+            State::Waiting => "Waiting",
+            State::Ended => "Ended",
+        }
+    }
+
+    /// Passes on all slots and threads that this refers to. `reply` is the address of the slot that
+    /// has the capability to answer it.
+    pub(crate) fn check_references(
+        &self,
+        slot: &dyn Fn(&'a Slot<'a>),
+        thread: &dyn Fn(&'a Thread<'a>),
+        reply: Option<usize>,
+    ) {
+        let carries = self.carries.get();
+        [
+            self.through.get(),
+            self.reply.get(),
+            carries.give,
+            carries.accept,
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(slot);
+        [self.previous.get(), self.next.get()]
+            .into_iter()
+            .flatten()
+            .chain(self.serves.get().map(|(of, _)| of))
+            .for_each(thread);
+        let by = self.answered_by.get();
+        assert_eq!(by.map(|by| by as *const Slot as usize), reply);
+        assert_eq!(reply.is_some(), self.state.get() == State::AwaitingReply);
+        if let Some(notification) = self.notification.get() {
+            let bound = notification.bound.get().unwrap();
+            assert!(core::ptr::eq(bound.0, self));
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a, H: Hardware> Scheduler<'a, H> {
+    /// What another core runs.
+    pub(crate) fn runs_elsewhere(&self) -> Option<&'a Thread<'a>> {
+        self.others().find_map(|(_, core)| core.running.get())
+    }
+
+    /// Each thread is in the queue that its state says, and those have no others.
+    pub(crate) fn check_queues(&self, endpoints: &[&'a Endpoint<'a>], threads: &[&'a Thread<'a>]) {
+        let mut queued = 0;
+        let mut check = |queue: &Queue<'a>, state| {
+            for thread in queue.iter() {
+                assert!(threads.iter().any(|of| core::ptr::eq(*of, thread)));
+                assert_eq!(thread.state.get(), state);
+                queued += 1;
+            }
+        };
+        check(&self.ready, State::Ready);
+        check(&self.urgent, State::Ready);
+        for endpoint in endpoints {
+            check(&endpoint.callers, State::Calling);
+            check(&endpoint.receivers, State::Receiving);
+        }
+        let waits = |thread: &&&Thread| {
+            let state = thread.state.get();
+            matches!(state, State::Ready | State::Calling | State::Receiving)
+        };
+        assert_eq!(queued, threads.iter().filter(waits).count());
+        let running = |thread: &&&Thread| thread.state.get() == State::Running;
+        for thread in threads {
+            let on = self.cores.iter().filter(|core| core.runs(thread)).count();
+            assert_eq!(on, usize::from(running(&thread)));
+        }
+        for thread in self.cores.iter().filter_map(|core| core.running.get()) {
+            assert!(threads.iter().any(|of| core::ptr::eq(*of, thread)));
+        }
+    }
+}

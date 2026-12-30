@@ -103,7 +103,7 @@ impl Hart {
                         // Only Zcmop (c.mop.1..c.mop.15, odd rd < 16) is valid when
                         // nzimm == 0; all other nzimm == 0 encodings (including rd=x0)
                         // are reserved per Zca/Zcmop.
-                        if instr.rd() % 2 == 0 || instr.rd() >= 16 {
+                        if instr.rd().is_multiple_of(2) || instr.rd() >= 16 {
                             return illegal_instr;
                         }
                     } else {

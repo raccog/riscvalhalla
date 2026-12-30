@@ -1,0 +1,186 @@
+use super::*;
+
+/// Leaves this program only the right to call by the endpoint in this slot, once a server can receive
+/// from it. A call then ends if the server does, and does not wait for this program.
+fn only_call(endpoint: usize) -> Result<(), Error> {
+    const SPARE: usize = 16;
+    copy(SPARE, endpoint, right::SEND)?;
+    delete(endpoint)?;
+    move_slot(endpoint, SPARE).map(|_| ())
+}
+
+/// Gives the second program what the console server needs, and starts it.
+pub fn start_console_server() -> Result<(), Error> {
+    for (slot, rights) in [
+        (slot::ENDPOINT, right::RECEIVE),
+        (slot::UART, right::READ | right::WRITE),
+        (slot::UART_IRQ, right::CONTROL),
+        (slot::NOTIFICATION, right::SIGNAL | right::WAIT),
+    ] {
+        copy_into(slot::SECOND_CAP_TABLE, slot, slot, rights)?;
+    }
+    only_call(slot::ENDPOINT)?;
+    start(slot::SECOND_THREAD).map(|_| ())
+}
+
+/// The same for the third program and the Ethernet driver, or what simulates one. It can print too.
+/// That one has no use for the controller, but nothing here knows which of them it is.
+pub fn start_ethernet_driver() -> Result<(), Error> {
+    give_console(slot::THIRD_CAP_TABLE, slot::THIRD_THREAD)?;
+    for (slot, rights) in [
+        (slot::ETHERNET_ENDPOINT, right::RECEIVE),
+        (slot::ETHERNET, right::READ | right::WRITE),
+        (slot::ETHERNET_IRQ, right::CONTROL),
+        (slot::ETHERNET_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::FRAMES, right::READ | right::WRITE),
+        (slot::NETWORK_NOTIFICATION, right::SIGNAL),
+    ] {
+        copy_into(slot::THIRD_CAP_TABLE, slot, slot, rights)?;
+    }
+    only_call(slot::ETHERNET_ENDPOINT)?;
+    start(slot::THIRD_THREAD).map(|_| ())
+}
+
+/// Gives the program with this table and thread what the entropy server needs, and starts it.
+pub fn start_entropy_server(table: usize, thread: usize) -> Result<(), Error> {
+    for (slot, rights) in [
+        (slot::ENTROPY_ENDPOINT, right::RECEIVE),
+        (slot::ENTROPY, right::READ | right::WRITE),
+        (slot::ENTROPY_NOTIFICATION, right::SIGNAL | right::WAIT),
+    ] {
+        copy_into(table, slot, slot, rights)?;
+    }
+    only_call(slot::ENTROPY_ENDPOINT)?;
+    start(thread).map(|_| ())
+}
+
+/// The same for the fourth program and the network server, if the driver is still there. Returns
+/// whether it is. Without it, all calls to the network server end with `Gone`. With the IP stack it
+/// asks the entropy server, which has to be started before.
+pub fn start_network_server() -> Result<bool, Error> {
+    match call(slot::ETHERNET_ENDPOINT, [ethernet::ADDRESS, 0, 0, 0, 0]) {
+        Ok(_) => {}
+        Err(Error::Gone) => {
+            only_call(slot::NETWORK_ENDPOINT)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    give_console(slot::FOURTH_CAP_TABLE, slot::FOURTH_THREAD)?;
+    for (slot, rights) in [
+        (slot::NETWORK_ENDPOINT, right::RECEIVE),
+        (slot::NETWORK_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::FRAMES, right::READ | right::WRITE),
+        (slot::ETHERNET_ENDPOINT, right::SEND),
+        (slot::ETHERNET_NOTIFICATION, right::SIGNAL),
+        (slot::ENTROPY_ENDPOINT, right::SEND),
+    ] {
+        copy_into(slot::FOURTH_CAP_TABLE, slot, slot, rights)?;
+    }
+    only_call(slot::NETWORK_ENDPOINT)?;
+    start(slot::FOURTH_THREAD).map(|_| true)
+}
+
+/// Gives the eighth program what the SSH server needs, among it the page with the board's secret, which
+/// this program does not have any more then, and starts it. The entropy server and the network server
+/// have to be started before.
+pub fn start_ssh_server() -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    const TABLE: usize = slot::EIGHTH_CAP_TABLE;
+    give_console(TABLE, slot::EIGHTH_THREAD)?;
+    label(
+        LABELLED,
+        slot::NETWORK_ENDPOINT,
+        right::SEND,
+        network::SSH_PORT,
+    )?;
+    copy_into(TABLE, slot::SSH_PORT, LABELLED, right::SEND)?;
+    delete(LABELLED)?;
+    for (slot, rights) in [
+        (slot::SSH_ENDPOINT, right::RECEIVE),
+        (slot::SSH_NOTIFICATION, right::SIGNAL | right::WAIT),
+        (slot::ENTROPY_ENDPOINT, right::SEND),
+    ] {
+        copy_into(TABLE, slot, slot, rights)?;
+    }
+    copy_into(
+        slot::FOURTH_CAP_TABLE,
+        slot::SSH_NOTIFICATION,
+        slot::SSH_NOTIFICATION,
+        right::SIGNAL,
+    )?;
+    let secret = [slot::SECRET, slot::SECRET, 0, 0];
+    match table(operation::CAP_TABLE_MOVE, TABLE, secret) {
+        // Not every board has that page.
+        Ok(_) | Err(Error::BadSlot) => {}
+        Err(error) => return Err(error),
+    }
+    only_call(slot::SSH_ENDPOINT)?;
+    start(slot::EIGHTH_THREAD).map(|_| ())
+}
+
+/// Lets a program print, with this label.
+fn give_console(table: usize, number: usize) -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    label(LABELLED, slot::ENDPOINT, right::SEND, number)?;
+    copy_into(table, slot::ENDPOINT, LABELLED, right::SEND)?;
+    delete(LABELLED).map(|_| ())
+}
+
+/// The same for the fifth program and the shell, on the serial line.
+pub fn start_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::FIFTH_CAP_TABLE,
+        slot::FIFTH_THREAD,
+        slot::FIFTH_NOTIFICATION,
+        slot::ENDPOINT,
+        4,
+    )
+}
+
+/// The same for the sixth program and the shell, by way of the SSH server.
+pub fn start_ssh_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::SIXTH_CAP_TABLE,
+        slot::SIXTH_THREAD,
+        slot::SIXTH_NOTIFICATION,
+        slot::SSH_ENDPOINT,
+        5,
+    )
+}
+
+/// The same for the sixth program and the shell, over the network on TCP port 23.
+pub fn start_network_shell() -> Result<(), Error> {
+    start_shell_instance(
+        slot::SIXTH_CAP_TABLE,
+        slot::SIXTH_THREAD,
+        slot::SIXTH_NOTIFICATION,
+        slot::NETWORK_ENDPOINT,
+        network::SHELL_PORT,
+    )
+}
+
+fn start_shell_instance(
+    table: usize,
+    thread: usize,
+    notification: usize,
+    terminal_endpoint: usize,
+    terminal_label: usize,
+) -> Result<(), Error> {
+    const LABELLED: usize = 16;
+    // Enough for a program of some megabytes, and one shell cannot take it from the other.
+    const PAGES: usize = (16 << 20) >> 12;
+    retype(slot::UNTYPED, abi::kind::UNTYPED, LABELLED, PAGES)?;
+    let memory = [slot::MEMORY, LABELLED, 0, 0];
+    self::table(operation::CAP_TABLE_MOVE, table, memory)?;
+    for (to, from, number) in [
+        (slot::ENDPOINT, terminal_endpoint, terminal_label),
+        (slot::STATUS, slot::NETWORK_ENDPOINT, network::NO_PORT),
+    ] {
+        label(LABELLED, from, right::SEND, number)?;
+        copy_into(table, to, LABELLED, right::SEND)?;
+        delete(LABELLED)?;
+    }
+    copy_into(table, slot::SHELL_NOTIFICATION, notification, right::WAIT)?;
+    start(thread).map(|_| ())
+}

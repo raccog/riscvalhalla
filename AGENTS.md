@@ -140,7 +140,7 @@ below.
 
 - `src/hart.rs` — the hart (`Hart`). `Hart::step()` is the single entry point:
   it takes a pending interrupt if there is one, otherwise calls `execute()`
-  (which decodes and runs one instruction, returning `Result<u64, Trap>` with
+  (which dispatches to the instruction families in `src/hart/`, returning `Result<u64, Trap>` with
   the next PC) and turns any `Err(trap)` into `trap_entry(trap)`. Faults
   propagate via `?` all the way down — a memory access returns `Err(Trap)`,
   `Csrs::read`/`write` return `Err(Trap)` on privilege or implemented checks —
@@ -168,7 +168,7 @@ below.
   `sfence.vma`/`sinval.vma` invalidation.
 - `src/tagging.rs`, `tests/zimt.rs` — memory tagging for U-mode; see "Memory tagging"
   below.
-- `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
+- `src/decode.rs` and `src/decode/encodings.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
   patterns in `execute()`.
@@ -182,7 +182,7 @@ below.
   mask can express. A legalizer receives `(old, raw_written)`, so returning
   `old` drops an illegal write whole (used by `satp` to reject unimplemented
   modes). Implementing a CSR means adding a `csrs.implement(...)` line in
-  `Csrs::new()`.
+  `Csrs::new()` in `src/csr/setup.rs`.
 - `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
   hardwired to zero) and `FloatRegisters`.
 - `src/bus.rs` — `Device` MMIO trait, `Ram`, and `Bus` (a `BTreeMap` of
@@ -306,7 +306,7 @@ the run with a report: what differed, the step, and the twelve before it.
   own with no instruction. WFI makes one commit, when it retires.
 - `Recorder` steps a `Hart` and fills a `Commit`. The hooks for it in
   `Hart` and `Bus` do nothing unless a recorder is stepping the hart.
-- `Checker` (`src/lockstep.rs`) compares commits with a `Reference`. It never
+- `Checker` (`src/lockstep/check.rs`) compares commits with a `Reference`. It never
   sees the hart under test, only its commits, and keeps its own copy of the
   registers and CSRs from them. `Lockstep` joins a `Recorder` and a `Checker`.
 - There are two references. `SpikeReference` (`src/spike.rs`) checks this
@@ -1552,7 +1552,7 @@ in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml` (and `sail.json` /
-   `MISA_VAL` in `src/csr.rs` when applicable)
+   `MISA_VAL` in `src/csr/bits.rs` when applicable)
 2. `ARCH_TEST_GROUPS` in the `Makefile`
 3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if
    `riscv-tests` has ELFs for the extension
@@ -1582,6 +1582,9 @@ or `time` driven by the host clock) must keep the listed instructions constant
 or drop the claim, and the RTL will have to meet them in hardware.
 
 ## Style
+
+Aim for fewer than 500 lines per implementation file. Keep tests in separate files,
+such as a sibling `tests.rs` for a Rust module. Test files may be longer.
 
 Comments carry the reasoning, not the mechanics: they say which spec rule
 forces a piece of code, or why a case that looks wrong is right. Match that —
