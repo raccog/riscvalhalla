@@ -1,3 +1,8 @@
+mod atomic;
+mod compressed;
+mod floating;
+mod integer;
+mod system;
 use crate::bus::{Access, Bus};
 use crate::commit::Store;
 use crate::csr::*;
@@ -132,7 +137,13 @@ impl Hart {
     }
 
     pub fn is_wfi(&self) -> bool {
-        matches!(self.wait, Some(WaitState { kind: WaitKind::Wfi, .. }))
+        matches!(
+            self.wait,
+            Some(WaitState {
+                kind: WaitKind::Wfi,
+                ..
+            })
+        )
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -231,8 +242,7 @@ impl Hart {
     }
 
     pub fn translate(&mut self, addr: u64, access: Access) -> Result<u64, Trap> {
-        self.translate_access(addr, access)
-            .map(|(_, paddr)| paddr)
+        self.translate_access(addr, access).map(|(_, paddr)| paddr)
     }
 
     /// The physical address of `vaddr`, which no pointer masking is applied to, with the
@@ -310,12 +320,15 @@ impl Hart {
         for i in (0..PAGE_LEVELS).rev() {
             let vpn = (vaddr >> (PAGE_VPN_BITS * i + PAGE_SHIFT as u64)) & PAGE_VPN_MASK;
             let pte_addr = root + vpn * PTE_SIZE;
-            let pte = self.bus.read(pte_addr, PTE_SIZE, access).map_err(|mut trap| {
-                // A fault reading a PTE reports the virtual address that
-                // started the walk, not the PTE's physical address.
-                trap.val = vaddr;
-                trap
-            })?;
+            let pte = self
+                .bus
+                .read(pte_addr, PTE_SIZE, access)
+                .map_err(|mut trap| {
+                    // A fault reading a PTE reports the virtual address that
+                    // started the walk, not the PTE's physical address.
+                    trap.val = vaddr;
+                    trap
+                })?;
 
             let readable = (pte & PTE_R) != 0;
             let writeable = (pte & PTE_W) != 0;
@@ -452,8 +465,7 @@ impl Hart {
 
         // Each half is masked independently, including a carry into the tag.
         let low_len = PAGE_SIZE - offset;
-        let (high_va, high_pa) =
-            self.translate_access(addr.wrapping_add(low_len), access)?;
+        let (high_va, high_pa) = self.translate_access(addr.wrapping_add(low_len), access)?;
         if !self.bus.contains(paddr, low_len) {
             return Err(Self::access_fault(access, vaddr));
         }
@@ -652,1633 +664,17 @@ impl Hart {
             return Err(Trap::exception(Exception::IllegalInstr, insn as u64));
         }
         self.last_insn = instr.0;
-        let illegal_instr: Result<u64, Trap> =
-            Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
-        let with_tval = |mut t: Trap| {
-            t.val = instr.0 as u64;
-            t
-        };
-
-        let rs1 = self.regs.get(instr.rs1());
-        let rs2 = self.regs.get(instr.rs2());
-        let rd = self.regs.get(instr.rd());
 
         if instr.is_compressed() {
-            let illegal_instr = Err(Trap::exception(
-                Exception::IllegalInstr,
-                (instr.0 & 0xffff) as u64,
-            ));
-            let rs1 = self.regs.get(instr.rs1_c());
-            let rs2 = self.regs.get(instr.rs2_c());
-            match instr.quadrant() {
-                QUADRANT0 => match instr.funct3_c() {
-                    FUNCT3C_ADDI4SPN => {
-                        if instr.nzuimm() == 0 {
-                            return illegal_instr;
-                        }
-                        self.regs
-                            .set(instr.rd_c(), self.regs.get(2).wrapping_add(instr.nzuimm()));
-                    }
-                    FUNCT3C_FLD => {
-                        if !self.csrs.fp_enabled() {
-                            return illegal_instr;
-                        }
-                        let val =
-                            self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
-                        self.fregs.set(instr.rd_c(), val);
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT3C_LW => {
-                        let val =
-                            sext32(self.load(rs1.wrapping_add(instr.imm_w_c()), 4, Access::Load)?);
-                        self.regs.set(instr.rd_c(), val);
-                    }
-                    FUNCT3C_FSD => {
-                        if !self.csrs.fp_enabled() {
-                            return illegal_instr;
-                        }
-                        self.store(
-                            rs1.wrapping_add(instr.imm_d_c()),
-                            8,
-                            self.fregs.get(instr.rs2_c()),
-                        )?;
-                    }
-                    FUNCT3C_SW => self.store(rs1.wrapping_add(instr.imm_w_c()), 4, rs2)?,
-                    FUNCT3C_LD => {
-                        let val =
-                            self.load(rs1.wrapping_add(instr.imm_d_c()), 8, Access::Load)?;
-                        self.regs.set(instr.rd_c(), val);
-                    }
-                    FUNCT3C_SD => self.store(rs1.wrapping_add(instr.imm_d_c()), 8, rs2)?,
-                    FUNCT3C_ZCB => match instr.funct6_c() {
-                        FUNCT6C_LBU => {
-                            let val = self.load(
-                                rs1.wrapping_add(instr.imm_byte_c()),
-                                1,
-                                Access::Load,
-                            )?;
-                            self.regs.set(instr.rd_c(), val);
-                        }
-                        FUNCT6C_LH => {
-                            let raw = self.load(
-                                rs1.wrapping_add(instr.imm_half_c()),
-                                2,
-                                Access::Load,
-                            )?;
-                            let val = if ((instr.0 >> 6) & 1) == 1 {
-                                sext(raw, 16) as u64
-                            } else {
-                                raw
-                            };
-                            self.regs.set(instr.rd_c(), val);
-                        }
-                        FUNCT6C_SB => self.store(rs1.wrapping_add(instr.imm_byte_c()), 1, rs2)?,
-                        FUNCT6C_SH => {
-                            if ((instr.0 >> 6) & 1) == 1 {
-                                return illegal_instr;
-                            }
-                            self.store(rs1.wrapping_add(instr.imm_half_c()), 2, rs2)?;
-                        }
-                        _ => return illegal_instr,
-                    },
-                    _ => return illegal_instr,
-                },
-                QUADRANT1 => match instr.funct3_c() {
-                    FUNCT3C_ADDI => self
-                        .regs
-                        .set(instr.rd(), (rd as i64).wrapping_add(instr.nzimm()) as u64),
-                    FUNCT3C_ADDIW => {
-                        if instr.rd() == 0 {
-                            return illegal_instr;
-                        }
-                        self.regs.set(
-                            instr.rd(),
-                            sext32((rd as i64).wrapping_add(instr.nzimm()) as u64),
-                        );
-                    }
-                    FUNCT3C_LI => self.regs.set(instr.rd(), instr.nzimm() as u64),
-                    FUNCT3C_LUI => {
-                        if instr.rd() == 2 {
-                            if instr.imm_addi16_sp_c() == 0 {
-                                return illegal_instr;
-                            }
-                            self.regs.set(
-                                2,
-                                self.regs
-                                    .get(2)
-                                    .wrapping_add(instr.imm_addi16_sp_c() as u64),
-                            );
-                        } else if instr.imm_lui_c() == 0 {
-                            // Only Zcmop (c.mop.1..c.mop.15, odd rd < 16) is valid when
-                            // nzimm == 0; all other nzimm == 0 encodings (including rd=x0)
-                            // are reserved per Zca/Zcmop.
-                            if instr.rd() % 2 == 0 || instr.rd() >= 16 {
-                                return illegal_instr;
-                            }
-                        } else {
-                            self.regs.set(instr.rd(), instr.imm_lui_c() as u64);
-                        }
-                    }
-                    FUNCT3C_ALU => match instr.funct2_cb() {
-                        FUNCT2CB_SRLI => self
-                            .regs
-                            .set(instr.rs1_c(), rs1.wrapping_shr(instr.shamt_c())),
-                        FUNCT2CB_SRAI => self.regs.set(
-                            instr.rs1_c(),
-                            (rs1 as i64).wrapping_shr(instr.shamt_c()) as u64,
-                        ),
-                        FUNCT2CB_ANDI => self.regs.set(instr.rs1_c(), rs1 & (instr.nzimm() as u64)),
-                        _ => match instr.funct2_word_bit() {
-                            FUNCT2_DWORD => match instr.funct2_c() {
-                                FUNCT2C_SUB => self.regs.set(instr.rs1_c(), rs1.wrapping_sub(rs2)),
-                                FUNCT2C_XOR => self.regs.set(instr.rs1_c(), rs1 ^ rs2),
-                                FUNCT2C_OR => self.regs.set(instr.rs1_c(), rs1 | rs2),
-                                FUNCT2C_AND => self.regs.set(instr.rs1_c(), rs1 & rs2),
-                                _ => return illegal_instr,
-                            },
-                            FUNCT2_WORD => match instr.funct2_c() {
-                                FUNCT2C_SUBW => {
-                                    self.regs.set(instr.rs1_c(), sext32(rs1.wrapping_sub(rs2)))
-                                }
-                                FUNCT2C_ADDW => {
-                                    self.regs.set(instr.rs1_c(), sext32(rs1.wrapping_add(rs2)))
-                                }
-                                FUNCT2C_MUL => self.regs.set(instr.rs1_c(), rs1.wrapping_mul(rs2)),
-                                FUNCT2C_UNARY => match instr.funct3_cb() {
-                                    FUNCT3CB_ZEXTB => self.regs.set(instr.rs1_c(), rs1 & 0xff),
-                                    FUNCT3CB_SEXTB => {
-                                        self.regs.set(instr.rs1_c(), sext(rs1, 8) as u64)
-                                    }
-                                    FUNCT3CB_ZEXTH => self.regs.set(instr.rs1_c(), rs1 & 0xffff),
-                                    FUNCT3CB_SEXTH => {
-                                        self.regs.set(instr.rs1_c(), sext(rs1, 16) as u64)
-                                    }
-                                    FUNCT3CB_ZEXTW => {
-                                        self.regs.set(instr.rs1_c(), rs1 & 0xffff_ffff)
-                                    }
-                                    FUNCT3CB_NOT => self.regs.set(instr.rs1_c(), !rs1),
-                                    _ => return illegal_instr,
-                                },
-                                _ => return illegal_instr,
-                            },
-                            _ => return illegal_instr,
-                        },
-                    },
-                    FUNCT3C_J => return Ok(self.pc.wrapping_add(instr.imm_j_c() as u64)),
-                    FUNCT3C_BEQZ => {
-                        if rs1 == 0 {
-                            return Ok(self.pc.wrapping_add(instr.imm_b_c() as u64));
-                        }
-                    }
-                    FUNCT3C_BNEZ => {
-                        if rs1 != 0 {
-                            return Ok(self.pc.wrapping_add(instr.imm_b_c() as u64));
-                        }
-                    }
-                    _ => return illegal_instr,
-                },
-                QUADRANT2 => {
-                    let rs2 = self.regs.get(instr.rs2_cr());
-                    match instr.funct3_c() {
-                        FUNCT3C_SLLI => self.regs.set(instr.rd(), rd.wrapping_shl(instr.shamt_c())),
-                        FUNCT3C_FLDSP => {
-                            if !self.csrs.fp_enabled() {
-                                return illegal_instr;
-                            }
-                            let val = self.load(
-                                self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
-                                8,
-                                Access::Load,
-                            )?;
-                            self.fregs.set(instr.rd(), val);
-                            self.csrs.mark_fp_dirty();
-                        }
-                        FUNCT3C_LWSP => {
-                            if instr.rd() == 0 {
-                                return illegal_instr;
-                            }
-                            let val = sext32(self.load(
-                                self.regs.get(2).wrapping_add(instr.imm_lwsp_c()),
-                                4,
-                                Access::Load,
-                            )?);
-                            self.regs.set(instr.rd(), val);
-                        }
-                        FUNCT3C_LDSP => {
-                            if instr.rd() == 0 {
-                                return illegal_instr;
-                            }
-                            let val = self.load(
-                                self.regs.get(2).wrapping_add(instr.imm_ldsp_c()),
-                                8,
-                                Access::Load,
-                            )?;
-                            self.regs.set(instr.rd(), val);
-                        }
-                        FUNCT3C_FSDSP => {
-                            if !self.csrs.fp_enabled() {
-                                return illegal_instr;
-                            }
-                            self.store(
-                                self.regs.get(2).wrapping_add(instr.imm_sdsp_c()),
-                                8,
-                                self.fregs.get(instr.rs2_cr()),
-                            )?;
-                        }
-                        FUNCT3C_SWSP => {
-                            self.store(self.regs.get(2).wrapping_add(instr.imm_swsp_c()), 4, rs2)?
-                        }
-                        FUNCT3C_SDSP => {
-                            self.store(self.regs.get(2).wrapping_add(instr.imm_sdsp_c()), 8, rs2)?
-                        }
-                        FUNCT3C_CR => {
-                            if ((instr.0 >> 12) & 1) == 0 {
-                                if instr.rs2_cr() != 0 {
-                                    // C.MV
-                                    self.regs.set(instr.rd(), rs2);
-                                } else if instr.rd() != 0 {
-                                    // C.JR
-                                    return Ok(rd & !1);
-                                } else {
-                                    return illegal_instr;
-                                }
-                            } else {
-                                if instr.rs2_cr() != 0 {
-                                    // C.ADD
-                                    self.regs.set(instr.rd(), rd.wrapping_add(rs2));
-                                } else if instr.rd() != 0 {
-                                    // C.JALR
-                                    let target = rd & !1;
-                                    self.regs.set(1, self.pc.wrapping_add(2));
-                                    return Ok(target);
-                                } else {
-                                    return Err(Trap::exception(Exception::Breakpoint, self.pc));
-                                }
-                            }
-                        }
-                        _ => return illegal_instr,
-                    }
-                }
-                _ => {}
-            }
-            return Ok(self.pc.wrapping_add(2));
+            return self.exec_compressed(instr);
         }
-
         match instr.opcode() {
-            OPCODE_LUI => self.regs.set(instr.rd(), sext32(instr.imm_u() as u64)),
-            OPCODE_AUIPC => self.regs.set(
-                instr.rd(),
-                self.pc.wrapping_add(sext32(instr.imm_u() as u64)),
-            ),
-            OPCODE_JAL => {
-                let dest = (self.pc as i64).wrapping_add(instr.imm_j()) as u64;
-                if dest & 0b1 != 0 {
-                    return Err(Trap::exception(Exception::InstrMisalign, dest));
-                }
-                self.regs.set(instr.rd(), self.pc.wrapping_add(4));
-                self.pc = dest;
-                return Ok(self.pc);
-            }
-            OPCODE_JALR => {
-                if instr.funct3() != 0 {
-                    return illegal_instr;
-                }
-                let dest = (rs1 as i64).wrapping_add(instr.imm_i()) as u64 & !1;
-                if dest & 0b1 != 0 {
-                    return Err(Trap::exception(Exception::InstrMisalign, dest));
-                }
-                self.regs.set(instr.rd(), self.pc.wrapping_add(4));
-                self.pc = dest;
-                return Ok(self.pc);
-            }
-            OPCODE_BRANCH => match instr.funct3() {
-                FUNCT3_BEQ => {
-                    if rs1 == rs2 {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                FUNCT3_BNE => {
-                    if rs1 != rs2 {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                FUNCT3_BLT => {
-                    if (rs1 as i64) < (rs2 as i64) {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                FUNCT3_BGE => {
-                    if (rs1 as i64) >= (rs2 as i64) {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                FUNCT3_BLTU => {
-                    if rs1 < rs2 {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                FUNCT3_BGEU => {
-                    if rs1 >= rs2 {
-                        let dest = ((self.pc as i64).wrapping_add(instr.imm_b())) as u64;
-                        if dest & 0b1 != 0 {
-                            return Err(Trap::exception(Exception::InstrMisalign, dest));
-                        }
-                        self.pc = dest;
-                        return Ok(self.pc);
-                    }
-                }
-                _ => return illegal_instr,
-            },
-            OPCODE_LOAD => {
-                let addr = (rs1 as i64).wrapping_add(instr.imm_i()) as u64;
-                let val = match instr.funct3() {
-                    FUNCT3_LB => sext(self.load(addr, 1, Access::Load)?, 8) as u64,
-                    FUNCT3_LH => sext(self.load(addr, 2, Access::Load)?, 16) as u64,
-                    FUNCT3_LW => sext(self.load(addr, 4, Access::Load)?, 32) as u64,
-                    FUNCT3_LD => self.load(addr, 8, Access::Load)?,
-                    FUNCT3_LBU => self.load(addr, 1, Access::Load)?,
-                    FUNCT3_LHU => self.load(addr, 2, Access::Load)?,
-                    FUNCT3_LWU => self.load(addr, 4, Access::Load)?,
-                    _ => return illegal_instr,
-                };
-                self.regs.set(instr.rd(), val);
-            }
-            OPCODE_STORE => match instr.funct3() {
-                FUNCT3_SB => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 1, rs2)?,
-                FUNCT3_SH => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 2, rs2)?,
-                FUNCT3_SW => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 4, rs2)?,
-                FUNCT3_SD => self.store((rs1 as i64).wrapping_add(instr.imm_s()) as u64, 8, rs2)?,
-                _ => return illegal_instr,
-            },
-            OPCODE_OP_IMM => match instr.funct3() {
-                FUNCT3_SLLI => match instr.funct6() {
-                    FUNCT6_SLLI => {
-                        let shift = instr.shamt();
-                        self.regs.set(instr.rd(), rs1 << shift);
-                    }
-                    FUNCT6_BCLRI => self
-                        .regs
-                        .set(instr.rd(), rs1 & !(1 << (instr.shamt() & 63))),
-                    FUNCT6_BSETI => self.regs.set(instr.rd(), rs1 | (1 << (instr.shamt() & 63))),
-                    FUNCT6_BINVI => self.regs.set(instr.rd(), rs1 ^ (1 << (instr.shamt() & 63))),
-                    _ => match instr.funct7() {
-                        FUNCT7_CLZ => match instr.rs2() as u32 {
-                            FUNCT5_CLZ => self.regs.set(instr.rd(), rs1.leading_zeros() as u64),
-                            FUNCT5_CPOP => self.regs.set(instr.rd(), rs1.count_ones() as u64),
-                            FUNCT5_CTZ => self.regs.set(instr.rd(), rs1.trailing_zeros() as u64),
-                            FUNCT5_SEXTB => self.regs.set(instr.rd(), sext(rs1 & 0xff, 8) as u64),
-                            FUNCT5_SEXTH => {
-                                self.regs.set(instr.rd(), sext(rs1 & 0xffff, 16) as u64)
-                            }
-                            _ => return illegal_instr,
-                        },
-                        _ => return illegal_instr,
-                    },
-                },
-                FUNCT3_SLTI => self.regs.set(
-                    instr.rd(),
-                    if (rs1 as i64) < instr.imm_i() {
-                        1
-                    } else {
-                        0
-                    },
-                ),
-                FUNCT3_SLTIU => self
-                    .regs
-                    .set(instr.rd(), if rs1 < instr.imm_i() as u64 { 1 } else { 0 }),
-                FUNCT3_ADDI => self.regs.set(
-                    instr.rd(),
-                    ((rs1 as i64).wrapping_add(instr.imm_i())) as u64,
-                ),
-                FUNCT3_XORI => self.regs.set(instr.rd(), rs1 ^ instr.imm_i() as u64),
-                FUNCT3_ORI => self.regs.set(instr.rd(), rs1 | instr.imm_i() as u64),
-                FUNCT3_ANDI => self.regs.set(instr.rd(), rs1 & instr.imm_i() as u64),
-                FUNCT3_SRLI_SRAI => match instr.funct6() {
-                    FUNCT6_SRLI => self.regs.set(instr.rd(), rs1 >> instr.shamt()),
-                    FUNCT6_SRAI => self
-                        .regs
-                        .set(instr.rd(), (rs1 as i64 >> instr.shamt()) as u64),
-                    FUNCT6_RORI => self.regs.set(instr.rd(), rs1.rotate_right(instr.shamt())),
-                    FUNCT6_BEXTI => self.regs.set(instr.rd(), (rs1 >> (instr.shamt() & 63)) & 1),
-                    _ => match instr.funct12() {
-                        FUNCT12_REV8 => self.regs.set(instr.rd(), rs1.swap_bytes()),
-                        FUNCT12_ORCB => {
-                            let mut result = 0;
-                            for i in 0..8 {
-                                if (rs1 >> (i * 8)) & 0xff != 0 {
-                                    result |= 0xff << (i * 8);
-                                }
-                            }
-                            self.regs.set(instr.rd(), result);
-                        }
-                        _ => return illegal_instr,
-                    },
-                },
-                _ => return illegal_instr,
-            },
-            OPCODE_OP_IMM_32 => match instr.funct3() {
-                FUNCT3_ADDI => self.regs.set(
-                    instr.rd(),
-                    sext32(((rs1 as i64).wrapping_add(instr.imm_i())) as u64),
-                ),
-                FUNCT3_SLLI => match instr.funct6() {
-                    FUNCT6_SLLI => {
-                        // SLLIW reserves imm[5] = 1 (bit 25).
-                        if instr.funct7() != FUNCT7_OP {
-                            return illegal_instr;
-                        }
-                        let shift = instr.shamt();
-                        self.regs.set(instr.rd(), sext32(rs1 << shift));
-                    }
-                    FUNCT6_SLLIUW => self
-                        .regs
-                        .set(instr.rd(), (rs1 as u32 as u64) << instr.shamt()),
-                    _ => match instr.funct7() {
-                        FUNCT7_CLZ => match instr.rs2() as u32 {
-                            FUNCT5_CLZ => self
-                                .regs
-                                .set(instr.rd(), (rs1 as u32).leading_zeros() as u64),
-                            FUNCT5_CPOP => {
-                                self.regs.set(instr.rd(), (rs1 as u32).count_ones() as u64)
-                            }
-                            FUNCT5_CTZ => self
-                                .regs
-                                .set(instr.rd(), (rs1 as u32).trailing_zeros() as u64),
-                            _ => return illegal_instr,
-                        },
-                        _ => return illegal_instr,
-                    },
-                },
-                FUNCT3_SRLI_SRAI => match instr.funct7() {
-                    FUNCT7_SRLI => self
-                        .regs
-                        .set(instr.rd(), sext32(((rs1 as u32) >> instr.shamt()) as u64)),
-                    FUNCT7_SRAI => self
-                        .regs
-                        .set(instr.rd(), (rs1 as i32 >> instr.shamt()) as u64),
-                    FUNCT7_ROTATE => self.regs.set(
-                        instr.rd(),
-                        sext32((rs1 as u32).rotate_right(instr.shamt()) as u64),
-                    ),
-                    _ => return illegal_instr,
-                },
-                _ => return illegal_instr,
-            },
-            OPCODE_OP => match instr.funct7() {
-                FUNCT7_OP => match instr.funct3() {
-                    FUNCT3_ADD => self.regs.set(instr.rd(), rs1.wrapping_add(rs2)),
-                    FUNCT3_SLL => self.regs.set(instr.rd(), rs1 << (rs2 & 0x3f)),
-                    FUNCT3_SLT => self
-                        .regs
-                        .set(instr.rd(), if (rs1 as i64) < (rs2 as i64) { 1 } else { 0 }),
-                    FUNCT3_SLTU => self.regs.set(instr.rd(), if rs1 < rs2 { 1 } else { 0 }),
-                    FUNCT3_XOR => self.regs.set(instr.rd(), rs1 ^ rs2),
-                    FUNCT3_OR => self.regs.set(instr.rd(), rs1 | rs2),
-                    FUNCT3_SRL => self.regs.set(instr.rd(), rs1 >> (rs2 & 0x3f)),
-                    FUNCT3_AND => self.regs.set(instr.rd(), rs1 & rs2),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_OP_ALT => match instr.funct3() {
-                    FUNCT3_SUB => self.regs.set(instr.rd(), rs1.wrapping_sub(rs2)),
-                    FUNCT3_SRA => self
-                        .regs
-                        .set(instr.rd(), ((rs1 as i64) >> (rs2 & 0x3f)) as u64),
-                    FUNCT3_ANDN => self.regs.set(instr.rd(), rs1 & !rs2),
-                    FUNCT3_ORN => self.regs.set(instr.rd(), rs1 | !rs2),
-                    FUNCT3_XNOR => self.regs.set(instr.rd(), !(rs1 ^ rs2)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_MULDIV => match instr.funct3() {
-                    FUNCT3_MUL => self.regs.set(instr.rd(), rs1.wrapping_mul(rs2)),
-                    FUNCT3_MULH => self.regs.set(
-                        instr.rd(),
-                        (((rs1 as i64 as i128).wrapping_mul(rs2 as i64 as i128)) >> 64) as u64,
-                    ),
-                    FUNCT3_MULHSU => self.regs.set(
-                        instr.rd(),
-                        (((rs1 as i64 as i128).wrapping_mul(rs2 as i128)) >> 64) as u64,
-                    ),
-                    FUNCT3_MULHU => self.regs.set(
-                        instr.rd(),
-                        (((rs1 as u128).wrapping_mul(rs2 as u128)) >> 64) as u64,
-                    ),
-                    FUNCT3_DIV => self.regs.set(
-                        instr.rd(),
-                        if rs2 == 0 {
-                            u64::MAX
-                        } else if rs1 == (1 << 63) && rs2 == u64::MAX {
-                            rs1
-                        } else {
-                            ((rs1 as i64).wrapping_div(rs2 as i64)) as u64
-                        },
-                    ),
-                    FUNCT3_DIVU => self.regs.set(
-                        instr.rd(),
-                        if rs2 == 0 {
-                            u64::MAX
-                        } else {
-                            rs1.wrapping_div(rs2)
-                        },
-                    ),
-                    FUNCT3_REM => self.regs.set(
-                        instr.rd(),
-                        if rs2 == 0 {
-                            rs1
-                        } else if rs1 == (1 << 63) && rs2 == u64::MAX {
-                            0
-                        } else {
-                            ((rs1 as i64).wrapping_rem(rs2 as i64)) as u64
-                        },
-                    ),
-                    FUNCT3_REMU => self.regs.set(
-                        instr.rd(),
-                        if rs2 == 0 { rs1 } else { rs1.wrapping_rem(rs2) },
-                    ),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_SHADD => match instr.funct3() {
-                    FUNCT3_SH1ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 1)),
-                    FUNCT3_SH2ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 2)),
-                    FUNCT3_SH3ADD => self.regs.set(instr.rd(), rs2.wrapping_add(rs1 << 3)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_ROTATE => match instr.funct3() {
-                    FUNCT3_ROL => self
-                        .regs
-                        .set(instr.rd(), rs1.rotate_left((rs2 & 0x3f) as u32)),
-                    FUNCT3_ROR => self
-                        .regs
-                        .set(instr.rd(), rs1.rotate_right((rs2 & 0x3f) as u32)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_MINMAX => match instr.funct3() {
-                    FUNCT3_MAX => self.regs.set(
-                        instr.rd(),
-                        if (rs1 as i64) > (rs2 as i64) {
-                            rs1
-                        } else {
-                            rs2
-                        },
-                    ),
-                    FUNCT3_MAXU => self.regs.set(instr.rd(), if rs1 > rs2 { rs1 } else { rs2 }),
-                    FUNCT3_MIN => self.regs.set(
-                        instr.rd(),
-                        if (rs1 as i64) < (rs2 as i64) {
-                            rs1
-                        } else {
-                            rs2
-                        },
-                    ),
-                    FUNCT3_MINU => self.regs.set(instr.rd(), if rs1 < rs2 { rs1 } else { rs2 }),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_BCLR_BEXT => match instr.funct3() {
-                    FUNCT3_BCLR => self.regs.set(instr.rd(), rs1 & !(1 << (rs2 & 63))),
-                    FUNCT3_BEXT => self.regs.set(instr.rd(), (rs1 >> (rs2 & 63)) & 1),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_BSET => {
-                    if instr.funct3() != FUNCT3_BSET {
-                        return illegal_instr;
-                    }
-                    self.regs.set(instr.rd(), rs1 | (1 << (rs2 & 63)));
-                }
-                FUNCT7_BINV => {
-                    if instr.funct3() != FUNCT3_BINV {
-                        return illegal_instr;
-                    }
-                    self.regs.set(instr.rd(), rs1 ^ (1 << (rs2 & 63)));
-                }
-                FUNCT7_ZICOND => match instr.funct3() {
-                    FUNCT3_CZERO_EQZ => self.regs.set(instr.rd(), if rs2 == 0 { 0 } else { rs1 }),
-                    FUNCT3_CZERO_NEZ => self.regs.set(instr.rd(), if rs2 != 0 { 0 } else { rs1 }),
-                    _ => return illegal_instr,
-                },
-                _ => return illegal_instr,
-            },
-            OPCODE_OP_32 => match instr.funct7() {
-                FUNCT7_OP => match instr.funct3() {
-                    FUNCT3_ADD => self.regs.set(instr.rd(), sext32(rs1.wrapping_add(rs2))),
-                    FUNCT3_SLL => self.regs.set(instr.rd(), sext32(rs1 << (rs2 & 0x1f))),
-                    FUNCT3_SRL => self
-                        .regs
-                        .set(instr.rd(), sext32(((rs1 as u32) >> (rs2 & 0x1f)) as u64)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_OP_ALT => match instr.funct3() {
-                    FUNCT3_SUB => self.regs.set(instr.rd(), sext32(rs1.wrapping_sub(rs2))),
-                    FUNCT3_SRA => self
-                        .regs
-                        .set(instr.rd(), sext32(((rs1 as i32) >> (rs2 & 0x1f)) as u64)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_MULDIV => match instr.funct3() {
-                    FUNCT3_MUL => self.regs.set(
-                        instr.rd(),
-                        sext32((rs1 as u32).wrapping_mul(rs2 as u32) as u64),
-                    ),
-                    FUNCT3_DIV => self.regs.set(
-                        instr.rd(),
-                        if (rs2 as i32) == 0 {
-                            u64::MAX
-                        } else if (rs1 as i32) == i32::MIN && (rs2 as i32) == -1 {
-                            sext32(rs1)
-                        } else {
-                            (rs1 as i32).wrapping_div(rs2 as i32) as u64
-                        },
-                    ),
-                    FUNCT3_DIVU => self.regs.set(
-                        instr.rd(),
-                        if rs2 as u32 == 0 {
-                            u64::MAX
-                        } else {
-                            sext32((rs1 as u32).wrapping_div(rs2 as u32) as u64)
-                        },
-                    ),
-                    FUNCT3_REM => self.regs.set(
-                        instr.rd(),
-                        if (rs2 as i32) == 0 {
-                            sext32(rs1)
-                        } else if (rs1 as i32) == i32::MIN && (rs2 as i32) == -1 {
-                            0
-                        } else {
-                            sext32((rs1 as i32).wrapping_rem(rs2 as i32) as u64)
-                        },
-                    ),
-                    FUNCT3_REMU => self.regs.set(
-                        instr.rd(),
-                        if (rs2 as u32) == 0 {
-                            sext32(rs1)
-                        } else {
-                            sext32((rs1 as u32).wrapping_rem(rs2 as u32) as u64)
-                        },
-                    ),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_ADDUW => match instr.funct3() {
-                    FUNCT3_ADDUW => self
-                        .regs
-                        .set(instr.rd(), (rs1 as u32 as u64).wrapping_add(rs2)),
-                    FUNCT3_ZEXTH => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        self.regs.set(instr.rd(), rs1 as u16 as u64);
-                    }
-                    _ => return illegal_instr,
-                },
-                FUNCT7_SHADD => match instr.funct3() {
-                    FUNCT3_SH1ADD => self
-                        .regs
-                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 1)),
-                    FUNCT3_SH2ADD => self
-                        .regs
-                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 2)),
-                    FUNCT3_SH3ADD => self
-                        .regs
-                        .set(instr.rd(), rs2.wrapping_add((rs1 as u32 as u64) << 3)),
-                    _ => return illegal_instr,
-                },
-                FUNCT7_ROTATE => match instr.funct3() {
-                    FUNCT3_ROL => self.regs.set(
-                        instr.rd(),
-                        sext32((rs1 as u32).rotate_left(rs2 as u32 & 0x1f) as u64),
-                    ),
-                    FUNCT3_ROR => self.regs.set(
-                        instr.rd(),
-                        sext32((rs1 as u32).rotate_right(rs2 as u32 & 0x1f) as u64),
-                    ),
-                    _ => return illegal_instr,
-                },
-                _ => return illegal_instr,
-            },
-            OPCODE_LOAD_FP => {
-                if !self.csrs.fp_enabled() {
-                    return illegal_instr;
-                }
-                let addr = rs1.wrapping_add(instr.imm_i() as u64);
-                let val = match instr.funct3() {
-                    FUNCT3_FLH => nan_box_f16(self.load(addr, 2, Access::Load)? as u16),
-                    FUNCT3_FLW => nan_box_f32(self.load(addr, 4, Access::Load)? as u32),
-                    FUNCT3_FLD => self.load(addr, 8, Access::Load)?,
-                    _ => return illegal_instr,
-                };
-                self.fregs.set(instr.rd(), val);
-                self.csrs.mark_fp_dirty();
-            }
-            OPCODE_STORE_FP => {
-                if !self.csrs.fp_enabled() {
-                    return illegal_instr;
-                }
-                let addr = rs1.wrapping_add(instr.imm_s() as u64);
-                let len = match instr.funct3() {
-                    FUNCT3_FSH => 2,
-                    FUNCT3_FSW => 4,
-                    FUNCT3_FSD => 8,
-                    _ => return illegal_instr,
-                };
-                self.store(addr, len, self.fregs.get(instr.rs2()))?;
-            }
-            OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB | OPCODE_NMADD => {
-                if !self.csrs.fp_enabled() {
-                    return illegal_instr;
-                }
-                let frm = (self.csrs.regs[FCSR as usize] >> FRM_SHIFT) & FRM_MASK;
-                match instr.fmt() {
-                    FMT_S => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let b = unbox_f32(self.fregs.get(instr.rs2()));
-                        let c = unbox_f32(self.fregs.get(instr.rs3()));
-                        let res = match instr.opcode() {
-                            OPCODE_MADD => fmadd_s(a, b, c, rm),
-                            OPCODE_MSUB => fmsub_s(a, b, c, rm),
-                            OPCODE_NMSUB => fnmsub_s(a, b, c, rm),
-                            OPCODE_NMADD => fnmadd_s(a, b, c, rm),
-                            _ => unreachable!(),
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FMT_D => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = self.fregs.get(instr.rs1());
-                        let b = self.fregs.get(instr.rs2());
-                        let c = self.fregs.get(instr.rs3());
-                        let res = match instr.opcode() {
-                            OPCODE_MADD => fmadd_d(a, b, c, rm),
-                            OPCODE_MSUB => fmsub_d(a, b, c, rm),
-                            OPCODE_NMSUB => fnmsub_d(a, b, c, rm),
-                            OPCODE_NMADD => fnmadd_d(a, b, c, rm),
-                            _ => unreachable!(),
-                        };
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    _ => return illegal_instr,
-                }
-            }
-            OPCODE_OP_FP => {
-                if !self.csrs.fp_enabled() {
-                    return illegal_instr;
-                }
-                let frm = (self.csrs.regs[FCSR as usize] >> FRM_SHIFT) & FRM_MASK;
-                match instr.funct7() {
-                    FUNCT7_FADDS | FUNCT7_FSUBS | FUNCT7_FMULS | FUNCT7_FDIVS => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let b = unbox_f32(self.fregs.get(instr.rs2()));
-                        let res = match instr.funct7() {
-                            FUNCT7_FADDS => fadd_s(a, b, rm),
-                            FUNCT7_FSUBS => fsub_s(a, b, rm),
-                            FUNCT7_FMULS => fmul_s(a, b, rm),
-                            FUNCT7_FDIVS => fdiv_s(a, b, rm),
-                            _ => unreachable!(),
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FADDD | FUNCT7_FSUBD | FUNCT7_FMULD | FUNCT7_FDIVD => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = self.fregs.get(instr.rs1());
-                        let b = self.fregs.get(instr.rs2());
-                        let res = match instr.funct7() {
-                            FUNCT7_FADDD => fadd_d(a, b, rm),
-                            FUNCT7_FSUBD => fsub_d(a, b, rm),
-                            FUNCT7_FMULD => fmul_d(a, b, rm),
-                            FUNCT7_FDIVD => fdiv_d(a, b, rm),
-                            _ => unreachable!(),
-                        };
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FSQRTS => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let res = fsqrt_s(a, rm);
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FSQRTD => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = self.fregs.get(instr.rs1());
-                        let res = fsqrt_d(a, rm);
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FSGNJS => {
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let b = unbox_f32(self.fregs.get(instr.rs2()));
-                        let bits = match instr.funct3() {
-                            FUNCT3_FSGNJ => fsgnj_s(a, b),
-                            FUNCT3_FSGNJN => fsgnjn_s(a, b),
-                            FUNCT3_FSGNJX => fsgnjx_s(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(bits));
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FSGNJD => {
-                        let a = self.fregs.get(instr.rs1());
-                        let b = self.fregs.get(instr.rs2());
-                        let bits = match instr.funct3() {
-                            FUNCT3_FSGNJ => fsgnj_d(a, b),
-                            FUNCT3_FSGNJN => fsgnjn_d(a, b),
-                            FUNCT3_FSGNJX => fsgnjx_d(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), bits);
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FMINMAXS => {
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let b = unbox_f32(self.fregs.get(instr.rs2()));
-                        let res = match instr.funct3() {
-                            FUNCT3_FMIN => fmin_s(a, b),
-                            FUNCT3_FMAX => fmax_s(a, b),
-                            FUNCT3_FMINM => fminm_s(a, b),
-                            FUNCT3_FMAXM => fmaxm_s(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FMINMAXD => {
-                        let a = self.fregs.get(instr.rs1());
-                        let b = self.fregs.get(instr.rs2());
-                        let res = match instr.funct3() {
-                            FUNCT3_FMIN => fmin_d(a, b),
-                            FUNCT3_FMAX => fmax_d(a, b),
-                            FUNCT3_FMINM => fminm_d(a, b),
-                            FUNCT3_FMAXM => fmaxm_d(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FCVT_S_FP => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let res = match instr.rs2() {
-                            RS2_FCVT_D => fcvt_s_d(self.fregs.get(instr.rs1()), rm),
-                            // Widening f16 -> f32 is always exact, but reserved rm still traps.
-                            RS2_FCVT_H => fcvt_s_h(unbox_f16(self.fregs.get(instr.rs1()))),
-                            RS2_FROUND => fround_s(unbox_f32(self.fregs.get(instr.rs1())), rm),
-                            RS2_FROUNDNX => froundnx_s(unbox_f32(self.fregs.get(instr.rs1())), rm),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FCVT_D_FP => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let res = match instr.rs2() {
-                            RS2_FCVT_S => fcvt_d_s(unbox_f32(self.fregs.get(instr.rs1()))),
-                            RS2_FCVT_H => fcvt_d_h(unbox_f16(self.fregs.get(instr.rs1()))),
-                            RS2_FROUND => fround_d(self.fregs.get(instr.rs1()), rm),
-                            RS2_FROUNDNX => froundnx_d(self.fregs.get(instr.rs1()), rm),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FCVT_H_FP => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let res = match instr.rs2() {
-                            RS2_FCVT_S => fcvt_h_s(unbox_f32(self.fregs.get(instr.rs1())), rm),
-                            RS2_FCVT_D => fcvt_h_d(self.fregs.get(instr.rs1()), rm),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f16(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FCMPS => {
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let b = unbox_f32(self.fregs.get(instr.rs2()));
-                        let res = match instr.funct3() {
-                            FUNCT3_FLE => fle_s(a, b),
-                            FUNCT3_FLT => flt_s(a, b),
-                            FUNCT3_FEQ => feq_s(a, b),
-                            FUNCT3_FLEQ => fleq_s(a, b),
-                            FUNCT3_FLTQ => fltq_s(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.regs.set(instr.rd(), res.value);
-                        self.accrue_fflags(res.flags);
-                    }
-                    FUNCT7_FCMPD => {
-                        let a = self.fregs.get(instr.rs1());
-                        let b = self.fregs.get(instr.rs2());
-                        let res = match instr.funct3() {
-                            FUNCT3_FLE => fle_d(a, b),
-                            FUNCT3_FLT => flt_d(a, b),
-                            FUNCT3_FEQ => feq_d(a, b),
-                            FUNCT3_FLEQ => fleq_d(a, b),
-                            FUNCT3_FLTQ => fltq_d(a, b),
-                            _ => return illegal_instr,
-                        };
-                        self.regs.set(instr.rd(), res.value);
-                        self.accrue_fflags(res.flags);
-                    }
-                    FUNCT7_FCVT_INT_S => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let a = unbox_f32(self.fregs.get(instr.rs1()));
-                        let res = match instr.rs2() {
-                            RS2_FCVT_W => fcvt_w_s(a, rm),
-                            RS2_FCVT_WU => fcvt_wu_s(a, rm),
-                            RS2_FCVT_L => fcvt_l_s(a, rm),
-                            RS2_FCVT_LU => fcvt_lu_s(a, rm),
-                            _ => return illegal_instr,
-                        };
-                        self.regs.set(instr.rd(), res.value);
-                        self.accrue_fflags(res.flags);
-                    }
-                    FUNCT7_FCVT_INT_D => {
-                        let a = self.fregs.get(instr.rs1());
-                        let res = if instr.rs2() == RS2_FCVTMOD_W {
-                            // Zfa requires rm to be statically encoded as RTZ; any other rm
-                            // (including DYN, even when frm == RTZ) is reserved and must trap.
-                            if instr.rm() != RM_RTZ {
-                                return illegal_instr;
-                            }
-                            fcvtmod_w_d(a)
-                        } else {
-                            let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                                return illegal_instr;
-                            };
-                            match instr.rs2() {
-                                RS2_FCVT_W => fcvt_w_d(a, rm),
-                                RS2_FCVT_WU => fcvt_wu_d(a, rm),
-                                RS2_FCVT_L => fcvt_l_d(a, rm),
-                                RS2_FCVT_LU => fcvt_lu_d(a, rm),
-                                _ => return illegal_instr,
-                            }
-                        };
-                        self.regs.set(instr.rd(), res.value);
-                        self.accrue_fflags(res.flags);
-                    }
-                    FUNCT7_FCVT_S_INT => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let res = match instr.rs2() {
-                            RS2_FCVT_W => fcvt_s_w(rs1, rm),
-                            RS2_FCVT_WU => fcvt_s_wu(rs1, rm),
-                            RS2_FCVT_L => fcvt_s_l(rs1, rm),
-                            RS2_FCVT_LU => fcvt_s_lu(rs1, rm),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(res.bits));
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FCVT_D_INT => {
-                        let Some(rm) = RoundingMode::resolve(instr.rm(), frm) else {
-                            return illegal_instr;
-                        };
-                        let res = match instr.rs2() {
-                            RS2_FCVT_W => fcvt_d_w(rs1, rm),
-                            RS2_FCVT_WU => fcvt_d_wu(rs1, rm),
-                            RS2_FCVT_L => fcvt_d_l(rs1, rm),
-                            RS2_FCVT_LU => fcvt_d_lu(rs1, rm),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), res.bits);
-                        self.csrs.regs[FCSR as usize] |= res.flags;
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FMVXW_FCLASS => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        match instr.funct3() {
-                            FUNCT3_FMVXW => {
-                                self.regs.set(instr.rd(), sext32(self.fregs.get(instr.rs1())));
-                            }
-                            FUNCT3_FCLASS => {
-                                let a = unbox_f32(self.fregs.get(instr.rs1()));
-                                self.regs.set(instr.rd(), fclass_s(a));
-                            }
-                            _ => return illegal_instr,
-                        }
-                    }
-                    FUNCT7_FMVXD_FCLASS => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        match instr.funct3() {
-                            FUNCT3_FMVXD => {
-                                self.regs.set(instr.rd(), self.fregs.get(instr.rs1()));
-                            }
-                            FUNCT3_FCLASS => {
-                                let a = self.fregs.get(instr.rs1());
-                                self.regs.set(instr.rd(), fclass_d(a));
-                            }
-                            _ => return illegal_instr,
-                        }
-                    }
-                    FUNCT7_FMVXH => {
-                        // Zfhmin implements FMV.X.H only; FCLASS.H (funct3 = 0b001) requires full Zfh.
-                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVXH {
-                            return illegal_instr;
-                        }
-                        self.regs
-                            .set(instr.rd(), sext16(self.fregs.get(instr.rs1())));
-                    }
-                    FUNCT7_FMVWX => {
-                        if instr.funct3() != FUNCT3_FMVWX {
-                            return illegal_instr;
-                        }
-                        let bits = match instr.rs2() {
-                            0 => rs1 as u32,
-                            RS2_FLI => fli_s(instr.rs1()),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), nan_box_f32(bits));
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FMVDX => {
-                        if instr.funct3() != FUNCT3_FMVDX {
-                            return illegal_instr;
-                        }
-                        let bits = match instr.rs2() {
-                            0 => rs1,
-                            RS2_FLI => fli_d(instr.rs1()),
-                            _ => return illegal_instr,
-                        };
-                        self.fregs.set(instr.rd(), bits);
-                        self.csrs.mark_fp_dirty();
-                    }
-                    FUNCT7_FMVHX => {
-                        if instr.rs2() != 0 || instr.funct3() != FUNCT3_FMVHX {
-                            return illegal_instr;
-                        }
-                        self.fregs.set(instr.rd(), nan_box_f16(rs1 as u16));
-                        self.csrs.mark_fp_dirty();
-                    }
-                    _ => return illegal_instr,
-                }
-            }
-            OPCODE_AMO => {
-                // Alignment faults precede translation, but still report the
-                // transformed address in mtval/stval.
-                let misaligned = |cause| {
-                    let (vaddr, _) = self.data_address(rs1);
-                    Err(Trap::exception(cause, vaddr))
-                };
-                let amo_size = || {
-                    Ok(match instr.funct3() {
-                        FUNCT3_AMO_32 => 4,
-                        FUNCT3_AMO_64 => 8,
-                        _ => return illegal_instr,
-                    })
-                };
-                match instr.funct5() {
-                    FUNCT5_LR => {
-                        if instr.rs2() != 0 {
-                            return illegal_instr;
-                        }
-                        let size = amo_size()?;
-                        if !rs1.is_multiple_of(size) {
-                            return misaligned(Exception::LoadMisalign);
-                        }
-                        let val = self.load(rs1, size, Access::Load)?;
-                        let paddr = self.translate(rs1, Access::Load)?;
-                        self.regs
-                            .set(instr.rd(), if size == 4 { sext32(val) } else { val });
-                        self.reserve_size = size;
-                        self.reserve_addr = paddr;
-                        self.reserve_valid = true;
-                    }
-                    FUNCT5_SC => {
-                        let size = amo_size()?;
-                        if !rs1.is_multiple_of(size) {
-                            return misaligned(Exception::StoreMisalign);
-                        }
-                        // Check translation and physical mapping before testing
-                        // the reservation so a failing SC still reports page
-                        // and access faults.
-                        let paddr = self.check_store(rs1, size)?;
-                        let reserve_valid = self.reserve_valid;
-                        let reserve_addr = self.reserve_addr;
-                        let reserve_size = self.reserve_size;
-                        self.reserve_valid = false;
-                        self.reserve_addr = 0;
-                        self.reserve_size = 0;
-                        if reserve_valid
-                            && reserve_size == size
-                            && (reserve_addr & !7) == (paddr & !7)
-                        {
-                            self.store(rs1, size, rs2)?;
-                            self.regs.set(instr.rd(), 0);
-                        } else {
-                            self.regs.set(instr.rd(), 1);
-                        }
-                    }
-                    funct5 => {
-                        let size = amo_size()?;
-                        if !matches!(
-                            funct5,
-                            FUNCT5_AMO_ADD
-                                | FUNCT5_AMO_SWAP
-                                | FUNCT5_AMO_AND
-                                | FUNCT5_AMO_XOR
-                                | FUNCT5_AMO_OR
-                                | FUNCT5_AMO_MAX
-                                | FUNCT5_AMO_MIN
-                                | FUNCT5_AMO_MAXU
-                                | FUNCT5_AMO_MINU
-                        ) {
-                            return illegal_instr;
-                        }
-                        if !rs1.is_multiple_of(size) {
-                            return misaligned(Exception::StoreMisalign);
-                        }
-                        match funct5 {
-                            FUNCT5_AMO_ADD => {
-                                match instr.funct3() {
-                                    FUNCT3_AMO_32 => {
-                                        let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                        self.store(
-                                            rs1,
-                                            size,
-                                            tmp.wrapping_add((rs2 as u32) as u64),
-                                        )?;
-                                        self.regs.set(instr.rd(), tmp);
-                                    }
-                                    FUNCT3_AMO_64 => {
-                                        let tmp = self.load(rs1, size, Access::Store)?;
-                                        self.store(rs1, size, tmp.wrapping_add(rs2))?;
-                                        self.regs.set(instr.rd(), tmp);
-                                    }
-                                    _ => return illegal_instr,
-                                };
-                            }
-                            FUNCT5_AMO_SWAP => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(rs1, size, (rs2 as u32) as u64)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, rs2)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_AND => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(rs1, size, tmp & (rs2 as u32) as u64)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, tmp & rs2)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_XOR => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(rs1, size, tmp ^ (rs2 as u32) as u64)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, tmp ^ rs2)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_OR => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(rs1, size, tmp | (rs2 as u32) as u64)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, tmp | rs2)?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_MAX => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as i32) > (rs2 as i32) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as i64) > (rs2 as i64) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_MIN => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as i32) < (rs2 as i32) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as i64) < (rs2 as i64) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_MAXU => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as u32) > (rs2 as u32) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, if tmp > rs2 { tmp } else { rs2 })?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            FUNCT5_AMO_MINU => match instr.funct3() {
-                                FUNCT3_AMO_32 => {
-                                    let tmp = sext32(self.load(rs1, size, Access::Store)?);
-                                    self.store(
-                                        rs1,
-                                        size,
-                                        if (tmp as u32) < (rs2 as u32) {
-                                            tmp
-                                        } else {
-                                            rs2
-                                        },
-                                    )?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                FUNCT3_AMO_64 => {
-                                    let tmp = self.load(rs1, size, Access::Store)?;
-                                    self.store(rs1, size, if tmp < rs2 { tmp } else { rs2 })?;
-                                    self.regs.set(instr.rd(), tmp);
-                                }
-                                _ => return illegal_instr,
-                            },
-                            _ => return illegal_instr,
-                        }
-                    }
-                }
-            }
-            OPCODE_SYSTEM => match instr.funct3() {
-                0 => match instr.funct12() {
-                    FUNCT12_EBREAK => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        return Err(Trap::exception(Exception::Breakpoint, self.pc));
-                    }
-                    FUNCT12_ECALL => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        let cause = match self.csrs.privilege {
-                            Privilege::Machine => Exception::MEcall,
-                            Privilege::Supervisor => Exception::SEcall,
-                            Privilege::User => Exception::UEcall,
-                        };
-                        return Err(Trap::exception(cause, 0));
-                    }
-                    FUNCT12_SRET => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        if self.csrs.privilege == Privilege::User {
-                            return illegal_instr;
-                        }
-                        // mstatus.TSR keeps S-mode from returning on its own, so that
-                        // M-mode software can step in on every sret.
-                        if self.csrs.privilege == Privilege::Supervisor
-                            && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TSR) != 0
-                        {
-                            return illegal_instr;
-                        }
-                        self.trap_exit(Privilege::Supervisor);
-                        return Ok(self.pc);
-                    }
-                    FUNCT12_MRET => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        if self.csrs.privilege < Privilege::Machine {
-                            return illegal_instr;
-                        }
-                        self.trap_exit(self.csrs.privilege);
-                        return Ok(self.pc);
-                    }
-                    FUNCT12_WRS_NTO => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        // Per Zawrs spec, WRS.NTO completes immediately when no reservation
-                        // is valid or an enabled interrupt is already pending (WFI rules).
-                        let woke =
-                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-                        // A narrowed hart never waits, so it has nothing to trap.
-                        if self.reserve_valid && !woke && self.csrs.isa.is_none() {
-                            // mstatus.TW=1 in any mode below M traps WRS.NTO with IllegalInstr.
-                            if self.csrs.privilege < Privilege::Machine
-                                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
-                            {
-                                return illegal_instr;
-                            }
-                            self.wait = Some(WaitState {
-                                kind: WaitKind::WrsNto,
-                                waited: 0,
-                            });
-                            return Ok(self.pc);
-                        }
-                    }
-                    FUNCT12_WRS_STO => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        // WRS.STO has a short implementation-defined timeout and is
-                        // unaffected by mstatus.TW.
-                        let woke =
-                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-                        if self.reserve_valid && !woke {
-                            self.wait = Some(WaitState {
-                                kind: WaitKind::WrsSto,
-                                waited: 0,
-                            });
-                            return Ok(self.pc);
-                        }
-                    }
-                    FUNCT12_WFI => {
-                        if instr.rs1() != 0 || instr.rd() != 0 {
-                            return illegal_instr;
-                        }
-                        // When S-mode is implemented, WFI is unavailable in U-mode
-                        // (matches `wfi_available_to_user_mode: false` in sail.json).
-                        if self.csrs.privilege == Privilege::User {
-                            return illegal_instr;
-                        }
-                        let woke =
-                            (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-                        if !woke {
-                            // With mstatus.TW=1 in S-mode, use a 0-cycle wait limit.
-                            if self.csrs.privilege == Privilege::Supervisor
-                                && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
-                            {
-                                return illegal_instr;
-                            }
-                            self.wait = Some(WaitState {
-                                kind: WaitKind::Wfi,
-                                waited: 0,
-                            });
-                            return Ok(self.pc);
-                        }
-                    }
-                    FUNCT12_SFENCE_W_INVAL | FUNCT12_SFENCE_INVAL_IR => {
-                        // Supervisor-only ordering fences for Svinval; unlike sinval.vma
-                        // and sfence.vma, these do not trap on mstatus.TVM in S-mode.
-                        if instr.rs1() != 0
-                            || instr.rd() != 0
-                            || self.csrs.privilege < Privilege::Supervisor
-                        {
-                            return illegal_instr;
-                        }
-                    }
-                    _ => match instr.funct7() {
-                        FUNCT7_SFENCE_VMA | FUNCT7_SINVAL_VMA => {
-                            // Illegal in U-mode, or in S-mode when mstatus.TVM=1.
-                            if instr.rd() != 0
-                                || self.csrs.privilege < Privilege::Supervisor
-                                || (self.csrs.privilege == Privilege::Supervisor
-                                    && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TVM) != 0)
-                            {
-                                return illegal_instr;
-                            }
-                            self.tlb.fence(instr.rs1(), rs1, instr.rs2(), rs2);
-                        }
-                        _ => return illegal_instr,
-                    },
-                },
-                FUNCT3_CSRRC => {
-                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
-                    if instr.rs1() != 0 {
-                        self.csrs
-                            .bitclear(instr.funct12() as u16, rs1)
-                            .map_err(with_tval)?;
-                    }
-                    self.regs.set(instr.rd(), old);
-                }
-                FUNCT3_CSRRCI => {
-                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
-                    if instr.rs1() != 0 {
-                        self.csrs
-                            .bitclear(instr.funct12() as u16, instr.rs1() as u64)
-                            .map_err(with_tval)?;
-                    }
-                    self.regs.set(instr.rd(), old);
-                }
-                FUNCT3_CSRRS => {
-                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
-                    if instr.rs1() != 0 {
-                        self.csrs
-                            .bitset(instr.funct12() as u16, rs1)
-                            .map_err(with_tval)?;
-                    }
-                    self.regs.set(instr.rd(), old);
-                }
-                FUNCT3_CSRRSI => {
-                    let old = self.csrs.read(instr.funct12() as u16).map_err(with_tval)?;
-                    if instr.rs1() != 0 {
-                        self.csrs
-                            .bitset(instr.funct12() as u16, instr.rs1() as u64)
-                            .map_err(with_tval)?;
-                    }
-                    self.regs.set(instr.rd(), old);
-                }
-                FUNCT3_CSRRW => {
-                    let old = if instr.rd() != 0 {
-                        self.csrs.read(instr.funct12() as u16).map_err(with_tval)?
-                    } else {
-                        0
-                    };
-                    self.csrs
-                        .write(instr.funct12() as u16, rs1)
-                        .map_err(with_tval)?;
-                    if instr.rd() != 0 {
-                        self.regs.set(instr.rd(), old);
-                    }
-                }
-                FUNCT3_CSRRWI => {
-                    let old = if instr.rd() != 0 {
-                        self.csrs.read(instr.funct12() as u16).map_err(with_tval)?
-                    } else {
-                        0
-                    };
-                    self.csrs
-                        .write(instr.funct12() as u16, instr.rs1() as u64)
-                        .map_err(with_tval)?;
-                    if instr.rd() != 0 {
-                        self.regs.set(instr.rd(), old);
-                    }
-                }
-                FUNCT3_ZIMOP => {
-                    let is_mop_r = (instr.funct12() & ZIMOP_R_FUNCT12_MASK) == ZIMOP_R_FUNCT12_MATCH;
-                    let is_mop_rr =
-                        (instr.funct7() & ZIMOP_RR_FUNCT7_MASK) == ZIMOP_RR_FUNCT7_MATCH;
-                    if !is_mop_r && !is_mop_rr {
-                        return illegal_instr;
-                    }
-                    let value = if self.csrs.zimt && is_mop_rr {
-                        self.exec_tag_instruction(instr, rs1)?
-                    } else {
-                        0
-                    };
-                    self.regs.set(instr.rd(), value);
-                }
-                _ => return illegal_instr,
-            },
-            OPCODE_MISC_MEM => match instr.funct3() {
-                FUNCT3_FENCE | FUNCT3_FENCE_I => {}
-                FUNCT3_CBO => {
-                    if instr.rd() != 0 {
-                        return illegal_instr;
-                    }
-                    match instr.funct12() {
-                        FUNCT12_CBO_INVAL => {
-                            if !self.cbo_permitted(ENVCFG_CBIE_MASK) {
-                                return illegal_instr;
-                            }
-                            self.exec_cbo_manage(rs1)?;
-                        }
-                        FUNCT12_CBO_CLEAN | FUNCT12_CBO_FLUSH => {
-                            if !self.cbo_permitted(ENVCFG_CBCFE) {
-                                return illegal_instr;
-                            }
-                            self.exec_cbo_manage(rs1)?;
-                        }
-                        FUNCT12_CBO_ZERO => {
-                            if !self.cbo_permitted(ENVCFG_CBZE) {
-                                return illegal_instr;
-                            }
-                            self.exec_cbo_zero(rs1)?;
-                        }
-                        _ => return illegal_instr,
-                    }
-                }
-                _ => return illegal_instr,
-            },
-            _ => return illegal_instr,
-        };
-
-        Ok(self.pc.wrapping_add(4))
+            OPCODE_AMO => self.exec_atomic(instr),
+            OPCODE_SYSTEM | OPCODE_MISC_MEM => self.exec_system(instr),
+            OPCODE_LOAD_FP | OPCODE_STORE_FP | OPCODE_MADD | OPCODE_MSUB | OPCODE_NMSUB
+            | OPCODE_NMADD | OPCODE_OP_FP => self.exec_floating(instr),
+            _ => self.exec_integer(instr),
+        }
     }
 
     pub fn pending_interrupt(&self) -> Option<Interrupt> {
@@ -2976,8 +1372,22 @@ mod tests {
             ),
             encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_S as u32, 1, 5, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_D as u32, 1, 6, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_H_FP, RS2_FROUND as u32, 1, RM_RNE, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_H_FP, RS2_FROUNDNX as u32, 1, RM_RNE, 3, OPCODE_OP_FP),
+            encode_r(
+                FUNCT7_FCVT_H_FP,
+                RS2_FROUND as u32,
+                1,
+                RM_RNE,
+                3,
+                OPCODE_OP_FP,
+            ),
+            encode_r(
+                FUNCT7_FCVT_H_FP,
+                RS2_FROUNDNX as u32,
+                1,
+                RM_RNE,
+                3,
+                OPCODE_OP_FP,
+            ),
             // fcmp/fleq/fltq with invalid funct3=3 or 6
             encode_r(FUNCT7_FCMPS, 2, 1, 3, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCMPD, 2, 1, 3, 3, OPCODE_OP_FP),
@@ -2986,8 +1396,22 @@ mod tests {
             // fcvt.{int}.{s,d} with invalid rs2=4, and fcvtmod.w.d with non-RTZ rm
             encode_r(FUNCT7_FCVT_INT_S, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCVT_INT_D, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_INT_D, RS2_FCVTMOD_W as u32, 1, RM_RNE, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FCVT_INT_D, RS2_FCVTMOD_W as u32, 1, RM_DYN, 3, OPCODE_OP_FP),
+            encode_r(
+                FUNCT7_FCVT_INT_D,
+                RS2_FCVTMOD_W as u32,
+                1,
+                RM_RNE,
+                3,
+                OPCODE_OP_FP,
+            ),
+            encode_r(
+                FUNCT7_FCVT_INT_D,
+                RS2_FCVTMOD_W as u32,
+                1,
+                RM_DYN,
+                3,
+                OPCODE_OP_FP,
+            ),
             // fcvt.{s,d}.{int} with invalid rs2=4
             encode_r(FUNCT7_FCVT_S_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FCVT_D_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
@@ -3004,7 +1428,14 @@ mod tests {
             encode_r(FUNCT7_FMVDX, 2, 1, FUNCT3_FMVDX, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVDX, 0, 1, 1, 3, OPCODE_OP_FP),
             encode_r(FUNCT7_FMVDX, RS2_FLI as u32, 1, 1, 3, OPCODE_OP_FP),
-            encode_r(FUNCT7_FMVHX, RS2_FLI as u32, 1, FUNCT3_FMVHX, 3, OPCODE_OP_FP),
+            encode_r(
+                FUNCT7_FMVHX,
+                RS2_FLI as u32,
+                1,
+                FUNCT3_FMVHX,
+                3,
+                OPCODE_OP_FP,
+            ),
             encode_r(FUNCT7_FMVHX, 0, 1, 1, 3, OPCODE_OP_FP),
         ];
         for insn in bad_insns {
@@ -3189,7 +1620,8 @@ mod tests {
         // fcvt.h.s and fcvt.h.d using dynamic rounding mode (RDN).
         hart.csrs.write(FRM, RM_RDN as u64).unwrap();
         hart.csrs.write(FFLAGS, 0).unwrap();
-        hart.fregs.set(8, nan_box_f32(core::f32::consts::PI.to_bits()));
+        hart.fregs
+            .set(8, nan_box_f32(core::f32::consts::PI.to_bits()));
         let fcvt_hs = encode_r(
             FUNCT7_FCVT_H_FP,
             RS2_FCVT_S as u32,
@@ -3276,7 +1708,14 @@ mod tests {
         );
 
         // fli.d loads double-precision min normal (rs1 = 1).
-        let fli_d_insn = encode_r(FUNCT7_FMVDX, RS2_FLI as u32, 1, FUNCT3_FMVDX, 2, OPCODE_OP_FP);
+        let fli_d_insn = encode_r(
+            FUNCT7_FMVDX,
+            RS2_FLI as u32,
+            1,
+            FUNCT3_FMVDX,
+            2,
+            OPCODE_OP_FP,
+        );
         assert_eq!(run(&mut hart, fli_d_insn), Ok(0x8000_0004));
         assert_eq!(hart.fregs.get(2), f64::MIN_POSITIVE.to_bits());
 
@@ -3394,14 +1833,9 @@ mod tests {
         hart.bus.add_ram(0x8000_0000, 0x1000);
         hart.bus
             .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        hart.bus.attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
         hart.bus
-            .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
-        hart.bus.attach_with_irq(
-            UART_BASE,
-            UART_SIZE,
-            UART_IRQ,
-            Box::new(Uart16550::new()),
-        );
+            .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
         hart.sync_bus_state();
 
         // Write `wfi; nop; nop` at 0x8000_0000 and trap vector at 0x8000_0100.
@@ -3417,11 +1851,14 @@ mod tests {
         hart.pc = 0x8000_0000;
         hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
         hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
-        hart.csrs.write(MIE, MIP_MTIP | MIP_MSIP | MIP_MEIP).unwrap();
+        hart.csrs
+            .write(MIE, MIP_MTIP | MIP_MSIP | MIP_MEIP)
+            .unwrap();
 
         // Arm CLINT timer for 4 ticks ahead; WFI should stall until MTIP fires,
         // then resume at pc+4 and take the MachineTimer interrupt.
-        hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 4).unwrap();
+        hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 4)
+            .unwrap();
         for _ in 0..4 {
             hart.step();
             assert!(!hart.trapped);
@@ -3434,7 +1871,10 @@ mod tests {
         assert_eq!(hart.pc, 0x8000_0004);
         hart.step();
         assert!(hart.trapped);
-        assert_eq!(hart.last_trap, Some(Trap::interrupt(Interrupt::MachineTimer)));
+        assert_eq!(
+            hart.last_trap,
+            Some(Trap::interrupt(Interrupt::MachineTimer))
+        );
         assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
         assert_eq!(hart.pc, 0x8000_0100);
 
@@ -3896,8 +2336,12 @@ mod tests {
     fn sv39_walk_fault_modes_superpages_and_mprv() {
         let mut hart = Hart::new();
         hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
-        let (root_pt, l1_pt, l0_pt, data_page) =
-            (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64, 0x8000_3000u64);
+        let (root_pt, l1_pt, l0_pt, data_page) = (
+            0x8000_0000u64,
+            0x8000_1000u64,
+            0x8000_2000u64,
+            0x8000_3000u64,
+        );
         hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
         hart.csrs.privilege = Privilege::Supervisor;
 
@@ -3973,7 +2417,10 @@ mod tests {
             .write(
                 l0_pt + 8,
                 8,
-                make_sv39_pte(data_page, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+                make_sv39_pte(
+                    data_page,
+                    PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D,
+                ),
                 Access::Store,
             )
             .unwrap();
@@ -4054,10 +2501,7 @@ mod tests {
             hart.bus.read(page_b + 0xffc, 4, Access::Load).unwrap(),
             0x5566_7788
         );
-        assert_eq!(
-            hart.bus.read(page_a, 4, Access::Load).unwrap(),
-            0x1122_3344
-        );
+        assert_eq!(hart.bus.read(page_a, 4, Access::Load).unwrap(), 0x1122_3344);
         assert_eq!(hart.load(0x1ffc, 8, Access::Load), Ok(val));
 
         // Cross-page load whose first half is UART and second half is unmapped must fault
@@ -4065,9 +2509,7 @@ mod tests {
         let mut mmio_hart = Hart::new();
         let mut uart = Uart16550::new();
         uart.push_rx(b'K');
-        mmio_hart
-            .bus
-            .attach(UART_BASE, UART_SIZE, Box::new(uart));
+        mmio_hart.bus.attach(UART_BASE, UART_SIZE, Box::new(uart));
         // Read 4 bytes starting at UART_BASE + 0xffe (2 bytes in UART page, 2 bytes unmapped).
         assert_eq!(
             mmio_hart.load(UART_BASE + 0xffe, 4, Access::Load),
@@ -4103,7 +2545,10 @@ mod tests {
         // MRET returning to M-mode preserves MPRV; returning to S-mode clears MPRV.
         hart.csrs.write(MEPC, 0x8000_0004).unwrap();
         hart.csrs
-            .write(MSTATUS, MSTATUS_MPRV | (3 << MSTATUS_MPP_SHIFT) | MSTATUS_MPIE)
+            .write(
+                MSTATUS,
+                MSTATUS_MPRV | (3 << MSTATUS_MPP_SHIFT) | MSTATUS_MPIE,
+            )
             .unwrap();
         hart.pc = 0x8000_0000;
         assert_eq!(hart.execute(), Ok(0x8000_0004));
@@ -4114,7 +2559,10 @@ mod tests {
         // SRET from M-mode succeeds even when TSR=1 and always clears MPRV.
         hart.csrs.write(SEPC, 0x8000_0100).unwrap();
         hart.csrs
-            .write(MSTATUS, MSTATUS_MPRV | MSTATUS_TSR | MSTATUS_SPP | MSTATUS_SPIE)
+            .write(
+                MSTATUS,
+                MSTATUS_MPRV | MSTATUS_TSR | MSTATUS_SPP | MSTATUS_SPIE,
+            )
             .unwrap();
         hart.pc = 0x8000_0004;
         assert_eq!(hart.execute(), Ok(0x8000_0100));
@@ -4156,7 +2604,8 @@ mod tests {
         hart.csrs.write(MIDELEG, 0).unwrap();
         hart.csrs.write(MIE, ALL_INT_MASK).unwrap();
         hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
-        hart.csrs.set_hw_mip(MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP);
+        hart.csrs
+            .set_hw_mip(MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP);
         hart.csrs.write(MIP, MIP_SSIP | MIP_STIP).unwrap();
         assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineExternal));
         hart.csrs.set_hw_mip(MIP_MSIP | MIP_MTIP | MIP_SEIP);
@@ -4176,7 +2625,10 @@ mod tests {
         hart.csrs.write(MIP, MIP_STIP | MIP_LCOFIP).unwrap();
         assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
         hart.csrs.write(MIP, MIP_LCOFIP).unwrap();
-        assert_eq!(hart.pending_interrupt(), Some(Interrupt::LocalCounterOverflow));
+        assert_eq!(
+            hart.pending_interrupt(),
+            Some(Interrupt::LocalCounterOverflow)
+        );
         hart.csrs.write(MIP, MIP_STIP).unwrap();
 
         // Delegated S-mode interrupt is masked in M-mode, gated by SIE in S-mode, always enabled in U-mode.
@@ -4239,7 +2691,10 @@ mod tests {
             encode_i(0x280, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // ORC.B wrong rs2
         ] {
             let (res, _) = exec32(bad, 1, 0);
-            assert_eq!(res, Err(Trap::exception(Exception::IllegalInstr, bad as u64)));
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+            );
         }
 
         // SLLIW reserves bit 25 (shamt >= 32), while SLLI.UW permits 6-bit shamt.
@@ -4295,7 +2750,10 @@ mod tests {
         ] {
             for bad in [base | (1 << 15), base | (1 << 7)] {
                 let (res, _) = exec32(bad, 0, 0);
-                assert_eq!(res, Err(Trap::exception(Exception::IllegalInstr, bad as u64)));
+                assert_eq!(
+                    res,
+                    Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+                );
             }
         }
 
@@ -4545,7 +3003,8 @@ mod tests {
 
         // Writing minstret via CSRRW leaves the written value intact without +1,
         // and mcountinhibit stops mcycle/minstret while time still advances.
-        let csrw_minstret = ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
+        let csrw_minstret =
+            ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
         let nop: u32 = 0x0000_0013;
         let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
         let mut hart = Hart::new();
@@ -4627,7 +3086,13 @@ mod tests {
             encode_cbo(0x005, 1, 0),
         ] {
             assert_eq!(
-                exec_cbo(Privilege::Machine, ENVCFG_WRITE_MASK, ENVCFG_WRITE_MASK, bad, 0x8000_0100),
+                exec_cbo(
+                    Privilege::Machine,
+                    ENVCFG_WRITE_MASK,
+                    ENVCFG_WRITE_MASK,
+                    bad,
+                    0x8000_0100
+                ),
                 Err(Trap::exception(Exception::IllegalInstr, bad as u64))
             );
         }
@@ -4644,7 +3109,13 @@ mod tests {
         // checking an unmapped address.
         for insn in [cbo_inval, cbo_clean, cbo_flush, cbo_zero] {
             assert_eq!(
-                exec_cbo(Privilege::Supervisor, 0, ENVCFG_WRITE_MASK, insn, 0x9000_0000),
+                exec_cbo(
+                    Privilege::Supervisor,
+                    0,
+                    ENVCFG_WRITE_MASK,
+                    insn,
+                    0x9000_0000
+                ),
                 Err(Trap::exception(Exception::IllegalInstr, insn as u64))
             );
         }
@@ -4662,11 +3133,23 @@ mod tests {
             );
         }
         assert_eq!(
-            exec_cbo(Privilege::Supervisor, ENVCFG_CBCFE, 0, cbo_clean, 0x8000_0100),
+            exec_cbo(
+                Privilege::Supervisor,
+                ENVCFG_CBCFE,
+                0,
+                cbo_clean,
+                0x8000_0100
+            ),
             Ok(0x8000_0004)
         );
         assert_eq!(
-            exec_cbo(Privilege::Supervisor, ENVCFG_CBCFE, 0, cbo_flush, 0x8000_0100),
+            exec_cbo(
+                Privilege::Supervisor,
+                ENVCFG_CBCFE,
+                0,
+                cbo_flush,
+                0x8000_0100
+            ),
             Ok(0x8000_0004)
         );
         assert_eq!(
@@ -4808,7 +3291,10 @@ mod tests {
             .write(pt_pa + 2 * PTE_SIZE, 8, code_pte, Access::Store)
             .unwrap();
         hart.csrs
-            .write(SATP, (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_pa >> PAGE_SHIFT))
+            .write(
+                SATP,
+                (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_pa >> PAGE_SHIFT),
+            )
             .unwrap();
         hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
         hart.csrs.write(SENVCFG, ENVCFG_WRITE_MASK).unwrap();
@@ -4938,8 +3424,7 @@ mod tests {
         hart.csrs.regs[SATP as usize] =
             (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000u64 >> PAGE_SHIFT);
         hart.tlb.flush_all();
-        hart.csrs.regs[MSTATUS as usize] =
-            MSTATUS_RESET | MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT);
+        hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT);
         hart.pc = code_pa;
         assert_eq!(
             hart.execute(),
@@ -4994,11 +3479,8 @@ mod tests {
         let sh1add = encode_r(FUNCT7_SHADD, 2, 1, FUNCT3_SH1ADD, 3, OPCODE_OP);
         let andn = encode_r(FUNCT7_OP_ALT, 2, 1, FUNCT3_ANDN, 3, OPCODE_OP);
         let rol = encode_r(FUNCT7_ROTATE, 2, 1, FUNCT3_ROL, 3, OPCODE_OP);
-        let rev8 = (FUNCT12_REV8 << 20)
-            | (1 << 15)
-            | (FUNCT3_SRLI_SRAI << 12)
-            | (3 << 7)
-            | OPCODE_OP_IMM;
+        let rev8 =
+            (FUNCT12_REV8 << 20) | (1 << 15) | (FUNCT3_SRLI_SRAI << 12) | (3 << 7) | OPCODE_OP_IMM;
         let bset = encode_r(FUNCT7_BSET, 2, 1, FUNCT3_BSET, 3, OPCODE_OP);
         let czero_eqz = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_EQZ, 3, OPCODE_OP);
         let c_add = 0x908au32; // c.add x1, x2
@@ -5166,7 +3648,10 @@ mod tests {
         hart.step();
         assert!(hart.trapped);
         assert_eq!(hart.csrs.privilege, Privilege::Machine);
-        assert_eq!(hart.csrs.read(MCAUSE).unwrap(), Exception::IllegalInstr as u64);
+        assert_eq!(
+            hart.csrs.read(MCAUSE).unwrap(),
+            Exception::IllegalInstr as u64
+        );
         assert_eq!(hart.csrs.read(MTVAL).unwrap(), csrr_stimecmp as u64);
 
         // 2. Enable STCE and TM, delegate STI to S-mode, and arm stimecmp in S-mode.
@@ -5174,7 +3659,9 @@ mod tests {
         hart.csrs.write(MCOUNTEREN, 1 << 1).unwrap();
         hart.csrs.write(MIDELEG, MIP_STIP).unwrap();
         hart.csrs.write(MIE, MIP_STIP).unwrap();
-        hart.csrs.write(MSTATUS, MSTATUS_RESET | MSTATUS_SIE).unwrap();
+        hart.csrs
+            .write(MSTATUS, MSTATUS_RESET | MSTATUS_SIE)
+            .unwrap();
         hart.csrs.privilege = Privilege::Supervisor;
 
         // Read reset stimecmp (u64::MAX), then write stimecmp = mtime + 5 and execute WFI.
@@ -5215,7 +3702,9 @@ mod tests {
         // 3. Undelegated STI in M-mode traps to MTVEC when STCE=1, MIE=1, and time >= stimecmp.
         hart.csrs.privilege = Privilege::Machine;
         hart.csrs.write(MIDELEG, 0).unwrap();
-        hart.csrs.write(MSTATUS, MSTATUS_RESET | MSTATUS_MIE).unwrap();
+        hart.csrs
+            .write(MSTATUS, MSTATUS_RESET | MSTATUS_MIE)
+            .unwrap();
         hart.csrs.write(STIMECMP, 0).unwrap();
         hart.pc = 0x8000_000c;
         hart.step();
@@ -5376,7 +3865,10 @@ mod tests {
                 hart.step();
                 if mie_bit != 0 {
                     assert!(hart.trapped);
-                    assert_eq!(hart.last_trap, Some(Trap::interrupt(Interrupt::MachineTimer)));
+                    assert_eq!(
+                        hart.last_trap,
+                        Some(Trap::interrupt(Interrupt::MachineTimer))
+                    );
                     assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
                     assert_eq!(hart.pc, 0x8000_0100);
                 } else {
@@ -5549,8 +4041,7 @@ mod tests {
                             .write(leaf_pte_addr, 8, pte, Access::Store)
                             .unwrap();
 
-                        let legal =
-                            pbmt == PTE_PBMT_PMA || (pbmte && pbmt != PTE_PBMT_RESERVED);
+                        let legal = pbmt == PTE_PBMT_PMA || (pbmte && pbmt != PTE_PBMT_RESERVED);
                         for (access, fault) in accesses {
                             if legal {
                                 assert_eq!(
