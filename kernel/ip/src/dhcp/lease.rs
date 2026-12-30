@@ -39,6 +39,7 @@ pub(super) fn build_lease(
         ip: reply.yiaddr,
         subnet_mask: reply.subnet_mask,
         router: reply.router,
+        dns: reply.dns,
         server_id,
         server_mac,
         renew_at: now.saturating_add(to_us(t1_secs)),

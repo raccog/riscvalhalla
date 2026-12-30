@@ -1,6 +1,6 @@
-//! TCP (RFC 9293) over IPv4: passive open (`listen`/`accept`), full-duplex streaming with
-//! sliding windows, out-of-order reassembly, RTO retransmission, fast retransmit, zero-window
-//! probing, and graceful/reset teardown. No heap allocation.
+//! TCP (RFC 9293) over IPv4: passive open (`listen`/`accept`), active open (`connect`),
+//! full-duplex streaming with sliding windows, out-of-order reassembly, RTO retransmission, fast
+//! retransmit, zero-window probing, and graceful/reset teardown. No heap allocation.
 
 mod connection;
 mod receive;
@@ -12,6 +12,7 @@ use transmit::flush_conn;
 
 use password::Sha256;
 
+use crate::arp::Arp;
 use crate::checksum::Checksum;
 use crate::{Connection, Link, ethernet, ipv4};
 
@@ -71,6 +72,9 @@ pub const CLOSE_TIMEOUT: u64 = 60_000_000;
 const MAX_OOO: usize = 4;
 /// Enough for all connections of a port at once.
 const MAX_PENDING_RSTS: usize = 8;
+/// Ephemeral local port range for outbound connections (RFC 6335).
+const EPHEMERAL_START: u16 = 49152;
+const EPHEMERAL_COUNT: u16 = 16384;
 #[inline]
 fn seq_lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
@@ -93,6 +97,7 @@ fn seq_ge(a: u32, b: u32) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ConnState {
+    SynSent,
     SynReceived,
     Established,
     CloseWait,
@@ -121,7 +126,8 @@ struct TcpConn {
     for_program: bool,
     remote_ip: [u8; 4],
     remote_port: u16,
-    peer_mac: [u8; 6],
+    next_hop: [u8; 4],
+    peer_mac: Option<[u8; 6]>,
     state: ConnState,
     accepted: bool,
     app_closed: bool,
@@ -146,6 +152,7 @@ struct TcpConn {
     ooo_fin: Option<u32>,
 
     // Transmission & timer flags.
+    syn_needed: bool,
     syn_ack_needed: bool,
     ack_needed: bool,
     retransmit_needed: bool,
@@ -171,6 +178,7 @@ struct Listener {
 pub struct Tcp {
     secret: [u8; 24],
     next_generation: usize,
+    next_ephemeral: u16,
     listeners: [Option<Listener>; MAX_LISTENERS],
     connections: [Option<TcpConn>; MAX_CONNECTIONS],
     rsts: [Option<PendingRst>; MAX_PENDING_RSTS],
@@ -189,16 +197,19 @@ impl Tcp {
         let _ = |Self {
                      secret: _,
                      next_generation: _,
+                     next_ephemeral: _,
                      listeners: _,
                      connections: _,
                      rsts: _,
                      rst_head: _,
                      rst_len: _,
                  }: Self| ();
+        let ephemeral_seed = u16::from_le_bytes([secret[0], secret[1]]) % EPHEMERAL_COUNT;
         // SAFETY: these are the parts of what the caller has said is valid.
         unsafe {
             (&raw mut (*place).secret).write(secret);
             (&raw mut (*place).next_generation).write(1);
+            (&raw mut (*place).next_ephemeral).write(EPHEMERAL_START + ephemeral_seed);
             (&raw mut (*place).listeners).write([None; MAX_LISTENERS]);
             // One by one, and each is only its tag.
             let connections = (&raw mut (*place).connections).cast::<Option<TcpConn>>();
@@ -295,20 +306,82 @@ impl Tcp {
         })
     }
 
+    /// Initiates an outbound TCP connection (active open) to `(remote_ip, remote_port)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect(
+        &mut self,
+        our_ip: [u8; 4],
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        next_hop: [u8; 4],
+        peer_mac: Option<[u8; 6]>,
+        for_program: bool,
+        now: u64,
+    ) -> Option<Connection> {
+        if remote_port == 0 || !ipv4::is_unicast(remote_ip) || remote_ip == our_ip {
+            return None;
+        }
+        let local_port = self.alloc_ephemeral_port()?;
+        let idx = self.alloc_outbound_slot(for_program)?;
+        self.acknowledge_last(idx);
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let iss = self.initial_sequence((our_ip, local_port), (remote_ip, remote_port), now);
+        self.open_active(
+            idx,
+            generation,
+            local_port,
+            for_program,
+            remote_ip,
+            remote_port,
+            next_hop,
+            peer_mac,
+            iss,
+            now,
+        );
+        Some(encode_handle(idx, generation))
+    }
+
+    /// Whether an outbound connection is still completing its TCP handshake.
+    pub fn is_connecting(&self, handle: Connection) -> bool {
+        self.conn(handle)
+            .is_some_and(|conn| matches!(conn.state, ConnState::SynSent | ConnState::SynReceived))
+    }
+
+    /// Whether the connection has completed its handshake and is open (or peer-closed with unread
+    /// data).
+    pub fn is_connected(&self, handle: Connection) -> bool {
+        self.conn(handle)
+            .is_some_and(|conn| matches!(conn.state, ConnState::Established | ConnState::CloseWait))
+    }
+
+    /// The local TCP port bound to this connection.
+    pub fn local_port(&self, handle: Connection) -> Option<u16> {
+        self.conn(handle).map(|conn| conn.local_port)
+    }
+
     /// Whether `read` would return something, be it only that no more comes.
     pub fn can_read(&self, from: Connection) -> bool {
         self.conn(from).is_none_or(|conn| {
             conn.rx_len > 0
                 || !matches!(
                     conn.state,
-                    ConnState::Established | ConnState::FinWait1 | ConnState::FinWait2
+                    ConnState::SynSent
+                        | ConnState::SynReceived
+                        | ConnState::Established
+                        | ConnState::FinWait1
+                        | ConnState::FinWait2
                 )
         })
     }
 
-    /// Whether the send buffer has room. That of a connection that is closed has none.
+    /// Whether the send buffer has room. That of a connection that is closed or still connecting
+    /// has none.
     pub fn has_room(&self, to: Connection) -> bool {
-        self.can_write(to) && self.conn(to).is_some_and(|conn| conn.tx_len < TX_BUF_SIZE)
+        self.conn(to).is_some_and(|conn| {
+            matches!(conn.state, ConnState::Established | ConnState::CloseWait)
+                && conn.tx_len < TX_BUF_SIZE
+        })
     }
 
     /// Reads received in-order bytes into `bytes`. Returns `None` if open with no bytes yet, or
@@ -344,13 +417,17 @@ impl Tcp {
             return Some(n);
         }
         match conn.state {
-            ConnState::Established | ConnState::FinWait1 | ConnState::FinWait2 => None,
+            ConnState::SynSent
+            | ConnState::SynReceived
+            | ConnState::Established
+            | ConnState::FinWait1
+            | ConnState::FinWait2 => None,
             _ => Some(0),
         }
     }
 
-    /// Whether `to` is an open connection that can still accept outgoing bytes (even if its send
-    /// buffer is temporarily full).
+    /// Whether `to` is an open (or connecting) connection that has not been closed (distinguishes
+    /// a full send buffer or in-progress handshake from a closed connection when `write` returns 0).
     pub fn can_write(&self, to: Connection) -> bool {
         let Some((idx, generation)) = decode_handle(to) else {
             return false;
@@ -360,7 +437,13 @@ impl Tcp {
         };
         conn.generation == generation
             && !conn.app_closed
-            && matches!(conn.state, ConnState::Established | ConnState::CloseWait)
+            && matches!(
+                conn.state,
+                ConnState::SynSent
+                    | ConnState::SynReceived
+                    | ConnState::Established
+                    | ConnState::CloseWait
+            )
     }
 
     /// Queues as many bytes from `bytes` as fit in the send buffer, returning the count accepted.
@@ -399,6 +482,10 @@ impl Tcp {
         }
         conn.app_closed = true;
         match conn.state {
+            ConnState::SynSent => {
+                conn.enter_closed();
+                self.connections[idx] = None;
+            }
             ConnState::Established => {
                 conn.fin_queued = true;
                 conn.state = ConnState::FinWait1;
@@ -426,11 +513,13 @@ impl Tcp {
         }
     }
 
-    /// Transmits pending RSTs, SYN-ACKs, retransmissions, new data, FINs, and pure ACKs.
+    /// Transmits pending RSTs, SYNs, SYN-ACKs, retransmissions, new data, FINs, and pure ACKs.
+    #[allow(clippy::too_many_arguments)]
     pub fn flush(
         &mut self,
         link: &mut impl Link,
         tx_buf: &mut [u8],
+        arp: &mut Arp,
         own_mac: [u8; 6],
         own_ip: Option<[u8; 4]>,
         ip_id: &mut u16,
@@ -481,6 +570,7 @@ impl Tcp {
                 link,
                 tx_buf,
                 &mut scratch,
+                arp,
                 own_mac,
                 our_ip,
                 ip_id,

@@ -118,3 +118,32 @@ pub fn is_unicast(ip: [u8; 4]) -> bool {
         && ip[0] != 127
         && ip[0] & 0xf0 != 0xe0
 }
+
+/// Whether `a` and `b` lie in the same IPv4 subnet under `mask`.
+pub fn same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
+    (a[0] & mask[0]) == (b[0] & mask[0])
+        && (a[1] & mask[1]) == (b[1] & mask[1])
+        && (a[2] & mask[2]) == (b[2] & mask[2])
+        && (a[3] & mask[3]) == (b[3] & mask[3])
+}
+
+/// Selects the next-hop IPv4 address for a unicast destination `dst` from `own_ip`.
+///
+/// When `subnet_mask` is known and `dst` lies outside our subnet, returns `router` (or `None` if
+/// no valid unicast router is configured). Without a subnet mask, treats `dst` as on-link.
+pub fn next_hop(
+    own_ip: [u8; 4],
+    subnet_mask: Option<[u8; 4]>,
+    router: Option<[u8; 4]>,
+    dst: [u8; 4],
+) -> Option<[u8; 4]> {
+    if !is_unicast(dst) || dst == own_ip {
+        return None;
+    }
+    match subnet_mask {
+        Some(mask) if !same_subnet(own_ip, dst, mask) => {
+            router.filter(|&gw| is_unicast(gw) && gw != own_ip)
+        }
+        _ => Some(dst),
+    }
+}

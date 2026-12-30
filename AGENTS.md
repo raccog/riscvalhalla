@@ -1283,13 +1283,16 @@ make viewer-kernel                               # build it and step through it
   EtherType 0x88b5, with the addresses swapped. `make kernel STACK=echo` builds the kernel with it.
   `tools/board-frames` and most of `make kernel-net-tests` need that.
 - `ip/` is the IP stack: do not add protocols to it unasked. It has the trait `Link`, by which a
-  stack gets and sends frames, and `Stack`, with ARP, IPv4 without fragments, answers to pings, a
-  DHCP client and TCP. It allocates nothing and never waits: `poll` handles all that has come, and
-  says when it has to be called again. TCP only takes connections, on up to 4 ports, and has 8 at
-  once, each with 3 KiB to receive and 5,840 bytes to send, which is four full packets. At most 4 of
-  them are for one port of a program, and 6 for all of these, so whoever visits a program, 2 are
-  left for SSH. A connection that was closed here has a minute to send the rest. The stack takes
-  some 75 KiB, more than a program's stack has, so `Stack::new_in` fills a `static` in place.
+  stack gets and sends frames, and `Stack`, with ARP, IPv4 without fragments (including subnet/gateway
+  next-hop routing), answers to pings, a DHCP client (learning subnet mask, router and DNS server),
+  TCP (both passive `listen`/`accept` and active outbound `connect`), non-blocking UDP sockets, and a
+  DNS client with caching and CNAME following. It allocates nothing and never waits: `poll` handles all
+  that has come, and says when it has to be called again. TCP listens on up to 4 ports and has 8
+  connections at once, each with 3 KiB to receive and 5,840 bytes to send, which is four full packets.
+  At most 4 of them are for one port of a program, and 6 for all of these (inbound or outbound), so
+  whoever visits or connects from a program, 2 are left for SSH. A connection that was closed here has a
+  minute to send the rest. The stack takes some 100 KiB, more than a program's stack has, so
+  `Stack::new_in` fills a `static` in place.
   `IP_ADDRESS=10.1.2.77` at build time sets a fixed address, without DHCP. `make ip-tests` runs its
   tests on the host, with the network in `fake.rs`. The network server uses it unless `STACK=echo`
   is given.

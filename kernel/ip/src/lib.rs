@@ -8,6 +8,7 @@ use core::mem::MaybeUninit;
 pub mod arp;
 pub mod checksum;
 pub mod dhcp;
+pub mod dns;
 pub mod ethernet;
 #[cfg(test)]
 mod fake;
@@ -19,7 +20,9 @@ pub mod tcp;
 mod tests;
 pub mod udp;
 
+pub use dns::{DnsError, DnsQuery, DnsResult};
 pub use link::{Buffer, FRAME, Link};
+pub use udp::UdpSocket;
 
 /// Optional fixed IPv4 address set at build time (e.g. `IP_ADDRESS=10.1.2.77`). When unset, the
 /// stack acquires an address via DHCP.
@@ -38,17 +41,22 @@ pub struct Connection(pub usize);
 pub struct Stack {
     mac: [u8; 6],
     address: Option<[u8; 4]>,
+    static_subnet_mask: Option<[u8; 4]>,
+    static_router: Option<[u8; 4]>,
+    static_dns_server: Option<[u8; 4]>,
     ip_id: u16,
     arp: arp::Arp,
     dhcp: dhcp::Dhcp,
     tcp: tcp::Tcp,
+    udp: udp::Udp,
+    dns: dns::Dns,
     frame: Buffer,
     tx: Buffer,
     tx_len: usize,
 }
 
-// Most of it is the buffers of TCP. The network server has it in its .bss.
-const _: () = assert!(size_of::<Stack>() <= 80 * 1024);
+// Most of it is the buffers of TCP and UDP. The network server has it in its .bss.
+const _: () = assert!(size_of::<Stack>() <= 112 * 1024);
 
 impl Stack {
     /// Fills `place`, as it is larger than the stack of a program. Any function that returned it would have
@@ -64,10 +72,15 @@ impl Stack {
         let _ = |Self {
                      mac: _,
                      address: _,
+                     static_subnet_mask: _,
+                     static_router: _,
+                     static_dns_server: _,
                      ip_id: _,
                      arp: _,
                      dhcp: _,
                      tcp: _,
+                     udp: _,
+                     dns: _,
                      frame: _,
                      tx: _,
                      tx_len: _,
@@ -76,10 +89,15 @@ impl Stack {
         unsafe {
             (&raw mut (*this).mac).write(mac);
             (&raw mut (*this).address).write(FIXED_ADDRESS);
+            (&raw mut (*this).static_subnet_mask).write(None);
+            (&raw mut (*this).static_router).write(None);
+            (&raw mut (*this).static_dns_server).write(None);
             (&raw mut (*this).ip_id).write(ids as u16);
             (&raw mut (*this).arp).write(arp::Arp::new());
             (&raw mut (*this).dhcp).write(dhcp::Dhcp::new(mac, ids, FIXED_ADDRESS.is_none()));
             tcp::Tcp::write_to(&raw mut (*this).tcp, secret.try_into().unwrap());
+            udp::Udp::write_to(&raw mut (*this).udp, (ids >> 16) as u16);
+            dns::Dns::write_to(&raw mut (*this).dns, ids.rotate_left(23));
             (&raw mut (*this).frame).write(Buffer([0; FRAME]));
             (&raw mut (*this).tx).write(Buffer([0; FRAME]));
             (&raw mut (*this).tx_len).write(0);
@@ -129,11 +147,35 @@ impl Stack {
             self.apply_address(None);
         }
         self.tcp.advance_time(now);
+        self.dns.advance_time(now);
         self.flush_dhcp(link, now);
         if self.tx_len == 0 {
             self.tcp.flush(
                 link,
                 &mut self.tx.0,
+                &mut self.arp,
+                self.mac,
+                self.address,
+                &mut self.ip_id,
+                now,
+            );
+        }
+        if self.tx_len == 0 {
+            self.udp.flush(
+                link,
+                &mut self.tx.0,
+                &mut self.arp,
+                self.mac,
+                self.address,
+                &mut self.ip_id,
+                now,
+            );
+        }
+        if self.tx_len == 0 {
+            self.dns.flush(
+                link,
+                &mut self.tx.0,
+                &mut self.arp,
                 self.mac,
                 self.address,
                 &mut self.ip_id,
@@ -145,10 +187,13 @@ impl Stack {
         }
         earliest(
             earliest(
-                self.arp.next_timer(self.address, now),
-                self.dhcp.next_timer(now),
+                earliest(
+                    self.arp.next_timer(self.address, now),
+                    self.dhcp.next_timer(now),
+                ),
+                self.tcp.next_timer(now),
             ),
-            self.tcp.next_timer(now),
+            earliest(self.udp.next_timer(now), self.dns.next_timer(now)),
         )
     }
 
@@ -157,14 +202,42 @@ impl Stack {
         self.address
     }
 
-    /// Subnet mask learned from DHCP, if any.
+    /// Subnet mask (static override, or learned from DHCP).
     pub fn subnet_mask(&self) -> Option<[u8; 4]> {
-        self.dhcp.lease().and_then(|lease| lease.subnet_mask)
+        self.static_subnet_mask
+            .or_else(|| self.dhcp.lease().and_then(|lease| lease.subnet_mask))
     }
 
-    /// Default gateway learned from DHCP, if any.
+    /// Sets or clears a static subnet mask override.
+    pub fn set_subnet_mask(&mut self, mask: Option<[u8; 4]>) {
+        self.static_subnet_mask = mask;
+    }
+
+    /// Default gateway (static override, or learned from DHCP).
     pub fn router(&self) -> Option<[u8; 4]> {
-        self.dhcp.lease().and_then(|lease| lease.router)
+        self.static_router
+            .or_else(|| self.dhcp.lease().and_then(|lease| lease.router))
+    }
+
+    /// Sets or clears a static default gateway override.
+    pub fn set_router(&mut self, router: Option<[u8; 4]>) {
+        self.static_router = router;
+    }
+
+    /// Primary DNS server (static override, or learned from DHCP Option 6).
+    pub fn dns_server(&self) -> Option<[u8; 4]> {
+        self.static_dns_server
+            .or_else(|| self.dhcp.lease().and_then(|lease| lease.dns))
+    }
+
+    /// Sets or clears a static DNS server override.
+    pub fn set_dns_server(&mut self, server: Option<[u8; 4]>) {
+        self.static_dns_server = server;
+    }
+
+    /// Selects the next-hop IPv4 address for a unicast destination `dst_ip`.
+    pub fn next_hop(&self, dst_ip: [u8; 4]) -> Option<[u8; 4]> {
+        ipv4::next_hop(self.address?, self.subnet_mask(), self.router(), dst_ip)
     }
 
     /// Looks up a fresh ARP cache entry for `ip` at time `now`.
@@ -254,12 +327,161 @@ impl Stack {
         self.tcp.peer(of)
     }
 
+    /// Initiates an outbound TCP connection to `(remote_ip, remote_port)`.
+    pub fn connect(&mut self, remote_ip: [u8; 4], remote_port: u16, now: u64) -> Option<Connection> {
+        self.connect_inner(remote_ip, remote_port, false, now)
+    }
+
+    /// The same for a program, subject to `tcp::MOST_FOR_PROGRAMS`.
+    pub fn connect_for_program(
+        &mut self,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        now: u64,
+    ) -> Option<Connection> {
+        self.connect_inner(remote_ip, remote_port, true, now)
+    }
+
+    fn connect_inner(
+        &mut self,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        for_program: bool,
+        now: u64,
+    ) -> Option<Connection> {
+        let our_ip = self.address?;
+        let next_hop = self.next_hop(remote_ip)?;
+        let peer_mac = self.arp.resolve(next_hop, self.address, now);
+        self.tcp.connect(
+            our_ip,
+            remote_ip,
+            remote_port,
+            next_hop,
+            peer_mac,
+            for_program,
+            now,
+        )
+    }
+
+    /// Whether an outbound connection is still completing its TCP handshake.
+    pub fn is_connecting(&self, connection: Connection) -> bool {
+        self.tcp.is_connecting(connection)
+    }
+
+    /// Whether the connection has completed its handshake and is open (or peer-closed).
+    pub fn is_connected(&self, connection: Connection) -> bool {
+        self.tcp.is_connected(connection)
+    }
+
+    /// The local port of an open TCP connection.
+    pub fn local_port(&self, of: Connection) -> Option<u16> {
+        self.tcp.local_port(of)
+    }
+
+    /// Opens a UDP socket bound to `port` (or an ephemeral port when `port == 0`).
+    pub fn udp_bind(&mut self, port: u16) -> Option<UdpSocket> {
+        let dns = &self.dns;
+        self.udp
+            .bind(port, |p| p == dhcp::CLIENT_PORT || dns.is_port_in_use(p))
+    }
+
+    /// The local port bound to `socket`.
+    pub fn udp_local_port(&self, socket: UdpSocket) -> Option<u16> {
+        self.udp.local_port(socket)
+    }
+
+    /// Whether `socket` is open, the stack has an IP address, and the outgoing UDP queue has room.
+    pub fn udp_can_send(&self, socket: UdpSocket) -> bool {
+        self.address.is_some() && self.udp.can_send(socket)
+    }
+
+    /// Queues a UDP datagram from `socket` to `(dst_ip, dst_port)` (unicast or limited broadcast).
+    pub fn udp_send(
+        &mut self,
+        socket: UdpSocket,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+        now: u64,
+    ) -> bool {
+        if self.address.is_none() {
+            return false;
+        }
+        let next_hop = if dst_ip == [255, 255, 255, 255] {
+            dst_ip
+        } else {
+            let Some(hop) = self.next_hop(dst_ip) else {
+                return false;
+            };
+            self.arp.resolve(hop, self.address, now);
+            hop
+        };
+        self.udp
+            .send(socket, dst_ip, dst_port, next_hop, payload, now)
+    }
+
+    /// Whether `socket` has a received datagram ready to read.
+    pub fn udp_can_recv(&self, socket: UdpSocket) -> bool {
+        self.udp.can_recv(socket)
+    }
+
+    /// Pops the oldest received UDP datagram for `socket` into `buf`.
+    /// Returns `Some((src_ip, src_port, copied_len))`.
+    pub fn udp_recv(&mut self, socket: UdpSocket, buf: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
+        self.udp.recv(socket, buf)
+    }
+
+    /// Closes a UDP socket and discards its queued datagrams.
+    pub fn udp_close(&mut self, socket: UdpSocket) {
+        self.udp.close(socket);
+    }
+
+    /// Looks up `name` synchronously from IPv4 literals and the fresh DNS cache.
+    pub fn dns_lookup(&self, name: &str, now: u64) -> Option<[u8; 4]> {
+        self.dns.lookup(name, now)
+    }
+
+    /// Starts resolving `name` to an IPv4 address (IPv4 literals and cached names resolve
+    /// immediately).
+    pub fn dns_resolve(&mut self, name: &str, now: u64) -> Result<DnsQuery, DnsError> {
+        let server = self
+            .dns_server()
+            .and_then(|ip| Some((ip, self.next_hop(ip)?)));
+        let udp = &self.udp;
+        let query = self.dns.resolve(name, server, now, |p| {
+            p == dhcp::CLIENT_PORT || udp.is_port_in_use(p)
+        })?;
+        if self.dns.status(query) == Some(DnsResult::Pending)
+            && let Some((_, next_hop)) = server
+        {
+            self.arp.resolve(next_hop, self.address, now);
+        }
+        Ok(query)
+    }
+
+    /// Inspects the current state of `query` without consuming it.
+    pub fn dns_status(&self, query: DnsQuery) -> Option<DnsResult> {
+        self.dns.status(query)
+    }
+
+    /// Consumes a completed DNS query and frees its slot. Returns `None` if pending or invalid.
+    pub fn dns_take(&mut self, query: DnsQuery) -> Option<Result<[u8; 4], DnsError>> {
+        self.dns.take(query)
+    }
+
+    /// Cancels a DNS query and frees its slot.
+    pub fn dns_cancel(&mut self, query: DnsQuery) {
+        self.dns.cancel(query);
+    }
+
     fn apply_address(&mut self, address: Option<[u8; 4]>) {
         if self.address != address {
             self.address = address;
             self.tx_len = 0;
             self.arp.on_address_change(address);
             self.tcp.on_address_change();
+            self.udp.on_address_change();
+            self.dns.on_address_change();
         }
     }
 
@@ -373,6 +595,37 @@ impl Stack {
                     {
                         self.apply_address(new_addr);
                     }
+                    return;
+                }
+                let Some(our_ip) = self.address else {
+                    return;
+                };
+                if !ipv4::is_unicast(packet.src) || packet.src == our_ip {
+                    return;
+                }
+                if packet.dst == our_ip {
+                    if self.dns.receive(
+                        packet.src,
+                        datagram.src_port,
+                        datagram.dst_port,
+                        datagram.payload,
+                        now,
+                    ) {
+                        return;
+                    }
+                    self.udp.receive(
+                        packet.src,
+                        datagram.src_port,
+                        datagram.dst_port,
+                        datagram.payload,
+                    );
+                } else if packet.dst == [255, 255, 255, 255] {
+                    self.udp.receive(
+                        packet.src,
+                        datagram.src_port,
+                        datagram.dst_port,
+                        datagram.payload,
+                    );
                 }
             }
             ipv4::PROTO_TCP => {

@@ -1,4 +1,8 @@
-//! UDP datagrams (RFC 768) over IPv4.
+//! UDP datagrams (RFC 768) and non-blocking UDP sockets over IPv4.
+
+mod socket;
+
+pub use socket::*;
 
 use crate::checksum::Checksum;
 use crate::ipv4;

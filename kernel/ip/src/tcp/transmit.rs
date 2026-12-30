@@ -8,6 +8,7 @@ pub(super) fn flush_conn(
     link: &mut impl Link,
     tx_buf: &mut [u8],
     scratch: &mut [u8; MSS as usize],
+    arp: &mut Arp,
     own_mac: [u8; 6],
     our_ip: [u8; 4],
     ip_id: &mut u16,
@@ -17,11 +18,62 @@ pub(super) fn flush_conn(
         Encode,
         Full,
     }
+    // 0. Active open: resolve next-hop MAC via ARP, then transmit SYN (initial or retransmit).
+    if conn.state == ConnState::SynSent {
+        if conn.peer_mac.is_none() {
+            if let Some(mac) = arp.resolve(conn.next_hop, Some(our_ip), now) {
+                conn.peer_mac = Some(mac);
+                conn.syn_needed = true;
+                conn.rto = INITIAL_RTO;
+                conn.rto_at = Some(now.saturating_add(INITIAL_RTO));
+            } else {
+                return true;
+            }
+        }
+        if conn.syn_needed {
+            let peer_mac = conn.peer_mac.unwrap();
+            let wnd = conn.rcv_wnd();
+            let Some(len) = write_segment(
+                tx_buf,
+                peer_mac,
+                own_mac,
+                our_ip,
+                conn.remote_ip,
+                *ip_id,
+                conn.local_port,
+                conn.remote_port,
+                conn.snd_una,
+                0,
+                FLAG_SYN,
+                wnd,
+                Some(MSS),
+                &[],
+            ) else {
+                return true;
+            };
+            if !link.send(&tx_buf[..len]) {
+                return false;
+            }
+            *ip_id = ip_id.wrapping_add(1);
+            conn.last_adv_wnd = wnd;
+            conn.syn_needed = false;
+            let first_syn = conn.snd_nxt == conn.snd_una;
+            conn.snd_nxt = conn.snd_una.wrapping_add(1);
+            if first_syn || conn.rto_at.is_none() {
+                conn.start_or_refresh_rto(now);
+            }
+        }
+        return true;
+    }
+
+    let Some(peer_mac) = conn.peer_mac else {
+        return true;
+    };
     let mut send = |conn: &mut TcpConn, seq, flags, mss, data: &[u8]| {
         let wnd = conn.rcv_wnd();
         let len = write_segment(
             tx_buf,
-            conn.peer_mac,
+            peer_mac,
             own_mac,
             our_ip,
             conn.remote_ip,

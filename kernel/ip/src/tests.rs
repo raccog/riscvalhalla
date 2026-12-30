@@ -1,3 +1,5 @@
+mod client;
+
 use crate::arp::{
     self, CACHE_TTL, FRAME_LEN, MAX_ATTEMPTS, Operation, Packet, RETRY_INTERVAL,
 };

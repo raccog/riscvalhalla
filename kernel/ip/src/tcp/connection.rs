@@ -21,7 +21,8 @@ impl TcpConn {
             for_program,
             remote_ip,
             remote_port,
-            peer_mac,
+            next_hop: remote_ip,
+            peer_mac: Some(peer_mac),
             state: ConnState::SynReceived,
             accepted: false,
             app_closed: false,
@@ -40,6 +41,7 @@ impl TcpConn {
             rx_len: 0,
             ooo: [None; MAX_OOO],
             ooo_fin: None,
+            syn_needed: false,
             syn_ack_needed: true,
             ack_needed: false,
             retransmit_needed: false,
@@ -47,6 +49,58 @@ impl TcpConn {
             dup_acks: 0,
             rto: INITIAL_RTO,
             rto_at: None,
+            retries: 0,
+            state_timer: None,
+            close_by: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_syn_sent(
+        generation: usize,
+        local_port: u16,
+        for_program: bool,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        next_hop: [u8; 4],
+        peer_mac: Option<[u8; 6]>,
+        iss: u32,
+        now: u64,
+    ) -> Self {
+        Self {
+            generation,
+            local_port,
+            for_program,
+            remote_ip,
+            remote_port,
+            next_hop,
+            peer_mac,
+            state: ConnState::SynSent,
+            accepted: true,
+            app_closed: false,
+            snd_una: iss,
+            snd_nxt: iss,
+            snd_wnd: 0,
+            peer_mss: DEFAULT_PEER_MSS,
+            fin_queued: false,
+            tx_buf: [0; TX_BUF_SIZE],
+            tx_head: 0,
+            tx_len: 0,
+            rcv_nxt: 0,
+            last_adv_wnd: RX_BUF_SIZE as u16,
+            rx_buf: [0; RX_BUF_SIZE],
+            rx_head: 0,
+            rx_len: 0,
+            ooo: [None; MAX_OOO],
+            ooo_fin: None,
+            syn_needed: true,
+            syn_ack_needed: false,
+            ack_needed: false,
+            retransmit_needed: false,
+            probe_needed: false,
+            dup_acks: 0,
+            rto: INITIAL_RTO,
+            rto_at: Some(now.saturating_add(INITIAL_RTO)),
             retries: 0,
             state_timer: None,
             close_by: None,
@@ -108,6 +162,7 @@ impl TcpConn {
         self.state = ConnState::Closed;
         self.fin_queued = false;
         self.tx_len = 0;
+        self.syn_needed = false;
         self.syn_ack_needed = false;
         self.ack_needed = false;
         self.clear_rto();
@@ -381,6 +436,9 @@ impl TcpConn {
             self.rto = (self.rto.saturating_mul(2)).min(MAX_RTO);
             self.rto_at = Some(now.saturating_add(self.rto));
             match self.state {
+                ConnState::SynSent => {
+                    self.syn_needed = true;
+                }
                 ConnState::SynReceived => {
                     self.syn_ack_needed = true;
                 }

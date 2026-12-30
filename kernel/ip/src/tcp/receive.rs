@@ -34,20 +34,58 @@ impl Tcp {
         free.or_else(|| self.oldest_finished(|_| true))
     }
 
+    /// A place for an outbound connection. Respects `MOST_FOR_PROGRAMS` when `for_program` is set.
+    pub(super) fn alloc_outbound_slot(&self, for_program: bool) -> Option<usize> {
+        if for_program {
+            let same_kind = |conn: &TcpConn| conn.for_program;
+            let count = self
+                .connections
+                .iter()
+                .flatten()
+                .filter(|conn| same_kind(conn))
+                .count();
+            if count >= MOST_FOR_PROGRAMS {
+                return self.oldest_finished(same_kind);
+            }
+        }
+        let free = self.connections.iter().position(Option::is_none);
+        free.or_else(|| self.oldest_finished(|_| true))
+    }
+
+    pub(super) fn alloc_ephemeral_port(&mut self) -> Option<u16> {
+        for _ in 0..EPHEMERAL_COUNT {
+            let port = self.next_ephemeral;
+            let next_offset = (port - EPHEMERAL_START + 1) % EPHEMERAL_COUNT;
+            self.next_ephemeral = EPHEMERAL_START + next_offset;
+            let in_use = self.is_listening(port)
+                || self
+                    .connections
+                    .iter()
+                    .flatten()
+                    .any(|conn| conn.state != ConnState::Closed && conn.local_port == port);
+            if !in_use {
+                return Some(port);
+            }
+        }
+        None
+    }
+
     /// Before the place is given to another. Else a peer that has just closed would send that again, and
     /// get a reset.
-    fn acknowledge_last(&mut self, idx: usize) {
+    pub(super) fn acknowledge_last(&mut self, idx: usize) {
         let conn = self.connections[idx].as_ref();
         let ack = conn
             .filter(|conn| conn.ack_needed)
-            .map(|conn| PendingRst {
-                dst_mac: conn.peer_mac,
-                dst_ip: conn.remote_ip,
-                src_port: conn.local_port,
-                dst_port: conn.remote_port,
-                seq: conn.snd_nxt,
-                ack: conn.rcv_nxt,
-                flags: FLAG_ACK,
+            .and_then(|conn| {
+                Some(PendingRst {
+                    dst_mac: conn.peer_mac?,
+                    dst_ip: conn.remote_ip,
+                    src_port: conn.local_port,
+                    dst_port: conn.remote_port,
+                    seq: conn.snd_nxt,
+                    ack: conn.rcv_nxt,
+                    flags: FLAG_ACK,
+                })
             });
         if let Some(ack) = ack {
             self.enqueue_rst(ack);
@@ -97,6 +135,36 @@ impl Tcp {
         self.connections[idx] = Some(conn);
     }
 
+    /// Not a part of its callers, as the connection is on the stack before it is in its place.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn open_active(
+        &mut self,
+        idx: usize,
+        generation: usize,
+        local_port: u16,
+        for_program: bool,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        next_hop: [u8; 4],
+        peer_mac: Option<[u8; 6]>,
+        iss: u32,
+        now: u64,
+    ) {
+        let conn = TcpConn::new_syn_sent(
+            generation,
+            local_port,
+            for_program,
+            remote_ip,
+            remote_port,
+            next_hop,
+            peer_mac,
+            iss,
+            now,
+        );
+        self.connections[idx] = Some(conn);
+    }
+
     fn handle_existing(
         &mut self,
         idx: usize,
@@ -106,7 +174,60 @@ impl Tcp {
         now: u64,
     ) -> Option<PendingRst> {
         let conn = self.connections[idx].as_mut().unwrap();
-        conn.peer_mac = src_mac;
+        conn.peer_mac = Some(src_mac);
+
+        // Active open (SYN-SENT) has its own RFC 9293 §3.10.7.3 ACK/RST/SYN checks because
+        // `rcv_nxt` is not synchronized yet.
+        if conn.state == ConnState::SynSent {
+            let expected_ack = conn.snd_una.wrapping_add(1);
+            if seg.flags & FLAG_ACK != 0
+                && (conn.snd_nxt == conn.snd_una || seg.ack != expected_ack)
+            {
+                if seg.flags & FLAG_RST != 0 {
+                    return None;
+                }
+                return Some(PendingRst {
+                    dst_mac: src_mac,
+                    dst_ip: src_ip,
+                    src_port: seg.dst_port,
+                    dst_port: seg.src_port,
+                    seq: seg.ack,
+                    ack: 0,
+                    flags: FLAG_RST,
+                });
+            }
+            if seg.flags & FLAG_RST != 0 {
+                if seg.flags & FLAG_ACK != 0 {
+                    conn.enter_closed();
+                }
+                return None;
+            }
+            if seg.flags & FLAG_SYN != 0 {
+                conn.rcv_nxt = seg.seq.wrapping_add(1);
+                conn.peer_mss = seg
+                    .mss
+                    .unwrap_or(DEFAULT_PEER_MSS)
+                    .clamp(DEFAULT_PEER_MSS, MSS);
+                conn.snd_wnd = seg.window;
+                conn.syn_needed = false;
+                if seg.flags & FLAG_ACK != 0 {
+                    conn.snd_una = expected_ack;
+                    conn.snd_nxt = expected_ack;
+                    conn.clear_rto();
+                    conn.state = ConnState::Established;
+                    conn.ack_needed = true;
+                    if !seg.payload.is_empty() || seg.flags & FLAG_FIN != 0 {
+                        conn.receive_data_and_fin(seg, now);
+                    }
+                } else {
+                    // Simultaneous open (RFC 9293).
+                    conn.state = ConnState::SynReceived;
+                    conn.syn_ack_needed = true;
+                    conn.clear_rto();
+                }
+            }
+            return None;
+        }
 
         // 1. Handle RST (validate sequence number falls in receive window).
         if seg.flags & FLAG_RST != 0 {
@@ -119,6 +240,7 @@ impl Tcp {
 
         // 2. State-specific handling.
         match conn.state {
+            ConnState::SynSent => unreachable!(),
             ConnState::SynReceived => {
                 // Duplicate SYN from peer -> resend SYN-ACK.
                 if seg.flags & FLAG_SYN != 0 && seg.flags & FLAG_ACK == 0 {
@@ -197,15 +319,19 @@ impl Tcp {
         let Some(conn) = self.conn(connection) else {
             return;
         };
-        let rst = (conn.state != ConnState::Closed).then_some(PendingRst {
-            dst_mac: conn.peer_mac,
-            dst_ip: conn.remote_ip,
-            src_port: conn.local_port,
-            dst_port: conn.remote_port,
-            seq: conn.snd_nxt,
-            ack: conn.rcv_nxt,
-            flags: FLAG_RST | FLAG_ACK,
-        });
+        let rst = (conn.state != ConnState::Closed && conn.state != ConnState::SynSent)
+            .then_some(())
+            .and_then(|()| {
+                Some(PendingRst {
+                    dst_mac: conn.peer_mac?,
+                    dst_ip: conn.remote_ip,
+                    src_port: conn.local_port,
+                    dst_port: conn.remote_port,
+                    seq: conn.snd_nxt,
+                    ack: conn.rcv_nxt,
+                    flags: FLAG_RST | FLAG_ACK,
+                })
+            });
         // If there is no room for it, the next segment from the peer gets one.
         if let Some(rst) = rst {
             self.enqueue_rst(rst);

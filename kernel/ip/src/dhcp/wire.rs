@@ -11,6 +11,7 @@ const OPTIONS_OFFSET: usize = 240;
 const OPT_PAD: u8 = 0;
 const OPT_SUBNET_MASK: u8 = 1;
 const OPT_ROUTER: u8 = 3;
+const OPT_DNS: u8 = 6;
 const OPT_REQUESTED_IP: u8 = 50;
 const OPT_LEASE_TIME: u8 = 51;
 const OPT_MSG_TYPE: u8 = 53;
@@ -35,6 +36,7 @@ pub struct Lease {
     pub ip: [u8; 4],
     pub subnet_mask: Option<[u8; 4]>,
     pub router: Option<[u8; 4]>,
+    pub dns: Option<[u8; 4]>,
     pub server_id: [u8; 4],
     pub server_mac: [u8; 6],
     pub renew_at: u64,
@@ -103,9 +105,10 @@ impl Outgoing {
                 push(&[OPT_MSG_TYPE, 1, MSG_DISCOVER]);
                 push(&[
                     OPT_PARAM_LIST,
-                    3,
+                    4,
                     OPT_SUBNET_MASK,
                     OPT_ROUTER,
+                    OPT_DNS,
                     OPT_LEASE_TIME,
                 ]);
             }
@@ -120,9 +123,10 @@ impl Outgoing {
                 push(&server_id);
                 push(&[
                     OPT_PARAM_LIST,
-                    3,
+                    4,
                     OPT_SUBNET_MASK,
                     OPT_ROUTER,
+                    OPT_DNS,
                     OPT_LEASE_TIME,
                 ]);
             }
@@ -130,9 +134,10 @@ impl Outgoing {
                 push(&[OPT_MSG_TYPE, 1, MSG_REQUEST]);
                 push(&[
                     OPT_PARAM_LIST,
-                    3,
+                    4,
                     OPT_SUBNET_MASK,
                     OPT_ROUTER,
+                    OPT_DNS,
                     OPT_LEASE_TIME,
                 ]);
             }
@@ -161,6 +166,7 @@ pub(super) struct Reply {
     pub(super) server_id: Option<[u8; 4]>,
     pub(super) subnet_mask: Option<[u8; 4]>,
     pub(super) router: Option<[u8; 4]>,
+    pub(super) dns: Option<[u8; 4]>,
     pub(super) lease_secs: Option<u32>,
     pub(super) t1_secs: Option<u32>,
     pub(super) t2_secs: Option<u32>,
@@ -186,6 +192,7 @@ impl Reply {
         let mut server_id = None;
         let mut subnet_mask = None;
         let mut router = None;
+        let mut dns = None;
         let mut lease_secs = None;
         let mut t1_secs = None;
         let mut t2_secs = None;
@@ -217,6 +224,14 @@ impl Reply {
                 OPT_ROUTER if len >= 4 && len.is_multiple_of(4) => {
                     router = data[..4].try_into().ok();
                 }
+                OPT_DNS if len >= 4 && len.is_multiple_of(4) => {
+                    dns = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .find(|&ip| ipv4::is_unicast(ip));
+                }
                 OPT_LEASE_TIME if len == 4 => {
                     lease_secs = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
                 }
@@ -239,6 +254,7 @@ impl Reply {
             server_id,
             subnet_mask,
             router,
+            dns,
             lease_secs,
             t1_secs,
             t2_secs,
