@@ -73,6 +73,7 @@ pub struct App {
     count: u64,
     tab: Tab,
     view: View,
+    os: crate::os::Pane,
     code: SourceView,
     selected: Selected,
     pub memory: Memory,
@@ -155,6 +156,7 @@ impl App {
             count: 1,
             tab: Tab::Integer,
             view: View::Cycles,
+            os: crate::os::Pane::default(),
             code: SourceView::default(),
             selected: [None; 2],
             memory: Memory::default(),
@@ -518,12 +520,13 @@ impl App {
             let hint = "Lets the simulator take the program on from here until a core gets \
                         there. That is hundreds of times as fast as the RTL core, which goes on \
                         from there with empty caches.";
-            let skip_to = ui.add_enabled(can_run_to, Button::new("Skip to"));
+            let skip_to = ui.add_enabled(can_run_to && !self.config.zimt, Button::new("Skip to"));
             if skip_to.on_hover_text(hint).clicked() {
                 self.skip_to_target();
             }
             let hint = "The same from the start of the program";
-            let can_skip = loaded && !running && !self.target.trim().is_empty();
+            let can_skip =
+                loaded && !self.config.zimt && !running && !self.target.trim().is_empty();
             let skip = ui.add_enabled(can_skip, Button::new("Skip from start"));
             if skip.on_hover_text(hint).clicked() {
                 self.skip_from_start();
@@ -1228,6 +1231,18 @@ impl eframe::App for App {
                     View::Shared => memory::shared(ui, sim),
                     View::Tlbs => memory::tlbs(ui, sim, self.hart),
                     View::Predictor => memory::predictor(ui, sim, self.hart),
+                    View::Os => match self.os.show(ui, sim, &mut self.hart) {
+                        Some(crate::os::Link::Memory(pa, format)) => {
+                            self.memory.go_in(
+                                &format!("{pa:x}"),
+                                crate::paging::Space::Physical,
+                                format,
+                            );
+                            self.view = View::Memory;
+                        }
+                        Some(crate::os::Link::Cycle(cycle)) => go = Some(Go::To(cycle)),
+                        None => {}
+                    },
                     View::Performance => costs::show(ui, sim, self.hart),
                 }
             }

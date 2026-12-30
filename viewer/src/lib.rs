@@ -10,6 +10,7 @@ pub mod disasm;
 pub mod lines;
 pub mod memory;
 pub mod names;
+mod os;
 pub mod paging;
 pub mod program;
 pub mod ram;

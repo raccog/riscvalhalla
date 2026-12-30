@@ -2416,3 +2416,44 @@ fn assembly_breakpoints_work_without_line_tables() {
     harness.run();
     assert_eq!(sim(&harness).ended, Some(Ended::Passed));
 }
+
+#[test]
+fn os_inspection_without_kernel_symbols() {
+    let path = write_elf("no-kernel.elf", &SUM);
+    let mut harness = window(App::new(Config::default(), Some(Source::Elf(path)), None));
+    harness.run();
+    harness.get_by_label("OS inspection").click();
+    harness.run();
+    harness.get_by_label_contains("OS inspection needs a microkernel ELF");
+}
+
+#[test]
+#[ignore = "make kernel-simulated first"]
+fn inspects_the_microkernel() {
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let source = Source::Elf("../target/kernel-simulated.elf".into());
+    let place = Place::Text("by way of the console server".into());
+    let mut app = App::new(config, Some(source), Some(place));
+    let mut skip = app.skip.take().unwrap();
+    assert!(skip.run(Duration::from_secs(10)).unwrap());
+    let mut sim = Sim::after(skip).unwrap();
+    sim.run(Goal::Cycles(20_000), Duration::MAX);
+    app.sim = Some(sim);
+    let mut harness = window(app);
+    harness.run();
+    for (tab, heading) in [
+        ("OS inspection", "Core / wait object"),
+        ("Address spaces", "Physical memory capabilities"),
+        ("Capabilities", "Holder [slot]"),
+        ("IPC", "Waiting callers"),
+        ("Scheduler", "Decision"),
+        ("Memory tags and allocations", "Memory tagging is off"),
+    ] {
+        harness.get_by_label(tab).click();
+        harness.run();
+        harness.get_by_label_contains(heading);
+    }
+}

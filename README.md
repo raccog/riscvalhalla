@@ -204,6 +204,22 @@ it was computed.
 
 Source lines need an ELF file built with `-g`. Without that, the viewer shows instructions.
 
+With `make viewer-kernel`, open **OS inspection** to see both cores, the shared run queues,
+blocked threads, IPC waiters, capability trees and the physical pages mapped by each address
+space. Click a physical address to open Memory or a cycle in the scheduler or allocation
+history to go back there. The viewer reads the microkernel's symbols and debug information.
+It keeps the last 256 events of each kind per core since the last skip or restart.
+
+To see two memory-tag faults, run the heap test in the viewer and press **Run**.
+
+    make target/kernel-heap.elf
+    make viewer ELF=target/kernel-heap.elf VIEWER_ARGS=--zimt
+
+**Memory tags and allocations** shows the pointer and memory tags at each mismatch.
+The heap sets tags on allocation and clears them on free. The viewer groups consecutive
+SETTAG writes, including any made directly by a program. With `--zimt` the RTL cores run
+from reset, since the simulator cannot hand off the tagging state.
+
 ## Tests
 
     cargo test --lib           # the simulator's unit tests, which need nothing else
@@ -212,6 +228,7 @@ Source lines need an ELF file built with `-g`. Without that, the viewer shows in
     make soc-smp-tests         # two cores with all devices, as on the board
     make kernel-tests          # the microkernel, in the simulator and on the processor
     make viewer-tests          # what the viewer shows, against the processor
+    make viewer-os-tests       # OS inspection with the microkernel and its tagged heap test
     make fpga-tests            # on the board itself
 
 `cargo test` has one test for each ISA test program, so you can pick some by name, as in

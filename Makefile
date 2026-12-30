@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-os-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -394,6 +394,10 @@ kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH)
 	$(RISCV_PREFIX)objcopy -O binary $(KERNEL_SSH) target/kernel-ssh.bin
 	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
 	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)
+
+viewer-os-tests: kernel-simulated target/kernel-heap.elf
+	cd viewer && cargo test --release --lib os::tests -- --ignored
+	cd viewer && cargo test --release --test ui inspects_the_microkernel -- --ignored
 
 # The probe against the core, the viewer's window without a screen, and its disassembler
 # against binutils. The debug target has line numbers for the source view.

@@ -9,6 +9,7 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
+abi = { path = "../kernel/abi" }
 addr2line = { version = "0.25", default-features = false, features = ["std"] }
 eframe = "0.38"
 egui_plot = "0.39"

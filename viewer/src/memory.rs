@@ -27,10 +27,11 @@ pub enum View {
     Tlbs,
     Predictor,
     Performance,
+    Os,
 }
 
 impl View {
-    pub const ALL: [(Self, &str); 12] = [
+    pub const ALL: [(Self, &str); 13] = [
         (Self::Cycles, "Last cycles"),
         (Self::Source, "Source"),
         (Self::Traps, "Traps"),
@@ -43,6 +44,7 @@ impl View {
         (Self::Tlbs, "TLBs"),
         (Self::Predictor, "Branch predictor"),
         (Self::Performance, "Performance"),
+        (Self::Os, "OS inspection"),
     ];
 }
 

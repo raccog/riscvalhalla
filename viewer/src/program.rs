@@ -51,6 +51,7 @@ pub struct Program {
     pub system_calls: Option<u64>,
     /// The virtual addresses of Linux's image.
     pub linux: Option<Range<u64>>,
+    pub(crate) kernel: Option<crate::os::Kernel>,
     image: Image,
 }
 
@@ -69,6 +70,7 @@ impl Program {
                     tohost: elf.section(".tohost").map(|s| s.header.addr),
                     system_calls: system_calls(&symbols),
                     lines: Lines::of(&elf, path).into_iter().collect(),
+                    kernel: crate::os::Kernel::load(&elf, &symbols),
                     symbols,
                     linux: None,
                     image: Image::Elf(Box::new(elf)),
@@ -94,6 +96,7 @@ impl Program {
                     system_calls: system_calls(&symbols),
                     symbols,
                     linux: elves.iter().find_map(kernel_addresses),
+                    kernel: None,
                     image: Image::Linux {
                         opensbi: read(opensbi)?,
                         kernel: read(kernel)?,
@@ -260,6 +263,11 @@ impl Skip {
     }
 
     fn start(program: Rc<Program>, config: &Config, until: Until) -> Result<Self, String> {
+        if config.zimt {
+            return Err(
+                "Memory tagging requires starting on the RTL cores. Skip is unavailable.".into(),
+            );
+        }
         let mut first = program.system(config.harts)?;
         if first.csrs.isa.is_none() {
             first.csrs.narrow(IsaSubset::RTL);

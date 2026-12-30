@@ -50,6 +50,7 @@ pub struct Config {
     pub caches: bool,
     /// Compares every instruction with the simulator, and stops at the first difference.
     pub check: bool,
+    pub zimt: bool,
 }
 
 impl Default for Config {
@@ -59,6 +60,7 @@ impl Default for Config {
             latency: DEFAULT_LATENCY,
             caches: true,
             check: false,
+            zimt: false,
         }
     }
 }
@@ -156,6 +158,7 @@ impl Registers {
 #[derive(Clone)]
 struct HartView {
     timeline: Timeline,
+    events: crate::os::Events,
     /// Last cycle that a change to each register reaches Write. The latest
     /// retirement may still be one cycle ahead of the probe.
     changed_x: [u64; 32],
@@ -274,6 +277,9 @@ impl Sim {
     /// for a few cycles, until none has made only a part of an instruction's accesses. What
     /// was typed for later cycles they get now.
     pub fn hand_back(&mut self) -> Result<Harts, String> {
+        if self.config.zimt {
+            return Err("Cannot skip with memory tagging enabled.".into());
+        }
         let start = self.cycles();
         while !can_hand_back(&self.core) {
             if self.ended.is_some() || self.cycles() - start > STEP_LIMIT {
@@ -301,6 +307,7 @@ impl Sim {
             latency: config.latency,
             no_caches: !config.caches,
             unchecked: !config.check,
+            zimt: config.zimt,
             ..RtlOptions::default()
         };
         let mut core = RtlCore::new(system, &options)?;
@@ -308,6 +315,7 @@ impl Sim {
         let harts = (0..config.harts)
             .map(|hart| HartView {
                 timeline: Timeline::new(HISTORY),
+                events: crate::os::Events::default(),
                 changed_x: [0; 32],
                 changed_f: [0; 32],
                 writers: [0; 64],
@@ -371,6 +379,10 @@ impl Sim {
     /// The pipeline of a hart in the last cycle.
     pub fn probe(&self, hart: usize) -> &Probe {
         self.core.machine.model.probe(hart)
+    }
+
+    pub(crate) fn events(&self, hart: usize) -> &crate::os::Events {
+        &self.harts[hart].events
     }
 
     pub fn timeline(&self, hart: usize) -> &Timeline {
@@ -662,6 +674,10 @@ impl Sim {
             stored |= !commit.stores.is_empty() || !commit.io.is_empty();
             let probe = self.core.machine.model.probe(commit.hart);
             let hart = &mut self.harts[commit.hart];
+            if let Some(kernel) = &self.program.kernel {
+                hart.events
+                    .observe(kernel, &self.core.machine.system.bus, cycle, &commit, probe);
+            }
             for &(reg, value) in &commit.x_writes {
                 hart.next_writer = Some(reg as usize);
                 if probe.x[reg as usize] != value {
