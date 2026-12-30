@@ -1,6 +1,9 @@
 use super::*;
 
 impl Hart {
+    // Keep the integer opcode match in the dispatcher. A separate call costs
+    // about 4% on qsort and CoreMark on Apple Silicon.
+    #[inline(always)]
     pub(super) fn exec_integer(&mut self, instr: Instr) -> Result<u64, Trap> {
         let illegal_instr: Result<u64, Trap> =
             Err(Trap::exception(Exception::IllegalInstr, instr.0 as u64));
