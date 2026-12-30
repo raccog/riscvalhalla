@@ -17,7 +17,7 @@ use crate::decode::Instr;
 use crate::harts::Harts;
 use crate::isa::IsaSubset;
 use crate::lockstep::Lockstep;
-use crate::platform::{LINUX_DRAM_SIZE, SYSCON_BASE};
+use crate::platform::{MAX_HARTS, LINUX_DRAM_SIZE, SYSCON_BASE};
 use crate::regs::{NUM_REGS, REG_NAMES};
 #[cfg(feature = "rtl")]
 use crate::rtl::{RtlCore, RtlOptions, add_boot_rom};
@@ -33,7 +33,7 @@ pub const OPTIONS_HELP: &str = "\
   --isa <name>              rva22 or rtl, which traps on the rest (default: rva22)
   --zimt                    Add memory tagging for U-mode, a draft that Linux does not
                             know of
-  --harts <N>               How many harts, up to 3 (default: 1); Linux has to be built
+  --harts <N>               How many harts, up to 4 (default: 1); Linux has to be built
                             with SMP=1 to use the others
   --max-steps <N>           Stop after N instructions (default: unlimited)
   --input <text>            Scripted console input (supports \\n, \\r, \\t escapes; repeatable)
@@ -121,11 +121,11 @@ impl Options {
             "--isa" => self.isa = IsaSubset::from_name(&value()?)?,
             "--zimt" => self.zimt = true,
             "--harts" => {
-                let harts = number(value()?)?;
-                if !(1..=3).contains(&harts) {
-                    return Err(format!("invalid --harts: {harts} (expected 1 to 3)"));
+                let harts = number(value()?)? as usize;
+                if !(1..=MAX_HARTS).contains(&harts) {
+                    return Err(format!("invalid --harts: {harts} (expected 1 to {MAX_HARTS})"));
                 }
-                self.harts = harts as usize;
+                self.harts = harts;
             }
             "--max-steps" => self.max_steps = Some(number(value()?)?),
             "--input" => self.input.extend(unescape_input(&value()?)),
