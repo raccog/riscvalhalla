@@ -1534,7 +1534,7 @@ ssh <address>                                 # as any user
   programs out of it, which are most of their files.
 - `make kernel-tests` tests `ssh/` on the host, also with a client of its own that sends damaged packets
   with the right encryption. `SSH_TEST_COUNT=200000` before `cargo test -p ssh` makes many more of those.
-  `make kernel-ssh-tests` runs all sixteen OpenSSH integration cases in the Rust simulator,
+  `make kernel-ssh-tests` runs all seventeen OpenSSH integration cases in the Rust simulator,
   and `make kernel-ssh-rtl-tests` runs the same suite on the Verilated RTL SoC (`Vsoc`).
 - `cargo run -p ssh --example server -- PORT KEY.pub`, in `kernel/` with the host's `--target`, is the
   same session on this machine, to try other clients with.
@@ -1656,7 +1656,9 @@ in `/data/web`. It is tested in simulation only: not yet on the board, and not w
   only, and deletes the other capability.
 - `kernel-visitors.elf`, for `make kernel-tests`, has three simulated visitors behind the simulated
   controller (`simulated-network/src/visitors.rs`), who check what they get. `serves` in
-  `tests/soc/ssh_test.py` has `curl`, silent visitors, lost connections, and SSH beside all that.
+  `tests/soc/ssh_test.py` has `curl`, silent visitors, lost connections, and SSH beside all that,
+  and `standard_client` tests `run --net fetch` (HTTP/1.1, redirects, chunked responses, SD card
+  saves), `ntp` (SNTPv4 UDP), and DHCP-learned DNS (`10.0.2.3`) over QEMU's slirp network.
   `STARTS=1000` has the first of these start the server 1000 times.
 
 ### Programs with the standard library

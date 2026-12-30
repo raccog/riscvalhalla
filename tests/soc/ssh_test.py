@@ -9,6 +9,9 @@ than on the FPGA, by the kernel's TIME_HZ, so that the 30 that a visitor has pas
 """
 import argparse
 import concurrent.futures
+import datetime
+import functools
+import http.server
 import os
 import pathlib
 import random
@@ -685,15 +688,16 @@ def stores(case, rng):
     expect("the file for the host", got, text)
 
 
-def start_with_std(case, files=()):
+def start_with_std(case, files=(), extra=()):
     """With a card that has programs with Rust's standard library, and these files."""
     programs = [("/programs/", None)]
-    for name in ("checks", "crates", "visits"):
+    for name in ("checks", "crates", "visits", *extra):
         with open(f"{case.args.std}/{name}", "rb") as file:
             programs.append((f"/programs/{name}", file.read()))
-    _, card = make_card(case, [*programs, *files])
+    volume, card = make_card(case, [*programs, *files])
     case.restart(card)
     case.host_key()
+    return volume, card
 
 
 WELL = (0, "all is as it should be\n")
@@ -764,6 +768,165 @@ def standard(case, rng):
     client.wait_for(b"\n")
     client.process.stdin.write(b"by hand\r")
     client.wait_for(b'got "by hand"', 900)
+
+
+def dns_queries(case, host):
+    """How many UDP DNS queries the board sent to QEMU's 10.0.2.3:53 for this hostname."""
+    wire = b"".join(bytes([len(part)]) + part.encode("ascii") for part in host.split(".")) + b"\x00"
+    board_ip, dns_ip = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 3])
+    with open(f"{case.directory}/frames", "rb") as file:
+        data = file.read()
+    count, at = 0, 24
+    while at + 16 <= len(data):
+        size = struct.unpack_from("<I", data, at + 8)[0]
+        frame, at = data[at + 16:at + 16 + size], at + 16 + size
+        if len(frame) < 42 or frame[12:14] != b"\x08\x00" or frame[23] != 17:
+            continue
+        if frame[26:30] != board_ip or frame[30:34] != dns_ip:
+            continue
+        udp = frame[14 + 4 * (frame[14] & 15):]
+        if len(udp) >= 20 and int.from_bytes(udp[2:4], "big") == 53 and wire in udp[20:]:
+            count += 1
+    return count
+
+
+def standard_client(case, rng):
+    """Outbound TCP, UDP and DNS through QEMU's network, with `run --net fetch` and `ntp`."""
+    volume, card = start_with_std(case, extra=("fetch", "ntp"))
+
+    www_dir = pathlib.Path(case.directory) / "www"
+    www_dir.mkdir()
+    hello = b"hello from host http server\n"
+    blob = rng.randbytes(32_000)
+    (www_dir / "hello.txt").write_bytes(hello)
+    (www_dir / "blob.bin").write_bytes(blob)
+
+    class ClientHttp(simnet.Files):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/hello.txt")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if self.path == "/chunked":
+                parts = (b"chunked ", b"over ", b"qemu slirp\n")
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for part in parts:
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            super().do_GET()
+
+    httpd = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(ClientHttp, directory=str(www_dir))
+    )
+    http_port = httpd.server_address[1]
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+
+    # Local SNTPv4 server on 127.0.0.1 (reachable from the board as 10.0.2.2:<ntp_port>).
+    ntp_unix = 1_777_000_000
+    ntp_frac = 0x8000_0000  # 500 ms
+    ntp_stamp = struct.pack("!II", ntp_unix + 2_208_988_800, ntp_frac)
+    ntp_utc = datetime.datetime.fromtimestamp(ntp_unix, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    ntp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ntp_sock.bind(("127.0.0.1", 0))
+    ntp_sock.settimeout(0.2)
+    ntp_port = ntp_sock.getsockname()[1]
+    ntp_stop = threading.Event()
+
+    def serve_ntp():
+        while not ntp_stop.is_set():
+            try:
+                req, peer = ntp_sock.recvfrom(128)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if len(req) >= 48 and (req[0] & 0x7) == 3:
+                reply = bytearray(48)
+                reply[0] = 0x24  # LI=0, VN=4, Mode=4 (server)
+                reply[1] = 1     # stratum 1
+                reply[24:32] = req[40:48]  # echo originate timestamp
+                reply[32:40] = ntp_stamp
+                reply[40:48] = ntp_stamp
+                ntp_sock.sendto(reply, peer)
+
+    ntp_thread = threading.Thread(target=serve_ntp, daemon=True)
+    ntp_thread.start()
+
+    try:
+        # Capability gating: without --net, outbound TCP and UDP are denied.
+        status, said = command(case, f"run fetch http://10.0.2.2:{http_port}/hello.txt", seconds=900)
+        if status != 1 or "fetch: connect failed:" not in said:
+            raise Error(f"fetch without --net: {(status, said)!r}")
+        status, said = command(case, f"run ntp 10.0.2.2:{ntp_port}", seconds=900)
+        if status != 1 or "ntp: cannot open UDP socket:" not in said:
+            raise Error(f"ntp without --net: {(status, said)!r}")
+
+        # Outbound HTTP/1.1: static text, redirect, chunked transfer, 404, and binary save to SD card.
+        expect("fetch hello.txt",
+               command(case, f"run --net fetch http://10.0.2.2:{http_port}/hello.txt", seconds=900),
+               (0, hello.decode()))
+        expect("fetch redirect",
+               command(case, f"run --net fetch http://10.0.2.2:{http_port}/redir", seconds=900),
+               (0, hello.decode()))
+        expect("fetch chunked",
+               command(case, f"run --net fetch http://10.0.2.2:{http_port}/chunked", seconds=900),
+               (0, "chunked over qemu slirp\n"))
+        status, said = command(case, f"run --net fetch http://10.0.2.2:{http_port}/missing", seconds=900)
+        if status != 1 or "404" not in said:
+            raise Error(f"fetch 404: {(status, said)!r}")
+        expect("fetch save blob.bin",
+               command(case, f"run --net fetch http://10.0.2.2:{http_port}/blob.bin blob.bin", seconds=900),
+               (0, f"saved {len(blob)} bytes to blob.bin\n"))
+        done = subprocess.run([*case.ssh, "cat /data/fetch/blob.bin"], timeout=1000, capture_output=True)
+        expect("saved blob.bin bytes", (done.returncode, done.stdout == blob), (0, True))
+
+        # Outbound UDP SNTPv4 through QEMU slirp NAT.
+        status, said = command(case, f"run --net ntp 10.0.2.2:{ntp_port}", seconds=900)
+        expected_prefix = f"{ntp_utc}.500 UTC (unix {ntp_unix}, stratum 1, rtt "
+        expected_suffix = f" ms, from 10.0.2.2:{ntp_port})\n"
+        if status != 0 or not (said.startswith(expected_prefix) and said.endswith(expected_suffix)):
+            raise Error(f"ntp reply: {(status, said)!r}")
+
+        # Real DHCP-learned DNS (10.0.2.3): querying an RFC 2606 .invalid name must send a real
+        # DNS query to QEMU's 10.0.2.3:53 and fail cleanly whether online or offline.
+        status, said = command(case, f"run --net fetch http://probe.invalid:{http_port}/", seconds=900)
+        if status != 1 or "fetch: connect failed:" not in said:
+            raise Error(f"fetch probe.invalid: {(status, said)!r}")
+        if dns_queries(case, "probe.invalid") == 0:
+            raise Error("no DNS query for probe.invalid sent to 10.0.2.3:53")
+
+        # SSH and the network stack remain clean, with no leaked listening ports.
+        expect("SSH after client", command(case, "echo ok"), (0, "ok\n"))
+        said = command(case, "net")[1]
+        if "address 10.0.2.15\n" not in said or "open ports 22\n" not in said:
+            raise Error(f"net after client: {said!r}")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        http_thread.join(timeout=5)
+        ntp_stop.set()
+        ntp_sock.close()
+        ntp_thread.join(timeout=5)
+
+    # Confirm the saved file survived cleanly on the SD card image as seen from the host.
+    with open(card, "rb") as whole, open(volume, "wb") as part:
+        whole.seek((2048 + (32 << 11)) * 512)
+        part.write(whole.read())
+    subprocess.run([case.args.fs_image, "check", volume], check=True, stdout=subprocess.DEVNULL)
+    got = subprocess.run([case.args.fs_image, "cat", volume, "/data/fetch/blob.bin"],
+                         check=True, stdout=subprocess.PIPE).stdout
+    expect("blob.bin on card volume", got == blob, True)
 
 
 def much(case, rng):
@@ -871,7 +1034,8 @@ def main():
                  (keeps_the_old, []), (commands, []), (stores, []), (serves, []),
                  (fills_up, []), (is_silent, has_secret),
                  (breaks_off, has_secret), (does_not_start, STUCK),
-                 (standard, []), (standard_checks, []), (standard_serves, [])]
+                 (standard, []), (standard_checks, []), (standard_serves, []),
+                 (standard_client, [])]
         cases = [case for case in cases if case[0].__name__ in (args.only or [case[0].__name__])]
 
         def attempt(numbered):
