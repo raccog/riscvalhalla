@@ -23,7 +23,7 @@ else
 $(error ISA=$(ISA) is neither rva22 nor rtl)
 endif
 
-.PHONY: all tests send std-program card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-tests rtl viewer viewer-linux viewer-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
+.PHONY: all tests send std-program card-tests card-image bench bench-cpu bench-elfs profile profile-cpu clean lint sim linux opensbi linux-kernel linux-initramfs linux-images linux-rtl run run-kernel sail saildiff lockstep lockstep-tests lockstep-bins riscv-tests riscv-arch-test rtl-lint rtl-formal rtl-tests rtl viewer viewer-linux viewer-tests viewer-os-tests viewer-kernel kernel kernel-simulated kernel-testers kernel-tests kernel-proofs kernel-verus kernel-net-tests kernel-entropy-tests kernel-ssh-tests ip-tests fs-tests fs-image rtl-tests-spike rtl-fpu-test rtl-ethernet-test soc-sim soc-cycles soc-tests soc-sd-tests soc-smp-tests soc-net-tests debug-tests gdb-tests fpga fpga-program fpga-run fpga-reset fpga-tests netboot netboot-linux board-images board-linux board-console sd-image soc-linux board-bench board-speed soc-bench
 
 all:
 	cargo build
@@ -192,6 +192,10 @@ rtl-lint:
 		verilator --lint-only -Wall --top-module soc -GHARTS=$$harts $(SOC_SRC) || exit 1; \
 	done
 
+# Proves that the caches of two cores are coherent; see formal/caches/check.py.
+rtl-formal:
+	python3 formal/caches/check.py $(FORMAL_ARGS)
+
 # Runs one ELF on the SystemVerilog core. RTL_ARGS takes the options of the
 # `rtl` binary, such as --commits or --vcd <file>.
 rtl:
@@ -217,200 +221,7 @@ viewer-linux:
 		$(VIEWER_ARGS) $(addprefix $(CURDIR)/target/linux/rtl/,\
 		fw_jump.bin Image$(if $(LINUX_SMP),-smp) initramfs.cpio.gz)
 
-# The microkernel, into target/kernel.elf, with its programs, init.elf, console.elf,
-# ethernet.elf, simulated-ethernet.elf, network.elf, shell.elf and entropy.elf. It needs
-# `rustup target add riscv64imac-unknown-none-elf` once.
-#
-# The shell asks for the password in PASSWORD_FILE, which has to be outside of the repository, and
-# only its hash gets into the image. The tests have a password of their own, and a kernel without.
-PASSWORD_FILE ?=
-# STACK=echo has the network server send back test frames, for tools/board-frames, in place of the
-# IP stack in kernel/ip.
-STACK ?= ip
-network_features = $(if $(filter-out ip echo,$(STACK)),$(error STACK has to be ip or echo),$(if \
-	$(filter echo,$(STACK)),--features network/echo))
-TEST_PASSWORD := $(CURDIR)/tests/support/shell-password.txt
-password = $(if $(filter $(CURDIR)/%,$(abspath $(PASSWORD_FILE))),$(error PASSWORD_FILE has to be \
-	outside of the repository, so that it is never committed),$(abspath $(PASSWORD_FILE)))
-# SSH_KEYS names files with the public keys of who may log in by SSH, such as ~/.ssh/id_ed25519.pub.
-# With them the kernel has the SSH server, on port 22, and nothing listens on port 23.
-ssh_keys = $(abspath $(patsubst ~/%,$(HOME)/%,$(SSH_KEYS)))
-# A list as KERNEL_PROGRAMS has it.
-empty :=
-colons = $(subst $(empty) ,:,$(strip $(1)))
-KERNEL_TARGET := riscv64imac-unknown-none-elf
-kernel:
-	cd kernel && export PASSWORD_FILE='$(password)' SSH_KEYS='$(ssh_keys)' && \
-		cargo build --release -p programs && \
-		cargo build --release -p init -p console -p ethernet -p simulated-ethernet -p network \
-		-p shell -p entropy -p card -p files $(if $(ssh_keys),-p ssh-server) $(network_features) && \
-		cargo build --release
-	@mkdir -p target
-	cp kernel/target/$(KERNEL_TARGET)/release/kernel target/kernel.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/init target/init.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/console target/console.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/ethernet target/ethernet.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/simulated-ethernet target/simulated-ethernet.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/network target/network.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/shell target/shell.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/entropy target/entropy.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/card target/card.elf
-	cp kernel/target/$(KERNEL_TARGET)/release/files target/files.elf
-	$(if $(ssh_keys),cp kernel/target/$(KERNEL_TARGET)/release/ssh-server target/ssh-server.elf)
-
-# Builds a program with Rust's standard library, kernel/std/programs/src/bin/$(PROGRAM).rs, into
-# target/std/bin/. It takes several at once too.
-#   make std-program PROGRAM=notes
-std-program:
-	$(if $(filter file undefined,$(origin PROGRAM)),$(error PROGRAM has to name one, such as PROGRAM=notes))
-	scripts/std-program.sh $(PROGRAM)
-
-# Those that the tests run, with the time of the kernel for these.
-.PHONY: std-tests
-std-tests:
-	STD_DIR=target/std-tests KERNEL_TIME_HZ=1200000 scripts/std-program.sh notes checks crates visits
-
-# Sends a program of kernel/programs/src/bin/, or of kernel/std/programs/src/bin/, to a board whose
-# kernel has the SSH server, where `run` starts it. It takes the place of one with the same name.
-#   make send PROGRAM=primes2 BOARD=192.168.1.50
-send:
-	$(if $(filter file,$(origin PROGRAM)),$(error PROGRAM has to name one, such as PROGRAM=primes2))
-	$(if $(BOARD),,$(error BOARD has to be the board's address))
-	$(if $(is_std),scripts/std-program.sh $(PROGRAM),cd kernel && cargo build --release -p programs \
-		--bin $(PROGRAM))
-	ssh $(BOARD) put $(PROGRAM) < $(if \
-		$(is_std),target/std/bin/$(PROGRAM),kernel/target/$(KERNEL_TARGET)/release/$(PROGRAM))
-is_std = $(wildcard kernel/std/programs/src/bin/$(PROGRAM).rs)
-
-# The same for where there is no Ethernet controller, as in the simulator: what simulates one is in
-# place of the driver.
-KERNEL_SIMULATED = init console simulated-ethernet network shell shell entropy \
-	$(if $(ssh_keys),ssh-server,none) card files
-kernel-simulated: kernel
-	cd kernel && KERNEL_PROGRAMS=$(call colons,$(subst /none.elf,/none,$(KERNEL_SIMULATED:%=$(CURDIR)/target/%.elf))) \
-		cargo build --release --target-dir target/simulated
-	cp kernel/target/simulated/$(KERNEL_TARGET)/release/kernel target/kernel-simulated.elf
-
-# The same kernel with kernel/tester beside the console server, in target/kernel-exit.elf and so
-# on, one for each scenario. Its turns are shorter than on the board, 1 ms there, for the RTL's
-# sake.
-KERNEL_SCENARIOS := exit fault loop signals read tags heap mapping high hand build cores
-KERNEL_TESTERS_HZ ?= 1200000
-KERNEL_TESTERS := $(KERNEL_SCENARIOS:%=target/kernel-%.elf)
-kernel-testers: $(KERNEL_TESTERS)
-# These have the Ethernet driver and the network server in place of the second tester, and turns as on
-# the board, where they are to run.
-KERNEL_NET_TESTERS := target/kernel-network.elf target/kernel-loopback.elf
-$(KERNEL_NET_TESTERS): KERNEL_TESTERS_HZ := 12000000
-$(KERNEL_NET_TESTERS): KERNEL_OTHERS := ethernet network
-KERNEL_OTHERS := tester
-# This has the entropy server there.
-KERNEL_ENTROPY := target/kernel-entropy.elf
-$(KERNEL_ENTROPY): KERNEL_TESTERS_HZ := 12000000
-$(KERNEL_ENTROPY): KERNEL_OTHERS := entropy
-.PHONY: $(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY)
-$(KERNEL_TESTERS) $(KERNEL_NET_TESTERS) $(KERNEL_ENTROPY): target/kernel-%.elf:
-	cd kernel && SCENARIO=$* KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) \
-		cargo build --release --target-dir target/$* -p tester -p console -p ethernet -p network \
-		-p entropy --features network/echo
-	cd kernel && programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,tester console $(KERNEL_OTHERS))) \
-		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) cargo build --release --target-dir target/$*
-	@mkdir -p target
-	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
-
-# The kernel as it is used, but with the tests' password. The first has time that goes ten times as
-# fast. The second is to log in over the network. The third sends back test frames, and has no
-# password. The fourth has the SSH server, for a key that is made for the tests. The last has a network
-# that is simulated, with visitors for port 80.
-KERNEL_SSH := target/kernel-ssh.elf
-KERNEL_LOGINS := target/kernel-login.elf target/kernel-net-login.elf target/kernel-echo.elf $(KERNEL_SSH) \
-	target/kernel-visitors.elf
-target/kernel-net-login.elf target/kernel-echo.elf: KERNEL_TESTERS_HZ := 12000000
-# A second of the kernel's is so short that the tests can wait for the 30 that a visitor has.
-$(KERNEL_SSH): KERNEL_TESTERS_HZ := 1200000
-SSH_TEST_KEY := target/ssh-test/id_ed25519
-$(KERNEL_SSH): LOGIN_KEYS := $(CURDIR)/$(SSH_TEST_KEY).pub
-$(KERNEL_SSH): $(SSH_TEST_KEY).pub
-$(SSH_TEST_KEY).pub:
-	@mkdir -p $(@D)
-	rm -f $(SSH_TEST_KEY)
-	ssh-keygen -q -t ed25519 -N '' -C test -f $(SSH_TEST_KEY)
-target/kernel-echo.elf: LOGIN_FEATURES := --features network/echo
-target/kernel-echo.elf: TEST_PASSWORD :=
-LOGIN_ETHERNET := ethernet
-target/kernel-visitors.elf: LOGIN_ETHERNET := simulated-ethernet
-target/kernel-visitors.elf: LOGIN_FEATURES := --features simulated-ethernet/visitors
-.PHONY: $(KERNEL_LOGINS)
-$(KERNEL_LOGINS): target/kernel-%.elf:
-	cd kernel && export PASSWORD_FILE='$(TEST_PASSWORD)' SSH_KEYS='$(LOGIN_KEYS)' \
-		KERNEL_TIME_HZ=$(KERNEL_TESTERS_HZ) && \
-		cargo build --release --target-dir target/$* -p programs && \
-		programs=$(CURDIR)/kernel/target/$*/$(KERNEL_TARGET)/release && \
-		SHELL_PROGRAMS=$$programs/hello:$$programs/primes:$$programs/trial \
-		cargo build --release --target-dir target/$* -p init -p console -p $(LOGIN_ETHERNET) -p network \
-		-p shell -p entropy -p card -p files $(if $(LOGIN_KEYS),-p ssh-server) $(LOGIN_FEATURES) && \
-		KERNEL_PROGRAMS=$(call colons,$(patsubst %,$$programs/%,init console $(LOGIN_ETHERNET) network shell shell \
-			entropy $(if $(LOGIN_KEYS),ssh-server,none) card files)) \
-		cargo build --release --target-dir target/$*
-	@mkdir -p target
-	cp kernel/target/$*/$(KERNEL_TARGET)/release/kernel $@
-
-# An SD card for the microkernel's files, as the file CARD, for `make run-kernel CARD=...` or to be written
-# to a card. With BOOT=target/kernel.elf the board starts that kernel from it, and else over the network.
-card-image: CARD ?= target/card.img
-card-image: BOOT ?=
-card-image: fs-image
-	$(if $(wildcard $(CARD)),$(error $(CARD) is there already, and may have files that are nowhere else))
-	@mkdir -p $(dir $(CARD))
-	rm -f $(CARD).volume
-	target/fs-image create $(CARD).volume 256
-	$(if $(BOOT),$(RISCV_PREFIX)objcopy -O binary $(BOOT) $(CARD).kernel)
-	tools/sdimage.py --volume $(CARD).volume $(CARD) $(if $(BOOT),$(CARD).kernel@0x80000000)
-	rm -f $(CARD).volume $(CARD).kernel
-
-# The microkernel in the viewer. HARTS and VIEWER_ARGS are as for `viewer`.
-viewer-kernel: kernel-simulated
-	cd viewer && cargo run --release -- --harts $(HARTS) $(VIEWER_ARGS) $(CURDIR)/target/kernel-simulated.elf
-
-# The capabilities and messages on this machine, and then the kernel on two harts of the simulator,
-# and on two cores in lockstep with it.
-kernel-tests kernel-net-tests: override PASSWORD_FILE :=
-kernel-tests kernel-net-tests: override SSH_KEYS :=
-kernel-tests kernel-net-tests: override STACK := ip
-kernel-tests: fs-tests fs-image kernel-simulated kernel-testers target/kernel-login.elf \
-		target/kernel-visitors.elf std-tests
-	cd kernel && cargo test -p capability -p frames -p heap -p ip -p loader -p password -p random -p simulated-network -p ssh \
-		--target $$(rustc --print host-tuple)
-	cargo test --release --features rtl --test kernel
-
-# Proofs of the capability code, with Kani: `cargo install --locked kani-verifier && cargo kani setup`.
-# Each may take 9 GB, so only a few run at a time.
-PROOFS_AT_ONCE ?= 4
-kernel-proofs:
-	cd kernel && cargo kani -Z stubbing -p capability --target-dir target/kani \
-		-j $(PROOFS_AT_ONCE) --output-format terse
-
-# Proofs of the capability code for any number of slots, with Verus. VERUS is the directory of a release of
-# https://github.com/verus-lang/verus of the same date as the kernel's `vstd`.
-kernel-verus: export CARGO_BUILD_TARGET := $(shell rustc --print host-tuple)
-kernel-verus: export PATH := $(VERUS):$(PATH)
-kernel-verus:
-	cd kernel && cargo verus focus -p capability --target-dir target/verus -- --triggers-mode silent
-
-# The IP stack on this machine, with a network that is not real.
-ip-tests:
-	cd kernel && cargo test -p ip --target $$(rustc --print host-tuple)
-
-# The block devices, filesystem and image tool run on the host, without the simulator.
-HOST_TARGET = $(shell rustc --print host-tuple)
-fs-tests:
-	cd kernel && cargo test -p block -p fs -p sd -p storage --features fs/host --target $(HOST_TARGET)
-
-fs-image:
-	cd kernel && cargo build --release -p fs --bin fs-image --features host --target $(HOST_TARGET)
-	@mkdir -p target
-	cp kernel/target/$(HOST_TARGET)/release/fs-image target/fs-image
+include mk/kernel.mk
 
 # Up here, as a rule only depends on what has been defined before it.
 SOC_DIR := target/soc
@@ -435,12 +246,18 @@ kernel-ssh-tests: $(SOC_SMP_SIM) $(KERNEL_SSH) fs-image std-tests
 	tools/sdimage.py --mib 64 target/kernel-ssh.img target/kernel-ssh.bin@0x80000000
 	tests/soc/ssh_test.py $(SSH_TEST_ARGS) $(SOC_SMP_SIM) target/kernel-ssh.img $(SSH_TEST_KEY)
 
+viewer-os-tests: kernel-simulated target/kernel-heap.elf
+	cd viewer && cargo test --release --lib os::tests -- --ignored
+	cd viewer && cargo test --release --test ui inspects_the_microkernel -- --ignored
+
 # The probe against the core, the viewer's window without a screen, and its disassembler
-# against binutils. The debug target has line numbers for the source view.
+# against binutils. The assembly and C targets exercise source steps and locals.
 DEBUG_TARGET := target/debug-target.elf
-viewer-tests: riscv-tests $(DEBUG_TARGET)
+LOCALS_TARGET := target/debug-locals.elf
+viewer-tests: riscv-tests $(DEBUG_TARGET) $(LOCALS_TARGET)
 	cargo test --release --features probe --test probe
-	cd viewer && VIEWER_DEBUG_ELF=$(CURDIR)/$(DEBUG_TARGET) OBJDUMP=$(RISCV_PREFIX)objdump \
+	cd viewer && VIEWER_DEBUG_ELF=$(CURDIR)/$(DEBUG_TARGET) VIEWER_LOCALS_ELF=$(CURDIR)/$(LOCALS_TARGET) \
+		OBJDUMP=$(RISCV_PREFIX)objdump \
 		DISASM_ELFS="$(addprefix $(CURDIR)/,$(filter-out %.dump,\
 		$(wildcard $(foreach suite,$(DISASM_SUITES),riscv-tests/isa/$(suite)-p-*))))" cargo test --release
 DISASM_SUITES := $(addprefix rv64,ui um ua uc uf ud uzba uzbb uzbs uzicond uzfa mi si mzicbo ssvnapot)
@@ -596,7 +413,9 @@ tests/support/zkt.bin tests/support/tlb.bin tests/support/disk.bin: tests/suppor
 	$(RISCV_PREFIX)objcopy -O binary target/$*.elf $@
 
 # The debug module and the cores' debug mode, over the simulated JTAG port.
+$(LOCALS_TARGET): tests/debug/locals.c
 $(DEBUG_TARGET): tests/debug/target.S
+$(DEBUG_TARGET) $(LOCALS_TARGET):
 	@mkdir -p $(@D)
 	$(RISCV_PREFIX)gcc -march=rv64gc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -g -nostdlib -static \
 		-Wl,--no-warn-rwx-segments -Wl,--no-relax -Wl,-n -Wl,-Ttext=0x80000000 -o $@ $<
@@ -610,173 +429,7 @@ gdb-tests: $(SOC_SIM) $(SOC_SMP_SIM) $(DEBUG_TARGET)
 	tests/debug/gdb_test.py $(SOC_SIM) $(DEBUG_TARGET)
 	tests/debug/gdb_test.py --harts 2 $(SOC_SMP_SIM) $(DEBUG_TARGET)
 
-# The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
-# HARTS=1 is for one core, which is built, programmed and tested apart from two.
-FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
-FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
-PORT     ?= /dev/ttyUSB1
-
-FPGA_SRC := $(SOC_SRC) rtl/fpga/rings.sv rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
-FPGA_ROM := $(SOC_DIR)/bootrom.hex $(wildcard rtl/fpga/litedram/*.init)
-
-# The board's secret, from which its SSH server makes the host key: 32 random bytes in a file outside
-# the repository. It needs to be given only once, as it stays in target/ then:
-#
-#   (umask 077 && head -c 32 /dev/urandom > ~/.riscvalhalla-board-secret)
-#   make fpga SECRET_FILE=~/.riscvalhalla-board-secret
-SECRET_FILE ?=
-FPGA_SECRET := $(FPGA_DIR)/secret.hex
-.PHONY: fpga-secret
-fpga-secret:
-$(FPGA_SECRET): fpga-secret
-	@mkdir -p $(FPGA_DIR)
-	@rtl/fpga/secrethex.py $@ $(SECRET_FILE)
-
-$(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) $(FPGA_SECRET) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
-	@mkdir -p $(FPGA_DIR) && chmod 700 $(FPGA_DIR)  # the files that Vivado overwrites keep their mode
-	cp $(FPGA_ROM) $(FPGA_DIR)/
-	umask 077 && cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \
-		-tclargs $(HARTS) $(abspath $(FPGA_SRC))
-
-fpga: $(FPGA_BIT)
-
-fpga-program: $(FPGA_BIT)
-	vivado -mode batch -nojournal -nolog -source rtl/fpga/program.tcl -tclargs $(abspath $(FPGA_BIT))
-
-# Runs a program on the board, by default the one that says hello:
-#
-#   make fpga-run PROGRAM=target/soc/devices.elf
-PROGRAM ?= $(SOC_DIR)/hello.elf
-fpga-run: $(PROGRAM)
-	tools/board.py --port $(PORT) run $(PROGRAM)
-
-# What CPU_RESET does, over the USB cable; needs OpenOCD.
-fpga-reset:
-	openocd -c "set HARTS $(HARTS)" -f tools/openocd/nexys_a7.cfg -c "init; reset run; shutdown"
-
-# Serves a program to boards that boot over the network, until Ctrl-C:
-#
-#   make netboot ELF=kernel.elf
-netboot:
-	@test -n "$(ELF)" || { echo "usage: make netboot ELF=<elf>"; exit 2; }
-	tools/netboot.py $(ELF)
-
-# The same for the images of `make board-linux`.
-netboot-linux: board-images
-	tools/netboot.py $(BOARD_FILES)
-
-# Boots the RTL core's images on the board, and stays on as its console. Reset the
-# board first, with `make fpga-program` or CPU_RESET, if Linux is running on it.
-#
-#   make board-linux BOARD_ARGS='--times --input cpi'
-#
-# HARTS=1 boots a kernel for one core, for a board programmed with
-# `make fpga-program HARTS=1`.
-#
-# To the images it adds a device tree, a shim that turns the counters on, `cpi`, which
-# reads them, and an SSH server that lets in whoever has a key of SSH_KEYS, by default this
-# user's own.
-DTC          ?= dtc
-BOARD_SRC    := config/linux/board
-BOARD_IMAGES := target/linux/rtl
-BOARD_DIR    := $(BOARD_IMAGES)/board
-BOARD_INITRD := 0x87a00000
-BOARD_DTB    := 0x87e00000
-
-$(BOARD_DIR)/shim.bin: $(BOARD_SRC)/shim.S
-	@mkdir -p $(@D)
-	$(RISCV_PREFIX)gcc -march=rv64i_zicsr -mabi=lp64 -nostdlib -nostartfiles \
-		-Wl,-Ttext=0x80200000 -o $(@D)/shim.elf $<
-	$(RISCV_PREFIX)objcopy -O binary $(@D)/shim.elf $@
-
-# The kernel unpacks archives that follow one another.
-# After a change of SSH_KEYS, remove it.
-SSH_KEYS ?=
-$(BOARD_DIR)/initramfs.cpio.gz: $(BOARD_SRC)/cpi.c $(BOARD_IMAGES)/initramfs.cpio.gz scripts/build-linux.sh
-	@ISA=rtl scripts/build-linux.sh board-cpi
-	@ISA=rtl SSH_KEYS="$(SSH_KEYS)" scripts/build-linux.sh board-ssh
-	cat $(BOARD_IMAGES)/initramfs.cpio.gz $(@D)/cpi.cpio.gz $(@D)/ssh.cpio.gz > $@
-
-$(BOARD_DIR)/nexys-a7-$(HARTS).dtb: $(BOARD_SRC)/nexys-a7.dts $(BOARD_DIR)/initramfs.cpio.gz
-	$(RISCV_PREFIX)cpp -nostdinc -undef -x assembler-with-cpp -P -DHARTS=$(HARTS) -DINITRD_START=$(BOARD_INITRD) \
-		-DINITRD_END="($(BOARD_INITRD) + $$(wc -c < $(BOARD_DIR)/initramfs.cpio.gz))" $< \
-		| $(DTC) -q -I dts -O dtb -o $@ -
-
-# What goes where: first what is started, and last what that gets in a1.
-BOARD_FILES = $(BOARD_DIR)/shim.bin@0x80200000 $(BOARD_IMAGES)/fw_jump.bin@0x80000000 \
-	$(BOARD_IMAGES)/Image$(if $(LINUX_SMP),-smp)@0x80400000 $(BOARD_DIR)/initramfs.cpio.gz@$(BOARD_INITRD) \
-	$(BOARD_DIR)/nexys-a7-$(HARTS).dtb@$(BOARD_DTB)
-
-board-images:
-	@$(MAKE) linux-images ISA=rtl SMP=$(LINUX_SMP)
-	@$(MAKE) $(BOARD_DIR)/shim.bin $(BOARD_DIR)/nexys-a7-$(HARTS).dtb
-
-board-linux: board-images
-	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) boot $(BOARD_FILES)
-
-# The same for an SD card, from which the board boots by itself. Write the image to the
-# whole card. `make board-console` is the terminal for it.
-SD_IMAGE := $(BOARD_DIR)/sdcard-$(HARTS).img
-sd-image: board-images
-	tools/sdimage.py $(SD_IMAGE) $(BOARD_FILES)
-
-board-console:
-	tools/board.py --port $(PORT) --timeout 300 $(BOARD_ARGS) console
-
-# Boots Linux from such a card in the simulation of the whole design. NET=1 connects it to
-# the network of tools/simnet.py, with options from NET_ARGS; that needs QEMU.
-NET      ?=
-NET_ARGS ?=
-SD_CARD := $(BOARD_DIR)/sdcard-$(HARTS)-sim.img
-soc-linux: $(if $(LINUX_SMP),$(SOC_SMP_SIM),$(SOC_SIM)) board-images
-	tools/sdimage.py --mib 1100 $(SD_CARD) $(BOARD_FILES)
-	$(if $(NET),tools/simnet.py $(NET_ARGS)) tools/board.py --sim "$< --sd $(SD_CARD)$(if $(NET), --net {net})" \
-		--timeout $(if $(NET),7200,1800) $(BOARD_ARGS) console
-
-FPGA_PROGRAMS := $(if $(filter-out 1,$(HARTS)),$(SOC_SMP_PROGRAMS)) $(SOC_PROGRAMS)
-# The simulation leaves out Svnapot's test, whose 2 MiB take it over 15 minutes to load.
-fpga-tests: $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf
-	tools/board.py --port $(PORT) --timeout 300 test $(FPGA_PROGRAMS) $(SOC_DIR)/memory.elf \
-		$(SOC_TESTS) $(call soc_tests,rv64ssvnapot-p) $(SOC_VM_TESTS)
-
-# CoreMark and Dhrystone on the board, or, much shorter, in the simulation of the whole
-# design; bench/ has them. -march is all that differs from how the design before this
-# one, on branch aigen, was measured, and neither program uses what it had besides.
-RTL_BENCH_DIR    := target/bench/rtl
-RTL_BENCH_ARCH   := rv64imac_zicsr_zifencei
-RTL_BENCH_CC     := $(RISCV_PREFIX)gcc -march=$(RTL_BENCH_ARCH) -mabi=lp64 -mcmodel=medany -static \
-	-O2 -ffast-math -fno-common -fno-builtin-printf -fno-tree-loop-distribute-patterns \
-	-nostdlib -nostartfiles -isystem bench/rt/include -Wl,--no-warn-rwx-segments -T tests/soc/link.ld
-RTL_BENCH_RT     := bench/rt/crt.S bench/rt/rt.c
-RTL_BENCH_DEPS   := $(RTL_BENCH_RT) $(wildcard bench/rt/include/*.h) tests/soc/link.ld
-COREMARK_SRC     := $(wildcard bench/coremark/*.c)
-DHRYSTONE_SRC    := $(wildcard bench/dhrystone/*.c) bench/rt/dhry_glue.c
-RTL_BENCH_BOARD  := $(RTL_BENCH_DIR)/coremark-1500.elf $(RTL_BENCH_DIR)/dhrystone-2000000.elf
-RTL_BENCH_SIM    := $(RTL_BENCH_DIR)/coremark-10.elf $(RTL_BENCH_DIR)/dhrystone-2000.elf
-
-# The number in a name is how many passes it makes.
-$(RTL_BENCH_DIR)/coremark-%.elf: $(COREMARK_SRC) $(wildcard bench/coremark/*.h) $(RTL_BENCH_DEPS)
-	@mkdir -p $(@D)
-	$(RTL_BENCH_CC) -Ibench/coremark -DITERATIONS=$* -DPERFORMANCE_RUN=1 \
-		'-DCOMPILER_FLAGS="-O2 -march=$(RTL_BENCH_ARCH)"' $(COREMARK_SRC) $(RTL_BENCH_RT) -o $@
-
-$(RTL_BENCH_DIR)/dhrystone-%.elf: $(DHRYSTONE_SRC) $(wildcard bench/dhrystone/*.h) $(RTL_BENCH_DEPS)
-	@mkdir -p $(@D)
-	$(RTL_BENCH_CC) -std=gnu99 -Ibench/dhrystone -DNUMBER_OF_RUNS=$* \
-		-Ddebug_printf=bench_dprintf -Dprintf=bench_printf \
-		-Wno-implicit-int -Wno-implicit-function-declaration -Wno-return-type \
-		$(DHRYSTONE_SRC) $(RTL_BENCH_RT) -o $@
-
-board-bench: $(RTL_BENCH_BOARD)
-	tools/bench.py --port $(PORT) $(RTL_BENCH_BOARD)
-
-# How fast the memory is, by the size of what is read, and if the design
-# has two cores, also while the other one copies.
-board-speed: $(SOC_DIR)/speed.elf
-	tools/board.py --port $(PORT) --timeout 120 run $<
-
-soc-bench: $(SOC_SIM) $(RTL_BENCH_SIM)
-	tools/bench.py --sim $(SOC_SIM) $(RTL_BENCH_SIM)
+include mk/board.mk
 
 # Keep the assembler's line numbers for the viewer.
 riscv-tests: export RISCV_GCC ?= $(RISCV_PREFIX)gcc -g
@@ -797,11 +450,19 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG            := $(CURDIR)/config/$(ARCH_CONFIG)/test_config.yaml
-ifeq ($(ISA),rtl)
-ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Zba,Zbb,Zbs,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,ZawrsSm,ZawrsS,ZawrsU,ZfaF,ZfaD,Zfhmin,ZfhminD,Zihpm,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,SvZicbo,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSstc,Svinval,Svnapot,Svpbmt,Sscounterenw,Ssnpm,Supm,SscofpmfSm,SscofpmfS,SscofpmfU
-else
-ARCH_TEST_EXTENSIONS        := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
-endif
+# Both configurations select the same groups. The DUT descriptions filter individual tests.
+ARCH_TEST_GROUPS := I M F D ZfaF ZfaD Zfhmin ZfhminD Misalign MisalignF MisalignD MisalignZca \
+	Zicsr ZicsrF Zmmul Zicntr ZicntrS ZicntrU Zihpm Zifencei Zihintntl \
+	ZihintntlZca Zihintpause Zic64bZicboz Zicbom Zicbop Zicboz Zalrsc Zaamo \
+	ZawrsSm ZawrsS ZawrsU Zba Zbb Zbs Zca Zcb ZcbM ZcbZba ZcbZbb Zcd Zcmop Zicond \
+	Zimop Za64rs Sv Svbare Svade Svinval Svnapot Svpbmt SvZicbo ExceptionsSm \
+	ExceptionsS ExceptionsU ExceptionsSv ExceptionsF ExceptionsZaamo \
+	ExceptionsZalrsc ExceptionsSvZaamo ExceptionsSvZalrsc ExceptionsZc \
+	ExceptionsZicboSm ExceptionsZicboS ExceptionsZicboU InterruptsSm InterruptsS \
+	InterruptsU InterruptsSSm InterruptsSstc Sm SmF S U UF Ssccptr SscofpmfSm \
+	SscofpmfS SscofpmfU Sscounterenw Ssnpm Sstvala Sstvecd Ssu64xl Supm
+comma := ,
+ARCH_TEST_EXTENSIONS := $(subst $(empty) ,$(comma),$(strip $(ARCH_TEST_GROUPS)))
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \

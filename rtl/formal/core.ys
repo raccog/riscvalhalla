@@ -1,0 +1,30 @@
+# Reads the core with its RVFI port and writes core.il for the checks. What the integer
+# instructions do not need, or may be wrong in any way, is cut off, and gives any value in any
+# cycle. That leaves nothing out: whatever the part would do is among it.
+plugin -i slang
+read_slang --allow-use-before-declare --top formal_core riscv_pkg.sv alu.sv amo_alu.sv bitmanip.sv block_ram.sv btb.sv core.sv csr.sv decoder.sv divider.sv fpu.sv fpu_divider.sv fpu_misc.sv fregfile.sv frontend.sv l2tlb.sv multiplier.sv ptw.sv regfile.sv rvc_expander.sv tlb.sv formal_core.sv
+hierarchy -check -top formal_core
+
+# The predictor: execute checks every prediction. The cut is where its tables are read, since
+# execute does count on what comes after that: a target is an even address.
+cutpoint w:core.frontend.btb.found w:core.frontend.btb.count
+# Units with checks of their own to come. A division may take any time.
+cutpoint w:core.fpu.x_done w:core.fpu.x_result w:core.fpu.c_int_result w:core.fpu.w_result w:core.fpu.w_flags
+cutpoint w:core.multiplier.result w:core.divider.done w:core.divider.result
+cutpoint w:core.fregfile.rs1_data w:core.fregfile.rs2_data w:core.fregfile.rs3_data
+# Virtual memory is off here, so the second TLB is never asked.
+cutpoint w:core.ptw.l2tlb.found w:core.ptw.l2tlb.leaf w:core.ptw.l2tlb.g
+
+# The integer registers start with anything, which the ISA allows and the few instructions
+# that fit in a check could not make. The CSRs keep their first values: some bits must be 0.
+delete t:$meminit* r:MEMID=*core.regfile.regs %i
+
+opt_clean
+memory_collect
+stat
+
+# The checks of bit manipulation read this, and the others what is without that unit too.
+write_rtlil core_bits.il
+cutpoint w:core.bitmanip.result
+opt_clean
+write_rtlil core.il

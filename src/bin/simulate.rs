@@ -8,7 +8,7 @@ use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{TOHOST_PASS, add_dram, setup_arch_platform};
 use riscvalhalla::regs::{NUM_REGS, REG_NAMES};
-use riscvalhalla::{Access, Elf, Hart};
+use riscvalhalla::{Access, Elf, SingleHart};
 
 const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
@@ -98,7 +98,7 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
+fn print_trace_line(hart: &SingleHart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
     let mut effect = String::new();
     for i in 1..NUM_REGS {
         let after = hart.regs.get(i);
@@ -160,7 +160,7 @@ fn main() -> ExitCode {
     let tohost_addr = tohost_section.header.addr;
     let is_arch_test = elf.section(".text.rvmodel").is_some();
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     if let Some(isa) = args.isa {
         hart.csrs.narrow(isa);
     }
@@ -177,9 +177,11 @@ fn main() -> ExitCode {
         add_dram(&mut hart);
     }
 
-    let max_steps = args
-        .max_steps
-        .unwrap_or(if is_arch_test { DEFAULT_ARCH_MAX_STEPS } else { DEFAULT_MAX_STEPS });
+    let max_steps = args.max_steps.unwrap_or(if is_arch_test {
+        DEFAULT_ARCH_MAX_STEPS
+    } else {
+        DEFAULT_MAX_STEPS
+    });
 
     let mut lockstep = match Lockstep::from_option(args.lockstep.as_deref(), &hart) {
         Ok(lockstep) => lockstep,

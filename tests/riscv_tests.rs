@@ -6,7 +6,7 @@ mod elf_discovery;
 
 use elf_discovery::{RISCV_TESTS_DIR, assert_up_to_date, discover_riscv_tests};
 use riscvalhalla::platform::{TOHOST_PASS, add_dram};
-use riscvalhalla::{Access, Elf, Hart};
+use riscvalhalla::{Access, Elf, SingleHart};
 
 const DEFAULT_MAX_STEPS: u64 = 50_000;
 
@@ -21,7 +21,7 @@ fn run_riscv_test(name: &str) {
         .header
         .addr;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.load_elf(&elf)
         .unwrap_or_else(|e| panic!("{name}: failed to map ELF: {e}"));
     add_dram(&mut hart);

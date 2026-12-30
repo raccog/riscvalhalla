@@ -11,7 +11,7 @@ use riscvalhalla::platform::{
     DRAM_BASE, LINUX_DEFAULT_CMDLINE, LinuxLoadConfig, SYSCON_BASE, TOHOST_PASS, load_linux,
     setup_linux_platform,
 };
-use riscvalhalla::{Access, Bus, Elf, Hart, Syscon, SysconAction};
+use riscvalhalla::{Access, Bus, Elf, SingleHart, Syscon, SysconAction};
 
 use crate::sim::{Config, Ended, Sim};
 use crate::source::Lines;
@@ -51,6 +51,7 @@ pub struct Program {
     pub system_calls: Option<u64>,
     /// The virtual addresses of Linux's image.
     pub linux: Option<Range<u64>>,
+    pub(crate) kernel: Option<crate::os::Kernel>,
     image: Image,
 }
 
@@ -69,6 +70,7 @@ impl Program {
                     tohost: elf.section(".tohost").map(|s| s.header.addr),
                     system_calls: system_calls(&symbols),
                     lines: Lines::of(&elf, path).into_iter().collect(),
+                    kernel: crate::os::Kernel::load(&elf, &symbols),
                     symbols,
                     linux: None,
                     image: Image::Elf(Box::new(elf)),
@@ -94,6 +96,7 @@ impl Program {
                     system_calls: system_calls(&symbols),
                     symbols,
                     linux: elves.iter().find_map(kernel_addresses),
+                    kernel: None,
                     image: Image::Linux {
                         opensbi: read(opensbi)?,
                         kernel: read(kernel)?,
@@ -111,10 +114,10 @@ impl Program {
     }
 
     /// A hart at the start of the program.
-    pub fn system(&self, harts: usize) -> Result<Hart, String> {
+    pub fn system(&self, harts: usize) -> Result<SingleHart, String> {
         match &self.image {
             Image::Elf(elf) => {
-                let mut system = Hart::new();
+                let mut system = SingleHart::new();
                 system.load_elf_into_ram(elf, DRAM_BASE, DRAM_SIZE)?;
                 setup_linux_platform(&mut system, harts, None);
                 Ok(system)
@@ -260,6 +263,11 @@ impl Skip {
     }
 
     fn start(program: Rc<Program>, config: &Config, until: Until) -> Result<Self, String> {
+        if config.zimt {
+            return Err(
+                "Memory tagging requires starting on the RTL cores. Skip is unavailable.".into(),
+            );
+        }
         let mut first = program.system(config.harts)?;
         if first.csrs.isa.is_none() {
             first.csrs.narrow(IsaSubset::RTL);
@@ -301,7 +309,7 @@ impl Skip {
                 self.steps += 1;
             }
             let old = self.console.len();
-            let bus = &mut self.harts.current().bus;
+            let bus = &mut self.harts.bus;
             let ended = look_outside(bus, self.program.tohost, &mut self.console);
             if let Until::Text(text) = &self.until {
                 let mut from = old.saturating_sub(text.len());

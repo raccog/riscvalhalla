@@ -1,13 +1,15 @@
 //! Source breakpoints are shared by all harts. Resolve the selected lines
 //! once, so a running core need only compare instruction addresses.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::Ui;
 use riscvalhalla::rtl::probe::{End, Stage};
 
-use crate::program::Program;
+use crate::program::{Program, Source};
 use crate::sim::Sim;
 
 #[derive(PartialEq)]
@@ -26,32 +28,35 @@ impl Point {
             Self::Address(pc) => format!("{pc:x}"),
         }
     }
+}
 
-    fn ranges(&self, program: &Program) -> Vec<Range<u64>> {
-        let (path, n) = match self {
-            Self::Line(path, n) => (path, n),
-            Self::Address(pc) => return std::iter::once(*pc..pc.saturating_add(1)).collect(),
-        };
-        let mut ranges = Vec::new();
-        for lines in &program.lines {
-            let Ok(rows) = lines.context.find_location_range(0, u64::MAX) else {
-                continue;
-            };
-            for (pc, size, loc) in rows {
-                if size != 0
-                    && loc.line == Some(*n as u32)
-                    && loc
-                        .file
-                        .is_some_and(|file| lines.directory.join(file) == *path)
-                {
-                    ranges.push(pc..pc.saturating_add(size));
-                }
-            }
-        }
-        ranges.sort_unstable_by_key(|r| r.start);
-        ranges.dedup();
-        ranges
+// Save source positions across builds. Raw addresses belong to one program only.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    lines: BTreeMap<PathBuf, BTreeSet<usize>>,
+    addresses: BTreeMap<PathBuf, BTreeSet<u64>>,
+}
+
+impl Saved {
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        let data = serde_json::to_vec_pretty(self)?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, data)?;
+        fs::rename(tmp, path)
     }
+}
+
+pub(super) fn line_ranges(program: &Program, path: &Path, line: usize) -> Vec<Range<u64>> {
+    let mut ranges = Vec::new();
+    for lines in &program.lines {
+        lines.visit(|file, n, range| {
+            if n == line && file == path {
+                ranges.push(range);
+            }
+        });
+    }
+    ranges
 }
 
 struct Stop {
@@ -67,17 +72,88 @@ impl Stop {
 
 #[derive(Default)]
 pub(crate) struct Breakpoints {
+    saved: Saved,
+    storage: Option<PathBuf>,
+    error: Option<String>,
+    image: PathBuf,
     stops: Vec<Stop>,
     message: Option<String>,
 }
 
 impl Breakpoints {
-    pub fn reload(&mut self, program: &Program) {
+    pub fn restore(&mut self, path: PathBuf) {
+        match fs::read(&path).and_then(|data| Ok(serde_json::from_slice(&data)?)) {
+            Ok(saved) => self.saved = saved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // Don't overwrite settings we couldn't interpret.
+                self.error = Some(format!(
+                    "Cannot read {} ({e}). Breakpoints are temporary.",
+                    path.display()
+                ));
+                return;
+            }
+        }
+        self.storage = Some(path);
+    }
+
+    fn save(&mut self) {
+        if let Some(path) = &self.storage {
+            self.error = self
+                .saved
+                .write(path)
+                .err()
+                .map(|e| format!("Cannot save {} ({e})", path.display()));
+        }
+    }
+
+    pub fn reload(&mut self, program: &Program, source: &Source) {
         self.message = None;
-        self.stops.retain_mut(|stop| {
-            stop.ranges = stop.point.ranges(program);
-            !stop.ranges.is_empty()
-        });
+        let path = match source {
+            Source::Elf(path) | Source::Linux { kernel: path, .. } => path,
+        };
+        self.image = path.canonicalize().unwrap_or_else(|_| path.clone());
+        self.stops.clear();
+        if let Some(addresses) = self.saved.addresses.get(&self.image) {
+            for &pc in addresses {
+                self.stops.push(Stop {
+                    point: Point::Address(pc),
+                    ranges: std::iter::once(pc..pc.saturating_add(1)).collect(),
+                });
+            }
+        }
+        // Scan once for all saved lines. Unmapped lines stay saved for other builds.
+        if self.saved.lines.is_empty() {
+            return;
+        }
+        let mut found = BTreeMap::new();
+        for lines in &program.lines {
+            lines.visit(|file, n, range| {
+                if self
+                    .saved
+                    .lines
+                    .get(file)
+                    .is_some_and(|set| set.contains(&n))
+                {
+                    found
+                        .entry((file.to_owned(), n))
+                        .or_insert_with(Vec::new)
+                        .push(range);
+                }
+            });
+        }
+        for ((file, n), ranges) in found {
+            self.stops.push(Stop {
+                point: Point::Line(file, n),
+                ranges,
+            });
+        }
+    }
+
+    pub(super) fn has_file(&self, file: &Path) -> bool {
+        self.stops
+            .iter()
+            .any(|s| matches!(&s.point, Point::Line(path, _) if path == file))
     }
 
     pub(super) fn marked(&self, file: &Path, line: usize) -> bool {
@@ -90,18 +166,52 @@ impl Breakpoints {
         self.stops.iter().any(|s| s.point == Point::Address(pc))
     }
 
-    pub(super) fn toggle(&mut self, point: Point, program: &Program) {
-        self.message = None;
-        if let Some(i) = self.stops.iter().position(|s| s.point == point) {
-            self.stops.remove(i);
-            return;
+    fn remove(&mut self, i: usize) {
+        match self.stops.remove(i).point {
+            Point::Line(path, n) => {
+                if let Some(set) = self.saved.lines.get_mut(&path) {
+                    set.remove(&n);
+                    if set.is_empty() {
+                        self.saved.lines.remove(&path);
+                    }
+                }
+            }
+            Point::Address(pc) => {
+                if let Some(set) = self.saved.addresses.get_mut(&self.image) {
+                    set.remove(&pc);
+                }
+            }
         }
-        let ranges = point.ranges(program);
-        if ranges.is_empty() {
-            self.message = Some(format!("No instruction at {}", point.name()));
+        self.resume();
+    }
+
+    pub(super) fn toggle(&mut self, point: Point, program: &Program) {
+        self.resume();
+        if let Some(i) = self.stops.iter().position(|s| s.point == point) {
+            self.remove(i);
         } else {
+            let mut ranges = Vec::new();
+            match &point {
+                Point::Line(path, n) => {
+                    ranges = line_ranges(program, path, *n);
+                    if ranges.is_empty() {
+                        self.message = Some(format!("No instruction at {}", point.name()));
+                        return;
+                    }
+                    self.saved.lines.entry(path.clone()).or_default().insert(*n);
+                }
+                Point::Address(pc) => {
+                    ranges.push(*pc..pc.saturating_add(1));
+                    self.saved
+                        .addresses
+                        .entry(self.image.clone())
+                        .or_default()
+                        .insert(*pc);
+                }
+            }
             self.stops.push(Stop { point, ranges });
         }
+        self.save();
     }
 
     pub fn resume(&mut self) {
@@ -146,34 +256,52 @@ impl Breakpoints {
         None
     }
 
-    pub(super) fn controls(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if let Some(message) = &self.message {
-                ui.strong(message);
-            } else {
-                ui.weak("Click a line to toggle a breakpoint on all cores.");
-            }
-            if !self.stops.is_empty() {
-                ui.separator();
-                let n = self.stops.len();
-                ui.menu_button(format!("Breakpoints ({n})"), |ui| {
-                    let mut remove = None;
-                    for (i, stop) in self.stops.iter().enumerate() {
-                        if ui.button(format!("Remove {}", stop.point.name())).clicked() {
+    pub(super) fn controls(&mut self, ui: &mut Ui) -> Option<(PathBuf, usize)> {
+        let mut jump = None;
+        if !self.stops.is_empty() {
+            let n = self.stops.len();
+            ui.menu_button(format!("Breakpoints ({n})"), |ui| {
+                let mut remove = None;
+                for (i, stop) in self.stops.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if let Point::Line(file, line) = &stop.point {
+                            if ui
+                                .button(stop.point.name())
+                                .on_hover_text(file.display().to_string())
+                                .clicked()
+                            {
+                                jump = Some((file.clone(), *line));
+                                ui.close();
+                            }
+                        } else {
+                            ui.label(stop.point.name());
+                        }
+                        if ui.button("Remove").clicked() {
                             remove = Some(i);
                         }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.remove(i);
+                    self.save();
+                    ui.close();
+                }
+                if ui.button("Clear all").clicked() {
+                    for i in (0..self.stops.len()).rev() {
+                        self.remove(i);
                     }
-                    if let Some(i) = remove {
-                        self.stops.remove(i);
-                        self.resume();
-                        ui.close();
-                    }
-                    if ui.button("Clear all").clicked() {
-                        *self = Self::default();
-                        ui.close();
-                    }
-                });
-            }
-        });
+                    self.save();
+                    ui.close();
+                }
+            });
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        } else if let Some(message) = &self.message {
+            ui.strong(message);
+        } else {
+            ui.weak("Click a line to toggle a breakpoint on all cores.");
+        }
+        jump
     }
 }

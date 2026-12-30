@@ -16,6 +16,7 @@ Options:
   --harts <N>      Cores, up to 3 (default: 1)
   --latency <N>    Cycles that memory takes to answer (default: 16)
   --no-caches      Run the core without its caches
+  --zimt           Enable memory tagging (ELF from reset, without skips)
   --check          Compare every instruction with the simulator (slower)
   --from <place>   Let the simulator run up to a function or address, which is hundreds of
                    times as fast, and begin there
@@ -47,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
             "--harts" => config.harts = number(value()?)? as usize,
             "--latency" => config.latency = number(value()?)?,
             "--no-caches" => config.caches = false,
+            "--zimt" => config.zimt = true,
             "--check" => config.check = true,
             "--from" => place = Some(Place::Code(value()?)),
             "--after" => place = Some(Place::Text(value()?)),
@@ -59,6 +61,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if !(1..=3).contains(&config.harts) {
         return Err("--harts takes 1 to 3".into());
+    }
+    if config.zimt && (linux || place.is_some()) {
+        return Err("--zimt requires an ELF from reset, without --from or --after".into());
     }
     if !linux && !symbols.is_empty() {
         return Err("--symbols is for --linux".into());
@@ -97,7 +102,17 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 860.0]),
         ..Default::default()
     };
-    let app = App::new(args.config, args.source, args.place);
+    let mut app = App::new(args.config, None, None);
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")));
+    if let Some(dir) = state {
+        app.breakpoint_file(dir.join("riscvalhalla/breakpoints.json"));
+    }
+    if let Some(source) = args.source {
+        app.open(source, args.place);
+    }
     match eframe::run_native("Riscvalhalla", options, Box::new(|_| Ok(Box::new(app)))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

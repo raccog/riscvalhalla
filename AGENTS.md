@@ -32,6 +32,7 @@ make rtl <elf>             # run an ELF on the SystemVerilog core, checked again
 make rtl-tests             # riscv-tests, the ISA=rtl arch tests (if built), random programs and cache coherence
 make rtl-tests-spike       # the same, checked against Spike
 make rtl-lint              # Verilator's lint, which must stay clean
+make rtl-formal            # prove that the caches of two cores are coherent (OSS CAD Suite; 15 minutes)
 make rtl-fpu-test          # the FPU alone against SoftFloat (FPU_ARGS='<cases> <seed>')
 make rtl-ethernet-test     # the Ethernet controller alone, with random traffic
 make soc-tests             # the core with its devices and boot ROM, simulated from the serial line in
@@ -142,9 +143,9 @@ An RV64 interpreting simulator in Rust (2024 edition, zero external crate
 dependencies), and a smaller SystemVerilog core, checked against it; see "RTL"
 below.
 
-- `src/hart.rs` — the hart (`Hart`). `Hart::step()` is the single entry point:
+- `src/hart.rs` — the hart (`Hart`). `Hart::step(&mut bus)` is the single entry point:
   it takes a pending interrupt if there is one, otherwise calls `execute()`
-  (which decodes and runs one instruction, returning `Result<u64, Trap>` with
+  (which dispatches to the instruction families in `src/hart/`, returning `Result<u64, Trap>` with
   the next PC) and turns any `Err(trap)` into `trap_entry(trap)`. Faults
   propagate via `?` all the way down — a memory access returns `Err(Trap)`,
   `Csrs::read`/`write` return `Err(Trap)` on privilege or implemented checks —
@@ -172,7 +173,7 @@ below.
   `sfence.vma`/`sinval.vma` invalidation.
 - `src/tagging.rs`, `tests/zimt.rs` — memory tagging for U-mode; see "Memory tagging"
   below.
-- `src/decode.rs` — `Instr` bitfield accessors, sign-extension helpers
+- `src/decode.rs` and `src/decode/encodings.rs` — `Instr` bitfield accessors, sign-extension helpers
   (`sext`, `sext32`), and all opcode/funct3/funct5/funct6/funct7/funct12
   constants. Add new encoding constants here rather than writing bare bit
   patterns in `execute()`.
@@ -186,7 +187,7 @@ below.
   mask can express. A legalizer receives `(old, raw_written)`, so returning
   `old` drops an illegal write whole (used by `satp` to reject unimplemented
   modes). Implementing a CSR means adding a `csrs.implement(...)` line in
-  `Csrs::new()`.
+  `Csrs::new()` in `src/csr/setup.rs`.
 - `src/regs.rs` — `Registers` (where `set(0, _)` is a no-op so x0 stays
   hardwired to zero) and `FloatRegisters`.
 - `src/bus.rs` — `Device` MMIO trait, `Ram`, and `Bus` (a `BTreeMap` of
@@ -312,7 +313,7 @@ the run with a report: what differed, the step, and the twelve before it.
   own with no instruction. WFI makes one commit, when it retires.
 - `Recorder` steps a `Hart` and fills a `Commit`. The hooks for it in
   `Hart` and `Bus` do nothing unless a recorder is stepping the hart.
-- `Checker` (`src/lockstep.rs`) compares commits with a `Reference`. It never
+- `Checker` (`src/lockstep/check.rs`) compares commits with a `Reference`. It never
   sees the hart under test, only its commits, and keeps its own copy of the
   registers and CSRs from them. `Lockstep` joins a `Recorder` and a `Checker`.
 - There are two references. `SpikeReference` (`src/spike.rs`) checks this
@@ -425,6 +426,25 @@ ID and device tree in a0 and a1. The boot takes a few minutes and has no
 reference. If one fails, add `--lockstep self`, which stops at the first wrong
 step but is slower.
 
+### Formal checks
+
+`rtl/formal/run.sh [check...]` checks one core with
+[riscv-formal](https://github.com/YosysHQ/riscv-formal): that no program, no memory timing and
+no interrupt makes an instruction of RV64I, C, Zba, Zbb or Zbs go wrong within 15 cycles of
+reset. It needs Docker and the OSS CAD Suite. All 125 checks take about an hour; `insn_cpop_ch0`
+alone takes half of one. It covers no more than its files say:
+
+- `formal_core.sv` reports each instruction the way riscv-formal wants it, by looking into the
+  core. What is assumed is at its end: no paging, no pointer masking, no errors on the data bus.
+- `core.ys` cuts off the branch predictor's tables, the FPU, the multiplier and the divider.
+  They give any value at any time, so their own results are not checked. `bitmanip.sv` is cut
+  off too, but for the checks of its instructions.
+- riscv-formal has no model of Zcb, Zicond or the compressed floating-point loads and stores.
+- `pc_bwd`, `causal` and `unique` say little of a core that finishes in order.
+
+A failure may be a state that the core cannot be in. Look at `trace.vcd` in the check's folder
+before believing it. After a change here, break the core on purpose and see that a check fails.
+
 ### Caches
 
 Each core has an instruction cache and a write-back data cache, of 16 KiB in four
@@ -480,6 +500,23 @@ COHERENCE_SEEDS=0..4000 cargo test --release --features rtl --test coherence
 
 Then break what you changed on purpose, and see that a test fails.
 
+`make rtl-formal` proves the same for two cores, whatever they do and for as long as they
+run. `formal/caches/caches_check.sv` has the rules and what the cores may do, and
+`check.py` runs the model checker. It needs the OSS CAD Suite: set `OSS_CAD_SUITE` to its folder.
+
+- The RTL is read as it is. All data memories, tags and states keep only the entry that is
+  watched (`mem_abstract.v`), and the rest reads as anything, so the model is small though
+  the caches have their full size. `l2_model.sv` takes the place of the L2 and memory: it
+  keeps the rules at the bus's ports, and may be as slow as it likes.
+- The proof is by induction over one cycle, so it needs `lemma` in `caches_check.sv`: what
+  holds in the caches between accesses. After a change to the caches a lemma can fail
+  though no rule does. Then it is the lemma that has to change. Try a new one with
+  `FORMAL_ARGS=--simulate` first, which takes a minute and prints the seed and cycle.
+- `FORMAL_ARGS='--set 0'` is one of its 64 runs, in 10 seconds, and enough while you work.
+  `FORMAL_ARGS=--bugs` breaks the caches in 11 ways, and sees that each is noticed.
+- It does not prove that every access is answered some day, nor anything about
+  `l2cache.sv`, the core, or three cores.
+
 ### Several cores
 
 `HARTS` is a parameter of `soc.sv`, `memory_system.sv`, `clint.sv`, `plic.sv` and
@@ -503,7 +540,7 @@ is one hart, and `Harts` has several take turns; `Bus::hart_lines` is for the RT
   same code, data and page tables. After a change to the core or caches, run more with
   `RTL_SEEDS`. It meets the two differences above, 8 times in 3,500.
 
-In lockstep every core has a reference `Hart` with RAM of its own. An access takes
+In lockstep every core has a reference `SingleHart` with RAM of its own. An access takes
 effect in the cycle in which it is answered, and in that cycle `RtlCore::share_stores`
 makes it in the other references and clears their reservations; the instruction then
 retires and is checked against its own. What is checked is as with one hart: the pc,
@@ -866,7 +903,9 @@ something on the console. `make viewer-linux` boots Linux in this way, to the sh
   cancelled or does not get there. Afterwards it is kept, for "Back" to undo the skip where the
   RTL core began. That goes for the last four skips, as each keeps two copies of the memory
   that the program uses.
-- `src/harts.rs` has several harts of the simulator on one bus, which take turns of 500 steps.
+- In `src/harts.rs`, `SingleHart` owns one hart and its bus. `Harts` owns a single bus for
+  all its harts. Each hart borrows the bus for a step. Turns last up to 500 steps, and
+  switching clears the incoming hart’s reservation. Only handover transfers the bus to RTL.
 - `tests/handover.rs` hands random programs over at random places and back, compares all
   registers, and goes on in lockstep. A program that measures time sees that the cores take
   about 500 ticks to load their registers.
@@ -1063,8 +1102,8 @@ The default everywhere is the full hart, `rva22`. The profile has its own:
 - An ISA string for lockstep: `RTL` in `src/spike.rs`.
 
 When the core gains something, update all of those, `src/isa.rs`,
-`Csrs::narrow`, `ARCH_TEST_EXTENSIONS` for `ISA=rtl` in the `Makefile`,
-`RTL_RISCV_TEST_SUITES` in `build.rs`, and `config/linux/board/nexys-a7.dts`.
+`Csrs::narrow`, `ARCH_TEST_GROUPS` for `ISA=rtl` in the `Makefile`,
+`ENABLED_RISCV_TEST_SUITES` in `build.rs`, and `config/linux/board/nexys-a7.dts`.
 
 How the core does the small extensions:
 
@@ -1696,8 +1735,8 @@ in the same change:
 
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml` (and `sail.json` /
-   `MISA_VAL` in `src/csr.rs` when applicable)
-2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
+   `MISA_VAL` in `src/csr/bits.rs` when applicable)
+2. `ARCH_TEST_GROUPS` in the `Makefile`
 3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if
    `riscv-tests` has ELFs for the extension
 4. `ISA` in `src/spike.rs`, for lockstep
@@ -1715,7 +1754,7 @@ Ssnpm, Supm, and Sstc.
 `misa` is read-only and currently advertises `I M A F D B C S U` plus
 `MXL=64`.
 
-Zkt is claimed on guest-visible time only. Every `Hart::step()`
+Zkt is claimed on guest-visible time only. Every `Hart::step(&mut bus)`
 advances `mcycle` and `time` by one tick whatever the operands hold, and the
 HPM events count only cycles and retired instructions, so a guest cannot see
 operand values in any counter. The host time an instruction takes is not
@@ -1726,6 +1765,9 @@ or `time` driven by the host clock) must keep the listed instructions constant
 or drop the claim, and the RTL will have to meet them in hardware.
 
 ## Style
+
+Aim for fewer than 500 lines per implementation file. Keep tests in separate files,
+such as a sibling `tests.rs` for a Rust module. Test files may be longer.
 
 Comments carry the reasoning, not the mechanics: they say which spec rule
 forces a piece of code, or why a case that looks wrong is right. Match that —

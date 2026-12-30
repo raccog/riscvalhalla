@@ -30,6 +30,7 @@ pub use bus::{Access, Bus, BusError, Device, Ram};
 pub use clint::Clint;
 pub use elf::Elf;
 pub use hart::Hart;
+pub use harts::SingleHart;
 pub use plic::Plic;
 pub use spi::{SdCard, Spi};
 pub use syscon::{Syscon, SysconAction};

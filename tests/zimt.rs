@@ -5,7 +5,7 @@
 use riscvalhalla::csr::*;
 use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::uart::Uart16550;
-use riscvalhalla::{Access, Exception, Hart};
+use riscvalhalla::{Access, Exception, SingleHart};
 
 const RAM: u64 = 0x8000_0000;
 const TABLES: u64 = RAM + 0x4_0000;
@@ -86,12 +86,12 @@ fn tagged(vaddr: u64, tag: u64) -> u64 {
 
 /// Runs single instructions in U-mode, at `CODE` unless said otherwise.
 struct Machine {
-    hart: Hart,
+    hart: SingleHart,
 }
 
 impl Machine {
     fn new() -> Self {
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.csrs.enable_zimt();
         hart.bus.add_ram(RAM, 0x10_0000);
         let mut this = Self { hart };
@@ -249,7 +249,7 @@ fn instructions_without_tagging() {
     let mut m = Machine::new();
     let pointer = 0x1234_5678_9abc_def0;
     // Without Zimt they are Zimop's, and write 0.
-    let mut plain = Hart::new();
+    let mut plain = SingleHart::new();
     plain.bus.add_ram(RAM, 0x1000);
     plain
         .bus

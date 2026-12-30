@@ -1,6 +1,10 @@
 //! Runs a machine with its serial line on this terminal. `run` and `linux` differ only in what
 //! they load into it, and share the options in `Options`.
 
+mod machine;
+
+use machine::Machine;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -18,7 +22,7 @@ use crate::regs::{NUM_REGS, REG_NAMES};
 #[cfg(feature = "rtl")]
 use crate::rtl::{RtlCore, RtlOptions, add_boot_rom};
 use crate::spi::SdCard;
-use crate::{Hart, Syscon, SysconAction, Uart16550};
+use crate::{SingleHart, Syscon, SysconAction, Uart16550};
 
 const INPUT_POLL_INTERVAL: u64 = 4096;
 
@@ -172,128 +176,6 @@ fn unescape_input(s: &str) -> Vec<u8> {
     out
 }
 
-/// What runs the guest.
-enum Machine {
-    Simulator {
-        harts: Box<Harts>,
-        lockstep: Option<Box<Lockstep>>,
-        trace: bool,
-        steps: u64,
-    },
-    #[cfg(feature = "rtl")]
-    Rtl { core: Box<RtlCore>, trace: bool },
-}
-
-impl Machine {
-    fn new(hart: Hart, options: &Options) -> Result<Self, String> {
-        if options.rtl {
-            return Self::new_rtl(hart, options);
-        }
-        if options.lockstep.is_some() && options.harts > 1 {
-            return Err("--lockstep of several harts needs --rtl".into());
-        }
-        Ok(Self::Simulator {
-            lockstep: Lockstep::from_option(options.lockstep.as_deref(), &hart)?.map(Box::new),
-            harts: Box::new(Harts::new(hart, options.harts)),
-            trace: options.trace,
-            steps: 0,
-        })
-    }
-
-    #[cfg(not(feature = "rtl"))]
-    fn new_rtl(_: Hart, _: &Options) -> Result<Self, String> {
-        Err("built without the RTL core: add --features rtl".into())
-    }
-
-    #[cfg(feature = "rtl")]
-    fn new_rtl(mut hart: Hart, options: &Options) -> Result<Self, String> {
-        let spike = match options.lockstep.as_deref() {
-            None | Some("self") => false,
-            Some("spike") => true,
-            Some(name) => return Err(format!("unknown reference {name:?}")),
-        };
-        add_boot_rom(&mut hart);
-        let rtl_options = RtlOptions {
-            spike,
-            unchecked: options.lockstep.is_none(),
-            no_caches: options.no_caches,
-            latency: options.latency,
-            harts: options.harts,
-            zimt: options.zimt,
-            ..RtlOptions::default()
-        };
-        Ok(Self::Rtl {
-            core: Box::new(RtlCore::new(hart, &rtl_options)?),
-            trace: options.trace,
-        })
-    }
-
-    /// The hart that has the bus, or for the RTL core one that has only its memory and devices.
-    fn system(&mut self) -> &mut Hart {
-        match self {
-            Self::Simulator { harts, .. } => harts.current(),
-            #[cfg(feature = "rtl")]
-            Self::Rtl { core, .. } => &mut core.machine.system,
-        }
-    }
-
-    fn print_summary(&self) {
-        #[cfg(feature = "rtl")]
-        if let Self::Rtl { core, .. } = self {
-            eprintln!(
-                "{} steps in {} cycles, and {} asleep",
-                core.retired,
-                core.cycles() - core.asleep(),
-                core.asleep()
-            );
-            for hart in 0..core.harts() {
-                eprintln!("  core {hart}: {} steps", core.retired_by(hart));
-            }
-        }
-    }
-
-    /// Runs one step. Returns false if the machine has slept for a while
-    /// instead.
-    fn step(&mut self) -> Result<bool, String> {
-        match self {
-            Self::Simulator {
-                harts,
-                lockstep,
-                trace,
-                steps,
-            } => {
-                *steps += 1;
-                let before = trace.then(|| {
-                    let hart = harts.current();
-                    let raw = hart.fetch_instr(hart.pc).unwrap_or(0);
-                    (hart.id, hart.pc, raw, hart.regs.snapshot())
-                });
-                if let Some(lockstep) = lockstep {
-                    let step = lockstep.step(harts.current());
-                    step.map_err(|d| d.to_string())?;
-                } else {
-                    harts.step();
-                }
-                if let Some((id, pc, raw, regs)) = before {
-                    if harts.count() > 1 {
-                        eprint!("hart {id} ");
-                    }
-                    print_trace_line(harts.hart(id), *steps, pc, raw, &regs);
-                }
-                Ok(true)
-            }
-            #[cfg(feature = "rtl")]
-            Self::Rtl { core, trace } => {
-                let commit = core.step()?;
-                if let Some(commit) = commit.as_ref().filter(|_| *trace) {
-                    eprintln!("{commit}");
-                }
-                Ok(commit.is_some())
-            }
-        }
-    }
-}
-
 /// Switches a Unix TTY into unbuffered no-echo mode while preserving output
 /// post-processing (`opost`, so guest `\n` renders cleanly) and restores the
 /// saved terminal attributes on drop.
@@ -363,7 +245,7 @@ fn spawn_stdin_reader() -> Receiver<u8> {
     rx
 }
 
-fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
+fn print_trace_line(hart: &crate::Hart, step: u64, pc: u64, raw: u32, before: &[u64; NUM_REGS]) {
     let mut effect = String::new();
     for i in 1..NUM_REGS {
         let after = hart.regs.get(i);
@@ -401,11 +283,11 @@ fn print_trace_line(hart: &Hart, step: u64, pc: u64, raw: u32, before: &[u64; NU
     }
 }
 
-fn persist_disk(hart: &Hart, disk_path: Option<&Path>) -> Result<(), String> {
+fn persist_disk(bus: &crate::Bus, disk_path: Option<&Path>) -> Result<(), String> {
     let Some(path) = disk_path else {
         return Ok(());
     };
-    let Some(virtio) = hart.bus.virtio() else {
+    let Some(virtio) = bus.virtio() else {
         return Ok(());
     };
     fs::write(path, virtio.disk())
@@ -420,14 +302,14 @@ pub fn read_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
 /// reboot loads it again.
 pub fn run(
     options: &Options,
-    load: impl Fn(Option<Vec<u8>>) -> Result<Hart, String>,
+    load: impl Fn(Option<Vec<u8>>) -> Result<SingleHart, String>,
 ) -> Result<ExitCode, String> {
     let build = |disk| {
         let mut hart = load(disk)?;
         if let Some(path) = &options.card {
             let card = SdCard::open(path);
             let card = card.map_err(|e| format!("SD card {}: {e}", path.display()))?;
-            insert_card(&mut hart, Some(card));
+            insert_card(&mut hart.bus, Some(card));
         }
         if options.zimt {
             hart.csrs.enable_zimt();
@@ -479,10 +361,10 @@ pub fn run(
                 break ExitCode::FAILURE;
             }
         };
-        let hart = machine.system();
+        let bus = machine.bus();
 
-        if hart.bus.uart().is_some_and(Uart16550::has_tx)
-            && let Some(uart) = hart.bus.uart_mut()
+        if bus.uart().is_some_and(Uart16550::has_tx)
+            && let Some(uart) = bus.uart_mut()
         {
             let bytes = uart.drain_tx();
             let _ = stdout.write_all(&bytes);
@@ -495,8 +377,7 @@ pub fn run(
             }
         }
 
-        if let Some(action) = hart
-            .bus
+        if let Some(action) = bus
             .device_mut::<Syscon>(SYSCON_BASE)
             .and_then(Syscon::take_action)
         {
@@ -510,7 +391,7 @@ pub fn run(
                     if options.no_reboot {
                         break ExitCode::SUCCESS;
                     }
-                    let current_disk = hart.bus.virtio().map(|v| v.disk().to_vec());
+                    let current_disk = bus.virtio().map(|v| v.disk().to_vec());
                     match build(current_disk) {
                         Ok(new_machine) => {
                             machine = new_machine;
@@ -555,7 +436,7 @@ pub fn run(
             }
 
             if !pending_input.is_empty()
-                && let Some(uart) = hart.bus.uart_mut()
+                && let Some(uart) = bus.uart_mut()
                 && uart.rx_enabled()
                 && uart.rx_len() == 0
                 && let Some(byte) = pending_input.pop_front()
@@ -568,7 +449,7 @@ pub fn run(
     drop(raw_guard);
     machine.print_summary();
     if options.persist {
-        persist_disk(machine.system(), disk)?;
+        persist_disk(machine.bus(), disk)?;
     }
     Ok(exit_code)
 }

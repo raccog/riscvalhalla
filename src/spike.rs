@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, c_char, c_int, c_uint};
 
-use crate::Hart;
+use crate::SingleHart;
 use crate::commit::{CBO_MASK, CBO_ZERO, Commit, IRQ_LINES, Store, reported_csrs};
 use crate::csr::*;
 use crate::decode::{FUNCT12_WRS_NTO, OPCODE_AMO, OPCODE_SYSTEM};
@@ -101,7 +101,7 @@ impl Drop for SpikeReference {
 // are passed with their own lengths.
 impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
-    pub fn new(hart: &Hart) -> Result<Self, String> {
+    pub fn new(hart: &SingleHart) -> Result<Self, String> {
         if hart.csrs.zimt {
             return Err("Spike does not have Zimt".to_string());
         }
@@ -115,7 +115,7 @@ impl SpikeReference {
     /// Spike with fewer extensions or modes, for an RTL core that does not have
     /// them all yet: for example `rv64i_zicsr_zifencei` and `M`. CSRs that this
     /// Spike lacks are not compared.
-    pub fn with_isa(hart: &Hart, isa: &str, privileges: &str) -> Result<Self, String> {
+    pub fn with_isa(hart: &SingleHart, isa: &str, privileges: &str) -> Result<Self, String> {
         let c_string = |s: &str| CString::new(s).map_err(|e| e.to_string());
         let (isa, privileges) = (c_string(isa)?, c_string(privileges)?);
         let spike = unsafe {
@@ -145,7 +145,7 @@ impl SpikeReference {
         Ok(this)
     }
 
-    fn copy_csrs(&mut self, hart: &Hart) {
+    fn copy_csrs(&mut self, hart: &SingleHart) {
         // Spike has debug and trigger CSRs that the hart lacks. Without them it
         // traps where the hart does.
         let mut present = vec![0u16; CSR_REGS];
@@ -392,59 +392,4 @@ impl Reference for SpikeReference {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Access as BusAccess;
-    use crate::lockstep::Lockstep;
-
-    const ENTRY: u64 = 0x8000_0000;
-
-    fn run(program: &[u32], isa: &str, privileges: &str) -> Result<(), String> {
-        let mut hart = Hart::new();
-        hart.bus.add_ram(ENTRY, 0x1000);
-        for (i, &word) in program.iter().enumerate() {
-            let paddr = ENTRY + 4 * i as u64;
-            hart.bus
-                .write(paddr, 4, word as u64, BusAccess::Store)
-                .unwrap();
-        }
-        hart.pc = ENTRY;
-        let reference = SpikeReference::with_isa(&hart, isa, privileges)?;
-        let mut lockstep = Lockstep::new(&hart, Box::new(reference));
-        // This hart is no partial core: its misa and mstatus say so.
-        lockstep.checker().ignore_csr_writes();
-        for _ in program {
-            lockstep.step(&mut hart).map_err(|d| d.to_string())?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_narrower_spike_checks_a_partial_core() {
-        const ADDI: u32 = 0x0070_0293; // addi  t0, zero, 7
-        const AUIPC: u32 = 0x0000_0317; // auipc t1, 0
-        const SD: u32 = 0x0e53_3e23; // sd    t0, 252(t1)
-        const CSRW: u32 = 0x3402_9073; // csrw  mscratch, t0
-        const MUL: u32 = 0x0252_83b3; // mul   t2, t0, t0
-        const ECALL: u32 = 0x0000_0073;
-
-        let base = [ADDI, AUIPC, SD, CSRW, ECALL];
-        for privileges in ["M", "MU", "MSU"] {
-            run(&base, "rv64i_zicsr_zifencei", privileges).unwrap();
-        }
-        run(&[ADDI, MUL], "rv64im_zicsr_zifencei", "M").unwrap();
-        let report = run(&[ADDI, MUL], "rv64i_zicsr_zifencei", "M").unwrap_err();
-        assert!(report.contains("at step 1"), "{report}");
-        assert!(report.contains("next pc:"), "{report}");
-    }
-
-    #[test]
-    fn every_csr_of_the_hart_exists_in_spike() {
-        let hart = Hart::new();
-        let spike = SpikeReference::new(&hart).unwrap();
-        let missing: Vec<u16> = reported_csrs(&hart.csrs)
-            .filter(|&addr| spike.csr(addr).is_none())
-            .collect();
-        assert!(missing.is_empty(), "not compared: {missing:x?}");
-    }
-}
+mod tests;

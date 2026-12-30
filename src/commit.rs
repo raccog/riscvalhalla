@@ -320,20 +320,24 @@ impl Recorder {
 
     /// Runs one `Hart::step()`. Returns `None` while the hart waits in WFI or
     /// WRS; the instruction is reported by the step that retires it.
-    pub fn step(&mut self, hart: &mut Hart) -> Option<&Commit> {
+    pub fn step(&mut self, system: &mut crate::SingleHart) -> Option<&Commit> {
+        self.step_on(&mut system.hart, &mut system.bus)
+    }
+
+    pub(crate) fn step_on(&mut self, hart: &mut Hart, bus: &mut crate::Bus) -> Option<&Commit> {
         if !self.waiting {
-            self.begin(hart);
+            self.begin(hart, bus);
         }
         hart.store_log = Some(std::mem::take(&mut self.commit.stores));
-        hart.bus.device_log = Some(Box::new(DeviceLog {
+        bus.device_log = Some(Box::new(DeviceLog {
             io: std::mem::take(&mut self.commit.io),
             dma: std::mem::take(&mut self.commit.dma),
         }));
 
-        hart.step();
+        hart.step(bus);
 
         self.commit.stores = hart.store_log.take().unwrap_or_default();
-        if let Some(log) = hart.bus.device_log.take() {
+        if let Some(log) = bus.device_log.take() {
             self.commit.io = log.io;
             self.commit.dma = log.dma;
         }
@@ -346,7 +350,7 @@ impl Recorder {
     }
 
     /// Like `step`, but retires WFI and WRS at once.
-    pub(crate) fn step_without_waiting(&mut self, hart: &mut Hart) -> &Commit {
+    pub(crate) fn step_without_waiting(&mut self, hart: &mut crate::SingleHart) -> &Commit {
         if self.step(hart).is_none() {
             hart.finish_wait();
             self.waiting = false;
@@ -355,10 +359,10 @@ impl Recorder {
         &self.commit
     }
 
-    fn begin(&mut self, hart: &mut Hart) {
+    fn begin(&mut self, hart: &mut Hart, bus: &mut crate::Bus) {
         // `Hart::step` samples the lines first thing; doing it here as well
         // changes nothing and shows what it will see.
-        hart.sync_bus_state();
+        hart.sync_bus_state(bus);
         hart.last_insn = 0;
 
         let commit = &mut self.commit;

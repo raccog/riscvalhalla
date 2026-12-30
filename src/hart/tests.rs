@@ -1,0 +1,3243 @@
+use super::*;
+use crate::SingleHart;
+
+fn encode_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+
+fn exec_r_op32(funct3: u32, rs1_val: u64, rs2_val: u64) -> u64 {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    let insn = encode_r(FUNCT7_MULDIV, 2, 1, funct3, 3, OPCODE_OP_32);
+    hart.bus
+        .write(0x8000_0000, 4, insn as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, rs1_val);
+    hart.regs.set(2, rs2_val);
+    hart.execute().unwrap();
+    hart.regs.get(3)
+}
+
+#[test]
+fn muldiv_w_edge_cases() {
+    // DIVW overflow returns sign-extended i32::MIN regardless of upper 32 bits.
+    let min_i32_sext = (i32::MIN as i64) as u64;
+    assert_eq!(
+        exec_r_op32(FUNCT3_DIV, min_i32_sext, u64::MAX),
+        min_i32_sext
+    );
+    assert_eq!(
+        exec_r_op32(FUNCT3_DIV, 0x1234_0000_8000_0000, 0x5678_0000_ffff_ffff),
+        min_i32_sext
+    );
+
+    // REMW overflow returns 0 regardless of upper 32 bits.
+    assert_eq!(
+        exec_r_op32(FUNCT3_REM, 0x1234_0000_8000_0000, 0x5678_0000_ffff_ffff),
+        0
+    );
+
+    // REMW/REMUW by zero checks only the low 32 bits of rs2.
+    assert_eq!(
+        exec_r_op32(FUNCT3_REM, 0x0000_0000_8000_0005, 0x0000_0001_0000_0000),
+        0xffff_ffff_8000_0005
+    );
+    assert_eq!(
+        exec_r_op32(FUNCT3_REMU, 0x0000_0000_8000_0005, 0x0000_0001_0000_0000),
+        0xffff_ffff_8000_0005
+    );
+}
+
+#[test]
+fn sv39_pte_and_translated_access_faults_report_vaddr() {
+    let mut hart = SingleHart::new();
+    // Root page table at an unmapped physical page (0x9000_0000).
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000 >> 12);
+    let vaddr = 0x1234_5000;
+    assert_eq!(
+        hart.translate(vaddr, Access::Load),
+        Err(Trap::exception(Exception::LoadAccess, vaddr))
+    );
+
+    // Valid 1 GiB superpage leaf pointing to unmapped physical RAM at 0x4000_0000.
+    let pt_base = 0x8000_0000;
+    hart.bus.add_ram(pt_base, PAGE_SIZE);
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_base >> 12);
+    let pte =
+        ((0x4000_0000u64 >> 12) << PTE_PPN_SHIFT) | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+    // VPN[2] = 0 for vaddr = 0x1000.
+    hart.bus.write(pt_base, 8, pte, Access::Store).unwrap();
+    assert_eq!(
+        hart.load(0x1000, 8, Access::Load),
+        Err(Trap::exception(Exception::LoadAccess, 0x1000))
+    );
+    assert_eq!(
+        hart.store(0x1000, 8, 0xaa),
+        Err(Trap::exception(Exception::StoreAccess, 0x1000))
+    );
+    assert_eq!(
+        hart.fetch_instr(0x1000),
+        Err(Trap::exception(Exception::InstrAccess, 0x1000))
+    );
+}
+
+#[test]
+fn cross_page_store_fault_on_second_page_is_atomic() {
+    let mut hart = SingleHart::new();
+    // Map only one page; second page at 0x8000_1000 is unmapped.
+    hart.bus.add_ram(0x8000_0000, PAGE_SIZE);
+    hart.bus
+        .write(0x8000_0ffc, 4, 0x1122_3344, Access::Store)
+        .unwrap();
+
+    let err = hart
+        .store(0x8000_0ffc, 8, 0xaabb_ccdd_eeff_0011)
+        .unwrap_err();
+    assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x8000_1000));
+    // First page must remain untouched.
+    assert_eq!(
+        hart.bus.read(0x8000_0ffc, 4, Access::Load).unwrap(),
+        0x1122_3344
+    );
+}
+
+#[test]
+fn sc_faults_on_unmapped_address_even_without_reservation() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    // sc.w x3, x2, (x1)
+    let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    hart.bus
+        .write(0x8000_0000, 4, sc_w as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, 0x9000_0000);
+    hart.regs.set(2, 0xdead_beef);
+    hart.regs.set(3, 0xbad);
+
+    let err = hart.execute().unwrap_err();
+    assert_eq!(err, Trap::exception(Exception::StoreAccess, 0x9000_0000));
+    assert_eq!(hart.regs.get(3), 0xbad);
+}
+
+#[test]
+fn svinval_privileges_tvm_and_encoding_checks() {
+    let exec_raw = |priv_mode: Privilege, tvm: bool, insn: u32| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.privilege = priv_mode;
+        if tvm {
+            hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TVM;
+        }
+        hart.execute()
+    };
+
+    let sfence_w_inval = (FUNCT12_SFENCE_W_INVAL << 20) | OPCODE_SYSTEM;
+    let sfence_inval_ir = (FUNCT12_SFENCE_INVAL_IR << 20) | OPCODE_SYSTEM;
+    let sinval_vma = encode_r(FUNCT7_SINVAL_VMA, 2, 1, 0, 0, OPCODE_SYSTEM);
+
+    // M-mode: all three succeed regardless of mstatus.TVM.
+    for tvm in [false, true] {
+        assert_eq!(
+            exec_raw(Privilege::Machine, tvm, sfence_w_inval),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Machine, tvm, sfence_inval_ir),
+            Ok(0x8000_0004)
+        );
+        assert_eq!(
+            exec_raw(Privilege::Machine, tvm, sinval_vma),
+            Ok(0x8000_0004)
+        );
+    }
+
+    // S-mode with TVM=0: all three succeed.
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, false, sfence_w_inval),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, false, sfence_inval_ir),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, false, sinval_vma),
+        Ok(0x8000_0004)
+    );
+
+    // S-mode with TVM=1: sinval.vma traps, while sfence.w.inval and sfence.inval.ir do not.
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, true, sfence_w_inval),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, true, sfence_inval_ir),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_raw(Privilege::Supervisor, true, sinval_vma),
+        Err(Trap::exception(Exception::IllegalInstr, sinval_vma as u64))
+    );
+
+    // U-mode: all three trap regardless of TVM.
+    for insn in [sfence_w_inval, sfence_inval_ir, sinval_vma] {
+        assert_eq!(
+            exec_raw(Privilege::User, false, insn),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+    }
+
+    // Non-zero rd or rs1 fields where spec requires zero must trap.
+    let bad_sinval_rd = encode_r(FUNCT7_SINVAL_VMA, 0, 0, 0, 1, OPCODE_SYSTEM);
+    let bad_w_inval_rs1 = sfence_w_inval | (1 << 15);
+    let bad_w_inval_rd = sfence_w_inval | (1 << 7);
+    let bad_inval_ir_rs1 = sfence_inval_ir | (1 << 15);
+    let bad_inval_ir_rd = sfence_inval_ir | (1 << 7);
+    for insn in [
+        bad_sinval_rd,
+        bad_w_inval_rs1,
+        bad_w_inval_rd,
+        bad_inval_ir_rs1,
+        bad_inval_ir_rd,
+    ] {
+        assert_eq!(
+            exec_raw(Privilege::Machine, false, insn),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+    }
+}
+
+#[test]
+fn fp_csr_instructions_gate_on_fs_and_dirty_only_on_write() {
+    let encode_csr = |csr: u16, rs1: u32, funct3: u32, rd: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | OPCODE_SYSTEM
+    };
+
+    let exec = |fs: u64, insn: u32, rs1_idx: usize, rs1_val: u64, init_fcsr: u64| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.regs[FCSR as usize] = init_fcsr;
+        hart.csrs.write(MSTATUS, fs).unwrap();
+        hart.regs.set(rs1_idx, rs1_val);
+        let res = hart.execute();
+        (res, hart)
+    };
+
+    // FS=Off: reads and writes to fflags/frm/fcsr all raise IllegalInstr with tval=insn.
+    for csr in [FFLAGS, FRM, FCSR] {
+        for insn in [
+            encode_csr(csr, 0, FUNCT3_CSRRS, 1),
+            encode_csr(csr, 0, FUNCT3_CSRRW, 0),
+            encode_csr(csr, 1, FUNCT3_CSRRS, 1),
+            encode_csr(csr, 0, FUNCT3_CSRRWI, 0),
+        ] {
+            let (res, _) = exec(MSTATUS_FS_OFF, insn, 1, 0x1f, 0);
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+            );
+        }
+    }
+
+    // Pure reads (rs1=x0 / uimm=0 on CSRRS/CSRRC/CSRRSI/CSRRCI) keep FS Initial/Clean.
+    for fs in [MSTATUS_FS_INITIAL, MSTATUS_FS_CLEAN] {
+        for funct3 in [FUNCT3_CSRRS, FUNCT3_CSRRC, FUNCT3_CSRRSI, FUNCT3_CSRRCI] {
+            let insn = encode_csr(FCSR, 0, funct3, 1);
+            let (res, hart) = exec(fs, insn, 0, 0, 0x65);
+            assert_eq!(res, Ok(0x8000_0004));
+            assert_eq!(hart.regs.get(1), 0x65);
+            assert_eq!(
+                hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+                fs
+            );
+        }
+    }
+
+    // Any CSR instruction that writes an FP CSR transitions FS to Dirty (and SD=1),
+    // even when rs1 holds 0 or the written value equals the existing CSR value.
+    for (csr, funct3, rs1_idx, rs1_val) in [
+        (FCSR, FUNCT3_CSRRW, 0, 0),
+        (FFLAGS, FUNCT3_CSRRWI, 0, 0),
+        (FRM, FUNCT3_CSRRS, 2, 0),
+        (FCSR, FUNCT3_CSRRC, 2, 0),
+        (FFLAGS, FUNCT3_CSRRSI, 1, 0),
+        (FRM, FUNCT3_CSRRCI, 1, 0),
+    ] {
+        let insn = encode_csr(csr, rs1_idx as u32, funct3, 1);
+        let (res, hart) = exec(MSTATUS_FS_CLEAN, insn, rs1_idx, rs1_val, 0);
+        assert_eq!(res, Ok(0x8000_0004));
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_DIRTY | MSTATUS_SD
+        );
+    }
+}
+
+#[test]
+fn fadd_s_execution_fs_gating_rounding_and_flag_accrual() {
+    let exec = |fs: u64, rm: u32, init_fcsr: u64, rd: u32, a: u32, b: u32| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        let insn = encode_r(FUNCT7_FADDS, 2, 1, rm, rd, OPCODE_OP_FP);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.regs[FCSR as usize] = init_fcsr;
+        hart.csrs.write(MSTATUS, fs).unwrap();
+        hart.fregs.set(1, nan_box_f32(a));
+        hart.fregs.set(2, nan_box_f32(b));
+        hart.fregs.set(rd as usize, 0xdead_beef);
+        let res = hart.execute();
+        (res, insn, hart)
+    };
+
+    // FS=Off traps without touching fregs or fcsr.
+    let (res, insn, hart) = exec(
+        MSTATUS_FS_OFF,
+        RM_RNE,
+        0,
+        3,
+        1.0f32.to_bits(),
+        2.0f32.to_bits(),
+    );
+    assert_eq!(
+        res,
+        Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+    );
+    assert_eq!(hart.fregs.get(3), 0xdead_beef);
+    assert_eq!(hart.csrs.regs[FCSR as usize], 0);
+
+    // Reserved static rm (5, 6) and reserved dynamic frm (5, 6, 7) trap without dirtying FS.
+    for (rm, frm) in [(5, 0), (6, 0), (RM_DYN, 5), (RM_DYN, 6), (RM_DYN, 7)] {
+        let init_fcsr = frm << FRM_SHIFT;
+        let (res, insn, hart) = exec(
+            MSTATUS_FS_CLEAN,
+            rm,
+            init_fcsr,
+            3,
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+        );
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+        assert_eq!(hart.fregs.get(3), 0xdead_beef);
+        assert_eq!(
+            hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+            MSTATUS_FS_CLEAN
+        );
+    }
+
+    // Exact fadd.s into f0 writes NaN-boxed f0 (not hardwired zero) and marks FS Dirty.
+    let (res, _, hart) = exec(
+        MSTATUS_FS_INITIAL,
+        RM_RNE,
+        0,
+        0,
+        2.5f32.to_bits(),
+        1.0f32.to_bits(),
+    );
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(0), nan_box_f32(3.5f32.to_bits()));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // Dynamic rounding (RM_DYN) uses frm and accrues fflags without clearing prior flags.
+    let init_fcsr = ((RM_RDN as u64) << FRM_SHIFT) | FFLAGS_DZ;
+    let (res, _, hart) = exec(
+        MSTATUS_FS_CLEAN,
+        RM_DYN,
+        init_fcsr,
+        3,
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+    );
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(3), nan_box_f32(0x8000_0000));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ);
+    assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
+
+    // Inexact fadd.s accrues NX alongside existing flags while preserving frm.
+    let (res, _, hart) = exec(
+        MSTATUS_FS_CLEAN,
+        RM_DYN,
+        init_fcsr,
+        3,
+        (-1235.1f32).to_bits(),
+        1.1f32.to_bits(),
+    );
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(3), nan_box_f32((-1234.0f32).to_bits()));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_DZ | FFLAGS_NX);
+    assert_eq!(hart.csrs.read(FRM).unwrap(), RM_RDN as u64);
+}
+
+#[test]
+fn f_extension_fs_dirty_policy_and_illegal_encodings() {
+    let exec = |fs: u64, init_fcsr: u64, insn: u32, f1: u32, f2: u32| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.regs[FCSR as usize] = init_fcsr;
+        hart.csrs.write(MSTATUS, fs).unwrap();
+        hart.fregs.set(1, nan_box_f32(f1));
+        hart.fregs.set(2, nan_box_f32(f2));
+        let res = hart.execute();
+        (res, hart)
+    };
+
+    let feq = encode_r(FUNCT7_FCMPS, 2, 1, FUNCT3_FEQ, 3, OPCODE_OP_FP);
+    let fclass = encode_r(FUNCT7_FMVXW_FCLASS, 0, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP);
+    let fmv_wx = encode_r(FUNCT7_FMVWX, 0, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP);
+    let snan = 0x7f80_0001;
+    let one = 1.0f32.to_bits();
+
+    // Fflags_Dirty_Precise: integer-writing FP ops leave FS Clean if fflags does not change.
+    let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, feq, one, one);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 1);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // Same when NV is raised but was already set in fflags.
+    let (res, hart) = exec(MSTATUS_FS_CLEAN, FFLAGS_NV, feq, snan, one);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 0);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // Raising a new flag transitions FS from Clean to Dirty.
+    let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, feq, snan, one);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NV);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // fclass never dirties FS; fmv.w.x always dirties FS.
+    let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, fclass, one, 0);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 1 << 6);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+    let (res, hart) = exec(MSTATUS_FS_CLEAN, 0, fmv_wx, 0, 0);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // Illegal sub-encodings must trap with IllegalInstr.
+    let bad_insns = [
+        // R4-type with fmt == 0b10 (half) or 0b11 (quad)
+        (0b10 << 25) | (RM_RNE << 12) | OPCODE_MADD,
+        (0b11 << 25) | (RM_RNE << 12) | OPCODE_MADD,
+        // fsqrt.{s,d} with non-zero rs2
+        encode_r(FUNCT7_FSQRTS, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FSQRTD, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+        // fsgnj.{s,d} with invalid funct3=3
+        encode_r(FUNCT7_FSGNJS, 2, 1, 3, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FSGNJD, 2, 1, 3, 3, OPCODE_OP_FP),
+        // fmin/fmax/fminm/fmaxm with invalid funct3=4
+        encode_r(FUNCT7_FMINMAXS, 2, 1, 4, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMINMAXD, 2, 1, 4, 3, OPCODE_OP_FP),
+        // fcvt.{s,d,h}.{fp} / fround / froundnx with invalid rs2 or reserved rm
+        encode_r(FUNCT7_FCVT_S_FP, 0, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_D_FP, 1, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_D_FP, 0, 1, 5, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_S_FP, RS2_FCVT_H as u32, 1, 5, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_D_FP, RS2_FCVT_H as u32, 1, 6, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_S_FP, RS2_FROUND as u32, 1, 5, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_D_FP, RS2_FROUNDNX as u32, 1, 6, 3, OPCODE_OP_FP),
+        encode_r(
+            FUNCT7_FCVT_H_FP,
+            RS2_FCVT_H as u32,
+            1,
+            RM_RNE,
+            3,
+            OPCODE_OP_FP,
+        ),
+        encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_S as u32, 1, 5, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_H_FP, RS2_FCVT_D as u32, 1, 6, 3, OPCODE_OP_FP),
+        encode_r(
+            FUNCT7_FCVT_H_FP,
+            RS2_FROUND as u32,
+            1,
+            RM_RNE,
+            3,
+            OPCODE_OP_FP,
+        ),
+        encode_r(
+            FUNCT7_FCVT_H_FP,
+            RS2_FROUNDNX as u32,
+            1,
+            RM_RNE,
+            3,
+            OPCODE_OP_FP,
+        ),
+        // fcmp/fleq/fltq with invalid funct3=3 or 6
+        encode_r(FUNCT7_FCMPS, 2, 1, 3, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCMPD, 2, 1, 3, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCMPS, 2, 1, 6, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCMPD, 2, 1, 6, 3, OPCODE_OP_FP),
+        // fcvt.{int}.{s,d} with invalid rs2=4, and fcvtmod.w.d with non-RTZ rm
+        encode_r(FUNCT7_FCVT_INT_S, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_INT_D, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(
+            FUNCT7_FCVT_INT_D,
+            RS2_FCVTMOD_W as u32,
+            1,
+            RM_RNE,
+            3,
+            OPCODE_OP_FP,
+        ),
+        encode_r(
+            FUNCT7_FCVT_INT_D,
+            RS2_FCVTMOD_W as u32,
+            1,
+            RM_DYN,
+            3,
+            OPCODE_OP_FP,
+        ),
+        // fcvt.{s,d}.{int} with invalid rs2=4
+        encode_r(FUNCT7_FCVT_S_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FCVT_D_INT, 4, 1, RM_RNE, 3, OPCODE_OP_FP),
+        // fclass.{s,d} with non-zero rs2 (including RV32-only fmvh.x.d), and fclass.h / bad fmv.x.h
+        encode_r(FUNCT7_FMVXW_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVXD_FCLASS, 1, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVXD_FCLASS, 1, 1, FUNCT3_FMVXD, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVXH, 0, 1, FUNCT3_FCLASS, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVXH, 1, 1, FUNCT3_FMVXH, 3, OPCODE_OP_FP),
+        // fmv.{w,d,h}.x / fli.{s,d} with invalid rs2 or non-zero funct3 (fli.h requires Zfh/Zvfh)
+        encode_r(FUNCT7_FMVWX, 2, 1, FUNCT3_FMVWX, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVWX, 0, 1, 1, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVWX, RS2_FLI as u32, 1, 1, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVDX, 2, 1, FUNCT3_FMVDX, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVDX, 0, 1, 1, 3, OPCODE_OP_FP),
+        encode_r(FUNCT7_FMVDX, RS2_FLI as u32, 1, 1, 3, OPCODE_OP_FP),
+        encode_r(
+            FUNCT7_FMVHX,
+            RS2_FLI as u32,
+            1,
+            FUNCT3_FMVHX,
+            3,
+            OPCODE_OP_FP,
+        ),
+        encode_r(FUNCT7_FMVHX, 0, 1, 1, 3, OPCODE_OP_FP),
+    ];
+    for insn in bad_insns {
+        let (res, _) = exec(MSTATUS_FS_CLEAN, 0, insn, one, one);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+            "insn={insn:#010x}"
+        );
+    }
+
+    // R4-type traps when FS=Off.
+    let fmadd = (RM_RNE << 12) | OPCODE_MADD;
+    let (res, _) = exec(MSTATUS_FS_OFF, 0, fmadd, one, one);
+    assert_eq!(
+        res,
+        Err(Trap::exception(Exception::IllegalInstr, fmadd as u64))
+    );
+}
+
+#[test]
+fn d_extension_nan_boxing_and_zcd_fs_gating() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+
+    // Unboxed value in f1: fadd.s treats it as canonical qNaN, while fmv.x.w
+    // reads the raw lower 32 bits sign-extended.
+    let raw_unboxed = 0x1234_5678_3f80_0000u64;
+    hart.fregs.set(1, raw_unboxed);
+    hart.fregs.set(2, nan_box_f32(1.0f32.to_bits()));
+
+    let fadd_s = encode_r(FUNCT7_FADDS, 2, 1, RM_RNE, 3, OPCODE_OP_FP);
+    hart.bus
+        .write(0x8000_0000, 4, fadd_s as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    assert_eq!(hart.execute(), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(3), nan_box_f32(CANONICAL_NAN));
+
+    let fmv_xw = encode_r(FUNCT7_FMVXW_FCLASS, 0, 1, FUNCT3_FMVXW, 4, OPCODE_OP_FP);
+    hart.bus
+        .write(0x8000_0004, 4, fmv_xw as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0004;
+    assert_eq!(hart.execute(), Ok(0x8000_0008));
+    assert_eq!(hart.regs.get(4), 0x3f80_0000);
+
+    // Zcd: c.fldsp allows rd = f0 (unlike c.ldsp) and traps when FS=Off.
+    let c_fldsp_f0: u16 = ((FUNCT3C_FLDSP as u16) << 13) | (QUADRANT2 as u16);
+    let double_bits = core::f64::consts::PI.to_bits();
+    hart.bus
+        .write(0x8000_0100, 8, double_bits, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0008, 2, c_fldsp_f0 as u64, Access::Store)
+        .unwrap();
+    hart.regs.set(2, 0x8000_0100);
+    hart.pc = 0x8000_0008;
+
+    hart.csrs.write(MSTATUS, MSTATUS_FS_OFF).unwrap();
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, c_fldsp_f0 as u64))
+    );
+
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+    assert_eq!(hart.execute(), Ok(0x8000_000a));
+    assert_eq!(hart.fregs.get(0), double_bits);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+}
+
+#[test]
+fn zfhmin_loads_stores_moves_converts_and_gating() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+
+    let run = |hart: &mut SingleHart, insn: u32| {
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.execute()
+    };
+
+    // flh NaN-boxes the loaded 16-bit half and dirties FS; supports misaligned addresses.
+    hart.bus
+        .write(0x8000_0101, 2, 0xbc00, Access::Store) // -1.0 in f16 at odd address
+        .unwrap();
+    hart.regs.set(10, 0x8000_0101);
+    let flh = encode_i(0, 10, FUNCT3_FLH, 1, OPCODE_LOAD_FP);
+    assert_eq!(run(&mut hart, flh), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(1), nan_box_f16(0xbc00));
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // fsh writes the raw low 16 bits without checking NaN-boxing and does not dirty FS.
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+    hart.fregs.set(2, 0x1234_5678_9abc_be00); // unboxed, low 16 bits = -1.5 in f16
+    let fsh = encode_s(4, 2, 10, FUNCT3_FSH, OPCODE_STORE_FP);
+    assert_eq!(run(&mut hart, fsh), Ok(0x8000_0004));
+    assert_eq!(hart.bus.read(0x8000_0105, 2, Access::Load), Ok(0xbe00));
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // fmv.x.h sign-extends bit 15 of raw low 16 bits regardless of NaN-boxing and leaves FS Clean.
+    let fmv_xh = encode_r(FUNCT7_FMVXH, 0, 2, FUNCT3_FMVXH, 11, OPCODE_OP_FP);
+    assert_eq!(run(&mut hart, fmv_xh), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(11), 0xffff_ffff_ffff_be00);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // fmv.h.x NaN-boxes the lower 16 bits of rs1 and dirties FS.
+    hart.regs.set(12, 0xdead_beef_0000_3e00); // +1.5 in f16
+    let fmv_hx = encode_r(FUNCT7_FMVHX, 0, 12, FUNCT3_FMVHX, 3, OPCODE_OP_FP);
+    assert_eq!(run(&mut hart, fmv_hx), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(3), nan_box_f16(0x3e00));
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // fcvt.s.h / fcvt.h.s / fcvt.d.h / fcvt.h.d with proper and broken NaN-boxing.
+    let fcvt_sh = encode_r(
+        FUNCT7_FCVT_S_FP,
+        RS2_FCVT_H as u32,
+        3,
+        RM_RNE,
+        4,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_sh), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(4), nan_box_f32(1.5f32.to_bits()));
+
+    let fcvt_dh = encode_r(
+        FUNCT7_FCVT_D_FP,
+        RS2_FCVT_H as u32,
+        3,
+        RM_RNE,
+        5,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_dh), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(5), 1.5f64.to_bits());
+
+    // Unboxed f16 input to fcvt.s.h and fcvt.d.h must produce canonical qNaN without NV.
+    hart.csrs.regs[FCSR as usize] = 0;
+    let fcvt_sh_bad = encode_r(
+        FUNCT7_FCVT_S_FP,
+        RS2_FCVT_H as u32,
+        2,
+        RM_RNE,
+        6,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_sh_bad), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(6), nan_box_f32(CANONICAL_NAN));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+
+    let fcvt_dh_bad = encode_r(
+        FUNCT7_FCVT_D_FP,
+        RS2_FCVT_H as u32,
+        2,
+        RM_RNE,
+        7,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_dh_bad), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(7), D_CANONICAL_NAN);
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+
+    // fcvt.h.s and fcvt.h.d using dynamic rounding mode (RDN).
+    hart.csrs.write(FRM, RM_RDN as u64).unwrap();
+    hart.csrs.write(FFLAGS, 0).unwrap();
+    hart.fregs
+        .set(8, nan_box_f32(core::f32::consts::PI.to_bits()));
+    let fcvt_hs = encode_r(
+        FUNCT7_FCVT_H_FP,
+        RS2_FCVT_S as u32,
+        8,
+        RM_DYN,
+        9,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_hs), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(9), nan_box_f16(0x4248)); // 3.140625
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NX);
+
+    hart.csrs.write(FRM, RM_RUP as u64).unwrap();
+    hart.csrs.write(FFLAGS, 0).unwrap();
+    hart.fregs.set(10, core::f64::consts::PI.to_bits());
+    let fcvt_hd = encode_r(
+        FUNCT7_FCVT_H_FP,
+        RS2_FCVT_D as u32,
+        10,
+        RM_DYN,
+        11,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvt_hd), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(11), nan_box_f16(0x4249)); // 3.142578125
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NX);
+
+    // Full-Zfh instructions not in Zfhmin (e.g. fadd.h, fcvt.w.h, fcvt.h.w, fclass.h) still trap.
+    let non_zfhmin = [
+        encode_r(0b000_0010, 1, 3, RM_RNE, 4, OPCODE_OP_FP), // fadd.h
+        encode_r(0b110_0010, RS2_FCVT_W as u32, 3, RM_RNE, 4, OPCODE_OP_FP), // fcvt.w.h
+        encode_r(0b110_1010, RS2_FCVT_W as u32, 12, RM_RNE, 4, OPCODE_OP_FP), // fcvt.h.w
+        encode_r(FUNCT7_FMVXH, 0, 3, FUNCT3_FCLASS, 4, OPCODE_OP_FP), // fclass.h
+    ];
+    for insn in non_zfhmin {
+        assert_eq!(
+            run(&mut hart, insn),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+            "insn={insn:#010x}"
+        );
+    }
+
+    // FS=Off traps all Zfhmin instructions.
+    hart.csrs.write(MSTATUS, MSTATUS_FS_OFF).unwrap();
+    for insn in [flh, fsh, fmv_xh, fmv_hx, fcvt_sh, fcvt_hs, fcvt_dh, fcvt_hd] {
+        assert_eq!(
+            run(&mut hart, insn),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+            "FS=Off insn={insn:#010x}"
+        );
+    }
+}
+
+#[test]
+fn zfa_instructions_gating_and_illegal_encodings() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+
+    let run = |hart: &mut SingleHart, insn: u32| {
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.execute()
+    };
+
+    // fli.s NaN-boxes, dirties FS, and leaves fflags untouched.
+    let fli_s_pi_idx = 21u32; // 2.5
+    let fli_s_insn = encode_r(
+        FUNCT7_FMVWX,
+        RS2_FLI as u32,
+        fli_s_pi_idx,
+        FUNCT3_FMVWX,
+        1,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fli_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(1), nan_box_f32(2.5f32.to_bits()));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_DIRTY | MSTATUS_SD
+    );
+
+    // fli.d loads double-precision min normal (rs1 = 1).
+    let fli_d_insn = encode_r(
+        FUNCT7_FMVDX,
+        RS2_FLI as u32,
+        1,
+        FUNCT3_FMVDX,
+        2,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fli_d_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(2), f64::MIN_POSITIVE.to_bits());
+
+    // fminm.s / fmaxm.s on improperly NaN-boxed input yields canonical NaN without NV.
+    hart.fregs.set(3, 0x1234_5678_3f80_0000); // unboxed
+    let fminm_s_insn = encode_r(FUNCT7_FMINMAXS, 3, 1, FUNCT3_FMINM, 4, OPCODE_OP_FP);
+    let fmaxm_s_insn = encode_r(FUNCT7_FMINMAXS, 3, 1, FUNCT3_FMAXM, 5, OPCODE_OP_FP);
+    assert_eq!(run(&mut hart, fminm_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(4), nan_box_f32(CANONICAL_NAN));
+    assert_eq!(run(&mut hart, fmaxm_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(5), nan_box_f32(CANONICAL_NAN));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+
+    // fround.s does not set NX; froundnx.s does (using dynamic frm = RNE).
+    hart.csrs.write(FRM, RM_RNE as u64).unwrap();
+    let fround_s_insn = encode_r(
+        FUNCT7_FCVT_S_FP,
+        RS2_FROUND as u32,
+        1,
+        RM_DYN,
+        6,
+        OPCODE_OP_FP,
+    );
+    let froundnx_s_insn = encode_r(
+        FUNCT7_FCVT_S_FP,
+        RS2_FROUNDNX as u32,
+        1,
+        RM_DYN,
+        7,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fround_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(6), nan_box_f32(2.0f32.to_bits()));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+    assert_eq!(run(&mut hart, froundnx_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.fregs.get(7), nan_box_f32(2.0f32.to_bits()));
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), FFLAGS_NX);
+
+    // fcvtmod.w.d uses static rm = RTZ even when frm holds a reserved value,
+    // and leaves FS Clean when no new fflags bits are raised.
+    hart.csrs.write(FRM, 0b111).unwrap();
+    hart.csrs.write(FFLAGS, 0).unwrap();
+    hart.csrs.write(MSTATUS, MSTATUS_FS_CLEAN).unwrap();
+    hart.fregs.set(8, (-42.0f64).to_bits());
+    let fcvtmod_insn = encode_r(
+        FUNCT7_FCVT_INT_D,
+        RS2_FCVTMOD_W as u32,
+        8,
+        RM_RTZ,
+        10,
+        OPCODE_OP_FP,
+    );
+    assert_eq!(run(&mut hart, fcvtmod_insn), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(10), (-42i64) as u64);
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // fleq.s / fltq.s with unboxed input (= qNaN) returns 0, no NV, and leaves FS Clean.
+    let fleq_s_insn = encode_r(FUNCT7_FCMPS, 3, 1, FUNCT3_FLEQ, 11, OPCODE_OP_FP);
+    let fltq_s_insn = encode_r(FUNCT7_FCMPS, 3, 1, FUNCT3_FLTQ, 12, OPCODE_OP_FP);
+    assert_eq!(run(&mut hart, fleq_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(11), 0);
+    assert_eq!(run(&mut hart, fltq_s_insn), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(12), 0);
+    assert_eq!(hart.csrs.read(FFLAGS).unwrap(), 0);
+    assert_eq!(
+        hart.csrs.read(MSTATUS).unwrap() & (MSTATUS_FS_MASK | MSTATUS_SD),
+        MSTATUS_FS_CLEAN
+    );
+
+    // RV32-only fmvp.d.x (funct7 = 0b101_1001, funct3 = 0) must trap on RV64.
+    let fmvp_dx = encode_r(0b101_1001, 1, 2, 0, 3, OPCODE_OP_FP);
+    assert_eq!(
+        run(&mut hart, fmvp_dx),
+        Err(Trap::exception(Exception::IllegalInstr, fmvp_dx as u64))
+    );
+
+    // FS=Off traps all Zfa instructions.
+    hart.csrs.write(MSTATUS, MSTATUS_FS_OFF).unwrap();
+    for insn in [
+        fli_s_insn,
+        fli_d_insn,
+        fminm_s_insn,
+        fmaxm_s_insn,
+        fround_s_insn,
+        froundnx_s_insn,
+        fcvtmod_insn,
+        fleq_s_insn,
+        fltq_s_insn,
+    ] {
+        assert_eq!(
+            run(&mut hart, insn),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64)),
+            "FS=Off insn={insn:#010x}"
+        );
+    }
+}
+
+#[test]
+fn clint_uart_plic_and_wfi_end_to_end() {
+    use crate::clint::{CLINT_MSIP_OFFSET, CLINT_MTIMECMP_OFFSET};
+    use crate::platform::{
+        CLINT_BASE, CLINT_SIZE, PLIC_BASE, PLIC_SIZE, UART_BASE, UART_IRQ, UART_SIZE,
+    };
+    use crate::uart::{IER_ETBEI, UART_REG_IER_DLM};
+    use crate::{Clint, Plic, Uart16550};
+
+    let nop: u32 = 0x0000_0013; // addi x0, x0, 0
+    let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.bus
+        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+    hart.bus.attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
+    hart.bus
+        .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
+    hart.sync_bus_state();
+
+    // Write `wfi; nop; nop` at 0x8000_0000 and trap vector at 0x8000_0100.
+    hart.bus
+        .write(0x8000_0000, 4, wfi as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0004, 4, nop as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0100, 4, nop as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+    hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+    hart.csrs
+        .write(MIE, MIP_MTIP | MIP_MSIP | MIP_MEIP)
+        .unwrap();
+
+    // Arm CLINT timer for 4 ticks ahead; WFI should stall until MTIP fires,
+    // then resume at pc+4 and take the MachineTimer interrupt.
+    hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 4)
+        .unwrap();
+    for _ in 0..4 {
+        hart.step();
+        assert!(!hart.trapped);
+        assert_eq!(hart.pc, 0x8000_0000);
+    }
+    // On tick 4 mtime == 4 == mtimecmp -> WFI retires to 0x8000_0004,
+    // then the next step takes the MachineTimer interrupt with mepc = 0x8000_0004.
+    hart.step();
+    assert!(!hart.trapped);
+    assert_eq!(hart.pc, 0x8000_0004);
+    hart.step();
+    assert!(hart.trapped);
+    assert_eq!(
+        hart.last_trap,
+        Some(Trap::interrupt(Interrupt::MachineTimer))
+    );
+    assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
+    assert_eq!(hart.pc, 0x8000_0100);
+
+    // Clear timer, verify MSIP triggers MachineSoftware interrupt.
+    hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, u64::MAX)
+        .unwrap();
+    hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+    hart.store(CLINT_BASE + CLINT_MSIP_OFFSET, 4, 1).unwrap();
+    assert_ne!(hart.csrs.read(MIP).unwrap() & MIP_MSIP, 0);
+    hart.step();
+    assert_eq!(
+        hart.last_trap,
+        Some(Trap::interrupt(Interrupt::MachineSoftware))
+    );
+    hart.store(CLINT_BASE + CLINT_MSIP_OFFSET, 4, 0).unwrap();
+    assert_eq!(hart.csrs.read(MIP).unwrap() & MIP_MSIP, 0);
+
+    // Wire UART IRQ 10 through PLIC context 0 -> raises MEIP, claim/complete clears it.
+    hart.store(PLIC_BASE + 4 * (UART_IRQ as u64), 4, 7).unwrap();
+    hart.store(PLIC_BASE + 0x2000, 4, 1 << UART_IRQ).unwrap();
+    hart.store(PLIC_BASE + 0x200000, 4, 0).unwrap();
+    hart.store(UART_BASE + UART_REG_IER_DLM, 1, IER_ETBEI as u64)
+        .unwrap();
+    assert_ne!(hart.csrs.read(MIP).unwrap() & MIP_MEIP, 0);
+    hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+    hart.step();
+    assert_eq!(
+        hart.last_trap,
+        Some(Trap::interrupt(Interrupt::MachineExternal))
+    );
+    hart.store(UART_BASE + UART_REG_IER_DLM, 1, 0).unwrap();
+    let claimed = hart.load(PLIC_BASE + 0x200004, 4, Access::Load).unwrap();
+    assert_eq!(claimed, UART_IRQ as u64);
+    hart.store(PLIC_BASE + 0x200004, 4, claimed).unwrap();
+    assert_eq!(hart.csrs.read(MIP).unwrap() & MIP_MEIP, 0);
+
+    // WFI in S-mode with TW=1 and in U-mode both trap with IllegalInstr.
+    hart.pc = 0x8000_0000;
+    hart.csrs.write(MSTATUS, MSTATUS_TW).unwrap();
+    hart.csrs.privilege = Privilege::Supervisor;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
+    );
+    hart.csrs.privilege = Privilege::User;
+    hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_TW;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, wfi as u64))
+    );
+}
+
+#[test]
+fn tlb_caches_sv39_walks_and_invalidates_on_sfence_and_sinval() {
+    let mut hart = SingleHart::new();
+    // Lay out:
+    //   0x8000_0000: code page (M-mode / identity)
+    //   0x8000_1000: level-2 root page table
+    //   0x8000_2000: level-1 page table
+    //   0x8000_3000: level-0 page table
+    //   0x8000_4000: data page A
+    //   0x8000_5000: data page B
+    hart.bus.add_ram(0x8000_0000, 6 * PAGE_SIZE);
+    let root_pt = 0x8000_1000u64;
+    let l1_pt = 0x8000_2000u64;
+    let l0_pt = 0x8000_3000u64;
+    let page_a = 0x8000_4000u64;
+    let page_b = 0x8000_5000u64;
+
+    let make_pte = |pa: u64, flags: u64| ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags;
+    // Map VA 0x0000_0000_0000_1000 -> page_a (R+W+A, D=0 initially).
+    let va = 0x1000u64;
+    hart.bus
+        .write(root_pt, 8, make_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    let l0_pte_addr = l0_pt + 8; // VPN[0] = 1
+    hart.bus
+        .write(
+            l0_pte_addr,
+            8,
+            make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+
+    let satp = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (7 << SATP_ASID_SHIFT) | (root_pt >> 12);
+    hart.csrs.regs[SATP as usize] = satp;
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // First load misses and walks; second load hits the TLB.
+    assert_eq!(hart.translate(va + 0x20, Access::Load), Ok(page_a + 0x20));
+    assert_eq!(hart.tlb.misses, 1);
+    assert_eq!(hart.tlb.hits, 0);
+    assert_eq!(hart.translate(va + 0x40, Access::Load), Ok(page_a + 0x40));
+    assert_eq!(hart.tlb.hits, 1);
+
+    // Store with D=0 faults; OS sets D=1 without sfence.vma and retry succeeds
+    // via walk fallback and updates the TLB entry in place.
+    assert_eq!(
+        hart.translate(va, Access::Store),
+        Err(Trap::exception(Exception::StorePage, va))
+    );
+    hart.bus
+        .write(
+            l0_pte_addr,
+            8,
+            make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+            Access::Store,
+        )
+        .unwrap();
+    assert_eq!(hart.translate(va, Access::Store), Ok(page_a));
+    let hits_before = hart.tlb.hits;
+    assert_eq!(hart.translate(va + 8, Access::Store), Ok(page_a + 8));
+    assert_eq!(hart.tlb.hits, hits_before + 1);
+
+    // Remap VA -> page_b in memory without sfence.vma: TLB serves stale page_a.
+    hart.bus
+        .write(
+            l0_pte_addr,
+            8,
+            make_pte(page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+            Access::Store,
+        )
+        .unwrap();
+    assert_eq!(hart.translate(va, Access::Load), Ok(page_a));
+
+    // Execute `sfence.vma x1, x2` in M-mode targeting (va, ASID=7): now re-walks to page_b.
+    let sfence_vma = encode_r(FUNCT7_SFENCE_VMA, 2, 1, 0, 0, OPCODE_SYSTEM);
+    hart.bus
+        .write(0x8000_0000, 4, sfence_vma as u64, Access::Store)
+        .unwrap();
+    hart.csrs.privilege = Privilege::Machine;
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, va);
+    hart.regs.set(2, 7);
+    assert_eq!(hart.execute(), Ok(0x8000_0004));
+
+    hart.csrs.privilege = Privilege::Supervisor;
+    assert_eq!(hart.translate(va, Access::Load), Ok(page_b));
+
+    // Remap back to page_a and invalidate with `sinval.vma x1, x0` (all ASIDs).
+    hart.bus
+        .write(
+            l0_pte_addr,
+            8,
+            make_pte(page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+            Access::Store,
+        )
+        .unwrap();
+    assert_eq!(hart.translate(va, Access::Load), Ok(page_b));
+
+    let sinval_vma = encode_r(FUNCT7_SINVAL_VMA, 0, 1, 0, 0, OPCODE_SYSTEM);
+    hart.bus
+        .write(0x8000_0004, 4, sinval_vma as u64, Access::Store)
+        .unwrap();
+    hart.csrs.privilege = Privilege::Machine;
+    hart.pc = 0x8000_0004;
+    assert_eq!(hart.execute(), Ok(0x8000_0008));
+
+    hart.csrs.privilege = Privilege::Supervisor;
+    assert_eq!(hart.translate(va, Access::Load), Ok(page_a));
+
+    // Hart::reset flushes the TLB and zeroes hit/miss counters.
+    hart.reset(0x8000_0000);
+    assert_eq!(hart.tlb.hits, 0);
+    assert_eq!(hart.tlb.misses, 0);
+}
+
+fn encode_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+
+fn encode_s(imm: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
+    let u = (imm as u32) & 0xfff;
+    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((u & 0x1f) << 7) | opcode
+}
+
+fn make_sv39_pte(pa: u64, flags: u64) -> u64 {
+    ((pa >> PAGE_SHIFT) << PTE_PPN_SHIFT) | flags
+}
+
+#[test]
+fn ssnpm_bare_uses_effective_privilege_and_zero_extends() {
+    let mut hart = SingleHart::new();
+    // Bits 56 and 47 are both set, distinguishing zero from sign extension.
+    let addr = 0xff11_8000_0000_1000;
+    for (pmm, masked) in [
+        (0, addr),
+        (SENVCFG_PMM_7, 0x0111_8000_0000_1000),
+        (SENVCFG_PMM_16, 0x0000_8000_0000_1000),
+    ] {
+        hart.csrs.privilege = Privilege::Machine;
+        hart.csrs.write(SENVCFG, pmm).unwrap();
+        for (privilege, status, expected) in [
+            (Privilege::User, 0, masked),
+            (Privilege::User, MSTATUS_MXR, addr),
+            (Privilege::Supervisor, MSTATUS_SUM, addr),
+            (Privilege::Machine, 0, addr),
+            (Privilege::Machine, MSTATUS_MPRV, masked),
+            (Privilege::Machine, MSTATUS_MPRV | MSTATUS_MXR, addr),
+            (
+                Privilege::Machine,
+                MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT),
+                addr,
+            ),
+        ] {
+            hart.csrs.privilege = privilege;
+            hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | status;
+            assert_eq!(hart.translate(addr, Access::Load), Ok(expected));
+            assert_eq!(hart.translate(addr, Access::Store), Ok(expected));
+            assert_eq!(hart.translate(addr, Access::Fetch), Ok(addr));
+        }
+    }
+}
+
+#[test]
+fn ssnpm_sv39_masks_before_canonicality_and_tlb_lookup() {
+    let mut hart = SingleHart::new();
+    // Both physical addresses would lose a bit if masking reached the
+    // implicit PTE read or was applied again after translation.
+    let root = 1 << 49;
+    let page = 1 << 48;
+    hart.bus.add_ram(root, PAGE_SIZE);
+    hart.bus.add_ram(page, PAGE_SIZE);
+    let pte = make_sv39_pte(page, PTE_V | PTE_U | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D);
+    for vpn in [0, 511] {
+        hart.bus
+            .write(root + vpn * PTE_SIZE, 8, pte, Access::Store)
+            .unwrap();
+    }
+    let satp = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root >> PAGE_SHIFT);
+    hart.csrs.write(SATP, satp).unwrap();
+    hart.csrs.write(SENVCFG, SENVCFG_PMM_16).unwrap();
+    hart.csrs.privilege = Privilege::User;
+
+    let low = 0xabcd_0000_0000_0100;
+    let high = 0x1234_ffff_c000_0100;
+    hart.store(low, 8, 42).unwrap();
+    assert_eq!(hart.load(high, 8, Access::Load), Ok(42));
+    let hits = hart.tlb.hits;
+    assert_eq!(
+        hart.translate(high ^ (1 << 63), Access::Load),
+        Ok(page + 0x100)
+    );
+    assert_eq!(hart.tlb.hits, hits + 1);
+    assert_eq!(
+        hart.fetch_instr(low),
+        Err(Trap::exception(Exception::InstrPage, low))
+    );
+    // A mismatch below the tag still faults, even with a matching VPN cached.
+    assert_eq!(
+        hart.store(low | (1 << 47), 8, 0),
+        Err(Trap::exception(Exception::StorePage, 0xffff_8000_0000_0100))
+    );
+    assert_eq!(
+        hart.load(high + PAGE_SIZE, 8, Access::Load),
+        Err(Trap::exception(
+            Exception::LoadAccess,
+            0xffff_ffff_c000_1100
+        ))
+    );
+
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
+    hart.csrs.privilege = Privilege::User;
+    let tagged = 0x01ff_ffff_c000_0100;
+    assert_eq!(hart.load(tagged, 8, Access::Load), Ok(42));
+    assert_eq!(
+        hart.load(low, 8, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0xffcd_0000_0000_0100))
+    );
+    hart.csrs.regs[MSTATUS as usize] |= MSTATUS_MXR;
+    assert_eq!(
+        hart.load(tagged, 8, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, tagged))
+    );
+}
+
+#[test]
+fn ssnpm_split_access_masks_each_half() {
+    let mut hart = SingleHart::new();
+    let end = 1 << 48;
+    let addr = 0xabcd_ffff_ffff_fffc;
+    let value = 0x1122_3344_5566_7788;
+    hart.bus.add_ram(end - PAGE_SIZE, PAGE_SIZE);
+    hart.csrs.write(SENVCFG, SENVCFG_PMM_16).unwrap();
+    hart.csrs.privilege = Privilege::User;
+    assert_eq!(
+        hart.store(addr, 8, value),
+        Err(Trap::exception(Exception::StoreAccess, 0))
+    );
+    assert_eq!(hart.bus.read(end - 4, 4, Access::Load), Ok(0));
+    assert_eq!(
+        hart.load(addr, 8, Access::Load),
+        Err(Trap::exception(Exception::LoadAccess, 0))
+    );
+
+    hart.bus.add_ram(0, PAGE_SIZE);
+    hart.store(addr, 8, value).unwrap();
+    assert_eq!(hart.bus.read(0, 4, Access::Load), Ok(value >> 32));
+    assert_eq!(hart.load(addr, 8, Access::Load), Ok(value));
+}
+
+#[test]
+fn ssnpm_atomics_and_cache_blocks_use_masked_addresses() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0, PAGE_SIZE);
+    let cbo = ENVCFG_CBZE | ENVCFG_CBCFE;
+    hart.csrs.write(MENVCFG, cbo).unwrap();
+    hart.csrs.write(SENVCFG, SENVCFG_PMM_16 | cbo).unwrap();
+    hart.csrs.privilege = Privilege::User;
+    let run = |hart: &mut SingleHart, insn: u32| {
+        hart.pc = 0;
+        hart.bus.write(0, 4, insn as u64, Access::Store).unwrap();
+        hart.execute()
+    };
+    let lr = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let sc = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let add = encode_r(FUNCT5_AMO_ADD << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+    let zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+
+    hart.regs.set(1, 0xabcd_0000_0000_0100);
+    hart.regs.set(2, 5);
+    run(&mut hart, lr).unwrap();
+    assert_eq!(hart.reservation.unwrap().address, 0x100);
+    hart.regs.set(1, 0x1234_0000_0000_0100);
+    run(&mut hart, sc).unwrap();
+    assert_eq!(hart.regs.get(3), 0);
+    run(&mut hart, add).unwrap();
+    assert_eq!(hart.regs.get(3), 5);
+    assert_eq!(hart.bus.read(0x100, 4, Access::Load), Ok(10));
+
+    hart.regs.set(1, 0xabcd_0000_0000_0101);
+    assert_eq!(
+        run(&mut hart, lr),
+        Err(Trap::exception(Exception::LoadMisalign, 0x101))
+    );
+    for insn in [sc, add] {
+        assert_eq!(
+            run(&mut hart, insn),
+            Err(Trap::exception(Exception::StoreMisalign, 0x101))
+        );
+    }
+    run(&mut hart, clean).unwrap();
+    run(&mut hart, zero).unwrap();
+    assert_eq!(hart.bus.read(0x100, 4, Access::Load), Ok(0));
+
+    hart.regs.set(1, 0xabcd_0000_0000_2004);
+    for insn in [sc, add, clean, zero] {
+        assert_eq!(
+            run(&mut hart, insn),
+            Err(Trap::exception(Exception::StoreAccess, 0x2004))
+        );
+    }
+}
+
+#[test]
+fn ssnpm_trap_reports_transformed_address_after_offset() {
+    for (deleg, tval) in [(0, MTVAL), (1 << Exception::LoadAccess as u64, STVAL)] {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0, PAGE_SIZE);
+        hart.csrs.write(MEDELEG, deleg).unwrap();
+        hart.csrs.write(SENVCFG, SENVCFG_PMM_7).unwrap();
+        hart.csrs.privilege = Privilege::User;
+        let ld = encode_i(-8, 1, FUNCT3_LD, 2, OPCODE_LOAD);
+        hart.bus.write(0, 4, ld as u64, Access::Store).unwrap();
+        hart.regs.set(1, 0x8000_0000_0000_0000);
+        hart.step();
+        // The subtraction borrows from the tag before the top seven bits are cleared.
+        let addr = 0x01ff_ffff_ffff_fff8;
+        assert_eq!(
+            hart.last_trap,
+            Some(Trap::exception(Exception::LoadAccess, addr))
+        );
+        assert_eq!(hart.csrs.read(tval), Ok(addr));
+    }
+}
+
+#[test]
+fn fetch_cross_page_compressed_and_32bit_edge_cases() {
+    let mut hart = SingleHart::new();
+    // 0x8000_0000: root PT, 0x8000_1000: L1 PT, 0x8000_2000: L0 PT
+    // 0x8000_3000: page 0 (mapped at VA 0x1000), 0x8000_4000: page 1 (mapped at VA 0x2000)
+    hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+    let (root_pt, l1_pt, l0_pt) = (0x8000_0000u64, 0x8000_1000u64, 0x8000_2000u64);
+    let (page0, page1) = (0x8000_3000u64, 0x8000_4000u64);
+
+    hart.bus
+        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    // Map VA 0x1000 -> page0 (R+X+A); leave VA 0x2000 unmapped initially.
+    hart.bus
+        .write(
+            l0_pt + 8,
+            8,
+            make_sv39_pte(page0, PTE_V | PTE_R | PTE_X | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // 16-bit compressed instruction (c.addi x1, 1 = 0x0085) at VA 0x1ffe must NOT touch VA 0x2000.
+    hart.bus
+        .write(page0 + 0xffe, 2, 0x0085, Access::Store)
+        .unwrap();
+    hart.pc = 0x1ffe;
+    assert_eq!(hart.execute(), Ok(0x2000));
+    assert_eq!(hart.regs.get(1), 1);
+
+    // 32-bit instruction (`addi x2, x0, 7`) spanning VA 0x1ffe..0x2002 faults on VA 0x2000 when unmapped.
+    let addi = encode_i(7, 0, FUNCT3_ADDI, 2, OPCODE_OP_IMM);
+    hart.bus
+        .write(page0 + 0xffe, 2, (addi & 0xffff) as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x1ffe;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::InstrPage, 0x2000))
+    );
+
+    // Mapping VA 0x2000 -> page1 (non-contiguous PA, X+A) assembles the 32-bit instruction cleanly.
+    hart.bus
+        .write(
+            l0_pt + 16,
+            8,
+            make_sv39_pte(page1, PTE_V | PTE_R | PTE_X | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+    hart.bus
+        .write(page1, 2, (addi >> 16) as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x1ffe;
+    assert_eq!(hart.execute(), Ok(0x2002));
+    assert_eq!(hart.regs.get(2), 7);
+
+    // 32-bit instruction at the last 2 bytes of a small RAM region faults with InstrAccess at pc + 2.
+    let mut bare = SingleHart::new();
+    bare.bus.add_ram(0x8000_0000, 16);
+    bare.bus
+        .write(0x8000_000e, 2, (addi & 0xffff) as u64, Access::Store)
+        .unwrap();
+    bare.pc = 0x8000_000e;
+    assert_eq!(
+        bare.execute(),
+        Err(Trap::exception(Exception::InstrAccess, 0x8000_0010))
+    );
+}
+
+#[test]
+fn sv39_walk_fault_modes_superpages_and_mprv() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+    let (root_pt, l1_pt, l0_pt, data_page) = (
+        0x8000_0000u64,
+        0x8000_1000u64,
+        0x8000_2000u64,
+        0x8000_3000u64,
+    );
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // Non-canonical Sv39 virtual addresses (both bit 38 = 0 and bit 38 = 1) page-fault.
+    let bad_va_lo = 0x0000_0080_0000_0000u64;
+    let bad_va_hi = 0x0000_0040_0000_0000u64;
+    assert_eq!(
+        hart.translate(bad_va_lo, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, bad_va_lo))
+    );
+    assert_eq!(
+        hart.translate(bad_va_hi, Access::Store),
+        Err(Trap::exception(Exception::StorePage, bad_va_hi))
+    );
+
+    // Reserved upper PTE bits, write-without-read (W=1, R=0), and misaligned 1 GiB superpage fault.
+    for bad_pte in [
+        make_sv39_pte(0x8000_0000, PTE_V | PTE_R | PTE_A) | (1u64 << 54),
+        make_sv39_pte(0x8000_0000, PTE_V | PTE_W | PTE_A | PTE_D),
+        // 1 GiB leaf at level 2 with non-zero PPN[1:0].
+        make_sv39_pte(0x8000_1000, PTE_V | PTE_R | PTE_A),
+        // Non-leaf PTE with A/D/U set.
+        make_sv39_pte(l1_pt, PTE_V | PTE_A),
+        make_sv39_pte(l1_pt, PTE_V | PTE_D),
+        make_sv39_pte(l1_pt, PTE_V | PTE_U),
+    ] {
+        hart.tlb.flush_all();
+        hart.bus.write(root_pt, 8, bad_pte, Access::Store).unwrap();
+        assert_eq!(
+            hart.translate(0x1000, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0x1000)),
+            "bad_pte={bad_pte:#018x}"
+        );
+    }
+
+    // Valid 3-level walk to level 0, where L0 PTE is non-leaf (R=W=X=0) -> page fault.
+    hart.tlb.flush_all();
+    hart.bus
+        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l0_pt + 8, 8, make_sv39_pte(data_page, PTE_V), Access::Store)
+        .unwrap();
+    assert_eq!(
+        hart.translate(0x1000, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0x1000))
+    );
+
+    // Misaligned 2 MiB superpage at L1 (PPN[0] != 0) faults.
+    hart.tlb.flush_all();
+    hart.bus
+        .write(
+            l1_pt,
+            8,
+            make_sv39_pte(0x8000_1000, PTE_V | PTE_R | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+    assert_eq!(
+        hart.translate(0x1000, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0x1000))
+    );
+
+    // Restore L1 -> L0 pointer and install a U-mode RWX+A+D page at VA 0x1000.
+    hart.tlb.flush_all();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(
+            l0_pt + 8,
+            8,
+            make_sv39_pte(
+                data_page,
+                PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D,
+            ),
+            Access::Store,
+        )
+        .unwrap();
+    // S-mode with SUM=0 cannot load/store/fetch U-page; SUM=1 permits load/store but NEVER fetch.
+    assert_eq!(
+        hart.translate(0x1000, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0x1000))
+    );
+    hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SUM;
+    assert_eq!(hart.translate(0x1000, Access::Load), Ok(data_page));
+    assert_eq!(hart.translate(0x1000, Access::Store), Ok(data_page));
+    assert_eq!(
+        hart.translate(0x1000, Access::Fetch),
+        Err(Trap::exception(Exception::InstrPage, 0x1000))
+    );
+
+    // MPRV=1 in M-mode with MPP=User translates loads/stores using U-mode rules,
+    // leaves instruction fetches untranslated (M-mode), and never delegates M-mode faults.
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.regs[MEDELEG as usize] = MEDELEG_MASK;
+    hart.csrs.regs[MTVEC as usize] = 0x8000_4000;
+    hart.csrs.regs[STVEC as usize] = 0x8000_4100;
+    hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV; // MPP = User (0)
+    // Fetch at physical 0x8000_4000 succeeds without Sv39 mapping; load at VA 0x1000 translates!
+    hart.bus
+        .write(data_page, 8, 0xcafe_babe, Access::Store)
+        .unwrap();
+    assert_eq!(hart.load(0x1000, 8, Access::Load), Ok(0xcafe_babe));
+    // Execute `ld x1, 0(x2)` with x2 = unmapped VA 0x9000 -> traps to M-mode, NOT S-mode.
+    let ld_insn = encode_i(0, 2, FUNCT3_LD, 1, OPCODE_LOAD);
+    hart.bus
+        .write(0x8000_4000, 4, ld_insn as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_4000;
+    hart.regs.set(2, 0x9000);
+    hart.step();
+    assert!(hart.trapped);
+    assert_eq!(hart.csrs.privilege, Privilege::Machine);
+    assert_eq!(hart.csrs.read(MCAUSE).unwrap(), Exception::LoadPage as u64);
+    assert_eq!(hart.csrs.read(MTVAL).unwrap(), 0x9000);
+}
+
+#[test]
+fn cross_page_load_store_translated_and_mmio_atomicity() {
+    use crate::Uart16550;
+    use crate::platform::{UART_BASE, UART_SIZE};
+
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+    let (root_pt, l1_pt, l0_pt, page_a, page_b) = (
+        0x8000_0000u64,
+        0x8000_1000u64,
+        0x8000_2000u64,
+        0x8000_3000u64,
+        0x8000_4000u64,
+    );
+    hart.bus
+        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    // Map VA 0x1000 -> page_b and VA 0x2000 -> page_a (reversed physical order).
+    let rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+    hart.bus
+        .write(l0_pt + 8, 8, make_sv39_pte(page_b, rw), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l0_pt + 16, 8, make_sv39_pte(page_a, rw), Access::Store)
+        .unwrap();
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // 8-byte store & load straddling VA 0x1ffc..0x2004 splits across page_b and page_a.
+    let val = 0x1122_3344_5566_7788u64;
+    hart.store(0x1ffc, 8, val).unwrap();
+    assert_eq!(
+        hart.bus.read(page_b + 0xffc, 4, Access::Load).unwrap(),
+        0x5566_7788
+    );
+    assert_eq!(hart.bus.read(page_a, 4, Access::Load).unwrap(), 0x1122_3344);
+    assert_eq!(hart.load(0x1ffc, 8, Access::Load), Ok(val));
+
+    // Cross-page load whose first half is UART and second half is unmapped must fault
+    // without popping the UART RX FIFO.
+    let mut mmio_hart = SingleHart::new();
+    let mut uart = Uart16550::new();
+    uart.push_rx(b'K');
+    mmio_hart.bus.attach(UART_BASE, UART_SIZE, Box::new(uart));
+    // Read 4 bytes starting at UART_BASE + 0xffe (2 bytes in UART page, 2 bytes unmapped).
+    assert_eq!(
+        mmio_hart.load(UART_BASE + 0xffe, 4, Access::Load),
+        Err(Trap::exception(
+            Exception::LoadAccess,
+            UART_BASE + PAGE_SIZE
+        ))
+    );
+    assert_eq!(
+        mmio_hart.load(UART_BASE, 1, Access::Load).unwrap() as u8,
+        b'K'
+    );
+}
+
+#[test]
+fn privilege_traps_mret_sret_vectored_and_irq_priority() {
+    let mret: u32 = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
+    let sret: u32 = (FUNCT12_SRET << 20) | OPCODE_SYSTEM;
+    let nop: u32 = 0x0000_0013;
+
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.bus
+        .write(0x8000_0000, 4, mret as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0004, 4, sret as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0100, 4, nop as u64, Access::Store)
+        .unwrap();
+
+    // MRET returning to M-mode preserves MPRV; returning to S-mode clears MPRV.
+    hart.csrs.write(MEPC, 0x8000_0004).unwrap();
+    hart.csrs
+        .write(
+            MSTATUS,
+            MSTATUS_MPRV | (3 << MSTATUS_MPP_SHIFT) | MSTATUS_MPIE,
+        )
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    assert_eq!(hart.execute(), Ok(0x8000_0004));
+    assert_eq!(hart.csrs.privilege, Privilege::Machine);
+    assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV, 0);
+    assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MIE, 0);
+
+    // SRET from M-mode succeeds even when TSR=1 and always clears MPRV.
+    hart.csrs.write(SEPC, 0x8000_0100).unwrap();
+    hart.csrs
+        .write(
+            MSTATUS,
+            MSTATUS_MPRV | MSTATUS_TSR | MSTATUS_SPP | MSTATUS_SPIE,
+        )
+        .unwrap();
+    hart.pc = 0x8000_0004;
+    assert_eq!(hart.execute(), Ok(0x8000_0100));
+    assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+    assert_eq!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_MPRV, 0);
+    assert_ne!(hart.csrs.regs[MSTATUS as usize] & MSTATUS_SIE, 0);
+
+    // SRET in S-mode with TSR=1 traps; MRET in S-mode traps; SRET in U-mode traps.
+    hart.pc = 0x8000_0004;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, sret as u64))
+    );
+    hart.pc = 0x8000_0000;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, mret as u64))
+    );
+    hart.csrs.privilege = Privilege::User;
+    hart.pc = 0x8000_0004;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::IllegalInstr, sret as u64))
+    );
+
+    // Vectored mtvec routes synchronous exceptions to base, interrupts to base + 4 * cause.
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.write(MTVEC, 0x8000_0201).unwrap(); // Vectored
+    assert_eq!(
+        hart.trap_vector(MTVEC, Trap::exception(Exception::IllegalInstr, 0)),
+        0x8000_0200
+    );
+    assert_eq!(
+        hart.trap_vector(MTVEC, Trap::interrupt(Interrupt::MachineTimer)),
+        0x8000_0200 + 4 * 7
+    );
+
+    // Interrupt priority order: MEI > MSI > MTI > SEI > SSI > STI > LCOFI.
+    hart.csrs.write(MIDELEG, 0).unwrap();
+    hart.csrs.write(MIE, ALL_INT_MASK).unwrap();
+    hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+    hart.csrs
+        .set_hw_mip(MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP);
+    hart.csrs.write(MIP, MIP_SSIP | MIP_STIP).unwrap();
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineExternal));
+    hart.csrs.set_hw_mip(MIP_MSIP | MIP_MTIP | MIP_SEIP);
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineSoftware));
+    hart.csrs.set_hw_mip(MIP_MTIP | MIP_SEIP);
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineTimer));
+    hart.csrs.set_hw_mip(MIP_SEIP);
+    assert_eq!(
+        hart.pending_interrupt(),
+        Some(Interrupt::SupervisorExternal)
+    );
+    hart.csrs.set_hw_mip(0);
+    assert_eq!(
+        hart.pending_interrupt(),
+        Some(Interrupt::SupervisorSoftware)
+    );
+    hart.csrs.write(MIP, MIP_STIP | MIP_LCOFIP).unwrap();
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+    hart.csrs.write(MIP, MIP_LCOFIP).unwrap();
+    assert_eq!(
+        hart.pending_interrupt(),
+        Some(Interrupt::LocalCounterOverflow)
+    );
+    hart.csrs.write(MIP, MIP_STIP).unwrap();
+
+    // Delegated S-mode interrupt is masked in M-mode, gated by SIE in S-mode, always enabled in U-mode.
+    hart.csrs.write(MIDELEG, S_INT_MASK).unwrap();
+    assert_eq!(hart.pending_interrupt(), None);
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.csrs.regs[MSTATUS as usize] &= !(MSTATUS_MIE | MSTATUS_SIE);
+    assert_eq!(hart.pending_interrupt(), None);
+    // Undelegated M-mode interrupt preempts S-mode even when MIE=0.
+    hart.csrs.set_hw_mip(MIP_MTIP);
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::MachineTimer));
+    hart.csrs.set_hw_mip(0);
+    hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SIE;
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+    hart.csrs.privilege = Privilege::User;
+    hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_SIE;
+    assert_eq!(hart.pending_interrupt(), Some(Interrupt::SupervisorTimer));
+}
+
+#[test]
+fn illegal_instruction_encodings_and_zimop_zcmop_checks() {
+    let exec32 = |insn: u32, rs1_val: u64, init_rd: u64| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, rs1_val);
+        hart.regs.set(3, init_rd);
+        let res = hart.execute();
+        (res, hart.regs.get(3))
+    };
+    let exec16 = |insn: u16, init_regs: &[(usize, u64)]| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 2, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        for &(r, v) in init_regs {
+            hart.regs.set(r, v);
+        }
+        let res = hart.execute();
+        (res, hart)
+    };
+
+    // REV8 (0x6b8) and ORC.B (0x287) succeed; wrong rs2 bits trap.
+    let rev8 = encode_i(FUNCT12_REV8 as i32, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM);
+    let orcb = encode_i(FUNCT12_ORCB as i32, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM);
+    let (res, val) = exec32(rev8, 0x0102_0304_0506_0708, 0);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(val, 0x0807_0605_0403_0201);
+    let (res, val) = exec32(orcb, 0x0001_0000_8000_00ff, 0);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(val, 0x00ff_0000_ff00_00ff);
+    for bad in [
+        encode_i(0x6b9, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // REV8 wrong rs2
+        encode_i(0x698, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // RV32 REV8 on RV64
+        encode_i(0x280, 1, FUNCT3_SRLI_SRAI, 3, OPCODE_OP_IMM), // ORC.B wrong rs2
+    ] {
+        let (res, _) = exec32(bad, 1, 0);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+        );
+    }
+
+    // SLLIW reserves bit 25 (shamt >= 32), while SLLI.UW permits 6-bit shamt.
+    let bad_slliw = encode_i(32, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM_32);
+    let (res, _) = exec32(bad_slliw, 1, 0);
+    assert_eq!(
+        res,
+        Err(Trap::exception(Exception::IllegalInstr, bad_slliw as u64))
+    );
+    let slli_uw = encode_i(
+        ((FUNCT6_SLLIUW << 6) | 33) as i32,
+        1,
+        FUNCT3_SLLI,
+        3,
+        OPCODE_OP_IMM_32,
+    );
+    let (res, val) = exec32(slli_uw, 0xffff_ffff_0000_0003, 0);
+    assert_eq!(res, Ok(0x8000_0004));
+    assert_eq!(val, 3u64 << 33);
+
+    // Zimop: valid MOP.R.0/31 and MOP.RR.0/7 write 0 to rd; other funct3=100 encodings trap.
+    for valid_zimop in [
+        0x81c0_41f3u32, // mop.r.0 x3, x0
+        0xcdf0_41f3u32, // mop.r.31 x3, x0
+        0x8200_41f3u32, // mop.rr.0 x3, x0, x0
+        0xce20_c1f3u32, // mop.rr.7 x3, x1, x2
+    ] {
+        let (res, val) = exec32(valid_zimop, 0x1234, 0xdead_beef);
+        assert_eq!(res, Ok(0x8000_0004), "insn={valid_zimop:#010x}");
+        assert_eq!(val, 0);
+    }
+    for bad_zimop in [
+        0x0000_41f3u32, // bit 31 = 0
+        0x8000_41f3u32, // bits 24:22 != 111 and bit 25 = 0
+        0xa1c0_41f3u32, // bit 29 = 1
+        0x9200_41f3u32, // bit 28 = 1
+    ] {
+        let (res, val) = exec32(bad_zimop, 0x1234, 0xdead_beef);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, bad_zimop as u64))
+        );
+        assert_eq!(val, 0xdead_beef);
+    }
+
+    // SYSTEM (ECALL/EBREAK/SRET/MRET/WFI) require rs1 == 0 && rd == 0.
+    for base in [
+        (FUNCT12_ECALL << 20) | OPCODE_SYSTEM,
+        (FUNCT12_EBREAK << 20) | OPCODE_SYSTEM,
+        (FUNCT12_SRET << 20) | OPCODE_SYSTEM,
+        (FUNCT12_MRET << 20) | OPCODE_SYSTEM,
+        (FUNCT12_WFI << 20) | OPCODE_SYSTEM,
+    ] {
+        for bad in [base | (1 << 15), base | (1 << 7)] {
+            let (res, _) = exec32(bad, 0, 0);
+            assert_eq!(
+                res,
+                Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+            );
+        }
+    }
+
+    // MISC_MEM allows FENCE (0), FENCE.I (1), and CBO (2) and rejects funct3 = 3..=7.
+    assert_eq!(exec32(0x0100_000f, 0, 0).0, Ok(0x8000_0004)); // PAUSE
+    assert_eq!(exec32(0x0000_100f, 0, 0).0, Ok(0x8000_0004)); // FENCE.I
+    for f3 in 3..=7u32 {
+        let bad = (f3 << 12) | OPCODE_MISC_MEM;
+        assert_eq!(
+            exec32(bad, 0, 0).0,
+            Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+        );
+    }
+
+    // JALR rejects funct3 != 0; valid JALR clears target bit 0 and handles rd == rs1.
+    let bad_jalr = encode_i(0, 1, 1, 3, OPCODE_JALR);
+    assert_eq!(
+        exec32(bad_jalr, 0x8000_0100, 0).0,
+        Err(Trap::exception(Exception::IllegalInstr, bad_jalr as u64))
+    );
+    let jalr_alias = encode_i(3, 1, 0, 1, OPCODE_JALR); // target = (rs1 + 3) & !1
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.bus
+        .write(0x8000_0000, 4, jalr_alias as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, 0x8000_0100);
+    assert_eq!(hart.execute(), Ok(0x8000_0102));
+    assert_eq!(hart.regs.get(1), 0x8000_0004);
+
+    // Compressed illegal encodings & Zcmop:
+    // c.lui with nzimm=0 is valid ONLY for odd rd < 16 (Zcmop); rd=0 (0x6001), rd=2,
+    // even rd, and rd>=16 all trap.
+    for bad_c in [
+        0x0000u16, // illegal zero
+        0x8002u16, // c.jr x0
+        0x6001u16, // c.lui x0, 0 (reserved!)
+        0x6101u16, // c.addi16sp 0 (reserved)
+        0x6201u16, // c.lui x4, 0 (even rd)
+        0x6881u16, // c.lui x17, 0 (rd >= 16)
+        0x2001u16, // c.addiw x0, 0 (reserved)
+        0x4002u16, // c.lwsp x0, 0 (reserved)
+        0x6002u16, // c.ldsp x0, 0 (reserved)
+        0x8c40u16, // c.sh with bit 6 = 1 (reserved)
+    ] {
+        let (res, _) = exec16(bad_c, &[]);
+        assert_eq!(
+            res,
+            Err(Trap::exception(Exception::IllegalInstr, bad_c as u64)),
+            "bad_c={bad_c:#06x}"
+        );
+    }
+    // Zcmop c.mop.1..c.mop.15 execute as no-ops without modifying rd.
+    for n in (1..16u16).step_by(2) {
+        let cmop = 0x6001u16 | (n << 7);
+        let (res, hart) = exec16(cmop, &[(n as usize, 0xabcd)]);
+        assert_eq!(res, Ok(0x8000_0002));
+        assert_eq!(hart.regs.get(n as usize), 0xabcd);
+    }
+    // C.LUI x0, nzimm!=0 is a HINT (valid no-op).
+    assert_eq!(exec16(0x6005u16, &[]).0, Ok(0x8000_0002));
+    // C.JALR ra aliases x1 properly (jumps to old ra & !1, writes pc + 2 to ra).
+    let c_jalr_ra: u16 = 0x9082; // funct3=100, bit12=1, rd=1, rs2=0, q=10
+    let (res, hart) = exec16(c_jalr_ra, &[(1, 0x8000_0203)]);
+    assert_eq!(res, Ok(0x8000_0202));
+    assert_eq!(hart.regs.get(1), 0x8000_0002);
+}
+
+#[test]
+fn atomic_lr_sc_and_amo_edge_cases() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 5 * PAGE_SIZE);
+    let lr_w = encode_r(FUNCT5_LR << 2, 0, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let lr_bad_rs2 = encode_r(FUNCT5_LR << 2, 1, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let sc_w = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_32, 3, OPCODE_AMO);
+    let sc_d = encode_r(FUNCT5_SC << 2, 2, 1, FUNCT3_AMO_64, 3, OPCODE_AMO);
+    let amoadd_w = encode_r(FUNCT5_AMO_ADD << 2, 2, 1, FUNCT3_AMO_32, 1, OPCODE_AMO); // rd == rs1
+
+    let run_one = |hart: &mut SingleHart, insn: u32| {
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.execute()
+    };
+
+    // Misaligned LR raises LoadMisalign; misaligned SC and AMO raise StoreMisalign.
+    hart.regs.set(1, 0x8000_0102);
+    assert_eq!(
+        run_one(&mut hart, lr_w),
+        Err(Trap::exception(Exception::LoadMisalign, 0x8000_0102))
+    );
+    assert_eq!(
+        run_one(&mut hart, sc_w),
+        Err(Trap::exception(Exception::StoreMisalign, 0x8000_0102))
+    );
+    assert_eq!(
+        run_one(&mut hart, amoadd_w),
+        Err(Trap::exception(Exception::StoreMisalign, 0x8000_0102))
+    );
+    // LR with non-zero rs2 traps with IllegalInstr.
+    hart.regs.set(1, 0x8000_0100);
+    assert_eq!(
+        run_one(&mut hart, lr_bad_rs2),
+        Err(Trap::exception(Exception::IllegalInstr, lr_bad_rs2 as u64))
+    );
+
+    // LR.W followed by SC.D (size mismatch) fails with rd=1 and clears reservation.
+    hart.bus
+        .write(0x8000_0100, 4, 0x8000_0005, Access::Store)
+        .unwrap();
+    assert_eq!(run_one(&mut hart, lr_w), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 0xffff_ffff_8000_0005); // sign-extended
+    hart.regs.set(2, 0x1234);
+    assert_eq!(run_one(&mut hart, sc_d), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 1);
+    assert_eq!(
+        hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(),
+        0x8000_0005
+    );
+
+    // LR.W + matching SC.W succeeds (rd=0), and a second SC.W fails (rd=1).
+    assert_eq!(run_one(&mut hart, lr_w), Ok(0x8000_0004));
+    assert_eq!(run_one(&mut hart, sc_w), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 0);
+    assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 0x1234);
+    hart.regs.set(2, 0x9999);
+    assert_eq!(run_one(&mut hart, sc_w), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(3), 1);
+    assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 0x1234);
+
+    // AMO with rd == rs1 returns old sign-extended value and writes sum to memory.
+    hart.bus
+        .write(0x8000_0100, 4, 0xffff_fffe, Access::Store)
+        .unwrap();
+    hart.regs.set(1, 0x8000_0100);
+    hart.regs.set(2, 5);
+    assert_eq!(run_one(&mut hart, amoadd_w), Ok(0x8000_0004));
+    assert_eq!(hart.regs.get(1), 0xffff_ffff_ffff_fffe);
+    assert_eq!(hart.bus.read(0x8000_0100, 4, Access::Load).unwrap(), 3);
+
+    // AMO on unmapped address reports StoreAccess (not LoadAccess).
+    hart.regs.set(1, 0x9000_0000);
+    assert_eq!(
+        run_one(&mut hart, amoadd_w),
+        Err(Trap::exception(Exception::StoreAccess, 0x9000_0000))
+    );
+
+    // AMO on a read-only Sv39 page reports StorePage (not LoadPage).
+    let (root_pt, l1_pt, l0_pt, code_page, ro_page) = (
+        0x8000_1000u64,
+        0x8000_2000u64,
+        0x8000_3000u64,
+        0x8000_0000u64,
+        0x8000_4000u64,
+    );
+    hart.bus
+        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(
+            l0_pt + 8,
+            8,
+            make_sv39_pte(code_page, PTE_V | PTE_R | PTE_X | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+    hart.bus
+        .write(
+            l0_pt + 16,
+            8,
+            make_sv39_pte(ro_page, PTE_V | PTE_R | PTE_A),
+            Access::Store,
+        )
+        .unwrap();
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.regs.set(1, 0x2000);
+    hart.pc = 0x1000;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, 0x2000))
+    );
+}
+
+#[test]
+fn bitmanip_zicond_muldiv64_wfi_and_counter_edge_cases() {
+    let exec = |insn: u32, r1: u64, r2: u64| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, r1);
+        hart.regs.set(2, r2);
+        let res = hart.execute();
+        (res, hart.regs.get(3))
+    };
+
+    // 64-bit M extension division/remainder & multiply-high edge cases.
+    let div = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_DIV, 3, OPCODE_OP);
+    let divu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_DIVU, 3, OPCODE_OP);
+    let rem = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_REM, 3, OPCODE_OP);
+    let remu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_REMU, 3, OPCODE_OP);
+    let mulh = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULH, 3, OPCODE_OP);
+    let mulhsu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULHSU, 3, OPCODE_OP);
+    let mulhu = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULHU, 3, OPCODE_OP);
+
+    assert_eq!(exec(div, 42, 0).1, u64::MAX);
+    assert_eq!(exec(divu, 42, 0).1, u64::MAX);
+    assert_eq!(exec(rem, 42, 0).1, 42);
+    assert_eq!(exec(remu, 42, 0).1, 42);
+    assert_eq!(exec(div, i64::MIN as u64, u64::MAX).1, i64::MIN as u64);
+    assert_eq!(exec(rem, i64::MIN as u64, u64::MAX).1, 0);
+    // (-1) * (-1) = +1 -> high 64 bits = 0; (-1) * (u64::MAX) = -(2^64-1) -> high = -1; u64::MAX^2 -> high = u64::MAX - 1
+    assert_eq!(exec(mulh, u64::MAX, u64::MAX).1, 0);
+    assert_eq!(exec(mulhsu, u64::MAX, u64::MAX).1, u64::MAX);
+    assert_eq!(exec(mulhu, u64::MAX, u64::MAX).1, u64::MAX - 1);
+
+    // Zicond: czero.eqz and czero.nez.
+    let czero_eqz = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_EQZ, 3, OPCODE_OP);
+    let czero_nez = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_NEZ, 3, OPCODE_OP);
+    assert_eq!(exec(czero_eqz, 0xabcd, 0).1, 0);
+    assert_eq!(exec(czero_eqz, 0xabcd, 1).1, 0xabcd);
+    assert_eq!(exec(czero_nez, 0xabcd, 0).1, 0xabcd);
+    assert_eq!(exec(czero_nez, 0xabcd, 1).1, 0);
+
+    // Zbb: clz/ctz/cpop edge cases, word variants ignore upper 32 bits, zext.h checks rs2==0.
+    let clz = encode_r(FUNCT7_CLZ, FUNCT5_CLZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+    let ctz = encode_r(FUNCT7_CLZ, FUNCT5_CTZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+    let cpop = encode_r(FUNCT7_CLZ, FUNCT5_CPOP, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM);
+    let clzw = encode_r(FUNCT7_CLZ, FUNCT5_CLZ, 1, FUNCT3_SLLI, 3, OPCODE_OP_IMM_32);
+    let zexth_bad = encode_r(FUNCT7_ADDUW, 1, 1, FUNCT3_ZEXTH, 3, OPCODE_OP_32);
+    assert_eq!(exec(clz, 0, 0).1, 64);
+    assert_eq!(exec(ctz, 0, 0).1, 64);
+    assert_eq!(exec(cpop, u64::MAX, 0).1, 64);
+    assert_eq!(exec(clzw, 0xffff_ffff_0000_0000, 0).1, 32);
+    assert_eq!(
+        exec(zexth_bad, 0x1234, 0).0,
+        Err(Trap::exception(Exception::IllegalInstr, zexth_bad as u64))
+    );
+
+    // Writing minstret via CSRRW leaves the written value intact without +1,
+    // and mcountinhibit stops mcycle/minstret while time still advances.
+    let csrw_minstret =
+        ((MINSTRET as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
+    let nop: u32 = 0x0000_0013;
+    let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.bus
+        .write(0x8000_0000, 4, csrw_minstret as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0004, 4, nop as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0008, 4, wfi as u64, Access::Store)
+        .unwrap();
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, 100);
+    hart.step();
+    assert_eq!(hart.csrs.read(MINSTRET).unwrap(), 100);
+
+    hart.csrs.write(MCOUNTINHIBIT, 0b101).unwrap(); // inhibit CY and IR
+    let cy_before = hart.csrs.read(MCYCLE).unwrap();
+    let time_before = hart.csrs.read(TIME).unwrap();
+    hart.step(); // executes nop
+    assert_eq!(hart.csrs.read(MCYCLE).unwrap(), cy_before);
+    assert_eq!(hart.csrs.read(MINSTRET).unwrap(), 100);
+    assert_eq!(hart.csrs.read(TIME).unwrap(), time_before + 1);
+
+    // WFI in S-mode with TW=1 completes immediately when an interrupt is already pending
+    // in mip & mie (even with MIE=0 and SIE=0).
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_TW;
+    hart.csrs.regs[MIE as usize] = MIP_SSIP;
+    hart.csrs.regs[MIP as usize] = MIP_SSIP;
+    assert_eq!(hart.execute(), Ok(0x8000_000c));
+
+    // WFI with no pending interrupt in M-mode does not deadlock: retires after WFI_MAX_WAIT.
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.regs[MIE as usize] = 0;
+    hart.csrs.regs[MIP as usize] = 0;
+    hart.csrs.write(MCOUNTINHIBIT, 0).unwrap();
+    let ir_before = hart.csrs.read(MINSTRET).unwrap();
+    hart.pc = 0x8000_0008;
+    for _ in 0..=WFI_MAX_WAIT + 1 {
+        hart.step();
+    }
+    assert_eq!(hart.pc, 0x8000_000c);
+    assert_eq!(hart.csrs.read(MINSTRET).unwrap(), ir_before + 1);
+}
+
+fn encode_cbo(funct12: u32, rs1: u32, rd: u32) -> u32 {
+    (funct12 << 20) | (rs1 << 15) | (FUNCT3_CBO << 12) | (rd << 7) | OPCODE_MISC_MEM
+}
+
+#[test]
+fn zicbom_zicboz_encoding_and_xenvcfg_privilege_gating() {
+    let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+    let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+    let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+    let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+
+    let exec_cbo = |priv_mode: Privilege, menvcfg: u64, senvcfg: u64, insn: u32, addr: u64| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.regs.set(1, addr);
+        hart.csrs.write(MENVCFG, menvcfg).unwrap();
+        hart.csrs.write(SENVCFG, senvcfg).unwrap();
+        hart.csrs.privilege = priv_mode;
+        hart.execute()
+    };
+
+    // Non-zero rd or reserved funct12 always traps with IllegalInstr.
+    for bad in [
+        encode_cbo(FUNCT12_CBO_INVAL, 1, 1),
+        encode_cbo(FUNCT12_CBO_ZERO, 1, 2),
+        encode_cbo(0x003, 1, 0),
+        encode_cbo(0x005, 1, 0),
+    ] {
+        assert_eq!(
+            exec_cbo(
+                Privilege::Machine,
+                ENVCFG_WRITE_MASK,
+                ENVCFG_WRITE_MASK,
+                bad,
+                0x8000_0100
+            ),
+            Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+        );
+    }
+
+    // M-mode allows all CBO ops even with menvcfg=0 and senvcfg=0.
+    for insn in [cbo_inval, cbo_clean, cbo_flush, cbo_zero] {
+        assert_eq!(
+            exec_cbo(Privilege::Machine, 0, 0, insn, 0x8000_0100),
+            Ok(0x8000_0004)
+        );
+    }
+
+    // S-mode gates on menvcfg (ignoring senvcfg) and traps IllegalInstr before
+    // checking an unmapped address.
+    for insn in [cbo_inval, cbo_clean, cbo_flush, cbo_zero] {
+        assert_eq!(
+            exec_cbo(
+                Privilege::Supervisor,
+                0,
+                ENVCFG_WRITE_MASK,
+                insn,
+                0x9000_0000
+            ),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+    }
+    // CBIE=0b01 (flush) and CBIE=0b11 (inval) both permit cbo.inval in S-mode.
+    for cbie in [0b01u64, 0b11] {
+        assert_eq!(
+            exec_cbo(
+                Privilege::Supervisor,
+                cbie << ENVCFG_CBIE_SHIFT,
+                0,
+                cbo_inval,
+                0x8000_0100
+            ),
+            Ok(0x8000_0004)
+        );
+    }
+    assert_eq!(
+        exec_cbo(
+            Privilege::Supervisor,
+            ENVCFG_CBCFE,
+            0,
+            cbo_clean,
+            0x8000_0100
+        ),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_cbo(
+            Privilege::Supervisor,
+            ENVCFG_CBCFE,
+            0,
+            cbo_flush,
+            0x8000_0100
+        ),
+        Ok(0x8000_0004)
+    );
+    assert_eq!(
+        exec_cbo(Privilege::Supervisor, ENVCFG_CBZE, 0, cbo_zero, 0x8000_0100),
+        Ok(0x8000_0004)
+    );
+
+    // U-mode requires BOTH menvcfg and senvcfg bits enabled.
+    for (insn, bit) in [
+        (cbo_inval, 0b01u64 << ENVCFG_CBIE_SHIFT),
+        (cbo_inval, 0b11u64 << ENVCFG_CBIE_SHIFT),
+        (cbo_clean, ENVCFG_CBCFE),
+        (cbo_flush, ENVCFG_CBCFE),
+        (cbo_zero, ENVCFG_CBZE),
+    ] {
+        assert_eq!(
+            exec_cbo(Privilege::User, bit, 0, insn, 0x8000_0100),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+        assert_eq!(
+            exec_cbo(Privilege::User, 0, bit, insn, 0x8000_0100),
+            Err(Trap::exception(Exception::IllegalInstr, insn as u64))
+        );
+        assert_eq!(
+            exec_cbo(Privilege::User, bit, bit, insn, 0x8000_0100),
+            Ok(0x8000_0004)
+        );
+    }
+    // Mixed CBIE values (menvcfg=0b11, senvcfg=0b01) still enable cbo.inval in U-mode.
+    assert_eq!(
+        exec_cbo(
+            Privilege::User,
+            0b11 << ENVCFG_CBIE_SHIFT,
+            0b01 << ENVCFG_CBIE_SHIFT,
+            cbo_inval,
+            0x8000_0100
+        ),
+        Ok(0x8000_0004)
+    );
+}
+
+#[test]
+fn zicboz_zeroes_aligned_block_and_rejects_mmio_or_unmapped() {
+    let mut hart = SingleHart::new();
+    hart.bus.insert_ram(0x8000_0000, vec![0x5a; 0x1000]);
+    hart.bus
+        .attach(0x1000_0000, 0x1000, Box::new(crate::Uart16550::new()));
+
+    let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+    let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+    let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+    let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+    hart.bus
+        .write(0x8000_0000, 4, cbo_zero as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0004, 4, cbo_clean as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0008, 4, cbo_flush as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_000c, 4, cbo_inval as u64, Access::Store)
+        .unwrap();
+
+    // Unaligned effective address inside block [0x8000_0140, 0x8000_0180) zeroes
+    // the entire 64-byte block without touching adjacent bytes.
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, 0x8000_0167);
+    assert_eq!(hart.execute(), Ok(0x8000_0004));
+    assert_eq!(hart.bus.read(0x8000_013f, 1, Access::Load).unwrap(), 0x5a);
+    for addr in 0x8000_0140..0x8000_0180 {
+        assert_eq!(hart.bus.read(addr, 1, Access::Load).unwrap(), 0);
+    }
+    assert_eq!(hart.bus.read(0x8000_0180, 1, Access::Load).unwrap(), 0x5a);
+
+    // cbo.zero on MMIO or unmapped memory raises StoreAccess with raw rs1 in tval.
+    hart.pc = 0x8000_0000;
+    hart.regs.set(1, 0x1000_0013);
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StoreAccess, 0x1000_0013))
+    );
+    hart.regs.set(1, 0x9000_0025);
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StoreAccess, 0x9000_0025))
+    );
+
+    // Zicbom ops succeed on mapped MMIO without faulting, and raise StoreAccess
+    // with raw rs1 on unmapped addresses.
+    for pc in [0x8000_0004, 0x8000_0008, 0x8000_000c] {
+        hart.pc = pc;
+        hart.regs.set(1, 0x1000_0013);
+        assert_eq!(hart.execute(), Ok(pc + 4));
+
+        hart.regs.set(1, 0x9000_0025);
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::StoreAccess, 0x9000_0025))
+        );
+    }
+}
+
+#[test]
+fn zicbom_zicboz_sv39_permissions_ad_bits_mxr_sum_and_mprv() {
+    let mut hart = SingleHart::new();
+    let code_pa = 0x8000_0000u64;
+    let pt_pa = 0x8000_1000u64;
+    let data_pa = 0x8000_2000u64;
+    hart.bus.add_ram(code_pa, PAGE_SIZE);
+    hart.bus.add_ram(pt_pa, PAGE_SIZE);
+    hart.bus.insert_ram(data_pa, vec![0xcc; PAGE_SIZE as usize]);
+
+    let cbo_inval = encode_cbo(FUNCT12_CBO_INVAL, 1, 0);
+    let cbo_clean = encode_cbo(FUNCT12_CBO_CLEAN, 1, 0);
+    let cbo_flush = encode_cbo(FUNCT12_CBO_FLUSH, 1, 0);
+    let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+    for (i, insn) in [cbo_inval, cbo_clean, cbo_flush, cbo_zero]
+        .into_iter()
+        .enumerate()
+    {
+        hart.bus
+            .write(code_pa + (i as u64) * 4, 4, insn as u64, Access::Store)
+            .unwrap();
+    }
+
+    // Single-level Sv39 gigapage mapping at VPN[2] = 2 (VA 0x8000_0000..0xc000_0000)
+    // for code fetch, plus a second gigapage slot at VPN[2] = 0 (VA 0x0..0x4000_0000)
+    // that we rewrite for each permission test case.
+    let code_pte = ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT)
+        | PTE_V
+        | PTE_R
+        | PTE_W
+        | PTE_X
+        | PTE_A
+        | PTE_D;
+    hart.bus
+        .write(pt_pa + 2 * PTE_SIZE, 8, code_pte, Access::Store)
+        .unwrap();
+    hart.csrs
+        .write(
+            SATP,
+            (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (pt_pa >> PAGE_SHIFT),
+        )
+        .unwrap();
+    hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
+    hart.csrs.write(SENVCFG, ENVCFG_WRITE_MASK).unwrap();
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // VA inside VPN[2]=0 mapping to data_pa (0x8000_2000 -> offset 0x2000 from 0x8000_0000).
+    let target_va = 0x2019u64;
+    let set_data_pte = |hart: &mut SingleHart, flags: u64| {
+        let pte = ((0x8000_0000u64 >> PAGE_SHIFT) << PTE_PPN_SHIFT) | PTE_V | flags;
+        hart.bus.write(pt_pa, 8, pte, Access::Store).unwrap();
+        hart.tlb.flush_all();
+    };
+
+    // 1. Read-only (R=1, W=0, A=1, D=0): Zicbom succeeds, cbo.zero raises StorePage.
+    set_data_pte(&mut hart, PTE_R | PTE_A);
+    hart.regs.set(1, target_va);
+    for pc in [code_pa, code_pa + 4, code_pa + 8] {
+        hart.pc = pc;
+        assert_eq!(hart.execute(), Ok(pc + 4));
+    }
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+
+    // 2. Writable clean (R=1, W=1, A=1, D=0): Zicbom succeeds without needing D=1,
+    //    while cbo.zero raises StorePage under Svade.
+    set_data_pte(&mut hart, PTE_R | PTE_W | PTE_A);
+    hart.pc = code_pa;
+    assert_eq!(hart.execute(), Ok(code_pa + 4));
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+
+    // 3. Unaccessed (R=1, W=1, A=0, D=1): both Zicbom and cbo.zero raise StorePage.
+    set_data_pte(&mut hart, PTE_R | PTE_W | PTE_D);
+    hart.pc = code_pa + 4;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+
+    // 4. Execute-only (R=0, W=0, X=1, A=1): Zicbom faults when MXR=0, succeeds when MXR=1;
+    //    cbo.zero still faults when MXR=1.
+    set_data_pte(&mut hart, PTE_X | PTE_A | PTE_D);
+    hart.pc = code_pa + 8;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+    hart.csrs.regs[MSTATUS as usize] |= MSTATUS_MXR;
+    assert_eq!(hart.execute(), Ok(code_pa + 12));
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+    hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_MXR;
+
+    // 5. User page in S-mode: faults when SUM=0, succeeds when SUM=1 (and zeroes data_pa).
+    set_data_pte(&mut hart, PTE_R | PTE_W | PTE_U | PTE_A | PTE_D);
+    hart.pc = code_pa;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+    hart.csrs.regs[MSTATUS as usize] |= MSTATUS_SUM;
+    hart.pc = code_pa;
+    assert_eq!(hart.execute(), Ok(code_pa + 4));
+    hart.pc = code_pa + 12;
+    assert_eq!(hart.execute(), Ok(code_pa + 16));
+    for addr in data_pa..data_pa + CACHE_BLOCK_SIZE {
+        assert_eq!(hart.bus.read(addr, 1, Access::Load).unwrap(), 0);
+    }
+    assert_eq!(
+        hart.bus
+            .read(data_pa + CACHE_BLOCK_SIZE, 1, Access::Load)
+            .unwrap(),
+        0xcc
+    );
+    hart.csrs.regs[MSTATUS as usize] &= !MSTATUS_SUM;
+
+    // 6. Non-canonical VA raises StorePage with raw rs1 in tval.
+    let non_canonical = 0x0000_0040_0000_2019u64;
+    hart.regs.set(1, non_canonical);
+    hart.pc = code_pa;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, non_canonical))
+    );
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, non_canonical))
+    );
+
+    // 7. M-mode with MPRV=1, MPP=User and menvcfg=0: legality uses current M-mode
+    //    (no IllegalInstr), while translation uses MPP=User (faults on non-U page).
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.write(MENVCFG, 0).unwrap();
+    hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV; // MPP=0 (User)
+    set_data_pte(&mut hart, PTE_R | PTE_W | PTE_A | PTE_D); // U=0
+    hart.regs.set(1, target_va);
+    hart.pc = code_pa + 12;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StorePage, target_va))
+    );
+
+    // 8. Fault reading a PTE during Zicbom walk raises StoreAccess (not LoadAccess).
+    //    Execute from M-mode with MPRV=1, MPP=Supervisor so instruction fetch bypasses broken SATP.
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.write(MENVCFG, ENVCFG_WRITE_MASK).unwrap();
+    hart.csrs.regs[SATP as usize] =
+        (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (0x9000_0000u64 >> PAGE_SHIFT);
+    hart.tlb.flush_all();
+    hart.csrs.regs[MSTATUS as usize] = MSTATUS_RESET | MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT);
+    hart.pc = code_pa;
+    assert_eq!(
+        hart.execute(),
+        Err(Trap::exception(Exception::StoreAccess, target_va))
+    );
+}
+
+#[test]
+fn zic64b_cbo_zero_targets_naturally_aligned_64_byte_blocks() {
+    assert_eq!(CACHE_BLOCK_SIZE, 64);
+
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    let cbo_zero = encode_cbo(FUNCT12_CBO_ZERO, 1, 0);
+    hart.bus
+        .write(0x8000_0000, 4, cbo_zero as u64, Access::Store)
+        .unwrap();
+
+    let base = 0x8000_0200u64;
+    for offset in 0..128u64 {
+        for i in 0..128u64 {
+            hart.bus.write(base + i, 1, 0xff, Access::Store).unwrap();
+        }
+        hart.regs.set(1, base + offset);
+        hart.pc = 0x8000_0000;
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+
+        let zero_lo = if offset < 64 { 0 } else { 64 };
+        let zero_hi = zero_lo + 64;
+        for i in 0..128u64 {
+            let expected = if (zero_lo..zero_hi).contains(&i) {
+                0x00
+            } else {
+                0xff
+            };
+            assert_eq!(
+                hart.bus.read(base + i, 1, Access::Load).unwrap(),
+                expected,
+                "offset={offset}, byte={i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn zkt_data_independent_cycle_latency() {
+    // Representative Zkt instructions across RV64I, M, B (Zba/Zbb/Zbs), Zicond, and C (Zca/Zcb).
+    let add = encode_r(FUNCT7_OP, 2, 1, FUNCT3_ADD, 3, OPCODE_OP);
+    let sll = encode_r(FUNCT7_OP, 2, 1, FUNCT3_SLL, 3, OPCODE_OP);
+    let mul = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MUL, 3, OPCODE_OP);
+    let mulh = encode_r(FUNCT7_MULDIV, 2, 1, FUNCT3_MULH, 3, OPCODE_OP);
+    let sh1add = encode_r(FUNCT7_SHADD, 2, 1, FUNCT3_SH1ADD, 3, OPCODE_OP);
+    let andn = encode_r(FUNCT7_OP_ALT, 2, 1, FUNCT3_ANDN, 3, OPCODE_OP);
+    let rol = encode_r(FUNCT7_ROTATE, 2, 1, FUNCT3_ROL, 3, OPCODE_OP);
+    let rev8 =
+        (FUNCT12_REV8 << 20) | (1 << 15) | (FUNCT3_SRLI_SRAI << 12) | (3 << 7) | OPCODE_OP_IMM;
+    let bset = encode_r(FUNCT7_BSET, 2, 1, FUNCT3_BSET, 3, OPCODE_OP);
+    let czero_eqz = encode_r(FUNCT7_ZICOND, 2, 1, FUNCT3_CZERO_EQZ, 3, OPCODE_OP);
+    let c_add = 0x908au32; // c.add x1, x2
+    let c_mul = 0x9c45u32; // c.mul x8, x9
+
+    let samples: &[(u64, u64)] = &[
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (u64::MAX, u64::MAX),
+        (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+        (0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa),
+    ];
+
+    for &(insn, is_compressed) in &[
+        (add, false),
+        (sll, false),
+        (mul, false),
+        (mulh, false),
+        (sh1add, false),
+        (andn, false),
+        (rol, false),
+        (rev8, false),
+        (bset, false),
+        (czero_eqz, false),
+        (c_add, true),
+        (c_mul, true),
+    ] {
+        for &(a, b) in samples {
+            let mut hart = SingleHart::new();
+            hart.bus.add_ram(0x8000_0000, 0x1000);
+            let width = if is_compressed { 2 } else { 4 };
+            hart.bus
+                .write(0x8000_0000, width, insn as u64, Access::Store)
+                .unwrap();
+            hart.regs.set(1, a);
+            hart.regs.set(2, b);
+            hart.regs.set(8, a);
+            hart.regs.set(9, b);
+            hart.pc = 0x8000_0000;
+            let cy_before = hart.csrs.read(MCYCLE).unwrap();
+            hart.step();
+            assert!(!hart.trapped, "insn=0x{insn:x} unexpectedly trapped");
+            assert_eq!(
+                hart.csrs.read(MCYCLE).unwrap() - cy_before,
+                1,
+                "insn=0x{insn:x} had data-dependent cycle count for ({a:#x}, {b:#x})"
+            );
+        }
+    }
+}
+
+#[test]
+fn sscofpmf_delegated_overflow_vectors_to_supervisor() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0, 0x1000);
+    hart.pc = 0;
+    hart.store(0, 4, 0x13).unwrap(); // nop
+    hart.csrs.write(STVEC, 0x101).unwrap();
+    hart.csrs.write(MIDELEG, MIP_LCOFIP).unwrap();
+    hart.csrs.write(SIE, MIP_LCOFIP).unwrap();
+    hart.csrs.write(MCOUNTEREN, 1 << 4).unwrap();
+    hart.csrs.write(MHPMEVENT4, HPM_INSTRET).unwrap();
+    hart.csrs.write(MHPMCOUNTER4, u64::MAX).unwrap();
+    hart.csrs.privilege = Privilege::User;
+    hart.step();
+    assert_eq!(hart.pc, 4);
+    hart.step();
+    assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+    assert_eq!(hart.pc, 0x100 + 4 * 13);
+    assert_eq!(hart.csrs.read(SCAUSE), Ok((1 << 63) | 13));
+    assert_eq!(hart.csrs.read(SEPC), Ok(4));
+    assert_eq!(hart.csrs.read(HPMCOUNTER3 + 1), Ok(0));
+    assert_eq!(hart.csrs.bitclear(SIP, MIP_LCOFIP), Ok(MIP_LCOFIP));
+    assert_eq!(hart.csrs.read(SIP), Ok(0));
+    assert_eq!(hart.csrs.read(SCOUNTOVF), Ok(1 << 4));
+}
+
+#[test]
+fn sscofpmf_counts_in_the_mode_that_started_the_step() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0, 0x1000);
+    hart.pc = 0;
+    let mret = (FUNCT12_MRET << 20) | OPCODE_SYSTEM;
+    hart.store(0, 4, mret as u64).unwrap();
+    hart.csrs.write(MEPC, 4).unwrap();
+    hart.csrs.write(MSTATUS, 0).unwrap();
+    hart.csrs
+        .write(MHPMEVENT3, HPM_CYCLES | MHPMEVENT_MINH)
+        .unwrap();
+    hart.csrs
+        .write(MHPMEVENT4, HPM_INSTRET | MHPMEVENT_UINH)
+        .unwrap();
+    hart.step(); // MRET retires in M-mode.
+    assert_eq!(hart.csrs.privilege, Privilege::User);
+    assert_eq!(hart.csrs.regs[MHPMCOUNTER3 as usize], 0);
+    hart.step(); // The illegal instruction in U-mode consumes a cycle.
+    assert_eq!(hart.csrs.privilege, Privilege::Machine);
+    assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(1));
+    assert_eq!(hart.csrs.read(MHPMCOUNTER4), Ok(1));
+}
+
+#[test]
+fn sscofpmf_counter_write_cannot_generate_overflow() {
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0, 0x1000);
+    hart.pc = 0;
+    let csrw = ((MHPMCOUNTER3 as u32) << 20) | (1 << 15) | (FUNCT3_CSRRW << 12) | OPCODE_SYSTEM;
+    hart.store(0, 4, csrw as u64).unwrap();
+    hart.store(4, 4, 0x13).unwrap();
+    hart.regs.set(1, u64::MAX);
+    hart.csrs.write(MHPMEVENT3, HPM_INSTRET).unwrap();
+    hart.csrs.write(MIE, MIP_LCOFIP).unwrap();
+    hart.csrs.write(MSTATUS, MSTATUS_MIE).unwrap();
+    hart.step();
+    assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(u64::MAX));
+    assert_eq!(hart.csrs.read(MIP), Ok(0));
+    hart.step();
+    assert_eq!(hart.csrs.read(MHPMCOUNTER3), Ok(0));
+    hart.step();
+    assert_eq!(hart.csrs.read(MCAUSE), Ok((1 << 63) | 13));
+    assert_eq!(hart.csrs.read(MEPC), Ok(8));
+}
+
+#[test]
+fn sstc_timer_interrupt_delegation_gating_and_wfi() {
+    use crate::clint::Clint;
+    use crate::platform::{CLINT_BASE, CLINT_SIZE};
+
+    let csr_insn = |csr: u16, rs1: u32, funct3: u32, rd: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | OPCODE_SYSTEM
+    };
+
+    let csrr_stimecmp = csr_insn(STIMECMP, 0, FUNCT3_CSRRS, 5);
+    let csrw_stimecmp = csr_insn(STIMECMP, 6, FUNCT3_CSRRW, 0);
+    let wfi: u32 = (FUNCT12_WFI << 20) | OPCODE_SYSTEM;
+    let nop: u32 = 0x0000_0013;
+
+    let mut hart = SingleHart::new();
+    hart.bus.add_ram(0x8000_0000, 0x1000);
+    hart.bus
+        .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+    hart.bus
+        .write(0x8000_0000, 4, csrr_stimecmp as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0004, 4, csrw_stimecmp as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0008, 4, wfi as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_000c, 4, nop as u64, Access::Store)
+        .unwrap();
+    hart.bus
+        .write(0x8000_0010, 4, nop as u64, Access::Store)
+        .unwrap();
+
+    hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+    hart.csrs.write(STVEC, 0x8000_0200).unwrap();
+
+    // 1. S-mode access traps with instruction encoding in mtval when STCE or TM is 0.
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.pc = 0x8000_0000;
+    hart.step();
+    assert!(hart.trapped);
+    assert_eq!(hart.csrs.privilege, Privilege::Machine);
+    assert_eq!(
+        hart.csrs.read(MCAUSE).unwrap(),
+        Exception::IllegalInstr as u64
+    );
+    assert_eq!(hart.csrs.read(MTVAL).unwrap(), csrr_stimecmp as u64);
+
+    // 2. Enable STCE and TM, delegate STI to S-mode, and arm stimecmp in S-mode.
+    hart.csrs.write(MENVCFG, MENVCFG_STCE).unwrap();
+    hart.csrs.write(MCOUNTEREN, 1 << 1).unwrap();
+    hart.csrs.write(MIDELEG, MIP_STIP).unwrap();
+    hart.csrs.write(MIE, MIP_STIP).unwrap();
+    hart.csrs
+        .write(MSTATUS, MSTATUS_RESET | MSTATUS_SIE)
+        .unwrap();
+    hart.csrs.privilege = Privilege::Supervisor;
+
+    // Read reset stimecmp (u64::MAX), then write stimecmp = mtime + 5 and execute WFI.
+    hart.pc = 0x8000_0000;
+    hart.step();
+    assert!(!hart.trapped);
+    assert_eq!(hart.regs.get(5), u64::MAX);
+
+    let target = hart.csrs.read(TIME).unwrap() + 5;
+    hart.regs.set(6, target);
+    hart.step(); // csrw stimecmp, x6
+    assert!(!hart.trapped);
+    assert_eq!(hart.csrs.read(STIMECMP).unwrap(), target);
+
+    hart.step(); // WFI stalls while time < target
+    assert!(hart.is_wfi());
+    while hart.is_wfi() {
+        hart.step();
+    }
+    assert_eq!(hart.pc, 0x8000_000c);
+    assert_ne!(hart.csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+    // Next step delivers the delegated SupervisorTimer interrupt to STVEC.
+    hart.step();
+    assert!(hart.trapped);
+    assert_eq!(hart.pc, 0x8000_0200);
+    assert_eq!(hart.csrs.privilege, Privilege::Supervisor);
+    assert_eq!(
+        hart.csrs.read(SCAUSE).unwrap(),
+        (1u64 << 63) | (Interrupt::SupervisorTimer as u64)
+    );
+    assert_eq!(hart.csrs.read(SEPC).unwrap(), 0x8000_000c);
+
+    // Re-arming stimecmp clears STIP immediately.
+    hart.csrs.write(STIMECMP, u64::MAX).unwrap();
+    assert_eq!(hart.csrs.read(SIP).unwrap() & MIP_STIP, 0);
+
+    // 3. Undelegated STI in M-mode traps to MTVEC when STCE=1, MIE=1, and time >= stimecmp.
+    hart.csrs.privilege = Privilege::Machine;
+    hart.csrs.write(MIDELEG, 0).unwrap();
+    hart.csrs
+        .write(MSTATUS, MSTATUS_RESET | MSTATUS_MIE)
+        .unwrap();
+    hart.csrs.write(STIMECMP, 0).unwrap();
+    hart.pc = 0x8000_000c;
+    hart.step();
+    assert!(hart.trapped);
+    assert_eq!(hart.pc, 0x8000_0100);
+    assert_eq!(
+        hart.csrs.read(MCAUSE).unwrap(),
+        (1u64 << 63) | (Interrupt::SupervisorTimer as u64)
+    );
+}
+
+#[test]
+fn zawrs_encoding_reservation_tw_and_wakeup_semantics() {
+    use crate::clint::{CLINT_MTIMECMP_OFFSET, Clint};
+    use crate::platform::{CLINT_BASE, CLINT_SIZE};
+
+    let wrs_nto: u32 = (FUNCT12_WRS_NTO << 20) | OPCODE_SYSTEM;
+    let wrs_sto: u32 = (FUNCT12_WRS_STO << 20) | OPCODE_SYSTEM;
+    let nop: u32 = 0x0000_0013;
+    assert_eq!(wrs_nto, 0x00d0_0073);
+    assert_eq!(wrs_sto, 0x01d0_0073);
+
+    let setup = |insn: u32, priv_mode: Privilege, tw: bool, reserved: bool| {
+        let mut hart = SingleHart::new();
+        hart.bus.add_ram(0x8000_0000, 0x1000);
+        hart.bus
+            .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+        hart.bus
+            .write(0x8000_0000, 4, insn as u64, Access::Store)
+            .unwrap();
+        hart.bus
+            .write(0x8000_0004, 4, nop as u64, Access::Store)
+            .unwrap();
+        hart.pc = 0x8000_0000;
+        hart.csrs.write(MTVEC, 0x8000_0100).unwrap();
+        hart.csrs.privilege = priv_mode;
+        if tw {
+            hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TW;
+        }
+        if reserved {
+            hart.reservation = Some(Reservation {
+                address: 0x8000_0800,
+                size: 4,
+            });
+        }
+        hart.sync_bus_state();
+        hart
+    };
+
+    // 1. Non-zero rs1 or rd must raise IllegalInstr in all privilege modes.
+    for base in [wrs_nto, wrs_sto] {
+        for bad in [base | (1 << 15), base | (1 << 7)] {
+            for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+                let mut hart = setup(bad, priv_mode, false, false);
+                assert_eq!(
+                    hart.execute(),
+                    Err(Trap::exception(Exception::IllegalInstr, bad as u64))
+                );
+            }
+        }
+    }
+
+    // 2. Without an active reservation, both WRS.NTO and WRS.STO retire
+    //    immediately in M/S/U modes even with mstatus.TW=1 and mie=0.
+    for insn in [wrs_nto, wrs_sto] {
+        for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+            let mut hart = setup(insn, priv_mode, true, false);
+            hart.step();
+            assert!(!hart.trapped);
+            assert!(!hart.is_waiting());
+            assert_eq!(hart.pc, 0x8000_0004);
+            assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+        }
+    }
+
+    // 3. With a valid reservation and mstatus.TW=1:
+    //    - WRS.NTO traps with IllegalInstr in S and U modes when no enabled
+    //      interrupt is pending (even if mip bits are set while mie=0).
+    //    - WRS.NTO does NOT trap if an enabled interrupt is pending (WFI rule).
+    //    - WRS.NTO in M-mode does NOT trap; it stalls.
+    //    - WRS.STO NEVER traps due to mstatus.TW in M, S, or U modes.
+    for priv_mode in [Privilege::Supervisor, Privilege::User] {
+        let mut hart = setup(wrs_nto, priv_mode, true, true);
+        hart.csrs.regs[MIP as usize] = S_INT_MASK;
+        hart.csrs.regs[MIE as usize] = 0;
+        assert_eq!(
+            hart.execute(),
+            Err(Trap::exception(Exception::IllegalInstr, wrs_nto as u64))
+        );
+
+        // Enabling the matching bit in mie wakes WRS.NTO immediately without trapping,
+        // even with mstatus.MIE=0 and sstatus.SIE=0.
+        hart.csrs.regs[MIE as usize] = MIP_SSIP;
+        assert_eq!(hart.execute(), Ok(0x8000_0004));
+        assert!(!hart.is_waiting());
+    }
+    {
+        let mut hart = setup(wrs_nto, Privilege::Machine, true, true);
+        hart.step();
+        assert!(!hart.trapped);
+        assert!(hart.is_waiting());
+        assert!(!hart.is_wfi());
+        assert_eq!(hart.pc, 0x8000_0000);
+    }
+    for priv_mode in [Privilege::Machine, Privilege::Supervisor, Privilege::User] {
+        let mut hart = setup(wrs_sto, priv_mode, true, true);
+        hart.step();
+        assert!(!hart.trapped);
+        assert!(hart.is_waiting());
+        assert_eq!(hart.pc, 0x8000_0000);
+        assert_eq!(hart.csrs.regs[MINSTRET as usize], 0);
+        while hart.is_waiting() {
+            hart.step();
+            assert!(!hart.trapped);
+        }
+        assert_eq!(hart.pc, 0x8000_0004);
+        assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+        assert_eq!(hart.csrs.regs[MCYCLE as usize], WRS_STO_MAX_WAIT + 2);
+        // Short timeout retirement preserves the reservation.
+        assert!(hart.reservation.is_some());
+    }
+
+    // 4. Clearing the reservation wakes a stalled WRS.NTO immediately.
+    {
+        let mut hart = setup(wrs_nto, Privilege::User, false, true);
+        hart.step();
+        assert!(hart.is_waiting());
+        hart.step();
+        assert!(hart.is_waiting());
+        assert_eq!(hart.pc, 0x8000_0000);
+        hart.reservation = None;
+        hart.step();
+        assert!(!hart.is_waiting());
+        assert_eq!(hart.pc, 0x8000_0004);
+        assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
+    }
+
+    // 5. Armed CLINT timer wakes stalled WRS.NTO and WRS.STO mid-wait,
+    //    both when MIE=1 (taking interrupt on next step) and MIE=0 (resuming).
+    for insn in [wrs_nto, wrs_sto] {
+        for mie_bit in [0, MSTATUS_MIE] {
+            let mut hart = setup(insn, Privilege::Machine, false, true);
+            hart.csrs.write(MSTATUS, MSTATUS_RESET | mie_bit).unwrap();
+            hart.csrs.write(MIE, MIP_MTIP).unwrap();
+            hart.store(CLINT_BASE + CLINT_MTIMECMP_OFFSET, 8, 5)
+                .unwrap();
+            for _ in 0..5 {
+                hart.step();
+                assert!(!hart.trapped);
+                assert!(hart.is_waiting());
+                assert_eq!(hart.pc, 0x8000_0000);
+            }
+            // Tick 5 raises MTIP -> WRS wakes and retires to pc+4.
+            hart.step();
+            assert!(!hart.trapped);
+            assert!(!hart.is_waiting());
+            assert_eq!(hart.pc, 0x8000_0004);
+            // Next step takes MachineTimer iff MIE=1.
+            hart.step();
+            if mie_bit != 0 {
+                assert!(hart.trapped);
+                assert_eq!(
+                    hart.last_trap,
+                    Some(Trap::interrupt(Interrupt::MachineTimer))
+                );
+                assert_eq!(hart.csrs.read(MEPC).unwrap(), 0x8000_0004);
+                assert_eq!(hart.pc, 0x8000_0100);
+            } else {
+                assert!(!hart.trapped);
+                assert_eq!(hart.pc, 0x8000_0008);
+            }
+        }
+    }
+}
+
+fn svnapot_hart() -> (SingleHart, u64, u64) {
+    let mut hart = SingleHart::new();
+    let (root, l1, l0) = (0x8000_0000, 0x8000_1000, 0x8000_2000);
+    hart.bus.add_ram(root, 3 * PAGE_SIZE);
+    for (addr, next) in [(root, l1), (l1, l0)] {
+        hart.bus
+            .write(addr, PTE_SIZE, make_sv39_pte(next, PTE_V), Access::Store)
+            .unwrap();
+    }
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root >> PAGE_SHIFT);
+    hart.csrs.privilege = Privilege::Supervisor;
+    (hart, l1, l0)
+}
+
+#[test]
+fn svnapot_translates_each_subpage() {
+    let (mut hart, _, l0) = svnapot_hart();
+    let pte = make_sv39_pte(0x8123_8000, PTE_N | PTE_V | PTE_R | PTE_W | PTE_X);
+    for page in 0..16 {
+        hart.bus
+            .write(l0 + page * PTE_SIZE, PTE_SIZE, pte, Access::Store)
+            .unwrap();
+    }
+
+    assert_eq!(
+        hart.translate(0, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0))
+    );
+    for page in 0..16 {
+        let va = page * PAGE_SIZE + 0xabc;
+        let pa = 0x8123_0000 + va;
+        let addr = l0 + page * PTE_SIZE;
+        // Without D only a store faults, and nothing sets D for it.
+        hart.bus
+            .write(addr, PTE_SIZE, pte | PTE_A, Access::Store)
+            .unwrap();
+        assert_eq!(hart.translate(va, Access::Fetch), Ok(pa));
+        assert_eq!(
+            hart.translate(va, Access::Store),
+            Err(Trap::exception(Exception::StorePage, va))
+        );
+        assert_eq!(hart.bus.read(addr, PTE_SIZE, Access::Load), Ok(pte | PTE_A));
+        hart.bus
+            .write(addr, PTE_SIZE, pte | PTE_A | PTE_D, Access::Store)
+            .unwrap();
+        assert_eq!(hart.translate(va, Access::Store), Ok(pa));
+    }
+
+    let hits = hart.tlb.hits;
+    for page in 0..16 {
+        let va = page * PAGE_SIZE;
+        assert_eq!(hart.translate(va, Access::Load), Ok(0x8123_0000 + va));
+    }
+    assert_eq!(hart.tlb.hits, hits + 16);
+    hart.bus.write(l0, PTE_SIZE, 0, Access::Store).unwrap();
+    hart.tlb.flush_vaddr(0);
+    assert_eq!(
+        hart.translate(0, Access::Load),
+        Err(Trap::exception(Exception::LoadPage, 0))
+    );
+}
+
+#[test]
+fn svnapot_reserved_encodings_fault() {
+    let (mut hart, l1, l0) = svnapot_hart();
+    let flags = PTE_N | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+    for nibble in 0..16 {
+        if nibble == 8 {
+            continue;
+        }
+        let pte = make_sv39_pte(0x8123_0000 + nibble * PAGE_SIZE, flags);
+        hart.bus.write(l0, PTE_SIZE, pte, Access::Store).unwrap();
+        for (access, fault) in [
+            (Access::Fetch, Exception::InstrPage),
+            (Access::Load, Exception::LoadPage),
+            (Access::Store, Exception::StorePage),
+        ] {
+            assert_eq!(
+                hart.translate(0xabc, access),
+                Err(Trap::exception(fault, 0xabc))
+            );
+        }
+        assert_eq!(hart.bus.read(l0, PTE_SIZE, Access::Load), Ok(pte));
+    }
+
+    // A valid leaf below the pointer makes ignoring N on a non-leaf observable.
+    let leaf = make_sv39_pte(0x8123_8000, flags);
+    hart.bus.write(l0, PTE_SIZE, leaf, Access::Store).unwrap();
+    for pte in [
+        make_sv39_pte(l0, PTE_V | PTE_N),
+        make_sv39_pte(0x8000_0000, flags),
+    ] {
+        hart.bus.write(l1, PTE_SIZE, pte, Access::Store).unwrap();
+        assert_eq!(
+            hart.translate(0, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, 0))
+        );
+    }
+}
+
+#[test]
+fn sv39_svpbmt_leaf_nonleaf_and_pbmte_control() {
+    let mut hart = SingleHart::new();
+    // 4 MiB RAM at 0x8000_0000 so L2 (1 GiB aligned at 0x8000_0000),
+    // L1 (2 MiB aligned at 0x8020_0000), and L0 (4 KiB at 0x8000_3000) are all mapped.
+    hart.bus.add_ram(0x8000_0000, 0x40_0000);
+    let root_pt = 0x8000_0000u64;
+    let l1_pt = 0x8000_1000u64;
+    let l0_pt = 0x8000_2000u64;
+    let l0_page = 0x8000_3000u64;
+    let l1_page = 0x8020_0000u64;
+    let l2_page = 0x8000_0000u64;
+    hart.csrs.regs[SATP as usize] = (SATP_MODE_SV39 << SATP_MODE_SHIFT) | (root_pt >> 12);
+
+    let va = 0x1000u64; // VPN[2]=0, VPN[1]=0, VPN[0]=1
+    let accesses = [
+        (Access::Fetch, Exception::InstrPage),
+        (Access::Load, Exception::LoadPage),
+        (Access::Store, Exception::StorePage),
+    ];
+
+    // 1. Leaf PTEs at L2 (1 GiB), L1 (2 MiB), and L0 (4 KiB) across S/U modes and PBMTE=0/1.
+    for level in [2usize, 1, 0] {
+        let (leaf_pte_addr, expected_pa) = match level {
+            2 => (root_pt, l2_page | va),
+            1 => {
+                hart.bus
+                    .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+                    .unwrap();
+                (l1_pt, l1_page | va)
+            }
+            0 => {
+                hart.bus
+                    .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+                    .unwrap();
+                hart.bus
+                    .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+                    .unwrap();
+                (l0_pt + 8, l0_page)
+            }
+            _ => unreachable!(),
+        };
+        let leaf_base_pa = match level {
+            2 => l2_page,
+            1 => l1_page,
+            _ => l0_page,
+        };
+
+        for (priv_mode, u_bit) in [(Privilege::Supervisor, 0), (Privilege::User, PTE_U)] {
+            hart.csrs.privilege = priv_mode;
+            for pbmte in [false, true] {
+                hart.csrs.regs[MENVCFG as usize] = if pbmte { MENVCFG_PBMTE } else { 0 };
+                for pbmt in [PTE_PBMT_PMA, PTE_PBMT_NC, PTE_PBMT_IO, PTE_PBMT_RESERVED] {
+                    let pte = make_sv39_pte(
+                        leaf_base_pa,
+                        PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D | u_bit,
+                    ) | (pbmt << PTE_PBMT_SHIFT);
+                    hart.tlb.flush_all();
+                    hart.bus
+                        .write(leaf_pte_addr, 8, pte, Access::Store)
+                        .unwrap();
+
+                    let legal = pbmt == PTE_PBMT_PMA || (pbmte && pbmt != PTE_PBMT_RESERVED);
+                    for (access, fault) in accesses {
+                        if legal {
+                            assert_eq!(
+                                hart.translate(va, access),
+                                Ok(expected_pa),
+                                "level={level} priv={priv_mode:?} pbmte={pbmte} pbmt={pbmt} access={access:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                hart.translate(va, access),
+                                Err(Trap::exception(fault, va)),
+                                "level={level} priv={priv_mode:?} pbmte={pbmte} pbmt={pbmt} access={access:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Non-leaf PTEs (at L2 and L1) with non-zero PBMT always fault, even with PBMTE=1.
+    hart.csrs.privilege = Privilege::Supervisor;
+    hart.csrs.regs[MENVCFG as usize] = MENVCFG_PBMTE;
+    hart.bus
+        .write(
+            l0_pt + 8,
+            8,
+            make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+            Access::Store,
+        )
+        .unwrap();
+    for pbmt in [PTE_PBMT_NC, PTE_PBMT_IO, PTE_PBMT_RESERVED] {
+        // Non-leaf L2 with PBMT != 0
+        hart.tlb.flush_all();
+        hart.bus
+            .write(
+                root_pt,
+                8,
+                make_sv39_pte(l1_pt, PTE_V) | (pbmt << PTE_PBMT_SHIFT),
+                Access::Store,
+            )
+            .unwrap();
+        hart.bus
+            .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+            .unwrap();
+        for (access, fault) in accesses {
+            assert_eq!(hart.translate(va, access), Err(Trap::exception(fault, va)));
+        }
+
+        // Non-leaf L1 with PBMT != 0
+        hart.tlb.flush_all();
+        hart.bus
+            .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+            .unwrap();
+        hart.bus
+            .write(
+                l1_pt,
+                8,
+                make_sv39_pte(l0_pt, PTE_V) | (pbmt << PTE_PBMT_SHIFT),
+                Access::Store,
+            )
+            .unwrap();
+        for (access, fault) in accesses {
+            assert_eq!(hart.translate(va, access), Err(Trap::exception(fault, va)));
+        }
+    }
+
+    // 3. Bits 60:54 remain reserved even when PBMTE=1.
+    hart.bus
+        .write(root_pt, 8, make_sv39_pte(l1_pt, PTE_V), Access::Store)
+        .unwrap();
+    hart.bus
+        .write(l1_pt, 8, make_sv39_pte(l0_pt, PTE_V), Access::Store)
+        .unwrap();
+    for reserved_bit in [54u32, 60] {
+        hart.tlb.flush_all();
+        let pte =
+            make_sv39_pte(l0_page, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D) | (1u64 << reserved_bit);
+        hart.bus.write(l0_pt + 8, 8, pte, Access::Store).unwrap();
+        assert_eq!(
+            hart.translate(va, Access::Load),
+            Err(Trap::exception(Exception::LoadPage, va))
+        );
+    }
+}

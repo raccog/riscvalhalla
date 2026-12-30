@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use riscvalhalla::Hart;
+use riscvalhalla::SingleHart;
 use riscvalhalla::csr::*;
 use riscvalhalla::isa::IsaSubset;
 use riscvalhalla::rtl::contents::{Count, LineState};
@@ -342,7 +342,7 @@ fn skip_to(harness: &mut Harness<'_, App>, text: &str) {
     harness.get_by_label("Skip to").click();
     harness.step();
     let start = std::time::Instant::now();
-    while harness.state().skip.is_some() {
+    while harness.state().skip().is_some() {
         harness.step();
         assert!(start.elapsed().as_secs() < 600, "{text}");
     }
@@ -485,7 +485,7 @@ fn cancels_a_skip() {
     for _ in 0..10 {
         harness.step();
     }
-    assert!(harness.state().skip.as_ref().unwrap().steps > 0);
+    assert!(harness.state().skip().unwrap().steps > 0);
     // Neither the buttons nor the keys do anything to what waits.
     harness.key_press(Key::ArrowRight);
     harness.key_press(Key::Space);
@@ -493,7 +493,7 @@ fn cancels_a_skip() {
     harness.get_by_label("Cancel").click();
     harness.step();
     harness.run();
-    assert!(harness.state().skip.is_none());
+    assert!(harness.state().skip().is_none());
     assert!(look(sim(&harness)) == there);
     harness.key_press(Key::ArrowDown);
     harness.run();
@@ -1413,7 +1413,7 @@ fn pictures() {
             _ => None,
         };
         let mut app = App::new(config, Some(source), place);
-        if let Some(mut skip) = app.skip.take() {
+        if let Some(mut skip) = app.take_skip() {
             while !skip.run(Duration::from_secs(1)).unwrap() {}
             app.sim = Some(Sim::after(skip).unwrap());
         }
@@ -1539,7 +1539,7 @@ fn describes_the_bits_that_csrs_have() {
             assert_eq!(described & field.mask(), 0, "{name}.{}", field.name);
             described |= field.mask();
         }
-        let mut hart = Hart::new();
+        let mut hart = SingleHart::new();
         hart.csrs.narrow(IsaSubset::RTL);
         // Without floating point there is no fcsr.
         hart.csrs.write(MSTATUS, MSTATUS_FS_INITIAL).unwrap();
@@ -2415,4 +2415,332 @@ fn assembly_breakpoints_work_without_line_tables() {
     harness.get_by_label("Run").click();
     harness.run();
     assert_eq!(sim(&harness).ended, Some(Ended::Passed));
+}
+
+#[test]
+fn os_inspection_without_kernel_symbols() {
+    let path = write_elf("no-kernel.elf", &SUM);
+    let mut harness = window(App::new(Config::default(), Some(Source::Elf(path)), None));
+    harness.run();
+    harness.get_by_label("OS inspection").click();
+    harness.run();
+    harness.get_by_label_contains("OS inspection needs a microkernel ELF");
+}
+
+#[test]
+#[ignore = "make kernel-simulated first"]
+fn inspects_the_microkernel() {
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let source = Source::Elf("../target/kernel-simulated.elf".into());
+    let place = Place::Text("by way of the console server".into());
+    let mut app = App::new(config, Some(source), Some(place));
+    let mut skip = app.take_skip().unwrap();
+    assert!(skip.run(Duration::from_secs(10)).unwrap());
+    let mut sim = Sim::after(skip).unwrap();
+    sim.run(Goal::Cycles(20_000), Duration::MAX);
+    app.sim = Some(sim);
+    let mut harness = window(app);
+    harness.run();
+    for (tab, heading) in [
+        ("OS inspection", "Core / wait object"),
+        ("Address spaces", "Physical memory capabilities"),
+        ("Capabilities", "Holder [slot]"),
+        ("IPC", "Waiting callers"),
+        ("Scheduler", "Decision"),
+        ("Memory tags and allocations", "Memory tagging is off"),
+    ] {
+        harness.get_by_label(tab).click();
+        harness.run();
+        harness.get_by_label_contains(heading);
+    }
+}
+
+#[test]
+#[ignore = "make kernel-simulated first"]
+fn source_explorer_inspects_the_microkernel() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("source-breaks-{}.json", std::process::id()));
+    let open = || {
+        let mut app = App::new(Config::default(), None, None);
+        app.breakpoint_file(path.clone());
+        app.open(Source::Elf("../target/kernel-simulated.elf".into()), None);
+        let mut harness = window(app);
+        harness.run();
+        harness.get_by_label("Source").click();
+        harness.run();
+        harness.get_by_label("Expand source").click();
+        harness.run();
+        harness
+    };
+    let mut harness = open();
+    for (file, line) in [
+        ("syscall.rs", "thread.context.pc.set(pc + 4)"),
+        ("trap.rs", "let external = usize::from"),
+    ] {
+        harness.get_by_label_contains(file).click();
+        harness.run();
+        harness.get_by_label_contains(line).click();
+        harness.run();
+    }
+    harness.get_by_label("Breakpoints (2)");
+    // The file appears both in the explorer and as a tab.
+    let tabs: Vec<_> = harness.get_all_by_label_contains("syscall.rs").collect();
+    assert_eq!(tabs.len(), 2);
+    tabs.last().unwrap().click();
+    harness.run();
+    harness.get_by_label_contains("thread.context.pc.set(pc + 4)");
+    harness.get_all_by_label("×").next().unwrap().click();
+    harness.run();
+    harness.get_by_label_contains("let external = usize::from");
+    harness.get_by_label("Breakpoints (2)");
+    drop(harness);
+
+    let mut harness = open();
+    harness.get_by_label("Breakpoints (2)").click();
+    harness.run();
+    harness.get_by_label_contains("syscall.rs:").click();
+    harness.run();
+    harness
+        .get_by_label_contains("thread.context.pc.set(pc + 4)")
+        .click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    drop(harness);
+
+    let mut harness = open();
+    harness.get_by_label("Breakpoints (1)").click();
+    harness.run();
+    harness.get_by_label_contains("trap.rs:");
+    harness.get_by_label("Clear all").click();
+    harness.run();
+    drop(harness);
+    assert!(!says(&open(), "Breakpoints ("));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn source_tabs_and_saved_breakpoints_follow_the_program() {
+    let Ok(elf) = std::env::var("VIEWER_DEBUG_ELF") else {
+        return;
+    };
+    let debug = Source::Elf(elf.into());
+    let raw = Source::Elf(write_elf("raw-stops.elf", &SUM));
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("program-breaks-{}.json", std::process::id()));
+    let open = |source| {
+        let mut app = App::new(Config::default(), None, None);
+        app.breakpoint_file(path.clone());
+        app.open(source, None);
+        let mut harness = window(app);
+        harness.run();
+        harness.get_by_label("Source").click();
+        harness.run();
+        harness
+    };
+    let mut harness = open(debug.clone());
+    harness.get_by_label("Expand source").click();
+    harness.run();
+    harness.get_by_label_contains("target.S:").click();
+    harness.run();
+    harness.get_by_label_contains("la    sp, stacks").click();
+    harness.run();
+    let search = harness
+        .get_all_by_role(Role::TextInput)
+        .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap();
+    search.focus();
+    harness.run();
+    harness.event(Event::Text(":37".into()));
+    harness.run();
+    harness.get_by_label("Next").click();
+    harness.run();
+    assert!(says(&harness, "Line 37 /"));
+    assert!(says(&harness, "slli  a0, a0, 1"));
+    harness.get_by_label("Restart").click();
+    harness.run();
+    harness.get_by_label("×");
+    harness.get_by_label("Breakpoints (1)");
+    harness.state_mut().open(raw.clone(), None);
+    harness.run();
+    assert!(!says(&harness, "Breakpoints ("));
+    harness.get_all_by_label("80000000").last().unwrap().click();
+    harness.run();
+    harness.get_by_label("Breakpoints (1)");
+    drop(harness);
+
+    let mut harness = open(debug);
+    harness.get_by_label("Breakpoints (1)");
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert!(says(&harness, "Breakpoint · Core 0 · target.S:"));
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, BASE + 4);
+    let mut harness = open(raw);
+    harness.get_by_label("Run").click();
+    harness.run();
+    assert!(says(&harness, "Breakpoint · Core 0 · 80000000"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn source_steps_stop_at_calls_and_return_to_the_caller() {
+    let Ok(elf) = std::env::var("VIEWER_DEBUG_ELF") else {
+        return;
+    };
+    let mut harness = window(App::new(
+        Config::default(),
+        Some(Source::Elf(elf.into())),
+        None,
+    ));
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_by_label("Expand source").click();
+    harness.run();
+    let work = sim(&harness).program.symbols.find("work").unwrap();
+    let call = sim(&harness).program.symbols.find("loop").unwrap() + 12;
+    let pc = |h: &Harness<'_, App>| sim(h).probe(0).stage(Stage::Commit).pc;
+    // The call takes two instructions. A temporary stop leaves no breakpoint.
+    harness
+        .get_by_label_contains("call  work")
+        .click_secondary();
+    harness.run();
+    harness.get_by_label("Run to cursor").click();
+    harness.run();
+    assert_eq!(pc(&harness), call);
+    assert!(!says(&harness, "Breakpoints ("));
+    harness.get_by_label("Step into").click();
+    harness.run();
+    assert_eq!(pc(&harness), work);
+    harness.get_by_label_contains("#1   loop").click();
+    harness.run();
+    harness.get_by_label("Frame #1");
+    harness.get_by_label("Step out").click();
+    harness.run();
+    assert_eq!(pc(&harness), call + 8);
+    harness.get_by_label("Frame #0");
+    harness.state_mut().sim.as_mut().unwrap().run(
+        Goal::Address {
+            hart: 0,
+            addr: call,
+        },
+        Duration::from_secs(1),
+    );
+    harness.run();
+    harness.key_press(Key::F10);
+    harness.run();
+    assert_eq!(pc(&harness), call + 8);
+    // A permanent breakpoint in the callee takes priority over stepping over.
+    harness.state_mut().sim.as_mut().unwrap().run(
+        Goal::Address {
+            hart: 0,
+            addr: call,
+        },
+        Duration::from_secs(1),
+    );
+    harness.run();
+    harness.get_by_label_contains("slli  a0, a0, 1").click();
+    harness.run();
+    harness.get_by_label("Step over").click();
+    harness.run();
+    assert_eq!(pc(&harness), work);
+    assert!(says(&harness, "Breakpoint · Core 0"));
+}
+
+#[test]
+#[ignore = "make kernel-simulated first"]
+fn debugger_inspects_the_microkernel() {
+    let config = Config {
+        harts: 2,
+        ..Config::default()
+    };
+    let source = Source::Elf("../target/kernel-simulated.elf".into());
+    let place = Place::Text("by way of the console server".into());
+    let mut app = App::new(config, Some(source), Some(place));
+    let mut skip = app.take_skip().unwrap();
+    assert!(skip.run(Duration::from_secs(10)).unwrap());
+    let mut machine = Sim::after(skip).unwrap();
+    let addr = machine
+        .program
+        .symbols
+        .find("<capability::thread::Queue>::push")
+        .unwrap();
+    assert_eq!(
+        machine.run(Goal::Address { hart: 0, addr }, Duration::from_secs(2)),
+        None
+    );
+    let queue = machine.registers(0).x[10];
+    let thread = machine.registers(0).x[11];
+    let ra = machine.registers(0).x[1];
+    app.sim = Some(machine);
+    let mut harness = window(app);
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_by_label("Expand source").click();
+    harness.run();
+    // The first load belongs to an inlined replace. Walk back out of its
+    // inline frames, staying within push, before returning to its caller.
+    for _ in 0..4 {
+        if says(&harness, "#0   push") {
+            break;
+        }
+        harness.get_by_label_contains("#0   ");
+        harness.get_by_label("Step out").click();
+        harness.run();
+    }
+    harness.get_by_label_contains("#0   push");
+    harness.get_by_label("Arguments");
+    harness.get_by_label(&format!("0x{queue:x}"));
+    harness.get_by_label(&format!("0x{thread:x}"));
+    harness.get_by_label_contains("#1   end_turn").click();
+    harness.run();
+    harness.get_by_label("Frame #1");
+    harness.get_by_label_contains("make_ready(thread)");
+    harness.get_by_label("Step out").click();
+    harness.run();
+    assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, ra);
+    harness.get_by_label("Frame #0");
+}
+
+#[test]
+fn source_variables_follow_the_selected_stack_frame() {
+    let Ok(elf) = std::env::var("VIEWER_LOCALS_ELF") else {
+        return;
+    };
+    let mut app = App::new(Config::default(), Some(Source::Elf(elf.into())), None);
+    let machine = app.sim.as_mut().unwrap();
+    let addr = machine.program.symbols.find("inspect_locals").unwrap();
+    assert_eq!(
+        machine.run(Goal::Address { hart: 0, addr }, Duration::from_secs(1)),
+        None
+    );
+    let mut harness = window(app);
+    harness.run();
+    harness.get_by_label("Source").click();
+    harness.run();
+    harness.get_by_label("Expand source").click();
+    harness.run();
+    harness.get_by_label_contains("#0   inner");
+    harness.get_by_label("adjustment");
+    harness.get_by_label("-12");
+    harness.get_by_label("result");
+    harness.get_by_label("43");
+    harness.get_by_label_contains("#1   outer").click();
+    harness.run();
+    harness.get_by_label("bias");
+    harness.get_by_label("-12");
+    harness.get_by_label("inputs");
+    harness.get_by_label_contains(" ·  pair").click();
+    harness.run();
+    harness.get_by_label("left");
+    harness.get_by_label("right");
+    harness.get_by_label("17");
+    harness.get_by_label("38");
+    assert!(harness.query_by_label("result").is_none());
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::F11);
+    harness.run();
+    harness.get_by_label_contains("#0   outer");
 }

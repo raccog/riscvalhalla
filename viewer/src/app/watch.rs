@@ -62,13 +62,15 @@ impl App {
             let writer = pane.trace.writer().filter(|_| pane.trace.ready())?;
             return Some((writer.hart, writer.stage));
         }
-        let report = self.report.filter(|_| self.search.is_none())?;
+        let report = self
+            .report
+            .filter(|_| !matches!(self.execution, super::Execution::Searching(_)))?;
         Some((report.change?.hart, report.watch.stage()))
     }
 
     pub(super) fn start_search(&mut self, ui: &Ui, watch: Watch, previous: bool) {
         let Some(sim) = &self.sim else { return };
-        self.goal = None;
+        self.execution = super::Execution::Idle;
         self.code.breaks.resume();
         self.trace = None;
         self.error = None;
@@ -76,14 +78,15 @@ impl App {
             self.report = None;
         }
         match Search::new(sim, watch, previous) {
-            Ok(search) => self.search = Some(search),
+            Ok(search) => self.execution = super::Execution::Searching(Box::new(search)),
             Err(message) => self.error = Some(message),
         }
         ui.ctx().request_repaint();
     }
 
     pub(super) fn advance_search(&mut self, ui: &Ui) {
-        let (Some(search), Some(sim)) = (&mut self.search, &mut self.sim) else {
+        let (super::Execution::Searching(search), Some(sim)) = (&mut self.execution, &mut self.sim)
+        else {
             return;
         };
         match search.advance(sim, FRAME) {
@@ -111,11 +114,11 @@ impl App {
                 self.error = Some(message);
             }
         }
-        self.search = None;
+        self.execution = super::Execution::Idle;
     }
 
     pub(super) fn watch_controls(&mut self, ui: &mut Ui) {
-        if let Some(search) = &mut self.search {
+        if let super::Execution::Searching(search) = &mut self.execution {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 if search.cancelled() {

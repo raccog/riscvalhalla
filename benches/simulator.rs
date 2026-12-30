@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use riscvalhalla::csr::MINSTRET;
 use riscvalhalla::platform::{DRAM_BASE, DRAM_SIZE, TOHOST_PASS};
-use riscvalhalla::{Access, Elf, Hart};
+use riscvalhalla::{Access, Elf, SingleHart};
 
 fn report(name: &str, elapsed: Duration, retired: u64) {
     let mips = retired as f64 / elapsed.as_secs_f64() / 1e6;
@@ -11,7 +11,7 @@ fn report(name: &str, elapsed: Duration, retired: u64) {
 }
 
 fn run_cpu(name: &str, elf: &Elf) -> (Duration, u64) {
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.load_elf_into_ram(elf, DRAM_BASE, DRAM_SIZE).unwrap();
     let tohost = elf.section(".tohost").unwrap().header.addr;
     let fromhost = tohost + 8;

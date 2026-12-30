@@ -196,7 +196,7 @@ The viewer runs the SystemVerilog, and steps through it by cycle or by instructi
 back. It shows:
 
 - the pipeline of each core, with the reason for every stall
-- the source line that each core is at; click a line to set a breakpoint
+- the source files and the line each core is executing
 - registers, CSRs, memory and page tables, and why each trap came
 - what the caches, TLBs and branch predictor hold, and how a line moves between the cores
 - where the cycles went
@@ -206,7 +206,38 @@ on in the processor from there. Right-click a register or a value in memory for 
 change**, which goes back to the instruction that changed it, or **Trace value**, which shows how
 it was computed.
 
-Source lines need an ELF file built with `-g`. Without that, the viewer shows instructions.
+In **Source**, choose a core and open files from the explorer. Each core has its own tabs.
+**Live** follows execution. The other tabs keep their place while you step. Use **Expand source**
+for more room, and enter text or a line number such as `:120` in a file's search box.
+
+Use **Step into** (F11), **Step over** (F10), or **Step out** (Shift+F11) to follow the selected
+core. Right-click a line for **Run to cursor**. A breakpoint on either core can interrupt a step.
+The **Debugger** sidebar shows the call stack, including inlined functions. Select a frame to
+open its source and inspect its arguments and locals. Expand a pointer or struct to inspect
+its contents. Optimized builds can leave some variables unavailable.
+
+Click an executable line to set or remove a breakpoint for all cores. **Breakpoints** lists
+the active stops and takes you to their source. The viewer saves lines by full file path in
+`$XDG_STATE_HOME/riscvalhalla/breakpoints.json` (by default
+`~/.local/state/riscvalhalla/breakpoints.json`). It resolves them again on restart.
+Source tracking needs an ELF built with `-g`. Without it, **Live** shows instructions and
+the viewer saves address breakpoints separately for each program.
+
+With `make viewer-kernel`, open **OS inspection** to see both cores, the shared run queues,
+blocked threads, IPC waiters, capability trees and the physical pages mapped by each address
+space. Click a physical address to open Memory or a cycle in the scheduler or allocation
+history to go back there. The viewer reads the microkernel's symbols and debug information.
+It keeps the last 256 events of each kind per core since the last skip or restart.
+
+To see two memory-tag faults, run the heap test in the viewer and press **Run**.
+
+    make target/kernel-heap.elf
+    make viewer ELF=target/kernel-heap.elf VIEWER_ARGS=--zimt
+
+**Memory tags and allocations** shows the pointer and memory tags at each mismatch.
+The heap sets tags on allocation and clears them on free. The viewer groups consecutive
+SETTAG writes, including any made directly by a program. With `--zimt` the RTL cores run
+from reset, since the simulator cannot hand off the tagging state.
 
 ## Tests
 
@@ -216,6 +247,7 @@ Source lines need an ELF file built with `-g`. Without that, the viewer shows in
     make soc-smp-tests         # two cores with all devices, as on the board
     make kernel-tests          # the microkernel, in the simulator and on the processor
     make viewer-tests          # what the viewer shows, against the processor
+    make viewer-os-tests       # OS inspection with the microkernel and its tagged heap test
     make fpga-tests            # on the board itself
 
 `cargo test` has one test for each ISA test program, so you can pick some by name, as in

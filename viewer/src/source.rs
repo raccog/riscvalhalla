@@ -5,26 +5,43 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use addr2line::Context;
-use eframe::egui::{Align, Color32, Frame, Label, Layout, Rect, ScrollArea, Sense, Ui, vec2};
+use eframe::egui::{
+    Align, Color32, Frame, Label, Layout, Panel, Rect, ScrollArea, Sense, Ui, vec2,
+};
 use gimli::{Dwarf, EndianRcSlice, LittleEndian};
 use riscvalhalla::Elf;
 use riscvalhalla::rtl::handover::ROM;
 use riscvalhalla::rtl::probe::{End, Stage, Timeline, Traced};
 
 use crate::app::{Palette, instruction, mono};
+use crate::program::{Program, Source};
 use crate::sim::Sim;
 
 mod breakpoints;
+mod debugger;
+mod explorer;
+mod highlight;
+mod stack;
+mod step;
+mod tabs;
+mod variables;
+use tabs::*;
+
 use breakpoints::{Breakpoints, Point};
+use explorer::Explorer;
+pub(crate) use step::{Command, Step};
 
 /// One per ELF, including the symbol files for Linux. addr2line reads the line tables
 /// of individual compilation units on demand.
 pub(crate) struct Lines {
-    context: Context<EndianRcSlice<LittleEndian>>,
+    context: Context<DebugReader>,
+    unwind: stack::Unwind,
     directory: PathBuf,
 }
 
-#[derive(PartialEq)]
+type DebugReader = EndianRcSlice<LittleEndian>;
+
+#[derive(Clone, PartialEq)]
 struct Location {
     file: PathBuf,
     line: usize,
@@ -40,8 +57,31 @@ impl Lines {
         .ok()?;
         Some(Self {
             context: Context::from_dwarf(dwarf).ok()?,
-            directory: path.parent()?.to_owned(),
+            unwind: stack::Unwind::new(elf),
+            directory: std::path::absolute(path).ok()?.parent()?.to_owned(),
         })
+    }
+
+    fn visit(&self, mut visit: impl FnMut(&Path, usize, std::ops::Range<u64>)) {
+        let Ok(rows) = self.context.find_location_range(0, u64::MAX) else {
+            return;
+        };
+        for (pc, size, loc) in rows {
+            if let (Some(file), Some(line)) = (loc.file, loc.line)
+                && size > 0
+                && line > 0
+            {
+                let path = Path::new(file);
+                let full;
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    full = self.directory.join(path);
+                    &full
+                };
+                visit(path, line as usize, pc..pc.saturating_add(size));
+            }
+        }
     }
 
     fn at(&self, pc: u64) -> Option<Location> {
@@ -77,6 +117,12 @@ fn current(timeline: &Timeline) -> Option<(&Traced, Option<Stage>)> {
 #[derive(Default)]
 pub(crate) struct SourceView {
     pub breaks: Breakpoints,
+    pub expanded: bool,
+    pub hide_debugger: bool,
+    debugger: debugger::Debugger,
+    hidden: bool,
+    single: bool,
+    explorer: Option<Explorer>,
     files: HashMap<PathBuf, Result<Vec<String>, String>>,
     panes: Vec<Pane>,
     center: Option<usize>,
@@ -84,8 +130,24 @@ pub(crate) struct SourceView {
 
 #[derive(Default)]
 struct Pane {
+    tabs: Vec<PathBuf>,
+    // None is the live, PC-following tab.
+    active: Option<PathBuf>,
+    jump: Option<usize>,
+    cursor: Option<(PathBuf, usize)>,
+    reveal: bool,
+    find: String,
+    found: Option<usize>,
+    no_match: bool,
     last: Option<Location>,
     offset: f32,
+}
+
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn read(path: &Path) -> Result<Vec<String>, String> {
@@ -106,25 +168,136 @@ impl SourceView {
         self.center = Some(hart);
     }
 
+    pub fn reload(&mut self, program: &Program, source: &Source) {
+        self.breaks.reload(program, source);
+        if self.panes.is_empty() {
+            self.hide_debugger = program.lines.is_empty();
+        }
+        self.debugger = debugger::Debugger::default();
+        self.files.clear();
+        self.explorer = None;
+        self.center = None;
+        for pane in &mut self.panes {
+            pane.last = None;
+            pane.found = None;
+            pane.no_match = false;
+        }
+    }
+
+    pub fn close_tabs(&mut self) {
+        self.panes.clear();
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
         sim: &Sim,
         selected: &mut usize,
         writer: Option<(usize, Stage)>,
-    ) {
-        self.breaks.controls(ui);
+        running: bool,
+    ) -> Option<Command> {
+        let mut command = None;
         let count = sim.config.harts;
         self.panes.resize_with(count, Pane::default);
-        ui.columns(count, |columns| {
-            for (hart, ui) in columns.iter_mut().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running && sim.ended.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    for (label, action, hint) in [
+                        (
+                            "Step into",
+                            Command::Into,
+                            "Next source line, entering calls (F11)",
+                        ),
+                        (
+                            "Step over",
+                            Command::Over,
+                            "Next source line in this frame (F10)",
+                        ),
+                        ("Step out", Command::Out, "Return to the caller (Shift+F11)"),
+                    ] {
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            command = Some(action);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if ui
+                .selectable_label(!self.hide_debugger, "Debugger")
+                .clicked()
+            {
+                self.hide_debugger = !self.hide_debugger;
+            }
+            if ui.selectable_label(!self.hidden, "Explorer").clicked() {
+                self.hidden = !self.hidden;
+            }
+            if ui
+                .button(if self.expanded {
+                    "Restore layout"
+                } else {
+                    "Expand source"
+                })
+                .clicked()
+            {
+                self.expanded = !self.expanded;
+            }
+            if count > 1 {
+                ui.toggle_value(&mut self.single, "Selected core only");
+            }
+            ui.separator();
+            if let Some((path, line)) = self.breaks.controls(ui) {
+                self.panes[*selected].open(path, Some(line));
+            }
+        });
+        if !self.hide_debugger {
+            Panel::right("source debugger")
+                .default_size(305.0)
+                .size_range(210.0..=520.0)
+                .show(ui, |ui| {
+                    if let Some(at) = self.debugger.show(ui, sim, *selected, running) {
+                        let pane = &mut self.panes[*selected];
+                        pane.open(at.file, Some(at.line));
+                        pane.found = Some(at.line);
+                    }
+                });
+        }
+        if !self.hidden {
+            Panel::left("source explorer")
+                .default_size(215.0)
+                .size_range(145.0..=420.0)
+                .show(ui, |ui| {
+                    let explorer = self
+                        .explorer
+                        .get_or_insert_with(|| Explorer::new(&sim.program));
+                    let pane = &mut self.panes[*selected];
+                    let active = pane
+                        .active
+                        .as_deref()
+                        .or_else(|| pane.last.as_ref().map(|l| l.file.as_path()));
+                    if let Some(path) = explorer.show(ui, active, &self.breaks) {
+                        pane.open(path, None);
+                    }
+                });
+        }
+        let visible = if self.single {
+            *selected..*selected + 1
+        } else {
+            0..count
+        };
+        ui.columns(visible.len(), |columns| {
+            for (hart, ui) in visible.zip(columns) {
                 Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let stage = writer.filter(|(h, _)| *h == hart).map(|(_, stage)| stage);
                     ui.push_id(hart, |ui| self.pane(ui, sim, hart, selected, stage));
+                    if let Some((path, line)) = self.panes[hart].cursor.take() {
+                        *selected = hart;
+                        command = Some(Command::Cursor(path, line));
+                    }
                 });
             }
         });
+        command
     }
 
     fn pane(
@@ -146,12 +319,18 @@ impl SourceView {
         if center {
             self.center = None;
         }
+        let pane = &mut self.panes[hart];
+        let mut color = ui.visuals().weak_text_color();
+        let mut location = None;
         ui.horizontal(|ui| {
             ui.selectable_value(selected, hart, format!("Core {hart}"))
-                .on_hover_text("Show this core's pipeline and registers");
-            if let Some((_, stage)) = now {
+                .on_hover_text("Show this core's pipeline and registers and open files here");
+            if let Some((t, stage)) = now {
                 let label = match stage {
-                    Some(stage) => ui.colored_label(palette.stage(stage), stage.name()),
+                    Some(stage) => {
+                        color = palette.stage(stage);
+                        ui.colored_label(color, stage.name())
+                    }
                     None => ui.weak("Last finished"),
                 };
                 label.on_hover_text(if writer.is_some() {
@@ -159,42 +338,65 @@ impl SourceView {
                 } else {
                     "Follows commit, then write, then the oldest instruction still on its way."
                 });
+                location = sim.program.lines.iter().find_map(|lines| lines.at(t.pc));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     center |= ui
                         .small_button("Center")
                         .on_hover_text("Return to the current instruction")
                         .clicked();
+                    if let Some(at) = &location {
+                        let title = format!("{}:{}", name(&at.file), at.line);
+                        if ui
+                            .add(
+                                Label::new(mono(title).strong())
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_text(format!("Open {} in a tab", at.file.display()))
+                            .clicked()
+                        {
+                            pane.open(at.file.clone(), Some(at.line));
+                            *selected = hart;
+                        }
+                    }
                 });
             }
         });
-        let Some((t, stage)) = now else {
+        if let Some((t, _)) = now {
+            let op = instruction(t.insn, t.fetched, t.pc);
+            let mut place = format!("{:x}  {op}", t.pc);
+            if let Some(symbol) = sim.program.symbols.at(t.pc) {
+                place.push_str("  ");
+                place.push_str(&symbol);
+            }
+            ui.add(Label::new(mono(&place)).truncate())
+                .on_hover_text(mono(place));
+        } else {
             ui.weak("Waiting for the first instruction.");
-            return;
-        };
-        let color = stage.map_or(ui.visuals().weak_text_color(), |s| palette.stage(s));
-        let op = instruction(t.insn, t.fetched, t.pc);
-        let mut place = format!("{:x}  {op}", t.pc);
-        if let Some(symbol) = sim.program.symbols.at(t.pc) {
-            place.push_str("  ");
-            place.push_str(&symbol);
         }
-        ui.add(Label::new(mono(&place)).truncate())
-            .on_hover_text(mono(place));
-
-        let pane = &mut self.panes[hart];
-        let location = sim.program.lines.iter().find_map(|lines| lines.at(t.pc));
-        if let Some(at) = location {
+        if center {
+            pane.follow();
+        }
+        if pane.tabs(ui) {
+            *selected = hart;
+        }
+        ui.separator();
+        if let Some(path) = pane
+            .active
+            .clone()
+            .or_else(|| location.as_ref().map(|l| l.file.clone()))
+        {
             let file = self
                 .files
-                .entry(at.file.clone())
-                .or_insert_with(|| read(&at.file));
-            let name = at.file.file_name().unwrap_or_default().to_string_lossy();
-            let title = format!("{name}:{}", at.line);
+                .entry(path.clone())
+                .or_insert_with(|| read(&path));
+            let line = location
+                .as_ref()
+                .filter(|at| at.file == path)
+                .map_or(0, |at| at.line);
             let error = match file {
-                Ok(lines) if at.line <= lines.len() => {
-                    ui.add(Label::new(mono(title).strong()).truncate())
-                        .on_hover_text(at.file.display().to_string());
-                    ui.separator();
+                Ok(lines) if pane.active.is_some() || (1..=lines.len()).contains(&line) => {
+                    let at = Location { file: path, line };
                     if let Some(point) = pane.source(ui, lines, at, color, center, &self.breaks) {
                         self.breaks.toggle(point, &sim.program);
                     }
@@ -203,9 +405,12 @@ impl SourceView {
                 Ok(_) => "Line outside file",
                 Err(message) => message.as_str(),
             };
-            ui.add(Label::new(format!("{title}  ·  {error}")).truncate())
-                .on_hover_text(at.file.display().to_string());
-        } else {
+            ui.add(Label::new(format!("{}  ·  {error}", path.display())).truncate())
+                .on_hover_text(path.display().to_string());
+            if pane.active.is_some() {
+                return;
+            }
+        } else if now.is_some() {
             let why = if sim.program.lines.is_empty() {
                 "No line information. Build with debug info (-g)."
             } else {
@@ -214,152 +419,13 @@ impl SourceView {
             ui.add(Label::new(format!("Recent instructions  ·  {why}")).truncate())
                 .on_hover_text(why);
         }
-        ui.separator();
         pane.last = None;
-        if let Some(point) = assembly(ui, timeline, t, color, center, &self.breaks) {
+        if let Some((t, _)) = now
+            && let Some(point) = assembly(ui, timeline, t, color, center, &self.breaks)
+        {
             self.breaks.toggle(point, &sim.program);
         }
     }
 }
 
 const ROW: f32 = 20.0;
-
-impl Pane {
-    fn source(
-        &mut self,
-        ui: &mut Ui,
-        lines: &[String],
-        at: Location,
-        color: Color32,
-        center: bool,
-        breaks: &Breakpoints,
-    ) -> Option<Point> {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let mut scroll = ScrollArea::both().id_salt("source").auto_shrink(false);
-        let y = (at.line - 1) as f32 * ROW;
-        let height = ui.available_height();
-        let changed_file = self.last.as_ref().is_none_or(|last| last.file != at.file);
-        // Keep neighbouring lines still while stepping, and allow browsing while paused.
-        let outside = y < self.offset + ROW || y + 2.0 * ROW > self.offset + height;
-        if center || changed_file || (self.last.as_ref() != Some(&at) && outside) {
-            let top = (y + (ROW - height) / 2.0).max(0.0);
-            scroll = scroll.scroll_offset(vec2(0.0, top));
-        }
-        let mut clicked = None;
-        let shown = scroll.show_rows(ui, ROW, lines.len(), |ui, rows| {
-            for i in rows {
-                if row(
-                    ui,
-                    i + 1 == at.line,
-                    color,
-                    format!("{:>4}", i + 1),
-                    &lines[i],
-                    breaks.marked(&at.file, i + 1),
-                ) {
-                    clicked = Some(Point::Line(at.file.clone(), i + 1));
-                }
-            }
-        });
-        self.offset = shown.state.clamped_offset().y;
-        self.last = Some(at);
-        clicked
-    }
-}
-
-/// The instructions seen by this core, including any younger ones still in flight.
-/// In particular this works for compressed instructions and for code only in RAM.
-fn assembly(
-    ui: &mut Ui,
-    timeline: &Timeline,
-    now: &Traced,
-    color: Color32,
-    center: bool,
-    breaks: &Breakpoints,
-) -> Option<Point> {
-    let shown: Vec<_> = timeline
-        .traced()
-        .iter()
-        .filter(|t| t.end != Some(End::Dropped) && !ROM.contains(&t.pc))
-        .collect();
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let mut scroll = ScrollArea::both()
-        .id_salt("instructions")
-        .stick_to_bottom(true)
-        .auto_shrink(false);
-    if center {
-        scroll = scroll.scroll_offset(vec2(
-            0.0,
-            (shown.len() as f32 * ROW - ui.available_height()).max(0.0),
-        ));
-    }
-    let mut clicked = None;
-    scroll.show_rows(ui, ROW, shown.len(), |ui, rows| {
-        for t in &shown[rows] {
-            let op = instruction(t.insn, t.fetched, t.pc);
-            if row(
-                ui,
-                t.id == now.id,
-                color,
-                format!("{:x}", t.pc),
-                &op,
-                breaks.address(t.pc),
-            ) {
-                clicked = Some(Point::Address(t.pc));
-            }
-        }
-    });
-    clicked
-}
-
-fn row(
-    ui: &mut Ui,
-    active: bool,
-    color: Color32,
-    number: String,
-    text: &str,
-    marked: bool,
-) -> bool {
-    if active {
-        let y = ui.next_widget_position().y;
-        let rect = Rect::from_x_y_ranges(ui.clip_rect().x_range(), y..=y + ROW);
-        ui.painter()
-            .rect_filled(rect, 0.0, color.gamma_multiply(0.22));
-        ui.painter()
-            .rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 0.0, color);
-    }
-    let line = ui.horizontal(|ui| {
-        ui.set_height(ROW);
-        ui.add_space(18.0);
-        let number = mono(number);
-        let number = if active {
-            number.color(color)
-        } else {
-            number.weak()
-        };
-        ui.add(Label::new(number).selectable(false));
-        let code = mono(text);
-        ui.add(
-            Label::new(if active { code.strong() } else { code })
-                .selectable(false)
-                .extend(),
-        );
-    });
-    let dot = line.response.rect.left_center() + vec2(11.0, 0.0);
-    let response = line
-        .response
-        .interact(Sense::click())
-        .on_hover_cursor(eframe::egui::CursorIcon::PointingHand);
-    let red = Palette::of(ui).pick(0xff6868, 0xc32635);
-    if marked {
-        ui.painter().circle_filled(dot, 4.5, red);
-    } else if response.hovered() {
-        ui.painter().circle_stroke(dot, 4.5, (1.5, red));
-    }
-    response
-        .on_hover_text(if marked {
-            "Remove breakpoint"
-        } else {
-            "Break here on any core"
-        })
-        .clicked()
-}

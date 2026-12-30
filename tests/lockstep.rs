@@ -6,13 +6,13 @@ use std::path::Path;
 use riscvalhalla::lockstep::Lockstep;
 use riscvalhalla::platform::{add_dram, setup_arch_platform};
 use riscvalhalla::spike::SpikeReference;
-use riscvalhalla::{Access, Elf, Hart};
+use riscvalhalla::{Access, Elf, SingleHart};
 
 #[allow(dead_code)]
 #[path = "support/elf_discovery.rs"]
 mod elf_discovery;
 
-fn run(dir: &str, name: &str, set_up_platform: fn(&mut Hart), max_steps: u64) {
+fn run(dir: &str, name: &str, set_up_platform: fn(&mut SingleHart), max_steps: u64) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(name);
     let elf = Elf::load(&path).unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
     let tohost = elf
@@ -20,7 +20,7 @@ fn run(dir: &str, name: &str, set_up_platform: fn(&mut Hart), max_steps: u64) {
         .unwrap_or_else(|| panic!("{name}: ELF has no .tohost section"))
         .header
         .addr;
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     hart.load_elf(&elf)
         .unwrap_or_else(|e| panic!("{name}: failed to map ELF: {e}"));
     set_up_platform(&mut hart);

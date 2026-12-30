@@ -140,8 +140,8 @@ const _: () = assert!(right::RECEIVE == 2, "as `Revoke::deletes` has it");
 pub const SLOTS: usize = 64;
 
 pub struct Table<'a> {
-    /// In the list of those that `clean_up` is to empty. It is where slot 0 would be, which does
-    /// not exist.
+    /// In the list of those that `clean_up` is to empty. It has the room of slot 0, which does not
+    /// exist.
     next: Cell<Option<&'a Table<'a>>>,
     slots: [Slot<'a>; SLOTS - 1],
 }

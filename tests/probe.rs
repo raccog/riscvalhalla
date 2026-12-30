@@ -22,7 +22,7 @@ use riscvalhalla::rtl::history::History;
 use riscvalhalla::rtl::lines::{Lines, What};
 use riscvalhalla::rtl::probe::{End, Stage, Timeline};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Clint, Hart, Plic, Uart16550};
+use riscvalhalla::{Access, Clint, Plic, SingleHart, Uart16550};
 
 const CYCLES: u64 = 30_000;
 
@@ -103,7 +103,7 @@ fn check_lines(lines: &Lines, contents: &Contents, at: &str, seen: &mut BTreeSet
 
 /// A core, or some, with a random program.
 fn load(seed: u64, harts: usize, no_caches: bool) -> RtlCore {
-    let mut system = Hart::new();
+    let mut system = SingleHart::new();
     let bus = &mut system.bus;
     bus.init_dram(DRAM_BASE, DRAM_SIZE);
     bus.attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::with_harts(harts)));

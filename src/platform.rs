@@ -2,7 +2,7 @@ use crate::elf::{ET_EXEC, PT_LOAD};
 use crate::fdt::{LinuxDtbConfig, build_linux_dtb};
 use crate::isa::IsaSubset;
 use crate::spi::{SdCard, Spi};
-use crate::{Clint, Elf, Hart, Plic, Syscon, Uart16550, VirtioBlk};
+use crate::{Bus, Clint, Elf, Plic, SingleHart, Syscon, Uart16550, VirtioBlk};
 
 pub const TOHOST_PASS: u64 = 1;
 
@@ -42,7 +42,7 @@ pub const VIRTIO0_IRQ: u32 = 1;
 
 // Backs the RAM window above the ELF's loaded segments so env/v's kernel stack
 // and page pool are mapped without shadowing the ELF's own regions.
-pub fn add_dram(hart: &mut Hart) {
+pub fn add_dram(hart: &mut SingleHart) {
     let end = hart
         .bus
         .ram_ranges()
@@ -56,7 +56,7 @@ pub fn add_dram(hart: &mut Hart) {
 
 // Back every hole between PT_LOAD segments (where the arch-test stack lives)
 // and attach the CLINT, PLIC, and 16550 UART expected by rvmodel_macros.h.
-pub fn setup_arch_platform(hart: &mut Hart) {
+pub fn setup_arch_platform(hart: &mut SingleHart) {
     let loaded = hart.bus.ram_ranges();
     for pair in loaded.windows(2) {
         let end = pair[0].0 + pair[0].1;
@@ -67,14 +67,9 @@ pub fn setup_arch_platform(hart: &mut Hart) {
 
     hart.bus
         .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::new()));
+    hart.bus.attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
     hart.bus
-        .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::new()));
-    hart.bus.attach_with_irq(
-        UART_BASE,
-        UART_SIZE,
-        UART_IRQ,
-        Box::new(Uart16550::new()),
-    );
+        .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
     hart.sync_bus_state();
 }
 
@@ -96,8 +91,8 @@ pub struct LinuxLoadConfig<'a> {
     pub dram_size: u64,
     /// Narrows the hart to part of the ISA.
     pub isa: Option<IsaSubset>,
-    /// Harts that the devices serve and the generated DTB describes. The `Hart` that
-    /// comes back is the first of them.
+    /// Harts that the devices serve and the generated DTB describes. The returned machine
+    /// starts with hart zero.
     pub harts: usize,
 }
 
@@ -105,20 +100,16 @@ pub struct LinuxLoadConfig<'a> {
 /// memory map: SiFive test syscon, CLINT, PLIC, 16550 UART (IRQ 10), and
 /// optional VirtIO-blk MMIO v2 (IRQ 1). Beside them there is the board's controller for an SD card,
 /// with an empty slot. The CLINT and PLIC serve `harts` harts.
-pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>) {
+pub fn setup_linux_platform(hart: &mut SingleHart, harts: usize, disk: Option<Vec<u8>>) {
     hart.bus
         .attach(SYSCON_BASE, SYSCON_SIZE, Box::new(Syscon::new()));
     hart.bus
         .attach(CLINT_BASE, CLINT_SIZE, Box::new(Clint::with_harts(harts)));
     hart.bus
         .attach(PLIC_BASE, PLIC_SIZE, Box::new(Plic::with_harts(harts)));
-    hart.bus.attach_with_irq(
-        UART_BASE,
-        UART_SIZE,
-        UART_IRQ,
-        Box::new(Uart16550::new()),
-    );
-    insert_card(hart, None);
+    hart.bus
+        .attach_with_irq(UART_BASE, UART_SIZE, UART_IRQ, Box::new(Uart16550::new()));
+    insert_card(&mut hart.bus, None);
     if let Some(disk_bytes) = disk {
         hart.bus.attach_with_irq(
             VIRTIO0_BASE,
@@ -131,9 +122,9 @@ pub fn setup_linux_platform(hart: &mut Hart, harts: usize, disk: Option<Vec<u8>>
 }
 
 /// Puts a card into the slot, or takes it out, while the power is off.
-pub fn insert_card(hart: &mut Hart, card: Option<SdCard>) {
+pub fn insert_card(bus: &mut Bus, card: Option<SdCard>) {
     let spi = Box::new(Spi::new(card));
-    hart.bus.attach_with_irq(SPI_BASE, SPI_SIZE, SPI_IRQ, spi);
+    bus.attach_with_irq(SPI_BASE, SPI_SIZE, SPI_IRQ, spi);
 }
 
 /// A machine with `elf` in its RAM and Linux's devices, whose harts are to start at its entry
@@ -144,8 +135,8 @@ pub fn load_program(
     isa: Option<IsaSubset>,
     harts: usize,
     disk: Option<Vec<u8>>,
-) -> Result<Hart, String> {
-    let mut hart = Hart::new();
+) -> Result<SingleHart, String> {
+    let mut hart = SingleHart::new();
     if let Some(isa) = isa {
         hart.csrs.narrow(isa);
     }
@@ -156,7 +147,7 @@ pub fn load_program(
 
 /// Allocate contiguous DRAM, load OpenSBI, Linux `Image`, optional initrd and
 /// DTB, attach peripherals, and initialize `pc`, `a0` (hartid=0), and `a1` (DTB).
-pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
+pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(SingleHart, u64), String> {
     const MIB_2: u64 = 2 * 1024 * 1024;
     const KIB_64: u64 = 64 * 1024;
     const PAGE_4K: u64 = 4096;
@@ -168,7 +159,7 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
         .checked_add(cfg.dram_size)
         .ok_or_else(|| "DRAM range overflow".to_string())?;
 
-    let mut hart = Hart::new();
+    let mut hart = SingleHart::new();
     if let Some(isa) = cfg.isa {
         hart.csrs.narrow(isa);
     }
@@ -261,7 +252,9 @@ pub fn load_linux(cfg: LinuxLoadConfig<'_>) -> Result<(Hart, u64), String> {
     let initrd_range = if let Some(initrd_bytes) = cfg.initrd {
         let len = initrd_bytes.len() as u64;
         if len > dtb_addr.saturating_sub(kernel_end) {
-            return Err("initrd does not fit between kernel and DTB; increase --dram-mb".to_string());
+            return Err(
+                "initrd does not fit between kernel and DTB; increase --dram-mb".to_string(),
+            );
         }
         let start = (dtb_addr - len) & !(PAGE_4K - 1);
         if start < kernel_end {
