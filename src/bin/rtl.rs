@@ -15,7 +15,7 @@ Options:
   --commits        Print each step in the format of Spike's --log-commits
   --stall <seed>   Make memory answer after a random number of cycles
   --latency <N>    Make memory answer after N cycles
-  --harts <N>      Run it on up to 3 cores
+  --harts <N>      Run it on up to 4 cores
   --no-caches      Run the core without its caches
   --zimt           Give the core memory tagging
   --vcd <file>     Write a waveform
