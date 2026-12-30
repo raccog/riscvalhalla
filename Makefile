@@ -756,11 +756,19 @@ riscv-tests:
 # need include_priv_tests in test_config.yaml, without which they are dropped
 # whole.
 ARCH_TEST_CONFIG            := $(CURDIR)/config/$(ARCH_CONFIG)/test_config.yaml
-ifeq ($(ISA),rtl)
-ARCH_TEST_EXTENSIONS        := I,M,F,D,Zca,Zcd,Zaamo,Zalrsc,Za64rs,Zmmul,Zicsr,ZicsrF,Zicntr,ZicntrS,ZicntrU,Zifencei,Misalign,MisalignF,MisalignD,MisalignZca,Sv,Svbare,Svade,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,Sm,SmF,S,U,UF,Ssccptr,Sstvala,Sstvecd,Ssu64xl,Zba,Zbb,Zbs,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcmop,Zicond,Zimop,ZawrsSm,ZawrsS,ZawrsU,ZfaF,ZfaD,Zfhmin,ZfhminD,Zihpm,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,SvZicbo,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSstc,Svinval,Svnapot,Svpbmt,Sscounterenw,Ssnpm,Supm,SscofpmfSm,SscofpmfS,SscofpmfU
-else
-ARCH_TEST_EXTENSIONS        := I,M,F,D,ZfaF,ZfaD,Zfhmin,ZfhminD,Misalign,MisalignF,MisalignD,MisalignZca,Zicsr,ZicsrF,Zmmul,Zicntr,ZicntrS,ZicntrU,Zihpm,Zifencei,Zihintntl,ZihintntlZca,Zihintpause,Zic64bZicboz,Zicbom,Zicbop,Zicboz,Zalrsc,Zaamo,ZawrsSm,ZawrsS,ZawrsU,Zba,Zbb,Zbs,Zca,Zcb,ZcbM,ZcbZba,ZcbZbb,Zcd,Zcmop,Zicond,Zimop,Za64rs,Sv,Svbare,Svade,Svinval,Svnapot,Svpbmt,SvZicbo,ExceptionsSm,ExceptionsS,ExceptionsU,ExceptionsSv,ExceptionsF,ExceptionsZaamo,ExceptionsZalrsc,ExceptionsSvZaamo,ExceptionsSvZalrsc,ExceptionsZc,ExceptionsZicboSm,ExceptionsZicboS,ExceptionsZicboU,InterruptsSm,InterruptsS,InterruptsU,InterruptsSSm,InterruptsSstc,Sm,SmF,S,U,UF,Ssccptr,SscofpmfSm,SscofpmfS,SscofpmfU,Sscounterenw,Ssnpm,Sstvala,Sstvecd,Ssu64xl,Supm
-endif
+# Both configurations select the same groups. The DUT descriptions filter individual tests.
+ARCH_TEST_GROUPS := I M F D ZfaF ZfaD Zfhmin ZfhminD Misalign MisalignF MisalignD MisalignZca \
+	Zicsr ZicsrF Zmmul Zicntr ZicntrS ZicntrU Zihpm Zifencei Zihintntl \
+	ZihintntlZca Zihintpause Zic64bZicboz Zicbom Zicbop Zicboz Zalrsc Zaamo \
+	ZawrsSm ZawrsS ZawrsU Zba Zbb Zbs Zca Zcb ZcbM ZcbZba ZcbZbb Zcd Zcmop Zicond \
+	Zimop Za64rs Sv Svbare Svade Svinval Svnapot Svpbmt SvZicbo ExceptionsSm \
+	ExceptionsS ExceptionsU ExceptionsSv ExceptionsF ExceptionsZaamo \
+	ExceptionsZalrsc ExceptionsSvZaamo ExceptionsSvZalrsc ExceptionsZc \
+	ExceptionsZicboSm ExceptionsZicboS ExceptionsZicboU InterruptsSm InterruptsS \
+	InterruptsU InterruptsSSm InterruptsSstc Sm SmF S U UF Ssccptr SscofpmfSm \
+	SscofpmfS SscofpmfU Sscounterenw Ssnpm Sstvala Sstvecd Ssu64xl Supm
+comma := ,
+ARCH_TEST_EXTENSIONS := $(subst $(empty) ,$(comma),$(strip $(ARCH_TEST_GROUPS)))
 
 riscv-arch-test:
 	make -k -C riscv-arch-test elfs CONFIG_FILES=$(ARCH_TEST_CONFIG) \

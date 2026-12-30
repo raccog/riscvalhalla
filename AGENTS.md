@@ -1093,8 +1093,8 @@ The default everywhere is the full hart, `rva22`. The profile has its own:
 - An ISA string for lockstep: `RTL` in `src/spike.rs`.
 
 When the core gains something, update all of those, `src/isa.rs`,
-`Csrs::narrow`, `ARCH_TEST_EXTENSIONS` for `ISA=rtl` in the `Makefile`,
-`RTL_RISCV_TEST_SUITES` in `build.rs`, and `config/linux/board/nexys-a7.dts`.
+`Csrs::narrow`, `ARCH_TEST_GROUPS` for `ISA=rtl` in the `Makefile`,
+`ENABLED_RISCV_TEST_SUITES` in `build.rs`, and `config/linux/board/nexys-a7.dts`.
 
 How the core does the small extensions:
 
@@ -1553,7 +1553,7 @@ in the same change:
 1. `implemented_extensions` (and any relevant `params`) in
    `config/riscvalhalla-rv64gc/riscvalhalla-rv64gc.yaml` (and `sail.json` /
    `MISA_VAL` in `src/csr.rs` when applicable)
-2. `ARCH_TEST_EXTENSIONS` in the `Makefile`
+2. `ARCH_TEST_GROUPS` in the `Makefile`
 3. `ENABLED_RISCV_TEST_SUITES` (or `IGNORED_RISCV_TESTS`) in `build.rs` if
    `riscv-tests` has ELFs for the extension
 4. `ISA` in `src/spike.rs`, for lockstep

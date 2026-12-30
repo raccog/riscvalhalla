@@ -118,39 +118,9 @@ const ENABLED_RISCV_TEST_SUITES: &[&str] = &[
 // not yet implemented.
 const IGNORED_RISCV_TESTS: &[(&str, &str)] = &[("rv64mi-p-pmpaddr", "PMP is not implemented")];
 
-// What the RTL core runs (tests/rtl.rs). Suites for extensions it lacks get no
-// tests at all.
-const RTL_RISCV_TEST_SUITES: &[&str] = &[
-    "rv64ui-p",
-    "rv64um-p",
-    "rv64ua-p",
-    "rv64uf-p",
-    "rv64ud-p",
-    "rv64uc-p",
-    "rv64mi-p",
-    "rv64si-p",
-    "rv64ui-v",
-    "rv64um-v",
-    "rv64ua-v",
-    "rv64uf-v",
-    "rv64ud-v",
-    "rv64uc-v",
-    "rv64uzba-p",
-    "rv64uzbb-p",
-    "rv64uzbs-p",
-    "rv64uzicond-p",
-    "rv64uzba-v",
-    "rv64uzbb-v",
-    "rv64uzbs-v",
-    "rv64uzicond-v",
-    "rv64mzicbo-p",
-    "rv64ssvnapot-p",
-];
 const RTL_SKIPPED_TESTS: &[&str] = &[
     // Fails rather than skips on a core with no trigger registers.
     "rv64mi-p-breakpoint",
-    // Tests PMP.
-    "rv64mi-p-pmpaddr",
 ];
 
 fn ignore_reason(suite: &str, name: &str) -> Option<&'static str> {
@@ -171,7 +141,7 @@ fn generate_riscv_tests(manifest_dir: &Path, out_dir: &Path) {
     let rtl_elfs = elfs
         .into_iter()
         .filter(|name| {
-            RTL_RISCV_TEST_SUITES.contains(&split_suite_and_case(name).unwrap().0)
+            ignore_reason(split_suite_and_case(name).unwrap().0, name).is_none()
                 && !RTL_SKIPPED_TESTS.contains(&name.as_str())
         })
         .collect::<Vec<_>>();
