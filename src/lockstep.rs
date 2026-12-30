@@ -703,9 +703,7 @@ impl HartReference {
         copy.fregs = hart.fregs.clone();
         copy.csrs = hart.csrs.clone();
         copy.tag_random = hart.tag_random;
-        copy.reserve_valid = hart.reserve_valid;
-        copy.reserve_addr = hart.reserve_addr;
-        copy.reserve_size = hart.reserve_size;
+        copy.reservation = hart.reservation;
         Self {
             recorder: Recorder::new(&copy),
             hart: copy,
@@ -809,7 +807,7 @@ impl Reference for HartReference {
         *mip = (*mip & !MIP_LCOFIP) | (commit.irq & MIP_LCOFIP);
         self.hart.csrs.stimecmp_line = commit.stimecmp_line;
         if is_failed_sc(commit) {
-            self.hart.reserve_valid = false;
+            self.hart.reservation = None;
         }
 
         let pbmte = |hart: &Hart| hart.csrs.regs[MENVCFG as usize] & MENVCFG_PBMTE;
@@ -884,9 +882,7 @@ impl Reference for HartReference {
         for i in (0..8).filter(|i| bytes >> i & 1 != 0) {
             self.write_memory(paddr + i, &[(data >> (8 * i)) as u8]);
         }
-        if self.hart.reserve_addr & !(LINE - 1) == paddr & !(LINE - 1) {
-            self.hart.reserve_valid = false;
-        }
+        self.hart.invalidate_reservation(paddr, LINE);
     }
 
     fn translate_as_hart(&mut self, made: &[Translation], walked: &HashMap<u64, Vec<u64>>) {

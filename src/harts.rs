@@ -66,7 +66,7 @@ impl Harts {
         let hart = self.current();
         hart.bus = bus;
         // The others may have written there.
-        hart.reserve_valid = false;
+        hart.reservation = None;
     }
 
     pub fn count(&self) -> usize {

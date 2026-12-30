@@ -66,7 +66,7 @@ impl Hart {
                         // is valid or an enabled interrupt is already pending (WFI rules).
                         let woke = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
                         // A narrowed hart never waits, so it has nothing to trap.
-                        if self.reserve_valid && !woke && self.csrs.isa.is_none() {
+                        if self.reservation.is_some() && !woke && self.csrs.isa.is_none() {
                             // mstatus.TW=1 in any mode below M traps WRS.NTO with IllegalInstr.
                             if self.csrs.privilege < Privilege::Machine
                                 && (self.csrs.regs[MSTATUS as usize] & MSTATUS_TW) != 0
@@ -87,7 +87,7 @@ impl Hart {
                         // WRS.STO has a short implementation-defined timeout and is
                         // unaffected by mstatus.TW.
                         let woke = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
-                        if self.reserve_valid && !woke {
+                        if self.reservation.is_some() && !woke {
                             self.wait = Some(WaitState {
                                 kind: WaitKind::WrsSto,
                                 waited: 0,

@@ -32,9 +32,10 @@ impl Hart {
                 let paddr = self.translate(rs1, Access::Load)?;
                 self.regs
                     .set(instr.rd(), if size == 4 { sext32(val) } else { val });
-                self.reserve_size = size;
-                self.reserve_addr = paddr;
-                self.reserve_valid = true;
+                self.reservation = Some(Reservation {
+                    address: paddr,
+                    size,
+                });
             }
             FUNCT5_SC => {
                 let size = amo_size()?;
@@ -45,13 +46,11 @@ impl Hart {
                 // the reservation so a failing SC still reports page
                 // and access faults.
                 let paddr = self.check_store(rs1, size)?;
-                let reserve_valid = self.reserve_valid;
-                let reserve_addr = self.reserve_addr;
-                let reserve_size = self.reserve_size;
-                self.reserve_valid = false;
-                self.reserve_addr = 0;
-                self.reserve_size = 0;
-                if reserve_valid && reserve_size == size && (reserve_addr & !7) == (paddr & !7) {
+                if self
+                    .reservation
+                    .take()
+                    .is_some_and(|r| r.matches(paddr, size))
+                {
                     self.store(rs1, size, rs2)?;
                     self.regs.set(instr.rd(), 0);
                 } else {

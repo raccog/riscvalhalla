@@ -55,6 +55,18 @@ impl Pinned {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Reservation {
+    pub address: u64,
+    pub size: u64,
+}
+
+impl Reservation {
+    fn matches(self, address: u64, size: u64) -> bool {
+        self.size == size && self.address & !7 == address & !7
+    }
+}
+
 pub struct Hart {
     pub bus: Bus,
     /// Whose interrupt lines of the CLINT and PLIC it looks at.
@@ -69,9 +81,7 @@ pub struct Hart {
     pub pinned: Vec<Pinned>,
     pub halted: bool,
 
-    pub reserve_valid: bool,
-    pub reserve_addr: u64,
-    pub reserve_size: u64,
+    pub reservation: Option<Reservation>,
 
     pub trapped: bool,
     pub last_trap: Option<Trap>,
@@ -94,6 +104,13 @@ impl Default for Hart {
 }
 
 impl Hart {
+    pub(crate) fn invalidate_reservation(&mut self, address: u64, line_size: u64) {
+        let mask = !(line_size - 1);
+        if self.reservation.is_some_and(|r| r.address & mask == address & mask) {
+            self.reservation = None;
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             bus: Bus::new(),
@@ -105,9 +122,7 @@ impl Hart {
             tlb: Tlb::new(),
             pinned: Vec::new(),
             halted: false,
-            reserve_valid: false,
-            reserve_addr: 0,
-            reserve_size: 0,
+            reservation: None,
             trapped: false,
             last_trap: None,
             tag_random: TAG_RANDOM_SEED,
@@ -167,9 +182,7 @@ impl Hart {
         self.tlb.reset();
         self.bus.reset_devices();
         self.halted = false;
-        self.reserve_valid = false;
-        self.reserve_addr = 0;
-        self.reserve_size = 0;
+        self.reservation = None;
         self.trapped = false;
         self.last_trap = None;
         self.tag_random = TAG_RANDOM_SEED;
@@ -832,8 +845,8 @@ impl Hart {
             let irq_pending: bool = (self.csrs.effective_mip() & self.csrs.regs[MIE as usize]) != 0;
             let (woke, max_wait) = match wait.kind {
                 WaitKind::Wfi => (irq_pending, WFI_MAX_WAIT),
-                WaitKind::WrsNto => (!self.reserve_valid || irq_pending, WFI_MAX_WAIT),
-                WaitKind::WrsSto => (!self.reserve_valid || irq_pending, WRS_STO_MAX_WAIT),
+                WaitKind::WrsNto => (self.reservation.is_none() || irq_pending, WFI_MAX_WAIT),
+                WaitKind::WrsSto => (self.reservation.is_none() || irq_pending, WRS_STO_MAX_WAIT),
             };
             if woke || wait.waited >= max_wait {
                 self.wait = None;
@@ -2203,7 +2216,7 @@ mod tests {
         hart.regs.set(1, 0xabcd_0000_0000_0100);
         hart.regs.set(2, 5);
         run(&mut hart, lr).unwrap();
-        assert_eq!(hart.reserve_addr, 0x100);
+        assert_eq!(hart.reservation.unwrap().address, 0x100);
         hart.regs.set(1, 0x1234_0000_0000_0100);
         run(&mut hart, sc).unwrap();
         assert_eq!(hart.regs.get(3), 0);
@@ -3745,9 +3758,10 @@ mod tests {
                 hart.csrs.regs[MSTATUS as usize] |= MSTATUS_TW;
             }
             if reserved {
-                hart.reserve_valid = true;
-                hart.reserve_addr = 0x8000_0800;
-                hart.reserve_size = 4;
+                hart.reservation = Some(Reservation {
+                    address: 0x8000_0800,
+                    size: 4,
+                });
             }
             hart.sync_bus_state();
             hart
@@ -3823,7 +3837,7 @@ mod tests {
             assert_eq!(hart.csrs.regs[MINSTRET as usize], 1);
             assert_eq!(hart.csrs.regs[MCYCLE as usize], WRS_STO_MAX_WAIT + 2);
             // Short timeout retirement preserves the reservation.
-            assert!(hart.reserve_valid);
+            assert!(hart.reservation.is_some());
         }
 
         // 4. Clearing the reservation wakes a stalled WRS.NTO immediately.
@@ -3834,7 +3848,7 @@ mod tests {
             hart.step();
             assert!(hart.is_waiting());
             assert_eq!(hart.pc, 0x8000_0000);
-            hart.reserve_valid = false;
+            hart.reservation = None;
             hart.step();
             assert!(!hart.is_waiting());
             assert_eq!(hart.pc, 0x8000_0004);
