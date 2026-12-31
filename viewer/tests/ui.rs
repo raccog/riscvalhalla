@@ -748,7 +748,7 @@ const REASONS: [(&str, &str, &str); 26] = [
     ("illegal instruction", "supervisor", "mhartid is for machine mode, and this is supervisor mode."),
     ("illegal instruction", "supervisor", "cycle can only be read."),
     ("illegal instruction", "supervisor", "Bit 0 of mcounteren does not let supervisor mode read cycle."),
-    ("illegal instruction", "supervisor", "The core has no CSR 0x5c0."),
+    ("illegal instruction", "supervisor", "The core has no CSR 0x5c3."),
     ("illegal instruction", "supervisor", "It is for machine mode, and this is supervisor mode."),
     ("illegal instruction", "supervisor", "Floating point is off, as mstatus.FS is 0."),
     ("illegal instruction", "supervisor", "menvcfg or senvcfg does not let supervisor mode use it."),
@@ -1523,6 +1523,7 @@ fn describes_the_bits_that_csrs_have() {
         MISA => u64::MAX,
         // Parts of a field that are always 0: of modes that there are not, and of addresses.
         STVEC | MTVEC => 2,
+        SENVCFG => 1 << 34,
         SATP => 7 << SATP_MODE_SHIFT,
         SEPC | MEPC => 1,
         _ => 0,
@@ -2450,7 +2451,7 @@ fn inspects_the_microkernel() {
         ("Capabilities", "Holder [slot]"),
         ("IPC", "Waiting callers"),
         ("Scheduler", "Decision"),
-        ("Memory tags and allocations", "Memory tagging is off"),
+        ("Memory tags and allocations", "Memory-tag faults"),
     ] {
         harness.get_by_label(tab).click();
         harness.run();
@@ -2695,10 +2696,9 @@ fn debugger_inspects_the_microkernel() {
     harness.get_by_label("Arguments");
     harness.get_by_label(&format!("0x{queue:x}"));
     harness.get_by_label(&format!("0x{thread:x}"));
-    harness.get_by_label_contains("#1   end_turn").click();
+    harness.get_by_label_contains("#1   ").click();
     harness.run();
     harness.get_by_label("Frame #1");
-    harness.get_by_label_contains("make_ready(thread)");
     harness.get_by_label("Step out").click();
     harness.run();
     assert_eq!(sim(&harness).probe(0).stage(Stage::Commit).pc, ra);

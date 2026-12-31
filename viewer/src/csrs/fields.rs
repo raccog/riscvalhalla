@@ -113,6 +113,13 @@ pub(super) const MSTATUS_FIELDS: &[Field] = &[
     bits(34, 2, "SXL", "Width of supervisor mode", |_| {
         "64 bits, which cannot be changed.".into()
     }),
+    flag(
+        40,
+        "MTAG_I",
+        "Inhibit memory tagging under MPRV",
+        "MPRV accesses in user mode check memory tags when tagging is on.",
+        "MPRV accesses in user mode skip memory tag checks.",
+    ),
     SD,
 ];
 
@@ -205,7 +212,7 @@ fn to_whom(now: &Now, is_interrupt: bool, cause: u8) -> String {
 pub(super) const MEDELEG_FIELDS: &[Field] = delegated![
     0 false "0", 1 false "1", 2 false "2", 3 false "3", 4 false "4", 5 false "5",
     6 false "6", 7 false "7", 8 false "8", 9 false "9", 12 false "12", 13 false "13",
-    15 false "15",
+    15 false "15", 18 false "18",
 ];
 pub(super) const MIDELEG_FIELDS: &[Field] = delegated![
     1 true "SSI", 5 true "STI", 9 true "SEI", 13 true "LCOFI",

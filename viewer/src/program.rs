@@ -263,14 +263,14 @@ impl Skip {
     }
 
     fn start(program: Rc<Program>, config: &Config, until: Until) -> Result<Self, String> {
-        if config.zimt {
-            return Err(
-                "Memory tagging requires starting on the RTL cores. Skip is unavailable.".into(),
-            );
-        }
         let mut first = program.system(config.harts)?;
         if first.csrs.isa.is_none() {
             first.csrs.narrow(IsaSubset::RTL);
+        }
+        if config.zimt {
+            first.csrs.enable_zimt();
+        } else {
+            first.csrs.disable_zimt();
         }
         Ok(Self {
             harts: Harts::new(first, config.harts),

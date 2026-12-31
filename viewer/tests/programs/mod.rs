@@ -83,7 +83,7 @@ pub const TRAPS: [u32; 121] = [
     0xf1402573, // csrr a0, mhartid
     0xc0051073, // csrw cycle, a0
     0xc0002573, // csrr a0, cycle
-    0x5c002573, // csrr a0, 0x5c0
+    0x5c302573, // csrr a0, 0x5c3
     0x30200073, // mret
     0x02a57553, // fadd.d fa0, fa0, fa0
     0x0040200f, // cbo.zero (zero)

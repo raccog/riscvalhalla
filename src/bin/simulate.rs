@@ -14,11 +14,12 @@ const DEFAULT_MAX_STEPS: u64 = 50_000;
 const DEFAULT_ARCH_MAX_STEPS: u64 = 500_000;
 
 const USAGE: &str = "\
-Usage: simulate [--isa rva22|rtl] [--zimt] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
+Usage: simulate [--isa rva22|rtl] [--no-zimt] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>
 
 Options:
   --isa <name>            Trap on what this ISA lacks (default: rva22)
-  --zimt                  Add memory tagging for U-mode, which is still a draft
+  --no-zimt               Disable memory tagging for U-mode (needed for --lockstep spike)
+  --zimt                  Enable memory tagging for U-mode (the default)
   --trace                 Print each step
   --commits               Print each step in the format of Spike's --log-commits
   --lockstep <reference>  Repeat each step on a reference and stop at the first
@@ -37,7 +38,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut isa = None;
-    let mut zimt = false;
+    let mut zimt = true;
     let mut trace = false;
     let mut commits = false;
     let mut lockstep = None;
@@ -53,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--isa requires a name".to_string())?;
                 isa = IsaSubset::from_name(&raw)?;
             }
+            "--no-zimt" => zimt = false,
             "--zimt" => zimt = true,
             "--trace" => trace = true,
             "--commits" => commits = true,
@@ -166,6 +168,8 @@ fn main() -> ExitCode {
     }
     if args.zimt {
         hart.csrs.enable_zimt();
+    } else {
+        hart.csrs.disable_zimt();
     }
     if let Err(err) = hart.load_elf(&elf) {
         eprintln!("ERROR: {err}");

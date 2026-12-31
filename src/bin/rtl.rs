@@ -17,7 +17,8 @@ Options:
   --latency <N>    Make memory answer after N cycles
   --harts <N>      Run it on up to 4 cores
   --no-caches      Run the core without its caches
-  --zimt           Give the core memory tagging
+  --no-zimt        Disable memory tagging (needed for Zimop arch tests and --spike)
+  --zimt           Enable memory tagging (the default)
   --vcd <file>     Write a waveform
   --spike          Check against Spike instead (needs --features spike)
   --unchecked      Check against nothing
@@ -48,6 +49,7 @@ fn parse_args() -> Result<Args, String> {
             "--harts" => options.harts = number(value()?)? as usize,
             "--latency" => options.latency = number(value()?)?,
             "--no-caches" => options.no_caches = true,
+            "--no-zimt" => options.zimt = false,
             "--zimt" => options.zimt = true,
             "--vcd" => options.vcd = Some(value()?.into()),
             "--max-steps" => max_steps = number(value()?)?,

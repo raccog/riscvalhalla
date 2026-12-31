@@ -176,6 +176,7 @@ impl Csrs {
         csrs.implement(CsrEntry::new(TDATA2, 0, u64::MAX, u64::MAX));
 
         csrs.reset();
+        csrs.enable_zimt();
         csrs
     }
 
@@ -185,6 +186,7 @@ impl Csrs {
 
     /// Leaves only the CSRs and fields of `isa`, and resets them all.
     pub fn narrow(&mut self, isa: IsaSubset) {
+        let was_zimt = self.zimt;
         // cycle, time and instret, and with Sscofpmf the hpmcounters.
         let counters: u64 = if isa.b { COUNTEREN_MASK } else { 0b111 };
         let mut mstatus = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV | MSTATUS_TW;
@@ -270,11 +272,14 @@ impl Csrs {
             });
         }
         self.reset();
+        self.zimt = false;
+        if was_zimt && isa.s {
+            self.enable_zimt();
+        }
     }
 
-    /// Adds memory tagging for U-mode, with 4-bit tags. It is a draft, and changes what
-    /// a MOP.RR.1 does even while tagging is off, so a hart does not have it unless asked.
-    /// Comes after `narrow`.
+    /// Adds memory tagging for U-mode, with 4-bit tags. On by default in `Csrs::new`; call
+    /// `disable_zimt` when running Zimop arch tests or lockstep against Spike.
     pub fn enable_zimt(&mut self) {
         self.zimt = true;
         self.implement(CsrEntry::new(SVITTU, 0, !(PAGE_SIZE - 1), u64::MAX));
@@ -292,6 +297,26 @@ impl Csrs {
             let entry = self.table.get_mut(&addr).expect("Zimt needs S-mode");
             entry.write_mask |= bits;
             entry.read_mask |= bits;
+        }
+    }
+
+    /// Removes memory tagging CSRs and fields (for Zimop arch tests and Spike lockstep).
+    pub fn disable_zimt(&mut self) {
+        self.zimt = false;
+        for addr in [SVITTU, SENVMTAGEXCLUDE0, SENVMTAGEXCLUDE1] {
+            self.table.remove(&addr);
+            self.regs[addr as usize] = 0;
+        }
+        for (addr, bits) in [
+            (SENVCFG, SENVCFG_MT_MODE_MASK),
+            (MSTATUS, MSTATUS_MTAG_I),
+            (MEDELEG, 1 << Exception::SoftwareCheck as u64),
+        ] {
+            if let Some(entry) = self.table.get_mut(&addr) {
+                entry.write_mask &= !bits;
+                entry.read_mask &= !bits;
+            }
+            self.regs[addr as usize] &= !bits;
         }
     }
 }

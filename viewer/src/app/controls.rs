@@ -138,13 +138,12 @@ impl App {
             let hint = "Lets the simulator take the program on from here until a core gets \
                         there. That is hundreds of times as fast as the RTL core, which goes on \
                         from there with empty caches.";
-            let skip_to = ui.add_enabled(can_run_to && !self.config.zimt, Button::new("Skip to"));
+            let skip_to = ui.add_enabled(can_run_to, Button::new("Skip to"));
             if skip_to.on_hover_text(hint).clicked() {
                 self.skip_to_target();
             }
             let hint = "The same from the start of the program";
-            let can_skip =
-                loaded && !self.config.zimt && !running && !self.target.trim().is_empty();
+            let can_skip = loaded && !running && !self.target.trim().is_empty();
             let skip = ui.add_enabled(can_skip, Button::new("Skip from start"));
             if skip.on_hover_text(hint).clicked() {
                 self.skip_from_start();

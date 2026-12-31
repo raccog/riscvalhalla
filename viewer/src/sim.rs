@@ -61,7 +61,7 @@ impl Default for Config {
             latency: DEFAULT_LATENCY,
             caches: true,
             check: false,
-            zimt: false,
+            zimt: true,
         }
     }
 }
@@ -278,9 +278,6 @@ impl Sim {
     /// for a few cycles, until none has made only a part of an instruction's accesses. What
     /// was typed for later cycles they get now.
     pub fn hand_back(&mut self) -> Result<Harts, String> {
-        if self.config.zimt {
-            return Err("Cannot skip with memory tagging enabled.".into());
-        }
         let start = self.cycles();
         while !can_hand_back(&self.core) {
             if self.ended.is_some() || self.cycles() - start > STEP_LIMIT {

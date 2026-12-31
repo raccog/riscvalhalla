@@ -43,8 +43,8 @@ pub const OPTIONS_HELP: &str = "\
                             writes is in it at once
   --dram-mb <N>             DRAM size in MiB (default: 256)
   --isa <name>              rva22 or rtl, which traps on the rest (default: rva22)
-  --zimt                    Add memory tagging for U-mode, a draft that Linux does not
-                            know of
+  --no-zimt                 Disable memory tagging for U-mode (needed for --lockstep spike)
+  --zimt                    Enable memory tagging for U-mode (the default)
   --harts <N>               How many harts, up to 4 (default: 1); Linux has to be built
                             with SMP=1 to use the others
   --max-steps <N>           Stop after N instructions (default: unlimited)
@@ -100,7 +100,7 @@ impl Default for Options {
             card: None,
             dram_size: LINUX_DRAM_SIZE,
             isa: None,
-            zimt: false,
+            zimt: true,
             harts: 1,
             max_steps: None,
             input: Vec::new(),
@@ -146,6 +146,7 @@ impl Options {
                     .ok_or_else(|| "--dram-mb overflow".to_string())?;
             }
             "--isa" => self.isa = IsaSubset::from_name(&value()?)?,
+            "--no-zimt" => self.zimt = false,
             "--zimt" => self.zimt = true,
             "--harts" => {
                 let harts = number(value()?)? as usize;
@@ -386,6 +387,8 @@ pub fn run(
         }
         if options.zimt {
             hart.csrs.enable_zimt();
+        } else {
+            hart.csrs.disable_zimt();
         }
         attach_board_devices(&mut hart, options)?;
         Machine::new(hart, options)

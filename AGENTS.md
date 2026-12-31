@@ -230,7 +230,7 @@ below.
 - `src/commit.rs`, `src/lockstep.rs`, `src/spike.rs`, `src/spike_shim.cpp`,
   `tests/lockstep.rs` — lockstep comparison; see "Lockstep" below.
 - `src/bin/simulate.rs` — standalone CLI runner
-  (`simulate [--zimt] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>`)
+  (`simulate [--no-zimt] [--trace] [--commits] [--lockstep spike|self] [--max-steps N] <elf>`)
   for both suites. Detects an arch test by the `.text.rvmodel` section, uses
   `platform::setup_arch_platform` or `platform::add_dram`, reads console output
   from the bus `Uart16550`, and checks the HTIF `.tohost` word.
@@ -263,15 +263,16 @@ below.
 
 ## Memory tagging
 
-`--zimt` (`simulate`, `run`, `linux` and `rtl`), or `Csrs::enable_zimt` after any `narrow`, adds the
-draft Zimt extension v0.51 with 4-bit tags kept in a table in virtual memory (Svatag).
-Only U-mode's loads and stores are checked, and precisely. There is no 7-bit mode, and
-no tagging for S-mode or M-mode. The RTL core has it too, where its input `zimt` is 1.
+The simulator, RTL core (`RtlOptions::default`), `soc.sv` (`ZIMT = 1`), `viewer`, `simulate`,
+`run`, `linux`, and `rtl` all enable the draft Zimt extension v0.51 by default, with 4-bit tags
+kept in a table in virtual memory (Svatag). Only U-mode's loads and stores are checked, and
+precisely. There is no 7-bit mode, and no tagging for S-mode or M-mode. The RTL core has it
+where its input `zimt` is 1.
 
-It is off by default, and not among the extensions listed below, since ADDTAG changes what
-a Zimop instruction does even where tagging is off, and neither Spike nor Sail has it. So
-no arch test covers it, and `--lockstep spike` refuses it. `tests/zimt.rs` has
-the rules of the draft instead.
+Pass `--no-zimt` (or call `Csrs::disable_zimt` / set `zimt: false`) to turn it off, which is
+needed for Zimop arch tests (ADDTAG changes what `MOP.RR.1` does even while tagging is off) and
+for `--lockstep spike` (neither Spike nor Sail has Zimt). `tests/zimt.rs` covers the rules of
+the draft.
 
 The draft has no numbers for the CSRs or the bit in PTEs. Here `svittu` is `0x5c0`,
 `senvmtagexclude0` and `1` are `0x5c1` and `0x5c2`, and MTAG is bit 58 of a leaf. Expect
@@ -283,7 +284,8 @@ to check. On a page of code, MTAG instead exempts the accesses that its instruct
 A wrong tag is a software-check exception (cause 18) with 4 in `stval`.
 
 In the core, `zimt` is a constant: `soc.sv` has a parameter `ZIMT` for it, 1 by default, and
-the test bench has `RtlOptions::zimt`, off by default since the arch tests expect Zimop.
+the test bench has `RtlOptions::zimt`, also `true` by default (tests for arch-test/Zimop and
+Spike set `zimt: false`).
 
 - The memory stage does the checks, in a state machine (`TAG_PAGES` and on) that an
   instruction goes through before its access is made as ever. Each page of the access is
@@ -305,7 +307,8 @@ the test bench has `RtlOptions::zimt`, off by default since the arch tests expec
   `harts_set_tags_in_one_byte` and `walks_wait_for_settag`.
 - `tests/soc/tags.c` uses tags on two cores, with and without paging. `make soc-smp-tests` and
   `make fpga-tests` run it.
-- `rtl::handover` refuses a hart with memory tagging.
+- `rtl::handover` transfers `svittu`, `senvmtagexclude0`, `senvcfg.MT_MODE`, `mstatus.MTAG_I`,
+  and `medeleg` bit 18 alongside the other CSRs when memory tagging is enabled.
 
 ## Lockstep
 

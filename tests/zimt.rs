@@ -203,6 +203,7 @@ impl Machine {
 #[test]
 fn csrs_exist_only_when_asked_for() {
     let mut csrs = Csrs::new();
+    csrs.disable_zimt();
     csrs.write(SENVCFG, u64::MAX).unwrap();
     assert_eq!(csrs.read(SENVCFG), Ok(SENVCFG_WRITE_MASK));
     for addr in [SVITTU, SENVMTAGEXCLUDE0, SENVMTAGEXCLUDE1] {
@@ -210,7 +211,6 @@ fn csrs_exist_only_when_asked_for() {
     }
 
     let mut csrs = Csrs::new();
-    csrs.enable_zimt();
     let mode = |csrs: &Csrs| csrs.read(SENVCFG).unwrap() & SENVCFG_MT_MODE_MASK;
     // The reserved mode and the one for 7-bit tags leave what was there.
     for old in [0, SENVCFG_MT_MODE_4] {
@@ -250,6 +250,7 @@ fn instructions_without_tagging() {
     let pointer = 0x1234_5678_9abc_def0;
     // Without Zimt they are Zimop's, and write 0.
     let mut plain = SingleHart::new();
+    plain.csrs.disable_zimt();
     plain.bus.add_ram(RAM, 0x1000);
     plain
         .bus

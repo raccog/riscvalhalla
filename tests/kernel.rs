@@ -78,11 +78,10 @@ fn system(elf: &Elf) -> SingleHart {
     system
 }
 
-/// The same with memory tagging in the harts. The kernel has to do without it too, so most tests
-/// have none.
-fn system_with_tags(elf: &Elf) -> SingleHart {
+/// The same without memory tagging in the harts, to verify the no-tagging fallback path.
+fn system_without_tags(elf: &Elf) -> SingleHart {
     let mut system = system(elf);
-    system.csrs.enable_zimt();
+    system.csrs.disable_zimt();
     system
 }
 
@@ -300,11 +299,7 @@ impl Session {
     }
 
     fn with_card(card: Option<SdCard>) -> Self {
-        let mut system = system(&load("kernel-login.elf"));
-        // As on the board. Without a card it is tested without tagging too.
-        if card.is_some() {
-            system.csrs.enable_zimt();
-        }
+        let system = system(&load("kernel-login.elf"));
         Self::with_system(system, card)
     }
 
@@ -453,7 +448,7 @@ fn runs_commands() {
         "id        vendor 0x0, arch 0x1, imp 0x0",
         "cores     2",
         "paging    Sv39, 4 KiB pages",
-        "tagging   none",
+        "tagging   Zimt (4-bit)",
         "timer     1.2 MHz",
         "uart      16550 at 0x10000000, IRQ 10",
         "ethernet  none",
@@ -511,9 +506,9 @@ fn runs_commands() {
 /// entropy ring oscillators, SD card volume, and board secret.
 #[test]
 fn shows_hardware_details() {
-    // One core, with simulated Ethernet and 12 MHz timer.
+    // One core, with memory tagging disabled, simulated Ethernet, and 12 MHz timer.
     let elf = load("kernel-simulated.elf");
-    let mut one_core = system(&elf);
+    let mut one_core = system_without_tags(&elf);
     setup_linux_platform(&mut one_core, 1, None);
     let mut harts = Harts::new(one_core, 1);
     run_until(&mut harts, "prompt", has_said(READY));
@@ -533,9 +528,9 @@ fn shows_hardware_details() {
         assert!(hw.lines().any(|got| got == line), "missing {line:?} in:\n{hw}");
     }
 
-    // Two cores, with memory tagging, SD card, ring oscillators (two stuck), and board secret.
+    // Two cores, with default memory tagging, SD card, ring oscillators (two stuck), and secret.
     let (disk, _) = volume("hw");
-    let mut sys = system_with_tags(&load("kernel-login.elf"));
+    let mut sys = system(&load("kernel-login.elf"));
     let mut rings = RingModel::new(7);
     rings.set_pattern("0=0").unwrap();
     rings.set_pattern("1=1").unwrap();
@@ -684,7 +679,7 @@ fn runs_programs() {
 #[test]
 fn runs_programs_with_tags() {
     for tagging in [false, true] {
-        let start = if tagging { system_with_tags } else { system };
+        let start = if tagging { system } else { system_without_tags };
         let mut session = Session::with_system(start(&load("kernel-login.elf")), None);
         session.run(&format!("{}\r", password()));
         let caps = session.says("caps");
@@ -985,7 +980,7 @@ fn volume_with_std(name: &str) -> Volume {
 fn checks(name: &str, arguments: &[&str]) {
     for tagging in [false, true] {
         let volume = volume_with_std(name);
-        let start = if tagging { system_with_tags } else { system };
+        let start = if tagging { system } else { system_without_tags };
         let system = start(&load("kernel-login.elf"));
         let mut session = Session::with_system(system, Some(volume.card()));
         session.run(&format!("{}\r", password()));
@@ -1022,7 +1017,7 @@ fn std_has_memory_for_long() {
 fn run_programs_with_std(name: &str, tagging: bool) {
     const WELL: &str = "all is as it should be\n";
     let volume = volume_with_std(name);
-    let start = if tagging { system_with_tags } else { system };
+    let start = if tagging { system } else { system_without_tags };
     let system = start(&load("kernel-login.elf"));
     let mut session = Session::with_system(system, Some(volume.card()));
     session.run(&format!("{}\r", password()));
@@ -1135,7 +1130,7 @@ fn std_serves_visitors() {
     }
     volume.put(&file(3000), "/data/visits/index.html");
     volume.put(&file(50_000), "/data/visits/a/large");
-    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let system = system(&load("kernel-visitors.elf"));
     let mut session = Session::with_system(system, Some(volume.card()));
     session.run(&format!("{}\r", password()));
 
@@ -1441,7 +1436,7 @@ fn serves_files_to_visitors() {
     volume.put(&file(3000), "/data/web/index.html");
     volume.put(&file(50_000), "/data/web/a/large");
 
-    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let system = system(&load("kernel-visitors.elf"));
     let mut session = Session::with_system(system, Some(volume.card()));
     session.run(&format!("{}\r", password()));
     let ports = |session: &mut Session| {
@@ -2395,8 +2390,8 @@ program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
             let start = move || {
                 let elf = load(&format!("kernel-{scenario}.elf"));
                 match tagging {
-                    true => system_with_tags(&elf),
-                    false => system(&elf),
+                    true => system(&elf),
+                    false => system_without_tags(&elf),
                 }
             };
             let expected = &*format!("{BEFORE}{expected}").leak();
@@ -2440,7 +2435,7 @@ fn maps_tags() {
     const TABLE: u64 = 248 << 30;
     let elf = load("kernel-tags.elf");
     for tagging in [false, true] {
-        let start = if tagging { system_with_tags } else { system };
+        let start = if tagging { system } else { system_without_tags };
         let mut harts = Harts::new(start(&elf), 2);
         run_until(&mut harts, "in user mode", |hart, _| in_program(hart, 1));
         let (hart, bus) = harts.current_with_bus();

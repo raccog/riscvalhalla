@@ -48,6 +48,8 @@ fn run(tests_dir: &str, rel_path: &str, isa: Option<IsaSubset>) {
         .addr;
 
     let mut hart = SingleHart::new();
+    // Zimop arch tests expect MOP.RR.1 to write 0 rather than Zimt's ADDTAG.
+    hart.csrs.disable_zimt();
     hart.load_elf(&elf)
         .unwrap_or_else(|e| panic!("{rel_path}: failed to map ELF: {e}"));
     setup_arch_platform(&mut hart);

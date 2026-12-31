@@ -33,6 +33,8 @@ fn options(no_caches: bool, stall_seed: Option<u64>) -> RtlOptions {
         no_caches,
         stall_seed,
         spike: with_spike(),
+        // Arch tests check Zimop's MOP.RR.1 == 0 and Spike lacks Zimt; tagging tests set true.
+        zimt: false,
         ..RtlOptions::default()
     }
 }

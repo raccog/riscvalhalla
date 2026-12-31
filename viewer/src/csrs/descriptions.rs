@@ -92,7 +92,31 @@ pub(super) const CSRS: &[Csr] = &[
                 }
                 .into()
             }),
+            bits(34, 2, "MT_MODE", "Memory tagging", |now| {
+                match now.field {
+                    0 => "Off: user mode loads and stores do not check memory tags.",
+                    2 => "4-bit memory tags are checked in user mode when PMM is also on.",
+                    _ => "Reserved or unsupported.",
+                }
+                .into()
+            }),
         ],
+    },
+    Csr {
+        addr: SVITTU,
+        title: "Supervisor user tag table",
+        text: "Virtual base address of user mode's Svatag memory tag table.",
+        fields: &[bits(12, 52, "BASE", "Table base", |now| {
+            format!("The tag table begins at {:x}.", now.whole)
+        })],
+    },
+    Csr {
+        addr: SENVMTAGEXCLUDE0,
+        title: "Supervisor tag exclusion mask",
+        text: "Which 4-bit tags GENTAG must not generate.",
+        fields: &[bits(0, 16, "MASK", "Excluded tags", |now| {
+            format!("Bit mask {:#06x} of excluded 4-bit tags.", now.field)
+        })],
     },
     Csr {
         addr: SSCRATCH,

@@ -45,7 +45,7 @@ const HANG_CYCLES: u64 = 10_000;
 /// read then, and this often in case the core changes one when it should not.
 const CSR_SCAN_INTERVAL: u64 = 64;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RtlOptions {
     /// Makes memory take a random number of cycles to take a request and to
     /// answer it, from this seed. Without it it does so at once.
@@ -62,8 +62,23 @@ pub struct RtlOptions {
     pub unchecked: bool,
     /// Cores: 1 at least, and if this is 0. More than one need their caches.
     pub harts: usize,
-    /// Gives the cores memory tagging, as `Csrs::enable_zimt` does the simulator.
+    /// Gives the cores memory tagging, as `Csrs::enable_zimt` does the simulator (default: true).
     pub zimt: bool,
+}
+
+impl Default for RtlOptions {
+    fn default() -> Self {
+        Self {
+            stall_seed: None,
+            latency: 0,
+            no_caches: false,
+            vcd: None,
+            spike: false,
+            unchecked: false,
+            harts: 0,
+            zimt: true,
+        }
+    }
 }
 
 const BOOT_ROM_BASE: u64 = 0x1000;
@@ -223,6 +238,8 @@ impl RtlCore {
             system.csrs.narrow(IsaSubset::from_misa(csrs[&MISA]));
             if options.zimt {
                 system.csrs.enable_zimt();
+            } else {
+                system.csrs.disable_zimt();
             }
             system.csrs.regs[MHARTID as usize] = hart as u64;
             let state = ArchState::of(system);

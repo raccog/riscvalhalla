@@ -103,7 +103,7 @@ impl SpikeReference {
     /// Starts Spike with the registers, CSRs, and RAM of `hart`.
     pub fn new(hart: &SingleHart) -> Result<Self, String> {
         if hart.csrs.zimt {
-            return Err("Spike does not have Zimt".to_string());
+            return Err("Spike does not have Zimt (pass --no-zimt)".to_string());
         }
         match hart.csrs.isa {
             None => Self::with_isa(hart, ISA, "MSU"),

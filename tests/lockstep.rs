@@ -21,6 +21,8 @@ fn run(dir: &str, name: &str, set_up_platform: fn(&mut SingleHart), max_steps: u
         .header
         .addr;
     let mut hart = SingleHart::new();
+    // Spike does not implement Zimt.
+    hart.csrs.disable_zimt();
     hart.load_elf(&elf)
         .unwrap_or_else(|e| panic!("{name}: failed to map ELF: {e}"));
     set_up_platform(&mut hart);

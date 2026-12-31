@@ -16,7 +16,8 @@ Options:
   --harts <N>      Cores, up to 3 (default: 1)
   --latency <N>    Cycles that memory takes to answer (default: 16)
   --no-caches      Run the core without its caches
-  --zimt           Enable memory tagging (ELF from reset, without skips)
+  --no-zimt        Disable memory tagging
+  --zimt           Enable memory tagging (the default)
   --check          Compare every instruction with the simulator (slower)
   --from <place>   Let the simulator run up to a function or address, which is hundreds of
                    times as fast, and begin there
@@ -48,6 +49,7 @@ fn parse_args() -> Result<Args, String> {
             "--harts" => config.harts = number(value()?)? as usize,
             "--latency" => config.latency = number(value()?)?,
             "--no-caches" => config.caches = false,
+            "--no-zimt" => config.zimt = false,
             "--zimt" => config.zimt = true,
             "--check" => config.check = true,
             "--from" => place = Some(Place::Code(value()?)),
@@ -61,9 +63,6 @@ fn parse_args() -> Result<Args, String> {
     }
     if !(1..=3).contains(&config.harts) {
         return Err("--harts takes 1 to 3".into());
-    }
-    if config.zimt && (linux || place.is_some()) {
-        return Err("--zimt requires an ELF from reset, without --from or --after".into());
     }
     if !linux && !symbols.is_empty() {
         return Err("--symbols is for --linux".into());

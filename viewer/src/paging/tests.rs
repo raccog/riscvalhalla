@@ -111,7 +111,7 @@ fn goes_where_the_simulator_goes() {
     assert!(found > 1000, "{found}");
     assert_eq!(sizes.len(), 4, "{sizes:?}");
     // Everything that can be wrong.
-    assert_eq!(wrong.len(), 11, "{wrong:#?}");
+    assert_eq!(wrong.len(), 12, "{wrong:#?}");
     // And all that a page can refuse, or nothing.
     assert_eq!(refused.len(), 9, "{refused:#?}");
 }

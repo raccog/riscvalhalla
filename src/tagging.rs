@@ -1,5 +1,5 @@
 //! Memory tagging for U-mode: Zimt with 4-bit tags, which Svatag keeps in a table in
-//! virtual memory. Off unless `Csrs::enable_zimt` was called.
+//! virtual memory. On by default; `Csrs::disable_zimt` turns it off.
 //!
 //! This follows the draft at <https://github.com/riscv/riscv-memory-tagging>, v0.51. Each
 //! 16 bytes of memory, a chunk, have a tag. A pointer has one in its top four bits, which

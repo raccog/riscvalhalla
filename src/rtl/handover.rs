@@ -133,6 +133,11 @@ fn part(hart: &crate::Hart, at: u64) -> Option<Vec<u8>> {
         };
         code.extend([ld(T0, T1, value(new)), csrw(addr, T0)]);
     }
+    if hart.csrs.zimt {
+        for addr in [SVITTU, SENVMTAGEXCLUDE0] {
+            code.extend([ld(T0, T1, value(csr(addr))), csrw(addr, T0)]);
+        }
+    }
     for (i, x) in (0..).zip(hart.regs.snapshot()) {
         if ![0, T0, T1].contains(&i) {
             code.push(ld(i, T1, value(x)));
@@ -178,9 +183,7 @@ fn part(hart: &crate::Hart, at: u64) -> Option<Vec<u8>> {
 /// Makes a system for `RtlCore::new` whose cores go on where these harts are, or a few steps
 /// further on, and takes their bus. They must have been narrowed to what the core has.
 pub fn hand_over(harts: &mut Harts) -> Result<SingleHart, String> {
-    if harts.hart(0).csrs.zimt {
-        return Err("the state of memory tagging cannot be handed over".into());
-    }
+    let zimt = harts.hart(0).csrs.zimt;
     let at = |id: usize| ROM.start + (1 + id as u64) * PART;
     let mut parts = Vec::new();
     for _ in 0..SOON {
@@ -218,6 +221,9 @@ pub fn hand_over(harts: &mut Harts) -> Result<SingleHart, String> {
         hart: crate::Hart::new(),
         bus: harts.take_bus(),
     };
+    if !zimt {
+        system.csrs.disable_zimt();
+    }
     // It is there already if these harts have come from the RTL core.
     system.bus.insert_ram(ROM.start, vec![0; rom.len()]);
     let written = system.bus.dma_write_bytes(ROM.start, &rom);

@@ -88,9 +88,9 @@ directly in the simulator.
 `ISA=rtl` cuts the simulator, the Linux images and the arch tests down to exactly what the
 processor has. The two differ only in small things, which AGENTS.md lists.
 
-`--zimt` adds memory tagging by the draft [Zimt](https://github.com/riscv/riscv-memory-tagging)
-extension: a load or store in user mode traps if its pointer's tag is not that of the memory. It is
-off by default, as the draft can still change.
+Memory tagging by the draft [Zimt](https://github.com/riscv/riscv-memory-tagging) extension is on
+by default everywhere: a load or store in user mode traps if its pointer's tag is not that of the
+memory. Pass `--no-zimt` to turn it off (for instance with `--lockstep spike`).
 
 ## The processor
 
@@ -244,12 +244,11 @@ It keeps the last 256 events of each kind per core since the last skip or restar
 To see two memory-tag faults, run the heap test in the viewer and press **Run**.
 
     make target/kernel-heap.elf
-    make viewer ELF=target/kernel-heap.elf VIEWER_ARGS=--zimt
+    make viewer ELF=target/kernel-heap.elf
 
 **Memory tags and allocations** shows the pointer and memory tags at each mismatch.
 The heap sets tags on allocation and clears them on free. The viewer groups consecutive
-SETTAG writes, including any made directly by a program. With `--zimt` the RTL cores run
-from reset, since the simulator cannot hand off the tagging state.
+SETTAG writes, including any made directly by a program.
 
 ## Tests
 

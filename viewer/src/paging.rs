@@ -114,11 +114,13 @@ impl Entry {
             "is not valid"
         } else if self.has(PTE_W) && !self.has(PTE_R) {
             "is writable but not readable, which is reserved"
-        } else if self.has(PTE_RESERVED_MASK) {
+        } else if self.has(PTE_RESERVED_MASK & !PTE_MTAG) {
             "has a reserved bit set, of 60 to 54"
         } else if !self.is_page() {
             if level == 0 {
                 "is for another table, and there is no level below"
+            } else if self.has(PTE_MTAG) {
+                "is for a table, and must not have bit 58 (MTAG)"
             } else if self.has(PTE_U | PTE_A | PTE_D) {
                 "is for a table, and must not have U, A or D"
             } else if self.has(PTE_N | PTE_PBMT_MASK) {

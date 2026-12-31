@@ -62,7 +62,7 @@ pub(super) fn history(ui: &mut Ui, sim: &Sim, pane: Pane, link: &mut Option<Link
         .collect();
     allocations.sort_by_key(|(_, e)| std::cmp::Reverse(e.cycle));
     if !sim.config.zimt {
-        ui.label("Memory tagging is off. Start the viewer with --zimt to record tag faults and heap activity.");
+        ui.label("Memory tagging is off (--no-zimt). Restart without --no-zimt to record tag faults and heap activity.");
     } else {
         tagged_history(ui, sim, link);
     }
