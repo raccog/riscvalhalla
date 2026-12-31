@@ -72,6 +72,11 @@ impl Inbox {
         })
     }
 
+    /// True when the reader courier thread is not currently blocked on `slot::ENDPOINT`.
+    pub fn is_idle(&self) -> bool {
+        self.reader != Reader::Reads
+    }
+
     /// Lets the reader bring what is typed next.
     pub fn read_on(&mut self) {
         let sent = match self.reader {

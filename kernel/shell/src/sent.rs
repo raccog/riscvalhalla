@@ -30,6 +30,9 @@ const LONGEST_NAME: usize = 16;
 /// The root of what is on the card, and a slot for a file that is open only for one command.
 pub const ROOT: Directory = Directory(slot::FILES);
 pub const FILE: usize = 58;
+/// Shared 4 KiB buffer frame for bulk transfers with the file server (allocated on first use).
+pub const FILE_BUFFER: usize = 55;
+pub const FILE_BUF_VA: usize = abi::DEVICES.start + (1 << 20) + abi::files::BUFFER_SIZE;
 const PROGRAMS: &[u8] = b"programs/";
 
 struct Named {
@@ -49,6 +52,8 @@ pub struct Sent {
     /// Those that have pages. They get them for the first program that comes, as it takes the kernel a
     /// while to clear so many, and the serial shell never needs them.
     has_pages: [bool; FRAMES.len()],
+    /// Whether `FILE_BUFFER` has been allocated and mapped at `FILE_BUF_VA`.
+    has_file_buffer: bool,
 }
 
 impl Sent {
@@ -56,7 +61,22 @@ impl Sent {
         Self {
             places: [const { None }; FRAMES.len()],
             has_pages: [false; FRAMES.len()],
+            has_file_buffer: false,
         }
+    }
+
+    pub fn ensure_file_buffer(&mut self) -> bool {
+        if !self.has_file_buffer {
+            if retype(slot::MEMORY, kind::FRAME, FILE_BUFFER, 1).is_err() {
+                return false;
+            }
+            if map(FILE_BUFFER, FILE_BUF_VA, right::READ | right::WRITE).is_err() {
+                let _ = program::delete(FILE_BUFFER);
+                return false;
+            }
+            self.has_file_buffer = true;
+        }
+        true
     }
 
     fn place_of(&self, name: &[u8]) -> Option<usize> {
@@ -91,10 +111,27 @@ impl Sent {
             let _ = writeln!(Server, "it is larger than {} KiB", LONGEST >> 10);
             return None;
         }
+        let bulk = self.ensure_file_buffer() && file.attach_buffer(FILE_BUFFER).is_ok();
         let (place, bytes) = self.free()?;
         let mut at = 0;
         while at < size {
-            match file.read(at, &mut bytes[at..size]) {
+            let read = if bulk {
+                let want = (size - at).min(abi::files::BUFFER_SIZE);
+                match file.read_buffer(at, want) {
+                    Ok(count @ 1..) => {
+                        // SAFETY: `FILE_BUF_VA` is mapped READ|WRITE and `files` finished writing.
+                        let src = unsafe {
+                            core::slice::from_raw_parts(FILE_BUF_VA as *const u8, count)
+                        };
+                        bytes[at..at + count].copy_from_slice(src);
+                        Ok(count)
+                    }
+                    other => other,
+                }
+            } else {
+                file.read(at, &mut bytes[at..size])
+            };
+            match read {
                 Ok(count @ 1..) => at += count,
                 Ok(0) => return None,
                 Err(problem) => {
@@ -171,7 +208,7 @@ impl Sent {
             return Ok(false);
         }
         if let Some(path) = name.strip_prefix(b"/") {
-            return put_file(terminal, path);
+            return self.put_file(terminal, path);
         }
         if !is_name(name) {
             let _ = writeln!(
@@ -200,6 +237,7 @@ impl Sent {
             );
             return Ok(false);
         }
+        let use_buf = has_card && self.ensure_file_buffer();
         let Some((free, bytes)) = self.free() else {
             return Ok(false);
         };
@@ -221,7 +259,7 @@ impl Sent {
             return Ok(false);
         }
         if has_card {
-            if let Err(problem) = save(name, &bytes[..size]) {
+            if let Err(problem) = save(name, &bytes[..size], use_buf) {
                 let _ = writeln!(Server, "{problem}");
                 return Ok(false);
             }
@@ -239,6 +277,67 @@ impl Sent {
         }
         let _ = writeln!(Server, "{size} bytes, for run");
         Ok(true)
+    }
+
+    /// Straight to the card, as it can be larger than there is memory for.
+    fn put_file(&mut self, terminal: &mut Terminal, path: &[u8]) -> Result<bool, Ended> {
+        let mut size = 0;
+        let mut written = ROOT.create(&[path], FILE).map(|_| ());
+        if written.is_ok() {
+            let file = files::Writer(FILE);
+            let bulk = self.ensure_file_buffer() && file.attach_buffer(FILE_BUFFER).is_ok();
+            let received = if bulk {
+                let mut filled = 0usize;
+                let received = receive(terminal, |mut new| {
+                    while !new.is_empty() {
+                        let space = abi::files::BUFFER_SIZE - filled;
+                        let take = new.len().min(space);
+                        // SAFETY: `FILE_BUF_VA` is mapped READ|WRITE and not in use by `files`.
+                        unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (FILE_BUF_VA + filled) as *mut u8,
+                                take,
+                            )
+                            .copy_from_slice(&new[..take]);
+                        }
+                        filled += take;
+                        size += take;
+                        new = &new[take..];
+                        if filled == abi::files::BUFFER_SIZE {
+                            written = file.write_buffer(filled);
+                            filled = 0;
+                            if written.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                if received.is_ok() && written.is_ok() && filled > 0 {
+                    written = file.write_buffer(filled);
+                }
+                received
+            } else {
+                receive(terminal, |new| {
+                    size += new.len();
+                    written = file.write(new);
+                    written.is_ok()
+                })
+            };
+            if received.is_ok() && written.is_ok() {
+                written = file.commit();
+            }
+            if received.is_err() || written.is_err() {
+                // Not a part of it.
+                file.close();
+            }
+            received?;
+        }
+        let _ = match written {
+            Ok(()) => writeln!(Server, "{size} bytes"),
+            Err(problem) => writeln!(Server, "{problem}"),
+        };
+        Ok(written.is_ok())
     }
 }
 
@@ -261,10 +360,26 @@ pub fn make_directory(name: &[u8]) -> files::Result<()> {
 }
 
 /// Writes a program to the card. An old one is there until the new one is complete.
-fn save(name: &[u8], bytes: &[u8]) -> files::Result<()> {
+fn save(name: &[u8], bytes: &[u8], has_file_buffer: bool) -> files::Result<()> {
     make_directory(b"programs")?;
     let file = ROOT.create(&[PROGRAMS, name], FILE)?;
-    let written = file.write(bytes).and_then(|()| file.commit());
+    let written = if has_file_buffer && file.attach_buffer(FILE_BUFFER).is_ok() {
+        let mut res = Ok(());
+        for chunk in bytes.chunks(abi::files::BUFFER_SIZE) {
+            // SAFETY: `FILE_BUF_VA` is mapped READ|WRITE and not in use by `files`.
+            unsafe {
+                core::slice::from_raw_parts_mut(FILE_BUF_VA as *mut u8, chunk.len())
+                    .copy_from_slice(chunk);
+            }
+            res = file.write_buffer(chunk.len());
+            if res.is_err() {
+                break;
+            }
+        }
+        res.and_then(|()| file.commit())
+    } else {
+        file.write(bytes).and_then(|()| file.commit())
+    };
     if written.is_err() {
         file.close();
     }
@@ -288,36 +403,37 @@ pub fn list_saved() {
     files::close(DIRECTORY);
 }
 
-/// Straight to the card, as it can be larger than there is memory for.
-fn put_file(terminal: &mut Terminal, path: &[u8]) -> Result<bool, Ended> {
-    let mut size = 0;
-    let mut written = ROOT.create(&[path], FILE).map(|_| ());
-    if written.is_ok() {
-        let file = files::Writer(FILE);
-        let received = receive(terminal, |new| {
-            size += new.len();
-            written = file.write(new);
-            written.is_ok()
-        });
-        if received.is_ok() && written.is_ok() {
-            written = file.commit();
-        }
-        if received.is_err() || written.is_err() {
-            // Not a part of it.
-            file.close();
-        }
-        received?;
-    }
-    let _ = match written {
-        Ok(()) => writeln!(Server, "{size} bytes"),
-        Err(problem) => writeln!(Server, "{problem}"),
-    };
-    Ok(written.is_ok())
-}
-
 /// Until nothing more comes, or `take` returns false, which this returns then. It goes past
 /// `Terminal::typed`, where a byte 3 is Ctrl-C.
 fn receive(terminal: &mut Terminal, mut take: impl FnMut(&[u8]) -> bool) -> Result<bool, Ended> {
+    if terminal.inbox.is_idle() {
+        if terminal.has_buffer() {
+            loop {
+                let Some(bytes) = terminal.read_buffer(abi::console::BUFFER)? else {
+                    return Ok(true);
+                };
+                if !take(bytes) {
+                    return Ok(false);
+                }
+            }
+        }
+        // No courier thread is reading for a commanded session; read directly from the endpoint.
+        loop {
+            match program::call(slot::ENDPOINT, [abi::console::READ, 0, 0, 0, 0]) {
+                Ok([abi::console::INPUT_OVER, ..]) => {
+                    terminal.input_over = true;
+                    return Ok(true);
+                }
+                Ok([count @ 1..=abi::console::MOST, words @ ..]) => {
+                    let bytes = program::bytes(words);
+                    if !take(&bytes[..count]) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Err(Ended),
+            }
+        }
+    }
     loop {
         terminal.inbox.read_on();
         match terminal.inbox.next() {

@@ -74,7 +74,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next
         b"ls" | b"cat" | b"rm" | b"mkdir" | b"mv" => {
             let done = match command {
                 b"ls" => list(terminal, in_root(rest))?,
-                b"cat" => cat(terminal, in_root(rest))?,
+                b"cat" => cat(terminal, sent, in_root(rest))?,
                 b"rm" => ROOT.remove(&[in_root(rest)]),
                 b"mkdir" => ROOT.make_directory(&[in_root(rest)]),
                 _ => {
@@ -146,25 +146,38 @@ fn list(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended
 
 /// As it is to who came with only this command, and may keep it in a file. A terminal needs a
 /// carriage return at the end of each line.
-fn cat(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended> {
+fn cat(terminal: &mut Terminal, sent: &mut Sent, path: &[u8]) -> Result<files::Result<()>, Ended> {
     let file = match ROOT.open(&[path], sent::FILE) {
         Ok((file, _)) => file,
         Err(problem) => return Ok(Err(problem)),
     };
+    let bulk = sent.ensure_file_buffer() && file.attach_buffer(sent::FILE_BUFFER).is_ok();
     let mut at = 0;
     let result = loop {
-        let mut bytes = [0; MOST];
-        let bytes = match file.read(at, &mut bytes) {
-            Ok(0) => break Ok(Ok(())),
-            Ok(count) => &bytes[..count],
-            Err(problem) => break Ok(Err(problem)),
+        let mut small = [0; MOST];
+        let bytes = if bulk {
+            match file.read_buffer(at, abi::files::BUFFER_SIZE) {
+                Ok(0) => break Ok(Ok(())),
+                Ok(count) => {
+                    // SAFETY: `FILE_BUF_VA` is mapped READ|WRITE and `files` finished writing.
+                    unsafe { core::slice::from_raw_parts(sent::FILE_BUF_VA as *const u8, count) }
+                }
+                Err(problem) => break Ok(Err(problem)),
+            }
+        } else {
+            match file.read(at, &mut small) {
+                Ok(0) => break Ok(Ok(())),
+                Ok(count) => &small[..count],
+                Err(problem) => break Ok(Err(problem)),
+            }
         };
         let printed = match terminal.is_commanded {
-            true => print_all(bytes),
+            true if terminal.has_buffer() => terminal.print_buffer(bytes).is_ok(),
+            true => bytes.chunks(abi::console::MOST).all(print_all),
             false => bytes.split_inclusive(|&byte| byte == b'\n').all(|line| {
                 match line.strip_suffix(b"\n") {
-                    Some(line) => print_all(line) && print_all(b"\r\n"),
-                    None => print_all(line),
+                    Some(line) => print_chunks(line) && print_all(b"\r\n"),
+                    None => print_chunks(line),
                 }
             }),
         };
@@ -172,7 +185,7 @@ fn cat(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended>
             break Err(Ended);
         }
         at += bytes.len();
-        if at.is_multiple_of(1024) {
+        if !terminal.is_commanded && at.is_multiple_of(1024) {
             match terminal.is_stopped() {
                 Ok(false) => {}
                 Ok(true) => {
@@ -185,6 +198,10 @@ fn cat(terminal: &mut Terminal, path: &[u8]) -> Result<files::Result<()>, Ended>
     };
     file.close();
     result
+}
+
+fn print_chunks(bytes: &[u8]) -> bool {
+    bytes.chunks(abi::console::MOST).all(print_all)
 }
 
 fn print_all(bytes: &[u8]) -> bool {

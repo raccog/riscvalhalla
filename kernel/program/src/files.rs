@@ -236,6 +236,21 @@ impl Reader {
         Ok(copy_bytes(answer, count, to))
     }
 
+    /// Attaches a 4 KiB `FRAME` capability for bulk `read_buffer` transfers.
+    pub fn attach_buffer(self, frame: usize) -> Result<()> {
+        let answer = call_with(self.0, [SET_BUFFER, 0, 0, 0, 0], slots(frame, 0))?;
+        match answer[0] & 0xff {
+            DONE => Ok(()),
+            code => Err(problem_of(code)),
+        }
+    }
+
+    /// Reads up to `count` bytes (`<= BUFFER_SIZE`) at `offset` into the attached buffer.
+    pub fn read_buffer(self, offset: usize, count: usize) -> Result<usize> {
+        let ([_, read, ..], _) = ask(self.0, [READ_BUFFER, offset, count, 0, 0], 0)?;
+        Ok(read)
+    }
+
     pub fn close(self) {
         close(self.0);
     }
@@ -253,6 +268,20 @@ impl Writer {
         Ok(())
     }
 
+    /// Attaches a 4 KiB `FRAME` capability for bulk `write_buffer` transfers.
+    pub fn attach_buffer(self, frame: usize) -> Result<()> {
+        let answer = call_with(self.0, [SET_BUFFER, 0, 0, 0, 0], slots(frame, 0))?;
+        match answer[0] & 0xff {
+            DONE => Ok(()),
+            code => Err(problem_of(code)),
+        }
+    }
+
+    /// Appends `count` bytes (`<= BUFFER_SIZE`) from the attached buffer.
+    pub fn write_buffer(self, count: usize) -> Result<()> {
+        ask(self.0, [WRITE_BUFFER, count, 0, 0, 0], 0).map(|_| ())
+    }
+
     /// Once this returns, the file is there for good, also if the power fails.
     pub fn commit(self) -> Result<()> {
         ask(self.0, [COMMIT, 0, 0, 0, 0], 0)?;
@@ -263,4 +292,12 @@ impl Writer {
     pub fn close(self) {
         close(self.0);
     }
+}
+
+fn problem_of(code: usize) -> Problem {
+    let error = code.checked_sub(Error::Closed as usize);
+    let error = error.and_then(|at| Error::ALL.get(at));
+    error.map_or(Problem::Kernel(abi::Error::BadArgument), |&error| {
+        Problem::Refused(error)
+    })
 }

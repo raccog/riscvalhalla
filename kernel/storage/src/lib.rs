@@ -172,6 +172,69 @@ impl<S: Source> Storage<S> {
         Ok(())
     }
 
+    fn reset_on_error(&mut self, label: usize, error: Error) -> Error {
+        if matches!(error, Error::Failed | Error::Damaged) {
+            // All else is closed for good, but a root is open again at once.
+            let roots = self.opened.range(..=LAST_ROOT).filter(|&(&root, opened)| {
+                let Thing::Directory(_, name) = &opened.thing else {
+                    return false;
+                };
+                root != label && !name.is_empty()
+            });
+            self.cut_off.extend(roots.map(|(&root, _)| root));
+            self.opened.clear();
+            self.volume = None;
+        }
+        error
+    }
+
+    pub fn is_open(&self, label: usize) -> bool {
+        self.opened.contains_key(&label)
+    }
+
+    pub fn is_file(&self, label: usize) -> bool {
+        matches!(
+            self.opened.get(&label).map(|opened| &opened.thing),
+            Some(Thing::Reading(_) | Thing::Writing(_))
+        )
+    }
+
+    pub fn read_into(&mut self, label: usize, offset: usize, to: &mut [u8]) -> Result<usize, Error> {
+        let result = match self.start() {
+            Ok(()) => self.try_read_into(label, offset, to),
+            Err(Problem::Damaged) => Err(Error::Damaged),
+            Err(_) => Err(Error::Failed),
+        };
+        result.map_err(|error| self.reset_on_error(label, error))
+    }
+
+    fn try_read_into(&mut self, label: usize, offset: usize, to: &mut [u8]) -> Result<usize, Error> {
+        let volume = self.volume.as_mut().ok_or(Error::Failed)?;
+        let opened = self.opened.get_mut(&label).ok_or(Error::Closed)?;
+        let Thing::Reading(reading) = &mut opened.thing else {
+            return Err(Error::WrongKind);
+        };
+        reading.read_into(volume, offset, to)
+    }
+
+    pub fn write_from(&mut self, label: usize, bytes: &[u8]) -> Result<(), Error> {
+        let result = match self.start() {
+            Ok(()) => self.try_write_from(label, bytes),
+            Err(Problem::Damaged) => Err(Error::Damaged),
+            Err(_) => Err(Error::Failed),
+        };
+        result.map_err(|error| self.reset_on_error(label, error))
+    }
+
+    fn try_write_from(&mut self, label: usize, bytes: &[u8]) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::Failed)?;
+        let opened = self.opened.get_mut(&label).ok_or(Error::Closed)?;
+        let Thing::Writing(draft) = &mut opened.thing else {
+            return Err(Error::WrongKind);
+        };
+        volume.append(draft, bytes).map_err(error_of)
+    }
+
     pub fn answer(&mut self, label: usize, message: Message) -> Answer {
         if let Some(at) = self.cut_off.iter().position(|&root| root == label) {
             // Else the rest would be taken for all of the name, which can be that of another file.
@@ -184,18 +247,7 @@ impl<S: Source> Storage<S> {
             Err(_) => Err(Error::Failed),
         };
         answer.unwrap_or_else(|error| {
-            if matches!(error, Error::Failed | Error::Damaged) {
-                // All else is closed for good, but a root is open again at once.
-                let roots = self.opened.range(..=LAST_ROOT).filter(|&(&root, opened)| {
-                    let Thing::Directory(_, name) = &opened.thing else {
-                        return false;
-                    };
-                    root != label && !name.is_empty()
-                });
-                self.cut_off.extend(roots.map(|(&root, _)| root));
-                self.opened.clear();
-                self.volume = None;
-            }
+            let error = self.reset_on_error(label, error);
             Answer::new([error as usize, 0, 0, 0, 0])
         })
     }
@@ -430,6 +482,37 @@ impl<S: Source> Storage<S> {
 }
 
 impl Reading {
+    fn read_into<D: BlockDevice>(
+        &mut self,
+        volume: &mut FileSystem<D>,
+        offset: usize,
+        to: &mut [u8],
+    ) -> Result<usize, Error> {
+        let mut done = 0;
+        while done < to.len() {
+            let at = offset + done;
+            let index = at / BLOCK_SIZE;
+            let length = match self.block {
+                Some((block, length)) if block == index => length,
+                _ => {
+                    self.block = None;
+                    let length = volume.read_block(self.file, index, &mut self.data);
+                    let length = length.map_err(error_of)?;
+                    self.block = Some((index, length));
+                    length
+                }
+            };
+            let rest = self.data[..length].get(at % BLOCK_SIZE..).unwrap_or_default();
+            if rest.is_empty() {
+                break;
+            }
+            let take = rest.len().min(to.len() - done);
+            to[done..done + take].copy_from_slice(&rest[..take]);
+            done += take;
+        }
+        Ok(done)
+    }
+
     fn read<D: BlockDevice>(
         &mut self,
         volume: &mut FileSystem<D>,

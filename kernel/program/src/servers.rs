@@ -162,6 +162,16 @@ pub fn start_ssh_server() -> Result<(), Error> {
         slot::SSH_NOTIFICATION,
         right::SIGNAL,
     )?;
+    // Two 4 KiB shared pages for bulk SSH transfers: network <-> ssh-server, and ssh-server <-> ssh-shell.
+    let rw = right::READ | right::WRITE;
+    retype(slot::UNTYPED, abi::kind::FRAME, LABELLED, 1)?;
+    copy_into(slot::FOURTH_CAP_TABLE, slot::SSH_NET_BUFFER, LABELLED, rw)?;
+    copy_into(TABLE, slot::SSH_NET_BUFFER, LABELLED, rw)?;
+    delete(LABELLED)?;
+    retype(slot::UNTYPED, abi::kind::FRAME, LABELLED, 1)?;
+    copy_into(TABLE, slot::SSH_SHELL_BUFFER, LABELLED, rw)?;
+    copy_into(slot::SIXTH_CAP_TABLE, slot::TERMINAL_BUFFER, LABELLED, rw)?;
+    delete(LABELLED)?;
     let secret = [slot::SECRET, slot::SECRET, 0, 0];
     match table(operation::CAP_TABLE_MOVE, TABLE, secret) {
         // Not every board has that page.

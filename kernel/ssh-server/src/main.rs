@@ -12,7 +12,7 @@ mod shell;
 use core::fmt::Write;
 
 use abi::{DEVICES, TIME_HZ, console, right, slot};
-use program::{Server, bind_thread, bytes, call, delete, exit, map, set_timer, time, unmap, words};
+use program::{Server, bind_thread, bytes, call, delete, exit, map, set_timer, time, unmap};
 use shell::{Outcome, Shell};
 use ssh::public_key::PublicKey;
 use ssh::{BUFFER, Ended, HostKey, Session, fingerprint, host_key, host_key_of};
@@ -29,6 +29,10 @@ const TIME_TO_LOG_IN: usize = 30 * TIME_HZ;
 const TIME_TO_LEAVE: usize = 5 * TIME_HZ;
 
 const NEVER: usize = usize::MAX;
+
+/// Mapped 4 KiB shared pages: one with the network server, one with the SSH login shell.
+const NET_BUF_VA: usize = DEVICES.start + 4096;
+pub(crate) const SHELL_BUF_VA: usize = DEVICES.start + 2 * 4096;
 
 program::version!();
 
@@ -48,6 +52,16 @@ extern "C" fn _start() -> ! {
             "a new one at each start, as the board has no secret",
         ),
     };
+    if map(slot::SSH_NET_BUFFER, NET_BUF_VA, right::READ | right::WRITE).is_err()
+        || map(
+            slot::SSH_SHELL_BUFFER,
+            SHELL_BUF_VA,
+            right::READ | right::WRITE,
+        )
+        .is_err()
+    {
+        exit(2)
+    }
     // This opens the port. Nobody can have come yet, but whoever reads the line below may do so at
     // once, and would be refused.
     let _ = call(slot::SSH_PORT, [console::ACCEPT_NOW, 0, 0, 0, 0]);
@@ -64,7 +78,7 @@ extern "C" fn _start() -> ! {
         // The shell may still be busy for who has left. The next is not to see that.
         while shell.is_open() {
             if shell.answer(None) == Ok(Outcome::Nothing) {
-                shell.wait();
+                let _ = shell.wait(None);
             }
         }
     }
@@ -92,14 +106,14 @@ fn wait_for_visitor(shell: &mut Shell) {
             Err(_) => exit(1),
         }
         if shell.answer(None) == Ok(Outcome::Nothing) {
-            shell.wait();
+            let _ = shell.wait(None);
         }
     }
 }
 
 /// Bytes that have come, and that the session has no room for yet.
 struct Received {
-    bytes: [u8; console::MOST],
+    bytes: [u8; console::BUFFER],
     next: usize,
     end: usize,
 }
@@ -109,7 +123,7 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
     let (mut input, mut output) = ([0; BUFFER], [0; BUFFER]);
     let mut session = Session::new(&mut input, &mut output, key, ALLOWED);
     let mut received = Received {
-        bytes: [0; console::MOST],
+        bytes: [0; console::BUFFER],
         next: 0,
         end: 0,
     };
@@ -167,9 +181,13 @@ fn serve(shell: &mut Shell, key: &HostKey) -> Result<(), Ended> {
             timer = Some(wake);
             let _ = set_timer(slot::SSH_NOTIFICATION, wake);
         }
-        if shell.wait() {
+        let (signalled, outcome) = shell.wait(leaves_with.is_none().then_some(&mut session))?;
+        if signalled {
             has_news = true;
             timer = None;
+        } else if let Outcome::Closed(status) = outcome {
+            leaves_with = Some(status);
+            deadline = time() + TIME_TO_LEAVE;
         }
     }
 }
@@ -182,29 +200,43 @@ fn take_input(
 ) -> Result<bool, Ended> {
     let mut has_moved = false;
     while session.can_receive() {
-        if received.next == received.end {
-            if !*has_news {
+        if received.next < received.end {
+            let taken = session.receive(&received.bytes[received.next..received.end])?;
+            if taken == 0 {
                 break;
             }
-            let answer = call(slot::SSH_PORT, [console::READ_NOW, 0, 0, 0, 0]);
-            let [count, data @ ..] = answer.map_err(|_| Ended)?;
-            match count {
-                0 => {
-                    *has_news = false;
-                    break;
-                }
-                1..=console::MOST => {
-                    (received.bytes, received.next, received.end) = (bytes(data), 0, count);
-                }
-                _ => return Err(Ended),
-            }
+            received.next += taken;
+            has_moved = true;
+            continue;
         }
-        let taken = session.receive(&received.bytes[received.next..received.end])?;
-        if taken == 0 {
+        if !*has_news {
             break;
         }
-        received.next += taken;
-        has_moved = true;
+        let answer = call(slot::SSH_PORT, [console::READ_BUFFER, console::BUFFER, 0, 0, 0]);
+        let [count, ..] = answer.map_err(|_| Ended)?;
+        match count {
+            0 => {
+                *has_news = false;
+                break;
+            }
+            1..=console::BUFFER => {
+                // SAFETY: `NET_BUF_VA` is mapped READ|WRITE and the network server has finished writing.
+                let net_buf =
+                    unsafe { core::slice::from_raw_parts(NET_BUF_VA as *const u8, count) };
+                let taken = session.receive(net_buf)?;
+                if taken < count {
+                    let rest = count - taken;
+                    received.bytes[..rest].copy_from_slice(&net_buf[taken..count]);
+                    received.next = 0;
+                    received.end = rest;
+                }
+                if taken == 0 {
+                    break;
+                }
+                has_moved = true;
+            }
+            _ => return Err(Ended),
+        }
     }
     Ok(has_moved)
 }
@@ -214,17 +246,18 @@ fn send_output(session: &mut Session) -> Result<bool, Ended> {
     let mut has_moved = false;
     loop {
         let data = session.to_send();
-        let part = &data[..data.len().min(console::MOST)];
+        let part = &data[..data.len().min(console::BUFFER)];
         if part.is_empty() {
             return Ok(has_moved);
         }
-        let [a, b, c, d] = words(part);
-        let kind = match part.len() == data.len() {
-            true => console::PRINT_NOW,
-            false => console::PRINT_PART,
-        };
-        let request = kind + 256 * part.len();
-        let answer = call(slot::SSH_PORT, [request, a, b, c, d]).map_err(|_| Ended)?;
+        let more = usize::from(part.len() < data.len());
+        // SAFETY: `NET_BUF_VA` is mapped READ|WRITE and the network server reads it only during `call`.
+        unsafe {
+            core::slice::from_raw_parts_mut(NET_BUF_VA as *mut u8, part.len())
+                .copy_from_slice(part);
+        }
+        let answer = call(slot::SSH_PORT, [console::PRINT_BUFFER, part.len(), more, 0, 0])
+            .map_err(|_| Ended)?;
         let count = answer[0];
         if count > part.len() {
             return Err(Ended);

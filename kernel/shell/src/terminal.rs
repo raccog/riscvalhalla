@@ -1,9 +1,12 @@
 //! What the shell reads and writes by: a server that takes the requests of `abi::console`.
 
-use abi::{console, slot};
-use program::{bytes, call, print};
+use abi::{DEVICES, console, right, slot};
+use program::{bytes, call, map, print};
 
 use crate::inbox::{Event, Inbox};
+
+/// Where the 4 KiB page shared with the SSH server is mapped, when this shell has one.
+const TERMINAL_BUF_VA: usize = DEVICES.start + (1 << 20);
 
 /// Of a line, in bytes. The rest is dropped.
 pub const LONGEST: usize = 256;
@@ -25,6 +28,8 @@ pub struct Terminal {
     pub is_commanded: bool,
     /// Nothing more will be typed in this session, beside what is in `typed`.
     pub input_over: bool,
+    /// Whether `slot::TERMINAL_BUFFER` is mapped at `TERMINAL_BUF_VA`.
+    has_buffer: bool,
 }
 
 /// What has come and is not used yet.
@@ -89,6 +94,8 @@ pub struct Line {
 
 impl Terminal {
     pub fn new(inbox: Inbox) -> Self {
+        let has_buffer =
+            map(slot::TERMINAL_BUFFER, TERMINAL_BUF_VA, right::READ | right::WRITE).is_ok();
         Self {
             inbox,
             typed: Typed::new(),
@@ -97,7 +104,51 @@ impl Terminal {
             logged_in: false,
             is_commanded: false,
             input_over: false,
+            has_buffer,
         }
+    }
+
+    pub fn has_buffer(&self) -> bool {
+        self.has_buffer
+    }
+
+    /// Reads up to `max` bytes into the shared terminal buffer. Returns `Ok(None)` on EOF.
+    /// Caller must ensure `self.has_buffer()` and `self.inbox.is_idle()`.
+    pub fn read_buffer(&mut self, max: usize) -> Result<Option<&[u8]>, Ended> {
+        let max = max.min(console::BUFFER);
+        match call(slot::ENDPOINT, [console::READ_BUFFER, max, 0, 0, 0]) {
+            Ok([console::INPUT_OVER_BUFFER, ..]) => {
+                self.input_over = true;
+                Ok(None)
+            }
+            Ok([count @ 1..=console::BUFFER, ..]) if count <= max => {
+                // SAFETY: mapped READ|WRITE in `new()`, and the server has finished writing.
+                Ok(Some(unsafe {
+                    core::slice::from_raw_parts(TERMINAL_BUF_VA as *const u8, count)
+                }))
+            }
+            _ => Err(Ended),
+        }
+    }
+
+    /// Prints all of `bytes` through the shared terminal buffer.
+    /// Caller must ensure `self.has_buffer()`.
+    pub fn print_buffer(&self, mut bytes: &[u8]) -> Result<(), Ended> {
+        while !bytes.is_empty() {
+            let chunk = &bytes[..bytes.len().min(console::BUFFER)];
+            // SAFETY: mapped READ|WRITE in `new()`, and the server reads it only during `call`.
+            unsafe {
+                core::slice::from_raw_parts_mut(TERMINAL_BUF_VA as *mut u8, chunk.len())
+                    .copy_from_slice(chunk);
+            }
+            match call(slot::ENDPOINT, [console::PRINT_BUFFER, chunk.len(), 0, 0, 0]) {
+                Ok([count, ..]) if (1..=chunk.len()).contains(&count) => {
+                    bytes = &bytes[count..];
+                }
+                _ => return Err(Ended),
+            }
+        }
+        Ok(())
     }
 
     /// Waits until somebody is there. None if nobody can come: the server has gone, or has no

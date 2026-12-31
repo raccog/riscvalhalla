@@ -33,6 +33,16 @@ opt-level = "s"
 [profile.release.package.password]
 opt-level = 3
 
+# The SSH stream cipher, authenticator, and packet framing run on every byte of `put` and `cat`.
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.sunset]
+opt-level = 3
+
 [dependencies]
 abi = { path = "abi" }
 capability = { path = "capability" }

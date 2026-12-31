@@ -34,7 +34,7 @@ const LIFE: usize = 24;
 const WATCHER_TABLE: usize = 25;
 const WATCHER: usize = 26;
 const WINDOW: usize = 27;
-const PAGES: core::ops::Range<usize> = 32..56;
+const PAGES: core::ops::Range<usize> = 32..54;
 /// The program's own directory, and its TCP port.
 const FILES: usize = 57;
 const PORT: usize = 62;

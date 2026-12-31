@@ -128,9 +128,15 @@ struct NetServer {
     /// Oldest waiting requests first, each paired with its parked reply slot.
     waiting: [Option<(Pending, usize)>; MOST_WAITING],
     dirty: bool,
-    /// The SSH server has more to print, and its next request is about to come.
+    /// The SSH server has more to print or read, and its next request is about to come.
     more_follows: bool,
+    /// Consecutive `READ_NOW` requests served without polling the stack.
+    read_burst: usize,
+    /// Whether the 4 KiB shared SSH buffer page is mapped at `SSH_NET_VA`.
+    ssh_buffer: bool,
 }
+
+const SSH_NET_VA: usize = DEVICES.start + frames::SIZE;
 
 program::version!();
 
@@ -194,12 +200,15 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
         waiting: [None; MOST_WAITING],
         dirty: false,
         more_follows: false,
+        read_burst: 0,
+        ssh_buffer: false,
     };
     let mut timer = None;
     loop {
         // Each poll would send what there is, however little. This is only once, as whoever said so may
         // have ended.
         if !core::mem::take(&mut server.more_follows) {
+            server.read_burst = 0;
             // A frame that comes after the last poll comes with a signal, which ends the wait below.
             let now = microseconds();
             // That is for what is written or closed after this.
@@ -229,7 +238,10 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
                     let _ = reply(REPLY, answer);
                 }
                 // Whatever it was, and from whomever, so that the slot is empty for the next.
-                let _ = delete(GIVEN);
+                // `SSH_PORT` belongs only to the SSH server, which never sends a capability.
+                if label != network::SSH_PORT {
+                    let _ = delete(GIVEN);
+                }
             }
             Ok(Received::Signals(signals)) => {
                 if signals & TIMER != 0 {

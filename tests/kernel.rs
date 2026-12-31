@@ -2562,6 +2562,111 @@ fn counts_the_cycles_of_a_call() {
     assert!(calls.len() > 10);
 }
 
+/// Measures where storage writes/reads spend their cycles on two RTL cores, and Zimt's cost on
+/// `files`. `cargo test --release --features rtl --test kernel measure_storage_and_zimt -- --ignored --nocapture`
+#[test]
+#[ignore = "it measures"]
+fn measure_storage_and_zimt() {
+    use riscvalhalla::rtl::handover::hand_over;
+
+    for zimt in [true, false] {
+        for command in ["run trial write 16384", "run trial files"] {
+            let (volume, _) = volume("perf");
+            let mut sys = system(&load("kernel-login.elf"));
+            if zimt {
+                sys.csrs.enable_zimt();
+            } else {
+                sys.csrs.disable_zimt();
+            }
+            let mut session = Session::with_system(sys, Some(volume.card()));
+            session.run(&format!("{}\r", password()));
+            // Warm up once so directory `/data/trial` exists before measurement.
+            assert_eq!(session.says("run trial write 1024"), "");
+            let before_out = output(&session.harts.bus).len();
+            type_in(&mut session.harts.bus, &format!("{command}\r"));
+
+            let options = RtlOptions {
+                harts: 2,
+                latency: 16,
+                zimt,
+                ..RtlOptions::default()
+            };
+            let mut core = RtlCore::new(hand_over(&mut session.harts).unwrap(), &options).unwrap();
+            // Skip handover ROM cycles before starting measurement.
+            let mut start_cycle = None;
+            let mut last_cycle = [0u64; 2];
+            // Key: (privilege, asid) -> (cycles, insns, ecalls)
+            let mut stats: BTreeMap<(u8, u64), (u64, u64, u64)> = BTreeMap::new();
+            let mut prev_key: [Option<(u8, u64)>; 2] = [None; 2];
+            let mut steps = 0u64;
+            loop {
+                let commit = core.step().unwrap_or_else(|m| panic!("{m}"));
+                let now = core.cycles();
+                if let Some(c) = commit {
+                    if !riscvalhalla::rtl::handover::ROM.contains(&c.pc) {
+                        let start = *start_cycle.get_or_insert(now);
+                        let _ = start;
+                        let asid = if c.privilege == 0 {
+                            core.csrs(c.hart)[&SATP] >> 44 & 0xffff
+                        } else {
+                            0
+                        };
+                        let key = (c.privilege, asid);
+                        if let Some(prev) = prev_key[c.hart] {
+                            let dt = now.saturating_sub(last_cycle[c.hart]);
+                            stats.entry(prev).or_default().0 += dt;
+                        }
+                        let entry = stats.entry(key).or_default();
+                        entry.1 += 1;
+                        if c.trap.as_ref().is_some_and(|t| t.cause == 8) {
+                            entry.2 += 1;
+                        }
+                        prev_key[c.hart] = Some(key);
+                        last_cycle[c.hart] = now;
+                    }
+                    steps += 1;
+                    if steps.is_multiple_of(2000)
+                        && output(&core.machine.system.bus)[before_out..].ends_with("\n> ")
+                    {
+                        break;
+                    }
+                } else {
+                    // Both cores WFI.
+                    if output(&core.machine.system.bus)[before_out..].ends_with("\n> ") {
+                        break;
+                    }
+                }
+            }
+            let total_cycles = core.cycles() - start_cycle.unwrap_or(0);
+            let ms_48mhz = total_cycles as f64 / 48_000.0;
+            println!(
+                "\n=== zimt={zimt} cmd='{command}' total={total_cycles} cycles ({ms_48mhz:.2} ms @ 48MHz) ==="
+            );
+            for ((priv_lvl, asid), (cyc, insns, ecalls)) in &stats {
+                let cpi = if *insns > 0 {
+                    *cyc as f64 / *insns as f64
+                } else {
+                    0.0
+                };
+                let label = match (*priv_lvl, *asid) {
+                    (1, _) => "S-mode kernel".to_string(),
+                    (3, _) => "M-mode".to_string(),
+                    (0, 1) => "U init(1)".to_string(),
+                    (0, 2) => "U console(2)".to_string(),
+                    (0, 5) => "U shell(5)".to_string(),
+                    (0, 9) => "U card(9)".to_string(),
+                    (0, 10) => "U files(10)".to_string(),
+                    (0, other) => format!("U prog({other})"),
+                    _ => format!("priv={priv_lvl} asid={asid}"),
+                };
+                println!(
+                    "  {label:<16} cycles={cyc:>9}  insns={insns:>8}  CPI={cpi:.2}  ecalls={ecalls}"
+                );
+            }
+        }
+    }
+}
+
 /// A stack that is full gets to the page below it, and is reported from another.
 #[test]
 fn reports_a_full_stack() {

@@ -259,6 +259,12 @@ pub mod slot {
     pub const FILES_MEMORY: usize = 4;
     /// In the SSH server's own table: its TCP port.
     pub const SSH_PORT: usize = 4;
+    /// Shared 4 KiB page between the network server and the SSH server.
+    pub const SSH_NET_BUFFER: usize = 20;
+    /// Shared 4 KiB page between the SSH server and its login shell (in the SSH server's table).
+    pub const SSH_SHELL_BUFFER: usize = 21;
+    /// The same page in the SSH shell's own table (absent in the serial shell).
+    pub const TERMINAL_BUFFER: usize = 54;
     /// In the shell's own table: that notification, and an endpoint of the network server by which it
     /// can ask how the network is, and open ports for programs. Its terminal is `ENDPOINT`.
     pub const SHELL_NOTIFICATION: usize = 4;
@@ -320,6 +326,14 @@ pub mod console {
     /// The same, but the next request comes at once, so there is no need to send this before that.
     pub const PRINT_PART: usize = 11;
     pub const ENDED: usize = MOST + 1;
+    /// Bulk 4 KiB shared-page transfers (between `network` ↔ `ssh-server` and `ssh-server` ↔ `shell`).
+    /// `READ_BUFFER`: a2 = max bytes (`1..=BUFFER`), answers with count, 0, `ENDED_BUFFER`, or `INPUT_OVER_BUFFER`.
+    /// `PRINT_BUFFER`: a2 = count (`1..=BUFFER`), a3 = 1 if more follows else 0, answers with count or `ENDED_BUFFER`.
+    pub const BUFFER: usize = 4096;
+    pub const READ_BUFFER: usize = 12;
+    pub const PRINT_BUFFER: usize = 13;
+    pub const ENDED_BUFFER: usize = BUFFER + 1;
+    pub const INPUT_OVER_BUFFER: usize = BUFFER + 2;
 }
 
 /// What the Ethernet driver is asked, in a1, or what simulates one. It answers anything else with 0.
@@ -503,6 +517,14 @@ pub mod files {
     pub const COMMIT: usize = 18;
     /// Of anything that was opened, with all that was opened through it. A new file is then forgotten.
     pub const CLOSE: usize = 19;
+    /// Attaches a caller-owned 4 KiB `FRAME` capability (`READ | WRITE`) to an open file for bulk
+    /// `READ_BUFFER` / `WRITE_BUFFER` transfers. Freed automatically when the file is closed.
+    pub const SET_BUFFER: usize = 20;
+    /// Reads up to a3 bytes (`1..=BUFFER_SIZE`) at offset a2 into the attached buffer; answers `[DONE, count, ...]`.
+    pub const READ_BUFFER: usize = 21;
+    /// Appends a2 bytes (`1..=BUFFER_SIZE`) from the attached buffer; answers `[DONE, ...]`.
+    pub const WRITE_BUFFER: usize = 22;
+    pub const BUFFER_SIZE: usize = 4096;
 
     /// With `OPEN_DIRECTORY`: nothing can be changed by way of it.
     pub const READ_ONLY: usize = 1 << 0;

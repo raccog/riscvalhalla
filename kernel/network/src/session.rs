@@ -155,6 +155,16 @@ impl NetServer {
             (console::READ_NOW, 0) if label == network::SSH_PORT => {
                 let answer = self.read(stack, label as u16, now);
                 self.refused.read = answer.is_none();
+                let has_more = answer.is_some_and(|[count, ..]| count == console::MOST)
+                    && self
+                        .session_index(label as u16)
+                        .is_some_and(|idx| stack.can_read(self.sessions[idx].unwrap().conn));
+                if has_more && self.read_burst < 31 {
+                    self.read_burst += 1;
+                    self.more_follows = true;
+                } else {
+                    self.read_burst = 0;
+                }
                 Some(match answer {
                     None => number(0),
                     Some([0, ..]) => number(console::ENDED),
@@ -169,8 +179,54 @@ impl NetServer {
                 self.refused.print = wrote.is_some_and(|wrote| wrote < count);
                 Some(number(wrote.unwrap_or(console::ENDED)))
             }
+            (console::READ_BUFFER, 0) if label == network::SSH_PORT => {
+                let max = rest[0].min(console::BUFFER);
+                if max == 0 || !self.ensure_ssh_buffer() {
+                    return Some(number(0));
+                }
+                let Some(idx) = self.session_index(label as u16) else {
+                    return Some(number(console::ENDED_BUFFER));
+                };
+                let conn = self.sessions[idx].unwrap().conn;
+                // SAFETY: mapped READ|WRITE at `SSH_NET_VA`, and `ssh-server` waits for our reply.
+                let buf = unsafe { core::slice::from_raw_parts_mut(SSH_NET_VA as *mut u8, max) };
+                match stack.read(conn, buf) {
+                    None => {
+                        self.refused.read = true;
+                        Some(number(0))
+                    }
+                    Some(0) => Some(number(console::ENDED_BUFFER)),
+                    Some(count) => {
+                        self.sessions[idx].as_mut().unwrap().idle_at =
+                            now.saturating_add(IDLE_TIMEOUT_US);
+                        self.dirty = true;
+                        self.refused.read = false;
+                        Some(number(count))
+                    }
+                }
+            }
+            (console::PRINT_BUFFER, 0) if label == network::SSH_PORT => {
+                let count = rest[0].min(console::BUFFER);
+                if count == 0 || !self.ensure_ssh_buffer() {
+                    return Some(number(0));
+                }
+                // SAFETY: mapped READ|WRITE at `SSH_NET_VA`, and `ssh-server` waits for our reply.
+                let buf = unsafe { core::slice::from_raw_parts(SSH_NET_VA as *const u8, count) };
+                let wrote = self.write(stack, label as u16, buf);
+                self.more_follows = rest[1] != 0 && wrote == Some(count);
+                self.refused.print = wrote.is_some_and(|wrote| wrote < count);
+                Some(number(wrote.unwrap_or(console::ENDED_BUFFER)))
+            }
             _ => Some(number(0)),
         }
+    }
+
+    fn ensure_ssh_buffer(&mut self) -> bool {
+        if !self.ssh_buffer {
+            self.ssh_buffer =
+                map(slot::SSH_NET_BUFFER, SSH_NET_VA, right::READ | right::WRITE).is_ok();
+        }
+        self.ssh_buffer
     }
 
     /// Signals once for all that is not refused any more.
