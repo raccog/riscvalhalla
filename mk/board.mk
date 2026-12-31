@@ -1,7 +1,7 @@
 # The same on the Nexys A7-100T. `make fpga` needs Vivado, and so does programming.
 # HARTS=1 is for one core, which is built, programmed and tested apart from two.
 FPGA_DIR := target/fpga$(if $(filter-out 1,$(HARTS)),-$(HARTS))
-FPGA_BIT := $(FPGA_DIR)/nexys_a7.bit
+FPGA_BIT ?= $(FPGA_DIR)/nexys_a7.bit
 PORT     ?= /dev/ttyUSB1
 
 FPGA_SRC := $(SOC_SRC) rtl/fpga/rings.sv rtl/fpga/nexys_a7.sv $(wildcard rtl/fpga/litedram/*.v)
@@ -14,13 +14,21 @@ FPGA_ROM := $(SOC_DIR)/bootrom.hex $(wildcard rtl/fpga/litedram/*.init)
 #   make fpga SECRET_FILE=~/.riscvalhalla-board-secret
 SECRET_FILE ?=
 FPGA_SECRET := $(FPGA_DIR)/secret.hex
-.PHONY: fpga-secret
-fpga-secret:
-$(FPGA_SECRET): fpga-secret
+FPGA_INPUTS := $(FPGA_DIR)/inputs.sha256
+FPGA_DEPS   := $(FPGA_SRC) $(FPGA_ROM) $(FPGA_SECRET) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
+.PHONY: fpga-secret fpga-inputs
+fpga-secret fpga-inputs:
+$(FPGA_SECRET): $(if $(SECRET_FILE),fpga-secret)
 	@mkdir -p $(FPGA_DIR)
 	@rtl/fpga/secrethex.py $@ $(SECRET_FILE)
 
-$(FPGA_BIT): $(FPGA_SRC) $(FPGA_ROM) $(FPGA_SECRET) rtl/fpga/nexys_a7.xdc rtl/fpga/build.tcl
+# Hash all inputs so git checkouts or timestamp changes do not trigger a 10-minute Vivado rebuild
+# when the RTL, boot ROM, secret, constraints and build script are byte-for-byte unchanged.
+$(FPGA_INPUTS): $(FPGA_DEPS) fpga-inputs
+	@mkdir -p $(FPGA_DIR)
+	@python3 rtl/fpga/inputs.py $@ $(HARTS) $(FPGA_DEPS)
+
+$(FPGA_DIR)/nexys_a7.bit: $(FPGA_INPUTS)
 	@mkdir -p $(FPGA_DIR) && chmod 700 $(FPGA_DIR)  # the files that Vivado overwrites keep their mode
 	cp $(FPGA_ROM) $(FPGA_DIR)/
 	umask 077 && cd $(FPGA_DIR) && vivado -mode batch -nojournal -log build.log -source $(CURDIR)/rtl/fpga/build.tcl \

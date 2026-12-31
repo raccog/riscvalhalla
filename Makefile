@@ -327,7 +327,7 @@ $(SOC_DIR)/bootrom.hex: $(BOOTROM_SRC) rtl/fpga/boot.h rtl/fpga/romhex.py
 		-o $(@D)/bootrom.elf $(BOOTROM_SRC) -lgcc
 	$(RISCV_PREFIX)objcopy -O binary -R .eh_frame $(@D)/bootrom.elf $(@D)/bootrom.bin
 	python3 rtl/fpga/romhex.py $(@D)/bootrom.bin > $@.new
-	mv $@.new $@
+	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
 
 $(SOC_DIR)/%.elf: tests/soc/%.c tests/soc/start.S tests/soc/link.ld tests/soc/soc.h
 	@mkdir -p $(@D)
