@@ -82,6 +82,7 @@ impl NetServer {
                 Some(number(address as usize))
             }
             (network::COUNTERS, 0) => Some(ask_driver(ethernet::COUNTERS)),
+            (network::MAC, 0) => Some(ask_driver(ethernet::ADDRESS)),
             // Only in the kernels that test, as anybody can ask for it.
             (network::FAULT, 0) if option_env!("SCENARIO").is_some() => {
                 // SAFETY: there is nothing, so this traps, which is what it is for.

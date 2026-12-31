@@ -5,6 +5,7 @@
 #![no_main]
 
 mod commands;
+mod hardware;
 mod inbox;
 mod run;
 mod sent;

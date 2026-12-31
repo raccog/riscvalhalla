@@ -145,6 +145,7 @@ fn check_capabilities() {
             | slot::TENTH_THREAD => has(kind::THREAD, right::CONTROL),
             // Not every board has that page.
             slot::SECRET if inspect(slot).is_ok() => has(kind::FRAME, right::READ),
+            slot::HARDWARE => has(kind::FRAME, right::READ),
             slot::EIGHTH_CAP_TABLE if HAS_SSH => has(kind::CAP_TABLE, READ_WRITE),
             slot::EIGHTH_ADDRESS_SPACE if HAS_SSH => has(kind::ADDRESS_SPACE, right::MAP),
             slot::EIGHTH_THREAD if HAS_SSH => has(kind::THREAD, right::CONTROL),
@@ -175,15 +176,15 @@ fn check_capabilities() {
     assert_eq!(deleted, Err(Error::NoRight));
 
     // One that was moved is still revoked with the rest.
-    assert_eq!(move_slot(63, 17), Ok(0));
+    assert_eq!(move_slot(24, 17), Ok(0));
     assert_eq!(use_it(17), Err(Error::BadSlot));
-    assert_eq!(use_it(63), Err(Error::NoRight));
+    assert_eq!(use_it(24), Err(Error::NoRight));
     // So is one whose source was deleted.
     assert_eq!(delete(16), Ok(0));
     assert_eq!(copy(16, slot::NOTIFICATION, SIGNAL_WAIT), Ok(0));
     assert_eq!(use_it(16), Ok(()));
     assert_eq!(revoke(slot::NOTIFICATION), Ok(0));
-    for slot in [16, 63] {
+    for slot in [16, 24] {
         assert_eq!(use_it(slot), Err(Error::BadSlot));
     }
     assert_eq!(use_it(slot::NOTIFICATION), Ok(()));

@@ -94,6 +94,14 @@ pub fn close(slot: usize) {
 #[derive(Clone, Copy)]
 pub struct Directory(pub usize);
 
+/// Sizes of the card and mounted volume, from `Directory::volume`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub card_sectors: usize,
+    pub total_blocks: usize,
+    pub free_blocks: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct Entry {
     /// With this, `next` has the one behind it.
@@ -179,6 +187,17 @@ impl Directory {
 
     pub fn make_directory(self, name: &[&[u8]]) -> Result<()> {
         self.ask(MAKE_DIRECTORY, 0, name, 0).map(|_| ())
+    }
+
+    /// Sizes of the card and its mounted volume.
+    pub fn volume(self) -> Result<Volume> {
+        let ([_, card_sectors, total_blocks, free_blocks, _], _) =
+            ask(self.0, [VOLUME, 0, 0, 0, 0], 0)?;
+        Ok(Volume {
+            card_sectors,
+            total_blocks,
+            free_blocks,
+        })
     }
 
     /// The entry behind the one with this number, where 0 is before the first.

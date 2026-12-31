@@ -436,7 +436,7 @@ fn each_capability_is_for_one_kind() {
     // These are none, or say that more bytes come than can.
     for message in [
         [0; 5],
-        [12, 0, 0, 0, 0],
+        [13, 0, 0, 0, 0],
         [99, 0, 0, 0, 0],
         [OPEN + 256 * 33, 0, 0, 0, 0],
     ] {
@@ -613,4 +613,28 @@ fn nothing_is_lost_in_the_long_run() {
         server.change(SHELL, REMOVE, "a/file").unwrap();
     }
     assert_eq!(server.storage.free_blocks(), free);
+}
+
+#[test]
+fn reports_volume_sizes() {
+    let mut server = Server::new();
+    let ([_, card_sectors, total_blocks, free_blocks, _], gives) =
+        server.ask(SHELL, [VOLUME, 0, 0, 0, 0]).unwrap();
+    assert_eq!(gives, None);
+    assert_eq!(card_sectors, 4196);
+    assert_eq!(total_blocks, 512);
+    assert_eq!(free_blocks, server.storage.free_blocks());
+
+    server.put(SHELL, "note", &data(10_000)).unwrap();
+    let ([_, _, total_after, free_after, _], _) =
+        server.ask(SHELL, [VOLUME, 0, 0, 0, 0]).unwrap();
+    assert_eq!(total_after, total_blocks);
+    assert!(free_after < free_blocks);
+
+    // Not on a file.
+    let file = server.open(SHELL, OPEN, "note").unwrap();
+    assert_eq!(
+        server.ask(file, [VOLUME, 0, 0, 0, 0]),
+        Err(Error::WrongKind)
+    );
 }

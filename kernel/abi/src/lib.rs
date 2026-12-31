@@ -236,6 +236,9 @@ pub mod slot {
     pub const SSH_ENDPOINT: usize = 14;
     pub const SSH_NOTIFICATION: usize = 15;
     pub const SECRET: usize = 62;
+    /// A read-only page with what the kernel knows of the hardware, as `Hardware`. Both the first
+    /// program and the shells have it here.
+    pub const HARDWARE: usize = 63;
     /// What the driver of the SD card is, and the card's controller.
     pub const NINTH_CAP_TABLE: usize = 19;
     pub const NINTH_ADDRESS_SPACE: usize = 25;
@@ -387,6 +390,8 @@ pub mod network {
     pub const ABORT: usize = 74;
     /// By `OPENER`: answers with the ports that something listens on, of programs or not.
     pub const PORTS: usize = 75;
+    /// Answers with the board's MAC address, the first of its six numbers highest.
+    pub const MAC: usize = 76;
 
     pub const MOST: usize = 32;
     pub const PORT_NEWS: usize = 1 << 0;
@@ -424,6 +429,9 @@ pub mod entropy {
     /// Answers with 32, and that many random bytes in a2 to a5, or with 0 if too few of the ring
     /// oscillators are good. In the first 0.2 s or so after its start this waits.
     pub const RANDOM: usize = 7;
+    /// Answers with 1, how many ring oscillators are good in a2, how many there are in a3, and the
+    /// fewest needed for random numbers in a4.
+    pub const STATUS: usize = 9;
 }
 
 /// What the driver of the SD card is asked, in a1. It answers anything else with 0, and what it could do
@@ -482,6 +490,9 @@ pub mod files {
     /// Answers with the kind and size of what has this name, in a3 and a4, as `LIST` does. Without a name
     /// that is the directory itself.
     pub const ABOUT: usize = 11;
+    /// Answers with how many 512-byte sectors the card has in a2, how many 4 KiB blocks the volume
+    /// has in a3, and how many of them are free in a4.
+    pub const VOLUME: usize = 12;
 
     /// Answers with bytes of a file from the offset in a2, as many as there are.
     pub const READ: usize = 16;
@@ -549,6 +560,40 @@ pub mod files {
             Self::TooDeep,
         ];
     }
+}
+
+/// What the kernel puts into the page of `slot::HARDWARE` at boot. Every field is a word so there
+/// is no padding and any bit pattern is valid to read from a mapped frame.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hardware {
+    /// Machine ISA CSR (`misa`), read on core 0 at boot.
+    pub misa: usize,
+    /// Machine identification CSRs (`mvendorid`, `marchid`, `mimpid`).
+    pub mvendorid: usize,
+    pub marchid: usize,
+    pub mimpid: usize,
+    /// How many cores came up at boot.
+    pub cores: usize,
+    /// Paging mode from `satp` (8 for Sv39).
+    pub satp_mode: usize,
+    /// Bits of `hardware`.
+    pub flags: usize,
+    /// Ticks of `time` in a second (`TIME_HZ`).
+    pub time_hz: usize,
+    /// Physical RAM base, size in bytes, page size in bytes, and pages left for programs at boot.
+    pub ram_base: usize,
+    pub ram_size: usize,
+    pub page_size: usize,
+    pub free_pages: usize,
+}
+
+/// Bits of `Hardware::flags`.
+pub mod hardware {
+    /// The core supports Zimt 4-bit memory tagging.
+    pub const MEMORY_TAGGING: usize = 1 << 0;
+    /// The board has the 32-byte secret page at `0x100b_0000`.
+    pub const BOARD_SECRET: usize = 1 << 1;
 }
 
 /// Why a system call did nothing. The kernel looks for these in the order of the first four.

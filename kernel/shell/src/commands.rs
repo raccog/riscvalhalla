@@ -37,6 +37,7 @@ uptime  how long the board has been running
 version what the kernel and its own programs have for versions
 caps    what this shell has capabilities for
 net     the IP address, the open ports, and how many frames have come and gone
+hw      what the kernel and drivers know of the hardware
 exit    ends the session
 ";
 
@@ -54,6 +55,7 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<Next
         b"version" => Server.write_str(VERSIONS),
         b"caps" => caps(),
         b"net" => net(),
+        b"hw" => crate::hardware::show(),
         b"run" => {
             return Ok(Next::Prompt(run::run(terminal, sent, rest)?));
         }

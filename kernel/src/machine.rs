@@ -1,7 +1,7 @@
 //! The part in machine mode. It sets each core up for the kernel, and then only passes on
 //! interrupts from other cores, which the hardware has no way to send to supervisor mode.
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::trap::{INTERRUPT, Registers, report};
 use crate::{csr, kernel_main, park};
@@ -15,9 +15,29 @@ const SSI: usize = 1 << 1;
 /// The page with the board's secret, which boards have since the SSH server.
 pub const SECRET: usize = 0x100b_0000;
 static HAS_SECRET: AtomicBool = AtomicBool::new(false);
+static MISA: AtomicUsize = AtomicUsize::new(0);
+static MVENDORID: AtomicUsize = AtomicUsize::new(0);
+static MARCHID: AtomicUsize = AtomicUsize::new(0);
+static MIMPID: AtomicUsize = AtomicUsize::new(0);
 
 pub fn has_secret() -> bool {
     HAS_SECRET.load(Relaxed)
+}
+
+pub fn misa() -> usize {
+    MISA.load(Relaxed)
+}
+
+pub fn mvendorid() -> usize {
+    MVENDORID.load(Relaxed)
+}
+
+pub fn marchid() -> usize {
+    MARCHID.load(Relaxed)
+}
+
+pub fn mimpid() -> usize {
+    MIMPID.load(Relaxed)
 }
 
 unsafe extern "C" {
@@ -46,6 +66,10 @@ pub fn interrupt(core: usize) {
 extern "C" fn machine_setup() {
     if csr::read!("mhartid") == 0 {
         HAS_SECRET.store(can_load(SECRET), Relaxed);
+        MISA.store(csr::read!("misa"), Relaxed);
+        MVENDORID.store(csr::read!("mvendorid"), Relaxed);
+        MARCHID.store(csr::read!("marchid"), Relaxed);
+        MIMPID.store(csr::read!("mimpid"), Relaxed);
     }
     // SAFETY: nothing here has an effect on machine mode before that MRET.
     unsafe {

@@ -53,6 +53,11 @@ fn this_core() -> &'static Core {
 /// Set once core 1 is ready.
 static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
 
+/// How many cores came up at boot.
+pub fn cores_online() -> usize {
+    1 + usize::from(CORE_1_IS_UP.load(Relaxed))
+}
+
 /// Where every core gets to in supervisor mode, on a stack of its own and with interrupts off,
 /// where they stay while the kernel runs. The others come once core 0 has interrupted them, and wait
 /// for the lock, which that has until the first program runs.

@@ -8,9 +8,15 @@ use riscvalhalla::csr::{MSCRATCH, Privilege, SATP, SENVCFG};
 use riscvalhalla::elf::PT_LOAD;
 use riscvalhalla::harts::Harts;
 use riscvalhalla::isa::IsaSubset;
-use riscvalhalla::platform::{CLINT_BASE, DRAM_BASE, SPI_BASE, insert_card, setup_linux_platform};
+use riscvalhalla::platform::{
+    CLINT_BASE, DRAM_BASE, ENTROPY_BASE, ENTROPY_SIZE, SECRET_BASE, SECRET_SIZE, SPI_BASE,
+    insert_card, setup_linux_platform,
+};
 use riscvalhalla::rtl::{RtlCore, RtlOptions};
-use riscvalhalla::{Access, Bus, BusError, Device, Elf, Hart, SdCard, SingleHart, Spi};
+use riscvalhalla::{
+    Access, BoardSecret, Bus, BusError, Device, Elf, Entropy, Hart, RingModel, SdCard, SingleHart,
+    Spi,
+};
 
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
@@ -187,14 +193,15 @@ fn clears_bss() {
     let bss = &elf.section(".bss").expect("no .bss").header;
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "in kernel_main", |hart, _| hart.pc == main);
-    // But for what entry.S puts into the `Core` of hart 0.
+    // But for what entry.S puts into the `Core` of hart 0 and what machine_setup saves from
+    // non-zero CSRs (`misa`, `marchid`).
     let mut not_zero = 0;
     for addr in (bss.addr..bss.addr + bss.size).step_by(8) {
         let value = harts.bus.read(addr, 8, Access::Load).unwrap();
         assert_ne!(value, 0xa5a5_a5a5_a5a5_a5a5, "in .bss, at {addr:#x}");
         not_zero += u32::from(value != 0);
     }
-    assert_eq!(not_zero, 2, "its stacks");
+    assert_eq!(not_zero, 4, "its stacks, misa, and marchid");
 }
 
 #[test]
@@ -418,7 +425,7 @@ fn runs_commands() {
     session.run(&format!("{}\r", password()));
     let help = session.run("help\r");
     for command in [
-        "help", "echo", "run", "put", "drop", "uptime", "version", "caps", "net", "exit",
+        "help", "echo", "run", "put", "drop", "uptime", "version", "caps", "net", "hw", "exit",
     ] {
         assert!(help.contains(&format!("\n{command} ")), "{command}: {help}");
     }
@@ -437,7 +444,34 @@ fn runs_commands() {
 17  answer        send
 56  endpoint      send
 60  endpoint      send
+63  frame         read
 ";
+    assert_eq!(session.run("caps\r"), caps);
+    let hw = session.says("hw");
+    for line in [
+        "isa       RV64IMAFDCB (M, S, U)",
+        "id        vendor 0x0, arch 0x1, imp 0x0",
+        "cores     2",
+        "paging    Sv39, 4 KiB pages",
+        "tagging   none",
+        "timer     1.2 MHz",
+        "uart      16550 at 0x10000000, IRQ 10",
+        "ethernet  none",
+        "entropy   none",
+        "card      none",
+        "secret    none",
+    ] {
+        assert!(hw.lines().any(|got| got == line), "missing {line:?} in:\n{hw}");
+    }
+    assert!(
+        hw.lines()
+            .any(|got| got.starts_with("memory    128 MiB at 0x80000000 (")
+                && got.ends_with(" free at boot)")),
+        "bad memory line in:\n{hw}"
+    );
+    // Running `hw` leaves no mapped page behind, so `run` and a second `hw` both work.
+    assert_eq!(session.says("run hello hi"), "hello hi\n");
+    assert_eq!(session.says("hw"), hw);
     assert_eq!(session.run("caps\r"), caps);
     let uptime = session.run("uptime\r");
     assert!(uptime.starts_with("uptime\n0:00:"), "{uptime}");
@@ -471,6 +505,94 @@ fn runs_commands() {
         assert_eq!(&said[session.seen..], "", "{end:?}");
     }
     assert_eq!(session.run("\r"), "\n");
+}
+
+/// `hw` reflects the actual hardware attached: core count, memory tagging, simulated Ethernet,
+/// entropy ring oscillators, SD card volume, and board secret.
+#[test]
+fn shows_hardware_details() {
+    // One core, with simulated Ethernet and 12 MHz timer.
+    let elf = load("kernel-simulated.elf");
+    let mut one_core = system(&elf);
+    setup_linux_platform(&mut one_core, 1, None);
+    let mut harts = Harts::new(one_core, 1);
+    run_until(&mut harts, "prompt", has_said(READY));
+    type_in(&mut harts.bus, "hw\r");
+    let said = run_on(&mut harts);
+    let hw = said.rsplit_once("hw\n").unwrap().1;
+    for line in [
+        "isa       RV64IMAFDCB (M, S, U)",
+        "cores     1",
+        "tagging   none",
+        "timer     12 MHz",
+        "ethernet  02:72:76:68:61:37",
+        "entropy   none",
+        "card      none",
+        "secret    none",
+    ] {
+        assert!(hw.lines().any(|got| got == line), "missing {line:?} in:\n{hw}");
+    }
+
+    // Two cores, with memory tagging, SD card, ring oscillators (two stuck), and board secret.
+    let (disk, _) = volume("hw");
+    let mut sys = system_with_tags(&load("kernel-login.elf"));
+    let mut rings = RingModel::new(7);
+    rings.set_pattern("0=0").unwrap();
+    rings.set_pattern("1=1").unwrap();
+    sys.bus
+        .attach(ENTROPY_BASE, ENTROPY_SIZE, Box::new(Entropy::new(rings)));
+    sys.bus.attach(
+        SECRET_BASE,
+        SECRET_SIZE,
+        Box::new(BoardSecret::new([0x42; 32])),
+    );
+    let mut session = Session::with_system(sys, Some(disk.card()));
+    session.run(&format!("{}\r", password()));
+    let hw = session.says("hw");
+    for line in [
+        "cores     2",
+        "tagging   Zimt (4-bit)",
+        "entropy   6 of 8 rings good",
+        "secret    present",
+    ] {
+        assert!(hw.lines().any(|got| got == line), "missing {line:?} in:\n{hw}");
+    }
+    assert!(
+        hw.lines()
+            .any(|got| got.starts_with("card      ") && got.contains(" volume, ") && got.ends_with(" free)")),
+        "bad card line in:\n{hw}"
+    );
+
+    // Once I/O notices the card was pulled out, `hw` reports it cleanly rather than failing.
+    session.slot().take_card();
+    assert_eq!(
+        session.says("cat notes"),
+        "the card cannot be read or written\n"
+    );
+    let after_removal = session.says("hw");
+    assert!(
+        after_removal
+            .lines()
+            .any(|got| got == "card      the card cannot be read or written"),
+        "expected card error in:\n{after_removal}"
+    );
+
+    // Too few good rings are called out explicitly.
+    let mut sys = system(&load("kernel-login.elf"));
+    let mut rings = RingModel::new(11);
+    for spec in ["0=0", "1=1", "2=0", "3=1", "4=01"] {
+        rings.set_pattern(spec).unwrap();
+    }
+    sys.bus
+        .attach(ENTROPY_BASE, ENTROPY_SIZE, Box::new(Entropy::new(rings)));
+    let mut session = Session::with_system(sys, None);
+    session.run(&format!("{}\r", password()));
+    let hw = session.says("hw");
+    assert!(
+        hw.lines()
+            .any(|got| got == "entropy   3 of 8 rings good (too few)"),
+        "expected degraded entropy line in:\n{hw}"
+    );
 }
 
 /// By the shell on the serial line. What the kernel says of a crash comes there too.

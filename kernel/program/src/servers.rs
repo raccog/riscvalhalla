@@ -231,6 +231,7 @@ fn start_shell_instance(
     let memory = [slot::MEMORY, LABELLED, 0, 0];
     self::table(operation::CAP_TABLE_MOVE, table, memory)?;
     copy_into(table, slot::RANDOM, slot::ENTROPY_ENDPOINT, right::SEND)?;
+    copy_into(table, slot::HARDWARE, slot::HARDWARE, right::READ)?;
     for (to, from, number) in [
         (slot::ENDPOINT, terminal_endpoint, terminal_label),
         (slot::NETWORK, slot::NETWORK_ENDPOINT, abi::network::OPENER),

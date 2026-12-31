@@ -1,7 +1,7 @@
 # The network server, which is the fourth program: it has the IP stack.
 [package]
 name = "network"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 build = "../program/link.rs"

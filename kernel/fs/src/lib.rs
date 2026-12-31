@@ -197,6 +197,10 @@ impl<D: BlockDevice> FileSystem<D> {
         self.disk.device
     }
 
+    pub fn total_blocks(&self) -> usize {
+        self.disk.blocks as usize
+    }
+
     pub fn free_blocks(&self) -> usize {
         self.used.iter().filter(|&&used| !used).count()
     }

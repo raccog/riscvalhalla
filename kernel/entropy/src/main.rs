@@ -106,13 +106,13 @@ impl Server {
     }
 
     fn answer(&mut self, [request, ..]: Message) -> Message {
-        let random = match request {
-            entropy::RANDOM => self.source.random(),
-            _ => None,
-        };
-        random.map_or([0; 5], |bytes| {
-            let [a2, a3, a4, a5] = words(&bytes);
-            [bytes.len(), a2, a3, a4, a5]
-        })
+        match request {
+            entropy::RANDOM => self.source.random().map_or([0; 5], |bytes| {
+                let [a2, a3, a4, a5] = words(&bytes);
+                [bytes.len(), a2, a3, a4, a5]
+            }),
+            entropy::STATUS => [1, self.source.good_rings(), random::RINGS, random::FEWEST, 0],
+            _ => [0; 5],
+        }
     }
 }

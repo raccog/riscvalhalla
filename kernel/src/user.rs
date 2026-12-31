@@ -3,17 +3,17 @@
 
 use core::cell::Cell;
 
-use abi::{PROGRAMS, STACK, TAGGED_SEGMENT, right, slot};
+use abi::{PROGRAMS, STACK, TAGGED_SEGMENT, hardware, right, slot};
 use capability::memory::{Space, Untyped};
 use capability::thread::signal::{Irq, Notification};
 use capability::thread::{self, Context, Endpoint, Hardware, Thread};
 use capability::{Capability, Frame, Object, Table};
 
 use crate::cores::{self, Locked};
-use crate::memory::{PAGE, allocate, allocate_pages, clear, physical, pointer, take_rest};
+use crate::memory::{PAGE, RAM, RAM_SIZE, allocate, allocate_pages, clear, physical, pointer, take_rest};
 use crate::paging::{self, Permissions};
 use crate::trap::{INTERRUPT, describe};
-use crate::{machine, plic, println, report, syscall, this_core, timer, trap};
+use crate::{cores_online, csr, machine, plic, println, report, syscall, tagging, this_core, timer, trap};
 
 // `INIT`, `INIT_NAME`, and `OTHERS`, as ELF files with their names. build.rs makes it of what
 // `make kernel` has built before.
@@ -240,10 +240,41 @@ pub fn run() -> ! {
     if machine::has_secret() {
         create(slot::SECRET, Object::Frame(SECRET), right::READ);
     }
+    let hardware_page = allocate();
 
     let (page, pages) = take_rest();
     let rest = Object::Untyped(Untyped::new(page, pages));
     create(slot::UNTYPED, rest, right::RETYPE);
+
+    let mut flags = 0;
+    if tagging::is_available() {
+        flags |= hardware::MEMORY_TAGGING;
+    }
+    if machine::has_secret() {
+        flags |= hardware::BOARD_SECRET;
+    }
+    place_at(
+        hardware_page,
+        abi::Hardware {
+            misa: machine::misa(),
+            mvendorid: machine::mvendorid(),
+            marchid: machine::marchid(),
+            mimpid: machine::mimpid(),
+            cores: cores_online(),
+            satp_mode: csr::read!("satp") >> 60,
+            flags,
+            time_hz: abi::TIME_HZ,
+            ram_base: RAM,
+            ram_size: RAM_SIZE,
+            page_size: PAGE,
+            free_pages: pages,
+        },
+    );
+    create(
+        slot::HARDWARE,
+        Object::Frame(Frame::new(hardware_page, 1)),
+        right::READ,
+    );
 
     scheduler.start(first.thread).unwrap();
     // SAFETY: the kernel starts from the top of this core's stack at each trap: nothing goes

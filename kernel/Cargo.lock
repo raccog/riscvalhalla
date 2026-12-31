@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "entropy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "program",
@@ -288,7 +288,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "files"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
  "block",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "init"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "abi",
  "program",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
  "capability",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "network"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "abi",
  "frames",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "abi",
  "loader",

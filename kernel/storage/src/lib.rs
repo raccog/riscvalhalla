@@ -67,6 +67,8 @@ pub struct Storage<S: Source> {
     source: S,
     /// None after an error, until the next request.
     volume: Option<Volume<S>>,
+    /// Sectors of the whole card when `volume` was mounted.
+    card_sectors: usize,
     opened: BTreeMap<usize, Opened>,
     /// The roots for which an error of someone else's request came between the parts of a name.
     cut_off: Vec<usize>,
@@ -148,6 +150,7 @@ impl<S: Source> Storage<S> {
         Self {
             source,
             volume: None,
+            card_sectors: 0,
             opened: BTreeMap::new(),
             cut_off: Vec::new(),
             last_label: LAST_ROOT,
@@ -158,11 +161,13 @@ impl<S: Source> Storage<S> {
     pub fn start(&mut self) -> Result<(), Problem> {
         if self.volume.is_none() {
             let disk = self.source.start().map_err(|_| Problem::Failed)?;
+            let sectors = disk.capacity() as usize;
             let volume = FileSystem::mount(find_volume(disk)?);
             self.volume = Some(volume.map_err(|error| match error_of(error) {
                 Error::Failed => Problem::Failed,
                 _ => Problem::Damaged,
             })?);
+            self.card_sectors = sectors;
         }
         Ok(())
     }
@@ -220,20 +225,29 @@ impl<S: Source> Storage<S> {
             return Ok(Answer::done());
         }
         let (directory, start) = match (&mut opened.thing, request) {
-            (Thing::Directory(id, name), files::NAME..=files::ABOUT) => (*id, name),
+            (Thing::Directory(id, name), files::NAME..=files::VOLUME) => (*id, name),
             (Thing::Reading(reading), files::READ) => return reading.read(volume, a2),
             (Thing::Writing(draft), files::WRITE) => {
                 volume.append(draft, bytes).map_err(error_of)?;
                 return Ok(Answer::done());
             }
             (Thing::Writing(_), files::COMMIT) => return self.commit(label),
-            (_, files::NAME..=files::ABOUT | files::READ..=files::COMMIT) => {
+            (_, files::NAME..=files::VOLUME | files::READ..=files::COMMIT) => {
                 return Err(Error::WrongKind);
             }
             _ => return Ok(Answer::new([0; 5])),
         };
 
         match request {
+            files::VOLUME => {
+                return Ok(Answer::new([
+                    DONE,
+                    self.card_sectors,
+                    volume.total_blocks(),
+                    volume.free_blocks(),
+                    0,
+                ]));
+            }
             files::LIST => {
                 let after = u32::try_from(a2).unwrap_or(u32::MAX);
                 let entry = volume.next_entry(directory, after).map_err(error_of)?;
