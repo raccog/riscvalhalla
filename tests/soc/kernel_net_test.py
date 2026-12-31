@@ -217,7 +217,7 @@ def beside_a_busy_program(board, network, rng):
     expect("of a few, lost", lost, 0)
     board.line.write(b"f")
     said = wait_for(board, b"this goes on\r\n", 60)
-    if b"program 4 was stopped: load page fault" not in said:
+    if b"program network was stopped: load page fault" not in said:
         raise Error(f"the kernel said {said!r}")
     board.line.write(b"x")
     wait_for(board, b"no such key\r\n", 60)
@@ -235,8 +235,8 @@ def driver_faults(board, network, rng):
         raise Error("no frame came back")
     board.line.write(b"d")
     said = wait_for(board, b"this goes on\r\n", 60)
-    if (b"program 3 was stopped: load page fault" not in said
-            or b"program 4 exited with 1" not in said):
+    if (b"program ethernet was stopped: load page fault" not in said
+            or b"program network exited with 1" not in said):
         raise Error(f"the kernel said {said!r}")
     board.line.write(b"x")
     wait_for(board, b"no such key\r\n", 60)
@@ -244,14 +244,14 @@ def driver_faults(board, network, rng):
 
 def loopback(board, network, rng):
     wait_for(board, b"\r\n400 frames came back unchanged\r\n", 300)
-    wait_for(board, b"program 3 exited with 0", 60)
+    wait_for(board, b"program ethernet exited with 0", 60)
 
 
 def logs_in(board, network, rng):
     """Someone logs in over TCP, asks for the address, runs programs, and leaves by `exit`. The
     simulated ring oscillators are good, so the network server has to have a random number."""
     said = wait_for(board, READY, 300)
-    if b"no random numbers" in said or b"program 7" in said:
+    if b"no random numbers" in said or b"program entropy" in said:
         raise Error(f"the entropy server: {said!r}")
     visitor = Visitor(network, 40000)
     visitor.wait_for(b"password: ")

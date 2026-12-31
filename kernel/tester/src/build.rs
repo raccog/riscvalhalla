@@ -8,8 +8,8 @@ use core::ptr::read_volatile;
 use abi::{DEVICES, Error, PROGRAMS, TIME_HZ, kind, right, slot};
 use program::{
     Message, Received, Server, call, copy, copy_into, delete, exit, inspect, map, map_into,
-    move_slot, receive, reply, retype, retype_thread, revoke, set_timer, start, start_at, table,
-    time, unmap,
+    move_slot, name_space, receive, reply, retype, retype_thread, revoke, set_timer, start,
+    start_at, table, time, unmap,
 };
 
 use crate::settle;
@@ -106,10 +106,13 @@ pub fn parts() -> [(usize, usize); 3] {
     ]
 }
 
-/// A program that starts at `child`, with this number.
-fn build(number: usize) {
+/// A program that starts at `child`, with this number, and an optional name.
+fn build(number: usize, name: Option<&[u8]>) {
     assert_eq!(retype(MEMORY, kind::CAP_TABLE, TABLE, 1), Ok(()));
     assert_eq!(retype(MEMORY, kind::ADDRESS_SPACE, SPACE, 7), Ok(()));
+    if let Some(name) = name {
+        assert_eq!(name_space(SPACE, name), Ok(()));
+    }
     assert_eq!(retype_thread(MEMORY, THREAD, TABLE, SPACE), Ok(()));
     assert_eq!(retype(MEMORY, kind::ENDPOINT, TALK, 1), Ok(()));
     let [code, constants, (data, pages)] = parts();
@@ -179,7 +182,7 @@ pub fn first() -> ! {
     mine.fill(5);
     // Again and again of the same memory, which has room for one.
     for number in 0..ROUNDS {
-        build(number);
+        build(number, None);
         assert!(black_box(&mut *mine).iter().all(|&word| word == 5));
         assert_eq!(ask(Request::Add, 1000), Ok(1000 + number));
         assert!(black_box(&mut *mine).iter().all(|&word| word == 5));
@@ -187,13 +190,13 @@ pub fn first() -> ! {
     }
 
     // Before it has run, while it runs, and while it waits for an answer, which then nobody wants.
-    build(1);
+    build(1, None);
     destroy();
-    build(2);
+    build(2, None);
     assert_eq!(ask(Request::Spin, 0), Ok(0));
     settle();
     destroy();
-    build(3);
+    build(3, None);
     assert_eq!(ask(Request::CallBack, 0), Ok(0));
     let received = receive(slot::ENDPOINT_3, REPLY);
     assert!(matches!(received, Ok(Received::Message([3, ..], 0))));
@@ -201,8 +204,8 @@ pub fn first() -> ! {
     assert_eq!(reply(REPLY, [0; 5]), Err(Error::BadSlot));
 
     // It ends by itself. The parent finds out, and can still take the memory back.
-    for request in [Request::Crash, Request::Exit] {
-        build(4);
+    for (request, name) in [(Request::Crash, None), (Request::Exit, Some(&b"child"[..]))] {
+        build(4, name);
         assert_eq!(ask(request, 0), Err(Error::Gone));
         destroy();
     }
@@ -212,7 +215,7 @@ pub fn first() -> ! {
     is_interrupted();
 
     // It gets a page that is mapped here, and is not of its memory. That goes with it.
-    build(6);
+    build(6, None);
     let give = |slot| table(abi::operation::CAP_TABLE_MOVE, TABLE, [GIVEN, slot, 0, 0]);
     assert_eq!(give(MINE), Ok(0));
     assert_eq!(copy(WINDOW, IMAGE[1], right::READ), Ok(0));
@@ -222,7 +225,7 @@ pub fn first() -> ! {
     assert_eq!(delete(WINDOW), Ok(0));
 
     // It has the memory now, and with it the parent's right to call.
-    build(5);
+    build(5, None);
     assert_eq!(give(MEMORY), Ok(0));
     assert_eq!(ask(Request::Vanish, 0), Err(Error::Gone));
     assert_eq!(inspect(TALK), Err(Error::BadSlot));
@@ -254,6 +257,12 @@ fn refuses() {
 
     // One page for tables, where two are needed.
     assert_eq!(retype(MEMORY, kind::ADDRESS_SPACE, SPACE, 3), Ok(()));
+    assert_eq!(name_space(slot::ADDRESS_SPACE, b"other"), Err(Error::BadArgument));
+    for bad in [&b""[..], b"two words", b"a\n", &[b'a'; abi::LONGEST_NAME + 1]] {
+        assert_eq!(name_space(SPACE, bad), Err(Error::BadArgument));
+    }
+    assert_eq!(name_space(SPACE, b"named"), Ok(()));
+    assert_eq!(name_space(SPACE, b"again"), Err(Error::BadArgument));
     assert_eq!(frame(OTHER, 2), Ok(()));
     let into = |address, rights| map_into(SPACE, OTHER, address, rights);
     assert_eq!(into(HERE, right::READ), Err(Error::NoMemory));

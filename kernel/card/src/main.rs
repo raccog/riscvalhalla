@@ -79,7 +79,8 @@ fn answer(card: &mut Card<Board>, [request, sector, count, ..]: Message) -> Mess
                 true => card.start(),
                 false => Ok(()),
             };
-            return [started.is_ok().into(), card.capacity() as usize, 0, 0, 0];
+            let status = if started.is_ok() { card::DONE } else { 0 };
+            return [status, card.capacity() as usize, 0, 0, 0];
         }
         card::READ | card::WRITE => {
             // SAFETY: they are mapped there, and the file server does not use them while it waits for this
@@ -93,5 +94,10 @@ fn answer(card: &mut Card<Board>, [request, sector, count, ..]: Message) -> Mess
         card::FLUSH => card.flush(),
         _ => return [0; 5],
     };
-    [result.is_ok().into(), 0, 0, 0, 0]
+    let status = match result {
+        Ok(()) => card::DONE,
+        Err(Error::Media) => card::MEDIA,
+        Err(_) => 0,
+    };
+    [status, 0, 0, 0, 0]
 }

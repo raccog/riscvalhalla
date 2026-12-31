@@ -5,7 +5,7 @@
 //! FIFO only fills when nobody reads the other one.
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -67,9 +67,19 @@ impl Spi {
         self.card.as_ref()
     }
 
+    pub fn card_mut(&mut self) -> Option<&mut SdCard> {
+        self.card.as_mut()
+    }
+
     /// Pulls it out of the slot.
     pub fn take_card(&mut self) -> Option<SdCard> {
         self.card.take()
+    }
+
+    /// Puts a card into the slot, as after it has just been inserted and powered on.
+    pub fn insert_card(&mut self, mut card: SdCard) {
+        card.power_on();
+        self.card = Some(card);
     }
 
     fn pending(&self) -> u32 {
@@ -257,6 +267,9 @@ pub struct SdCard {
     random: u64,
     pub sectors_read: u64,
     pub sectors_written: u64,
+    /// Sectors whose reads fail with a Card ECC Failed data error token until overwritten.
+    unreadable: BTreeSet<u64>,
+    ecc_error: bool,
 
     selected: bool,
     clocks: u32,
@@ -322,6 +335,15 @@ impl SdCard {
         }
     }
 
+    /// Marks a sector unreadable (Card ECC Failed) until it is overwritten.
+    pub fn mark_unreadable(&mut self, sector: u64) {
+        self.unreadable.insert(sector);
+    }
+
+    pub fn is_unreadable(&self, sector: u64) -> bool {
+        self.unreadable.contains(&sector)
+    }
+
     fn with_contents(contents: Contents, size: u64) -> Self {
         Self {
             contents,
@@ -329,6 +351,8 @@ impl SdCard {
             random: 0x9e37_79b9_7f4a_7c15,
             sectors_read: 0,
             sectors_written: 0,
+            unreadable: BTreeSet::new(),
+            ecc_error: false,
             selected: false,
             clocks: 0,
             spi: false,
@@ -350,11 +374,13 @@ impl SdCard {
 
     fn power_on(&mut self) {
         let contents = std::mem::replace(&mut self.contents, Contents::Memory(Vec::new()));
+        let unreadable = std::mem::take(&mut self.unreadable);
         *self = Self {
             units: self.units,
             random: self.random,
             sectors_read: self.sectors_read,
             sectors_written: self.sectors_written,
+            unreadable,
             ..Self::with_contents(contents, 0)
         };
     }
@@ -423,6 +449,14 @@ impl SdCard {
             self.reading = false;
             return;
         }
+        if self.unreadable.contains(&self.sector) {
+            self.wait(1, 8);
+            // Data error token: Card ECC failed (bit 2).
+            self.output.push_back(0x04);
+            self.ecc_error = true;
+            self.reading = false;
+            return;
+        }
         let mut data = [0; SECTOR];
         let at = self.sector * SECTOR as u64;
         if let Err(error) = self.contents.read(at, &mut data) {
@@ -488,6 +522,7 @@ impl SdCard {
             if let Err(error) = self.contents.write(self.sector * SECTOR as u64, data) {
                 self.fail(&format!("its file cannot be written: {error}"));
             }
+            self.unreadable.remove(&self.sector);
             self.sector += 1;
             self.sectors_written += 1;
             0xe5
@@ -604,7 +639,15 @@ impl SdCard {
                 self.busy = self.chance(0, 6);
                 self.output.push_back(0);
             }
-            13 => self.output.extend([0, 0]),
+            13 => {
+                // R2 byte 2 bit 5: CARD_ECC_FAILED (clear on read).
+                let status2 = if std::mem::take(&mut self.ecc_error) {
+                    0x20
+                } else {
+                    0
+                };
+                self.output.extend([0, status2]);
+            }
             16 => self
                 .output
                 .push_back(if argument == 512 { 0 } else { 0x40 }),

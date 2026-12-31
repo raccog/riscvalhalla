@@ -36,6 +36,9 @@ pub mod operation {
     pub const CAP_TABLE_INSPECT: usize = 0x14;
     /// As `CAP_TABLE_COPY`, of an endpoint that has no label, and a label for the copy.
     pub const CAP_TABLE_LABEL: usize = 0x15;
+    /// Gives an address space its name, once: a1 has how many bytes, 1 to `LONGEST_NAME`, and a2
+    /// to a5 have them, the first lowest. Only printable ASCII without spaces is allowed.
+    pub const ADDRESS_SPACE_NAME: usize = 0x20;
     /// Of the caller. Takes a code, which the kernel prints.
     pub const THREAD_EXIT: usize = 0x30;
     /// Of a thread that has never run. Takes the address of its first instruction, its stack
@@ -88,6 +91,9 @@ pub mod operation {
 pub const fn slots(give: usize, accept: usize) -> usize {
     give | accept << 8
 }
+
+/// The longest name that an address space can have, in bytes.
+pub const LONGEST_NAME: usize = 32;
 
 /// Where programs can have their pages.
 pub const PROGRAMS: core::ops::Range<usize> = 0x1_0000_0000..0x3e_0000_0000;
@@ -421,10 +427,10 @@ pub mod entropy {
 }
 
 /// What the driver of the SD card is asked, in a1. It answers anything else with 0, and what it could do
-/// with 1. Sectors have 512 bytes, and go by the memory `slot::SECTORS`, from its start.
+/// with `DONE`. Sectors have 512 bytes, and go by the memory `slot::SECTORS`, from its start.
 pub mod card {
     /// Sets up the card that is in the slot, if there was an error since the last time. Answers in a2
-    /// with how many sectors it has. After an error nothing else works before this.
+    /// with how many sectors it has. After an error other than `MEDIA`, nothing else works before this.
     pub const START: usize = 1;
     /// a2 has the first sector, and a3 how many, up to `MOST`.
     pub const READ: usize = 2;
@@ -432,6 +438,9 @@ pub mod card {
     /// Returns once all that was written is there for good.
     pub const FLUSH: usize = 4;
     pub const MOST: usize = 8;
+    pub const DONE: usize = 1;
+    /// A sector could not be read, though the card itself still answers.
+    pub const MEDIA: usize = 2;
 }
 
 /// What the file server is asked. It sees by the label of the capability which directory or file it is

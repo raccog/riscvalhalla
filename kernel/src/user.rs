@@ -15,8 +15,8 @@ use crate::paging::{self, Permissions};
 use crate::trap::{INTERRUPT, describe};
 use crate::{machine, plic, println, report, syscall, this_core, timer, trap};
 
-// `INIT`, the first program, and `OTHERS`, as ELF files. build.rs makes it of what `make kernel`
-// has built before.
+// `INIT`, `INIT_NAME`, and `OTHERS`, as ELF files with their names. build.rs makes it of what
+// `make kernel` has built before.
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 const ECALL: usize = 8;
@@ -169,7 +169,7 @@ pub fn join() -> ! {
 pub fn run() -> ! {
     let scheduler = &SCHEDULER.0;
     scheduler.clock(timer::now());
-    let first = load_program(1, &INIT);
+    let first = load_program(1, INIT_NAME, &INIT);
 
     let create = |number, object, rights| {
         let slot = first.table.slot(number).unwrap();
@@ -185,11 +185,11 @@ pub fn run() -> ! {
         ]
     };
     create_program(&first, SLOTS[0]);
-    for (i, file) in OTHERS.iter().enumerate() {
+    for (i, &(name, file)) in OTHERS.iter().enumerate() {
         if file.is_empty() {
             continue;
         }
-        let program = load_program(i + 2, file);
+        let program = load_program(i + 2, name, file);
         // Its own are copies, so that the first program can take them back.
         for (slot, to) in create_program(&program, SLOTS[i + 1]).iter().zip(SLOTS[0]) {
             slot.copy_to(program.table.slot(to).unwrap(), !0).unwrap();
@@ -292,8 +292,9 @@ pub fn new_context(pc: usize) -> Context {
 }
 
 /// With an empty table of capabilities. The number is also that of its address space.
-fn load_program(number: usize, file: &[u8]) -> Program {
+fn load_program(number: usize, name: &str, file: &[u8]) -> Program {
     let space = place(paging::new_space(number));
+    space.set_name(name.as_bytes()).unwrap();
     SCHEDULER.0.add_space(space);
     let pc = load(space, file);
     for page in STACK.step_by(PAGE) {
@@ -352,6 +353,17 @@ fn load(space: &Space, file: &[u8]) -> usize {
     number(24, 8)
 }
 
+/// What the kernel calls this program: its address space's name, or the thread's number if it has
+/// none.
+pub fn program_name(thread: &Thread) -> impl core::fmt::Display {
+    let name = thread.space.get().and_then(Space::name);
+    let id = thread.id;
+    core::fmt::from_fn(move |to| match &name {
+        Some(name) => to.write_str(name.as_str()),
+        None => write!(to, "{id}"),
+    })
+}
+
 /// Called by trap.S when user mode has trapped, on an empty kernel stack. The registers are in the
 /// running thread's `Context`. Returns that of the thread to run next.
 #[unsafe(no_mangle)]
@@ -372,7 +384,7 @@ extern "C" fn user_trap(cause: usize, value: usize) -> *const Context {
     } else {
         report!(
             "program {} was stopped: {}, cause {cause}, at {:#x}, value {value:#x}",
-            thread.id,
+            program_name(thread),
             describe(cause),
             thread.context.pc.get()
         );

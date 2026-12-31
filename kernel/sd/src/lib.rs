@@ -185,7 +185,11 @@ impl<H: Host> Card<H> {
         if self.command(9, 0) != 0 {
             return Err(Error::Io);
         }
-        self.expect_data(|card| card.exchange(0xff))?;
+        self.expect_data(|card| card.exchange(0xff))
+            .map_err(|error| match error {
+                Error::Media => Error::Io,
+                other => other,
+            })?;
         let mut crc = 0;
         for byte in csd {
             *byte = self.exchange(0xff);
@@ -256,6 +260,8 @@ impl<H: Host> Card<H> {
                 START_OF_DATA => return Ok(()),
                 0xff if self.host.time() < end => {}
                 0xff => return Err(Error::Timeout),
+                // Data error token (0x01..=0x0f): card ECC failed, CC error, etc.
+                1..=0x0f => return Err(Error::Media),
                 _ => return Err(Error::Io),
             }
         }
@@ -276,7 +282,7 @@ impl<H: Host> Card<H> {
     }
 
     /// Up to three times, but only once if the card does not get ready, as that has taken long enough.
-    /// After that nothing works until `start`.
+    /// After that nothing works until `start`, unless the card itself answered with a sector error.
     fn repeat(
         &mut self,
         mut what: impl FnMut(&mut Self) -> Result<(), Error>,
@@ -290,7 +296,9 @@ impl<H: Host> Card<H> {
                 Err(_) => {}
             }
         }
-        self.is_lost = true;
+        if result != Err(Error::Media) {
+            self.is_lost = true;
+        }
         result
     }
 
@@ -320,13 +328,22 @@ impl<H: Host> Card<H> {
         // After an error too, as it may go on sending, even if its answer to the command was not good.
         let stopped = self.command(12, 0);
         self.wait_until_ready()?;
-        result?;
-        // The sector behind the last one may be one too many, which it says here.
-        if stopped & 0x80 == 0 {
-            Ok(())
-        } else {
-            Err(Error::Io)
+        if result == Err(Error::Timeout) {
+            return result;
         }
+        // The sector behind the last one may be one too many, which it says here.
+        if stopped & 0x80 != 0 {
+            return Err(Error::Io);
+        }
+        if result == Err(Error::Media) {
+            // Confirm the card still answers and clear any latched R2 error status so a later
+            // `flush` (CMD13) does not trip over this read failure.
+            let status = [self.command(13, 0), self.exchange(0xff)];
+            if status[0] & 0x80 != 0 {
+                return Err(Error::Io);
+            }
+        }
+        result
     }
 
     fn read_sector(&mut self, data: &mut Sector) -> Result<(), Error> {

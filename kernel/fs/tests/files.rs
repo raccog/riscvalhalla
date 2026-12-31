@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use block::{BlockDevice, MemoryDisk, Partition, SECTOR_SIZE, Sector};
 use fs::{BLOCK_SIZE, Draft, Error, FileSystem, Kind, MAX_DEPTH, MAX_FILE_SIZE, MAX_NAME, ROOT};
 
@@ -199,10 +200,21 @@ fn damaged_metadata_and_wrong_volume_sizes_are_rejected() {
         ));
         bytes[offset] ^= 1;
     }
-    // A log is only there during a change, and a damaged one is none.
+    // Either log slot damaged alone is recovered from the other; both damaged is corrupt.
     bytes[SECTOR_SIZE] ^= 1;
     let mut fs = FileSystem::mount(disk(&mut bytes)).unwrap();
     assert_eq!(contents(&mut fs, "/test"), [1; 13 * BLOCK_SIZE]);
+    drop(fs);
+    bytes[2 * SECTOR_SIZE] ^= 1;
+    let mut fs = FileSystem::mount(disk(&mut bytes)).unwrap();
+    assert_eq!(contents(&mut fs, "/test"), [1; 13 * BLOCK_SIZE]);
+    drop(fs);
+    bytes[SECTOR_SIZE] ^= 1;
+    bytes[2 * SECTOR_SIZE] ^= 1;
+    assert!(matches!(
+        FileSystem::mount(disk(&mut bytes)),
+        Err(Error::Corrupt)
+    ));
 }
 
 #[test]
@@ -252,20 +264,65 @@ enum Torn {
     FirstHalf,
     SecondHalf,
     Destroyed,
+    /// Leaves the sector unreadable (`block::Error::Media`) until overwritten, as an SD card
+    /// ECC failure from power loss can.
+    Unreadable,
 }
 
-const TORN: [Torn; 4] = [
+const TORN: [Torn; 5] = [
     Torn::Not,
     Torn::FirstHalf,
     Torn::SecondHalf,
     Torn::Destroyed,
+    Torn::Unreadable,
 ];
+
+/// A disk whose marked sectors fail reads with `error` until overwritten.
+struct FaultyDisk<'a> {
+    disk: MemoryDisk<'a>,
+    bad: BTreeSet<u64>,
+    error: block::Error,
+}
+
+impl<'a> FaultyDisk<'a> {
+    fn new(bytes: &'a mut [u8], bad: BTreeSet<u64>, error: block::Error) -> Self {
+        Self {
+            disk: disk(bytes),
+            bad,
+            error,
+        }
+    }
+}
+
+impl BlockDevice for FaultyDisk<'_> {
+    fn capacity(&self) -> u64 {
+        self.disk.capacity()
+    }
+
+    fn read(&mut self, sector: u64, data: &mut Sector) -> Result<(), block::Error> {
+        if self.bad.contains(&sector) {
+            return Err(self.error);
+        }
+        self.disk.read(sector, data)
+    }
+
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), block::Error> {
+        self.disk.write(sector, data)?;
+        self.bad.remove(&sector);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), block::Error> {
+        self.disk.flush()
+    }
+}
 
 /// Interrupt any sector write or flush, with all preceding writes preserved.
 struct Cut<'a> {
     disk: MemoryDisk<'a>,
     remaining: usize,
     torn: Torn,
+    unreadable: &'a mut BTreeSet<u64>,
 }
 
 impl Cut<'_> {
@@ -281,11 +338,15 @@ impl BlockDevice for Cut<'_> {
     }
 
     fn read(&mut self, sector: u64, data: &mut Sector) -> Result<(), block::Error> {
+        if self.unreadable.contains(&sector) {
+            return Err(block::Error::Media);
+        }
         self.disk.read(sector, data)
     }
 
     fn write(&mut self, sector: u64, data: &Sector) -> Result<(), block::Error> {
         if self.step().is_ok() {
+            self.unreadable.remove(&sector);
             return self.disk.write(sector, data);
         }
         let mut old = [0; SECTOR_SIZE];
@@ -297,6 +358,10 @@ impl BlockDevice for Cut<'_> {
             Torn::FirstHalf => old[..HALF].copy_from_slice(&data[..HALF]),
             Torn::SecondHalf => old[HALF..].copy_from_slice(&data[HALF..]),
             Torn::Destroyed => old.fill(0xff),
+            Torn::Unreadable => {
+                old.fill(0xff);
+                self.unreadable.insert(sector);
+            }
         }
         self.disk.write(sector, &old)?;
         Err(block::Error::Io)
@@ -321,10 +386,12 @@ fn interrupt(new: &[u8], change: impl Fn(&mut FileSystem<Cut<'_>>) -> Result<(),
     for torn in TORN {
         let whole = (0..150).any(|remaining| {
             let mut bytes = image.clone();
+            let mut unreadable = BTreeSet::new();
             let mut fs = FileSystem::mount(Cut {
                 disk: disk(&mut bytes),
                 remaining,
                 torn,
+                unreadable: &mut unreadable,
             })
             .unwrap();
             let result = change(&mut fs);
@@ -332,7 +399,11 @@ fn interrupt(new: &[u8], change: impl Fn(&mut FileSystem<Cut<'_>>) -> Result<(),
                 assert_eq!(result, Err(Error::Device(block::Error::Io)));
             }
             drop(fs);
-            let fs = FileSystem::mount(disk(&mut bytes));
+            let fs = FileSystem::mount(FaultyDisk::new(
+                &mut bytes,
+                unreadable,
+                block::Error::Media,
+            ));
             let mut fs = fs.unwrap_or_else(|error| panic!("{torn:?} at {remaining}: {error:?}"));
             assert_eq!(contents(&mut fs, "/other"), b"untouched");
             let data = contents(&mut fs, "/file");
@@ -340,6 +411,19 @@ fn interrupt(new: &[u8], change: impl Fn(&mut FileSystem<Cut<'_>>) -> Result<(),
                 data == new || (result.is_err() && data == b"old"),
                 "{torn:?} at {remaining}"
             );
+            // Any unreadable log sector was healed during recovery, so remounting succeeds again.
+            let remaining_bad = fs.into_device().bad;
+            assert!(
+                !remaining_bad.contains(&1) && !remaining_bad.contains(&2),
+                "unhealed log sector: {remaining_bad:?}"
+            );
+            let mut fs = FileSystem::mount(FaultyDisk::new(
+                &mut bytes,
+                remaining_bad,
+                block::Error::Media,
+            ))
+            .unwrap();
+            assert_eq!(contents(&mut fs, "/file"), data);
             // It can still be changed, too.
             fs.remove("/file").unwrap();
             assert_eq!(fs.free_blocks(), 29);
@@ -387,16 +471,22 @@ fn interrupt_a_rename_that_replaces() {
             let mut old_ones = 0;
             for remaining in 0..30 {
                 let mut bytes = image.clone();
+                let mut unreadable = BTreeSet::new();
                 let mut fs = FileSystem::mount(Cut {
                     disk: disk(&mut bytes),
                     remaining,
                     torn,
+                    unreadable: &mut unreadable,
                 })
                 .unwrap();
                 let result = fs.rename("/new", "/file");
                 drop(fs);
-                let mut fs = FileSystem::mount(disk(&mut bytes))
-                    .unwrap_or_else(|error| panic!("{torn:?} at {remaining}: {error:?}"));
+                let mut fs = FileSystem::mount(FaultyDisk::new(
+                    &mut bytes,
+                    unreadable,
+                    block::Error::Media,
+                ))
+                .unwrap_or_else(|error| panic!("{torn:?} at {remaining}: {error:?}"));
                 let count = fs.list("/").unwrap().len() - between;
                 if contents(&mut fs, "/file") == new {
                     assert_eq!((count, fs.free_blocks()), (1, 30 - 14));
@@ -624,4 +714,96 @@ fn shrink_an_indirect_file_on_a_full_disk() {
     expected[1] = b'!';
     assert_eq!(contents(&mut fs, "/big"), expected);
     assert_eq!(contents(&mut fs, "/small"), [9; BLOCK_SIZE]);
+}
+
+#[test]
+fn log_read_errors_and_double_power_cuts() {
+    let mut image = vec![0; 32 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(disk(&mut image)).unwrap();
+    fs.put("/file", b"v1").unwrap();
+    fs.put("/file", b"v2").unwrap();
+    drop(fs);
+
+    // Non-Media read errors (card pulled, bus I/O, timeout) on either log sector must fail mount
+    // rather than silently discarding a log slot.
+    for sector in [1, 2] {
+        for error in [
+            block::Error::Io,
+            block::Error::Timeout,
+            block::Error::NoDevice,
+        ] {
+            let mut bytes = image.clone();
+            let result = FileSystem::mount(FaultyDisk::new(
+                &mut bytes,
+                BTreeSet::from([sector]),
+                error,
+            ));
+            assert_eq!(
+                result.err(),
+                Some(Error::Device(error)),
+                "sector {sector}, {error:?}"
+            );
+        }
+    }
+
+    // Both log sectors returning Media must also fail mount.
+    {
+        let mut bytes = image.clone();
+        let result = FileSystem::mount(FaultyDisk::new(
+            &mut bytes,
+            BTreeSet::from([1, 2]),
+            block::Error::Media,
+        ));
+        assert_eq!(result.err(), Some(Error::Device(block::Error::Media)));
+    }
+
+    // Either log sector alone returning Media recovers from the other and heals itself.
+    for sector in [1, 2] {
+        let mut bytes = image.clone();
+        let mut fs = FileSystem::mount(FaultyDisk::new(
+            &mut bytes,
+            BTreeSet::from([sector]),
+            block::Error::Media,
+        ))
+        .unwrap();
+        assert_eq!(contents(&mut fs, "/file"), b"v2");
+        assert!(
+            fs.into_device().bad.is_empty(),
+            "sector {sector} was not healed"
+        );
+    }
+
+    // A second power cut during recovery itself still leaves the volume mountable and atomic.
+    let new = vec![4; 4 * BLOCK_SIZE];
+    for first_cut in 0..20 {
+        for second_cut in 0..8 {
+            let mut bytes = image.clone();
+            let mut unreadable = BTreeSet::new();
+            let mut fs = FileSystem::mount(Cut {
+                disk: disk(&mut bytes),
+                remaining: first_cut,
+                torn: Torn::Unreadable,
+                unreadable: &mut unreadable,
+            })
+            .unwrap();
+            let _ = fs.put("/file", &new);
+            drop(fs);
+            // Cut power again during recovery.
+            let _ = FileSystem::mount(Cut {
+                disk: disk(&mut bytes),
+                remaining: second_cut,
+                torn: Torn::Unreadable,
+                unreadable: &mut unreadable,
+            });
+            // Third mount must succeed cleanly and preserve either old or new file.
+            let mut fs = FileSystem::mount(FaultyDisk::new(
+                &mut bytes,
+                unreadable,
+                block::Error::Media,
+            ))
+            .unwrap_or_else(|error| panic!("cuts ({first_cut}, {second_cut}): {error:?}"));
+            let data = contents(&mut fs, "/file");
+            assert!(data == b"v2" || data == new, "cuts ({first_cut}, {second_cut})");
+        }
+    }
 }

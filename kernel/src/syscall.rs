@@ -83,6 +83,13 @@ impl Call<'_> {
                 };
                 self.cap_table(capability, target)
             }
+            operation::ADDRESS_SPACE_NAME => {
+                let Object::AddressSpace(space) = capability.object else {
+                    return Err(Error::WrongKind);
+                };
+                allow(capability, right::MAP)?;
+                self.name_space(space)
+            }
             operation::THREAD_EXIT..=operation::THREAD_BIND => {
                 let Object::Thread(thread) = capability.object else {
                     return Err(Error::WrongKind);
@@ -227,6 +234,19 @@ impl Call<'_> {
         })
     }
 
+    fn name_space(&self, space: &Space) -> Result<Outcome, Error> {
+        let [length, w0, w1, w2, w3, ..] = self.arguments;
+        if !(1..=abi::LONGEST_NAME).contains(&length) {
+            return Err(Error::BadArgument);
+        }
+        let mut bytes = [0; abi::LONGEST_NAME];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip([w0, w1, w2, w3]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        space.set_name(&bytes[..length])?;
+        Ok(Outcome::Done(0))
+    }
+
     /// An address space that the caller may map something into.
     fn space(&self, slot: usize) -> Result<&'static Space<'static>, Error> {
         let capability = self.table.get(slot)?;
@@ -351,7 +371,11 @@ impl Call<'_> {
             return Err(Error::BadArgument);
         }
         if self.operation == operation::THREAD_EXIT {
-            report!("program {} exited with {}", thread.id, self.arguments[0]);
+            report!(
+                "program {} exited with {}",
+                user::program_name(thread),
+                self.arguments[0]
+            );
             self.scheduler.exit();
             return Ok(Outcome::Left);
         }

@@ -254,6 +254,13 @@ pub fn map_into(space: usize, frame: usize, address: usize, rights: u8) -> Resul
     system_call(operation::FRAME_MAP, frame, registers).map(|_| ())
 }
 
+/// Gives the address space in this slot its name, once.
+pub fn name_space(space: usize, name: &[u8]) -> Result<(), Error> {
+    let [a2, a3, a4, a5] = words(name);
+    let registers = [name.len(), a2, a3, a4, a5, 0];
+    system_call(operation::ADDRESS_SPACE_NAME, space, registers).map(|_| ())
+}
+
 pub fn unmap(frame: usize) -> Result<(), Error> {
     system_call(operation::FRAME_UNMAP, frame, [0; 6]).map(|_| ())
 }

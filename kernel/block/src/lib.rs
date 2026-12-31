@@ -12,6 +12,8 @@ pub enum Error {
     InvalidSize,
     Timeout,
     NoDevice,
+    /// A sector could not be read, though the device still answers.
+    Media,
     Io,
 }
 

@@ -1273,9 +1273,9 @@ make viewer-kernel                               # build it and step through it
   sends one ping. Nobody can connect from outside. `make kernel-simulated` builds
   `target/kernel-simulated.elf` with it, which `make run-kernel` and `make viewer-kernel` use.
 - `target/kernel.elf` has the real driver. The simulator and the viewer have no Ethernet, so there the
-  kernel says at the start that program 3 was stopped, by a store access fault at the controller's
+  kernel says at the start that program `ethernet` was stopped, by a store access fault at the controller's
   first register, and the rest goes on.
-  The same goes for program 7 and the ring oscillators, which `kernel-simulated.elf` lacks too.
+  The same goes for program `entropy` and the ring oscillators, which `kernel-simulated.elf` lacks too.
 - `stand_in.rs` in `network/` can take the place of the IP stack: a `Stack` that sends back frames of the
   EtherType 0x88b5, with the addresses swapped. `make kernel STACK=echo` builds the kernel with it.
   `tools/board-frames` and most of `make kernel-net-tests` need that.

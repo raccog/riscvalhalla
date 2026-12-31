@@ -26,6 +26,24 @@ impl Untyped {
     }
 }
 
+/// The name of a program, of printable ASCII without spaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Name {
+    bytes: [u8; abi::LONGEST_NAME],
+    len: u8,
+}
+
+impl Name {
+    const EMPTY: Self = Self {
+        bytes: [0; abi::LONGEST_NAME],
+        len: 0,
+    };
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
 /// What the kernel knows of an address space.
 pub struct Space<'a> {
     /// What the kernel switches to it with.
@@ -38,6 +56,8 @@ pub struct Space<'a> {
     tables_end: usize,
     /// In the list of all.
     next: Cell<Option<&'a Space<'a>>>,
+    /// What the kernel calls this program when it exits or is stopped.
+    name: Cell<Name>,
 }
 
 impl Space<'_> {
@@ -49,11 +69,34 @@ impl Space<'_> {
             next_table: Cell::new(tables.start),
             tables_end: tables.end,
             next: Cell::new(None),
+            name: Cell::new(Name::EMPTY),
         }
     }
 
     pub fn number(&self) -> usize {
         self.number.get()
+    }
+
+    /// Sets the name of this address space, once.
+    pub fn set_name(&self, name: &[u8]) -> Result<(), Error> {
+        if self.name.get().len != 0
+            || !(1..=abi::LONGEST_NAME).contains(&name.len())
+            || !name.iter().all(u8::is_ascii_graphic)
+        {
+            return Err(Error::BadArgument);
+        }
+        let mut bytes = [0; abi::LONGEST_NAME];
+        bytes[..name.len()].copy_from_slice(name);
+        self.name.set(Name {
+            bytes,
+            len: name.len() as u8,
+        });
+        Ok(())
+    }
+
+    pub fn name(&self) -> Option<Name> {
+        let name = self.name.get();
+        (name.len > 0).then_some(name)
     }
 
     /// The number of a page for a table.

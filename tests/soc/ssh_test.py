@@ -148,7 +148,7 @@ class Case:
         """From the serial line: the fingerprint, and where it is from."""
         said = wait_for(self.board, b"the SSH host key is ", 400)
         # The file server, as there is no volume.
-        said = said.replace(b"program 10 exited with 0", b"")
+        said = said.replace(b"program files exited with 0", b"")
         for bad in (b"no random numbers", b"was stopped", b"exited"):
             if bad in said:
                 raise Error(f"the board said {said!r}")

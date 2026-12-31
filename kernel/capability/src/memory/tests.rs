@@ -692,3 +692,41 @@ fn empties_a_ring_of_tables() {
         Ok(true)
     );
 }
+
+#[test]
+fn names_an_address_space() {
+    let space = Space::new(0, 0..0);
+    assert_eq!(space.name(), None);
+    for bad in [
+        &b""[..],
+        b"two words",
+        b"bad\n",
+        b"bad\x04",
+        b"bad\x15",
+        b"bad\x7f",
+        &[0x80],
+        &[b'a'; abi::LONGEST_NAME + 1],
+    ] {
+        assert_eq!(space.set_name(bad), Err(Error::BadArgument));
+        assert_eq!(space.name(), None);
+    }
+    assert_eq!(space.set_name(b"simulated-ethernet"), Ok(()));
+    assert_eq!(
+        space.name().as_ref().map(Name::as_str),
+        Some("simulated-ethernet")
+    );
+    // A name stays as it is.
+    assert_eq!(space.set_name(b"other"), Err(Error::BadArgument));
+    assert_eq!(
+        space.name().as_ref().map(Name::as_str),
+        Some("simulated-ethernet")
+    );
+
+    let full = [b'x'; abi::LONGEST_NAME];
+    let second = Space::new(0, 0..0);
+    assert_eq!(second.set_name(&full), Ok(()));
+    assert_eq!(
+        second.name().as_ref().map(Name::as_str),
+        Some(core::str::from_utf8(&full).unwrap())
+    );
+}

@@ -59,3 +59,40 @@ fn mounts_only_what_is_not_too_deep() {
         assert_eq!(result.is_ok(), is_good, "in inode {parent}");
     }
 }
+
+#[test]
+fn rejects_invalid_log_slots_with_valid_checksums() {
+    let mut image = vec![0; 8 * BLOCK_SIZE];
+    let mut fs = FileSystem::format(MemoryDisk::new(&mut image).unwrap()).unwrap();
+    fs.put("/a", b"hello").unwrap();
+    drop(fs);
+
+    // Wrong tag in IDLE_LOG, odd seq in IDLE_LOG, even seq in INTENT_LOG, and sequence gap > 1.
+    for mutate in [
+        |img: &mut [u8]| {
+            let s = &mut img[IDLE_LOG as usize * SECTOR_SIZE..][..SECTOR_SIZE];
+            s[..8].copy_from_slice(INTENT);
+            seal(s);
+        },
+        |img: &mut [u8]| {
+            let s = &mut img[IDLE_LOG as usize * SECTOR_SIZE..][..SECTOR_SIZE];
+            put64(s, 8, 3);
+            seal(s);
+        },
+        |img: &mut [u8]| {
+            let s = &mut img[INTENT_LOG as usize * SECTOR_SIZE..][..SECTOR_SIZE];
+            put64(s, 8, 2);
+            seal(s);
+        },
+        |img: &mut [u8]| {
+            let s = &mut img[IDLE_LOG as usize * SECTOR_SIZE..][..SECTOR_SIZE];
+            put64(s, 8, 6);
+            seal(s);
+        },
+    ] {
+        let mut broken = image.clone();
+        mutate(&mut broken);
+        let result = FileSystem::mount(MemoryDisk::new(&mut broken).unwrap());
+        assert!(matches!(result, Err(Error::Corrupt)));
+    }
+}

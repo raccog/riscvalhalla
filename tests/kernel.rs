@@ -15,11 +15,11 @@ use riscvalhalla::{Access, Bus, BusError, Device, Elf, Hart, SdCard, SingleHart,
 /// What the kernel says before the program starts, and after it has ended.
 const BEFORE: &str = "hello from supervisor mode\ncore 1 is in supervisor mode too\n";
 const PROGRAM: &str = "\
-program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008
-program 3 was stopped: store access fault, cause 7, at 0x, value 0x180000000
+program entropy was stopped: store access fault, cause 7, at 0x, value 0x180000008
+program ethernet was stopped: store access fault, cause 7, at 0x, value 0x180000000
 there is no network
 hello from user mode, by way of the console server
-program 9 exited with 0
+program card exited with 0
 there is no SD card
 > ";
 /// The end of that, which is the shell's prompt. The entropy server and the Ethernet driver end at the
@@ -33,7 +33,7 @@ const AFTER: &str = "no program can go on\n";
 /// Where programs can have device pages.
 const DEVICES: u64 = 0x1_8000_0000;
 /// Less than the kernel believes in, as that takes long to fill, but more than it uses here.
-const RAM_SIZE: u64 = 32 << 20;
+const RAM_SIZE: u64 = 48 << 20;
 const MAX_STEPS: u64 = 10_000_000;
 /// Whatever is to come has come long before.
 const MAX_CYCLES: u64 = 4_500_000;
@@ -228,8 +228,8 @@ fn boots_in_the_simulator() {
 fn has_a_simulated_network() {
     const NET: &str = "net\naddress 10.0.2.15\n\
         4 frames received, 4 sent, 0 damaged, and some lost 0 times\n> ";
-    let start = "program 7 was stopped: store access fault, cause 7, at 0x, value 0x180000008\n\
-        there are no random numbers\nthe network server is ready\nhello from user mode, by way of the console server\nprogram 9 exited with 0\nthere is no SD card\n> ";
+    let start = "program entropy was stopped: store access fault, cause 7, at 0x, value 0x180000008\n\
+        there are no random numbers\nthe network server is ready\nhello from user mode, by way of the console server\nprogram card exited with 0\nthere is no SD card\n> ";
     let elf = load("kernel-simulated.elf");
     let mut harts = Harts::new(system(&elf), 2);
     run_until(&mut harts, "done", has_said(READY));
@@ -510,9 +510,9 @@ fn runs_programs() {
     };
     check(&mut session);
     for (what, how) in [
-        ("crash", "was stopped: load page fault"),
-        ("deep", "was stopped: store page fault"),
-        ("exit", "exited with 3"),
+        ("crash", "program trial was stopped: load page fault"),
+        ("deep", "program trial was stopped: store page fault"),
+        ("exit", "program trial exited with 3"),
         ("panic", "as it was told"),
     ] {
         let said = session.run(&format!("run trial {what}\r"));
@@ -575,7 +575,7 @@ fn runs_programs_with_tags() {
             let said = session.says("run trial overrun");
             if tagging {
                 assert!(
-                    said.contains("was stopped: wrong memory tag, cause 18"),
+                    said.contains("program trial was stopped: wrong memory tag, cause 18"),
                     "{said}"
                 );
                 assert!(said.ends_with("\nit crashed\n"), "{said}");
@@ -756,6 +756,92 @@ fn has_files_on_a_card() {
     volume.tool("check", &[]);
 }
 
+#[test]
+fn card_removal_and_reinsertion() {
+    let (volume, notes) = volume("pull");
+    let mut session = Session::log_in(Some(volume.card()));
+    assert_eq!(
+        session.says("ls"),
+        "           programs/\n    10000  notes\n"
+    );
+
+    // Pull the card while idle. A read/write hits the missing card, clears the cached volume, and
+    // leaves the shell working for non-storage commands.
+    let card = session.slot().take_card().unwrap();
+    let failed = "the card cannot be read or written\n";
+    assert_eq!(session.says("cat notes"), failed);
+    assert_eq!(session.says("ls"), failed);
+    assert_eq!(session.says("mkdir nope"), failed);
+    assert_eq!(
+        session.says("run hello still alive"),
+        "it gets no directory: the card cannot be read or written\nhello still alive\n"
+    );
+
+    // Reinsert the card: the volume remounts automatically and accepts reads and writes.
+    session.slot().insert_card(card);
+    assert_eq!(
+        session.says("ls"),
+        "           programs/\n    10000  notes\n"
+    );
+    assert_eq!(session.says("mkdir back"), "");
+    let printed = String::from_utf8(notes).unwrap().replace("\r\n", "\n");
+    assert_eq!(session.says("cat notes").replace('\r', ""), printed);
+
+    // Pull the card while a program holds files open, interrupt it, then reinsert.
+    assert_eq!(
+        session.says("run trial files"),
+        "its files are as they should be\n"
+    );
+    type_in(&mut session.harts.bus, "run trial hold\r");
+    session.until("it has files open\n");
+    let card = session.slot().take_card().unwrap();
+    assert_eq!(session.run("\x03"), "^C\n");
+    assert_eq!(session.says("mkdir nope"), failed);
+    assert_eq!(session.says("ls"), failed);
+    session.slot().insert_card(card);
+    let said = session.says("ls");
+    assert!(
+        said.contains("  back/\n") && said.contains("  notes\n"),
+        "{said}"
+    );
+    volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
+    volume.tool("check", &[]);
+}
+
+#[test]
+fn power_cut_with_unreadable_log_sector() {
+    for (name, offset) in [("bad-idle-log", 1), ("bad-intent-log", 2)] {
+        let (volume, _) = volume(name);
+        let mut session = Session::log_in(Some(volume.card()));
+        assert_eq!(session.says("mkdir before"), "");
+        let mut card = session.slot().take_card().unwrap();
+        let sector = (VOLUME_AT / 512 + offset) as u64;
+        card.mark_unreadable(sector);
+
+        // Reboot with the unreadable log sector: the file server recovers via the other log slot,
+        // heals the unreadable sector, and keeps the volume usable across further restarts.
+        let mut session = Session::log_in(Some(card));
+        let said = session.says("ls");
+        assert!(
+            said.contains("  before/\n") && said.contains("  notes\n"),
+            "{name}: {said}"
+        );
+        assert!(
+            !session.slot().card().unwrap().is_unreadable(sector),
+            "{name}: log sector {sector} was not healed"
+        );
+        assert_eq!(session.says("mkdir after"), "");
+        let mut session = session.restart();
+        let said = session.says("ls");
+        assert!(
+            said.contains("  before/\n") && said.contains("  after/\n"),
+            "{name}: {said}"
+        );
+        volume.write(&session.slot().take_card().unwrap().into_bytes().unwrap());
+        volume.tool("check", &[]);
+    }
+}
+
 /// Programs with Rust's standard library, on a card. `make kernel-tests` builds them.
 fn volume_with_std(name: &str) -> Volume {
     let volume = Volume::new(name);
@@ -859,12 +945,18 @@ fn run_programs_with_std(name: &str, tagging: bool) {
             ("deep", "store page fault"),
         ] {
             let said = session.says(&format!("run checks {what}{place}"));
-            assert!(said.contains(&format!("was stopped: {why}")), "{said}");
+            assert!(
+                said.contains(&format!("program checks was stopped: {why}")),
+                "{said}"
+            );
             assert!(said.ends_with("\nit crashed\n"), "{said}");
         }
         let said = session.says(&format!("run checks freed{place}"));
         if tagging {
-            assert!(said.contains("was stopped: wrong memory tag"), "{said}");
+            assert!(
+                said.contains("program checks was stopped: wrong memory tag"),
+                "{said}"
+            );
             assert!(said.ends_with("\nit crashed\n"), "{said}");
         } else {
             assert!(said.starts_with("nobody noticed"), "{said}");
@@ -1156,7 +1248,7 @@ fn goes_on_without_storage() {
     bus.attach(SPI_BASE, 0x1000, Box::new(Broken));
     let said = session.says("cat notes");
     assert!(
-        said.contains("program 9 was stopped: store access fault"),
+        said.contains("program card was stopped: store access fault"),
         "{said}"
     );
     assert!(said.contains("there is no storage"), "{said}");
@@ -1181,7 +1273,7 @@ fn goes_on_without_storage() {
     assert!(found >= code.len() / 4096, "{found}");
     let said = session.says("ls");
     assert!(
-        said.contains("program 10 was stopped: illegal instruction"),
+        said.contains("program files was stopped: illegal instruction"),
         "{said}"
     );
     assert!(said.contains("there is no storage"), "{said}");
@@ -1743,7 +1835,7 @@ fn stops_a_program() {
             start + 4 * at
         };
         format!(
-            "{BEFORE}program 1 was stopped: {name}, cause {cause}, at {pc:#x}, value {value:#x}\n"
+            "{BEFORE}program init was stopped: {name}, cause {cause}, at {pc:#x}, value {value:#x}\n"
         )
     };
     std::thread::scope(|scope| {
@@ -1809,7 +1901,7 @@ fn exit_code(elf: &Elf, program: &[Vec<u32>], register: u32) -> u64 {
     let mut harts = Harts::new(system, 2);
     run_until(&mut harts, "done", has_said(AFTER));
     let said = output(&harts.bus);
-    let code = said.strip_prefix(&format!("{BEFORE}program 1 exited with "));
+    let code = said.strip_prefix(&format!("{BEFORE}program init exited with "));
     let code = code.and_then(|rest| rest.strip_suffix(&format!("\n{AFTER}")));
     code.unwrap_or_else(|| panic!("{said}")).parse().unwrap()
 }
@@ -1831,7 +1923,13 @@ fn refuses_system_calls() {
         (last(call(0x62, 5, &[])), bad_argument),
         (last(call(0, 13, &[])), bad_argument),
         (last(call(-1, 13, &[])), bad_argument),
-        (last(call(0x20, 13, &[1])), bad_argument),
+        (last(call(0x21, 13, &[1])), bad_argument),
+        (last(call(0x20, 13, &[1, b'a' as i32])), wrong_kind),
+        (
+            vec![call(0x10, 1, &[16, 2, 0]), call(0x20, 16, &[1, b'a' as i32])],
+            no_right,
+        ),
+        (last(call(0x20, 2, &[1, b'a' as i32])), bad_argument),
         (last(call(0x73, 13, &[1])), bad_argument),
         (last(call(-1, 17, &[])), bad_slot),
         // Slots that there are not.
@@ -2012,7 +2110,7 @@ fn stops_what_runs_on_the_other_core() {
         .map(|i| format!("{i}: this line is long enough to be printed for a while\n"))
         .collect();
     let expected = format!(
-        "three get the same\nprogram 15 was stopped: load page fault, cause 13, at 0x, value \
+        "three get the same\nprogram tester was stopped: load page fault, cause 13, at 0x, value \
          {DEVICES:#x}\nwhat is unmapped is gone on both cores\n{lines}one of two is left\n\
          20 programs were stopped on the other core\n"
     );
@@ -2020,13 +2118,9 @@ fn stops_what_runs_on_the_other_core() {
     let parts = |said: &str| {
         let mut said = without_pc(said.strip_prefix(BEFORE).expect(said));
         // Those that end while the console server prints. They can be anywhere in its lines.
-        for number in 16..26 {
-            let report = format!(
-                "program {number} was stopped: load page fault, cause 13, at 0x, value 0x8\n"
-            );
-            assert_eq!(said.matches(&report).count(), 1, "{report}{said}");
-            said = said.replace(&report, "");
-        }
+        let report = "program tester was stopped: load page fault, cause 13, at 0x, value 0x8\n";
+        assert_eq!(said.matches(report).count(), 10, "{report}{said}");
+        said = said.replace(report, "");
         let (times, rest) = said.split_once('\n').unwrap();
         let mut times = times.split(|c: char| !c.is_ascii_digit());
         let mut next = || times.find(|part| !part.is_empty()).unwrap().parse::<u64>();
@@ -2038,7 +2132,7 @@ fn stops_what_runs_on_the_other_core() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut harts = Harts::new(system(&elf), 2);
-            let last = "program 1 exited with 0\n";
+            let last = "program tester exited with 0\n";
             // It takes many more steps than others.
             for _ in 0..50 * MAX_STEPS / 100_000 {
                 (0..100_000).for_each(|_| harts.step());
@@ -2076,92 +2170,91 @@ fn stops_what_runs_on_the_other_core() {
 /// `tester` checks all that it can by itself, and says when it is done.
 #[test]
 fn runs_the_testers() {
-    let stopped = |number, value| {
-        format!(
-            "program {number} was stopped: load page fault, cause 13, at 0x, value {value:#x}\n"
-        )
+    let stopped = |who: &str, value| {
+        format!("program {who} was stopped: load page fault, cause 13, at 0x, value {value:#x}\n")
     };
     let line_status = DEVICES + 5;
     let scenarios = [
         (
             "exit",
-            "the messages are right\nprogram 3 exited with 7\nits answer is gone\n".into(),
+            "the messages are right\nprogram tester exited with 7\nits answer is gone\n".into(),
         ),
         (
             "fault",
             format!(
                 "the messages are right\n{}its answer is gone\n",
-                stopped(3, 0)
+                stopped("tester", 0)
             ),
         ),
         (
             "loop",
             "the messages are right\nthe first program still gets its turns\n\
-             program 1 exited with 0\n"
+             program tester exited with 0\n"
                 .into(),
         ),
         (
             "signals",
             format!(
                 "the signals are right\n{}{}the first program has the UART back\n\
-                 program 1 exited with 0\n{AFTER}",
-                stopped(3, line_status),
-                stopped(2, line_status)
+                 program tester exited with 0\n{AFTER}",
+                stopped("tester", line_status),
+                stopped("console", line_status)
             ),
         ),
         (
             "tags",
-            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+            "there is no memory tagging\nprogram tester exited with 0\n".into(),
         ),
         (
             "heap",
-            "the memory is right\nprogram 3 exited with 0\n\
-             there is no memory tagging\nprogram 1 exited with 0\n"
+            "the memory is right\nprogram tester exited with 0\n\
+             there is no memory tagging\nprogram tester exited with 0\n"
                 .into(),
         ),
         (
             "mapping",
-            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+            "there is no memory tagging\nprogram tester exited with 0\n".into(),
         ),
         (
             "high",
-            "there is no memory tagging\nprogram 1 exited with 0\n".into(),
+            "there is no memory tagging\nprogram tester exited with 0\n".into(),
         ),
         (
             "hand",
             format!(
                 "the capabilities are right\n{}the first program has its pages still\n{}",
-                stopped(3, DEVICES),
-                stopped(1, DEVICES + (1 << 20))
+                stopped("tester", DEVICES),
+                stopped("tester", DEVICES + (1 << 20))
             ),
         ),
         (
-            // The numbers go on after those of the programs that the kernel loads.
+            // Unnamed programs fall back to their thread number, which goes on after those that
+            // the kernel loads.
             "build",
             format!(
-                "{}program 18 exited with 4\nthe programs are right\nprogram 1 exited with 0\n",
-                stopped(17, DEVICES)
+                "{}program child exited with 4\nthe programs are right\nprogram tester exited with 0\n",
+                stopped("17", DEVICES)
             ),
         ),
     ];
     let with_tags = "\
 the tags are right
-program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 the first program has its tags still
-program 1 was stopped: load access fault, cause 5, at 0x, value 0x3e00000000
+program tester was stopped: load access fault, cause 5, at 0x, value 0x3e00000000
 ";
     let heap_with_tags = "\
 the memory is right
-program 3 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
-program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 ";
     let mapping_with_tags = "\
 the tags of mapped memory are right
-program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 ";
     let high_with_tags = "\
 high memory has tags
-program 1 was stopped: wrong memory tag, cause 18, at 0x, value 0x4
+program tester was stopped: wrong memory tag, cause 18, at 0x, value 0x4
 ";
     // The other programs do not notice that the cores have tagging.
     let expected = |scenario: &str, expected: &String, tagging| match scenario {

@@ -25,15 +25,26 @@ fn main() {
 
     let mut statics = String::new();
     let mut seen: HashMap<String, String> = HashMap::new();
-    let mut names = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
     for (i, path) in files.split(':').enumerate() {
         let file = path;
-        if let Some(existing) = seen.get(file) {
-            names.push(existing.clone());
+        if file.ends_with("/none") {
+            entries.push((String::new(), "&[]".into()));
             continue;
         }
-        if file.ends_with("/none") {
-            names.push("&[]".into());
+        let program_name = std::path::Path::new(file)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            (1..=32).contains(&program_name.len())
+                && program_name.bytes().all(|byte| byte.is_ascii_graphic()),
+            "bad program name {program_name:?}"
+        );
+        if let Some(existing) = seen.get(file) {
+            entries.push((program_name, existing.clone()));
             continue;
         }
         println!("cargo:rerun-if-changed={file}");
@@ -44,26 +55,29 @@ fn main() {
         let bytes = without_symbols(std::fs::read(file).unwrap());
         let file = &format!("{out}/program{i}.elf");
         std::fs::write(file, bytes).unwrap();
-        let (name, reference) = if i == 0 {
+        let reference = if i == 0 {
             statics.push_str(&format!(
                 "#[unsafe(no_mangle)]\nstatic INIT: [u8; include_bytes!({file:?}).len()] = *include_bytes!({file:?});\n"
             ));
-            ("INIT".into(), "&INIT".into())
+            "&INIT".into()
         } else {
             let name = format!("PROGRAM_{i}");
             statics.push_str(&format!(
                 "static {name}: &[u8] = include_bytes!({file:?});\n"
             ));
-            (name.clone(), name)
+            name
         };
-        let _ = name;
         seen.insert(path.into(), reference.clone());
-        names.push(reference);
+        entries.push((program_name, reference));
     }
 
-    let (_, others) = names.split_first().unwrap();
+    let ((init_name, _), others) = entries.split_first().unwrap();
+    let others: Vec<String> = others
+        .iter()
+        .map(|(name, reference)| format!("({name:?}, {reference})"))
+        .collect();
     let source = format!(
-        "{statics}static OTHERS: &[&[u8]] = &[{}];\n",
+        "{statics}const INIT_NAME: &str = {init_name:?};\nstatic OTHERS: &[(&str, &[u8])] = &[{}];\n",
         others.join(", ")
     );
     std::fs::write(format!("{out}/programs.rs"), source).unwrap();

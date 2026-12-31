@@ -214,3 +214,21 @@ fn a_card_that_stays_busy() {
     assert!(host.time - start < 5_000_000);
     assert!(host.slept > 500, "it has slept meanwhile");
 }
+
+#[test]
+fn an_unreadable_sector_does_not_lose_the_card() {
+    let mut card = card();
+    card.host().spi.card_mut().unwrap().mark_unreadable(5);
+    let mut data = [0; 512];
+    assert_eq!(card.read(5, &mut data), Err(Error::Media));
+    assert!(!card.is_lost(), "a single bad sector must not mark the card lost");
+    // Other sectors still read, and flush still works (CMD13 status was cleared).
+    assert_eq!(card.read(6, &mut data), Ok(()));
+    assert_eq!(data, sector(6));
+    assert_eq!(card.flush(), Ok(()));
+    // Overwriting the bad sector heals it.
+    assert_eq!(card.write(5, &sector(99)), Ok(()));
+    assert_eq!(card.flush(), Ok(()));
+    assert_eq!(card.read(5, &mut data), Ok(()));
+    assert_eq!(data, sector(99));
+}

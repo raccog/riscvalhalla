@@ -44,7 +44,8 @@ struct Card {
 
 fn ask(message: Message) -> Result<Message, Error> {
     match call(slot::CARD_ENDPOINT, message) {
-        Ok(answer) if answer[0] == 1 => Ok(answer),
+        Ok(answer) if answer[0] == card::DONE => Ok(answer),
+        Ok(answer) if answer[0] == card::MEDIA => Err(Error::Media),
         Ok(_) => Err(Error::Io),
         // For good, as nobody starts the driver again.
         Err(_) => exit(1),

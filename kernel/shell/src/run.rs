@@ -11,7 +11,7 @@ use loader::{Access, PAGE, Program, Refused};
 use program::started::{self, CALLED_BY_WATCHER, PAGES_FOR_TABLES, TIMER_NOTIFICATION};
 use program::{
     Message, Server, call, copy, copy_into, delete, files, inspect, map, map_into, move_slot,
-    network, reply, retype, retype_thread, revoke, start_at, table, words,
+    name_space, network, reply, retype, retype_thread, revoke, start_at, table, words,
 };
 
 use crate::inbox::{Event, REPLY, give_to_program, start_watcher};
@@ -207,6 +207,7 @@ fn load(file: &[u8], name: &[u8], line: &[u8], port: usize) -> Result<(), Proble
     // Two for itself, one for the tables' table, and one for the stack's.
     let pages = tables + tags + 4 + PAGES_FOR_TABLES;
     retype(MEMORY, kind::ADDRESS_SPACE, SPACE, pages)?;
+    name_space(SPACE, name)?;
     retype_thread(MEMORY, THREAD, TABLE, SPACE)?;
     retype(MEMORY, kind::NOTIFICATION, TIMER, 1)?;
     retype(MEMORY, kind::ENDPOINT, LIFE, 1)?;
