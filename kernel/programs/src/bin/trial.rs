@@ -14,9 +14,9 @@ use abi::network::Error as NetworkError;
 use abi::{Error, TIME_HZ, TIMER, console, kind, right, slot, slots};
 use program::files::{Directory, Problem};
 use program::memory::{Allocator, Memory};
-use program::network::{self, Port};
+use program::network::{self, Client, Port};
 use program::started::{
-    CALLED_BY_WATCHER, FILES, MEMORY, PORT, RANDOM, TIMER_NOTIFICATION, end, line, name,
+    CALLED_BY_WATCHER, CLIENT, FILES, MEMORY, PORT, RANDOM, TIMER_NOTIFICATION, end, line, name,
 };
 use program::{
     Server, bind_thread, call, call_with, copy, exit, inspect, print, read, set_timer, time, wait,
@@ -66,6 +66,7 @@ extern "C" fn _start(argument: usize) -> ! {
         b"files" => files(),
         b"hold" => hold(),
         b"visits" => visits(),
+        b"client" => client(),
         b"heap" => heap(),
         b"overrun" => overrun(),
         // Replaces a file by one of so many bytes.
@@ -201,6 +202,118 @@ fn visits() -> usize {
     0
 }
 
+/// With `--net` (and optionally `--port 80`): tests capability isolation, DNS, UDP, and outbound TCP
+/// against the simulated gateway (`10.0.2.2`).
+fn client() -> usize {
+    let refused = |error| Err(network::Problem::Refused(error));
+    let client = match Client::new(CLIENT, TIMER_NOTIFICATION) {
+        Ok(client) => client,
+        Err(problem) => {
+            let _ = writeln!(Server, "{problem}");
+            end(1)
+        }
+    };
+
+    // Capability isolation: CLIENT cannot open listeners, accept, or act as a socket/connection.
+    assert_eq!(
+        network::listen(CLIENT, 81, 30),
+        refused(NetworkError::WrongKind)
+    );
+    assert_eq!(inspect(30), Err(Error::BadSlot));
+    assert_eq!(
+        network::ports(CLIENT),
+        Err(network::Problem::Refused(NetworkError::WrongKind))
+    );
+    assert_eq!(
+        network::open_client(CLIENT, 30),
+        refused(NetworkError::WrongKind)
+    );
+    let ask = |slot, request| call(slot, [request, 0, 0, 0, 0]).unwrap()[0];
+    const WRONG: usize = NetworkError::WrongKind as usize;
+    for request in [
+        abi::network::ACCEPT,
+        abi::network::READ,
+        abi::network::VISITOR,
+        abi::network::CONNECTED,
+        abi::network::UDP_RECV,
+        abi::network::DNS_POLL,
+    ] {
+        assert_eq!(ask(CLIENT, request), WRONG, "client {request}");
+    }
+    assert_eq!(ask(CLIENT, 77), 0);
+    // If `--port` was also given, verify PORT cannot make client requests.
+    if inspect(PORT).is_ok() {
+        for request in [
+            abi::network::OPEN_CLIENT,
+            abi::network::CONNECT,
+            abi::network::UDP_BIND,
+            abi::network::DNS_RESOLVE,
+        ] {
+            assert_eq!(ask(PORT, request), WRONG, "port {request}");
+        }
+    }
+
+    // 1. DNS: resolve gateway.lan, missing.lan (NXDOMAIN), IPv4 literal, and bad name.
+    let gateway = client.resolve(b"gateway.lan", 20).unwrap();
+    assert_eq!(gateway, [10, 0, 2, 2]);
+    assert_eq!(
+        client.resolve(b"missing.lan", 20),
+        Err(network::Problem::Refused(NetworkError::NotFound))
+    );
+    assert_eq!(client.resolve(b"10.0.2.2", 20), Ok([10, 0, 2, 2]));
+    assert_eq!(
+        client.resolve(b"bad name", 20),
+        Err(network::Problem::Refused(NetworkError::BadName))
+    );
+
+    // 2. UDP: bind ephemeral port, send >32B datagram (exercises UDP_SEND_PART + UDP_SEND),
+    // receive echoed datagram (exercises UDP_RECV + READ), and check closed-handle isolation.
+    let (sock, local_udp) = client.udp_bind(0, 21).unwrap();
+    assert!(local_udp >= 49152);
+    assert_eq!(ask(21, abi::network::ACCEPT), WRONG);
+    assert_eq!(ask(21, abi::network::CONNECT), WRONG);
+    let mut ntp_like = [0u8; 48];
+    for (i, b) in ntp_like.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(11) ^ 0x23;
+    }
+    assert_eq!(sock.send(gateway, 7, &ntp_like), Ok(48));
+    let mut recv_buf = [0u8; 64];
+    let (from_ip, from_port, len) = sock.recv(&mut recv_buf).unwrap();
+    assert_eq!((from_ip, from_port, len), (gateway, 7, 48));
+    assert_eq!(&recv_buf[..48], &ntp_like);
+    assert_eq!(copy(22, 21, !0), Ok(0));
+    sock.close();
+    assert_eq!(ask(22, abi::network::UDP_RECV), NetworkError::Closed as usize);
+    let _ = program::delete(22);
+
+    // 3. Outbound TCP: connect to gateway:7, echo payload, close gracefully.
+    let conn = client.connect(gateway, 7, 23).unwrap();
+    assert_eq!(conn.visitor().unwrap(), (gateway, 7));
+    let msg = b"hello outbound tcp over ipc!";
+    conn.write(msg).unwrap();
+    let mut got = [0u8; 32];
+    let mut total = 0;
+    while total < msg.len() {
+        let mut part = [0u8; 32];
+        let n = conn.read(&mut part).unwrap();
+        assert!(n > 0);
+        got[total..total + n].copy_from_slice(&part[..n]);
+        total += n;
+    }
+    assert_eq!(&got[..total], msg);
+    conn.close();
+
+    // 4. Outbound TCP to refused port (9) returns Closed on RST.
+    assert_eq!(
+        client.connect(gateway, 9, 24).err(),
+        Some(network::Problem::Refused(NetworkError::Closed))
+    );
+    assert_eq!(inspect(24), Err(Error::BadSlot));
+
+    let _ = writeln!(Server, "its client network is as it should be");
+    0
+}
+
 /// Most of its memory, more than once.
 fn heap() -> usize {
     for round in 0..3 {
@@ -284,6 +397,8 @@ fn check() -> ! {
             FILES if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
             // Only with `--port`.
             PORT if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
+            // Only with `--net`.
+            CLIENT if inspect(slot).is_ok() => has(kind::ENDPOINT, right::SEND),
             _ => Err(Error::BadSlot),
         };
         assert_eq!(inspect(slot), expected, "slot {slot}");

@@ -7,6 +7,8 @@ pub mod visitors;
 
 use ip::arp::{self, Operation};
 use ip::dhcp::{CLIENT_PORT, SERVER_PORT};
+use ip::dns::{CLASS_IN, HEADER_LEN as DNS_HEADER_LEN, SERVER_PORT as DNS_PORT, TYPE_A};
+use ip::tcp::{FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, MSS, Segment, write_segment};
 use ip::{FRAME, ethernet, icmp, ipv4, udp};
 use visitors::Visitors;
 
@@ -91,6 +93,10 @@ impl Network {
                 let datagram = udp::Packet::parse(packet.src, packet.dst, packet.payload)?;
                 if datagram.dst_port == SERVER_PORT {
                     self.answer_dhcp(frame.src, datagram.payload, send)?;
+                } else if packet.dst == GATEWAY && datagram.dst_port == DNS_PORT {
+                    self.answer_dns(frame.src, packet.src, datagram.src_port, datagram.payload, send)?;
+                } else if packet.dst == GATEWAY && datagram.dst_port == 7 {
+                    self.echo_udp(frame.src, packet.src, datagram.src_port, datagram.payload, send)?;
                 }
             }
             ipv4::PROTO_ICMP if packet.dst == GATEWAY => {
@@ -102,6 +108,14 @@ impl Network {
                 self.answered += usize::from(reply == icmp::Packet::EchoReply { id, seq, data });
             }
             ipv4::PROTO_TCP if packet.dst == GATEWAY => {
+                if let Some(seg) = Segment::parse(packet.src, packet.dst, packet.payload) {
+                    if seg.dst_port == 7 {
+                        return self.echo_tcp(frame.src, packet.src, &seg, send);
+                    }
+                    if seg.dst_port == 9 {
+                        return self.refuse_tcp(frame.src, packet.src, &seg, send);
+                    }
+                }
                 let visitors = self.visitors.as_mut()?;
                 visitors.take(frame.src, &packet, &mut self.frame, send)?;
             }
@@ -185,6 +199,7 @@ impl Network {
             (51, &LEASE_SECONDS.to_be_bytes()),
             (1, &MASK),
             (3, &GATEWAY),
+            (6, &GATEWAY), // DNS server
             (255, &[]),
         ] {
             message[at..at + 2].copy_from_slice(&[option, value.len() as u8]);
@@ -206,6 +221,183 @@ impl Network {
         if kind == ACK {
             self.send_arp(Operation::Request, [0; 6], BOARD, send)?;
         }
+        Some(())
+    }
+
+    /// Minimal DNS responder: resolves `gateway.lan` to `GATEWAY`, everything else to NXDOMAIN.
+    fn answer_dns(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        to_port: u16,
+        query: &[u8],
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        if query.len() < DNS_HEADER_LEN || query.len() > 256 {
+            return None;
+        }
+        let mut name = [0u8; ip::dns::MAX_NAME_LEN];
+        let (len, after_name) = ip::dns::decode_name(query, DNS_HEADER_LEN, &mut name)?;
+        let q_end = after_name.checked_add(4)?;
+        if q_end > query.len() {
+            return None;
+        }
+        let is_gateway = &name[..len] == b"gateway.lan";
+        let mut resp = [0u8; 300];
+        resp[0..2].copy_from_slice(&query[0..2]); // ID
+        let flags: u16 = if is_gateway { 0x8180 } else { 0x8183 };
+        resp[2..4].copy_from_slice(&flags.to_be_bytes());
+        resp[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        resp[6..8].copy_from_slice(&u16::from(is_gateway).to_be_bytes()); // ANCOUNT
+        resp[12..q_end].copy_from_slice(&query[12..q_end]);
+        let mut at = q_end;
+        if is_gateway {
+            let answer: [u8; 16] = [
+                0xc0,
+                0x0c,
+                (TYPE_A >> 8) as u8,
+                TYPE_A as u8,
+                (CLASS_IN >> 8) as u8,
+                CLASS_IN as u8,
+                0,
+                0,
+                0,
+                60, // TTL = 60s
+                0,
+                4, // RDLENGTH = 4
+                GATEWAY[0],
+                GATEWAY[1],
+                GATEWAY[2],
+                GATEWAY[3],
+            ];
+            resp[at..at + answer.len()].copy_from_slice(&answer);
+            at += answer.len();
+        }
+        self.send_udp(to_mac, to_ip, DNS_PORT, to_port, &resp[..at], send)
+    }
+
+    fn echo_udp(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        to_port: u16,
+        payload: &[u8],
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        self.send_udp(to_mac, to_ip, 7, to_port, payload, send)
+    }
+
+    fn send_udp(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        let length = udp::HEADER_LEN.checked_add(payload.len())?;
+        let ip_payload = ipv4::write_frame(
+            &mut self.frame,
+            to_mac,
+            MAC,
+            GATEWAY,
+            to_ip,
+            ipv4::PROTO_UDP,
+            0,
+            length,
+        )?;
+        udp::write(ip_payload, GATEWAY, to_ip, src_port, dst_port, payload)?;
+        send(&self.frame[..ethernet::HEADER_LEN + ipv4::HEADER_LEN + length]);
+        Some(())
+    }
+
+    /// Minimal TCP echo on port 7 for outbound client tests.
+    fn echo_tcp(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        seg: &Segment<'_>,
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        if seg.flags & FLAG_RST != 0 {
+            return Some(());
+        }
+        let (seq, ack, flags, mss, data) = if seg.flags & FLAG_SYN != 0 {
+            (
+                1000,
+                seg.seq.wrapping_add(1),
+                FLAG_SYN | FLAG_ACK,
+                Some(MSS),
+                &[][..],
+            )
+        } else if seg.flags & FLAG_FIN != 0 {
+            (
+                seg.ack,
+                seg.seq.wrapping_add(seg.seg_len()),
+                FLAG_FIN | FLAG_ACK,
+                None,
+                &[][..],
+            )
+        } else if !seg.payload.is_empty() {
+            (
+                seg.ack,
+                seg.seq.wrapping_add(seg.payload.len() as u32),
+                FLAG_ACK | FLAG_PSH,
+                None,
+                seg.payload,
+            )
+        } else {
+            return Some(());
+        };
+        let len = write_segment(
+            &mut self.frame,
+            to_mac,
+            MAC,
+            GATEWAY,
+            to_ip,
+            0,
+            seg.dst_port,
+            seg.src_port,
+            seq,
+            ack,
+            flags,
+            4096,
+            mss,
+            data,
+        )?;
+        send(&self.frame[..len]);
+        Some(())
+    }
+
+    /// Refuses TCP connections to port 9 with RST|ACK.
+    fn refuse_tcp(
+        &mut self,
+        to_mac: [u8; 6],
+        to_ip: [u8; 4],
+        seg: &Segment<'_>,
+        send: &mut impl FnMut(&[u8]),
+    ) -> Option<()> {
+        if seg.flags & FLAG_RST != 0 {
+            return Some(());
+        }
+        let len = write_segment(
+            &mut self.frame,
+            to_mac,
+            MAC,
+            GATEWAY,
+            to_ip,
+            0,
+            seg.dst_port,
+            seg.src_port,
+            0,
+            seg.seq.wrapping_add(seg.seg_len()),
+            FLAG_RST | FLAG_ACK,
+            0,
+            None,
+            &[],
+        )?;
+        send(&self.frame[..len]);
         Some(())
     }
 }

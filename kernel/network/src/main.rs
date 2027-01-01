@@ -233,7 +233,7 @@ fn serve(link: Frames, mac: [u8; 6], random: [u8; 32]) -> ! {
         match receive_with(slot::NETWORK_ENDPOINT, REPLY, GIVEN) {
             Ok(Received::Message(message, label)) => {
                 if ports::is_request(message) {
-                    server.answer_program(stack, message, label);
+                    server.answer_program(stack, message, label, microseconds());
                 } else if let Some(answer) = server.request(stack, message, label, microseconds()) {
                     let _ = reply(REPLY, answer);
                 }

@@ -24,7 +24,8 @@ const HELP: &str = "\
 help    this
 echo    prints the rest of the line
 run     starts a program, such as run primes 100; Ctrl-C stops it.
-        With run --port 80 NAME it can answer visitors on that TCP port
+        With run --port 80 NAME it can answer visitors on that TCP port;
+        with run --net NAME it can make outbound TCP, UDP, and DNS requests
 put     takes a program over SSH: ssh ADDRESS put NAME < FILE; or with a
         path from /, any file for the SD card
 drop    removes a program that was sent

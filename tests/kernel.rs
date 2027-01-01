@@ -1515,6 +1515,48 @@ fn serves_files_to_visitors() {
     assert_eq!(session.says("caps"), caps);
 }
 
+/// Capability-gated outbound TCP, UDP, and DNS for programs via `run --net`.
+#[test]
+fn client_network_for_programs() {
+    let system = system_with_tags(&load("kernel-visitors.elf"));
+    let mut session = Session::with_system(system, None);
+    session.run(&format!("{}\r", password()));
+    assert!(session.says("net").contains("address 10.0.2.15\n"));
+
+    let caps = session.says("caps");
+    for (command, expected) in [
+        ("run trial client", "there is no network\nit ended with 1\n"),
+        ("run --net trial check", "all is as it should be\n"),
+        (
+            "run --net trial client",
+            "its client network is as it should be\n",
+        ),
+        (
+            "run --net --port 80 trial client",
+            "its client network is as it should be\n",
+        ),
+        (
+            "run --port 80 --net trial client",
+            "its client network is as it should be\n",
+        ),
+    ] {
+        assert_eq!(session.says(command), expected, "{command}");
+    }
+    // Crash cleanup frees the client capability and all handles opened through it.
+    for _ in 0..5 {
+        assert!(
+            session
+                .says("run --net trial crash")
+                .ends_with("it crashed\n")
+        );
+    }
+    assert_eq!(
+        session.says("run --net trial client"),
+        "its client network is as it should be\n"
+    );
+    assert_eq!(session.says("caps"), caps);
+}
+
 /// A program starts, runs and is stopped in the same way on the cores.
 #[test]
 fn runs_programs_on_two_cores() {

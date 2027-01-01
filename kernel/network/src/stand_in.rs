@@ -3,7 +3,7 @@
 
 use core::mem::MaybeUninit;
 
-use ip::{Buffer, Connection, FRAME, Link};
+use ip::{Buffer, Connection, DnsError, DnsQuery, DnsResult, FRAME, Link, UdpSocket};
 
 /// Reserved for experiments.
 const ETHER_TYPE: [u8; 2] = [0x88, 0xb5];
@@ -83,6 +83,82 @@ impl Stack {
     pub fn peer(&self, _of: Connection) -> Option<([u8; 4], u16)> {
         None
     }
+
+    pub fn next_hop(&self, _dst_ip: [u8; 4]) -> Option<[u8; 4]> {
+        None
+    }
+
+    pub fn connect_for_program(
+        &mut self,
+        _remote_ip: [u8; 4],
+        _remote_port: u16,
+        _now: u64,
+    ) -> Option<Connection> {
+        None
+    }
+
+    pub fn is_connecting(&self, _connection: Connection) -> bool {
+        false
+    }
+
+    pub fn is_connected(&self, _connection: Connection) -> bool {
+        false
+    }
+
+    pub fn local_port(&self, _of: Connection) -> Option<u16> {
+        None
+    }
+
+    pub fn udp_bind(&mut self, _port: u16) -> Option<UdpSocket> {
+        None
+    }
+
+    pub fn udp_local_port(&self, _socket: UdpSocket) -> Option<u16> {
+        None
+    }
+
+    pub fn udp_can_send(&self, _socket: UdpSocket) -> bool {
+        false
+    }
+
+    pub fn udp_send(
+        &mut self,
+        _socket: UdpSocket,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _payload: &[u8],
+        _now: u64,
+    ) -> bool {
+        false
+    }
+
+    pub fn udp_can_recv(&self, _socket: UdpSocket) -> bool {
+        false
+    }
+
+    pub fn udp_recv(
+        &mut self,
+        _socket: UdpSocket,
+        _buf: &mut [u8],
+    ) -> Option<([u8; 4], u16, usize)> {
+        None
+    }
+
+    pub fn udp_close(&mut self, _socket: UdpSocket) {}
+
+    pub fn dns_resolve(&mut self, _name: &str, _now: u64) -> Result<DnsQuery, DnsError> {
+        Err(DnsError::NoServer)
+    }
+
+    pub fn dns_status(&self, _query: DnsQuery) -> Option<DnsResult> {
+        None
+    }
+
+    pub fn dns_take(&mut self, _query: DnsQuery) -> Option<Result<[u8; 4], DnsError>> {
+        None
+    }
+
+    pub fn dns_cancel(&mut self, _query: DnsQuery) {}
 
     /// Handles every frame that has come, and sends what is due. Returns the time in microseconds
     /// at which it has to be called again even if nothing comes.

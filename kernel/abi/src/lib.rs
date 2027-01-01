@@ -407,8 +407,53 @@ pub mod network {
     /// Answers with the board's MAC address, the first of its six numbers highest.
     pub const MAC: usize = 76;
 
+    /// Client-side networking for programs (`run --net`), starting at 80. All requests are
+    /// non-blocking and use the same `DONE` / `NOT_NOW` / `Error` convention as above. After
+    /// `NOT_NOW`, the client's notification (registered with `TELL`) gets `CLIENT_NEWS` once it is
+    /// worth asking again.
+    ///
+    /// By `OPENER`: opens a client-network capability for a program, giving it with the answer.
+    /// Closing that capability closes all outbound connections, UDP sockets, and DNS queries opened
+    /// through it.
+    pub const OPEN_CLIENT: usize = 80;
+    /// To a client. Starts an outbound TCP connection to the IPv4 address in a2 (first octet
+    /// highest) and port in a3, giving a connection capability with the answer and its local port
+    /// in a2. `READ`, `WRITE`, `WRITE_PART`, `VISITOR`, `CLOSE` and `ABORT` work on it just like on
+    /// an accepted connection.
+    pub const CONNECT: usize = 81;
+    /// To a TCP connection. Answers `NOT_NOW` while its handshake is in progress, `DONE` with its
+    /// local port in a2 once connected, or `Error::Closed` if refused, timed out, or closed.
+    pub const CONNECTED: usize = 82;
+    /// To a client. Binds a UDP socket to the local port in a2 (0 for an ephemeral port), giving a
+    /// socket capability with the answer and the bound port in a2.
+    pub const UDP_BIND: usize = 83;
+    /// To a UDP socket. Appends 1 to `MOST` bytes (count * 256 in a1, bytes in a2 to a5) to the
+    /// socket's outgoing datagram buffer, up to 1,472 bytes.
+    pub const UDP_SEND_PART: usize = 84;
+    /// To a UDP socket. Sends the staged datagram (plus 0 to `UDP_INLINE` bytes in a4 to a5, with
+    /// `count * 256` in a1) to the IPv4 address in a2 and port in a3. Answers `NOT_NOW` if the
+    /// outgoing queue is full, or `DONE` with 256 times the total datagram length.
+    pub const UDP_SEND: usize = 85;
+    /// To a UDP socket. Pops the next received datagram into the socket's read buffer. Answers
+    /// `NOT_NOW` if none has arrived, or `DONE` with 256 times its length, the sender's IPv4
+    /// address in a2, and its port in a3. Read its bytes with `READ` (up to `MOST` per call).
+    pub const UDP_RECV: usize = 86;
+    /// To a client. Appends 1 to `MOST` bytes (count * 256 in a1, bytes in a2 to a5) to the
+    /// staged domain name for the next `DNS_RESOLVE`, up to 253 bytes.
+    pub const DNS_NAME: usize = 87;
+    /// To a client. Appends 0 to `MOST` final bytes of the domain name (count * 256 in a1, bytes
+    /// in a2 to a5) and starts resolving it to an IPv4 address, giving a DNS query capability with
+    /// the answer.
+    pub const DNS_RESOLVE: usize = 88;
+    /// To a DNS query. Answers `NOT_NOW` while pending, `DONE` with the resolved IPv4 address in
+    /// a2 (first octet highest) once resolved, or an `Error` on failure. Consumes the query when
+    /// complete.
+    pub const DNS_POLL: usize = 89;
+
     pub const MOST: usize = 32;
+    pub const UDP_INLINE: usize = 16;
     pub const PORT_NEWS: usize = 1 << 0;
+    pub const CLIENT_NEWS: usize = 1 << 1;
     pub const DONE: usize = 1;
     pub const NOT_NOW: usize = 2;
 
@@ -419,21 +464,42 @@ pub mod network {
         Closed = 3,
         /// Something has this port.
         Busy = 4,
-        /// Ports are open.
+        /// Ports, connections, sockets, or queries are full.
         TooMany = 5,
         /// There is no port with this number.
         BadPort = 6,
         /// The capability is to something else.
         WrongKind = 7,
+        /// The destination address is invalid or unreachable.
+        BadAddress = 8,
+        /// The board has no IP address or DNS server yet.
+        NoAddress = 9,
+        /// The datagram or domain name is too long.
+        TooLarge = 10,
+        /// The domain name is not valid.
+        BadName = 11,
+        /// The domain name does not exist or has no IPv4 record.
+        NotFound = 12,
+        /// The request timed out.
+        Timeout = 13,
+        /// The remote server reported a failure.
+        Failed = 14,
     }
 
     impl Error {
-        pub const ALL: [Self; 5] = [
+        pub const ALL: [Self; 12] = [
             Self::Closed,
             Self::Busy,
             Self::TooMany,
             Self::BadPort,
             Self::WrongKind,
+            Self::BadAddress,
+            Self::NoAddress,
+            Self::TooLarge,
+            Self::BadName,
+            Self::NotFound,
+            Self::Timeout,
+            Self::Failed,
         ];
     }
 }

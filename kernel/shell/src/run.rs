@@ -34,10 +34,11 @@ const LIFE: usize = 24;
 const WATCHER_TABLE: usize = 25;
 const WATCHER: usize = 26;
 const WINDOW: usize = 27;
-const PAGES: core::ops::Range<usize> = 32..54;
-/// The program's own directory, and its TCP port.
+const PAGES: core::ops::Range<usize> = 32..56;
+/// The program's own directory, its TCP port (`--port`), and its client-network capability (`--net`).
 const FILES: usize = 57;
 const PORT: usize = 62;
+const CLIENT: usize = 63;
 /// The memory for the program's own objects, until it has that.
 const GIVEN: usize = 61;
 
@@ -92,17 +93,27 @@ fn version(file: &[u8]) -> impl Display {
     from_fn(move |to| version.map_or(Ok(()), |version| write!(to, " {version}")))
 }
 
-/// The program that is named first in the line, with the rest of it, and before that maybe `--port` and
-/// a number. Without a name it says which there are. Returns what came of it, as `Next::Prompt` has it.
-pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usize, Ended> {
-    let (word, rest) = split_word(line);
-    let (port, line) = match word {
-        b"--port" => {
-            let (port, line) = split_word(rest);
-            (Some(port), line)
+/// The program that is named first in the line, with the rest of it, and before that maybe `--port N`
+/// and/or `--net`. Without a name it says which there are. Returns what came of it, as `Next::Prompt`
+/// has it.
+pub fn run(terminal: &mut Terminal, sent: &mut Sent, mut line: &[u8]) -> Result<usize, Ended> {
+    let mut port = None;
+    let mut wants_net = false;
+    loop {
+        let (word, rest) = split_word(line);
+        match word {
+            b"--port" if port.is_none() => {
+                let (p, rest) = split_word(rest);
+                port = Some(p);
+                line = rest;
+            }
+            b"--net" if !wants_net => {
+                wants_net = true;
+                line = rest;
+            }
+            _ => break,
         }
-        _ => (None, line),
-    };
+    }
     let (name, rest) = split_word(line);
     let file = in_image(name).or_else(|| sent.find(name));
     let Some(file) = file else {
@@ -126,11 +137,20 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
     // What is no number is no port either.
     let port = port.and_then(|port| core::str::from_utf8(port).ok());
     let port = port.and_then(|port| port.parse().ok()).unwrap_or(0);
-    if has_port {
-        if let Err(problem) = network::listen(slot::NETWORK, port, PORT) {
-            let _ = writeln!(Server, "{problem}");
-            return Ok(1);
+    if has_port
+        && let Err(problem) = network::listen(slot::NETWORK, port, PORT)
+    {
+        let _ = writeln!(Server, "{problem}");
+        return Ok(1);
+    }
+    if wants_net
+        && let Err(problem) = network::open_client(slot::NETWORK, CLIENT)
+    {
+        if has_port {
+            network::close(PORT);
         }
+        let _ = writeln!(Server, "{problem}");
+        return Ok(1);
     }
     // It can do without, so it is started all the same.
     match make_directory(name) {
@@ -148,6 +168,10 @@ pub fn run(terminal: &mut Terminal, sent: &mut Sent, line: &[u8]) -> Result<usiz
     if inspect(FILES).is_ok() {
         // With all that the program has left open.
         files::close(FILES);
+    }
+    if wants_net {
+        // Closes all outbound TCP connections, UDP sockets, and DNS queries.
+        network::close(CLIENT);
     }
     if has_port {
         // And with all visitors.
@@ -275,6 +299,9 @@ fn load(file: &[u8], name: &[u8], line: &[u8], port: usize) -> Result<(), Proble
     }
     if inspect(PORT).is_ok() {
         copy_into(TABLE, started::PORT, PORT, right::SEND)?;
+    }
+    if inspect(CLIENT).is_ok() {
+        copy_into(TABLE, started::CLIENT, CLIENT, right::SEND)?;
     }
 
     retype(MEMORY, kind::CAP_TABLE, WATCHER_TABLE, 1)?;

@@ -48,9 +48,15 @@ impl NetServer {
             .any(|(req, _)| req.port() == port && req.kind_index() == kind_index)
     }
 
-    /// Of the requests that programs have for ports and connections.
-    pub(super) fn answer_program(&mut self, stack: &mut Stack, message: Message, by: usize) {
-        let answer = self.ports.answer(stack, message, by, GIVEN);
+    /// Of the requests that programs have for ports, clients, connections, UDP sockets, and DNS.
+    pub(super) fn answer_program(
+        &mut self,
+        stack: &mut Stack,
+        message: Message,
+        by: usize,
+        now: u64,
+    ) {
+        let answer = self.ports.answer(stack, message, by, GIVEN, now);
         self.more_follows = answer.more_follows;
         let Some(new) = answer.gives else {
             let _ = reply(REPLY, answer.message);

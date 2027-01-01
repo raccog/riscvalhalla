@@ -21,6 +21,8 @@ pub const RANDOM: usize = 9;
 
 /// A TCP port, for `network::Port`, if it was started with `run --port`.
 pub const PORT: usize = 10;
+/// A client-network capability, for `network::Client`, if it was started with `run --net`.
+pub const CLIENT: usize = 11;
 
 /// Its address space has pages enough for the tables and tags of what it maps here. The heap is
 /// mapped with `abi::TAGGED`, and the stacks of further threads are not.

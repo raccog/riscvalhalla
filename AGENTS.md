@@ -1628,9 +1628,13 @@ ssh <address> put /data/web/index.html < index.html
 run --port 80 web                              # on the serial line, as it keeps the shell busy until Ctrl-C
 ```
 
-`run --port N NAME` opens a TCP port, gives the program a capability to it, and closes it at the
-end, however the program ended. Without that a program has no network. It can only answer visitors
-on that port, not call others. There is no encryption, and everybody in the network can read what is
+`run --port N NAME` opens a TCP port, gives the program a capability to it (`started::PORT`), and
+closes it at the end, however the program ended. `run --net NAME` (composable with `--port N`)
+opens a client-network capability (`started::CLIENT`) for outbound TCP (`CONNECT`/`CONNECTED`),
+UDP sockets (`UDP_BIND`/`UDP_SEND_PART`/`UDP_SEND`/`UDP_RECV`/`READ`), and DNS resolution
+(`DNS_NAME`/`DNS_RESOLVE`/`DNS_POLL`), and closes all outbound connections, UDP sockets, and DNS
+queries opened through it when the program ends. Without `--port` or `--net` a program has no
+network. There is no encryption, and everybody in the network can read what is
 in `/data/web`. It is tested in simulation only: not yet on the board, and not with a real card
 (2026-12-29).
 
